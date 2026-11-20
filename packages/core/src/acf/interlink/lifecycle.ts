@@ -117,39 +117,36 @@ export const make = (
       // In the holder's gate, so no admission of these inputs falls between the decision and the withdrawal.
       const decided = yield* SessionInbox.serialized(
         sessionID,
-        db
-          .transaction(
-            () =>
-              Effect.gen(function* () {
-                const closed = yield* closeTasks(
-                  { state: "closed", reason: "no return tool", time_closed: at },
-                  and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
-                )
-                if (closed.length === 0) return []
-                // Withdraw only what Interlink alone would still admit: an ordinary input still `pending`, whose
-                // admission re-reads this row in this gate. A new session's first task is admitted by native
-                // `Session.prompt`, which never reads it, so while its input is `pending` no closer writes its input
-                // fact; the first-task step settles it from native presence, honouring this close: delivered, with no
-                // wake, as after a Stop (§2.4a, §2.7; OE-01).
-                yield* withdraw(
-                  closed.filter((item) => !item.created).map((item) => item.id),
-                  ["pending"],
-                )
-                return yield* Effect.forEach(closed, (item) =>
-                  item.caller === null
-                    ? Effect.succeed(undefined)
-                    : tellOnce({
-                        kind: "unanswerable",
-                        recipient: item.caller,
-                        task: item.id,
-                        text: InterlinkText.notice.noReturnTool(item.id, session?.agent, model),
-                        passive: false,
-                      }),
-                )
-              }),
-            { behavior: "immediate" },
-          )
-          .pipe(Effect.orDie),
+        // ACF: CP-ocp-113 (C22): `atomically`, the same transaction, so a peer close signals K after its commit.
+        atomically(
+          Effect.gen(function* () {
+            const closed = yield* closeTasks(
+              { state: "closed", reason: "no return tool", time_closed: at },
+              and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
+            )
+            if (closed.length === 0) return []
+            // Withdraw only what Interlink alone would still admit: an ordinary input still `pending`, whose
+            // admission re-reads this row in this gate. A new session's first task is admitted by native
+            // `Session.prompt`, which never reads it, so while its input is `pending` no closer writes its input
+            // fact; the first-task step settles it from native presence, honouring this close: delivered, with no
+            // wake, as after a Stop (§2.4a, §2.7; OE-01).
+            yield* withdraw(
+              closed.filter((item) => !item.created).map((item) => item.id),
+              ["pending"],
+            )
+            return yield* Effect.forEach(closed, (item) =>
+              item.caller === null
+                ? Effect.succeed(undefined)
+                : tellOnce({
+                    kind: "unanswerable",
+                    recipient: item.caller,
+                    task: item.id,
+                    text: InterlinkText.notice.noReturnTool(item.id, session?.agent, model),
+                    passive: false,
+                  }),
+            )
+          }),
+        ),
       )
       yield* admitAll(decided)
     })
@@ -262,26 +259,23 @@ export const make = (
           for (const current of reads) {
             if ((yield* presence(sessionID, current.id)).type !== "absent") continue
             const at = yield* now
-            const told = yield* db
-              .transaction(
-                () =>
-                  Effect.gen(function* () {
-                    const closed = yield* closeTasks(
-                      { state: "closed", reason: "undo", time_closed: at },
-                      eq(Table.id, current.id),
-                    )
-                    if (closed.length === 0 || current.sender_session === null) return undefined
-                    return yield* tellOnce({
-                      kind: "closed",
-                      recipient: current.sender_session,
-                      task: current.id,
-                      text: InterlinkText.notice.undone(current.id),
-                      passive: false,
-                    })
-                  }),
-                { behavior: "immediate" },
-              )
-              .pipe(Effect.orDie)
+            // ACF: CP-ocp-113 (C22): `atomically`, the same transaction, so a peer close signals K after its commit.
+            const told = yield* atomically(
+              Effect.gen(function* () {
+                const closed = yield* closeTasks(
+                  { state: "closed", reason: "undo", time_closed: at },
+                  eq(Table.id, current.id),
+                )
+                if (closed.length === 0 || current.sender_session === null) return undefined
+                return yield* tellOnce({
+                  kind: "closed",
+                  recipient: current.sender_session,
+                  task: current.id,
+                  text: InterlinkText.notice.undone(current.id),
+                  passive: false,
+                })
+              }),
+            )
             if (told !== undefined) decided.push(told)
           }
           return { readmitted, decided }
@@ -303,50 +297,44 @@ export const make = (
       const at = yield* now
       // A recipient deleted: its open tasks close `closed (deleted)`, unread inputs become undeliverable with the
       // payload cleared, and the callers are told.
+      // ACF: CP-ocp-113 (C22): `atomically`, the same transaction, so a peer close signals K after its commit.
       const decided = !recipient
         ? []
-        : yield* db
-            .transaction(
-              () =>
-                Effect.gen(function* () {
-                  // The deleted session's rows are gone, so its window is empty and its tasks' models unknown.
-                  const closed = yield* closeTasks(
-                    { state: "closed", reason: "deleted", time_closed: at },
-                    and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
-                  )
-                  yield* db
-                    .update(Table)
-                    .set({ admitted: "undeliverable", admitted_reason: "deleted", payload: null })
-                    .where(and(eq(Table.recipient_session, sessionID), inArray(Table.admitted, live)))
-                    .run()
-                    .pipe(Effect.orDie)
-                  // A cancel's owed recipient side ends with its recipient; what a caller is owed stays (§2.4a).
-                  yield* db
-                    .update(Table)
-                    .set({ owed: null })
-                    .where(
-                      and(
-                        eq(Table.recipient_session, sessionID),
-                        sql`json_extract(${Table.owed}, '$.type') = 'cancel'`,
-                      ),
-                    )
-                    .run()
-                    .pipe(Effect.orDie)
-                  return yield* Effect.forEach(closed, (item) =>
-                    item.caller === null || item.caller === sessionID
-                      ? Effect.succeed(undefined)
-                      : tellOnce({
-                          kind: "closed",
-                          recipient: item.caller,
-                          task: item.id,
-                          text: InterlinkText.notice.recipientDeleted(item.id),
-                          passive: false,
-                        }),
-                  )
-                }),
-              { behavior: "immediate" },
-            )
-            .pipe(Effect.orDie)
+        : yield* atomically(
+            Effect.gen(function* () {
+              // The deleted session's rows are gone, so its window is empty and its tasks' models unknown.
+              const closed = yield* closeTasks(
+                { state: "closed", reason: "deleted", time_closed: at },
+                and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
+              )
+              yield* db
+                .update(Table)
+                .set({ admitted: "undeliverable", admitted_reason: "deleted", payload: null })
+                .where(and(eq(Table.recipient_session, sessionID), inArray(Table.admitted, live)))
+                .run()
+                .pipe(Effect.orDie)
+              // A cancel's owed recipient side ends with its recipient; what a caller is owed stays (§2.4a).
+              yield* db
+                .update(Table)
+                .set({ owed: null })
+                .where(
+                  and(eq(Table.recipient_session, sessionID), sql`json_extract(${Table.owed}, '$.type') = 'cancel'`),
+                )
+                .run()
+                .pipe(Effect.orDie)
+              return yield* Effect.forEach(closed, (item) =>
+                item.caller === null || item.caller === sessionID
+                  ? Effect.succeed(undefined)
+                  : tellOnce({
+                      kind: "closed",
+                      recipient: item.caller,
+                      task: item.id,
+                      text: InterlinkText.notice.recipientDeleted(item.id),
+                      passive: false,
+                    }),
+              )
+            }),
+          )
       // A caller deleted: its open tasks are cancelled as by a cancel; a recipient that already read one is told.
       const sent = yield* db
         .select({ id: Table.id })
@@ -498,38 +486,35 @@ export const make = (
       if (held.length === 0) return undefined
       const commit = Effect.gen(function* () {
         const at = yield* now
-        return yield* db
-          .transaction(
-            () =>
-              Effect.gen(function* () {
-                const decided: Notified[] = []
-                const closed = yield* closeTasks({ state: "stopped", time_closed: at }, inArray(Table.id, held))
-                for (const item of closed) {
-                  if (item.caller === null) continue
-                  const id = yield* notice({
-                    kind: "stopped",
-                    recipient: item.caller,
-                    task: item.id,
-                    text: InterlinkText.notice.stopped(item.id, at),
-                    passive: false,
-                  })
-                  decided.push({ recipient: item.caller, id })
-                }
-                if (closed.length > 0) {
-                  const id = yield* notice({
-                    kind: "stopped-tasks",
-                    recipient: sessionID,
-                    task: closed[0].id,
-                    text: InterlinkText.notice.stoppedTasks(closed.map((item) => item.id)),
-                    passive: true,
-                  })
-                  decided.push({ recipient: sessionID, id })
-                }
-                return decided
-              }),
-            { behavior: "immediate" },
-          )
-          .pipe(Effect.orDie)
+        // ACF: CP-ocp-113 (C22): `atomically`, the same transaction, so a peer close signals K after its commit.
+        return yield* atomically(
+          Effect.gen(function* () {
+            const decided: Notified[] = []
+            const closed = yield* closeTasks({ state: "stopped", time_closed: at }, inArray(Table.id, held))
+            for (const item of closed) {
+              if (item.caller === null) continue
+              const id = yield* notice({
+                kind: "stopped",
+                recipient: item.caller,
+                task: item.id,
+                text: InterlinkText.notice.stopped(item.id, at),
+                passive: false,
+              })
+              decided.push({ recipient: item.caller, id })
+            }
+            if (closed.length > 0) {
+              const id = yield* notice({
+                kind: "stopped-tasks",
+                recipient: sessionID,
+                task: closed[0].id,
+                text: InterlinkText.notice.stoppedTasks(closed.map((item) => item.id)),
+                passive: true,
+              })
+              decided.push({ recipient: sessionID, id })
+            }
+            return decided
+          }),
+        )
       })
       return { held, commit, notify: (decided) => admitAll(decided) } satisfies StopClosure
     })

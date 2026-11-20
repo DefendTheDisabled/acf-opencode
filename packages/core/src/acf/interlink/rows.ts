@@ -25,6 +25,16 @@ import {
   type Notified,
 } from "./contract.js"
 import type { InterlinkBase } from "./base.js"
+import { InterlinkPeerScope } from "./peer/scope.js"
+
+// ACF: CP-ocp-113 (K 2.8.3). The marker's `SET` terms: a peer row (with `peer_service`) owing nothing yet is marked as
+// owing its close report; native debt (`cancel`, `withdrawal`) is never overwritten. Used only from `stored`, when
+// the peer columns exist.
+const REPORT = JSON.stringify({ type: "report" } satisfies InterlinkSql.Owed)
+const reportMarker = sql.raw(`CASE WHEN peer_service IS NOT NULL AND owed IS NULL THEN '${REPORT}' ELSE owed END`)
+const messageReportMarker = sql.raw(
+  `CASE WHEN peer_service IS NOT NULL AND kind = 'message' AND owed IS NULL THEN '${REPORT}' ELSE owed END`,
+)
 
 // Rows and admission: row reads, native presence and monotone settling, admission into a recipient's inbox
 // gate, notices, and the §2.12 measurement every close records. One of the AcfInterlink service's parts
@@ -104,12 +114,20 @@ export const make = (base: InterlinkBase.Part) =>
       const at = yield* now
       yield* atomically(
         Effect.gen(function* () {
+          // ACF: CP-ocp-113 (K 2.8.3): from `stored`, a peer message's report is marked owed; a task's by `closeTasks`.
+          const marked = InterlinkPeerScope.stored(base.peer.readiness)
           yield* db
             .update(Table)
-            .set({ admitted: "undeliverable", admitted_reason: reason, payload: null })
+            .set({
+              admitted: "undeliverable",
+              admitted_reason: reason,
+              payload: null,
+              ...(marked ? { owed: messageReportMarker } : {}),
+            })
             .where(and(eq(Table.id, id), inArray(Table.admitted, live)))
             .run()
             .pipe(Effect.orDie)
+          if (marked) yield* InterlinkPeerScope.mark
           yield* closeTasks(
             { state: "closed", reason: "undeliverable", time_closed: at },
             and(eq(Table.id, id), eq(Table.kind, "task")),
@@ -405,7 +423,9 @@ export const make = (base: InterlinkBase.Part) =>
     /**
      * Closes the open tasks `where` selects and stores their measurements: the shape of every closure but a return.
      * `where` selects one recipient's tasks; `state = open` is added here, so a closure that lost a race writes nothing.
-     * Every caller runs it inside one transaction (`atomically`), so the measurement read ends at the close (MF-04).
+     * Every caller runs it inside one transaction, so the measurement read ends at the close (MF-04).
+     * ACF: CP-ocp-113 (C22): that transaction is `atomically`'s, the four lifecycle closes included, so a peer close
+     * signals K's latch after its commit.
      */
     const closeTasks = (
       set: {
@@ -416,17 +436,29 @@ export const make = (base: InterlinkBase.Part) =>
         readonly owed?: InterlinkSql.Owed
       },
       where: ReturnType<typeof and>,
-    ) =>
-      db
+    ) => {
+      // ACF: CP-ocp-113 (K 2.8.3, C14). From `stored`, a peer row's close is marked as owing its report, never over
+      // native debt; a cancel only when it is K's relationship end. Below `stored`, today's statement.
+      const stored = InterlinkPeerScope.stored(base.peer.readiness)
+      const marked =
+        stored &&
+        set.owed === undefined &&
+        (set.state !== "cancelled" || set.reason === InterlinkPeerScope.RELATIONSHIP_ENDED)
+      return db
         .update(Table)
-        .set(set)
+        .set(marked ? { ...set, owed: reportMarker } : set)
         .where(and(where, eq(Table.state, OPEN)))
         .returning(closing)
         .all()
         .pipe(
           Effect.orDie,
           Effect.tap((closed) => (closed.length === 0 ? Effect.void : record(closed[0].recipient, closed))),
+          // ACF: CP-ocp-113 (K 2.8.8): closing a peer row (no caller) marks the transaction's signal cell.
+          Effect.tap((closed) =>
+            stored && closed.some((item) => item.caller === null) ? InterlinkPeerScope.mark : Effect.void,
+          ),
         )
+    }
 
     /** Withdraws inputs not yet read (or only those in `from`), with their payload. */
     const withdraw = (ids: ID | readonly ID[], from: readonly InterlinkSql.Admitted[] = live) =>
