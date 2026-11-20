@@ -5,11 +5,9 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Context as EffectContext, Effect, Predicate, Schema } from "effect"
 import { Agent } from "../../agent.js"
-import { Config } from "../../config.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
 import { Session } from "../../session.js"
-import { AttachedReturn } from "../../session/attached-return.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import type { Tool } from "../../tool.js"
@@ -83,7 +81,6 @@ export const Plugin = {
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
     const models = yield* Model.Service
-    const config = yield* Config.Service
     const subagents = yield* SubagentJob.Service
     const budget = DelegationBudget.make()
 
@@ -242,14 +239,10 @@ export const Plugin = {
       }
     })
 
-    // CP-ocp-066 C-1: with the attached-return switch, a running result is ACF's receipt for its kind, in the result
+    // CP-ocp-066 C-1 (always on since CP-ocp-117): a running result is ACF's receipt for its kind, in the result
     // envelope that names the subagent's sessionID. The structured output keeps its sessionID and running status.
     const receipt = <A extends DelegationText.ToolResult>(result: A) =>
-      config
-        .entries()
-        .pipe(
-          Effect.map((entries) => (AttachedReturn.enabledIn(entries) ? DelegationText.withReceipt(result) : result)),
-        )
+      Effect.succeed(DelegationText.withReceipt(result))
 
     yield* ctx.tool.transform((editor) =>
       editor.update(name, (tool) => {
@@ -335,7 +328,7 @@ export const Plugin = {
             profiles: agent.modelProfiles?.map((profile) => ({ alias: profile.alias, modelID: profile.model.id })),
             modelID: agent.model?.id,
           }))
-        tool.description = DelegationText.withCatalog(entries, AttachedReturn.enabledIn(yield* config.entries()))
+        tool.description = DelegationText.withCatalog(entries)
       })
     yield* ctx.session.hook("context", hook)
     // CP-ocp-066 C-1: the protocol's status line, on primary requests only, recomputed each request from the stored run.
@@ -344,7 +337,6 @@ export const Plugin = {
       Effect.gen(function* () {
         if (!Array.isArray(event.tail)) return
         if (event.notices?.requestOnly === "refuse") return
-        if (!AttachedReturn.enabledIn(yield* config.entries())) return
         if (yield* subagents.zero(event.sessionID)) event.tail.push(Message.user(DelegationText.STATUS))
       }),
     )

@@ -1,15 +1,15 @@
 ---
 # Author: Partner-GPT 2026-10-21T17:27-05:00
-# Edited by: Partner-Opus 2026-11-15T02:31-06:00 — Outage ladder: 2 to 256 seconds, then stop (CP-ocp-054 A1)
+# Edited by: Partner-Opus 2026-11-20T06:02-06:00 - Persistent retry on by default; the vouch mark is not verified (CP-ocp-117)
 title: "Retry"
 ---
 
 Persistent retry keeps unattended primary steps and compaction requests alive through
-longer provider failures. It is disabled by default.
+longer provider failures. It is on by default; set `persistent` to `false` for the standard retry policy.
 
 ```jsonc title="opencode.jsonc"
 {
-  "retry": { "persistent": true, "give_up_after": 10800000 },
+  "retry": { "persistent": false },
 }
 ```
 
@@ -24,7 +24,7 @@ or compaction delivery begins. A change affects the next operation, not a wait a
 
 | Field           | Default    | Meaning                                                                                                                                                                                                                          |
 | --------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `persistent`    | `false`    | Use the persistent retry lanes for primary and compaction requests.                                                                                                                                                              |
+| `persistent`    | `true`     | Use the persistent retry lanes for primary and compaction requests.                                                                                                                                                              |
 | `give_up_after` | `10800000` | Positive integer milliseconds of outage time, excluding vouched limit waits. `false` disables this time cutoff; the outage lane still stops after eight retries per outage streak. It has no effect unless `persistent` is true. |
 
 ## Retry lanes
@@ -53,6 +53,10 @@ A successful step or compaction ends its policy instance.
 Account switching and quota decisions stay in the provider plugin. Its HTTP response
 hook runs first; Core then classifies the returned failure, before calling the retry hook.
 Vouch only for a retryable usage limit the plugin owns, never a guessed transport outage.
+
+The mark is a convention for plugins, not a verified credential: this build does not check whether a plugin or the
+provider endpoint itself set it. Each vouched wait is capped at seven days, but repeated marked failures have no total
+cutoff in this lane. Stop interrupts a wait; `persistent: false` selects the standard policy.
 
 ```ts
 const headers = new Headers(response.headers)

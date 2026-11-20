@@ -10,7 +10,6 @@ import { Job } from "../../job.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
 import { Session } from "../../session.js"
-import { AttachedReturn } from "../../session/attached-return.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SubagentCompletion } from "../../session/subagent-completion.js"
 import { SubagentJob } from "../../session/subagent-job.js"
@@ -251,7 +250,6 @@ export const Plugin = {
               }
               // CP-ocp-065 C-2: the child's Job is registered or joined before its prompt is admitted, and the
               // prompt never wakes it directly: a new run starts on it, and a joined run is woken after admission.
-              const attachedReturn = AttachedReturn.enabledIn(yield* config.entries())
               const accepted = yield* subagents
                 .launch({
                   recovery,
@@ -289,22 +287,17 @@ export const Plugin = {
                   },
                 }) as const
 
-              // S1 (switch): a prompt joining a running generation keeps that call's mode; it never promotes or
-              // blocks it, and returns a supplemental receipt at once.
-              if (accepted.type === "joined" && attachedReturn)
+              // S1 (ACF: CP-ocp-117, no longer behind a switch): a prompt joining a running generation keeps that call's
+              // mode; it never promotes or blocks it, and returns a supplemental receipt at once.
+              if (accepted.type === "joined")
                 return {
                   output: joinedResult(child.id, accepted.background),
                   extra: { ...metadata, receipt: accepted.background ? "joined-async" : "joined-sync" },
                 } as const
 
               if (background) {
-                const info =
-                  accepted.type === "joined"
-                    ? ((yield* jobs.background(child.id, { generation })) ?? accepted.info)
-                    : accepted.info
                 yield* subagents.observe(recovery, accepted)
-                // A joined call is not a new launch: answer-or-yield matching counts only the started generation's receipt.
-                return receipt(info, accepted.type === "joined" ? "joined-async" : "started")
+                return receipt(accepted.info, "started")
               }
 
               const blocked = yield* jobs.block({ id: child.id, sessionID: context.sessionID, generation }).pipe(

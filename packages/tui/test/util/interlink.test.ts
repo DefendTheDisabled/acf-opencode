@@ -169,10 +169,7 @@ test("interlinkOn folds the switch as the server does", () => {
   const document = (enabled?: boolean) =>
     ({
       type: "document",
-      info:
-        enabled === undefined
-          ? { experimental: { interlink: { marker: true } } }
-          : { experimental: { interlink: { enabled } } },
+      info: enabled === undefined ? { interlink: { marker: true } } : { interlink: { enabled } },
     }) as ConfigEntry
   const lists: ConfigEntry[][] = [
     [],

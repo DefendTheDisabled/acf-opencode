@@ -31,7 +31,7 @@ import type { ProfileAgent } from "../acf/profiles/agent.js"
 import { Agent as AgentSchema } from "@opencode/schema/agent"
 
 export interface Diagnostic {
-  readonly kind: "conflict" | "invalid" | "unsupported"
+  readonly kind: "conflict" | "invalid" | "unsupported" | "deprecated"
   readonly path: readonly string[]
   readonly message: string
 }
@@ -54,6 +54,15 @@ export type Result =
 const options = { errors: "all", onExcessProperty: "ignore" } as const
 const unsupportedTopLevel = ["logLevel", "server", "subagent_depth", "layout"] as const
 const unsupportedExperimental = ["disable_paste_summary", "batch_tool", "openTelemetry", "primary_tools"] as const
+// ACF: CP-ocp-117. Core ACF settings that moved from `experimental` to the top level.
+const acfMoved = {
+  interlink: Info.fields.interlink,
+  permission_timeout: Info.fields.permission_timeout,
+  continue_loop_on_deny: Info.fields.continue_loop_on_deny,
+  work_dir: Info.fields.work_dir,
+  content_filter_fallback: Info.fields.content_filter_fallback,
+  cache_hold: Info.fields.cache_hold,
+}
 const unsupportedProvider = ["id", "whitelist", "blacklist"] as const
 const unsupportedModel = ["release_date", "attachment", "reasoning", "temperature", "experimental"] as const
 const LegacyAutoupdate = Schema.Literals([true, false, "notify"])
@@ -256,6 +265,8 @@ export function normalize(input: unknown): Result {
     worktree: Info.fields.worktree,
     warming: Info.fields.warming,
     retry: Info.fields.retry,
+    // ACF: CP-ocp-117. Core ACF settings at the top level; a top-level value wins over its deprecated alias.
+    ...acfMoved,
   }
   Object.entries(nativeAtomic).forEach(([key, schema]) => {
     if (!own(input, key)) return
@@ -513,17 +524,27 @@ function normalizeExperimental(
     if (!isRecord(input.experimental)) invalid(["experimental"], diagnostics)
     if (isRecord(input.experimental)) {
       const experimental = input.experimental
-      if (own(experimental, "acf_role_profiles")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.acf_role_profiles,
-          experimental.acf_role_profiles,
-          ["experimental", "acf_role_profiles"],
-          diagnostics,
-        )
-        if (value !== undefined) result.acf_role_profiles = value
-      }
-      // Lenient by design: the cache-hold owner validates and reports invalid values without losing this config.
-      if (own(experimental, "cache_hold")) result.cache_hold = experimental.cache_hold
+      // ACF: CP-ocp-117. Role features apply wherever the configuration declares them; the old switch is ignored with
+      // a warning so a configuration that still sets it keeps loading.
+      if (own(experimental, "acf_role_profiles"))
+        diagnostics.push({
+          kind: "unsupported",
+          path: ["experimental", "acf_role_profiles"],
+          message: "ignored retired setting: role features apply wherever the configuration declares them",
+        })
+      // ACF: CP-ocp-117. Core ACF settings moved to the top level; their experimental names are deprecated aliases.
+      // The top-level value, read later with the other native keys, wins and reports a conflict if the two differ.
+      // cache_hold stays lenient (any JSON value): its owner validates and reports invalid values without losing the config.
+      Object.entries(acfMoved).forEach(([key, schema]) => {
+        if (!own(experimental, key)) return
+        diagnostics.push({
+          kind: "deprecated",
+          path: ["experimental", key],
+          message: `deprecated setting: use top-level ${key}`,
+        })
+        const value = decodeEncoded(schema, experimental[key], ["experimental", key], diagnostics)
+        if (value !== undefined) encoded[key] = value
+      })
       unsupportedExperimental.forEach((key) =>
         unsupportedIfPresent(experimental, key, ["experimental", key], diagnostics),
       )
@@ -608,26 +629,14 @@ function normalizeExperimental(
         )
         if (value !== undefined) result.subagent_depth = value
       }
-      // CP-ocp-103 2.13: native Interlink; only `enabled: true` turns it on.
-      if (own(experimental, "interlink")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.interlink,
-          experimental.interlink,
-          ["experimental", "interlink"],
-          diagnostics,
-        )
-        if (value !== undefined) result.interlink = value
-      }
-      // CP-ocp-065 C-1: attached return for subagent runs (optional boolean, default off).
-      if (own(experimental, "subagent_attached_return")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.subagent_attached_return,
-          experimental.subagent_attached_return,
-          ["experimental", "subagent_attached_return"],
-          diagnostics,
-        )
-        if (value !== undefined) result.subagent_attached_return = value
-      }
+      // ACF: CP-ocp-117. The async subagent protocol (CP-ocp-065/066) is always on; its old switch is ignored with a
+      // warning so a configuration that still sets it keeps loading.
+      if (own(experimental, "subagent_attached_return"))
+        diagnostics.push({
+          kind: "unsupported",
+          path: ["experimental", "subagent_attached_return"],
+          message: "ignored retired setting: the async subagent protocol is always on",
+        })
       if (own(experimental, "location_idle_timeout")) {
         const value = decodeEncoded(
           ConfigExperimental.Info.fields.location_idle_timeout,
@@ -636,46 +645,6 @@ function normalizeExperimental(
           diagnostics,
         )
         if (value !== undefined) result.location_idle_timeout = value
-      }
-      // CP-ocp-053 C-6: ACF content-filter recovery, kept beside the other supported experimental keys.
-      if (own(experimental, "content_filter_fallback")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.content_filter_fallback,
-          experimental.content_filter_fallback,
-          ["experimental", "content_filter_fallback"],
-          diagnostics,
-        )
-        if (value !== undefined) result.content_filter_fallback = value
-      }
-      // CP-ocp-061 C-6: unanswered-permission timeout (PositiveInt minutes) and deliberate petition.
-      if (own(experimental, "permission_timeout")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.permission_timeout,
-          experimental.permission_timeout,
-          ["experimental", "permission_timeout"],
-          diagnostics,
-        )
-        if (value !== undefined) result.permission_timeout = value
-      }
-      // CP-ocp-061 C-6: continue loop on human decline (optional boolean, independent of timeout).
-      if (own(experimental, "continue_loop_on_deny")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.continue_loop_on_deny,
-          experimental.continue_loop_on_deny,
-          ["experimental", "continue_loop_on_deny"],
-          diagnostics,
-        )
-        if (value !== undefined) result.continue_loop_on_deny = value
-      }
-      // CP-ocp-112: agent work folder; WorkDir validates the path when it resolves.
-      if (own(experimental, "work_dir")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.work_dir,
-          experimental.work_dir,
-          ["experimental", "work_dir"],
-          diagnostics,
-        )
-        if (value !== undefined) result.work_dir = value
       }
     }
   }

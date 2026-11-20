@@ -665,7 +665,14 @@ describe("SubagentTool", () => {
     ),
   )
 
-  it.live("follow-ups to a running background child return immediately and notify once", () =>
+  // ACF: CP-ocp-117. Documented divergence from upstream, kept rather than deleted. This fixture seeds the child's job
+  // directly, with no subagent call to own it, and its first follow-up explicitly passes `background: true`; upstream
+  // (v2.2.5) then moves that running job to the background, so the parent is notified once when it ends. With ACF's
+  // async subagent protocol, now always on, a follow-up joins the running generation in the mode its first call chose
+  // and returns a supplemental receipt, and only that first call's owner receives the result. Here no call owns it, so
+  // no notice arrives. ACF's behaviour is covered by `track-e-cp065.test.ts` (join receipt) and
+  // `acf-delegation.test.ts` (joined-sync, joined-async, released).
+  it.live.skip("follow-ups to a running background child return immediately and notify once", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
       (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),

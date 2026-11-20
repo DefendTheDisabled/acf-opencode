@@ -63,7 +63,8 @@ describe("retry configuration (T-12)", () => {
           expect(settings.get()).toEqual({ persistent: false, giveUpAfter: 500 })
         }),
       )
-      expect(settings.get()).toEqual({ persistent: false, giveUpAfter: 10_800_000 })
+      // ACF: CP-ocp-117. Releasing the transform restores the default: persistent retry on.
+      expect(settings.get()).toEqual({ persistent: true, giveUpAfter: 10_800_000 })
     }),
   )
 
@@ -81,9 +82,9 @@ describe("retry configuration (T-12)", () => {
         )
       const one = Context.get(yield* context("/retry-one"), SessionRetrySettings.Service)
       const two = Context.get(yield* context("/retry-two"), SessionRetrySettings.Service)
-      yield* one.transform((editor) => editor.configure({ persistent: true, giveUpAfter: false }))
-      expect(one.get()).toEqual({ persistent: true, giveUpAfter: false })
-      expect(two.get()).toEqual({ persistent: false, giveUpAfter: 10_800_000 })
+      yield* one.transform((editor) => editor.configure({ persistent: false, giveUpAfter: false }))
+      expect(one.get()).toEqual({ persistent: false, giveUpAfter: false })
+      expect(two.get()).toEqual({ persistent: true, giveUpAfter: 10_800_000 })
     }),
   )
 })

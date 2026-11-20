@@ -136,12 +136,12 @@ type Case = (typeof cases)[number]
 const claude = { provider: "claude-agent", id: "claude-opus-5-5" } as const
 type Gate = "open" | "workspace" | "spawner"
 type Policy = "allow" | "refuse"
-const configured = (attached: boolean, interlink = true) => [
+const configured = (interlink = true) => [
   new Document({
     type: "document",
     // CP-ocp-103: native Interlink's Location switch. Off, its builtin still initializes (it observes the switch, as
     // upstream's Schedule plugin does) but adds no tools, no permission defaults and nothing to a request.
-    info: new ConfigInfo({ experimental: { subagent_attached_return: attached, interlink: { enabled: interlink } } }),
+    info: new ConfigInfo({ interlink: { enabled: interlink } }),
   }),
 ]
 const privateGlobal = Layer.effect(
@@ -204,7 +204,7 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
   const bus = yield* Bus.Service
   const config = yield* Config.Test
   const global = yield* Global.Service
-  yield* config.setEntries(configured(true, interlink === "on"))
+  yield* config.setEntries(configured(interlink === "on"))
   const base = host()
   const registered: Slot[] = []
   const initialized: string[] = []
@@ -832,7 +832,8 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
       expect(event.messages.at(-1)?.id).toBe("msg_t17_prompt")
     }),
   )
-  it.effect("allow: zero=false, disabled attached returns and absent tail are distinct controls", () =>
+  // CP-ocp-117: the attached-return switch is gone, so its disabled case is too.
+  it.effect("allow: zero=false and an absent tail are distinct controls", () =>
     Effect.gen(function* () {
       const f = yield* fixture()
       f.state.due = false
@@ -840,11 +841,6 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
       expect(f.state.zero).toBe(1)
       expect(texts(outstanding.tail ?? [])).toEqual([snapshot])
       f.state.due = true
-      yield* f.config.setEntries(configured(false))
-      const disabled = yield* f.run(f.request(cases[1], "allow"))
-      expect(f.state.zero).toBe(0)
-      expect(texts(disabled.tail ?? [])).toEqual([snapshot])
-      yield* f.config.setEntries(configured(true))
       const absent = f.request(cases[1], "allow")
       delete absent.tail
       yield* f.run(absent)

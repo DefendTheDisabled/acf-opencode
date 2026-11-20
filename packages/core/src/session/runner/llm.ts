@@ -2,7 +2,7 @@ export * as SessionRunnerLLM from "./llm.js"
 
 import { Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import { Cause, Clock, Effect, Exit, FiberMap, Layer, Option } from "effect"
+import { Cause, Clock, Effect, Exit, FiberMap, Layer } from "effect"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
 import { Agent } from "../../agent.js"
@@ -43,7 +43,6 @@ import { SessionSnapshot } from "../snapshot-coverage.js"
 import { SessionNotice } from "../notice.js"
 import { AttachedReturn } from "../attached-return.js"
 import { DelegationText } from "../../acf/delegation/text.js"
-import { Config } from "../../config.js"
 import { CacheHold } from "../../acf/cache-hold/service.js"
 import { ContextOwners } from "../../acf/context/owners.js"
 import { ContextNotice } from "../../acf/context/notice.js"
@@ -516,16 +515,12 @@ const layer = Layer.effect(
               const warning = SessionSnapshot.due(rows)
               if (warning) yield* add(warning.key, warning.text)
               if (stepLimitReached) yield* add(`max-steps:${turn.first}`, MAX_STEPS_PROMPT)
-              const entries = yield* Effect.serviceOption(Config.Service).pipe(
-                Effect.flatMap((config) => (Option.isSome(config) ? config.value.entries() : Effect.succeed([]))),
+              // ACF: CP-ocp-117. The protocol's status line no longer depends on a switch.
+              const zero = yield* AttachedReturn.zeroEpoch({ jobs, db, store }, sessionID).pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(false as const),
+                ),
               )
-              const zero = AttachedReturn.enabledIn(entries)
-                ? yield* AttachedReturn.zeroEpoch({ jobs, db, store }, sessionID).pipe(
-                    Effect.catchCause((cause) =>
-                      Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(false as const),
-                    ),
-                  )
-                : false
               if (zero) yield* add(`attached-zero:${zero.generation}:${zero.attachment}`, DelegationText.STATUS)
             }
             const transcript = SessionModelRequest.baseTranscript({

@@ -238,7 +238,7 @@ describe("native Interlink, slice A2 limits", () => {
           for (const target of [b, b, b, c, c]) expect((yield* send(a, target)).status).toBe("completed")
           const sixth = yield* send(a, c)
           expect(sixth.status).toBe("error")
-          expect(text(sixth)).toContain("experimental.interlink.per_turn")
+          expect(text(sixth)).toContain("interlink.per_turn")
           // A refused send was not counted, and a closing return never is: b can still return in its own turn.
           yield* idle(a.session.id)
           expect((yield* send(a, c)).status).toBe("completed")

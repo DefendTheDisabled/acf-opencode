@@ -243,7 +243,7 @@ describe("the transcript witness, read by primary key (y3h)", () => {
       yield* nativeInput(holder, "msg_fixture_witness_own", "user", peerMetadata("task", "msg_fixture_witness_own"))
       yield* nativeInput(holder, "msg_fixture_witness_other", "user")
       // Queued `user` inputs promote one per turn.
-      expect((yield* promote(holder)) + (yield* promote(holder))).toBe(2)
+      expect(((yield* promote(holder)) ?? 0) + ((yield* promote(holder)) ?? 0)).toBe(2)
       const facts = (value: string) =>
         start({ id: id(value), admitted: "read", read_seq: 1 }) satisfies InterlinkPeerReceipts.StartFacts
       expect(

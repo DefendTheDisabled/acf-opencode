@@ -426,9 +426,10 @@ enabled.live(
 // CP-ocp-102 x B5: a role-profile root's contact map also publishes each counterpart's STORED model selection. It is
 // read in the same statement and from the same native row as the rest of the display (never a served model, a catalog
 // or a per-contact read); any other root reads the c72 wire, with no `model` key at all.
+// ACF: CP-ocp-117. Role features are on because this configuration declares one (a retired agent ID).
 const profiled = {
   ...configuration,
-  experimental: { acf_role_profiles: true },
+  agents: { ...configuration.agents, "retired-role": { unavailable: "Retired." } },
   providers: { test: { models: { parent: {}, other: { variants: [{ id: "fast" }] }, third: {} } } },
 }
 
@@ -454,7 +455,7 @@ spied.live(
             const sessions = yield* Session.Service
             const where = yield* location(dir, profiled)
             const on = yield* party(where, "principal")
-            // Two roots whose Locations do not turn role profiles on: the flag absent, and explicitly false.
+            // Two roots whose Locations do not turn role profiles on: no declaration, and only the retired switch (false).
             const absent = yield* party(yield* location(unset), "principal")
             const explicit = yield* party(
               yield* location(cleared, { ...configuration, experimental: { acf_role_profiles: false } }),

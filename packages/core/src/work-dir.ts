@@ -34,9 +34,8 @@ export const resolve = Effect.fnUntraced(function* (entries: readonly Entry[], g
 })
 
 function configured(entries: readonly Entry[]) {
-  return entries.findLast(
-    (entry): entry is Document => entry.type === "document" && entry.info.experimental?.work_dir !== undefined,
-  )?.info.experimental?.work_dir
+  return entries.findLast((entry): entry is Document => entry.type === "document" && entry.info.work_dir !== undefined)
+    ?.info.work_dir
 }
 
 const canonical = Effect.fnUntraced(function* (value: string, system: string, key: string) {

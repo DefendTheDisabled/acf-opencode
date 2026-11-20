@@ -178,7 +178,7 @@ export const refusal = {
   unprofiled: (agent: string) => `Agent "${agent}" has no model profiles; model_profile does not apply.`,
   unavailableModel: (model: string) => `Model ${model} is not available in the target project.`,
   perTurn: (limit: number) =>
-    `You have sent ${limit} Interlink tasks and messages in this turn, the most allowed (experimental.interlink.per_turn or the agent's interlink_per_turn). The count starts again when this turn ends.`,
+    `You have sent ${limit} Interlink tasks and messages in this turn, the most allowed (interlink.per_turn or the agent's interlink_per_turn). The count starts again when this turn ends.`,
   resetPending: (sessionID: string) =>
     `The exchange limit with ${sessionID} is waiting on the user's answer to a reset request; nothing more can be sent to it until then.`,
   resetRejected: (sessionID: string) =>

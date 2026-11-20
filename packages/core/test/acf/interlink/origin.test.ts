@@ -88,8 +88,10 @@ describe("InterlinkOrigin", () => {
 })
 
 describe("command carrier", () => {
+  // ACF: CP-ocp-117. The marker follows `enabled`; these tests read the carried origin alone, so it is off here.
   const commands = {
     ...configuration,
+    interlink: { enabled: true, marker: false },
     commands: {
       greet: { template: "greeting $ARGUMENTS" },
       spawn: { template: "child work $ARGUMENTS", subagent: true, agent: "worker" },

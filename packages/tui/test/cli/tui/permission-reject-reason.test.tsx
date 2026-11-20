@@ -1,5 +1,5 @@
 /** @jsxImportSource @opentui/solid */
-// ACF CP-ocp-059 v0.6, ported to v2: with the server's experimental.continue_loop_on_deny on, a top-level Reject opens
+// ACF CP-ocp-059 v0.6, ported to v2: with the server's continue_loop_on_deny on, a top-level Reject opens
 // the "Tell OpenCode what to do differently" box, as a subagent's Reject always does. A typed reason travels with the
 // reject, Enter with an empty box is a plain reject, and Esc in the box returns to the prompt. While the setting is not
 // known (config loading or unreadable) the box opens too. With the setting known to be off a top-level Reject is sent
@@ -27,9 +27,10 @@ const box = "Tell OpenCode what to do differently"
 const choices = "Allow once Allow until restart Always allow Reject"
 const reason = "Use the staging bucket instead"
 
-const configured = (experimental: Record<string, unknown>): ConfigEntry => ({
+// ACF: CP-ocp-117. The setting sits at the top level of a normalized entry.
+const configured = (settings: Record<string, unknown>): ConfigEntry => ({
   type: "document",
-  info: { experimental },
+  info: settings,
 })
 
 const request: PermissionRequest = {

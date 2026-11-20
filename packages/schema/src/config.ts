@@ -10,6 +10,7 @@ import { ConfigCompaction } from "./config/compaction.js"
 import { ConfigRetry } from "./config/retry.js"
 import { ConfigCommand } from "./config/command.js"
 import { ConfigExperimental } from "./config/experimental.js"
+import { ConfigAcf } from "./config/acf.js"
 import { ConfigFormatter } from "./config/formatter.js"
 import { ConfigLSP } from "./config/lsp.js"
 import { ConfigMCP } from "./config/mcp.js"
@@ -90,7 +91,7 @@ export class Info extends Schema.Class<Info>("Config.Info")({
     description: "Conversation compaction behavior",
   }),
   retry: ConfigRetry.Info.pipe(optional).annotate({
-    description: "Opt-in persistent retry for primary and compaction requests",
+    description: "Retry policy for primary and compaction requests; persistent retry is on unless persistent is false",
   }),
   skills: Schema.String.pipe(Schema.Array, optional).annotate({
     description: "Additional paths or URLs to discover skills from",
@@ -117,6 +118,8 @@ export class Info extends Schema.Class<Info>("Config.Info")({
     description: "Keep recently active sessions warm with transient model requests (default: false)",
   }),
   providers: Schema.Record(Schema.String, ConfigProvider.Info).pipe(optional),
+  // ACF: CP-ocp-117. Core ACF settings at the top level; their experimental names remain deprecated aliases.
+  ...ConfigAcf.fields,
   experimental: ConfigExperimental.Info.pipe(optional),
 }) {}
 

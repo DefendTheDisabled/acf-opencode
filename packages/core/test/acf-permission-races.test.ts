@@ -288,7 +288,7 @@ const by = (call: string) => (request: Permission.Request) => request.source?.id
 const entries = (timeout: number | undefined) => [
   Schema.decodeUnknownSync(Document)({
     type: "document",
-    info: { experimental: timeout === undefined ? {} : { permission_timeout: timeout } },
+    info: timeout === undefined ? {} : { permission_timeout: timeout },
   }),
 ]
 

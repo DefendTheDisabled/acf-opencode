@@ -63,8 +63,9 @@ for (const enabled of [false, true])
           fs.writeFile(
             path.join(directory.path, "opencode.json"),
             JSON.stringify({
-              experimental: { acf_role_profiles: enabled },
+              // ACF: CP-ocp-117. Role features are on where the configuration declares one (a retired agent ID).
               agents: {
+                ...(enabled ? { retired: { unavailable: "Retired." } } : {}),
                 actor: {
                   mode: "all",
                   model_profiles: [

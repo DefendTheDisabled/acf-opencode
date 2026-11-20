@@ -15,7 +15,6 @@ import { AgentPlugin } from "@opencode/core/plugin/agent"
 import { Session } from "@opencode/core/session"
 import { Agent } from "@opencode/schema/agent"
 import { Document, Info } from "@opencode/schema/config"
-import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { Deferred, Effect, Layer, Schema, Scope } from "effect"
 import { HttpClientRequest } from "effect/http"
 import { TestClock, TestConsole } from "effect/testing"
@@ -41,7 +40,7 @@ const it = testEffect(Layer.effect(Job.Service, Job.make).pipe(Layer.provideMerg
 const document = (value: unknown) =>
   new Document({
     type: "document",
-    info: new Info({ experimental: Schema.decodeUnknownSync(ConfigExperimental.Info)({ cache_hold: value }) }),
+    info: Schema.decodeUnknownSync(Info)({ cache_hold: value }),
   })
 const resolve = (value: unknown) => CacheHoldSettings.resolve([document(value)])
 /** Today's production block, literally. */
@@ -220,7 +219,7 @@ describe("provider axis (CP-ocp-116 §3.5)", () => {
       const normalized = ConfigNormalize.normalize({ experimental: { cache_hold: value, fast_models: [] } })
       expect(normalized.type).not.toBe("rejected")
       if (normalized.type === "rejected") return
-      expect<unknown>(Schema.decodeUnknownSync(Info)(normalized.encoded).experimental?.cache_hold).toEqual(value)
+      expect<unknown>(Schema.decodeUnknownSync(Info)(normalized.encoded).cache_hold).toEqual(value)
     }),
   )
 

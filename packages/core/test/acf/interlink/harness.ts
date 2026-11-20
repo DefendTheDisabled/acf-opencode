@@ -151,13 +151,13 @@ export const withDir = <A, E, R>(body: (dir: string) => Effect.Effect<A, E, R>) 
   ).pipe(Effect.flatMap((dir) => body(dir.path)))
 
 /**
- * Interlink on in a Location's configuration (2.1), unless the test's configuration sets `experimental.interlink`
- * itself.
+ * Interlink on in a Location's configuration (2.1), unless the test's configuration sets `interlink` (or its
+ * deprecated alias `experimental.interlink`, CP-ocp-117) itself. The marker follows `enabled` unless set.
  */
 export const switched = (config: unknown) => {
-  const value = config as { readonly experimental?: Record<string, unknown> }
-  if (value.experimental?.interlink !== undefined) return config
-  return { ...value, experimental: { ...value.experimental, interlink: { enabled: true } } }
+  const value = config as { readonly interlink?: unknown; readonly experimental?: Record<string, unknown> }
+  if (value.interlink !== undefined || value.experimental?.interlink !== undefined) return config
+  return { ...value, interlink: { enabled: true } }
 }
 
 /** A loaded Location with `configuration` (Interlink on, unless it says otherwise) and its plugins activated. */

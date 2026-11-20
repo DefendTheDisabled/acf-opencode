@@ -181,6 +181,11 @@ describe("Track E P1 (U-12): two prompts into one busy child", () => {
           const cAssistantTexts = ((t.notes["C-context"] as any[]) ?? [])
             .filter((message) => message.type === "assistant")
             .map((message) => message.content?.[0]?.text)
+          // What R's model was given, across all of its requests (two notices may share one request).
+          const parentInput = w.rt.script.requests
+            .filter((request) => request.key === "R")
+            .flatMap((request) => request.rendered)
+            .join("\n")
           const verdicts = {
             steerReturnedRunningReceipt: (t.notes["steer-receipt"] as any)?.metadata?.status === "running",
             notificationsIntoParent: notices.length,
@@ -189,19 +194,26 @@ describe("Track E P1 (U-12): two prompts into one busy child", () => {
             cTranscriptAssistantTexts: cAssistantTexts,
             cLlmRequests: w.rt.script.count("C"),
             cBusyPeriods: executionStarts(t, "C"),
-            parentTurns: w.rt.script.count("R"),
           }
           t.note("verdicts", verdicts)
+          // ACF: CP-ocp-117. Stock delivery lost A0 here (one notice, A1 only). With the async subagent protocol always
+          // on, A0 reaches R as an early answer and A1 follows: two notices, in that order, and both reach R's model.
           expect(verdicts).toEqual({
             steerReturnedRunningReceipt: true,
-            notificationsIntoParent: 1,
-            noticeMentionsA0: false,
+            notificationsIntoParent: 2,
+            noticeMentionsA0: true,
             noticeMentionsA1: true,
             cTranscriptAssistantTexts: ["A0-text: first final answer", "A1-text: second final answer, after the steer"],
             cLlmRequests: 2,
             cBusyPeriods: 1,
-            parentTurns: 1,
           })
+          const [first, second] = notices.map((entry) => String(entry.fullText))
+          expect(first).toContain("A0-text")
+          expect(first).not.toContain("A1-text")
+          expect(second).toContain("A1-text")
+          expect(parentInput).toContain("A0-text")
+          expect(parentInput).toContain("A1-text")
+          expect(parentInput.indexOf("A0-text")).toBeLessThan(parentInput.indexOf("A1-text"))
         }),
       ),
     60_000,
