@@ -169,11 +169,11 @@ about 84 seconds in all if it uses all ten of its standard retries, then ends th
 watching. In unattended work a short outage can use up those retries, and a lead agent waiting on that subagent is left
 without its result. Persistent retries use exponential backoff, with nominal delays (before jitter) from 2 seconds to
 about 4 minutes and up to eight retries in an outage streak: about eight and a half minutes of scheduled waits if all
-eight are used, against about 84 seconds for stock's schedule. A usage-limit wait vouched for by a provider plugin or an
-incomplete-response retry resets the outage retry count. A separate time limit (15 minutes in ACF's template) starts at
-the first retryable outage failure and is checked at later failures rather than enforced as a deadline. On an outage
-failure, OpenCode stops retrying and returns the error if all eight retries in that streak have already been used or the
-outage time budget has expired.
+eight are used, against about 84 seconds for stock's schedule. A usage-limit wait whose length a provider plugin
+supplies, or a retry of an incomplete response, resets the outage retry count. A separate time limit (15 minutes in
+ACF's template) starts at the first retryable outage failure and is checked at later failures rather than enforced as a
+deadline. On an outage failure, OpenCode stops retrying and returns the error if all eight retries in that streak have
+already been used or the outage time budget has expired.
 
 #### Content-filter recovery
 
@@ -214,25 +214,27 @@ agent._ At [Claude API prices](https://platform.claude.com/docs/en/build-with-cl
 read costs a tenth of the base input price or less, depending on the model, and a one-hour cache write costs twice the
 base input price. The Claude API defaults to a five-minute TTL and supports a one-hour TTL. Subagent work can outlast
 the five-minute default TTL; in ACF's own use it has stayed outstanding for more than an hour. When the waiting agent
-resumes after the cache expires, a long prompt prefix, often hundreds of thousands of tokens, may have to be written
-into the cache again. With this feature on, while an agent waits on a subagent, OpenCode sends a _hold_ before the cache
-expires: the agent's last eligible request again, with a short ping added, every 50 minutes by default and up to three
-times per wait, so the provider can read the prefix from the cache and keep it. A request is eligible when it went over
-OpenCode's native HTTP transport (not WebSocket) in a held format, with explicit cache breakpoints whose TTLs exceed the
-hold interval; five-minute breakpoints do not qualify at the default interval, so set
-`providers.<id>.settings.cache.ttl` to `"1h"` to request a one-hour TTL on supported breakpoints. Requests that could
-start remote work, such as those with server-side tools, are not held, and a hold's reply is discarded. The formats held
-are Anthropic Messages (Anthropic's API and Claude on Vertex), Amazon Bedrock Converse and OpenRouter Chat. The
-`anthropic` provider on Anthropic Messages needs no separate provider opt-in; other provider IDs, including
+resumes after the cache expires, a long prompt prefix, in ACF's use often hundreds of thousands of tokens, may have to
+be written into the cache again. With this feature on, while an agent waits on a subagent, OpenCode sends a _hold_
+before the cache expires: the agent's last eligible request again, with a short ping added, every 50 minutes by default
+and up to three times per wait, so the provider can read the prefix from the cache and keep it. Holds require OpenCode's
+native HTTP transport (not WebSocket), a supported request format, and explicit cache breakpoints whose TTLs exceed the
+hold interval. Five-minute breakpoints do not qualify at the default 50-minute interval. Set
+`providers.<id>.settings.cache.ttl` to `"1h"` to request a one-hour TTL on supported breakpoints. OpenCode's log shows
+whether a request qualified: a `prompt-cache-hold event=armed` line for each request it can hold, and an `event=read` or
+`event=miss` line for each hold. OpenCode skips requests with server-side tools or other recognized options that can
+start additional work at the provider. It checks the hold response for cache usage and discards the reply content. The
+formats held are Anthropic Messages (Anthropic's API and Claude on Vertex), Amazon Bedrock Converse and OpenRouter Chat.
+The `anthropic` provider on Anthropic Messages needs no separate provider opt-in; other provider IDs, including
 Anthropic-compatible gateways, must each be enabled with `experimental.cache_hold.providers.<id>.enabled`. OpenAI
 requests are not held; support for caches without explicit breakpoints is planned. A hold goes only to the destination
 of the request it repeats, with its authentication applied afresh. Each hold is a real request, billed or counted
-against usage limits like other requests: one that reads the whole prefix from the cache costs a cache read of that
-prefix plus the ping and the reply's output, usually a few tokens. A hold is an attempt, not a guaranteed cache hit: it
-can spare a cache write when the agent resumes after the cache would otherwise have expired, and it costs extra when it
-does not. The net effect on cost is not yet quantitatively measured. In ACF's own use, each of 2 holds read the waiting
-agent's cached prefix, 343,213 to 420,821 tokens, from the cache and wrote nothing to it. Offline fixtures cover other
-provider and authentication configurations; these holds do not establish broader live coverage.
+against usage limits like other requests. Even on a full cache hit, usage includes the cached prefix read, any uncached
+input (including the ping), and the generated output. A hold is an attempt, not a guaranteed cache hit: it can spare a
+cache write when the agent resumes after the cache would otherwise have expired, and it costs extra when it does not.
+The net effect on cost is not yet quantitatively measured. In ACF's own use, each of 2 holds read the waiting agent's
+cached prefix, 343,213 to 420,821 tokens, from the cache and wrote nothing to it. Offline fixtures cover other provider
+and authentication configurations; these holds do not establish broader live coverage.
 
 #### Context-management API
 
