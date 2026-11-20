@@ -362,6 +362,8 @@ bun run --cwd packages/tui test
 
 Most packages use `bun run --cwd packages/<name> test`. _Platform status_ lists the failures ACF knows about.
 
+On Windows, if your user folder holds a `.opencode` folder, run the suites with `TEMP` set outside your user folder. Config discovery walks up from each test's temporary project, so two upstream config tests otherwise find that folder and fail.
+
 ## Platform status
 
 This release's code was tested with Bun 1.4.4, the version the repository declares, and Node.js 24.12: the test
