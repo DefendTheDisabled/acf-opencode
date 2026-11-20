@@ -22,14 +22,32 @@ export interface Selection {
   readonly skipped?: readonly Pick<RowKey, "seq" | "type" | "userOnly">[]
 }
 
+interface ImportedCut {
+  readonly maximum: number
+  readonly numberedThrough: number
+}
+
+export interface Tail {
+  readonly seq: number
+  readonly nativeNext: number
+  readonly imported: ImportedCut | undefined
+}
+
+const ordinal = (native: number, imported: ImportedCut | undefined) =>
+  imported ? imported.maximum + 1 + native - imported.numberedThrough : native
+const numberedTypes = sql.join(
+  NUMBERED_TYPES.map((type) => sql`${type}`),
+  sql`,`,
+)
+
 /** One batched covering count minus marked synthetics (JSON reads), over prefix, gaps and the imported cut. */
-export const resolve = Effect.fn("ContextOrdinals.resolve")(function* (
+export const resolveWithTail = Effect.fn("ContextOrdinals.resolve")(function* (
   db: Database.Interface["db"],
   sessionID: Session.ID,
   input: readonly RowKey[],
   selection: Selection,
 ) {
-  if (!input.length) return new Map<SessionMessage.ID, number | undefined>()
+  if (!input.length) return { ordinals: new Map<SessionMessage.ID, number | undefined>(), tail: undefined }
   const rows = [...input].sort((a, b) => a.seq - b.seq)
   const imported = yield* ContextLabelMap.read(
     db,
@@ -50,10 +68,7 @@ export const resolve = Effect.fn("ContextOrdinals.resolve")(function* (
           sql`
     SELECT CAST(j.key AS INTEGER) AS n,
       (SELECT count(*) FROM session_message AS m INDEXED BY session_message_session_type_seq_idx
-       WHERE m.session_id = ${sessionID} AND m.type IN (${sql.join(
-         NUMBERED_TYPES.map((type) => sql`${type}`),
-         sql`,`,
-       )})
+       WHERE m.session_id = ${sessionID} AND m.type IN (${numberedTypes})
         AND m.seq BETWEEN json_extract(j.value,'$[0]') AND json_extract(j.value,'$[1]'))
       - (SELECT count(*) FROM session_message
          WHERE session_id = ${sessionID} AND type = 'synthetic' AND ${SessionMessageUserOnly}
@@ -66,11 +81,12 @@ export const resolve = Effect.fn("ContextOrdinals.resolve")(function* (
   const gaps = new Map(counts.map((row) => [row.n, row.count]))
   const mapped = new Map(imported?.labels.map((row) => [row.messageID, row.ordinal]) ?? [])
   const numberedThrough = correction === undefined ? 0 : (gaps.get(correction) ?? 0)
+  const cut = imported && { maximum: imported.maximum, numberedThrough }
   const skipped = (selection.skipped ?? [])
     .filter((row) => !row.userOnly && numbered(row.type) && row.seq >= first && row.seq < last)
     .toSorted((left, right) => left.seq - right.seq)
   const cursor = { next: prefix.length ? (gaps.get(0) ?? 0) : 0, gap: 0, skipped: 0 }
-  return new Map(
+  const ordinals = new Map(
     rows.map((row): readonly [SessionMessage.ID, number | undefined] => {
       while (cursor.gap < omitted.length && omitted[cursor.gap]!.hi < row.seq) {
         cursor.next += gaps.get(prefix.length + cursor.gap) ?? 0
@@ -84,7 +100,43 @@ export const resolve = Effect.fn("ContextOrdinals.resolve")(function* (
       const native = cursor.next++
       if (mapped.has(row.id)) return [row.id, mapped.get(row.id)!]
       if (imported && row.seq <= through) return [row.id, undefined]
-      return [row.id, imported ? imported.maximum + 1 + native - numberedThrough : native]
+      return [row.id, ordinal(native, cut)]
     }),
   )
+  // Anchor to a raw key, not the last visible label. The import cut can be beyond the last selected row.
+  const tail: Tail = {
+    seq: Math.max(last, through),
+    nativeNext: last <= through ? numberedThrough : cursor.next,
+    imported: cut,
+  }
+  return { ordinals, tail }
+})
+
+export const resolve = (...args: Parameters<typeof resolveWithTail>) =>
+  resolveWithTail(...args).pipe(Effect.map((result) => result.ordinals))
+
+/** Continue through actual stored keys, including omitted or interleaved rows, but only up to the last push. */
+export const fromTail = Effect.fn("ContextOrdinals.fromTail")(function* (
+  db: Database.Interface["db"],
+  sessionID: Session.ID,
+  watermark: number,
+  tail: Tail | undefined,
+  lastID: SessionMessage.ID,
+) {
+  const after = tail?.seq ?? watermark
+  const keys = yield* db
+    .all<RowKey>(
+      sql`
+      SELECT id, seq, type FROM session_message INDEXED BY session_message_session_seq_idx
+      WHERE session_id = ${sessionID} AND seq > ${after}
+      AND seq <= (SELECT seq FROM session_message WHERE id = ${lastID} AND session_id = ${sessionID})
+      AND type IN (${numberedTypes}) AND NOT ${SessionMessageUserOnly}
+      ORDER BY seq
+    `,
+    )
+    .pipe(Effect.orDie)
+  const ordinals = tail
+    ? new Map(keys.map((row, index) => [row.id, ordinal(tail.nativeNext + index, tail.imported)]))
+    : yield* resolve(db, sessionID, keys, { intervals: [{ lo: after + 1, hi: keys.at(-1)?.seq ?? after }] })
+  return { keys, ordinals }
 })
