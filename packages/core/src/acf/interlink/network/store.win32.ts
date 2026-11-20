@@ -1,0 +1,325 @@
+// ACF: CP-ocp-114 (Windows x64 NTFS custody, noninheritable exclusive handles and atomic publication).
+export * as InterlinkNetworkStoreWin32 from "./store.win32.js"
+
+import { dlopen, toBuffer } from "bun:ffi"
+import { randomUUID } from "node:crypto"
+import { isAbsolute } from "node:path"
+import { BackendError } from "./store.js"
+import type { Backend, BackendControls, BoundObject, Release } from "./store.js"
+
+const invalid = 0xffffffffffffffffn
+const readAccess = 0x80000000
+const writeAccess = 0x40000000
+const backup = 0x02000000
+const noReparse = 0x00200000
+const allAccess = 0x001f01ff
+
+export function make(controls: BackendControls = {}): Backend {
+  if (process.platform !== "win32" || process.arch !== "x64") throw new BackendError("runtime", "unsupported")
+  // Keep the libraries alive with their closures; no native symbol survives a dlclose.
+  const kernel = dlopen("kernel32.dll", {
+    GetLastError: { args: [], returns: "u32" },
+    CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "u64"], returns: "u64" },
+    CreateDirectoryW: { args: ["ptr", "ptr"], returns: "i32" },
+    CloseHandle: { args: ["u64"], returns: "i32" },
+    GetHandleInformation: { args: ["u64", "ptr"], returns: "i32" },
+    GetFinalPathNameByHandleW: { args: ["u64", "ptr", "u32", "u32"], returns: "u32" },
+    GetFileInformationByHandle: { args: ["u64", "ptr"], returns: "i32" },
+    GetVolumeInformationByHandleW: { args: ["u64", "ptr", "u32", "ptr", "ptr", "ptr", "ptr", "u32"], returns: "i32" },
+    GetFileSizeEx: { args: ["u64", "ptr"], returns: "i32" },
+    ReadFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    WriteFile: { args: ["u64", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    FlushFileBuffers: { args: ["u64"], returns: "i32" },
+    MoveFileExW: { args: ["ptr", "ptr", "u32"], returns: "i32" },
+    DeleteFileW: { args: ["ptr"], returns: "i32" },
+    LocalFree: { args: ["ptr"], returns: "ptr" },
+    lstrlenW: { args: ["ptr"], returns: "i32" },
+  })
+  const security = dlopen("advapi32.dll", {
+    OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
+    GetTokenInformation: { args: ["u64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
+    ConvertSidToStringSidW: { args: ["ptr", "ptr"], returns: "i32" },
+    ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: ["ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    GetSecurityInfo: { args: ["u64", "u32", "u32", "ptr", "ptr", "ptr", "ptr", "ptr"], returns: "u32" },
+    GetSecurityDescriptorControl: { args: ["ptr", "ptr", "ptr"], returns: "i32" },
+    GetAclInformation: { args: ["ptr", "ptr", "u32", "u32"], returns: "i32" },
+    GetAce: { args: ["ptr", "u32", "ptr"], returns: "i32" },
+  })
+  const k = kernel.symbols
+  const s = security.symbols
+  const error = (operation: string, phase: "before" | "uncertain" = "before") =>
+    new BackendError(operation, k.GetLastError(), phase)
+  const wide = (value: string) => {
+    if (!value.isWellFormed() || value.includes("\0") || !isAbsolute(value)) throw new BackendError("path", "invalid")
+    return Buffer.from(`${value}\0`, "utf16le")
+  }
+  const close = (handle: bigint) => {
+    if (k.CloseHandle(handle) === 0) throw error("close")
+  }
+  const noninherited = (handle: bigint) => {
+    const flags = new Uint32Array(1)
+    if (k.GetHandleInformation(handle, flags) === 0) throw error("handle-flags")
+    if ((flags[0] & 1) !== 0) throw new BackendError("handle-flags", "inherited")
+  }
+  const sidText = (sid: bigint): string => {
+    const output = new BigUint64Array(1)
+    if (s.ConvertSidToStringSidW(sid, output) === 0) throw error("sid")
+    try {
+      const length = k.lstrlenW(output[0])
+      if (length < 1 || length > 183) throw new BackendError("sid", "length")
+      return toBuffer(output[0], 0, length * 2).toString("utf16le")
+    } finally {
+      k.LocalFree(output[0])
+    }
+  }
+  const token = new BigUint64Array(1)
+  if (s.OpenProcessToken(invalid, 8, token) === 0) throw error("token")
+  const owner = (() => {
+    try {
+      const length = new Uint32Array(1)
+      s.GetTokenInformation(token[0], 1, null, 0, length)
+      if (length[0] < 16 || length[0] > 65536) throw new BackendError("token", "size")
+      const user = Buffer.alloc(length[0])
+      if (s.GetTokenInformation(token[0], 1, user, user.byteLength, length) === 0) throw error("token-user")
+      return sidText(user.readBigUInt64LE(0))
+    } finally {
+      close(token[0])
+    }
+  })()
+
+  const descriptor = (directory: boolean) => {
+    const output = new BigUint64Array(1)
+    const source = Buffer.from(
+      `O:${owner}D:P(A;${directory ? "OICI" : ""};FA;;;SY)(A;${directory ? "OICI" : ""};FA;;;${owner})\0`,
+      "utf16le",
+    )
+    if (s.ConvertStringSecurityDescriptorToSecurityDescriptorW(source, 1, output, null) === 0)
+      throw error("security-descriptor")
+    return output[0]
+  }
+  const attributes = (descriptor: bigint) => {
+    const value = Buffer.alloc(24)
+    value.writeUInt32LE(24, 0)
+    value.writeBigUInt64LE(descriptor, 8)
+    // bInheritHandle at16 stays zero.
+    return value
+  }
+  const info = (handle: bigint) => {
+    const result = Buffer.alloc(52)
+    if (k.GetFileInformationByHandle(handle, result) === 0) throw error("file-info")
+    if ((result.readUInt32LE(0) & 0x400) !== 0) throw new BackendError("file-info", "reparse-point")
+    return result
+  }
+  const ntfs = (handle: bigint) => {
+    const filesystem = Buffer.alloc(64)
+    if (k.GetVolumeInformationByHandleW(handle, null, 0, null, null, null, filesystem, 32) === 0)
+      throw error("volume-info")
+    if (filesystem.toString("utf16le").split("\0", 1)[0] !== "NTFS") throw new BackendError("filesystem", "unsupported")
+  }
+  const privateHandle = (handle: bigint, directory: boolean) => {
+    noninherited(handle)
+    const file = info(handle)
+    if (((file.readUInt32LE(0) & 0x10) !== 0) !== directory || (!directory && file.readUInt32LE(40) !== 1))
+      throw new BackendError("file-info", "kind-or-links")
+    const actualOwner = new BigUint64Array(1)
+    const dacl = new BigUint64Array(1)
+    const sd = new BigUint64Array(1)
+    const status = s.GetSecurityInfo(handle, 1, 5, actualOwner, null, dacl, null, sd)
+    if (status !== 0) throw new BackendError("security-readback", status)
+    try {
+      const control = new Uint16Array(1)
+      const revision = new Uint32Array(1)
+      if (s.GetSecurityDescriptorControl(sd[0], control, revision) === 0) throw error("security-control")
+      if (actualOwner[0] === 0n || dacl[0] === 0n || (control[0] & 0x1000) === 0 || sidText(actualOwner[0]) !== owner)
+        throw new BackendError("security-readback", "owner-or-protection")
+      const acl = Buffer.alloc(12)
+      if (s.GetAclInformation(dacl[0], acl, 12, 2) === 0) throw error("acl-info")
+      if (acl.readUInt32LE(0) !== 2) throw new BackendError("security-readback", "ace-count")
+      const seen = new Set<string>()
+      for (let index = 0; index < 2; index++) {
+        const pointer = new BigUint64Array(1)
+        if (s.GetAce(dacl[0], index, pointer) === 0) throw error("ace")
+        const header = toBuffer(pointer[0], 0, 8)
+        if (
+          header[0] !== 0 ||
+          header[1] !== (directory ? 3 : 0) ||
+          header.readUInt16LE(2) < 12 ||
+          header.readUInt32LE(4) !== allAccess
+        )
+          throw new BackendError("security-readback", "ace-shape")
+        seen.add(sidText(pointer[0] + 8n))
+      }
+      if (seen.size !== 2 || !seen.has(owner) || !seen.has("S-1-5-18"))
+        throw new BackendError("security-readback", "ace-principals")
+    } finally {
+      k.LocalFree(sd[0])
+    }
+  }
+  const open = (
+    path: string,
+    access: number,
+    share: number,
+    creation: number,
+    flags: number,
+    sd: bigint | null = null,
+  ) => {
+    const handle = k.CreateFileW(wide(path), access, share, sd === null ? null : attributes(sd), creation, flags, 0n)
+    if (handle === invalid || handle === 0n) throw error("open")
+    try {
+      if (share === 0 && creation === 4) controls.cut?.("lock-acquired")
+      noninherited(handle)
+      return handle
+    } catch (cause) {
+      close(handle)
+      throw cause
+    }
+  }
+
+  return {
+    close() {
+      // No directory or transient IO handles are retained. FFI libraries stay loaded for process lifetime.
+    },
+    canonical(path): BoundObject {
+      // Following aliases is deliberate for home folders; private opens below refuse reparse points.
+      const handle = open(path, 0, 7, 3, backup)
+      try {
+        const file = info(handle)
+        if ((file.readUInt32LE(0) & 0x10) === 0) throw new BackendError("binding", "not-directory")
+        ntfs(handle)
+        const name = Buffer.alloc(65536)
+        const length = k.GetFinalPathNameByHandleW(handle, name, 32768, 1)
+        if (length === 0 || length >= 32768) throw error("canonical-path")
+        return {
+          canonicalPath: name
+            .subarray(0, length * 2)
+            .toString("utf16le")
+            .replace(/\\+$/, "")
+            .toUpperCase(),
+          platformObjectIdentity: {
+            platform: "win32",
+            volume: file.readUInt32LE(28).toString(16).padStart(8, "0"),
+            fileID: `${file.readUInt32LE(44).toString(16).padStart(8, "0")}${file.readUInt32LE(48).toString(16).padStart(8, "0")}`,
+            birth: file.readBigUInt64LE(4).toString(),
+          },
+        }
+      } finally {
+        close(handle)
+      }
+    },
+    directory(path, create) {
+      if (create) {
+        const sd = descriptor(true)
+        try {
+          if (k.CreateDirectoryW(wide(path), attributes(sd)) === 0) {
+            const code = k.GetLastError()
+            if (code !== 183) throw new BackendError("mkdir", code)
+          }
+        } finally {
+          k.LocalFree(sd)
+        }
+      }
+      const handle = open(path, readAccess, 7, 3, backup | noReparse)
+      try {
+        ntfs(handle)
+        privateHandle(handle, true)
+      } finally {
+        close(handle)
+      }
+    },
+    read(path, maxBytes) {
+      controls.cut?.("before-read")
+      const handle = open(path, readAccess, 7, 3, noReparse)
+      try {
+        privateHandle(handle, false)
+        const size = new BigInt64Array(1)
+        if (k.GetFileSizeEx(handle, size) === 0) throw error("size")
+        if (size[0] < 0n || size[0] > BigInt(maxBytes)) throw new BackendError("read", "oversize")
+        const bytes = Buffer.alloc(Number(size[0]) + 1)
+        let offset = 0
+        while (offset < bytes.byteLength) {
+          const count = new Uint32Array(1)
+          if (k.ReadFile(handle, bytes.subarray(offset), bytes.byteLength - offset, count, null) === 0)
+            throw error("read")
+          if (count[0] === 0) break
+          offset += count[0]
+        }
+        if (BigInt(offset) !== size[0]) throw new BackendError("read", "changed-size")
+        controls.cut?.("after-read")
+        return bytes.subarray(0, offset)
+      } finally {
+        close(handle)
+      }
+    },
+    write(path, bytes, replace) {
+      const temp = `${path}.tmp.${randomUUID()}`
+      const tempName = wide(temp)
+      let created = false
+      try {
+        const sd = descriptor(false)
+        const handle = (() => {
+          try {
+            return open(temp, readAccess | writeAccess, 0, 1, 0x80 | noReparse, sd)
+          } finally {
+            k.LocalFree(sd)
+          }
+        })()
+        created = true
+        try {
+          privateHandle(handle, false)
+          let offset = 0
+          while (offset < bytes.byteLength) {
+            const count = new Uint32Array(1)
+            if (k.WriteFile(handle, bytes.subarray(offset), bytes.byteLength - offset, count, null) === 0)
+              throw error("write")
+            if (count[0] === 0) throw new BackendError("write", "no-progress")
+            offset += count[0]
+          }
+          if (k.FlushFileBuffers(handle) === 0) throw error("flush")
+        } finally {
+          close(handle)
+        }
+        controls.cut?.("before-replace")
+        if (k.MoveFileExW(tempName, wide(path), 8 | (replace ? 1 : 0)) === 0) {
+          const code = k.GetLastError()
+          throw new BackendError("replace", code, !replace && (code === 80 || code === 183) ? "before" : "uncertain")
+        }
+        try {
+          controls.cut?.("after-replace")
+        } catch {
+          throw new BackendError("replace", "post-publication", "uncertain")
+        }
+      } catch (cause) {
+        // Only this call's unreferenced unique temp, best effort; never retract the destination or collect orphans.
+        if (created) k.DeleteFileW(tempName)
+        throw cause
+      }
+    },
+    lock(path): Release | null {
+      const sd = descriptor(false)
+      const handle = (() => {
+        try {
+          // This is the W1-qualified nonblocking, exclusive-open primitive, not a PID/TTL lock.
+          return open(path, readAccess | writeAccess, 0, 4, noReparse, sd)
+        } catch (cause) {
+          if (cause instanceof BackendError && (cause.code === 32 || cause.code === 33)) return null
+          throw cause
+        } finally {
+          k.LocalFree(sd)
+        }
+      })()
+      if (handle === null) return null
+      try {
+        privateHandle(handle, false)
+      } catch (cause) {
+        close(handle)
+        throw cause
+      }
+      let released = false
+      return () => {
+        if (released) return
+        close(handle)
+        released = true
+      }
+    },
+  }
+}
