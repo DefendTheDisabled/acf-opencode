@@ -18,10 +18,7 @@ const it = testEffect(Layer.effect(Job.Service, Job.make).pipe(Layer.provideMerg
 const document = (value: unknown, warming = false) =>
   new Document({
     type: "document",
-    info: new Info({
-      experimental: Schema.decodeUnknownSync(ConfigExperimental.Info)({ cache_hold: value }),
-      warming,
-    }),
+    info: Schema.decodeUnknownSync(Info)({ cache_hold: value, warming }),
   })
 
 describe("cache-hold config and optional plugin call", () => {
@@ -48,7 +45,7 @@ describe("cache-hold config and optional plugin call", () => {
         expect(normalized.type).not.toBe("rejected")
         if (normalized.type === "rejected") return
         const info = Schema.decodeUnknownSync(Info)(normalized.encoded)
-        expect<unknown>(info.experimental?.cache_hold).toEqual(fixture.value)
+        expect<unknown>(info.cache_hold).toEqual(fixture.value)
         const resolved = CacheHoldSettings.resolve([new Document({ type: "document", info })])
         expect(resolved.policy.enabled).toBe(fixture.enabled)
       }),
@@ -114,7 +111,8 @@ describe("cache-hold config and optional plugin call", () => {
             type: "document",
             info: new Info({
               warming: true,
-              experimental: new ConfigExperimental.Info({ cache_hold: { enabled: true }, fast_models: [] }),
+              cache_hold: { enabled: true },
+              experimental: new ConfigExperimental.Info({ fast_models: [] }),
             }),
           }),
         ])

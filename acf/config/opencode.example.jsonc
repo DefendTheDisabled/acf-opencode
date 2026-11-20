@@ -31,48 +31,50 @@
     // { "action": "external_directory", "resource": "<path to an agent work folder>/**", "effect": "allow" },
   ],
 
-  // Retry provider outage failures with exponential backoff, nominal waits from 2 to 256 seconds. Retrying stops after
-  // eight retries in one outage, or at the next failure once 15 minutes (900000 milliseconds) of failing time have
-  // passed. It is not a wall-clock limit, and usage-limit waits that a provider plugin vouches for are not counted.
-  "retry": { "persistent": true, "give_up_after": 900000 },
+  // Persistent retry is on by default: provider outage failures are retried with exponential backoff, nominal waits
+  // from 2 to 256 seconds. Retrying stops after eight retries in one outage, or at the next failure once this much
+  // failing time has passed: 15 minutes (900000 milliseconds) here, 3 hours if unset. It is not a wall-clock limit,
+  // and usage-limit waits that a provider plugin vouches for are not counted. "persistent": false restores OpenCode's
+  // standard retry policy.
+  "retry": { "give_up_after": 900000 },
+
+  // An unanswered tool permission request expires after this many minutes.
+  "permission_timeout": 10,
+  // A top-level Reject asks for a reason, and the agent continues with it.
+  "continue_loop_on_deny": true,
+  // Top-level sessions on the same background service can message and task each other. While Interlink is on, input
+  // that reaches a session over HTTP (your terminal, a script, another program) is labelled with where it came from;
+  // add "marker": false to turn the label off.
+  "interlink": { "enabled": true },
+  // Optional:
+  // A separate folder for agents' working files.
+  // "work_dir": "<path to an agent work folder>",
+  // While an agent waits on a subagent, re-sends its last eligible request with a short ping to keep a one-hour
+  // prompt cache warm. Each hold is a real request, billed or counted against usage limits, and may miss. Holds
+  // require OpenCode's native HTTP transport with explicit cache breakpoints whose TTLs exceed the hold interval;
+  // five-minute breakpoints do not qualify at the default interval. To request a one-hour TTL on supported
+  // breakpoints, set "settings": { "cache": { "ttl": "1h" } } on the provider's entry in the top-level "providers"
+  // map. The anthropic provider on Anthropic Messages needs no separate opt-in; other providers (Claude on Vertex,
+  // Bedrock, OpenRouter, Anthropic-compatible gateways) also need their own entry inside this cache_hold block, for
+  // example "providers": { "amazon-bedrock": { "enabled": true } } next to "enabled". agents.<name>.cache_hold
+  // overrides it per agent.
+  // OpenAI requests are not held; support for caches without explicit breakpoints is planned.
+  // "cache_hold": { "enabled": true, "interval_seconds": 3000, "max_holds": 3 },
+  // When a listed model's response is blocked by the provider's content filter, retry it, then continue on the
+  // fallback model.
+  // "content_filter_fallback": {
+  //   "models": { "anthropic/<model>": "anthropic/<fallback model>" },
+  //   "repeat": 4,
+  //   "window_seconds": 600,
+  // },
 
   "experimental": {
-    // Roles with model profiles, retired-agent mapping and per-model permission rules.
-    "acf_role_profiles": true,
     // How deep subagents may nest.
     "subagent_depth": 5,
-    // An unanswered permission request expires after this many minutes.
-    "permission_timeout": 10,
-    // A top-level Reject asks for a reason, and the agent continues with it.
-    "continue_loop_on_deny": true,
-    // Top-level sessions on the same background service can message and task each other. marker: label input that
-    // reaches a session over HTTP (your terminal, a script, another program) with where it came from.
-    "interlink": { "enabled": true, "marker": true },
-    // Optional:
-    // A separate folder for agents' working files.
-    // "work_dir": "<path to an agent work folder>",
-    // While an agent waits on a subagent, re-sends its last eligible request with a short ping to keep a one-hour
-    // prompt cache warm. Each hold is a real request, billed or counted against usage limits, and may miss. Holds
-    // require OpenCode's native HTTP transport with explicit cache breakpoints whose TTLs exceed the hold interval;
-    // five-minute breakpoints do not qualify at the default interval. To request a one-hour TTL on supported
-    // breakpoints, set "settings": { "cache": { "ttl": "1h" } } on the provider's entry in the top-level "providers"
-    // map. The anthropic provider on Anthropic Messages needs no separate opt-in; other providers (Claude on Vertex,
-    // Bedrock, OpenRouter, Anthropic-compatible gateways) also need their own entry inside this cache_hold block, for
-    // example "providers": { "amazon-bedrock": { "enabled": true } } next to "enabled". agents.<name>.cache_hold
-    // overrides it per agent.
-    // OpenAI requests are not held; support for caches without explicit breakpoints is planned.
-    // "cache_hold": { "enabled": true, "interval_seconds": 3000, "max_holds": 3 },
-    // Replaces the built-in list of OpenAI model IDs eligible for per-conversation Fast requests; [] turns Fast off.
+    // Optional: replaces the built-in list of OpenAI model IDs eligible for per-conversation Fast requests; [] turns
+    // Fast off.
     // "fast_models": ["<OpenAI model id>"],
-    // When a listed model's response is blocked by the provider's content filter, retry it, then continue on the
-    // fallback model.
-    // "content_filter_fallback": {
-    //   "models": { "anthropic/<model>": "anthropic/<fallback model>" },
-    //   "repeat": 4,
-    //   "window_seconds": 600,
-    // },
   },
-
   // ACF's plugins (ICM for context management, SAMS for state, ISC for coordination) have their own repositories;
   // the acf-opencode README lists them. For an installable plugin, use the acf-opencode release named in its README.
   "plugins": [],
@@ -82,6 +84,11 @@
   // a delegating agent picks another by its alias, for example one from another model family for review. One profile
   // per agent is enough to begin: delete the lines for a provider you do not use. Aliases are yours to choose (lower
   // case, up to 32 characters).
+  //
+  // Role features turn on for the whole configuration as soon as it declares one anywhere: model-specific sections in
+  // an agent's system prompt (<acf-model ids="...">, as the hub's prompts use), per-model permission rules
+  // (model_permissions), or a superseded_by or unavailable entry for a retired agent ID. Then every agent gets role
+  // semantics, including agents that declare none. model_profiles alone gives profile selection, not role features.
   //
   // These agents may edit files, run shell commands and fetch web pages without asking. That is ACF's choice for
   // working agents, not a restriction: use "ask" for any action you want to approve.

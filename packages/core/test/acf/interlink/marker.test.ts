@@ -79,7 +79,7 @@ const marked = (interlink: Record<string, unknown>, extra: Record<string, unknow
   ...configuration,
   username: "Alex  Example",
   commands: { greet: { template: "greeting $ARGUMENTS" } },
-  experimental: { interlink },
+  interlink,
   ...extra,
 })
 
@@ -98,36 +98,40 @@ const promote = Effect.fn("MarkerTest.promote")(function* (sessionID: Session.ID
 })
 
 describe("the marker hook (2.2)", () => {
-  enabled.live("labels the terminal's input before it; the input is unchanged; the model reads both", () =>
-    withDir((dir) =>
-      Effect.gen(function* () {
-        const where = yield* location(dir, marked({ enabled: true, marker: true }))
-        const sessions = yield* Session.Service
-        const session = yield* sessions.create({ location: where })
-        const id = SessionMessage.ID.create()
-        const prompt = { sessionID: session.id, id, text: "please look", metadata: stamped(tui), resume: false }
-        yield* sessions.prompt(prompt)
-        expect(yield* notices(session.id, "please look")).toEqual([
-          {
-            text: "[From Alex Example · terminal · 08:05]",
-            stored_notice: { producer: "acf.interlink", key: `marker:${id}`, kind: "event" },
-          },
-        ])
-        // A retried admission of the same prompt is the same admission: still one label.
-        yield* sessions.prompt(prompt)
-        expect(yield* notices(session.id, "please look")).toHaveLength(1)
-        expect(yield* promote(session.id)).toBe(1)
-        const context = yield* sessions.context(session.id)
-        // Stored before the input, as a synthetic notice row the model reads as user-role text (not user-only).
-        expect(context.map((message) => [message.type, "text" in message ? message.text : undefined])).toEqual([
-          ["synthetic", "[From Alex Example · terminal · 08:05]"],
-          ["user", "please look"],
-        ])
-        expect(SessionNotice.is(context[0]!)).toBe(true)
-        expect(context[0]!.metadata?.acf).toBeUndefined()
-      }),
-    ),
-  )
+  // ACF: CP-ocp-117. An absent marker key follows `enabled`, so it labels exactly as `marker: true` does.
+  for (const interlink of [{ enabled: true, marker: true }, { enabled: true }])
+    enabled.live(
+      `labels the terminal's input before it; the input is unchanged; the model reads both (${JSON.stringify(interlink)})`,
+      () =>
+        withDir((dir) =>
+          Effect.gen(function* () {
+            const where = yield* location(dir, marked(interlink))
+            const sessions = yield* Session.Service
+            const session = yield* sessions.create({ location: where })
+            const id = SessionMessage.ID.create()
+            const prompt = { sessionID: session.id, id, text: "please look", metadata: stamped(tui), resume: false }
+            yield* sessions.prompt(prompt)
+            expect(yield* notices(session.id, "please look")).toEqual([
+              {
+                text: "[From Alex Example · terminal · 08:05]",
+                stored_notice: { producer: "acf.interlink", key: `marker:${id}`, kind: "event" },
+              },
+            ])
+            // A retried admission of the same prompt is the same admission: still one label.
+            yield* sessions.prompt(prompt)
+            expect(yield* notices(session.id, "please look")).toHaveLength(1)
+            expect(yield* promote(session.id)).toBe(1)
+            const context = yield* sessions.context(session.id)
+            // Stored before the input, as a synthetic notice row the model reads as user-role text (not user-only).
+            expect(context.map((message) => [message.type, "text" in message ? message.text : undefined])).toEqual([
+              ["synthetic", "[From Alex Example · terminal · 08:05]"],
+              ["user", "please look"],
+            ])
+            expect(SessionNotice.is(context[0]!)).toBe(true)
+            expect(context[0]!.metadata?.acf).toBeUndefined()
+          }),
+        ),
+    )
 
   enabled.live("a command's admission adds its name; a script, an unknown program and others as 2.1 says", () =>
     withDir((dir) =>
@@ -186,7 +190,6 @@ describe("the marker hook (2.2)", () => {
   )
 
   for (const variant of [
-    { name: "the marker key absent", interlink: { enabled: true } },
     { name: "the marker false", interlink: { enabled: true, marker: false } },
     { name: "Interlink off with the marker on (the block alone enables nothing)", interlink: { marker: true } },
   ])

@@ -73,7 +73,7 @@ export const Info = Schema.Struct({
   taskBudget: NonNegativeInt.pipe(optional),
   /** ACF (CP-ocp-103): Interlink tasks and messages this agent may send per turn; absent when unset. */
   interlinkPerTurn: PositiveInt.pipe(optional),
-  /** ACF (CP-ocp-116): delegation cache keep-alive for this agent; absent follows experimental.cache_hold.enabled. */
+  /** ACF (CP-ocp-116): delegation cache keep-alive for this agent; absent follows cache_hold.enabled. */
   cacheHold: Schema.Boolean.pipe(optional),
 })
   .annotate({ identifier: "Agent.Info" })

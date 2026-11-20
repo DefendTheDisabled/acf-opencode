@@ -33,7 +33,7 @@ const workConfig = (value: string) =>
   new Document({
     type: "document",
     path: AbsolutePath.make(FSUtil.resolve("/repo/opencode.json")),
-    info: decode({ experimental: { work_dir: value } }),
+    info: decode({ work_dir: value }),
   })
 const locationLayer = (workspaceID?: Workspace.ID) =>
   Layer.succeed(

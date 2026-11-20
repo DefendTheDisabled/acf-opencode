@@ -121,7 +121,10 @@ describe("ProfileAgent.resolve", () => {
 describe("ProfileAgent configuration refusal and derived state", () => {
   test("recognized dependent declarations refuse off; ordinary whitespace, escaped tags and CP-055 lists do not", () => {
     const plain = Agent.Info.default(Agent.ID.make("plain"))
-    expect(ProfileAgent.refusal(definition)?.message).toContain("requires experimental.acf_role_profiles")
+    // ACF: CP-ocp-117. Off here means no configuration declared a role feature (a plugin-made definition can still carry one).
+    expect(ProfileAgent.refusal(definition)?.message).toContain(
+      "role features are on only when the configuration declares one",
+    )
     expect(ProfileAgent.refusal({ ...plain, modelPermissions: {} })).toBeInstanceOf(ProfileAgent.ConfigurationError)
     for (const system of [undefined, "", " \t\r\n", '\\<acf-model ids="test/m">\nordinary text'])
       expect(ProfileAgent.refusal({ ...plain, system })).toBeUndefined()

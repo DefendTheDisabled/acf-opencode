@@ -32,7 +32,7 @@ import { InterlinkText } from "./text.js"
 
 // CP-ocp-103 §2.1–§2.2: Interlink's Location hooks. When the service is disabled (any entrypoint but the managed
 // venue) this plugin registers nothing at all. In the managed venue its tools and permission defaults exist exactly
-// while the Location's `experimental.interlink.enabled` is on, following native configuration reloads (LC-M01).
+// while the Location's `interlink.enabled` is on, following native configuration reloads (LC-M01).
 
 export const Input = Schema.Struct({
   kind: Schema.optionalKey(Schema.Literals(["message", "task", "return"])).annotate({

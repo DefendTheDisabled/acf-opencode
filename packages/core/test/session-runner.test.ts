@@ -5313,6 +5313,8 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario("bounds compaction network retries across a template correction", function* (s) {
+    // ACF: CP-ocp-117. Persistent retry is on by default; this scenario checks the standard allowance.
+    yield* (yield* SessionRetrySettings.Service).transform((editor) => editor.configure({ persistent: false }))
     yield* s.llm.push(TestLLM.text("Earlier answer", "history"))
     yield* s.runPrompt("Earlier question")
     s.requests.length = 0
@@ -8951,6 +8953,8 @@ describe("SessionRunnerLLM", () => {
   })
 
   scenario("stops once the retry allowance is spent", function* (s) {
+    // ACF: CP-ocp-117. Persistent retry is on by default; this scenario checks the standard allowance.
+    yield* (yield* SessionRetrySettings.Service).transform((editor) => editor.configure({ persistent: false }))
     yield* s.admit("Exhaust retries")
     const failure = providerUnavailable()
     yield* s.llm.always(Stream.fail(failure))

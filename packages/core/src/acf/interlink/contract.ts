@@ -24,7 +24,7 @@ export type DB = Database.Interface["db"]
 export const Table = InterlinkSql.InterlinkTable
 
 export interface Settings {
-  /** The enabling switch. Only the managed service path sets it, from `experimental.interlink.enabled`. */
+  /** The enabling switch. Only the managed service path sets it, from `interlink.enabled`. */
   readonly enabled: boolean
   readonly pairLimit: number
   readonly perTurn: number

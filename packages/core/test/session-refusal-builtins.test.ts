@@ -141,7 +141,7 @@ const configured = (interlink = true) => [
     type: "document",
     // CP-ocp-103: native Interlink's Location switch. Off, its builtin still initializes (it observes the switch, as
     // upstream's Schedule plugin does) but adds no tools, no permission defaults and nothing to a request.
-    info: new ConfigInfo({ experimental: { interlink: { enabled: interlink } } }),
+    info: new ConfigInfo({ interlink: { enabled: interlink } }),
   }),
 ]
 const privateGlobal = Layer.effect(

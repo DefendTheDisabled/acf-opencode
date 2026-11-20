@@ -14,7 +14,8 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Se
 export const layer = Layer.sync(Service, () => {
   const state = State.create<Settings, Editor>({
     name: "session-retry",
-    initial: () => ({ persistent: false, giveUpAfter: 10_800_000 }),
+    // CP-ocp-117: persistent retry is on by default; `retry.persistent: false` restores the standard policy.
+    initial: () => ({ persistent: true, giveUpAfter: 10_800_000 }),
     editor: (settings) => ({ configure: (update) => Object.assign(settings, update) }),
   })
   return Service.of({ get: state.get, transform: state.transform, reload: state.reload })

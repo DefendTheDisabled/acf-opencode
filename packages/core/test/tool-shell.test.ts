@@ -176,7 +176,7 @@ const workDocument = (work: string) =>
   new Document({
     type: "document",
     path: AbsolutePath.make(path.resolve("/config/opencode.json")),
-    info: Schema.decodeUnknownSync(Info)({ experimental: { work_dir: work } }),
+    info: Schema.decodeUnknownSync(Info)({ work_dir: work }),
   })
 const hotIt = testEffect(
   AppNodeBuilder.build(nodes, [
