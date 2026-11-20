@@ -188,7 +188,8 @@ describe("a remote new-session start at B (K 3.4)", () => {
           const sessionID = yield* reserve(made, dir, reserved)
           // The policy changes before the copy arrives.
           const where = yield* location(dir, { ...configuration, interlink: { enabled: false } })
-          yield* (yield* LocationServiceMap.Service).invalidate(LocationServiceMap.canonical(where))
+          const locations = yield* LocationServiceMap.Service
+          yield* locations.invalidate(LocationServiceMap.canonical(where))
           const joined = decision(yield* made.receivePart.receive(member, reserved.attempt, reserved.frozen)) as {
             type: string
             result: Record<string, unknown>
@@ -269,9 +270,8 @@ describe("a remote new-session start at B (K 3.4)", () => {
           }
           const made = yield* setup()
           yield* holder(dir, profiled)
-          yield* (yield* LocationServiceMap.Service).invalidate(
-            LocationServiceMap.canonical(yield* location(dir, profiled)),
-          )
+          const locations = yield* LocationServiceMap.Service
+          yield* locations.invalidate(LocationServiceMap.canonical(yield* location(dir, profiled)))
           const none = offer(startBody(dir, { agentID: "profiled" }), { resources: ["profiled"] })
           const required = decision(yield* made.receivePart.receive(member, none.attempt, none.frozen)) as FinalRefusal
           expect(required.type).toBe("refused")
