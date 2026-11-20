@@ -59,12 +59,11 @@ describe("CP-ocp-102 configuration schema", () => {
     ).toThrow()
   })
 
-  test("the role flag is optional and accepts only a boolean", () => {
+  // ACF: CP-ocp-117. The role switch is retired: role features follow the configuration's declarations.
+  test("the retired role flag is not part of the experimental schema", () => {
     const decode = Schema.decodeUnknownSync(ConfigExperimental.Info)
-    expect(Object.hasOwn(decode({}), "acf_role_profiles")).toBe(false)
-    expect(decode({ acf_role_profiles: false }).acf_role_profiles).toBe(false)
-    expect(decode({ acf_role_profiles: true }).acf_role_profiles).toBe(true)
-    expect(() => decode({ acf_role_profiles: "true" })).toThrow()
+    expect(Object.hasOwn(decode({ acf_role_profiles: true }), "acf_role_profiles")).toBe(false)
+    expect(Object.hasOwn(ConfigExperimental.Info.fields, "acf_role_profiles")).toBe(false)
   })
 
   test("the catalog feature signal is optional and only represents enabled", () => {

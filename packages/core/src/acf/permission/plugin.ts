@@ -155,12 +155,11 @@ export const Plugin = define({
 
 function settings(entries: ReadonlyArray<Entry>) {
   const result: { timeout?: number; continued: boolean } = { continued: false }
-  // Keep v1's per-key layering: unrelated project experimental keys must not erase a configured timeout.
+  // Keep v1's per-key layering: unrelated project keys must not erase a configured timeout. Top level since CP-ocp-117.
   for (const entry of entries) {
     if (entry.type !== "document") continue
-    const experimental = entry.info.experimental
-    if (experimental?.permission_timeout !== undefined) result.timeout = experimental.permission_timeout
-    if (experimental?.continue_loop_on_deny !== undefined) result.continued = experimental.continue_loop_on_deny
+    if (entry.info.permission_timeout !== undefined) result.timeout = entry.info.permission_timeout
+    if (entry.info.continue_loop_on_deny !== undefined) result.continued = entry.info.continue_loop_on_deny
   }
   return result
 }

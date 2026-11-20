@@ -1,7 +1,7 @@
 export * as SessionContentFilter from "./content-filter.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import type { ConfigExperimental } from "@opencode/schema/config/experimental"
+import type { ConfigAcf } from "@opencode/schema/config/acf"
 import type { SessionError } from "@opencode/schema/session-error"
 import { and, asc, eq, gte, ne, or, sql } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
@@ -22,7 +22,7 @@ type DatabaseService = Database.Interface["db"]
 
 // ── Settings ──────────────────────────────────────────────────────────────
 
-export type Setting = ConfigExperimental.ContentFilterFallback
+export type Setting = ConfigAcf.ContentFilterFallback
 export type Settings = { setting: Setting | undefined }
 export type Editor = { configure: (setting: Setting) => void }
 export interface Interface extends State.Transformable<Editor> {

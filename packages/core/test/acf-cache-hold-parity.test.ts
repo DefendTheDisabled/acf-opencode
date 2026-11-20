@@ -138,7 +138,7 @@ describe("A1/A2 parity through the runner, the real catalog and resolver, and th
       yield* config.setEntries([
         new Document({
           type: "document",
-          info: new Info({ experimental: { cache_hold: { enabled: true, interval_seconds: 3000, max_holds: 3 } } }),
+          info: new Info({ cache_hold: { enabled: true, interval_seconds: 3000, max_holds: 3 } }),
         }),
       ])
       yield* (yield* Bus.Service).publish(Event.Updated, {})

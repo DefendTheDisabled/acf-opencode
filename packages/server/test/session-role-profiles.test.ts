@@ -69,20 +69,31 @@ const fixture = Effect.fn("RoleProfileSelectorTest.fixture")(function* (config: 
   return { info, sessions, instances, locations, location, post, get, warm, exits }
 })
 const tagged = 'Common role.\n<acf-model ids="test/m">\nModel text.\n</acf-model>\n'
+// ACF: CP-ocp-117. A declared role feature turns role features on, so an incompatible generation now comes from an
+// unusable declaration (a section that names no model), not from a declaration with the old switch off.
+const broken = 'Common role.\n<acf-model ids="">\nModel text.\n</acf-model>\n'
 
-for (const flag of [false, true])
-  it.live(`cold first HTTP lookup returns the configured real agent (profiles=${flag})`, () =>
+// ACF: CP-ocp-117. Role features are on when the configuration declares one; here a retired agent ID declares it, and
+// the published agent carries the catalog signal only then.
+const declared = (roles: boolean) => ({
+  agents: {
+    held: { system: "Real role" },
+    ...(roles ? { "principal-gemini": { unavailable: "Its model is no longer available." } } : {}),
+  },
+})
+
+for (const roles of [false, true])
+  it.live(`cold first HTTP lookup returns the configured real agent (roles=${roles})`, () =>
     Effect.gen(function* () {
-      const value = yield* fixture({
-        experimental: { acf_role_profiles: flag },
-        agents: { held: { system: "Real role" } },
-      })
+      const value = yield* fixture(declared(roles))
       expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
       const first = yield* value.get("held")
-      expect({ status: first.status, body: yield* Effect.promise(() => first.json()) }).toMatchObject({
+      const body = (yield* Effect.promise(() => first.json())) as { data: { roleProfiles?: boolean } }
+      expect({ status: first.status, body }).toMatchObject({
         status: 200,
         body: { data: { id: "held", system: "Real role" } },
       })
+      expect(body.data.roleProfiles).toBe(roles ? true : undefined)
     }),
   )
 
@@ -119,13 +130,10 @@ for (const id of ["principal-gemini", "associate-gemini"])
     }),
   )
 
-for (const flag of [false, true])
-  it.effect(`warm HTTP agent lookup neither waits nor rereads or reactivates plugins (profiles=${flag})`, () =>
+for (const roles of [false, true])
+  it.effect(`warm HTTP agent lookup neither waits nor rereads or reactivates plugins (roles=${roles})`, () =>
     Effect.gen(function* () {
-      const value = yield* fixture({
-        experimental: { acf_role_profiles: flag },
-        agents: { held: { system: "Real role" } },
-      })
+      const value = yield* fixture(declared(roles))
       yield* value.warm
       const agents = yield* Agent.Service.pipe(value.instances.provide(value.info))
       const plugins = yield* Plugin.Service.pipe(value.instances.provide(value.info))
@@ -145,7 +153,9 @@ for (const flag of [false, true])
       for (const count of [1, 2]) {
         const real = yield* value.get("held")
         expect(real.status).toBe(200)
-        expect(yield* Effect.promise(() => real.json())).toMatchObject({ data: { id: "held", system: "Real role" } })
+        const body = (yield* Effect.promise(() => real.json())) as { data: { roleProfiles?: boolean } }
+        expect(body).toMatchObject({ data: { id: "held", system: "Real role" } })
+        expect(body.data.roleProfiles).toBe(roles ? true : undefined)
         expect(get.mock.calls).toHaveLength(count)
         expect(select.mock.calls).toHaveLength(0)
         expect(activate.mock.calls).toHaveLength(0)
@@ -345,9 +355,12 @@ for (const flag of [undefined, false, true])
     }),
   )
 
-it.live("a known-off live generation skips its selection guard even when its next model operation must refuse", () =>
+// ACF: CP-ocp-117. Without a role declaration a generation is known off and skips the guard. Before, a tagged prompt
+// with the old switch off was also off and incompatible; a declaration now turns role features on, so that state is gone
+// (the cold incompatible case below covers refusal at the next model operation).
+it.live("a known-off live generation skips its selection guard", () =>
   Effect.gen(function* () {
-    const value = yield* fixture({ experimental: { acf_role_profiles: false }, agents: { held: { system: tagged } } })
+    const value = yield* fixture({ agents: { held: { system: "Unconditional role" } } })
     yield* value.warm
     const agents = yield* Agent.Service.pipe(value.instances.provide(value.info))
     const guard = spyOn(agents, "resolve")
@@ -358,14 +371,8 @@ it.live("a known-off live generation skips its selection guard even when its nex
     const current = yield* value.sessions.get(value.info.id)
     expect(current.agent).toBe(Agent.ID.make("deliberate-unregistered"))
     expect(current.model).toEqual(Model.Ref.parse("test/n#high"))
-    const next = yield* value.sessions
-      .generate({ sessionID: value.info.id, prompt: "must not call a provider" })
-      .pipe(Effect.exit)
-    expect(Exit.isFailure(next)).toBe(true)
-    if (Exit.isFailure(next)) expect(Cause.squash(next.cause)).toBeInstanceOf(ProfileAgent.ConfigurationError)
   }),
 )
-
 it.live("an unrelated existing-Location boot failure passes through to native selectors, never a new 500", () =>
   Effect.gen(function* () {
     const value = yield* fixture({
@@ -414,7 +421,7 @@ it.live("an interrupt-only borrowed-context failure remains cancellation and can
 
 it.live("cold incompatible selectors stay native without boot; the next model operation validates", () =>
   Effect.gen(function* () {
-    const value = yield* fixture({ experimental: { acf_role_profiles: false }, agents: { held: { system: tagged } } })
+    const value = yield* fixture({ agents: { held: { system: broken } } })
     expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
     expect((yield* value.post("agent", { agent: "replacement" })).status).toBe(204)
     expect((yield* value.post("model", { model: Model.Ref.parse("test/n") })).status).toBe(204)

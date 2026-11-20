@@ -2,7 +2,7 @@ export * as InterlinkMarker from "./marker.js"
 
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 
-// CP-ocp-104 2.2: the user marker. Where Interlink and `experimental.interlink.marker` are on, input that reached a
+// CP-ocp-104 2.2: the user marker. Where Interlink and `interlink.marker` (which follows `enabled` unless set; CP-ocp-117) are on, input that reached a
 // session over HTTP gets one stored admission notice before it (CP-ocp-060), written by the harness at admission from
 // the origin the server stamped (2.1): the model reads who sent it, and the input itself is unchanged. Only the
 // terminal's own client is labelled with the user's name; OpenCode guarantees only that composer input is user-role.

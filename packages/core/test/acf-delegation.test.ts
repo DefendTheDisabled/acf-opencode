@@ -244,12 +244,10 @@ describe("ACF delegation governance", () => {
       it.live(`launch metadata is ${enabled ? "ON" : "absent OFF"} on the native ${branch} result branch`, () =>
         withDir((dir) =>
           Effect.gen(function* () {
+            // ACF: CP-ocp-117. Role features are on when the configuration declares one; a retired agent ID does.
             const setup = yield* project(dir, {
               ...configuration,
-              experimental: {
-                ...configuration.experimental,
-                acf_role_profiles: enabled,
-              },
+              ...(enabled ? { agents: { ...configuration.agents, retired: { unavailable: "Retired." } } } : {}),
             })
             const coordinator = yield* SubagentJob.Service
             const jobs = yield* Job.Service
@@ -300,7 +298,6 @@ describe("ACF delegation governance", () => {
         Effect.gen(function* () {
           const setup = yield* project(dir, {
             ...configuration,
-            experimental: { ...configuration.experimental, acf_role_profiles: true },
             agents: { ...configuration.agents, legacy: { superseded_by: "profiled#two" } },
           })
           const sessions = yield* Session.Service
