@@ -180,33 +180,28 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
     const captureStop = lifePart.captureStop
     const boot = lifePart.boot
     const loadedHolders = lifePart.loadedHolders
-    /** Logs and contains a failure of peer resume; an interruption passes through (C12). */
-    const isolated = (what: string) => (effect: Effect.Effect<void>) =>
-      effect.pipe(
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.failCause(cause)
-            : Effect.logError(`Interlink ${what} failed; native recovery continues`).pipe(
-                Effect.annotateLogs({ cause: Cause.pretty(cause) }),
-              ),
-        ),
-      )
     /**
-     * ACF: CP-ocp-113 (C12, the co-owner's amendment; K 2.8.2). Interlink's own `afterRecovery` runs native recovery
-     * and peer resume concurrently, each contained, so neither half's failure interrupts the other's work. Peer
-     * resume's failure is logged here; native's own exit is kept and returned once both have finished, so its caller
-     * sees exactly what it saw before (a failed native rerun still fails). Peer resume waits for K's branch
+     * ACF: CP-ocp-113 (C12, the co-owner's amendments; K 2.8.2). Interlink's own `afterRecovery` runs native recovery
+     * and peer resume concurrently, each under `Effect.exit`, so neither half's end can cut the other short: not a
+     * failure, and not an interrupt-only cause either, which peer resume can meet without being interrupted itself
+     * (joining K's branch, or a fiber inside N's opening, that a third party interrupted). Peer resume's failure is
+     * logged, whatever its cause; native's own exit is returned once both have finished, so its caller sees exactly
+     * what it saw before. The parent's own interruption still stops both. Peer resume waits for K's branch
      * (rerunning it once), then starts the worker and the link.
      */
     const afterRecovery: Interface["afterRecovery"] = (result) =>
       Effect.gen(function* () {
-        const [native] = yield* Effect.all(
+        const [native, resumed] = yield* Effect.all(
           [
             Effect.exit(lifePart.afterRecovery(result)),
-            isolated("peer resume")(Effect.andThen(lifePart.peerReady, bootPart.resume)),
+            Effect.exit(Effect.andThen(lifePart.peerReady, bootPart.resume)),
           ],
           { concurrency: 2 },
         )
+        if (Exit.isFailure(resumed))
+          yield* Effect.logError("Interlink peer resume failed; native recovery continued").pipe(
+            Effect.annotateLogs({ cause: Cause.pretty(resumed.cause) }),
+          )
         if (Exit.isFailure(native)) return yield* Effect.failCause(native.cause)
       })
     // ---- The committed-stream subscriber ----------------------------------------------------------------------

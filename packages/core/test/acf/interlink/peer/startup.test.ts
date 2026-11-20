@@ -5,7 +5,7 @@
 // discriminating pair per condition, with mutants where it is subtle (the lead's test discipline). Synthetic IDs only.
 import { expect } from "bun:test"
 import { eq } from "drizzle-orm"
-import { Deferred, Effect, Fiber } from "effect"
+import { Deferred, Effect, Exit, Fiber } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
@@ -21,7 +21,7 @@ import { Instance } from "@opencode/core/instance/service"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionStore } from "@opencode/core/session/store"
 import { testEffect } from "../../../lib/effect"
-import { nodeList, replacements } from "../harness"
+import { call, execution, location, nodeList, party, replacements, withDir } from "../harness"
 import {
   CONTEXT,
   HOST,
@@ -29,10 +29,13 @@ import {
   InterlinkPeerTables,
   OWN,
   PEER,
+  id,
   outbox,
   parts,
   peerRow,
+  receipt,
   routes,
+  rowOf,
   scope,
   session,
   valid,
@@ -263,6 +266,31 @@ routes.live(
     }),
 )
 
+routes.live(
+  "K 2.8.0 pair (the lead's prepass decision): accepted work on an unverified scope waits through native's entry until the worker's first check, then runs",
+  () =>
+    Effect.gen(function* () {
+      const holder = yield* session
+      const reads = validityDouble(() => valid)
+      const made = yield* parts("stored", { validity: reads.read })
+      yield* scope(made.base)
+      // An input B accepted in an earlier boot whose admission never began.
+      const input = "msg_fixture_unverified_input"
+      yield* peerRow(made.base, { id: input, kind: "message", recipient: holder, admitted: "pending" })
+      yield* receipt(made.base, { id: input, kind: "message", decision: "accepted", sessionID: holder })
+      yield* made.boot.classify
+      expect(made.base.peer.readiness).toBe("classified")
+      // Native's admission entry, as the stage or any wake calls it: the guard has no sample, so the input waits.
+      yield* made.rowPart.admitUnder(holder, id(input))
+      expect((yield* rowOf(made.base, input))?.admitted).toBe("pending")
+      expect(reads.calls.reads).toBe(0)
+      // The worker's first check reads N, samples the scope, and re-drives the input through the same entry.
+      yield* made.worker.pass
+      expect(reads.calls.reads).toBe(1)
+      expect((yield* rowOf(made.base, input))?.admitted).toBe("admitted")
+    }),
+)
+
 /** Classify, then peer resume, on the fake gate. */
 const resumed = (
   fact: NetworkInput["fact"],
@@ -418,6 +446,42 @@ linkedHome.live(
       yield* service.afterRecovery(result)
       expect((yield* service.peerState).readiness).toBe("linked")
     }),
+)
+
+/** N's opening joins a fiber a third party interrupted: peer resume ends with an interrupt-only cause of its own. */
+const interruptedHome = composed({
+  fact: active,
+  validity: validityDouble(() => valid).read,
+  ...gate("open").surface,
+  openDispatch: () =>
+    Effect.gen(function* () {
+      const inner = yield* Effect.never.pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Fiber.interrupt(inner)
+      return yield* Fiber.join(inner)
+    }),
+})
+
+interruptedHome.live(
+  "C12 amendment: a peer resume ending with an interrupt-only cause from a joined fiber never cuts native recovery; its wakes run and its exit is returned",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        // Native's table, so native's after-step has work: the wake of a recipient this boot admitted.
+        yield* call(a, "interlink", { kind: "message", sessionID: b.session.id, prompt: "make the table" })
+        const service = yield* AcfInterlink.Service
+        const result = yield* service.boot
+        execution.wakes.length = 0
+        const exit = yield* service
+          .afterRecovery({ complete: result.complete, wakes: new Set([...result.wakes, b.session.id]) })
+          .pipe(Effect.exit)
+        expect(Exit.isSuccess(exit)).toBe(true)
+        expect(execution.wakes.filter((id) => id === b.session.id)).toHaveLength(1)
+        expect((yield* service.peerState).readiness).toBe("classified")
+      }),
+    ),
 )
 
 failingHome.live(
