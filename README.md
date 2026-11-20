@@ -42,20 +42,20 @@ Each feature below has one of four statuses:
 - _Off unless you turn it on_: off by default and in the template.
 - _For plugins_: does nothing until a plugin uses it.
 
-| Feature                                                                               | What it fixes                                                                                       | Status                    |
-| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------- |
-| [Async subagent protocol](#async-subagent-protocol)                                   | A subagent's run stays open until its background results arrive; Stop reaches its running subagents | On in ACF's configuration |
-| [Model profiles](#model-profiles)                                                     | A caller can pick one of the target agent's named models for each task                              | On in ACF's configuration |
-| [Interlink](#interlink)                                                               | Lead agents on the same OpenCode service can give each other work                                   | On in ACF's configuration |
-| [Sessions window](#sessions-window)                                                   | One view of the session tree, with what is waiting for you                                          | On by default             |
-| [Tools wait for a finished response](#tools-wait-for-a-finished-response)             | Tools that OpenCode starts from a response wait until it has finished normally                      | On by default             |
-| [Safer undo](#safer-undo)                                                             | Undo removes only individual files and refuses to restore files across a failed snapshot            | On by default             |
-| [Permission prompts that show the request](#permission-prompts-that-show-the-request) | Generic terminal prompts show the request's details, not just the tool's name                       | On by default             |
-| [Permission requests that expire](#permission-requests-that-expire)                   | Unanswered tool permission requests can expire, so work can continue                                | On in ACF's configuration |
-| [Persistent retries](#persistent-retries)                                             | Longer retry waits give a provider outage more time to clear                                        | On in ACF's configuration |
-| [Content-filter recovery](#content-filter-recovery)                                   | After a content-filter block, OpenCode can retry, then switch to a fallback model you chose         | Off unless you turn it on |
-| [Stored notices](#stored-notices)                                                     | Storing notices removes one cause of broken preserved thinking and lost GPT cache reuse             | On by default             |
-| [Context-management API](#context-management-api)                                     | OpenCode saves and applies a context plugin's decisions for the sessions it manages                 | For plugins               |
+| Feature                                                                               | What it fixes                                                                                                                                 | Status                    |
+| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| [Async subagent protocol](#async-subagent-protocol)                                   | A subagent's waiting message no longer counts as its answer; Stop reaches its running subagents                                               | On in ACF's configuration |
+| [Model profiles](#model-profiles)                                                     | A caller can pick one of the target agent's named models for each task                                                                        | On in ACF's configuration |
+| [Interlink](#interlink)                                                               | Lead agents on the same OpenCode service can give each other work                                                                             | On in ACF's configuration |
+| [Sessions window](#sessions-window)                                                   | One view of the session tree, with what is waiting for you                                                                                    | On by default             |
+| [Tools wait for a finished response](#tools-wait-for-a-finished-response)             | OpenCode runs the tools a response asks for only after the response finishes normally                                                         | On by default             |
+| [Safer undo](#safer-undo)                                                             | Undo deletes only single files and won't restore files to a point before a failed snapshot                                                    | On by default             |
+| [Permission prompts that show the request](#permission-prompts-that-show-the-request) | Permission prompts for plugin and MCP tools show the request's details, not just the tool's name                                              | On by default             |
+| [Permission requests that expire](#permission-requests-that-expire)                   | Unanswered tool permission requests can expire, so work can continue                                                                          | On in ACF's configuration |
+| [Persistent retries](#persistent-retries)                                             | Longer retry waits give a provider outage more time to clear                                                                                  | On in ACF's configuration |
+| [Content-filter recovery](#content-filter-recovery)                                   | OpenCode can retry when the provider ends a response with a content-filter refusal, and switch to a configured fallback after repeated blocks | Off unless you turn it on |
+| [Stored notices](#stored-notices)                                                     | Notices are saved in the conversation, removing one cause of invalidated Claude reasoning and lost GPT cache reuse                            | On by default             |
+| [Context-management API](#context-management-api)                                     | OpenCode saves and applies a context plugin's decisions for the sessions it manages                                                           | For plugins               |
 
 The incidents and figures below come from ACF's own records of its work. [ACF-CHANGES.md](ACF-CHANGES.md) gives each
 with the change it prompted, and describes the main changes, their settings and how they differ from OpenCode v2.2.5.
@@ -64,25 +64,24 @@ with the change it prompted, and describes the main changes, their settings and 
 
 #### Async subagent protocol
 
-_On in ACF's configuration._ ACF's subagents often start subagents of their own in the background and keep working
-while those run; in a 14-day sample on ACF's OpenCode 1.x build, subagents made 1,792 asynchronous delegation calls.
-In stock OpenCode 2, when such a subagent ends its turn to wait, its caller receives that waiting message as its
-answer, the answer it writes once the results arrive is not returned to the caller, and Stop, the command that
-interrupts a session, leaves the background work running. With this protocol, a turn that ends while the subagent's
-background subagents have not all reported is a pause (a _yield_), not a reply: its run stays open until they report,
-and the answer it writes then is what its caller receives. Stopping a session also stops the subagents running under
-it. The subagent tool explains this rule to the agents, and a status line tells a subagent when its background work
-is all back.
+_On in ACF's configuration._ ACF's subagents often start subagents of their own in the background and keep working while
+those run; in a 14-day sample on ACF's OpenCode 1.x build, subagents made 1,792 asynchronous delegation calls. In stock
+OpenCode 2, when such a subagent ends its turn to wait, its caller receives that waiting message as its answer, the
+answer it writes once the results arrive is not returned to the caller, and Stop, the command that interrupts a session,
+leaves the background work running. With this protocol, a turn that ends while the subagent's background subagents have
+not all reported is a pause (a _yield_), not a reply: its run stays open until they report, and the answer it writes
+then is what its caller receives. Stopping a session also stops the subagents running under it. The subagent tool
+explains this rule to the agents, and a status line tells a subagent when its background work is all back.
 
 #### Model profiles
 
-_On in ACF's configuration; the template gives each agent example profiles to fill in._ For a given target agent,
-stock OpenCode has one configured default model. Its subagent tool tells the caller to override that, with a full
-provider and model identifier, only when the user explicitly asks, so a delegating agent is not meant to match the
-model to a task's cost and stakes, or to ask a different model family for a review. In this fork an agent's
-configuration can list named model profiles, for example one from Anthropic and one from OpenAI, and the caller can
-pick one of that agent's profiles by name or use its default: a smaller model for routine work, a stronger one when
-the stakes are high, or, for a review, a different family than the author's, as ACF's review practice asks.
+_On in ACF's configuration; the template gives each agent example profiles to fill in._ For a given target agent, stock
+OpenCode has one configured default model. Its subagent tool tells the caller to override that target's model only when
+the user explicitly asks, using a full provider and model identifier. So a delegating agent is not meant to choose a
+model to suit a task's cost and stakes, or to ask a different model family for a review. In this fork an agent's
+configuration can list named model profiles, for example one from Anthropic and one from OpenAI, and the caller can pick
+one of that agent's profiles by name or use its default: a smaller model for routine work, a stronger one when the
+stakes are high, or, for a review, a model from a different family than the author's.
 
 #### Interlink
 
@@ -90,60 +89,60 @@ _On in ACF's configuration._ ACF runs lead agents in several sessions at once, o
 hand each other work. Stock OpenCode's delegation reaches only a session's own subagents, so ACF's lead agents used an
 external messaging script and separate coordination tools. Those could not tell when a session was stopped, its work
 undone or OpenCode restarted, and they came with a long written procedure. Interlink lets sessions that are not
-subagents send each other tasks and messages with one tool call; a task is answered with a reply, a message is not.
-Both sessions must run on the same OpenCode background service; OpenCode 2 normally runs one for all your projects,
-and each window connects to it. OpenCode labels each message with its sender and time and records which tasks remain
-open, even across a restart. By default a message can enter a busy agent's work between its model requests, and a
-new task waits until the agent's current turn ends. Permission rules decide which agents may reach which. ACF's
-template also marks input that arrives from your terminal or a script with where it came from, so agents can tell it
-from each other's messages.
+subagents send tasks and messages with one tool call. A task asks for a separate answer sent through Interlink; a
+message doesn't require one. Both sessions must run on the same OpenCode background service; OpenCode 2 normally runs
+one for all your projects, and each window connects to it. OpenCode labels each message with its sender and time and
+records which tasks remain open, even across a restart. By default a message can enter a busy agent's work between its
+model requests, and a new task waits until the agent's current turn ends. Permission rules decide which agents may reach
+which. ACF's template also adds a short label to input that arrives from your terminal or a script, naming where it came
+from, so agents can tell it from each other's messages.
 
 #### Sessions window
 
 _On by default in the full-screen terminal interface; it replaces upstream's bottom panel._ When many agents work at
 once, you need to see what each is doing and which one is waiting for you. Stock OpenCode 2's panel lists either the
 running or the inactive subagents of a session, up to five rows high, without the session at the top. ACF's Sessions
-window shows the session tree, from the top session through its agents' tasks and subagents, ordered by recent
-activity, and marks sessions with a permission request or question waiting for you. Its other views list the
-background shell commands of the session and its subagents, and the current session's terminals. You can stop a
-running subagent or command from the window.
+window shows the session tree, from the top session through its agents' tasks and subagents, ordered by recent activity,
+and marks sessions with a permission request or question waiting for you. Its other views list the background shell
+commands of the session and its subagents, and the current session's terminals. You can stop a running subagent or
+command from the window.
 
 ### Safety
 
 #### Tools wait for a finished response
 
-_On by default._ A model's response can ask OpenCode to run tools, such as a shell command or a subagent task, and
-stock OpenCode starts them while the response is still arriving. ACF's OpenCode 1.x build did the same. In October
-2026 a provider refused one response within seconds, but OpenCode learned of it only when the subagent task the
-response had started finished, about 54 minutes later. Because that response was recorded as refused, the task's
-result was left out of later requests to the model, and when the session was told to continue, the lead agent ran the
-task again. In this fork, tools that OpenCode itself starts from a response wait until the response has finished
-normally; if it is refused, fails or is stopped, they never run and are recorded as not run. Tools that a provider
-runs or controls itself are not covered.
+_On by default._ A model's response can ask OpenCode to run tools, such as a shell command or a subagent task, and stock
+OpenCode starts them while the response is still arriving. ACF's OpenCode 1.x build did the same. In October 2026 a
+provider refused one response within seconds, but OpenCode learned of it only when the subagent task the response had
+started finished, about 54 minutes later. Because that response was recorded as refused, the task's result was left out
+of later requests to the model, and when the session was told to continue, the lead agent ran the task again. In this
+fork, tools that OpenCode itself starts from a response wait until the response has finished normally; if it is refused,
+fails or is stopped, they never run and are recorded as not run. Tools that a provider runs or controls itself are not
+covered.
 
 #### Safer undo
 
-_On by default; some undo requests that upstream would carry out are refused._ OpenCode snapshots your files as
-agents work, so that `/undo` can put them back. When undo has to remove a path the snapshot does not have, stock
-OpenCode 2 deletes it recursively, which can erase a directory and any Git repositories inside it. A failed snapshot
-could also go unnoticed: on ACF's OpenCode 1.x build in January 2026, a file named `nul`, a name Windows reserves,
-made the snapshot step fail without a warning. While it failed, that project's snapshots kept old content, and
-restoring from them put files back to versions about two weeks old. In this fork undo and redo check every selected
-path first and refuse the whole request if any path is unsafe, such as a directory, a link or a path inside another
-repository. They remove only individual files absent from the snapshot. A failed snapshot is reported in the
-conversation, and undo refuses to restore files across that gap. An undo of the messages only, where offered, does
-not restore files from the history it undoes.
+_On by default; some undo requests that upstream would carry out are refused._ OpenCode snapshots your files as agents
+work, so that `/undo` can put them back. When undo has to remove a path the snapshot does not have, stock OpenCode 2
+deletes it recursively, which can erase a directory and any Git repositories inside it. A failed snapshot could also go
+unnoticed: on ACF's OpenCode 1.x build in January 2026, a file named `nul`, a name Windows reserves, made the snapshot
+step fail without a warning. While it failed, that project's snapshots kept old content, and restoring from them put
+files back to versions about two weeks old. In this fork undo and redo check every selected path first and refuse the
+whole request if any path is unsafe, such as a directory, a link or a path inside another repository. They remove only
+individual files absent from the snapshot. A failed snapshot is reported in the conversation, and undo refuses to
+restore files across that gap. An undo of the messages only, where offered, does not restore files from the history it
+undoes.
 
 #### Permission prompts that show the request
 
-_On by default._ A plugin can send details with a permission request, such as what it will do and why; for a tool
-from an MCP server (an outside tool connected through the Model Context Protocol), OpenCode includes the tool's
-arguments. Stock OpenCode 2's generic terminal prompt for such tools shows only the tool's name: a request from ACF's
-state plugin to run database maintenance shows there as `Call tool sams_sql:maintenance`, without the reason, the
-table, the expected number of rows or the SQL. This fork's generic prompt shows the details the request supplies. In
-the full-screen terminal interface it also adds _Allow until server restart_ (until OpenCode's background service
-restarts) between _Once_ and _Always_, asks you to confirm _Always_, and adds a Saved approvals view to review and
-remove what _Always_ saved for a project; upstream's terminal interface has no such view.
+_On by default._ A plugin can send details with a permission request, such as what it will do and why; for a tool from
+an MCP server (an outside tool connected through the Model Context Protocol), OpenCode includes the tool's arguments.
+Stock OpenCode 2's generic terminal prompt for such tools shows only the tool's name: a request from ACF's state plugin
+to run database maintenance shows there as `Call tool sams_sql:maintenance`, without the reason, the table, the expected
+number of rows or the SQL. This fork's generic prompt shows the details the request supplies. In the full-screen
+terminal interface it also adds _Allow until server restart_ (until OpenCode's background service restarts) between
+_Once_ and _Always_, asks you to confirm _Always_, and adds a Saved approvals view to review and remove what _Always_
+saved for a project; upstream's terminal interface has no such view.
 
 ### Unattended work
 
@@ -151,22 +150,21 @@ remove what _Always_ saved for a project; upstream's terminal interface has no s
 
 _On in ACF's configuration, after 10 minutes._ While a tool waits for permission, its agent stops, and so does every
 agent waiting on its result. Stock OpenCode never times the request out, so if you are away the work waits until you
-return, even when no window is showing the request. In ACF's use on OpenCode 1.x, most such requests were ones the
-user did not want to grant, usually for malformed paths. In this fork an unanswered tool permission request expires
-after the set time, and the agent can continue without that access. For a request to use a folder outside the
-project, it is told which folders its rules already allow, so it can correct a mistyped path. If it needs the same
-access, it can petition for exactly that access and give its reason; a petition waits for your answer with no time
-limit.
+return, even when no window is showing the request. In ACF's use on OpenCode 1.x, most such requests were ones the user
+did not want to grant, usually for malformed paths. In this fork an unanswered tool permission request expires after the
+set time, and the agent can continue without that access. For a request to use a folder outside the project, it is told
+which folders its rules already allow, so it can correct a mistyped path. If it needs the same access, it can petition
+for exactly that access and give its reason; a petition waits for your answer with no time limit.
 
 #### Persistent retries
 
 _On in ACF's configuration._ When a request keeps failing and the provider gives no wait time, stock OpenCode waits
 about 84 seconds in all if it uses all ten of its standard retries, then ends the turn. That suits a chat someone is
-watching. In unattended work a short outage can use up those retries, and a lead agent waiting on that subagent is
-left without its result. Persistent retries wait longer rather than retrying more often: up to eight retries in an
-outage, with nominal waits doubling from 2 seconds to about 4 minutes, which is about eight and a half minutes of
-waiting if all eight run. A separate time limit (15 minutes in ACF's template) starts at the first failure and is
-checked at each later failure, so it is not an exact deadline.
+watching. In unattended work a short outage can use up those retries, and a lead agent waiting on that subagent is left
+without its result. Persistent retries wait longer rather than retrying more often: up to eight retries in an outage,
+with nominal waits doubling from 2 seconds to about 4 minutes, about eight and a half minutes of waiting if all eight
+run. A separate time limit (15 minutes in ACF's template) starts at the first retryable outage failure; OpenCode checks
+it at later failures rather than enforcing a deadline.
 
 #### Content-filter recovery
 
@@ -174,8 +172,9 @@ _Off unless you turn it on._ A provider can end a response with a content-filter
 turn, and inside delegated work the lead agent waiting on that subagent does not get its result. In this fork, once
 OpenCode records the refusal, it leaves the blocked response out of future requests. With recovery configured for a
 model, OpenCode can tell the agent and retry, and after repeated blocks it can switch to the fallback model you paired
-with it. Only a response that ends with the provider's content-filter reason takes this path; a content-policy error
-does not. The template leaves recovery off because the fallback model is yours to choose.
+with it. Only a response that ends with the provider's content-filter reason takes this path; a content-policy error,
+the provider's other way of reporting a refusal, does not. The template leaves recovery off because the fallback model
+is yours to choose.
 
 ### Model requests and context
 
@@ -183,34 +182,34 @@ does not. The template leaves recovery off because the fallback model is yours t
 
 _On by default; a model can opt back into request-only notices in its settings._ OpenCode and its plugins add short
 notices for the model: status lines, reminders and warnings. Stock OpenCode can add a notice to one request without
-saving it, and moving or omitting such a notice in later requests can interfere with two provider features. The main
-one is Anthropic's [preserved thinking][preserved-thinking]: on Claude models that use it, the conversation keeps the
-model's earlier reasoning (its thinking blocks), and when the conversation is sent again, Anthropic checks each block
-against the text that came before it when the model wrote it. Moving or removing a notice from that earlier text makes
-the check fail; depending on the model and settings, the API then rejects the request, drops the block, or gives the
-model reasoning about content that has since changed. The other is OpenAI's prompt cache, which reuses the beginning
-of a request only where it matches an earlier one: in one GPT session on ACF's OpenCode 1.x build, earlier follow-ups
-reused a 37,120-token prefix; with notices stored, the next request reused 272,128 of the preceding request's 272,255
-tokens. In this fork OpenCode stores supported notices where they occur, as messages in the conversation. With stored
-delivery, OpenCode also drops request-only text that an external plugin adds through its context hook, the plugin
-interface for changing the conversation, on an ordinary session request, and warns when it does.
+saving it, and moving or omitting such a notice in later requests can interfere with two provider features. The main one
+is Anthropic's [preserved thinking][preserved-thinking]: when a request to a Claude model that uses it sends earlier
+reasoning (thinking blocks) back, Anthropic checks each returned block against the instructions, tools and messages that
+came before it when the model wrote it. Moving or removing a notice from that earlier text makes the check fail;
+depending on the model and settings, the API then rejects the request, drops the block, or gives the model reasoning
+about content that has since changed. The other is OpenAI's prompt cache, which reuses the beginning of a request only
+where it matches an earlier one: in one GPT session on ACF's OpenCode 1.x build, earlier follow-ups reused a
+37,120-token prefix; with notices stored, the next request reused 272,128 of the preceding request's 272,255 tokens. In
+this fork OpenCode stores supported notices where they occur, as messages in the conversation. With stored delivery, if
+an external plugin adds text to the conversation of an ordinary session request for that request only, OpenCode removes
+it before sending and shows a warning.
 
 [preserved-thinking]: https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
 
 #### Context-management API
 
 _For plugins; ACF's ICM plugin (Intelligent Context Management) uses it._ Long agent sessions outgrow the model's
-context window, the amount of text it can read in one request. Stock OpenCode's answer is compaction: it summarizes
-the older part of the conversation and keeps the recent messages. With ACF's ICM plugin, the agent running the session
+context window, the amount of text it can read in one request. Stock OpenCode's answer is compaction: it summarizes the
+older part of the conversation and keeps the recent messages. With ACF's ICM plugin, the agent running the session
 decides how parts of its conversation are shown to the model, for example 200 messages as a summary or a long tool
 output as a short note; the stored conversation stays as it was. OpenCode had no built-in way to save and apply such
 decisions. ICM's first version for OpenCode 2 worked around that by repeating OpenCode's whole conversion of the
-conversation into a request on every model call, about 2.4 seconds at 20,000 messages; `/compact` brought back what
-ICM had removed from view; and undo, forking (copying a session) or a restart could lose its decisions. The API lets a
+conversation into a request on every model call, about 2.4 seconds at 20,000 messages; `/compact` brought back what ICM
+had removed from view; and undo, forking (copying a session) or a restart could lose its decisions. The API lets a
 plugin take ownership of a session's context: OpenCode saves the plugin's decisions with the session and applies them
-when it prepares each request. Native compaction stays off while a plugin manages a session. When preparing the
-session, OpenCode can hand it back to native compaction if the plugin declines it or OpenCode confirms the plugin was
-disabled or removed; a load failure alone does not hand it back.
+when it prepares each request. Native compaction stays off while a plugin manages a session. When preparing the session,
+OpenCode can hand it back to native compaction if the plugin declines it or OpenCode confirms the plugin was disabled or
+removed; a load failure alone does not hand it back.
 
 ## Part of ACF
 
