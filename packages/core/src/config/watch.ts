@@ -5,6 +5,11 @@ import { FSUtil } from "@opencode/util/fs-util"
 import type { Watcher } from "../filesystem/watcher.js"
 import type { ConfigDiscovery } from "./discovery.js"
 
+export function isGlobalLogUpdate(global: string | undefined, file: string) {
+  // ACF: Drop this stopgap when upstream #62158 (3aaac77313) reaches the base.
+  return global !== undefined && FSUtil.contains(path.join(global, "logs"), file)
+}
+
 export function plan(sources: ConfigDiscovery.Sources) {
   const directories = [
     ...(sources.system?.present ? [sources.system.path] : []),
