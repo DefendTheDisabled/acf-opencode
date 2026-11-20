@@ -291,6 +291,51 @@ export const trouble = {
   failed: (error: string) => `failed: its last turn ended with an error: "${error}"`,
 }
 
+/**
+ * ACF: CP-ocp-113 (K 3.2-3.6, 6.2, 9; slice 4). What B answers a peer's item, in K's own words: an observation or a
+ * refusal's reason and how to revisit. A refusal names who decided in its typed `decidedBy`, never in free text.
+ */
+export const peer = {
+  /** K 6.2: an input from another service, labelled with the receiver's verified view of its sender. */
+  label: (input: { kind: LabelKind; from: string; task?: string; at: number; sentAt?: number; server: string }) =>
+    `[Interlink ${input.kind} · from ${input.from}${input.task === undefined ? "" : ` · task ${input.task}`} · ${localTime(input.at)}${
+      input.sentAt === undefined || input.at - input.sentAt <= 60_000
+        ? ""
+        : ` · sent ${localTime(input.sentAt)} (${input.server}'s clock)`
+    }]`,
+  starting: "this service's links to other services are not open yet; nothing was decided",
+  stale: (context: string) => `sent under an earlier admission in ${context}; nothing was decided, retry`,
+  held: (context: string) => `the relationship in ${context} is on hold here; nothing was decided`,
+  busy: "this service's link records are busy; nothing was decided, retry",
+  loading: (project: string) => `loading project ${project}; nothing was decided yet, retry`,
+  loadsBusy: "this service is loading other projects for remote items; nothing was decided, retry",
+  stopping: "the session is being stopped by its user; nothing was decided, retry",
+  /** K 3.2 step 3: one wording for a session that does not exist and one this context may not reach. */
+  nonexistent: (sessionID: string, context: string) =>
+    `No session reachable from ${context} matches ${sessionID}: it does not exist here, or this context may not reach it.`,
+  nonexistentRevisit: "Its owner can change what is exposed.",
+  notTopLevel: (sessionID: string) =>
+    `Session ${sessionID} is a subagent session; only top-level sessions are reached.`,
+  off: (sessionID: string) => `Interlink is off in the project of session ${sessionID}.`,
+  offRevisit: "Its owner can turn Interlink on there.",
+  noAgent: (sessionID: string) => `The agent of session ${sessionID} does not resolve here.`,
+  noReturnTool: (sessionID: string) =>
+    `Session ${sessionID} cannot use Interlink, so it could not return a task; send a message instead.`,
+  profileUnknown: (sessionID: string) => `The profile of session ${sessionID} could not be verified here.`,
+  changed: "Its agent or profile changed since you were allowed to contact it.",
+  changedRevisit: "Look the session up again, then send again; your own rule decides the new resources.",
+  conflicting: (id: string) => `Item ID ${id} is already used here by different content.`,
+  conflictingRevisit: "Send it again under a new ID.",
+  otherHost: "An item from another host cannot use this host's local context.",
+  unsupported: (kind: string) => `This service's build does not accept ${kind} items from other services.`,
+  unsupportedRevisit: "Update this service's build, or send what it supports.",
+  tooLarge: "The item is over 1 MiB.",
+  notParty: (task: string) => `Task ${task} here was not sent by that session.`,
+  holderGone: (task: string) => `The session that holds task ${task} was deleted.`,
+  revisitNew: "Send a new message or task instead.",
+  defaultRevisit: "Retry later, or ask this service's owner.",
+}
+
 export const receipt = {
   accepted: (kind: string, id: string, recipient: string) =>
     `Accepted ${kind} ${id} for ${recipient}. This confirms the input was accepted, not that it was read.`,

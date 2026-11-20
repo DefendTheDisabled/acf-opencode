@@ -8,7 +8,8 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import { InterlinkBase } from "@opencode/core/acf/interlink/base"
-import { defaults, type NetworkInput } from "@opencode/core/acf/interlink/contract"
+import { defaults, type NetworkInput, type PeerSettings } from "@opencode/core/acf/interlink/contract"
+import { InterlinkPeerReceive } from "@opencode/core/acf/interlink/peer/receive"
 import { InterlinkGates } from "@opencode/core/acf/interlink/gates"
 import { InterlinkLifecycle } from "@opencode/core/acf/interlink/lifecycle"
 import type { Busy, ValidatedSnapshot, Validity } from "@opencode/core/acf/interlink/network/contract"
@@ -37,6 +38,7 @@ import { tempGlobalLayer } from "../../../fixture/global"
 import { offlineModels } from "../../../fixture/models"
 import { tmpdir } from "../../../fixture/tmpdir"
 import { testEffect } from "../../../lib/effect"
+import { nodeList, replacements } from "../harness"
 
 export const routes = testEffect(
   AppNodeBuilder.build(
@@ -53,6 +55,17 @@ export const routes = testEffect(
       LocationServiceMap.node,
     ]),
     [Global.node.replace(tempGlobalLayer), offlineModels],
+  ),
+)
+
+/**
+ * The native enabled graph (real Locations, plugins and agents; execution faked to observe wakes) with the session
+ * services K's parts read exposed at the top, for receive's tests (slice 4).
+ */
+export const located = testEffect(
+  AppNodeBuilder.build(
+    LayerNode.group([...nodeList, SessionStore.node, SessionInbox.node, Instance.node]),
+    replacements({ enabled: true }),
   ),
 )
 
@@ -101,12 +114,8 @@ export const valid: Validity = {
   ownAdmission: "admission-own-fixture",
 }
 
-/** N's codec and K's slice-4 reads, as doubles: JSON bytes, a hash of them, a fixed attestation and session facts. */
+/** N's time encoding and K's slice-4 reads, as doubles: an ISO stamp, a fixed attestation and session facts. */
 export const portDouble: InterlinkPeerItems.Port = {
-  canonical: {
-    bytes: (item) => new TextEncoder().encode(JSON.stringify(item)),
-    digest: (bytes) => `sha-fixture-${Bun.hash(bytes).toString(16)}`,
-  },
   stamp: (ms) => new Date(ms).toISOString(),
   attest: (sessionID) => Effect.succeed({ sessionID, projectID: "project-fixture", scope: "authorship" }),
   describe: (sessionID) =>
@@ -135,15 +144,21 @@ export const parts = (
   readiness: InterlinkPeerScope.Readiness,
   input: {
     validity?: NetworkInput["validity"]
+    labels?: NetworkInput["labels"]
     fact?: NetworkInput["fact"]
     cut?: (name: string) => Effect.Effect<void>
+    peer?: Partial<PeerSettings>
   } = {},
 ) =>
   Effect.gen(function* () {
     const base = yield* InterlinkBase.make(
-      { ...defaults, enabled: true },
+      { ...defaults, enabled: true, peer: { ...defaults.peer, ...input.peer } },
       {
-        network: { fact: input.fact ?? active, ...(input.validity === undefined ? {} : { validity: input.validity }) },
+        network: {
+          fact: input.fact ?? active,
+          ...(input.validity === undefined ? {} : { validity: input.validity }),
+          ...(input.labels === undefined ? {} : { labels: input.labels }),
+        },
         ...(input.cut === undefined ? {} : { test: { cut: input.cut } }),
       },
     )
@@ -155,9 +170,10 @@ export const parts = (
     const sendPart = yield* InterlinkSend.make(base, rowPart)
     const gatePart = yield* InterlinkGates.make(base, readPart)
     const life = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart)
+    const receivePart = yield* InterlinkPeerReceive.make(base, rowPart, readPart, gatePart.limits)
     base.peer.readiness = readiness
     base.peer.items = portDouble
-    return { base, rowPart, sendPart, life }
+    return { base, rowPart, readPart, sendPart, gatePart, life, receivePart }
   })
 
 /** A real top-level session, so native admission finds its recipient. */

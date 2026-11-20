@@ -58,6 +58,8 @@ export function make(limit: number) {
   /** Run numbers are never reused, even after a pair is dropped and made again. */
   const runs = { last: 0 }
   const run = () => ++runs.last
+  /** ACF: CP-ocp-113 (K 7.2). The last remote reset taken per pair and service, on that service's clock. */
+  const resets = new Map<string, number>()
 
   return {
     limit,
@@ -130,10 +132,36 @@ export function make(limit: number) {
     /** A deleted session's entries are dropped. */
     drop(sessionID: SessionID) {
       for (const id of [...pairs.keys()]) if (id.split(" ").includes(sessionID)) pairs.delete(id)
+      for (const id of [...resets.keys()]) if (id.split("|")[0].split(" ").includes(sessionID)) resets.delete(id)
       for (const id of [...latches.keys()]) if (id.split("|")[0].split(" ").includes(sessionID)) latches.delete(id)
     },
     count(a: SessionID, b: SessionID) {
       return pairs.get(key(a, b))?.count ?? 0
+    },
+    /**
+     * ACF: CP-ocp-113 (K 7.2 point 2). A counted item accepted from a remote party (`<service>/<session>`), counted
+     * once after its decision commits, never at a refusal: what it observes limits only the local holder's replies.
+     */
+    observe(local: SessionID, remote: SessionID, exchange: Exchange) {
+      const id = key(local, remote)
+      const pair = pairs.get(id) ?? { count: 0, since: exchange.at, recent: [], asking: false, generation: run() }
+      pairs.set(id, pair)
+      pair.count += 1
+      pair.recent = [...pair.recent, exchange].slice(-RECENT)
+    },
+    /**
+     * ACF: CP-ocp-113 (K 7.2 point 4). A remote user's reset carried as `pairReset`, applied first and only when
+     * later, on the sender's clock, than the last one taken from that service for the pair. A new run, so a refund
+     * goes only to the run that took the slot (SH-03); a pending ask stays its user's.
+     */
+    resetPair(local: SessionID, remote: SessionID, service: string, at: number) {
+      const id = key(local, remote)
+      const last = resets.get(`${id}|${service}`)
+      if (last !== undefined && at <= last) return false
+      resets.set(`${id}|${service}`, at)
+      const pair = pairs.get(id)
+      if (pair !== undefined) pairs.set(id, { count: 0, since: at, recent: [], asking: pair.asking, generation: run() })
+      return true
     },
   }
 }

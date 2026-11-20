@@ -97,6 +97,8 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
   branch: undefined as Fiber.Fiber<void> | undefined,
   /** N's validity read, when N supplies one (contract.ts `NetworkInput`). */
   validity: input?.network?.validity,
+  /** N's label snapshot (revision 8.2), when N supplies one (contract.ts `NetworkInput`). */
+  labels: input?.network?.labels,
   /**
    * Per scope (`scopeKey`), its last successful validity read: the lifetime it was of and when, on the monotonic
    * clock (K 2.8.0, V6-M1). A scope with no entry is unverified this boot. The prepass, the reread, the minute

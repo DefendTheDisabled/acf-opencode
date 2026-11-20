@@ -1,6 +1,6 @@
-// ACF: CP-ocp-113 slice 2 (K 2.3, 3.2, 5.2; CP-ocp-113 3.2): K's items. K-T-CAUSES (with `inputUnread`), K-T-1MIB at
-// the freeze, `createdAt`, the origin decision, and K-T-CORPUS's content leg over N-01's corpus. The decode leg and
-// the digest vectors wait for N-01's codec, canonical form and hash; a test stand-in plays them here, never shipped.
+// ACF: CP-ocp-113 slices 2 and 4 (K 2.3, 3.2, 5.2; CP-ocp-113 3.2): K's items. K-T-CAUSES (with `inputUnread`),
+// K-T-1MIB at the freeze and N's check of a received item through N-01's codec, `createdAt`, the origin decision, and
+// K-T-CORPUS's content leg over N-01's corpus.
 import { describe, expect, test } from "bun:test"
 import { sql } from "drizzle-orm"
 import { Effect, Layer } from "effect"
@@ -13,6 +13,7 @@ import type {
   ReturnPayload,
   SessionAttestation,
 } from "@opencode/core/acf/interlink/network/contract"
+import { InterlinkNetworkCodec } from "@opencode/core/acf/interlink/network/codec"
 import { InterlinkPeerItems } from "@opencode/core/acf/interlink/peer/items"
 import { InterlinkPeerScope } from "@opencode/core/acf/interlink/peer/scope"
 import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
@@ -22,11 +23,6 @@ import { testEffect } from "../../../lib/effect"
 import { fixtureBodies, fixtures } from "../network/contract.fixtures"
 
 const stamp: InterlinkPeerItems.Stamp = (ms) => `stamp:${ms}`
-/** A test stand-in for N's canonical form and hash: sizes and digests here are not N's. */
-const canonical: InterlinkPeerItems.Canonical = {
-  bytes: (item) => new TextEncoder().encode(JSON.stringify(item)),
-  digest: (bytes) => `digest:${bytes.byteLength}`,
-}
 
 const envelope: InterlinkPeerItems.Envelope = {
   id: fixtures.fT,
@@ -90,19 +86,33 @@ describe("building items (K 2.3)", () => {
     ).toMatchObject({ pairReset: fixtures.fAt })
   })
 
-  test("K-T-1MIB: an item over the bound is not frozen; one just under it is, with N's digest", () => {
-    const sized = (text: string) =>
-      InterlinkPeerItems.build(envelope, attestation, { kind: "task", payload: { text, delivery: "queue" } })
-    const overhead = canonical.bytes(sized("")).byteLength
-    const under = InterlinkPeerItems.freeze(sized("x".repeat(InterlinkPeerItems.ITEM_LIMIT - overhead)), canonical)
-    const over = InterlinkPeerItems.freeze(sized("x".repeat(InterlinkPeerItems.ITEM_LIMIT - overhead + 1)), canonical)
+  // The bound is on the canonical **full** frozen item (N-01's `freezeItem`), never on the Item's bytes alone.
+  const sized = (text: string) =>
+    InterlinkPeerItems.build(envelope, attestation, { kind: "task", payload: { text, delivery: "queue" } })
+  const overhead = new TextEncoder().encode(
+    InterlinkNetworkCodec.canonical({ item: sized(""), digest: "x".repeat(52) }),
+  ).byteLength
+  const limit = InterlinkPeerItems.ITEM_LIMIT
+
+  test("K-T-1MIB: a frozen item just over the bound is not frozen; one at it is, with N's digest", () => {
+    const at = sized("x".repeat(limit - overhead))
+    const under = InterlinkPeerItems.freeze(at)
     expect(under.type).toBe("frozen")
-    if (under.type === "frozen") expect(under.frozen.digest).toBe(`digest:${InterlinkPeerItems.ITEM_LIMIT}`)
-    expect(over).toEqual({
-      type: "too-large",
-      size: InterlinkPeerItems.ITEM_LIMIT + 1,
-      limit: InterlinkPeerItems.ITEM_LIMIT,
-    })
+    if (under.type === "frozen") expect(under.frozen.digest).toBe(InterlinkNetworkCodec.itemDigest(at))
+    // The Item alone is within the bound here; only the full frozen item is over it.
+    const item = sized("x".repeat(limit - overhead + 1))
+    expect(new TextEncoder().encode(InterlinkNetworkCodec.canonical(item)).byteLength).toBeLessThan(limit)
+    expect(InterlinkPeerItems.freeze(item)).toEqual({ type: "too-large", limit })
+  })
+
+  test("verify: N's check of a received frozen item, a tampered digest and the full-item bound", () => {
+    const frozen = InterlinkNetworkCodec.freezeItem(sized("hello"))
+    expect(InterlinkPeerItems.verify(frozen)).toBe("ok")
+    expect(InterlinkPeerItems.verify({ ...frozen, digest: InterlinkNetworkCodec.itemDigest(sized("other")) })).toBe(
+      "malformed",
+    )
+    const item = sized("x".repeat(limit - overhead + 1))
+    expect(InterlinkPeerItems.verify({ item, digest: InterlinkNetworkCodec.itemDigest(item) })).toBe("too-large")
   })
 })
 

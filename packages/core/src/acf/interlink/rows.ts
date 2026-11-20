@@ -323,6 +323,50 @@ export const make = (base: InterlinkBase.Part) =>
       }
     }
 
+    /**
+     * ACF: CP-ocp-113 (K 6.1-6.2; CP-ocp-113 4 item 12): a remote input's payload. K writes the whole origin: channel
+     * `interlink-peer` with `attested` (its service, host and context from N's authenticated connection, its session
+     * and identity as the sender reported them, the label written once from this service's verified view), never
+     * `sender`. A peer item carries no metadata of its own, so nothing a member sends can name a sender, a relation or
+     * a passive-notice marker: K 3.2's strict strip holds by construction.
+     */
+    const peerPayload = (input: {
+      readonly kind: "task" | "return" | "message"
+      readonly attested: AcfOrigin.Attested
+      readonly task?: ID
+      readonly prompt: string
+      readonly delivery: SessionInbox.Delivery
+      readonly at: number
+      /** The sender's own sending time, epoch milliseconds, when it parses. */
+      readonly sentAt?: number
+      /** The sending server's label, for the "sent … (its clock)" note. */
+      readonly server: string
+    }): InterlinkSql.Payload => {
+      const relation = { kind: input.kind, ...(input.task === undefined ? {} : { task: input.task }) }
+      const label = InterlinkText.peer.label({
+        kind: input.kind,
+        from: input.attested.label,
+        task: input.task,
+        at: input.at,
+        sentAt: input.sentAt,
+        server: input.server,
+      })
+      return {
+        type: "synthetic",
+        text: `${label}\n${input.prompt}`,
+        description: `Interlink: ${input.kind} ${input.attested.label}`,
+        metadata: metadata({
+          kind: "agent",
+          channel: AcfOrigin.channels.peer,
+          at: input.at,
+          relation,
+          attested: input.attested,
+        }),
+        delivery: input.delivery,
+        wake: true,
+      }
+    }
+
     const insert = (values: typeof Table.$inferInsert) =>
       db.insert(Table).values(values).onConflictDoNothing().run().pipe(Effect.orDie)
 
@@ -609,6 +653,7 @@ export const make = (base: InterlinkBase.Part) =>
       origin,
       metadata,
       inputPayload,
+      peerPayload,
       insert,
       inserted,
       timeline,

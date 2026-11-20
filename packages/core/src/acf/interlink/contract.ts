@@ -20,10 +20,12 @@ import type {
   Busy,
   ContextID,
   EnrollmentFact,
+  HostID,
   PeerSetupFailure,
   ServiceID,
   ValidatedSnapshot,
 } from "./network/contract.js"
+import type { LabelSnapshot } from "./network/format.js"
 import type { Readiness } from "./peer/scope.js"
 
 export type ID = SessionMessage.ID
@@ -150,6 +152,12 @@ export interface NetworkInput {
    * `peerTx` calls it (K 2.8.7). Absent, no fresh preparation of a peer row is authorized: it waits (slice 3).
    */
   readonly validity?: (service: ServiceID, context: ContextID) => Effect.Effect<ValidatedSnapshot | Busy>
+  /**
+   * N's `labelSnapshot(hostID, serviceID, contextID)` (N 16.2 revision 8.2, local, never on the wire): the device and
+   * server labels of N's verified view, read with no async wait. B writes the attested label once, at admission, and
+   * never repaints it (K 6.2). Absent, the label shows N's own unknown-device/unknown-server form.
+   */
+  readonly labels?: (hostID: HostID, serviceID: ServiceID, contextID: ContextID) => LabelSnapshot
 }
 
 /** ACF: CP-ocp-113 (2.8.0, 2.11). K's state in memory, for the own view and `peers`; nothing about it is stored. */

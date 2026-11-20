@@ -4,10 +4,10 @@ import { and, eq } from "drizzle-orm"
 import { Effect } from "effect"
 import type { Database } from "../../../database/database.js"
 import { InterlinkSql } from "../tables.js"
+import { InterlinkNetworkCodec } from "../network/codec.js"
 import type {
   ClosedCause,
   FrozenItem,
-  Hash,
   InputFacts,
   InputKind,
   InputResult,
@@ -22,37 +22,33 @@ import type {
 } from "../network/contract.js"
 import { RELATIONSHIP_ENDED, WITHDRAWN_BY_USER } from "./scope.js"
 
-// ACF: CP-ocp-113 (K 2.3, 3.2, 5.2; CP-ocp-113 3.2; slice 2). The kernel's side of N's item bodies: building each
-// session item from K's facts, the values K computes from native rows (typed causes, `createdAt`, `inputUnread`, the
-// origin decision), K's content rules, and the frozen item. N owns framing, scalar encodings, the canonical form and
-// the digest: until N-01's codec exists they arrive as functions (`Stamp`, `Canonical`), never re-implemented here.
+// ACF: CP-ocp-113 (K 2.3, 3.2, 5.2; CP-ocp-113 3.2; slices 2, 4). The kernel's side of N's item bodies: building
+// each session item from K's facts, the values K computes from native rows (typed causes, `createdAt`,
+// `inputUnread`, the origin decision), K's content rules, and the frozen item. N owns framing, scalar encodings, the
+// canonical form and the digest: freezing and its check are N-01's codec (`freezeItem`, `verifyFrozen`), never
+// re-implemented here; the time encoding arrives as a function (`Stamp`) until N-02 exports its own.
 
 type DB = Database.Interface["db"]
 
-/** N's scalar encoding of a time, from epoch milliseconds. */
+/**
+ * N's scalar encoding of a time, from epoch milliseconds.
+ * TODO(CP-ocp-113, N-02): N-02 adds a pure, checked `Stamp`; until then the caller sets it (`Port.stamp`).
+ */
 export type Stamp = (ms: number) => Timestamp
 
-/** N's canonical form of an item and its digest. */
-export interface Canonical {
-  readonly bytes: (item: Item) => Uint8Array
-  readonly digest: (bytes: Uint8Array) => Hash
-}
-
 /**
- * What an item K writes at B needs beyond its row (slice 3): N's codec (`canonical`, `stamp`; N-01) and two of K's
- * own reads that slice 4 builds, the holder session's first-hand attestation (K 6.1) and a session's facts for a
- * stored result (K 3.2 step 10). Until all four are set, K's writers leave each duty in place (it is derived from
- * durable facts, K 2.8.3): nothing is fabricated and nothing is lost.
+ * What an item K writes needs beyond its row: N's time encoding (`stamp`) and two of K's own reads, the holder
+ * session's first-hand attestation (K 6.1) and a session's facts for a stored result (K 3.2 step 10). Until it is set,
+ * K's writers leave each duty in place (it is derived from durable facts, K 2.8.3): nothing is fabricated or lost.
  */
 export interface Port {
-  readonly canonical: Canonical
   readonly stamp: Stamp
   readonly attest: (sessionID: SessionID) => Effect.Effect<SessionAttestation>
   readonly describe: (sessionID: SessionID) => Effect.Effect<InputFacts>
 }
 
 /** The frozen item's canonical size bound, checked before any native effect or outbox write (CP-ocp-113 3.2). */
-export const ITEM_LIMIT = 1024 * 1024
+export const ITEM_LIMIT = InterlinkNetworkCodec.MAX_ITEM_BYTES
 
 // ---- Building items (K 2.3: frozen at creation; no `reset` kind, `pairReset` is an envelope field) -----------------
 
@@ -90,19 +86,39 @@ export const build = (
     ...body,
   }) as Item
 
-export type Frozen = { readonly type: "frozen"; readonly frozen: FrozenItem; readonly size: number }
-export type TooLarge = { readonly type: "too-large"; readonly size: number; readonly limit: number }
+export type Frozen = { readonly type: "frozen"; readonly frozen: FrozenItem }
+export type TooLarge = { readonly type: "too-large"; readonly limit: number }
+
+const sizeError = (error: unknown) => error instanceof InterlinkNetworkCodec.CodecError && error.code === "size"
 
 /**
- * Freezes an item: its canonical size within the bound, then its digest. Over the bound nothing is frozen.
- *
- * TODO(CP-ocp-113, N-01): this measures the Item's bytes alone. N will expose a checked helper for the frozen
- * item's total size and digest; the check stays K's, made through that helper, which replaces this body.
+ * Freezes an item through N's codec: its digest, then the bound on the canonical **full** frozen item (N-01's
+ * `freezeItem`), never on the Item's bytes alone. Over the bound nothing is frozen; any other codec error is a defect
+ * in what K built.
  */
-export const freeze = (item: Item, canonical: Canonical): Frozen | TooLarge => {
-  const bytes = canonical.bytes(item)
-  if (bytes.byteLength > ITEM_LIMIT) return { type: "too-large", size: bytes.byteLength, limit: ITEM_LIMIT }
-  return { type: "frozen", frozen: { item, digest: canonical.digest(bytes) }, size: bytes.byteLength }
+export const freeze = (item: Item): Frozen | TooLarge => {
+  try {
+    return { type: "frozen", frozen: InterlinkNetworkCodec.freezeItem(item) }
+  } catch (error) {
+    if (sizeError(error)) return { type: "too-large", limit: ITEM_LIMIT }
+    throw error
+  }
+}
+
+/**
+ * Checks a received frozen item through N's codec (`verifyFrozen`): its digest, and the full canonical frozen item
+ * within the bound. Called after replay and reservation precedence and before any new effect or outbox write; it
+ * decides nothing about content, permission, party or receipt state, which stay K's.
+ */
+export const verify = (frozen: FrozenItem): "ok" | "too-large" | "malformed" => {
+  try {
+    InterlinkNetworkCodec.verifyFrozen(frozen)
+    return "ok"
+  } catch (error) {
+    if (sizeError(error)) return "too-large"
+    if (error instanceof InterlinkNetworkCodec.CodecError) return "malformed"
+    throw error
+  }
 }
 
 // ---- What K computes from native rows (CP-ocp-113 3.2) ---------------------------------------------------------

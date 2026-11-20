@@ -100,7 +100,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         attestation,
         body,
       )
-      const frozen = InterlinkPeerItems.freeze(item, port.canonical)
+      const frozen = InterlinkPeerItems.freeze(item)
       if (frozen.type !== "frozen") return undefined
       return { id, frozen, expires } satisfies Built
     })
