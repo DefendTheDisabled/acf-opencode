@@ -424,6 +424,16 @@ export type OwnHomeIdentity = {
   admission: AdmissionID
   profile: "local-1a-v1" | "network-1b-v1"
 }
+// ACF: CP-ocp-114 (revision-8.1 local facade; revision-8 wire bodies are unchanged).
+export type AuthenticatedMember = {
+  readonly hostID: HostID
+  readonly serviceID: ServiceID
+  readonly profile: OwnHomeIdentity["profile"]
+  readonly contextID: ContextID
+  readonly admission: AdmissionID
+  readonly ownAdmission: AdmissionID
+  readonly viewRevision: Revision
+}
 export type PeerSetupCause =
   | "reference"
   | "home-mismatch"
