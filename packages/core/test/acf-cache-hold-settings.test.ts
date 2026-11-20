@@ -922,6 +922,10 @@ describe("partial miss (CP-ocp-116 amendment A1)", () => {
       if (!fresh) return yield* Effect.die("missing attempt")
       fresh.observe(observation({ resolved: model() }))
       expect(yield* fresh.accept(true, measured)).toBe(true)
+      // Released without a wait: that line too leaves the absent wait out.
+      yield* service.endTurn(Session.ID.make("ses_after_partial"))
+      const idle = (yield* events("disarmed")).find((line) => line.fields.session === "ses_after_partial")
+      expect(Object.keys(idle?.fields ?? {}).sort()).toEqual(["event", "provider", "reason", "session"])
       // The other session keeps holding; the released one sends nothing more.
       const before = remote.sent.length
       yield* TestClock.adjust("50 minutes")
