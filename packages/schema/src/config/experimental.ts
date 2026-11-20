@@ -98,6 +98,7 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
   subagent_depth: NonNegativeInt.pipe(optional).annotate({
     description: "Maximum subagent nesting depth. Defaults to 1.",
   }),
+  // ACF: CP-ocp-117. `subagent_attached_return` was removed here: the async subagent protocol is always on.
   interlink: Interlink.pipe(optional).annotate({
     description:
       "Native Interlink between top-level sessions: { enabled, pair_limit, per_turn, marker }. Off unless enabled is true.",

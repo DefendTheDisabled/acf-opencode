@@ -208,7 +208,8 @@ it.live("confirmation a failed watcher setup keeps the completion route", () => 
   ;(w.rt.bus as any).subscribe = (def: any, ...rest: any[]) => {
     if (!armed || fired || def !== SessionEvent.InboxDelivered) return (subscribe as any)(def, ...rest)
     fired = true
-    return Stream.die(new Error("injected subscription failure in watcher setup"))
+    // Thrown at the call itself, so the failure lands in the watcher's setup effect, not in the forked stream.
+    throw new Error("injected subscription failure in watcher setup")
   }
   yield* Effect.addFinalizer(() => Effect.sync(() => { (w.rt.bus as any).subscribe = subscribe; (w.rt.jobs as any).ready = ready }))
   const exit = yield* w.rt.subagents.launch({ recovery: recoveryOf(w.root.id, child.id), background: true,

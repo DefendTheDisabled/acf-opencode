@@ -1440,7 +1440,7 @@ describe("Config", () => {
     expect(migrateV1({ experimental: { subagent_depth: 2 } }).experimental?.subagent_depth).toBe(2)
   })
 
-  // CP-ocp-117: the async subagent protocol is always on. Its old switch, either value, is dropped with one warning
+  // ACF: CP-ocp-117. The async subagent protocol is always on. Its old switch, either value, is dropped with one warning
   // diagnostic and the rest of the configuration still loads.
   test("drops the retired attached-return switch with a warning", () => {
     for (const value of [true, false]) {

@@ -491,7 +491,7 @@ const kernel = Layer.unwrap(
         }),
       }),
     ]
-    // CP-ocp-117: attached return is always on, so the configuration no longer carries a switch; `attachedEnabled`
+    // ACF: CP-ocp-117. Attached return is always on, so the configuration no longer carries a switch; `attachedEnabled`
     // only selects the fake run below.
     const config = Layer.effect(Config.Service, Config.Service.pipe(Effect.provide(Config.testLayer(documents))))
     // Keep native Job behavior for the upstream background/idle scenarios; only attached-return controls fake a run.

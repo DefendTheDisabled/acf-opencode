@@ -45,7 +45,7 @@ Each feature below has one of four statuses:
 
 | Feature | What it does | Status |
 | --- | --- | --- |
-| [Async subagent protocol](#async-subagent-protocol) | A subagent that waits on its own background subagents yields instead of returning its waiting message as its answer; Stop reaches them too | On by default |
+| [Async subagent protocol](#async-subagent-protocol) | A subagent that waits on its own background subagents yields instead of returning its waiting message as its answer; Stop reaches them too | On by default (no switch) |
 | [Model profiles](#model-profiles) | A caller can pick one of the target agent's named models for each task | On in ACF's configuration |
 | [Interlink](#interlink) | Lead agents on the same OpenCode service can give each other work | On in ACF's configuration |
 | [Sessions window](#sessions-window) | One view of the session tree, with what is waiting for you | On by default |
@@ -66,18 +66,19 @@ with the change it prompted.
 
 #### Async subagent protocol
 
-_On by default._ ACF's subagents often start subagents of their own in the background and keep working while those
-run; in a 14-day sample on ACF's OpenCode 1.x build, subagents made 1,792 asynchronous delegation calls. In OpenCode
-v2.2.5, which this fork is based on, when such a subagent ends its turn to wait for its background subagents, its
-caller receives that waiting message as the subagent's answer, and the answer the subagent writes once their results
+_Always on; there is no switch._ ACF's subagents often start subagents of their own in the background and keep working
+while those run; in a 14-day sample on ACF's OpenCode 1.x build, subagents made 1,792 asynchronous delegation calls. In
+OpenCode v2.2.5, which this fork is based on, when such a subagent ends its turn to wait for its background subagents,
+its caller receives that waiting message as the subagent's answer, and the answer the subagent writes once their results
 arrive is not forwarded (upstream issue [#48826](https://github.com/anomalyco/opencode/issues/48826)). Upstream fixed
-the lost answer in v2.3.0 with a different design: a subagent reports to its caller each time it goes idle, and an
+that lost answer in v2.3.0 with a different design: a subagent reports to its caller each time it goes idle, and an
 interim report is labelled as still running. With ACF's protocol, a turn that ends while the subagent's background
 subagents still owe results is a _yield_, not a reply: the call does not complete, the run stays open while those
-results are owed, and the answer the subagent writes after they arrive is the one returned. Upstream's Stop, its
-interrupt command, leaves background subagents running by design; in this fork, stopping a session also stops the
-subagents running under it. The subagent tool explains this rule to the agents, and a status line tells a subagent when
-no attached work remains. A background shell command that a subagent starts with `attach: true` holds it the same way.
+results are owed, and the answer the subagent writes after they arrive is the one returned. Stop is a separate
+difference: upstream's interrupt stops only the session it is given and, by design, leaves its background subagents
+running; in this fork, stopping a session also stops the subagents running under it. The subagent tool explains the
+yield rule to the agents, and a status line tells a subagent when every async subagent of its current run has reported.
+A background shell command that a subagent starts with `attach: true` holds it the same way.
 
 #### Model profiles
 
