@@ -891,7 +891,12 @@ describe("CP-ocp-097 pushed row labels", () => {
       let gap: SessionMessage.ID | undefined
       if (item === "context") {
         const original = yield* s.bus.publish(SessionEvent.Synthetic, { sessionID, text: "Original context" })
-        const enrolled = yield* owners.enroll({ sessionID, agent: selection.agent.id, model: serving.served.ref })
+        const enrolled = yield* owners.enroll({
+          sessionID,
+          parentID: selection.session.parentID,
+          agent: selection.agent.id,
+          model: serving.served.ref,
+        })
         expect(enrolled?.owner).toBe("icm")
         const commit = yield* ContextCommit.make(() => Effect.void)
         expect(
@@ -1002,8 +1007,8 @@ describe("CP-ocp-097 pushed row labels", () => {
       expect(s.requests).toHaveLength(2)
       for (const [index, { message }] of notices.entries()) {
         const id = SessionMessage.ID.make(message.id)
-        expect(textParts(s.requests[1]!, id)).toEqual([message.text, labels[index]])
-        expect(textParts(s.requests[0]!, id)).toEqual([message.text, labels[index]])
+        expect(textParts(s.requests[1]!, id)).toEqual([message.text, labels[index]!])
+        expect(textParts(s.requests[0]!, id)).toEqual([message.text, labels[index]!])
       }
     })
 
