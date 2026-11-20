@@ -4,6 +4,7 @@ export * as InterlinkText from "./text.js"
 // configuration-specific tool or role. Reviewed under CP-ocp-105 D1 (v0.10.22).
 
 import type { CancelInputFate, CancelResult, FinalDecision } from "./network/contract.js"
+import type { InterlinkPeerScope } from "./peer/scope.js"
 
 export const name = "interlink"
 export const statusName = "session_status"
@@ -166,6 +167,27 @@ export const refusal = {
       "too-large": `Your message about task ${task} is too large to send to another service. Nothing was sent; shorten it and send it again.`,
       "no-port": `This service is not joined to other services now, so your message about task ${task} was not recorded. Nothing was sent.`,
     })[why],
+  /**
+   * ACF: CP-ocp-113 (the co-owner's C1 amendment): a tool call on a task from another service, while K cannot act on
+   * cross-service work, refused with K's state; it never takes a native path.
+   */
+  peerUnready: (task: string, state: InterlinkPeerScope.Unready) => {
+    switch (state.type) {
+      case "starting":
+        return `Task ${task} came from another service, and this service's links to other services are still starting (since ${localTime(state.since)}). Nothing was sent. Try again shortly.`
+      case "failed":
+        return `Task ${task} came from another service, and this service's links to other services did not start: ${state.cause}. Nothing was sent. Restarting this service tries again.`
+      case "links-off":
+        return `Task ${task} came from another service, and this service's links to other services are off since ${localTime(state.since)}: ${state.cause}. Nothing was sent.`
+      case "not-joined":
+        return `Task ${task} came from another service, but this service is not joined to other services now. Nothing was sent.`
+    }
+  },
+  /** ACF: CP-ocp-113 (the co-owner's C1 SHOULD): a task native does not know, while K's own records cannot be read. */
+  unknownYet: (task: string, state: InterlinkPeerScope.Unready) =>
+    state.type === "failed"
+      ? `Task ${task} is not known here, and this service's links to other services did not start (${state.cause}), so a task sent to another service cannot be read. Nothing was sent. Restarting this service tries again.`
+      : `Task ${task} is not known here yet: this service's links to other services are still starting${state.type === "starting" ? ` (since ${localTime(state.since)})` : ""}, and it may be a task sent to another service. Nothing was sent. Try again shortly.`,
   off: (sessionID: string) =>
     `Interlink is turned off in the project of ${sessionID}, so it cannot receive Interlink tasks or messages.`,
   projectOff: (project: string) => `Interlink is turned off in project ${project}, so no session can be started there.`,

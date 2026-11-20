@@ -699,10 +699,14 @@ export const make = (
               Effect.catchCause((cause) =>
                 Cause.hasInterruptsOnly(cause)
                   ? Effect.failCause(cause)
-                  : Effect.logError("Interlink peer detection failed; links stay off this boot").pipe(
-                      Effect.annotateLogs({ cause: Cause.pretty(cause) }),
-                      Effect.as(false),
-                    ),
+                  : Effect.gen(function* () {
+                      // K's tables may exist, unread: a tool call meeting its work says so (the C1 amendment).
+                      peer.failed = { step: "detection", cause: Cause.pretty(cause), since: yield* now }
+                      yield* Effect.logError("Interlink peer detection failed; links stay off this boot").pipe(
+                        Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                      )
+                      return false
+                    }),
               ),
             )
           : false

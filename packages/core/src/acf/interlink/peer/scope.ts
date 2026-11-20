@@ -55,8 +55,32 @@ export const advance = (peer: Peer, to: Readiness) =>
     if (!transitions[peer.readiness].includes(to))
       return Effect.die(new Transition(`Interlink peer readiness cannot move from ${peer.readiness} to ${to}`))
     peer.readiness = to
+    peer.since = Date.now()
     return Effect.void
   })
+
+/**
+ * Why K cannot act on cross-service work now, for a tool call that meets it while K is below `stored`: K's state, in
+ * the words a refusal names (the co-owner's C1 amendment). Undefined from `stored` on.
+ * - `starting`: K's branch is running, so its links may still start this boot;
+ * - `failed`: a step of K's setup failed (detection or storage), and only a restart retries it;
+ * - `links-off`: N's fact is `unavailable` with no footprint, so K stays `off` this boot;
+ * - `not-joined`: no proof this home is enrolled, and no K setup ran.
+ */
+export type Unready =
+  | { readonly type: "starting"; readonly since: number }
+  | { readonly type: "failed"; readonly cause: string }
+  | { readonly type: "links-off"; readonly cause: string; readonly since: number }
+  | { readonly type: "not-joined" }
+
+export const unready = (peer: Peer): Unready | undefined => {
+  if (stored(peer.readiness)) return undefined
+  if (peer.failed !== undefined) return { type: "failed", cause: peer.failed.cause.split("\n")[0] ?? "" }
+  if (peer.readiness === "storing") return { type: "starting", since: peer.since }
+  if (peer.unavailable !== undefined)
+    return { type: "links-off", cause: peer.unavailable.observation, since: peer.unavailable.since }
+  return { type: "not-joined" }
+}
 
 /**
  * The reason K's own fence paths store on a task they cancel because its relationship ended (K 3.8). Native paths
@@ -93,6 +117,8 @@ const absent: EnrollmentFact = { type: "absent" }
 /** K's mutable per-service holder; one per Interlink service, created with it. */
 export const make = (input?: { readonly network?: NetworkInput; readonly test?: KTestControls }) => ({
   readiness: "off" as Readiness,
+  /** When K entered its current readiness, on the wall clock (a refusal's "since"). */
+  since: Date.now(),
   latch: latch(),
   /** This boot's enrolment fact, fixed at construction (CP-ocp-114 2.2 step 7). */
   fact: input?.network?.fact ?? absent,

@@ -2,6 +2,7 @@ export * as InterlinkPeerTool from "./tool.js"
 
 import { and, eq } from "drizzle-orm"
 import { Effect } from "effect"
+import { InterlinkSql } from "../tables.js"
 import { InterlinkText } from "../text.js"
 import { Refused, type ID, type RemoteParty, type RemoteSent, type SenderRef, type SessionID } from "../contract.js"
 import type {
@@ -26,6 +27,8 @@ import { InterlinkPeerTables } from "./tables.js"
 
 const Out = InterlinkPeerTables.OutboxTable
 const Rows = InterlinkPeerTables.PeerInterlinkTable
+/** Native's declaration: the only one K reads below `stored`, when the peer columns may not exist. */
+const Native = InterlinkSql.InterlinkTable
 type OutRow = InterlinkPeerDispatch.OutRow
 
 /** Final decisions that refused the item with no effect: the call refunds its pair slot (K 7.2, R-M8). */
@@ -96,11 +99,38 @@ export const make = (base: InterlinkBase.Part, sendPart: InterlinkSend.Part, dis
     })
 
     /**
+     * Below `stored` K reads none of its own tables, so a cited or cancelled task native's table holds as a peer task
+     * (a NULL sender), or one native does not know while K may yet hold it, is refused with K's state: it never takes
+     * a native path, which would answer `recipientGone`, `notHolder` or `unknownTask` (the co-owner's C1 amendment and
+     * SHOULD). `holder` is false for a cancel, which native refuses to a holder anyway. Undefined: the native path.
+     */
+    const unstored = Effect.fnUntraced(function* (sessionID: SessionID, task: ID, holder: boolean) {
+      const state = InterlinkPeerScope.unready(peer)
+      if (state === undefined) return undefined
+      const row = base.state.ready
+        ? yield* db
+            .select({ kind: Native.kind, sender: Native.sender_session, recipient: Native.recipient_session })
+            .from(Native)
+            .where(eq(Native.id, task))
+            .get()
+            .pipe(Effect.orDie)
+        : undefined
+      if (row !== undefined) {
+        if (holder && row.kind === "task" && row.sender === null && row.recipient === sessionID)
+          return yield* new Refused({ message: InterlinkText.refusal.peerUnready(task, state) })
+        return undefined
+      }
+      if (state.type === "starting" || state.type === "failed")
+        return yield* new Refused({ message: InterlinkText.refusal.unknownYet(task, state) })
+      return undefined
+    })
+
+    /**
      * The remote party of a task the session names: its own outbox task (the caller, A), or a peer task it holds (the
      * holder, B); undefined for a native task, which takes the native path.
      */
     const party = Effect.fnUntraced(function* (sessionID: SessionID, task: ID) {
-      if (!stored()) return undefined
+      if (!stored()) return yield* unstored(sessionID, task, true)
       const out = yield* dispatch.outRow(task)
       if (out !== undefined && (out.kind === "task" || out.kind === "start")) {
         if (out.local_session !== sessionID)
@@ -203,7 +233,7 @@ export const make = (base: InterlinkBase.Part, sendPart: InterlinkSend.Part, dis
      * not in the outbox, which takes the native path.
      */
     const cancel = Effect.fnUntraced(function* (sessionID: SessionID, task: ID, reason: string | undefined) {
-      if (!stored()) return undefined
+      if (!stored()) return yield* unstored(sessionID, task, false)
       const out = yield* dispatch.outRow(task)
       if (out === undefined || (out.kind !== "task" && out.kind !== "start")) return undefined
       if (out.local_session !== sessionID) return yield* new Refused({ message: InterlinkText.refusal.notParty(task) })

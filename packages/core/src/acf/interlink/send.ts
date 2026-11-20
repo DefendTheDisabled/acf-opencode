@@ -171,7 +171,13 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       if (task.recipient_session !== input.sender.sessionID)
         return yield* new Refused({ message: InterlinkText.refusal.notHolder(input.task) })
       // ACF: CP-ocp-113 (K 3.5): a peer task's return goes to its caller's service; the caller check below is local.
-      if (InterlinkPeerScope.peerInput(task)) return yield* answerRemote(input)
+      // Below `stored` K reads none of its tables: refused with K's state, never the native path (the C1 amendment).
+      if (InterlinkPeerScope.peerInput(task)) {
+        const unready = InterlinkPeerScope.unready(base.peer)
+        if (unready !== undefined)
+          return yield* new Refused({ message: InterlinkText.refusal.peerUnready(input.task, unready) })
+        return yield* answerRemote(input)
+      }
       const caller = task.sender_session
       if (caller === null || (yield* store.get(caller)) === undefined)
         return yield* new Refused({ message: InterlinkText.refusal.callerDeleted(input.task) })

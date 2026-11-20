@@ -110,7 +110,7 @@ export const nodeList = [
   AcfInterlink.node,
 ] as const
 
-export const replacements = (settings: Partial<AcfInterlink.Settings>) =>
+export const replacements = (settings: NonNullable<Parameters<typeof AcfInterlink.configured>[0]>) =>
   [
     SessionExecution.node.replace(executionNode),
     Global.node.replace(tempGlobalLayer),
