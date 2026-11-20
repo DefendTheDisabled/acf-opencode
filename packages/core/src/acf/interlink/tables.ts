@@ -26,7 +26,8 @@ export const LIVE = "(admitted IN ('pending', 'admitted') OR (kind = 'task' AND 
 export const SCHEMA_VERSION = 1
 
 export type RowKind = "task" | "return" | "message" | "cancel" | "notice"
-export type Notice = "stopped" | "stopped-tasks" | "cancelled" | "unanswerable" | "closed" | "failed"
+// ACF: CP-ocp-113 (C15): `delivery`, a local notice of a remote item's final outcome; its `task` is a correlation key.
+export type Notice = "stopped" | "stopped-tasks" | "cancelled" | "unanswerable" | "closed" | "failed" | "delivery"
 /** Input state. `read` means promoted into the transcript, not consumed by a provider request. */
 export type Admitted = "pending" | "admitted" | "read" | "withdrawn" | "undeliverable"
 export type TaskState = "open" | "returned" | "cancelled" | "stopped" | "closed"
@@ -43,6 +44,11 @@ export type Owed =
    * withdrawal event's position, so a finisher that runs later measures the same window as one that runs at once.
    */
   | { readonly type: "withdrawal"; readonly seq: number }
+  /**
+   * ACF: CP-ocp-113 (K 2.8.3). A peer row's close report is owed to its remote party. Only a marker: the duty is derived
+   * from durable facts, and an outbox row discharges it. It never overwrites `cancel` or `withdrawal`.
+   */
+  | { readonly type: "report" }
 
 /** `Owed` for a withdrawal, as the native withdrawal's projector writes it in that withdrawal's own transaction. */
 export const withdrawal = (seq: number) => JSON.stringify({ type: "withdrawal", seq } satisfies Owed)
