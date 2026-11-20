@@ -531,6 +531,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
                 snapshot.value.ownAdmission === fence.own_admission,
             ),
           ),
+        peer,
       )
       if (authorized === true) {
         yield* InterlinkPeerScope.sampled(peer, key, epoch)

@@ -386,4 +386,58 @@ describe("peerTx: N's guard held through the whole transaction (K 2.8.7, C20)", 
       expect(seen).toEqual([1, 0])
     }),
   )
+
+  it.live(
+    "an interruption right after the snapshot is taken still releases N's guard exactly once (C20); control: a normal commit releases once",
+    () =>
+      Effect.gen(function* () {
+        const reached = yield* Deferred.make<void>()
+        const held = yield* Deferred.make<void>()
+        let hold = false
+        const { base, db } = yield* boot({
+          fact: facts.active,
+          cut: (name) =>
+            name === "k.tx.after-snapshot" && hold
+              ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(held)))
+              : Effect.void,
+        })
+        base.peer.readiness = "classified"
+        let released = 0
+        let ran = false
+        const snapshot = () =>
+          ({
+            value: { type: "valid", admission: "adm_fixture_a", ownAdmission: own.admission },
+            viewRevision: "1",
+            release: () => {
+              released += 1
+            },
+            view: {} as ValidatedSnapshot["view"],
+            registeredContact: { endpoints: [], bootID: null, addressVersion: null },
+          }) as ValidatedSnapshot
+        // Control: a normal commit releases exactly once.
+        yield* InterlinkPeerScope.peerTx(
+          base.atomically,
+          Effect.sync(snapshot),
+          () => scopeRow(db, "srv_fixture_e"),
+          base.peer,
+        )
+        expect(released).toBe(1)
+        // Held at the cut, just after N's guard was taken, the fiber is interrupted.
+        hold = true
+        const fiber = yield* InterlinkPeerScope.peerTx(
+          base.atomically,
+          Effect.sync(snapshot),
+          () => Effect.sync(() => (ran = true)),
+          base.peer,
+        ).pipe(Effect.forkChild)
+        yield* Deferred.await(reached)
+        // The interruption is signalled before the cut lets go (started at once, then a yield to be sure).
+        const interrupting = yield* Fiber.interrupt(fiber).pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Effect.yieldNow
+        yield* Deferred.succeed(held, undefined)
+        yield* Fiber.join(interrupting)
+        expect(released).toBe(2)
+        expect(ran).toBe(false)
+      }),
+  )
 })

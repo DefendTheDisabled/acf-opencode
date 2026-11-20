@@ -129,6 +129,7 @@ export type KCut =
   | "k.branch.after-prepass"
   | "k.branch.after-owner-repair"
   | "k.tx.before-commit"
+  | "k.tx.after-snapshot"
   | "k.claim.after-commit"
   | "k.end.after-fence"
   | "k.report.before-write"

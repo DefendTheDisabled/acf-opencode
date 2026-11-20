@@ -248,6 +248,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         atomically,
         validity(row.peer_service, row.peer_context as ContextID),
         (snapshot) => (snapshot.value.type === "ended" ? Effect.succeed(false) : writeCurrent(row, built, at)),
+        peer,
       )
       return written === true ? ("written" as const) : ("parked" as const)
     })
@@ -358,6 +359,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
               yield* insert(cited, built, `failed:${failure.seq}`, "owed", at)
               yield* InterlinkPeerScope.mark
             }),
+          peer,
         ).pipe(
           Effect.catchCause((cause) =>
             Cause.hasInterruptsOnly(cause)
@@ -478,6 +480,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
             yield* InterlinkPeerScope.mark
             return { type: "returned", id: built.id } satisfies Returned as Returned
           }),
+        peer,
       )
       if ("type" in result && result.type === "busy")
         return { type: "refused", why: "busy" } satisfies Returned as Returned

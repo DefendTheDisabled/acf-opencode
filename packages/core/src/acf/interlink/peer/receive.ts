@@ -281,6 +281,7 @@ export const make = (
               if (fenced.type === "stop") return fenced.answer as A | ReceiverObservation
               return yield* body(fenced.epoch)
             }),
+          peer,
         )
         if (typeof result === "object" && result !== null && "type" in result && result.type === "busy")
           return yield* deferred(InterlinkText.peer.busy)
@@ -901,6 +902,7 @@ export const make = (
           atomically,
           validity(member.serviceID, member.contextID),
           (snapshot) => Effect.succeed(snapshot.value),
+          peer,
         )
         if (value.type === "ended") return value as ReceiverObservation
       }
