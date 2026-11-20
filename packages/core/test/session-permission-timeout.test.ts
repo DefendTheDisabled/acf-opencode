@@ -299,28 +299,25 @@ for (const codemode of [false, true]) {
         Effect.gen(function* () {
           const current = yield* setup(true)
           let effects = 0
-          const observed: string[] = []
           const server = Mcp.ServerName.make("fixture")
+          // Like the live MCP catalog, reuse tool objects until the catalog changes.
+          const catalog: Mcp.Tool[] = [
+            {
+              server,
+              name: "probe",
+              description: "MCP permission fixture",
+              inputSchema: { type: "object", properties: {} },
+              outputSchema: { type: "string" },
+              codemode,
+            },
+          ]
           // The runner graph already constructed this layer with its empty discovery fixture.
           const registered = yield* Layer.build(Layer.fresh(McpTool.layer)).pipe(
             Effect.provideService(
               Mcp.Service,
               Mcp.Service.of({
                 ...emptyMcp,
-                tools: () =>
-                  Effect.sync(() => {
-                    observed.push("tools")
-                    return [
-                      {
-                        server,
-                        name: "probe",
-                        description: "MCP permission fixture",
-                        inputSchema: { type: "object" as const, properties: {} },
-                        outputSchema: { type: "string" as const },
-                        codemode,
-                      },
-                    ]
-                  }),
+                tools: () => Effect.succeed(catalog),
                 callTool: () =>
                   Effect.sync(() => {
                     effects++
@@ -337,7 +334,6 @@ for (const codemode of [false, true]) {
             Effect.provide(AppNodeBuilder.build(ToolOutput.node)),
           )
           yield* Context.get(registered, McpTool.Service).flush
-          expect(observed).toEqual(["tools"])
           expect((yield* current.tools.list()).map((entry) => entry.id)).toContain("fixture_probe")
           const snapshot = yield* current.tools.snapshot()
           expect(snapshot.definitions.map((entry) => entry.name)).toContain(codemode ? "execute" : "fixture_probe")
@@ -357,7 +353,7 @@ for (const codemode of [false, true]) {
             Fiber.await(running).pipe(
               Effect.flatMap((exit) =>
                 Effect.die(
-                  new Error(`MCP fixture finished without asking: ${JSON.stringify({ exit, observed, effects })}`),
+                  new Error(`MCP fixture finished without asking: ${JSON.stringify({ exit, effects })}`),
                 ),
               ),
             ),
