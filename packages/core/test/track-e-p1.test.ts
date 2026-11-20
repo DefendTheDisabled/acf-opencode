@@ -192,15 +192,17 @@ describe("Track E P1 (U-12): two prompts into one busy child", () => {
             parentTurns: w.rt.script.count("R"),
           }
           t.note("verdicts", verdicts)
+          // ACF: CP-ocp-117. Stock delivery lost A0 here (one notice, A1 only). With the async subagent protocol always
+          // on, A0 reaches R as an early answer and A1 follows: two notices, one parent turn each.
           expect(verdicts).toEqual({
             steerReturnedRunningReceipt: true,
-            notificationsIntoParent: 1,
-            noticeMentionsA0: false,
+            notificationsIntoParent: 2,
+            noticeMentionsA0: true,
             noticeMentionsA1: true,
             cTranscriptAssistantTexts: ["A0-text: first final answer", "A1-text: second final answer, after the steer"],
             cLlmRequests: 2,
             cBusyPeriods: 1,
-            parentTurns: 1,
+            parentTurns: 2,
           })
         }),
       ),

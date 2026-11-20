@@ -79,7 +79,6 @@ const config = (
     readonly extra?: Partial<Record<"principal" | "partner", readonly Rule[]>>
     readonly permissions?: readonly Rule[]
     readonly on?: boolean
-    readonly attached?: boolean
     readonly defaultAgent?: string
   } = {},
 ) => ({
@@ -93,7 +92,6 @@ const config = (
   },
   experimental: {
     interlink: { enabled: input.on ?? true },
-    ...(input.attached === undefined ? {} : { subagent_attached_return: input.attached }),
   },
 })
 
@@ -730,12 +728,12 @@ describe("CP-ocp-111 P3: a parent that is itself a subagent", () => {
   enabled.live("the send bound: its run must be going, not stopping, and waiting on this sender", () =>
     withDir((dir) =>
       Effect.gen(function* () {
-        const where = yield* location(dir, config({ attached: true }))
+        const where = yield* location(dir, config())
         const principal = yield* party(where, "principal")
         const orchestrator = yield* child(principal, "partner")
         // A synchronous child of a running subagent parent.
         expect(ok(yield* send(yield* child(orchestrator, "partner"), "sync"))).toBe(true)
-        // A background child, attached return on (this Location).
+        // A background child (attached return is always on since CP-ocp-117).
         expect(ok(yield* send(yield* child(orchestrator, "partner", { job: "background" }), "background"))).toBe(true)
         // Its execution stopping.
         execution.stopping.add(orchestrator.session.id)
@@ -756,53 +754,30 @@ describe("CP-ocp-111 P3: a parent that is itself a subagent", () => {
     ),
   )
 
-  enabled.live("the send bound: a background sender needs attached return on in its parent's Location", () =>
+  // CP-ocp-117 retired two cases that depended on attached return being off in the parent's Location: a background
+  // sender refused there, and the bound re-read after an ask finding the switch turned off meanwhile.
+  enabled.live(`the send bound is read again after an ask: parent still waiting, sent`, () =>
     withDir((dir) =>
       Effect.gen(function* () {
-        const where = yield* location(dir, config({ attached: false }))
+        const ask = { partner: [{ action: "interlink_parent", resource: "*", effect: "ask" }] as const }
+        const where = yield* location(dir, config({ extra: ask }))
         const principal = yield* party(where, "principal")
         const orchestrator = yield* child(principal, "partner")
-        expect(text(yield* send(yield* child(orchestrator, "partner", { job: "background" }), "x"))).toContain(
-          InterlinkText.parent.refusal.parentClosed,
-        )
-        // Control: a synchronous sender needs no attached return.
-        expect(ok(yield* send(yield* child(orchestrator, "partner"), "x"))).toBe(true)
+        const sender = yield* child(orchestrator, "partner", { job: "background" })
+        const fiber = yield* send(sender, "while asked").pipe(Effect.forkChild)
+        const pending = yield* asked(sender.scoped, InterlinkText.parentAction)
+        yield* reply(sender.scoped, pending.id, "once")
+        const result = yield* Fiber.join(fiber)
+        expect(ok(result)).toBe(true)
+        expect(yield* rowsFrom(sender.session.id)).toHaveLength(1)
       }),
     ),
   )
 
-  for (const off of [true, false])
-    enabled.live(
-      `the send bound is read again after an ask: attached return ${off ? "switched off meanwhile, refused" : "kept on, sent"}`,
-      () =>
-        withDir((dir) =>
-          Effect.gen(function* () {
-            const ask = { partner: [{ action: "interlink_parent", resource: "*", effect: "ask" }] as const }
-            const where = yield* location(dir, config({ attached: true, extra: ask }))
-            const principal = yield* party(where, "principal")
-            const orchestrator = yield* child(principal, "partner")
-            const sender = yield* child(orchestrator, "partner", { job: "background" })
-            const fiber = yield* send(sender, "while asked").pipe(Effect.forkChild)
-            const pending = yield* asked(sender.scoped, InterlinkText.parentAction)
-            if (off) {
-              yield* Effect.promise(() =>
-                Bun.write(path.join(dir, "opencode.json"), JSON.stringify(config({ attached: false, extra: ask }))),
-              )
-              yield* configReload(sender.scoped)
-            }
-            yield* reply(sender.scoped, pending.id, "once")
-            const result = yield* Fiber.join(fiber)
-            expect(ok(result)).toBe(!off)
-            if (off) expect(text(result)).toContain(InterlinkText.parent.refusal.parentClosed)
-            expect(yield* rowsFrom(sender.session.id)).toHaveLength(off ? 0 : 1)
-          }),
-        ),
-    )
-
   enabled.live("the send bound: a parent under a Stop intent refuses; an unrelated Stop does not", () =>
     withDir((dir) =>
       Effect.gen(function* () {
-        const where = yield* location(dir, config({ attached: true }))
+        const where = yield* location(dir, config())
         const principal = yield* party(where, "principal")
         const stopped = yield* child(principal, "partner")
         const running = yield* child(principal, "partner")

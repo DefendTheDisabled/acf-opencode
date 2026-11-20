@@ -1,4 +1,4 @@
-// CP-ocp-065 slices 1-2 with experimental.subagent_attached_return on, over the Track E harness (real Session, Job,
+// CP-ocp-065 slices 1-2 (attached return always on since CP-ocp-117), over the Track E harness (real Session, Job,
 // SessionExecution/runner, restart and subagent tool over a scripted model). Tests are named after CP-065 §8.2.
 // Author: Partner-Opus 2026-10-22T14:10-05:00.
 import { describe, expect } from "bun:test"
@@ -26,7 +26,7 @@ import {
 
 const it = testEffect(Layer.empty)
 
-const ON = { experimental: { subagent_depth: 4, subagent_attached_return: true } }
+const ON = { experimental: { subagent_depth: 4 } }
 const cause = (id: string) => `stopped by a stop request to ${id}`
 
 // Synthetic rows admitted into a session, from the database (inbox, then transcript), in admission order.

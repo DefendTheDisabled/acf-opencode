@@ -30,7 +30,7 @@ import {
 } from "./track-e-harness"
 
 const it = testEffect(Layer.empty)
-const ON = { experimental: { subagent_depth: 4, subagent_attached_return: true } }
+const ON = { experimental: { subagent_depth: 4 } }
 const OFF = { experimental: { subagent_depth: 4 } }
 
 // A text response cut off by the output limit (finish: length).
@@ -227,15 +227,15 @@ describe("CP-ocp-065 C-5 failure reports", () => {
       }),
     ), 60_000)
 
-  // T-5b: a newer failure controls over an older clean reply. With the switch on, a sync caller's unsent earlier
-  // answer is owed in full; with it off, the older reply is partial work.
-  for (const mode of ["on", "off"] as const)
-    it.live(`T-5b: a newer failure controls over an older clean answer (switch ${mode})`, () =>
+  // T-5b: a newer failure controls over an older clean reply: a sync caller's unsent earlier answer is owed in full.
+  // CP-ocp-117 retired the switch-off mode, in which the older reply was partial work.
+  for (const mode of ["on"] as const)
+    it.live(`T-5b: a newer failure controls over an older clean answer`, () =>
       probe(`T-5b-newer-${mode}`, (t) =>
         Effect.gen(function* () {
           const w: WorldType = yield* newWorld({
             trace: t,
-            config: mode === "on" ? ON : OFF,
+            config: ON,
             wake: true,
             rootPrompt: "[[R]] delegate",
             steps: {
@@ -259,8 +259,8 @@ describe("CP-ocp-065 C-5 failure reports", () => {
           const part = yield* subagentPart(w, w.root.id)
           expect(part.status).toBe("error")
           expect(part.error).toContain("Cause: Response still truncated")
-          const heading = mode === "on" ? SubagentCompletion.EARLIER_HEADING : SubagentCompletion.EARLIER_WORK
-          const other = mode === "on" ? SubagentCompletion.EARLIER_WORK : SubagentCompletion.EARLIER_HEADING
+          const heading = SubagentCompletion.EARLIER_HEADING
+          const other = SubagentCompletion.EARLIER_WORK
           expect(part.error.indexOf(heading)).toBeGreaterThan(part.error.indexOf("Failure evidence"))
           expect(part.error.indexOf("A0: first answer")).toBeGreaterThan(part.error.indexOf(heading))
           expect(part.error).not.toContain(other)
@@ -268,7 +268,8 @@ describe("CP-ocp-065 C-5 failure reports", () => {
       ), 60_000)
 
   // T-5b: a run whose drain completes on a refused step is a failure: a newer unclean step controls over the older
-  // clean reply, which stays partial work (switch off), and the refused content is evidence only.
+  // clean reply, an unsent earlier answer owed in full (CP-ocp-117: no switch-off partial-work case), and the
+  // refused content is evidence only.
   it.live("T-5b: a completed run that ends refused reports the refusal, not the older reply", () =>
     probe("T-5b-refused", (t) =>
       Effect.gen(function* () {
@@ -296,7 +297,7 @@ describe("CP-ocp-065 C-5 failure reports", () => {
         const part = yield* subagentPart(w, w.root.id)
         expect(part.status).toBe("error")
         expect(part.error).toContain(`"finish":"content-filter"`)
-        expect(part.error.indexOf(SubagentCompletion.EARLIER_WORK)).toBeGreaterThan(part.error.indexOf("Failure evidence"))
+        expect(part.error.indexOf(SubagentCompletion.EARLIER_HEADING)).toBeGreaterThan(part.error.indexOf("Failure evidence"))
         expect(part.error).toContain("A0: older clean reply")
         // Refused content is never replayed (CP-ocp-053).
         expect(part.error).not.toContain("REFUSED-CONTENT")
@@ -341,7 +342,7 @@ describe("CP-ocp-065 C-5 failure reports", () => {
         expect(part.status).toBe("error")
         expect(part.error).toContain("Cause: the response ended with an error")
         expect(part.error).toContain(`"finish":"error"`)
-        expect(part.error.indexOf(SubagentCompletion.EARLIER_WORK)).toBeGreaterThan(part.error.indexOf("Failure evidence"))
+        expect(part.error.indexOf(SubagentCompletion.EARLIER_HEADING)).toBeGreaterThan(part.error.indexOf("Failure evidence"))
         expect(part.error).toContain("A0: older clean reply")
       }),
     ), 60_000)

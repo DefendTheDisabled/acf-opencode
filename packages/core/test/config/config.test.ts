@@ -1440,12 +1440,22 @@ describe("Config", () => {
     expect(migrateV1({ experimental: { subagent_depth: 2 } }).experimental?.subagent_depth).toBe(2)
   })
 
-  // CP-ocp-065 C-1: the attached-return switch is carried; absent means off.
-  test("carries the experimental attached-return switch", () => {
-    expect(migrateV1({ experimental: { subagent_attached_return: true } }).experimental?.subagent_attached_return).toBe(
-      true,
-    )
-    expect(migrateV1({ experimental: { subagent_depth: 2 } }).experimental?.subagent_attached_return).toBeUndefined()
+  // CP-ocp-117: the async subagent protocol is always on. Its old switch, either value, is dropped with one warning
+  // diagnostic and the rest of the configuration still loads.
+  test("drops the retired attached-return switch with a warning", () => {
+    for (const value of [true, false]) {
+      const result = ConfigNormalize.normalize({ experimental: { subagent_attached_return: value, subagent_depth: 2 } })
+      expect(result.type).toBe("normalized")
+      if (result.type !== "normalized") return
+      expect(result.encoded).toEqual({ experimental: { subagent_depth: 2 } })
+      expect(result.diagnostics).toEqual([
+        {
+          kind: "unsupported",
+          path: ["experimental", "subagent_attached_return"],
+          message: "ignored retired setting: the async subagent protocol is always on",
+        },
+      ])
+    }
   })
 
   // CP-ocp-053 C-6: the v1 content-filter recovery block is kept with its meaning.

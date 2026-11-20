@@ -39,8 +39,6 @@
   "experimental": {
     // Roles with model profiles, retired-agent mapping and per-model permission rules.
     "acf_role_profiles": true,
-    // A run waits while its asynchronous subagents still owe it a result; also enables attached background commands.
-    "subagent_attached_return": true,
     // How deep subagents may nest.
     "subagent_depth": 5,
     // An unanswered permission request expires after this many minutes.

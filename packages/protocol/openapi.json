@@ -19556,9 +19556,6 @@
               "interlink": {
                 "$ref": "#/components/schemas/ConfigExperimental.Interlink"
               },
-              "subagent_attached_return": {
-                "type": "boolean"
-              },
               "location_idle_timeout": {
                 "anyOf": [
                   {

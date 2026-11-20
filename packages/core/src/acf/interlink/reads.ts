@@ -339,11 +339,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       const run = yield* jobs.get(parent)
       if (run?.type !== "subagent" || run.status !== "running") return false
       if ((yield* state.ordering.stopped(parent)) || (yield* execution.isStopping(parent))) return false
-      if ((yield* jobs.get(sender))?.status !== "running") return false
-      const background = (yield* jobs.runningBackground).some(
-        (item) => item.kind === "subagent" && item.childSessionID === sender,
-      )
-      return !background || (yield* AttachedReturn.enabled(store, instances, parent))
+      // CP-ocp-117: the attached-return protocol is always on, so the parent run of a background sender stays open
+      // until that sender reports; a background sender no longer needs a separate check.
+      return (yield* jobs.get(sender))?.status === "running"
     })
 
     const native: Interface["native"] = Effect.fn("AcfInterlink.native")(function* (sessionID, id) {

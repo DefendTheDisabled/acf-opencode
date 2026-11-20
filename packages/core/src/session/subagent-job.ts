@@ -77,7 +77,7 @@ export interface Interface {
     readonly admit: Effect.Effect<unknown, E>
     readonly background?: boolean
   }) => Effect.Effect<Accepted, E | CallerStoppingError>
-  /** Watches a background generation: early answers (switch) and its completion notice. Once per generation. */
+  /** Watches a background generation: early answers and its completion notice. Once per generation. */
   readonly observe: (
     recovery: Recovery,
     accepted: Pick<Accepted, "generation" | "outcome">,
@@ -96,7 +96,7 @@ export interface Interface {
     readonly notice: (info: Job.Info) => Effect.Effect<CommandNotice>
   }) => Effect.Effect<boolean>
   readonly recoverCommand: (background: Job.Background, notice: CommandNotice) => Effect.Effect<void>
-  /** A stop request (server Stop endpoint): interrupt natively and, with the switch on, stop the live branch. */
+  /** A stop request (server Stop endpoint): interrupt natively and stop the live branch. */
   readonly stop: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
   /** Whether the session's status line reports no attached async subagents left (CP-ocp-066 C-1). */
   readonly zero: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
@@ -169,7 +169,6 @@ const make = (options?: Options) =>
     const store = yield* SessionStore.Service
     const db = (yield* Database.Service).db
     const bus = yield* Bus.Service
-    const instances = yield* Instance.Service
     const scope = yield* Scope.Scope
     // Jobs and their completion observers outlive the plugin that launched them.
     // Fork with the global context too, rather than retaining the caller's location.
@@ -188,7 +187,6 @@ const make = (options?: Options) =>
     // CP-ocp-103: the one Stop extension, registered once by ACF native Interlink when it is enabled.
     let extension: Extension | undefined
     const key = (child: SessionSchema.ID, generation: number) => `${child}:${generation}`
-    const enabled = (sessionID: SessionSchema.ID) => AttachedReturn.enabled(store, instances, sessionID)
     // Async launches the child still awaits as its run begins, by notice id (F2).
     const debtOf = (child: SessionSchema.ID) =>
       AttachedReturn.outstanding(jobs, db, child).pipe(
@@ -458,9 +456,8 @@ const make = (options?: Options) =>
 
     const watch = Effect.fnUntraced(function* (recovery: Recovery, generation: number) {
       const id = key(recovery.childSessionID, generation)
-      if (!(yield* enabled(recovery.childSessionID))) return
-      // Checked after the config read, with nothing between it and registration: a run that already ended is never
-      // watched, and its exit always finds the watcher it must stop.
+      // Nothing between this check and registration: a run that already ended is never watched, and its exit always
+      // finds the watcher it must stop.
       const run = runs.get(id)
       if (watchers.has(id) || run === undefined) return
       const fiber = yield* bus.subscribe(SessionEvent.InboxDelivered).pipe(
@@ -506,23 +503,22 @@ const make = (options?: Options) =>
       const parent = recovery.parentSessionID
       const messages = yield* runMessages(child, run.since)
       const selected = SubagentCompletion.select(messages, run.debt, run.recovered)
-      const on = yield* enabled(child)
       const sent = (message: SessionMessage.Info) =>
         AttachedReturn.admitted(db, parent, SubagentCompletion.earlyID(message.id))
       const earlier: SessionMessage.Assistant[] = []
-      if (on) for (const message of selected.earlier) if (!(yield* sent(message))) earlier.push(message)
+      for (const message of selected.earlier) if (!(yield* sent(message))) earlier.push(message)
       const undelivered = (yield* AttachedReturn.undelivered(jobs, db, child)).flatMap((record) =>
         record.recovery.kind === "subagent" || (record.recovery.kind === "shell" && record.recovery.attach === true)
           ? [record.recovery]
           : [],
       )
-      const resultSent = on && selected.result !== undefined && (yield* sent(selected.result))
+      const resultSent = selected.result !== undefined && (yield* sent(selected.result))
       const failing = SubagentCompletion.controlling(messages)
       const reason = cause ?? (failing === undefined ? undefined : SubagentCompletion.stepCause(failing))
       if (reason !== undefined) {
         const last = selected.result
-        // An unsent answer is owed in full; a yield, or any reply with the switch off, is partial work.
-        const answer = on && last !== undefined && selected.answer
+        // An unsent answer is owed in full; a yield is partial work.
+        const answer = last !== undefined && selected.answer
         return yield* new RunFailedError({
           body: SubagentCompletion.failure({
             sessionID: child,
@@ -1028,21 +1024,8 @@ const make = (options?: Options) =>
         ),
       )
 
+    // ACF: CP-ocp-117. Every stop closes the live branch; the attached-return switch and its plain-interrupt path are gone.
     const stop: Interface["stop"] = Effect.fn("SubagentJob.stop")(function* (sessionID, input) {
-      if (!(yield* enabled(sessionID))) {
-        if (extension === undefined) return yield* execution.interrupt(sessionID, input)
-        // CP-ocp-103 (2.8 item 4, attached return off): a read before the unchanged interrupt; the closure and its
-        // notices are forked after it, so the route waits on neither.
-        const capture = yield* isolated("capture", sessionID, extension.captureStop(sessionID))
-        const interrupted = yield* execution.interrupt(sessionID, input)
-        if (capture !== undefined)
-          yield* fork(
-            isolated("closure", sessionID, capture.commit).pipe(
-              Effect.flatMap((notify) => (notify === undefined ? Effect.void : isolated("notices", sessionID, notify))),
-            ),
-          )
-        return interrupted
-      }
       const records = new Set((yield* jobs.pendingBackground).map((record) => record.notificationID))
       // Registered before the native interrupt, and under the delivery lock (audit F6): an admission in progress
       // commits first, as input that predates the stop; every later attempt and every wake decision finds the intent,
@@ -1087,7 +1070,7 @@ const make = (options?: Options) =>
             Effect.logError("Stop summary failed", { sessionID }).pipe(Effect.annotateLogs({ cause: Cause.pretty(cause) })),
           ),
         )
-        // CP-ocp-103 (2.8 item 4, attached return on): after the native interrupt, walk and summary, while the intent
+        // CP-ocp-103 (2.8 item 4): after the native interrupt, walk and summary, while the intent
         // is still registered, the stopped session's closure commits inline (one transaction, no lock) and only its
         // notices are forked, so the route never waits on another session.
         if (extension !== undefined) {

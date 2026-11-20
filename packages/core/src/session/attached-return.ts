@@ -1,11 +1,8 @@
 export * as AttachedReturn from "./attached-return.js"
 
-import type { Entry } from "@opencode/schema/config"
 import { and, eq } from "drizzle-orm"
-import { Effect, Option } from "effect"
-import { Config } from "../config.js"
+import { Effect } from "effect"
 import type { Database } from "../database/database.js"
-import type { Instance } from "../instance/service.js"
 import type { Job } from "../job.js"
 import type { Hold } from "./run-coordinator.js"
 import { SessionInbox } from "./inbox.js"
@@ -18,37 +15,9 @@ import type { SessionStore } from "./store.js"
 
 // CP-ocp-065 C-1 / CP-ocp-083: a subagent run stays open while async subagents or attached commands still owe it
 // a result. Ownership is per session and read from durable records, so recovery order and replaced registry
-// slots never hide an owed outcome.
+// slots never hide an owed outcome. CP-ocp-117: always on; `experimental.subagent_attached_return` no longer exists.
 
 type DatabaseService = Database.Interface["db"]
-
-/** Per-key layering, as CP-ocp-061 reads its settings: an unrelated experimental key never resets this one. */
-export function enabledIn(entries: ReadonlyArray<Entry>) {
-  let enabled = false
-  for (const entry of entries) {
-    if (entry.type !== "document") continue
-    const value = entry.info.experimental?.subagent_attached_return
-    if (value !== undefined) enabled = value
-  }
-  return enabled
-}
-
-/** Reads the switch for the session's location, at each decision. An unloadable location reads as off. */
-export const enabled = Effect.fnUntraced(function* (
-  store: Pick<SessionStore.Interface, "get">,
-  instances: Instance.Interface,
-  sessionID: SessionSchema.ID,
-) {
-  const session = yield* store.get(sessionID)
-  if (session === undefined) return false
-  // A location graph without Config (a test host or embedder) reads as off.
-  return yield* Effect.serviceOption(Config.Service).pipe(
-    Effect.flatMap((config) => (Option.isSome(config) ? config.value.entries() : Effect.succeed([]))),
-    instances.provide(session),
-    Effect.map(enabledIn),
-    Effect.orElseSucceed(() => false),
-  )
-})
 
 /** Whether a notice with this id is already in the session's inbox or transcript as a synthetic row (native order). */
 export const admitted = Effect.fnUntraced(function* (
@@ -186,15 +155,12 @@ export const decide = Effect.fnUntraced(function* (
   input: {
     readonly jobs: Pick<Job.Interface, "get" | "pendingBackground">
     readonly db: DatabaseService
-    readonly store: Pick<SessionStore.Interface, "get">
-    readonly instances: Instance.Interface
   },
   sessionID: SessionSchema.ID,
   scope: SessionInbox.Promotable,
 ) {
   const job = yield* input.jobs.get(sessionID)
   if (job?.type !== "subagent" || job.status !== "running") return "end" satisfies Hold
-  if (!(yield* enabled(input.store, input.instances, sessionID))) return "end" satisfies Hold
   if ((yield* owed(input.jobs, input.db, sessionID)).length > 0) return "wait" satisfies Hold
   if ((yield* SessionInbox.nextPromotable(input.db, sessionID, scope)) !== undefined) return "drain" satisfies Hold
   return "end" satisfies Hold
