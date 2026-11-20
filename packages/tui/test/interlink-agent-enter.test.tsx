@@ -31,7 +31,7 @@ async function enter(interlink: boolean) {
     fetch: async (url, request) => {
       if (url.pathname === "/api/location") return json(location)
       if (url.pathname === "/api/config")
-        return json(interlink ? [{ type: "document", info: { experimental: { interlink: { enabled: true } } } }] : [])
+        return json(interlink ? [{ type: "document", info: { interlink: { enabled: true } } }] : [])
       if (url.pathname === "/api/agent")
         return json({
           location,

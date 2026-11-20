@@ -30,6 +30,11 @@ import type { ContextInventory } from "./acf/context/inventory.js"
 import { ProfileConfig } from "./acf/profiles/config.js"
 import type { ProfileAgent } from "./acf/profiles/agent.js"
 
+// ACF: CP-ocp-117. Config loads again after every change under its watched roots, once in each Location, so in the field
+// one diagnostic repeated several times a second. Each distinct diagnostic is logged once per app: the set is keyed by
+// the app's Global service, which its Locations share.
+const diagnosed = new WeakMap<object, Set<string>>()
+
 export function latest<K extends keyof Info>(entries: readonly Entry[], key: K): Info[K] | undefined {
   return entries.findLast((entry): entry is Document => entry.type === "document" && entry.info[key] !== undefined)
     ?.info[key]
@@ -138,6 +143,25 @@ export const layer = (options?: Options) =>
       const wellknown = yield* WellKnown.Service
       const processes = yield* AppProcess.Service
       const integrations = new Map<string, ConfigIntegration.Document>()
+      // ACF: CP-ocp-117. Logs a diagnostic the first time this app sees it.
+      // Keyed by the path's segments, not its dotted display form: provider and model IDs can contain dots.
+      const diagnose = (
+        fields: {
+          readonly source?: string
+          readonly path: string
+          readonly kind: string
+          readonly action: string
+        },
+        segments: readonly string[] = [fields.path],
+      ) =>
+        Effect.suspend(() => {
+          const seen = diagnosed.get(globalService) ?? new Set<string>()
+          diagnosed.set(globalService, seen)
+          const key = JSON.stringify([fields.source, segments, fields.kind, fields.action])
+          if (seen.has(key)) return Effect.void
+          seen.add(key)
+          return Effect.logWarning("configuration normalization diagnostic", fields)
+        })
       // Integrations set their documents from outside this layer, so their reloads run with its services.
       const context = yield* Effect.context<FSUtil.Service | Global.Service | Location.Service>()
       const reloadLock = Semaphore.makeUnsafe(1)
@@ -160,7 +184,7 @@ export const layer = (options?: Options) =>
         if (errors.length) {
           profileLosses.push(...ProfileConfig.declarations(input, source))
           incomplete(`Configuration document is malformed: ${source}`)
-          yield* Effect.logWarning("configuration normalization diagnostic", {
+          yield* diagnose({
             source,
             path: "$",
             kind: "invalid",
@@ -181,12 +205,15 @@ export const layer = (options?: Options) =>
         if (result.diagnostics.some((diagnostic) => ["plugin", "plugins"].includes(diagnostic.path[0])))
           incomplete(`Configuration plugin list lost an invalid entry: ${source}`)
         yield* Effect.forEach(result.diagnostics, (diagnostic) =>
-          Effect.logWarning("configuration normalization diagnostic", {
-            source,
-            path: diagnostic.path[0] === "$" ? "$" : `$.${diagnostic.path.join(".")}`,
-            kind: diagnostic.kind,
-            action: diagnostic.message,
-          }),
+          diagnose(
+            {
+              source,
+              path: diagnostic.path[0] === "$" ? "$" : `$.${diagnostic.path.join(".")}`,
+              kind: diagnostic.kind,
+              action: diagnostic.message,
+            },
+            diagnostic.path,
+          ),
         )
         if (result.type === "rejected") return
         const info = Option.getOrUndefined(decodeInfo(result.encoded))
@@ -195,7 +222,7 @@ export const layer = (options?: Options) =>
         if (info) return info
         profileLosses.push(...ProfileConfig.declarations(input, source))
         incomplete(`Configuration document failed validation: ${source}`)
-        yield* Effect.logWarning("configuration normalization diagnostic", {
+        yield* diagnose({
           source,
           path: "$",
           kind: "invalid",
@@ -468,12 +495,15 @@ export const layer = (options?: Options) =>
               )
               continue
             }
-            yield* Effect.logWarning("configuration normalization diagnostic", {
-              source: legacy?.source,
-              path: `$.mcp.${name}`,
-              kind: "unsupported",
-              action: "omitted enabled-only legacy MCP entry",
-            })
+            yield* diagnose(
+              {
+                source: legacy?.source,
+                path: `$.mcp.${name}`,
+                kind: "unsupported",
+                action: "omitted enabled-only legacy MCP entry",
+              },
+              ["mcp", name],
+            )
           }
           const servers = { ...Object.fromEntries(applied), ...entry.info.mcp?.servers }
           Object.entries(servers).forEach(([name, server]) => defined.set(name, server))

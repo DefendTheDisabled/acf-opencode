@@ -37,7 +37,6 @@ const decodeLegacyAgent = Schema.decodeUnknownOption(ConfigAgentV1.Info)
 type PathAction = FileAccess.ExternalDirectoryAuthorization["action"] | typeof ReadTool.name | typeof EditTool.name
 const pathActions = ["external_directory", "read", "edit"] as const satisfies readonly PathAction[]
 const agentKeys = new Set(["variant", "superseded_by", "unavailable", ...Object.keys(ConfigAgent.Info.fields)])
-const nativeOffKeys = new Set([...agentKeys].filter((key) => key !== "model_permissions"))
 // Fields only V2 understands. A file that uses any of them is read as V2, whatever else it contains.
 const nativeKeys = ["permissions", "request", "system", "disabled", "superseded_by", "unavailable"]
 
@@ -54,13 +53,13 @@ export const Plugin = define({
     const agents = yield* Agent.Service
     const fs = yield* FSUtil.Service
     const global = yield* Global.Service
-    const loadEntry = Effect.fnUntraced(function* (entry: Entry, enabled: boolean) {
+    const loadEntry = Effect.fnUntraced(function* (entry: Entry) {
       if (entry.type === "document") return { documents: [entry], lost: [], declarations: [] } satisfies Source
       if (entry.type !== "directory") return { documents: [], lost: [], declarations: [] } satisfies Source
       const files = yield* discover(fs, entry.path)
       const loaded = yield* Effect.forEach(files, (file) =>
         fs.readFileStringSafe(file.filepath).pipe(
-          Effect.flatMap((content) => (content ? decode(file, content, enabled) : Effect.succeed(undefined))),
+          Effect.flatMap((content) => (content ? decode(file, content) : Effect.succeed(undefined))),
           Effect.orElseSucceed(() => undefined),
         ),
       )
@@ -72,13 +71,29 @@ export const Plugin = define({
     })
     const load = Effect.fn("ConfigAgentPlugin.load")(function* () {
       const entries = yield* config.entries()
-      const enabled = entries.findLast(
-        (entry) => entry.type === "document" && entry.info.experimental?.acf_role_profiles !== undefined,
-      )
-      const active = enabled?.type === "document" && enabled.info.experimental?.acf_role_profiles === true
-      const sources = yield* Effect.forEach(entries, (entry) => loadEntry(entry, active))
+      // ACF: CP-ocp-117. Agent files keep every field; whether role features apply is derived from what they declare.
+      const sources = yield* Effect.forEach(entries, (entry) => loadEntry(entry))
       const documents = sources.flatMap((source) => source.documents)
       yield* AcfDelegationConfig.diagnose(documents)
+      const lost = [...(config.profileLosses?.(entries) ?? []), ...sources.flatMap((source) => source.lost)]
+      const declarations = [
+        ...sources.flatMap((source) => source.declarations),
+        ...documents.flatMap((document) =>
+          Object.entries(document.info.agents ?? {}).flatMap(([id, item]) =>
+            ProfileConfig.declaration(id, item, document.path),
+          ),
+        ),
+      ]
+      // ACF: CP-ocp-117. Role features apply to the whole configuration once it declares one anywhere: a model-tagged
+      // system prompt, model_permissions, or a superseded_by/unavailable retirement (a lost declaration counts too).
+      // Then every agent gets role semantics, as the old experimental.acf_role_profiles switch did. model_profiles
+      // alone is profile selection, not a role feature.
+      const active =
+        lost.length > 0 ||
+        declarations.length > 0 ||
+        documents.some((document) =>
+          Object.values(document.info.agents ?? {}).some((item) => ConfigAgent.retired(item)),
+        )
       const models = active ? Option.getOrUndefined(yield* Effect.serviceOption(Model.Service)) : undefined
       const catalog =
         active && models ? new Set((yield* models.all()).map((model) => `${model.providerID}/${model.id}`)) : undefined
@@ -125,15 +140,9 @@ export const Plugin = define({
         documents,
         scope: {
           enabled: active,
-          lost: [...(config.profileLosses?.(entries) ?? []), ...sources.flatMap((source) => source.lost)],
-          declarations: [
-            ...sources.flatMap((source) => source.declarations),
-            ...documents.flatMap((document) =>
-              Object.entries(document.info.agents ?? {}).flatMap(([id, item]) =>
-                ProfileConfig.declaration(id, item, document.path),
-              ),
-            ),
-          ],
+          lost,
+          declarations,
+
           sources: fields,
           models: catalog,
           ...(Object.keys(resolutions).length ? { resolutions } : {}),
@@ -309,7 +318,6 @@ function discover(fs: FSUtil.Interface, directory: string) {
 const decode = Effect.fnUntraced(function* (
   file: { directory: string; filepath: string; primary: boolean },
   content: string,
-  enabled: boolean,
 ) {
   const name = path
     .relative(file.directory, file.filepath)
@@ -344,7 +352,7 @@ const decode = Effect.fnUntraced(function* (
       declarations: [],
     } satisfies Source
   const keys = Object.keys(markdown.data)
-  const unsupported = keys.filter((key) => !(enabled ? agentKeys : nativeOffKeys).has(key))
+  const unsupported = keys.filter((key) => !agentKeys.has(key))
   const legacy = unsupported.length > 0 && !keys.some((key) => nativeKeys.includes(key))
   if (!legacy && unsupported.length > 0)
     yield* Effect.logWarning("ignored unsupported agent fields", { path: file.filepath, fields: unsupported })
@@ -357,8 +365,6 @@ const decode = Effect.fnUntraced(function* (
     /^[^#]+$/.test(markdown.data.variant)
       ? { ...markdown.data, model: `${markdown.data.model}#${markdown.data.variant}` }
       : markdown.data
-  const parsed = !enabled && !legacy ? { ...data } : data
-  if (!enabled && !legacy) delete parsed.model_permissions
   const agent = legacy
     ? Option.getOrUndefined(
         Option.map(
@@ -366,7 +372,7 @@ const decode = Effect.fnUntraced(function* (
           ConfigMigrateV1.migrateAgent,
         ),
       )
-    : Option.getOrUndefined(decodeAgent({ ...parsed, system: body }, { errors: "all" }))
+    : Option.getOrUndefined(decodeAgent({ ...data, system: body }, { errors: "all" }))
   const declarations = ProfileConfig.declaration(name, { ...markdown.data, system: body }, file.filepath)
   if (!agent) return { documents: [], lost: declarations, declarations: [] } satisfies Source
   const lost =

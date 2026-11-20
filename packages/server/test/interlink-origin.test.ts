@@ -287,7 +287,9 @@ it.live("managed, Interlink and its marker on: labels by route; the user name fo
     const root = (yield* tmpdirScoped("opencode-interlink-marker-")).path
     const fixture = (name: string) => path.join(import.meta.dir, "fixture", "origin-plugins", name)
     const marker = { experimental: { interlink: { enabled: true, marker: true } } }
-    yield* setup(root, { project: { ...marker, plugins: [fixture("effect")] }, quiet: on })
+    // ACF: CP-ocp-117. An unset marker follows `enabled`, so the quiet project turns it off explicitly.
+    const silent = { experimental: { interlink: { enabled: true, marker: false } } }
+    yield* setup(root, { project: { ...marker, plugins: [fixture("effect")] }, quiet: silent })
     const global = path.join(root, "global", "opencode.jsonc")
     const result = yield* serve(root, "managed", async (client) => {
       const project = path.join(root, "project")

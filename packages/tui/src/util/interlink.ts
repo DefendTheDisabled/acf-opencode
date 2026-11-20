@@ -81,7 +81,7 @@ export function interlinkBody(text: string) {
 }
 
 /**
- * Whether Interlink is on in a Location's configuration, folded as the server folds `experimental.interlink.enabled`
+ * Whether Interlink is on in a Location's configuration, folded as the server folds `interlink.enabled`
  * (`InterlinkConfig.read` in Core): documents in order, the last one that sets the key wins, unset is off. Undefined
  * while the configuration has not loaded (or its read failed): not known, which is neither on nor off (B3-01).
  */
@@ -89,9 +89,7 @@ export function interlinkOn(entries: ReadonlyArray<ConfigEntry> | undefined): bo
   if (entries === undefined) return undefined
   return entries.reduce<boolean>(
     (on, entry) =>
-      entry.type === "document" && entry.info.experimental?.interlink?.enabled !== undefined
-        ? entry.info.experimental.interlink.enabled
-        : on,
+      entry.type === "document" && entry.info.interlink?.enabled !== undefined ? entry.info.interlink.enabled : on,
     false,
   )
 }

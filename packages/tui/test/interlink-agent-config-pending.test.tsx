@@ -14,7 +14,7 @@ async function probe(input: { viewed: boolean; home: boolean; held?: boolean; ar
   const requested = Promise.withResolvers<void>()
   const prompted = Promise.withResolvers<void>()
   const changes: Array<{ type: string; body: unknown }> = []
-  const entries = (on: boolean) => [{ type: "document", info: { experimental: { interlink: { enabled: on } } } }]
+  const entries = (on: boolean) => [{ type: "document", info: { interlink: { enabled: on } } }]
   const session = {
     id: "ses_foreign",
     projectID: "foreign",

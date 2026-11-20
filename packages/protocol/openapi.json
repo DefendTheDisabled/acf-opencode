@@ -18925,7 +18925,7 @@
               "required": ["alias", "model"],
               "additionalProperties": false
             },
-            "description": "Ordered target-owned model profiles selected by exact alias; aliases must be unique. The first is the default and sets the agent's model; a scalar model is then ignored. The subagent tool uses model_profile. With experimental.acf_role_profiles enabled, current identity matches provider and model ID, not variant. Repeated model keys are diagnosed without dropping the agent; their membership is unknown. A matching profile supplies the default effort when no explicit or saved effort wins. Existing child resume and variant governance is unchanged."
+            "description": "Ordered target-owned model profiles selected by exact alias; aliases must be unique. The first is the default and sets the agent's model; a scalar model is then ignored. The subagent tool uses model_profile. Where role features are on (the configuration declares a model-tagged prompt, model_permissions or a retirement), current identity matches provider and model ID, not variant. Repeated model keys are diagnosed without dropping the agent; their membership is unknown. A matching profile supplies the default effort when no explicit or saved effort wins. Existing child resume and variant governance is unchanged."
           },
           "task_budget": {
             "type": "integer",
@@ -18963,7 +18963,7 @@
             "type": "string",
             "minLength": 1,
             "pattern": "^\\S[\\s\\S]*\\S$|^\\S$|^$",
-            "description": "Replace this ID with the encoded role#profile-alias selection. This is not an agent definition and cannot contain definition fields. Requires experimental.acf_role_profiles. Stored models and effort are retained; the profile supplies only an absent model or a fresh agent-only default."
+            "description": "Replace this ID with the encoded role#profile-alias selection. This is not an agent definition and cannot contain definition fields. Declaring it turns role features on for the whole configuration. Stored models and effort are retained; the profile supplies only an absent model or a fresh agent-only default."
           }
         },
         "required": ["superseded_by"],
@@ -19035,6 +19035,36 @@
       "Config.Compaction.Percent": {
         "type": "string",
         "pattern": "^([1-9]\\d?(\\.\\d+)?)%$"
+      },
+      "Config.ContentFilterFallback": {
+        "type": "object",
+        "properties": {
+          "models": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Selected model to fallback model, both as provider/model. OpenCode retries blocks, then switches to the fallback. A root session returns once; after that it switches at min(repeat, 3) counted blocks and stays on the fallback until an explicit model selection. A subagent stays after its first switch until a profile selection. Built and tested for Anthropic models."
+          },
+          "retry_only": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "repeat": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0
+          },
+          "window_seconds": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0
+          }
+        },
+        "required": ["models"],
+        "additionalProperties": false
       },
       "Config.DirectoryEncoded": {
         "type": "object",
@@ -19477,13 +19507,27 @@
               "$ref": "#/components/schemas/Config.ProviderEncoded"
             }
           },
+          "interlink": {
+            "$ref": "#/components/schemas/Config.Interlink"
+          },
+          "permission_timeout": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0
+          },
+          "continue_loop_on_deny": {
+            "type": "boolean"
+          },
+          "work_dir": {
+            "type": "string"
+          },
+          "content_filter_fallback": {
+            "$ref": "#/components/schemas/Config.ContentFilterFallback"
+          },
+          "cache_hold": {},
           "experimental": {
             "type": "object",
             "properties": {
-              "acf_role_profiles": {
-                "type": "boolean"
-              },
-              "cache_hold": {},
               "fast_models": {
                 "type": "array",
                 "items": {
@@ -19553,9 +19597,6 @@
                 "minimum": 0,
                 "maximum": 9007199254740991
               },
-              "interlink": {
-                "$ref": "#/components/schemas/ConfigExperimental.Interlink"
-              },
               "location_idle_timeout": {
                 "anyOf": [
                   {
@@ -19566,20 +19607,6 @@
                     "enum": [false]
                   }
                 ]
-              },
-              "content_filter_fallback": {
-                "$ref": "#/components/schemas/ConfigExperimental.ContentFilterFallback"
-              },
-              "permission_timeout": {
-                "type": "integer",
-                "maximum": 9007199254740991,
-                "exclusiveMinimum": 0
-              },
-              "continue_loop_on_deny": {
-                "type": "boolean"
-              },
-              "work_dir": {
-                "type": "string"
               },
               "policies": {
                 "type": "array",
@@ -19612,6 +19639,28 @@
               }
             },
             "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "Config.Interlink": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "pair_limit": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0
+          },
+          "per_turn": {
+            "type": "integer",
+            "maximum": 9007199254740991,
+            "exclusiveMinimum": 0
+          },
+          "marker": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false
@@ -20182,58 +20231,6 @@
           }
         },
         "required": ["directory"],
-        "additionalProperties": false
-      },
-      "ConfigExperimental.ContentFilterFallback": {
-        "type": "object",
-        "properties": {
-          "models": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "string"
-            },
-            "description": "Selected model to fallback model, both as provider/model. OpenCode retries blocks, then switches to the fallback. A root session returns once; after that it switches at min(repeat, 3) counted blocks and stays on the fallback until an explicit model selection. A subagent stays after its first switch until a profile selection. Built and tested for Anthropic models."
-          },
-          "retry_only": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "repeat": {
-            "type": "integer",
-            "maximum": 9007199254740991,
-            "exclusiveMinimum": 0
-          },
-          "window_seconds": {
-            "type": "integer",
-            "maximum": 9007199254740991,
-            "exclusiveMinimum": 0
-          }
-        },
-        "required": ["models"],
-        "additionalProperties": false
-      },
-      "ConfigExperimental.Interlink": {
-        "type": "object",
-        "properties": {
-          "enabled": {
-            "type": "boolean"
-          },
-          "pair_limit": {
-            "type": "integer",
-            "maximum": 9007199254740991,
-            "exclusiveMinimum": 0
-          },
-          "per_turn": {
-            "type": "integer",
-            "maximum": 9007199254740991,
-            "exclusiveMinimum": 0
-          },
-          "marker": {
-            "type": "boolean"
-          }
-        },
         "additionalProperties": false
       },
       "ConfigShell.Option": {

@@ -68,10 +68,25 @@ const persistent = (giveUpAfter: number | false = 10_800_000) =>
     yield* settings.transform((editor) => editor.configure({ persistent: true, giveUpAfter }))
     return yield* SessionRunnerRetry.policy(sessionID)
   })
+// ACF: CP-ocp-117. Persistent retry is on by default, so the standard policy needs `persistent: false`.
+const standard = Effect.gen(function* () {
+  const settings = yield* SessionRetrySettings.Service
+  yield* settings.transform((editor) => editor.configure({ persistent: false }))
+  return yield* SessionRunnerRetry.policy(sessionID)
+})
 const exact = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(Effect.provideService(Random.Random, { nextDoubleUnsafe: () => 0.5, nextIntUnsafe: () => 0 }))
 
 describe("persistent session retries (CP-ocp-054)", () => {
+  it.effect("persistent retry is on when nothing sets it (CP-ocp-117)", () =>
+    Effect.gen(function* () {
+      expect((yield* SessionRetrySettings.Service).get()).toEqual({ persistent: true, giveUpAfter: 10_800_000 })
+      const policy = yield* SessionRunnerRetry.policy(sessionID)
+      for (let i = 0; i < 8; i++) expect((yield* policy(input(internal))).retry).toBe(true)
+      expect(yield* policy(input(internal))).toEqual({ retry: false })
+    }),
+  )
+
   for (const started of [false, true])
     it.effect(`T-1 standard equals ModelRetry with started=${started} and response marks`, () =>
       Effect.gen(function* () {
@@ -85,7 +100,7 @@ describe("persistent session retries (CP-ocp-054)", () => {
         ]
         const run = (wrapped: boolean) =>
           Effect.gen(function* () {
-            const policy = wrapped ? yield* SessionRunnerRetry.policy(sessionID) : yield* ModelRetry.policy
+            const policy = wrapped ? yield* standard : yield* ModelRetry.policy
             const results = []
             for (const cause of causes) {
               const result = yield* policy(input(cause, started))
@@ -457,7 +472,7 @@ describe("persistent session retries (CP-ocp-054)", () => {
   it.effect("T-12 settings snapshot applies only to new policies, and scoped transforms dispose", () =>
     Effect.gen(function* () {
       const settings = yield* SessionRetrySettings.Service
-      const before = yield* SessionRunnerRetry.policy(sessionID)
+      const before = yield* standard
       yield* Effect.scoped(
         Effect.gen(function* () {
           yield* settings.transform((editor) => editor.configure({ persistent: true, giveUpAfter: 1 }))

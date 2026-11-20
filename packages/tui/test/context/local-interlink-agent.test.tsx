@@ -18,10 +18,10 @@ const sessions: SessionInfo[] = [
   session("ses_secret", undefined, "secret"),
   { ...session("ses_child", undefined, "general"), parentID: "ses_plan" },
 ]
-const on: ConfigEntry[] = [{ type: "document", info: { experimental: { interlink: { enabled: true } } } }]
+const on: ConfigEntry[] = [{ type: "document", info: { interlink: { enabled: true } } }]
 const off: ConfigEntry[] = [
-  { type: "document", info: { experimental: { interlink: { enabled: true } } } },
-  { type: "document", info: { experimental: { interlink: { enabled: false } } } },
+  { type: "document", info: { interlink: { enabled: true } } },
+  { type: "document", info: { interlink: { enabled: false } } },
 ]
 
 async function current(input: { entries: ConfigEntry[]; sessionID: string; args?: { agent?: string } }) {

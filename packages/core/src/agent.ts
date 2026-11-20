@@ -83,21 +83,15 @@ const layer = Layer.effect(
     const checked = (data: Data) => {
       if (data.checked) return data.checked
       const loss = data.profiles?.lost?.[0]
-      const disabled = !data.profiles?.enabled && data.profiles?.declarations?.[0]
+      // ACF: CP-ocp-117. A configuration that declares a role feature turns role features on, so a declaration is
+      // never refused for a missing switch.
       data.checked = {
         resolutions: ProfileAgent.resolutions(data.agents, data.profiles),
         failure: loss
           ? new ProfileAgent.ConfigurationError(loss.agent, loss.field, loss.reason, loss.source)
-          : disabled
-            ? new ProfileAgent.ConfigurationError(
-                disabled.agent,
-                disabled.field,
-                "this declaration requires experimental.acf_role_profiles: true",
-                disabled.source,
-              )
-            : Array.fromIterable(data.agents.values())
-                .map((item) => ProfileAgent.refusal(item, data.profiles))
-                .find((item) => item !== undefined),
+          : Array.fromIterable(data.agents.values())
+              .map((item) => ProfileAgent.refusal(item, data.profiles))
+              .find((item) => item !== undefined),
       }
       return data.checked
     }

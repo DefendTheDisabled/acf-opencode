@@ -870,8 +870,7 @@ test("choosing a terminal leaves the keyboard in it, from the prompt and from a 
     if (url.pathname === "/api/experimental/persistent-pty/pty_root/connect-token")
       return json({ data: { ticket: "fixture" } })
     // With the server's continue_loop_on_deny on, Reject asks for a reason in an editor (CP-ocp-059).
-    if (url.pathname === "/api/config")
-      return json([{ type: "document", info: { experimental: { continue_loop_on_deny: true } } }])
+    if (url.pathname === "/api/config") return json([{ type: "document", info: { continue_loop_on_deny: true } }])
     return fake.handler(url, request)
   }, events)
   const server = Bun.serve({
