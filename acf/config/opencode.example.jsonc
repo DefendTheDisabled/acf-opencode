@@ -10,22 +10,30 @@
 // The agents' system prompts come from the ACF hub
 // (https://github.com/DefendTheDisabled/agentic-collaboration-framework). The "system" lines below read
 // prompts/roles/<role>.md next to this file; put the hub's prompts folder there, or delete the "system" lines to use
-// OpenCode's default prompt.
+// OpenCode's default prompt. OpenCode logs a warning if a referenced prompt file is missing or unreadable; an agent
+// whose "system" resolves to empty uses OpenCode's default system prompt.
 {
   "default_agent": "principal",
 
-  // Agents ask before using folders outside the project. One exception: read-only access anywhere under the system
-  // temp folder does not ask (see ACF-CHANGES.md, Shells and working folders). Permission rules are approvals for
-  // the tools OpenCode recognizes, not a sandbox.
+  // For projects in a local folder, agents ask before using folders outside the project, except folders allowed
+  // below. Read-only file access under the system temp folder skips this check; the tool's own permissions still
+  // apply. Under the system temp folder, the first write outside both the project and OpenCode's temp folder is
+  // refused once, with guidance, and retrying the same path follows these rules (see ACF-CHANGES.md in the
+  // acf-opencode repository, Shells and working folders). The last matching rule applies. Permission rules are
+  // approvals for the tools OpenCode recognizes, not a sandbox.
   "permissions": [
     { "action": "external_directory", "resource": "*", "effect": "ask" },
+    // OpenCode's own temp folder: replace the placeholder with the path `debug paths` prints as tmp, keep the /**
+    // suffix, and use forward slashes on Windows. Omit this rule if that path contains a literal * or ?, or a literal
+    // backslash on Linux or macOS.
+    { "action": "external_directory", "resource": "<OpenCode temp folder>/**", "effect": "allow" },
     // Optional: a folder agents may use without asking.
     // { "action": "external_directory", "resource": "<path to an agent work folder>/**", "effect": "allow" },
   ],
 
-  // Retry provider outage failures after nominal waits doubling from 2 to 256 seconds. Retrying stops after eight retries in one outage,
-  // or at the next failure once 15 minutes (900000 milliseconds) of failing time have passed. It is not a wall-clock
-  // limit, and usage-limit waits that a provider plugin vouches for are not counted.
+  // Retry provider outage failures with exponential backoff, nominal waits from 2 to 256 seconds. Retrying stops after
+  // eight retries in one outage, or at the next failure once 15 minutes (900000 milliseconds) of failing time have
+  // passed. It is not a wall-clock limit, and usage-limit waits that a provider plugin vouches for are not counted.
   "retry": { "persistent": true, "give_up_after": 900000 },
 
   "experimental": {
@@ -46,11 +54,15 @@
     // A separate folder for agents' working files.
     // "work_dir": "<path to an agent work folder>",
     // While an agent waits on a subagent, re-sends its last eligible request with a short ping to keep a one-hour
-    // prompt cache warm. Each hold is a real request, billed or counted against usage limits, and may miss.
-    // Anthropic's API qualifies once enabled; other providers (Claude on Vertex, Bedrock, OpenRouter) need their
-    // own entry inside this block, for example "providers": { "amazon-bedrock": { "enabled": true } } next to
-    // "enabled". agents.<name>.cache_hold overrides it per agent. Automatic caches without explicit cache
-    // breakpoints, such as OpenAI's, are not held yet; support is planned.
+    // prompt cache warm. Each hold is a real request, billed or counted against usage limits, and may miss. Holds
+    // require OpenCode's native HTTP transport with explicit cache breakpoints whose TTLs exceed the hold interval;
+    // five-minute breakpoints do not qualify at the default interval. To request a one-hour TTL on supported
+    // breakpoints, set "settings": { "cache": { "ttl": "1h" } } on the provider's entry in the top-level "providers"
+    // map. The anthropic provider on Anthropic Messages needs no separate opt-in; other providers (Claude on Vertex,
+    // Bedrock, OpenRouter, Anthropic-compatible gateways) also need their own entry inside this cache_hold block, for
+    // example "providers": { "amazon-bedrock": { "enabled": true } } next to "enabled". agents.<name>.cache_hold
+    // overrides it per agent.
+    // OpenAI requests are not held; support for caches without explicit breakpoints is planned.
     // "cache_hold": { "enabled": true, "interval_seconds": 3000, "max_holds": 3 },
     // Replaces the built-in list of OpenAI model IDs eligible for per-conversation Fast requests; [] turns Fast off.
     // "fast_models": ["<OpenAI model id>"],
@@ -64,12 +76,14 @@
   },
 
   // ACF's plugins (ICM for context management, SAMS for state, ISC for coordination) have their own repositories;
-  // the README lists them. Each names the acf-opencode release it was tested against.
+  // the acf-opencode README lists them. For an installable plugin, use the acf-opencode release named in its README.
   "plugins": [],
 
-  // ACF's four roles. The first model profile is the agent's default model; a delegating agent picks another by its
-  // alias, for example one from another model family for review. One profile per agent is enough to begin: delete
-  // the lines for a provider you do not use. Aliases are yours to choose (lower case, up to 32 characters).
+  // Four of ACF's roles, enough to use model profiles and delegation without the hub. The hub defines the full set
+  // with their prompts; its configuration replaces this block. The first model profile is the agent's default model;
+  // a delegating agent picks another by its alias, for example one from another model family for review. One profile
+  // per agent is enough to begin: delete the lines for a provider you do not use. Aliases are yours to choose (lower
+  // case, up to 32 characters).
   //
   // These agents may edit files, run shell commands and fetch web pages without asking. That is ACF's choice for
   // working agents, not a restriction: use "ask" for any action you want to approve.
