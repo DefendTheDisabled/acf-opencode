@@ -310,6 +310,8 @@ export const peer = {
   loading: (project: string) => `loading project ${project}; nothing was decided yet, retry`,
   loadsBusy: "this service is loading other projects for remote items; nothing was decided, retry",
   stopping: "the session is being stopped by its user; nothing was decided, retry",
+  roles: (target: string) =>
+    `this service cannot read its agent roles for ${target} (its role configuration is incompatible); nothing was decided, retry`,
   /** K 3.2 step 3: one wording for a session that does not exist and one this context may not reach. */
   nonexistent: (sessionID: string, context: string) =>
     `No session reachable from ${context} matches ${sessionID}: it does not exist here, or this context may not reach it.`,

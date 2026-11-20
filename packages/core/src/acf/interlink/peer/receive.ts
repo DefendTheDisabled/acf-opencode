@@ -1,7 +1,7 @@
 export * as InterlinkPeerReceive from "./receive.js"
 
 import { and, eq, sql } from "drizzle-orm"
-import { Effect, Fiber, Option } from "effect"
+import { Cause, Effect, Fiber, Option } from "effect"
 import path from "path"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import type { AcfOrigin } from "@opencode/schema/acf-origin"
@@ -385,18 +385,41 @@ export const make = (
         return { type: "read", read: done.value } as const
       })
 
+    /**
+     * A read of the target's roles in B's own configuration. `Agent.select`'s generation check throws on an
+     * incompatible role configuration (a defect). That is B's own condition, not a decision on the item: the caller
+     * answers it retryably, with no receipt and no row, so a fix to the configuration lets the item through (the
+     * lead's decision on the co-owner's C1 note). Never a final refusal.
+     */
+    const roles = <A>(read: Effect.Effect<A>) =>
+      read.pipe(
+        Effect.map((value) => ({ type: "ok", value }) as const),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause)
+            : Effect.logWarning("Interlink could not read a peer item's target roles").pipe(
+                Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                Effect.as({ type: "broken" } as const),
+              ),
+        ),
+      )
+    const rolesBroken = (target: string) => deferred(InterlinkText.peer.roles(target), RETRY_LOADING_MS)
+
     /** The target's identity, read in its own Location, within the cold-load wait. */
     const identified = (session: SessionSchema.Info, context: string) =>
       coldWait(
         session.location,
         context,
-        readPart.identify(session).pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(undefined))),
+        roles(
+          readPart.identify(session).pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(undefined))),
+        ),
       )
 
     /**
      * K 3.2 step 6 with C1: the item's resources against B's own reading now, after resolving the item's agent ID
-     * through B's own `Agent.select` in the target's Location. The bare ID always; the `#alias` only when the item
-     * names one, against the session's actual selection.
+     * through B's own `Agent.select` in the target's Location. Exactly one bare ID, compared always; at most one
+     * `#alias`, compared only when the item names one, against the session's actual selection. Any other shape
+     * refuses ("any other difference refuses").
      */
     const authorized = Effect.fnUntraced(function* (
       session: SessionSchema.Info,
@@ -404,18 +427,23 @@ export const make = (
       agentID: string,
       profile: AcfAgentIdentity.Profile,
     ) {
-      const bare = resources.find((resource) => !resource.includes("#"))
-      const named = resources.find((resource) => resource.includes("#"))
-      if (bare === undefined || resources.length > 2) return false
-      const resolved = yield* readPart
-        .located(session, () =>
-          Effect.gen(function* () {
-            const agents = yield* Agent.Service
-            return (yield* agents.select(Agent.ID.make(bare))).info?.id as string | undefined
-          }),
-        )
-        .pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(undefined)))
-      if (resolved !== agentID) return false
+      const bares = resources.filter((resource) => !resource.includes("#"))
+      const names = resources.filter((resource) => resource.includes("#"))
+      if (bares.length !== 1 || names.length > 1) return false
+      const bare = bares[0]
+      const named = names[0]
+      const resolved = yield* roles(
+        readPart
+          .located(session, () =>
+            Effect.gen(function* () {
+              const agents = yield* Agent.Service
+              return (yield* agents.select(Agent.ID.make(bare))).info?.id as string | undefined
+            }),
+          )
+          .pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(undefined))),
+      )
+      if (resolved.type === "broken") return "broken" as const
+      if (resolved.value !== agentID) return false
       if (named === undefined) return true
       return profile.state === "known" && named === InterlinkIdentity.resources(agentID, profile)[1]
     })
@@ -624,31 +652,36 @@ export const make = (
       // Steps 4-5, outside every lock: the target's own Location, loaded within the wait or deferred.
       const read = yield* identified(session, member.contextID)
       if (read.type === "defer") return read.answer
-      if (read.read === undefined)
+      if (read.read.type === "broken") return yield* rolesBroken(to)
+      const found = read.read.value
+      if (found === undefined)
         return yield* refuse(
           incoming,
           refusal(InterlinkText.peer.nonexistent(to, member.contextID), InterlinkText.peer.nonexistentRevisit),
         )
-      if (!read.read.on)
-        return yield* refuse(incoming, refusal(InterlinkText.peer.off(to), InterlinkText.peer.offRevisit))
+      if (!found.on) return yield* refuse(incoming, refusal(InterlinkText.peer.off(to), InterlinkText.peer.offRevisit))
       // An unresolved agent is refused, never authorized as the empty resource (K 3.2 step 4).
-      const agentID = read.read.missing ? undefined : (read.read.identity.agentID ?? session.agent)
+      const agentID = found.missing ? undefined : (found.identity.agentID ?? session.agent)
       if (agentID === undefined || agentID === "")
         return yield* refuse(incoming, refusal(InterlinkText.peer.noAgent(to), InterlinkText.peer.defaultRevisit))
-      if (
-        kind === "task" &&
-        !(yield* readPart.reachable(session).pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(false))))
-      )
-        return yield* refuse(incoming, refusal(InterlinkText.peer.noReturnTool(to), InterlinkText.peer.revisitNew))
-      const profile = read.read.identity.profile
+      if (kind === "task") {
+        const reachable = yield* roles(
+          readPart.reachable(session).pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(false))),
+        )
+        if (reachable.type === "broken") return yield* rolesBroken(to)
+        if (!reachable.value)
+          return yield* refuse(incoming, refusal(InterlinkText.peer.noReturnTool(to), InterlinkText.peer.revisitNew))
+      }
+      const profile = found.identity.profile
       if (profile.state === "unknown")
         return yield* refuse(
           incoming,
           refusal(InterlinkText.peer.profileUnknown(to), InterlinkText.peer.defaultRevisit),
         )
       // Step 6: the authorization match, after B's own pointer resolution (C1).
-      if (!(yield* authorized(session, item.resources, agentID, profile)))
-        return yield* refuse(incoming, refusal(InterlinkText.peer.changed, InterlinkText.peer.changedRevisit))
+      const match = yield* authorized(session, item.resources, agentID, profile)
+      if (match === "broken") return yield* rolesBroken(to)
+      if (!match) return yield* refuse(incoming, refusal(InterlinkText.peer.changed, InterlinkText.peer.changedRevisit))
       // Step 7: no pair refusal at B (L4); B observes after the commit.
       const facts = yield* peer.items!.describe(session.id)
       const at = yield* now
@@ -992,12 +1025,15 @@ export const make = (
       const read = yield* coldWait(
         where,
         member.contextID,
-        readPart
-          .catalog(where, Agent.ID.make(body.agentID), body.modelProfile, raw)
-          .pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(undefined))),
+        roles(
+          readPart
+            .catalog(where, Agent.ID.make(body.agentID), body.modelProfile, raw)
+            .pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(undefined))),
+        ),
       )
       if (read.type === "defer") return read.answer
-      const catalog = read.read
+      if (read.read.type === "broken") return yield* rolesBroken(target)
+      const catalog = read.read.value
       if (catalog === undefined) return yield* missing()
       if (!catalog.on)
         return yield* refuse(
