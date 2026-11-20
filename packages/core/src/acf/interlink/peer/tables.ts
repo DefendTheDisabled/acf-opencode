@@ -180,6 +180,8 @@ export const ScopeTable = sqliteTable(
     context: text().notNull(),
     admission: text(),
     own_admission: text(),
+    /** This home's ServiceID when the scope began: a copy, which N gives a new one, ends what it inherited (K 3.8). */
+    own_service: text(),
     epoch: integer().notNull(),
     state: text().$type<"valid" | "held" | "ended">().notNull(),
     since: integer(),
@@ -208,7 +210,7 @@ export const peerTableStatements = [
   "CREATE UNIQUE INDEX IF NOT EXISTS _acf_interlink_out_call_idx ON _acf_interlink_out(local_session, local_message, local_call)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_out_in_flight_idx ON _acf_interlink_out(id) WHERE in_flight IS NOT NULL",
   "CREATE TABLE IF NOT EXISTS _acf_interlink_in (peer_service TEXT NOT NULL, id TEXT NOT NULL, context TEXT NOT NULL, kind TEXT NOT NULL, digest TEXT, decision TEXT NOT NULL, result TEXT, result_sealed_at INTEGER, row_id TEXT, target TEXT, epoch INTEGER, pending_input TEXT, reason TEXT, time_created INTEGER NOT NULL, time_decided INTEGER, PRIMARY KEY (peer_service, id))",
-  "CREATE TABLE IF NOT EXISTS _acf_interlink_scope (peer_service TEXT NOT NULL, context TEXT NOT NULL, admission TEXT, own_admission TEXT, epoch INTEGER NOT NULL, state TEXT NOT NULL, since INTEGER, reason TEXT, swept INTEGER, end_cause TEXT, last_contact INTEGER, reconcile_due INTEGER, PRIMARY KEY (peer_service, context))",
+  "CREATE TABLE IF NOT EXISTS _acf_interlink_scope (peer_service TEXT NOT NULL, context TEXT NOT NULL, admission TEXT, own_admission TEXT, own_service TEXT, epoch INTEGER NOT NULL, state TEXT NOT NULL, since INTEGER, reason TEXT, swept INTEGER, end_cause TEXT, last_contact INTEGER, reconcile_due INTEGER, PRIMARY KEY (peer_service, context))",
 ]
 
 /** A `peer_*` column that exists with another type, or a table that cannot be read: the base step fails (K 2.8.1). */

@@ -37,6 +37,12 @@ type DB = Database.Interface["db"]
 export type Stamp = (ms: number) => Timestamp
 
 /**
+ * The item port's stamp in production (slice 6): RFC 3339 UTC with milliseconds, the form N's codec writes.
+ * TODO(CP-ocp-113, N-02): replace with N's checked stamp from `InterlinkNetworkCodec` when N-02 lands.
+ */
+export const stamp: Stamp = (ms) => new Date(ms).toISOString()
+
+/**
  * What an item K writes needs beyond its row: N's time encoding (`stamp`) and two of K's own reads, the holder
  * session's first-hand attestation (K 6.1) and a session's facts for a stored result (K 3.2 step 10). Until it is set,
  * K's writers leave each duty in place (it is derived from durable facts, K 2.8.3): nothing is fabricated or lost.

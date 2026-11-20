@@ -283,7 +283,14 @@ export const make = (
       if (value.admission !== member.admission || value.ownAdmission !== member.ownAdmission) return yield* stale
       const scope = yield* InterlinkPeerScope.scopeOf(db, member.serviceID, member.contextID)
       if (scope === undefined)
-        yield* InterlinkPeerRecords.firstScope(db, member.serviceID, member.contextID, value, yield* now)
+        yield* InterlinkPeerRecords.firstScope(
+          db,
+          member.serviceID,
+          member.contextID,
+          value,
+          InterlinkPeerScope.own(peer)?.serviceID,
+          yield* now,
+        )
       else if (
         scope.state !== "valid" ||
         scope.admission !== value.admission ||

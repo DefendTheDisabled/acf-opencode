@@ -57,6 +57,38 @@ export const make = (
     const owners: Tries = new Map()
     const rereads: Tries = new Map()
     let fiber: Fiber.Fiber<void> | undefined
+    /** When the open-relationship check is next due; undefined while no relationship is open (slice 6). */
+    let check: number | undefined
+
+    /**
+     * The scopes with an open relationship (K 3.8): an open task this home holds for a peer, or one it sent that the
+     * peer accepted or may have (an item still owed was never exposed, so no relationship holds it open).
+     */
+    const openScopes = Effect.gen(function* () {
+      const sent = yield* db
+        .selectDistinct({ service: Out.peer_service, context: Out.context })
+        .from(Out)
+        .where(
+          and(
+            inArray(Out.kind, ["task", "start"]),
+            eq(Out.task_state, "open"),
+            inArray(Out.delivery, ["uncertain", "accepted"]),
+          ),
+        )
+        .all()
+        .pipe(Effect.orDie)
+      const held = yield* db
+        .selectDistinct({ service: Rows.peer_service, context: Rows.peer_context })
+        .from(Rows)
+        .where(and(sql`${Rows.sender_session} IS NULL`, eq(Rows.kind, "task"), eq(Rows.state, "open")))
+        .all()
+        .pipe(Effect.orDie)
+      const keys = new Set<string>()
+      for (const row of [...sent, ...held])
+        if (row.service !== null && row.context !== null)
+          keys.add(InterlinkPeerScope.scopeKey(row.service, row.context))
+      return [...keys]
+    })
 
     /**
      * One retry set (K 2.8.8): each key whose time has come is tried once. `done` (work found) and `dropped` forget
@@ -115,12 +147,20 @@ export const make = (
         return "dropped" as const
       // The value is copied out and the guard released before anything is applied: the end handler takes the
       // database's permit and recipients' gates, never while holding N's guard (K 2.4a's lock order).
-      const value = yield* Effect.acquireUseRelease(
+      const read = yield* Effect.acquireUseRelease(
         validity(service as ServiceID, context as ContextID),
-        (taken) => Effect.succeed("type" in taken ? undefined : taken.value),
+        (taken) =>
+          Effect.succeed(
+            "type" in taken ? undefined : { value: taken.value, contact: JSON.stringify(taken.registeredContact) },
+          ),
         (taken) => ("type" in taken ? Effect.void : Effect.sync(() => taken.release())),
       )
-      if (value === undefined) return "busy" as const
+      if (read === undefined) return "busy" as const
+      const value = read.value
+      // ACF: CP-ocp-113 (R1-M1; slice 6): a changed endpoint or incarnation since the last read asks for a round.
+      const seen = peer.contacts.get(key)
+      peer.contacts.set(key, read.contact)
+      if (seen !== undefined && seen !== read.contact) yield* reconcile.mark(service, context, yield* now)
       const verified =
         (value.type === "valid" &&
           scope.state === "valid" &&
@@ -215,6 +255,25 @@ export const make = (
       const at = yield* now
       const deadlines: number[] = []
       let found = false
+
+      // ACF: CP-ocp-113 (K 2.8.2, 3.8, 4.4; slice 6). N's local events, in arrival order: a contact brings attempts
+      // forward and may start a round; an address change starts one; a membership change goes through the fence.
+      // `dispatch-off` was handled where it arrived (`linkDown`); the 1b-own events are not produced in 1a.
+      for (const event of peer.events.splice(0)) {
+        found = true
+        if (event.type === "reachable") yield* reconcile.reachable(event.serviceID, event.context, event.bootID)
+        else if (event.type === "address-changed") yield* reconcile.addressChanged(event.serviceID)
+        else if (event.type === "membership-changed") yield* life.apply(event.serviceID, event.context, event.value)
+      }
+      // The open-relationship check (K 3.8, the co-owner's five bounds): once a minute, only while an open relationship
+      // exists, each such scope reread outside any transaction through the same path as a reread, so an end N
+      // recorded and could not announce closes through the one fence. No relationship open, no timer.
+      if (peer.fact.type === "active" && (check === undefined || at >= check)) {
+        const keys = yield* openScopes
+        for (const key of keys) peer.rereads.add(key)
+        check = keys.length === 0 ? undefined : at + settings.openCheckMs
+      }
+      if (check !== undefined) deadlines.push(check)
 
       const rereadSteps = { steps: settings.rereadSteps, every: settings.rereadEveryMs }
       // Notices whose admission failed after their commit: 1, 5 and 30 s, then every 5 minutes, never each pass.

@@ -22,9 +22,12 @@ import type {
   Binding,
   Busy,
   ContextID,
+  DispatchOpenResult,
+  DispatchState,
   EnrollmentFact,
   FrozenItem,
   HostID,
+  LocalPeerEvent,
   PeerSetupFailure,
   PositiveDecimal,
   QueryObservation,
@@ -187,6 +190,31 @@ export interface NetworkInput {
   readonly query?: (context: ContextID, target: ServiceID, request: QueryRequest) => Effect.Effect<QueryObservation>
   /** N's `attemptDeadline` (N 16.2.2): 10,000 ms total, when N gives none. */
   readonly attemptDeadline?: number
+  /**
+   * Slice 6 (N 16.2 local table): N's `ownServiceID()`, null when N cannot say (null never triggers the copy rule);
+   * `registerHandlers`, once, before opening; `openDispatch(publish)`, after K is `classified`, calling K's `publish`
+   * once inside its opening; `dispatchState()`, read at K's completion cut; `subscribe`, N's local events, delivered
+   * after its guard is released to a handler that must not throw. Absent, K's links stay off this boot.
+   */
+  readonly ownServiceID?: () => ServiceID | null
+  readonly registerHandlers?: (handlers: PeerHandlers) => () => void
+  readonly openDispatch?: (publish: () => Effect.Effect<void>) => Effect.Effect<DispatchOpenResult>
+  readonly dispatchState?: () => DispatchState
+  readonly subscribe?: (handler: (event: LocalPeerEvent) => void) => () => void
+}
+
+/** What K gives N to call (N 16.2.2): B's `receive` and `query`. */
+export interface PeerHandlers {
+  readonly receive: (
+    member: AuthenticatedMember,
+    attempt: Attempt,
+    frozen: FrozenItem,
+  ) => Effect.Effect<ReceiverObservation>
+  readonly query: (
+    member: AuthenticatedMember,
+    context: ContextID,
+    request: QueryRequest,
+  ) => Effect.Effect<QueryPeerObservation>
 }
 
 /** ACF: CP-ocp-113 (2.8.0, 2.11). K's state in memory, for the own view and `peers`; nothing about it is stored. */

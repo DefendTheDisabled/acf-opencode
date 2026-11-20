@@ -17,6 +17,7 @@ import { InterlinkPeerTool } from "@opencode/core/acf/interlink/peer/tool"
 import { InterlinkPeerLife } from "@opencode/core/acf/interlink/peer/life"
 import { InterlinkPeerReconcile } from "@opencode/core/acf/interlink/peer/reconcile"
 import { InterlinkPeerWorker } from "@opencode/core/acf/interlink/peer/worker"
+import { InterlinkPeerBoot } from "@opencode/core/acf/interlink/peer/boot"
 import { InterlinkGates } from "@opencode/core/acf/interlink/gates"
 import { InterlinkLifecycle } from "@opencode/core/acf/interlink/lifecycle"
 import type { Busy, ValidatedSnapshot, Validity } from "@opencode/core/acf/interlink/network/contract"
@@ -158,6 +159,8 @@ export const parts = (
     deliver?: NetworkInput["deliver"]
     query?: NetworkInput["query"]
     attemptDeadline?: number
+    /** Slice 6: the rest of N's local surface, for peer resume. */
+    surface?: Pick<NetworkInput, "ownServiceID" | "registerHandlers" | "openDispatch" | "dispatchState" | "subscribe">
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -171,6 +174,7 @@ export const parts = (
           ...(input.deliver === undefined ? {} : { deliver: input.deliver }),
           ...(input.query === undefined ? {} : { query: input.query }),
           ...(input.attemptDeadline === undefined ? {} : { attemptDeadline: input.attemptDeadline }),
+          ...input.surface,
         },
         ...(input.cut === undefined ? {} : { test: { cut: input.cut } }),
       },
@@ -182,7 +186,6 @@ export const parts = (
     const readPart = yield* InterlinkReads.make(base, rowPart)
     const sendPart = yield* InterlinkSend.make(base, rowPart)
     const gatePart = yield* InterlinkGates.make(base, readPart)
-    const life = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart)
     const receivePart = yield* InterlinkPeerReceive.make(base, rowPart, readPart, sendPart, gatePart.limits)
     const facts = yield* InterlinkPeerFacts.make(base, readPart)
     const queryPart = yield* InterlinkPeerQuery.make(base, readPart, receivePart, facts)
@@ -199,6 +202,11 @@ export const parts = (
       receivePart,
       lifetime,
     )
+    const boot = yield* InterlinkPeerBoot.make(base, dispatch, lifetime, worker, reconcile, {
+      receive: receivePart.receive,
+      query: queryPart.query,
+    })
+    const life = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart, boot.classify)
     base.peer.readiness = readiness
     base.peer.items = portDouble
     return {
@@ -216,6 +224,7 @@ export const parts = (
       reconcile,
       lifetime,
       worker,
+      boot,
     }
   })
 

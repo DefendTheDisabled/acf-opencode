@@ -137,7 +137,7 @@ describe("the hand-written DDL creates what K declares", () => {
       const { db } = yield* Database.Service
       yield* InterlinkPeerTables.peerTables(db)
       yield* InterlinkPeerTables.peerTables(db)
-      expect((yield* columns(db, "_acf_interlink_scope")).length).toBe(12)
+      expect((yield* columns(db, "_acf_interlink_scope")).length).toBe(13)
     }),
   )
 })

@@ -173,12 +173,16 @@ export const setOut = (db: DB, id: string, values: SQLiteUpdateSetSource<typeof 
     .run()
     .pipe(Effect.orDie, Effect.asVoid)
 
-/** The scope on first contact (K 2.4a): `valid`, epoch 1, with the pair N's snapshot holds. */
+/**
+ * The scope on first contact (K 2.4a): `valid`, epoch 1, with the pair N's snapshot holds and this home's ServiceID
+ * (the copy rule's evidence, K 3.8).
+ */
 export const firstScope = (
   db: DB,
   service: string,
   context: string,
   pair: { readonly admission: string; readonly ownAdmission: string },
+  ownService: string | undefined,
   at: number,
 ) =>
   db
@@ -188,6 +192,7 @@ export const firstScope = (
       context,
       admission: pair.admission,
       own_admission: pair.ownAdmission,
+      own_service: ownService ?? null,
       epoch: 1,
       state: "valid",
       since: at,

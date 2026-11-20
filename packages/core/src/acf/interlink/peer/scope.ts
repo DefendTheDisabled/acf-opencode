@@ -9,6 +9,7 @@ import type {
   ContextID,
   EnrollmentFact,
   HostID,
+  LocalPeerEvent,
   PeerSetupFailure,
   ServiceID,
   ValidatedSnapshot,
@@ -123,7 +124,10 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
   /** This boot's enrolment fact, fixed at construction (CP-ocp-114 2.2 step 7). */
   fact: input?.network?.fact ?? absent,
   test: input?.test,
-  /** N's cause when its fact is `unavailable` and K stays `off`: for the own view only. */
+  /**
+   * Why K's links are off this boot: N's cause when its fact is `unavailable` (K stays `off` with no footprint), or
+   * the first failure that took the links down (`linkDown`). For the own view and the links-off wordings.
+   */
   unavailable: undefined as PeerSetupFailure | undefined,
   /** The branch step that failed, if one did: K stays at the state it reached. */
   failed: undefined as { step: string; cause: string; since: number } | undefined,
@@ -166,8 +170,32 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
    */
   resets: new Map<string, number>(),
   carried: new Map<string, number>(),
+  /** N's local surface as handed over (slice 6): peer resume opens dispatch through it and subscribes to its events. */
+  network: input?.network,
+  /** N's local events not yet handled, in arrival order: the worker drains them (K 2.8.2; slice 6). */
+  events: [] as LocalPeerEvent[],
+  /**
+   * A fatal listener loss N reported after a successful open (`dispatch-off`), latched for the boot: the completion
+   * cut never publishes `linked` once it is set (V5-H2).
+   */
+  fatal: undefined as PeerSetupFailure | undefined,
+  /** Per scope, the registered endpoint and incarnation its last read saw (R1-M1): a change asks for reconciliation. */
+  contacts: new Map<string, string>(),
 })
 export type Peer = ReturnType<typeof make>
+
+/**
+ * The links go down for the rest of this boot (K 2.8.0, V5-H2): `links-off` from `classified`, `publishing` or
+ * `linked`, the first cause kept. Synchronous, so N's event handler can call it at once; the worker follows up.
+ */
+export const linkDown = (peer: Peer, failure: PeerSetupFailure) => {
+  if (peer.unavailable === undefined) peer.unavailable = failure
+  if (peer.readiness === "classified" || peer.readiness === "publishing" || peer.readiness === "linked") {
+    peer.readiness = "links-off"
+    peer.since = Date.now()
+  }
+  peer.latch.bump()
+}
 
 export interface Sample {
   /** The scope's epoch the read was of. */

@@ -1,6 +1,6 @@
 export * as AcfInterlink from "./service.js"
 
-import { Cause, Context, Effect, Layer, Stream } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Stream } from "effect"
 import { makeGlobalNode, Node } from "@opencode/util/effect/app-node"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
@@ -32,6 +32,11 @@ import { InterlinkPeerQuery } from "./peer/query.js"
 import { InterlinkPeerDispatch } from "./peer/dispatch.js"
 import { InterlinkPeerTool } from "./peer/tool.js"
 import { InterlinkPeerReceive } from "./peer/receive.js"
+import { InterlinkPeerBoot } from "./peer/boot.js"
+import { InterlinkPeerItems } from "./peer/items.js"
+import { InterlinkPeerLife } from "./peer/life.js"
+import { InterlinkPeerReconcile } from "./peer/reconcile.js"
+import { InterlinkPeerWorker } from "./peer/worker.js"
 
 // Native multi-caller Interlink, the home-global service (CP-ocp-103 §2.1). It owns the `_acf_interlink` rows, their
 // monotone transitions and every admission into a recipient. Location hooks (the tools, the catalog hook and the
@@ -97,14 +102,39 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
     const readPart = yield* InterlinkReads.make(base, rowPart)
     const sendPart = yield* InterlinkSend.make(base, rowPart)
     const gatePart = yield* InterlinkGates.make(base, readPart)
-    const lifePart = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart)
-    // ACF: CP-ocp-113 (K 3.2, 8.2): B's `receive` and `query`, which N calls (slice 6 hands them to N).
+    // ACF: CP-ocp-113 (K 3.2, 8.2): B's `receive` and `query`, which N calls once peer resume registers them.
     const receivePart = yield* InterlinkPeerReceive.make(base, rowPart, readPart, sendPart, gatePart.limits)
     const factsPart = yield* InterlinkPeerFacts.make(base, readPart)
     const queryPart = yield* InterlinkPeerQuery.make(base, readPart, receivePart, factsPart)
     // ACF: CP-ocp-113 (K 2.5, 3.1, 3.6, 2.8.4): A's outbox dispatch and the tool's remote paths.
     const dispatchPart = yield* InterlinkPeerDispatch.make(base, rowPart, gatePart.limits)
     const toolPart = yield* InterlinkPeerTool.make(base, sendPart, dispatchPart)
+    // ACF: CP-ocp-113 (K 2.8, 3.8, 4.4; slice 6): reconciliation, the relationship's lifetime, the worker, and K's
+    // half of startup; the item port from this service's own facts (its timestamp form is N-02's).
+    const reconcilePart = yield* InterlinkPeerReconcile.make(base, rowPart, dispatchPart)
+    const lifetimePart = yield* InterlinkPeerLife.make(
+      base,
+      rowPart,
+      sendPart,
+      dispatchPart,
+      receivePart,
+      reconcilePart,
+    )
+    const workerPart = yield* InterlinkPeerWorker.make(
+      base,
+      rowPart,
+      dispatchPart,
+      sendPart.outbox,
+      reconcilePart,
+      receivePart,
+      lifetimePart,
+    )
+    const bootPart = yield* InterlinkPeerBoot.make(base, dispatchPart, lifetimePart, workerPart, reconcilePart, {
+      receive: receivePart.receive,
+      query: queryPart.query,
+    })
+    base.peer.items = { stamp: InterlinkPeerItems.stamp, attest: factsPart.attest, describe: factsPart.describe }
+    const lifePart = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart, bootPart.classify)
     const bus = base.bus
     const store = base.store
     const projectService = base.projectService
@@ -150,7 +180,35 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
     const captureStop = lifePart.captureStop
     const boot = lifePart.boot
     const loadedHolders = lifePart.loadedHolders
-    const afterRecovery = lifePart.afterRecovery
+    /** Logs and contains a failure of peer resume; an interruption passes through (C12). */
+    const isolated = (what: string) => (effect: Effect.Effect<void>) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause)
+            : Effect.logError(`Interlink ${what} failed; native recovery continues`).pipe(
+                Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+              ),
+        ),
+      )
+    /**
+     * ACF: CP-ocp-113 (C12, the co-owner's amendment; K 2.8.2). Interlink's own `afterRecovery` runs native recovery
+     * and peer resume concurrently, each contained, so neither half's failure interrupts the other's work. Peer
+     * resume's failure is logged here; native's own exit is kept and returned once both have finished, so its caller
+     * sees exactly what it saw before (a failed native rerun still fails). Peer resume waits for K's branch
+     * (rerunning it once), then starts the worker and the link.
+     */
+    const afterRecovery: Interface["afterRecovery"] = (result) =>
+      Effect.gen(function* () {
+        const [native] = yield* Effect.all(
+          [
+            Effect.exit(lifePart.afterRecovery(result)),
+            isolated("peer resume")(Effect.andThen(lifePart.peerReady, bootPart.resume)),
+          ],
+          { concurrency: 2 },
+        )
+        if (Exit.isFailure(native)) return yield* Effect.failCause(native.cause)
+      })
     // ---- The committed-stream subscriber ----------------------------------------------------------------------
 
     /** Steps taken after a native event commits; each failure is logged and isolated, never stalling the stream. */

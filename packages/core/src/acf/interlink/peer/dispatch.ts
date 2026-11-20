@@ -326,7 +326,14 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
             if (snapshot.value.type === "ended") return { type: "refused", why: "ended" } satisfies Enqueued as Enqueued
             let scope = yield* InterlinkPeerScope.scopeOf(db, intent.service, intent.context)
             if (scope === undefined && snapshot.value.type === "valid") {
-              yield* InterlinkPeerRecords.firstScope(db, intent.service, intent.context, snapshot.value, at)
+              yield* InterlinkPeerRecords.firstScope(
+                db,
+                intent.service,
+                intent.context,
+                snapshot.value,
+                self.serviceID,
+                at,
+              )
               scope = yield* InterlinkPeerScope.scopeOf(db, intent.service, intent.context)
             }
             if (scope === undefined || scope.state === "ended")

@@ -37,6 +37,8 @@ export const make = (
   readPart: InterlinkReads.Part,
   sendPart: InterlinkSend.Part,
   gatePart: InterlinkGates.Part,
+  /** ACF: CP-ocp-113 (slice 6). K's repair after storage, up to `classified` (`il/peer/boot.ts`); absent, it stops at `stored`. */
+  classify?: Effect.Effect<void>,
 ) =>
   Effect.gen(function* () {
     const settings = base.settings
@@ -649,25 +651,41 @@ export const make = (
     // the stage and never joining native work. This slice's branch runs storage and stops at `stored`: native
     // `ensure` when the table is absent, the base step, then the peer tables. A failed step leaves K where it was,
     // flagged with its cause, while native runs.
+    // Slice 6: after storage the branch runs K's private repair to `classified` (`classify`, from `il/peer/boot.ts`).
+    // Each phase is skipped once done, so peer resume's one rerun starts at the step that failed.
     const peer = base.peer
     const branch = Effect.gen(function* () {
-      yield* base.ensure
-      yield* InterlinkPeerTables.baseStep(db)
-      yield* InterlinkPeerTables.peerTables(db)
-      yield* InterlinkPeerScope.advance(peer, "stored")
-      yield* InterlinkPeerScope.cut(peer, "k.branch.after-storage")
+      if (peer.readiness === "storing") {
+        yield* base.ensure
+        yield* InterlinkPeerTables.baseStep(db)
+        yield* InterlinkPeerTables.peerTables(db)
+        yield* InterlinkPeerScope.advance(peer, "stored")
+        yield* InterlinkPeerScope.cut(peer, "k.branch.after-storage")
+      }
+      if (classify !== undefined) yield* classify
     }).pipe(
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.failCause(cause)
           : Effect.gen(function* () {
-              peer.failed = { step: "storage", cause: Cause.pretty(cause), since: yield* now }
-              yield* Effect.logError("Interlink peer storage failed; native work continues").pipe(
+              const step = peer.readiness === "storing" ? "storage" : "classification"
+              peer.failed = { step, cause: Cause.pretty(cause), since: yield* now }
+              yield* Effect.logError(`Interlink peer ${step} failed; native work continues`).pipe(
                 Effect.annotateLogs({ cause: Cause.pretty(cause) }),
               )
             }),
       ),
     )
+    /**
+     * Peer resume's first step (K 2.8.2): wait for the branch, then rerun it once from the step that failed. A
+     * second failure leaves K where it stopped, its cause kept for the own view, until a restart.
+     */
+    const peerReady = Effect.gen(function* () {
+      if (peer.branch !== undefined) yield* Fiber.join(peer.branch)
+      if (peer.readiness === "off" || InterlinkPeerScope.classified(peer.readiness) || peer.failed === undefined) return
+      peer.failed = undefined
+      yield* branch
+    })
     /** K's footprint: any of its peer tables. One catalog read. */
     const footprint = db
       .all<{
@@ -802,6 +820,7 @@ export const make = (
       boot,
       loadedHolders,
       afterRecovery,
+      peerReady,
     }
   })
 
