@@ -230,9 +230,11 @@ routes.live(
       expect(told.length).toBe(1)
       expect((told[0]!.payload as { text: string }).text).toContain("To make sure it never runs, cancel it")
       expect((told[0]!.payload as { wake: boolean }).wake).toBe(false)
-      // After B's commit: running, accepted, still open.
+      // After B's commit: running, accepted, still open. The next round is due after the first one's answer (so the
+      // task is a candidate again) and not after the pass (a round marked in the future is not yet asked).
       answer.current = (ids) => page(ids.map((id) => accepted(id, { state: "open" })))
-      expect(yield* made.reconcile.mark(PEER, CONTEXT, Date.now() + 1)).toBe(true)
+      yield* Effect.sleep("2 millis")
+      expect(yield* made.reconcile.mark(PEER, CONTEXT, Date.now())).toBe(true)
       yield* made.worker.pass
       const after = yield* view(made, task)
       expect([after.task_state, after.admission]).toEqual(["open", "accepted"])
