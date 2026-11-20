@@ -14,6 +14,7 @@ import { InterlinkPeerFacts } from "@opencode/core/acf/interlink/peer/facts"
 import { InterlinkPeerQuery } from "@opencode/core/acf/interlink/peer/query"
 import { InterlinkPeerDispatch } from "@opencode/core/acf/interlink/peer/dispatch"
 import { InterlinkPeerTool } from "@opencode/core/acf/interlink/peer/tool"
+import { InterlinkPeerLife } from "@opencode/core/acf/interlink/peer/life"
 import { InterlinkPeerReconcile } from "@opencode/core/acf/interlink/peer/reconcile"
 import { InterlinkPeerWorker } from "@opencode/core/acf/interlink/peer/worker"
 import { InterlinkGates } from "@opencode/core/acf/interlink/gates"
@@ -188,7 +189,16 @@ export const parts = (
     const dispatch = yield* InterlinkPeerDispatch.make(base, rowPart, gatePart.limits)
     const tool = yield* InterlinkPeerTool.make(base, sendPart, dispatch)
     const reconcile = yield* InterlinkPeerReconcile.make(base, rowPart, dispatch)
-    const worker = yield* InterlinkPeerWorker.make(base, rowPart, dispatch, sendPart.outbox, reconcile, receivePart)
+    const lifetime = yield* InterlinkPeerLife.make(base, rowPart, sendPart, dispatch, receivePart, reconcile)
+    const worker = yield* InterlinkPeerWorker.make(
+      base,
+      rowPart,
+      dispatch,
+      sendPart.outbox,
+      reconcile,
+      receivePart,
+      lifetime,
+    )
     base.peer.readiness = readiness
     base.peer.items = portDouble
     return {
@@ -204,6 +214,7 @@ export const parts = (
       dispatch,
       tool,
       reconcile,
+      lifetime,
       worker,
     }
   })

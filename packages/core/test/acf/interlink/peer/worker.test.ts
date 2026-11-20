@@ -273,6 +273,7 @@ routes.live(
           made.sendPart.outbox,
           made.reconcile,
           made.receivePart,
+          made.lifetime,
         )
         const told = yield* made.base.atomically(
           made.rowPart.tellOnce({

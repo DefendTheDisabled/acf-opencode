@@ -287,6 +287,13 @@ export const notice = {
   /** ACF: CP-ocp-113 (K 3.8): a peer task closed because the relationship with its caller's service ended. */
   relationshipEnded: (task: string) =>
     `Task ${task} is closed: the relationship with its caller's service ended. No answer is needed.`,
+  /** ACF: CP-ocp-113 (K 3.8): the holder's cancel notice from the end's sweep, by the end's cause. */
+  endedBy: (task: string, peer: string, at: number, cause: "peer" | "copy" | "other") =>
+    cause === "peer"
+      ? `Task ${task} was cancelled: its caller ${peer} left at ${localTime(at)}.`
+      : cause === "copy"
+        ? `Task ${task} was closed: this home is a copy of another, or was re-enrolled, and the task belongs to the home that accepted it. Nothing was sent to ${peer}.`
+        : `Task ${task} was cancelled: the relationship with its caller ${peer} ended at ${localTime(at)}. ${peer} could not be told from here; its task there closes when its own records show that end.`,
   /**
    * A recipient's turn ended in failure (ISC 517): one notice to each sender with open tasks there, or messages that
    * turn read or left waiting. Tasks stay open.
@@ -520,6 +527,33 @@ export const peer = {
     },
     dependentEnded: (id: string, task: string) =>
       `Interlink message ${id} citing task ${task} was not sent: task ${task} was not delivered.`,
+    /**
+     * K 3.8's sweep at A: an item, or an open task's view, ended with its relationship. `exposed`: it may have reached
+     * the peer. The cause is the end's own (`peer`: the peer left).
+     */
+    ended: (
+      row: { readonly id: string; readonly kind: string; readonly task: string | null },
+      peer: string,
+      at: number,
+      exposed: boolean,
+      cause: "peer" | "other",
+    ) => {
+      const why =
+        cause === "peer"
+          ? `${peer} left at ${localTime(at)}`
+          : `the relationship with ${peer} ended at ${localTime(at)}`
+      if (row.kind === "return" || row.kind === "notice")
+        return `Your ${row.kind} for task ${row.task} to ${peer} was not delivered: ${why}. It will not be sent.`
+      const item = `Interlink ${row.kind} ${row.id}`
+      if (row.kind === "task" || row.kind === "start")
+        return `${item} is closed here: ${why}. It is not sent again, and its return cannot reach you.${exposed ? ` It may still have run there.` : ""}`
+      return exposed
+        ? `${item} may have reached ${peer}; whether it did is not known here. ${why[0]!.toUpperCase()}${why.slice(1)}, and it will not be sent again.`
+        : `${item} was not delivered: ${why}. It will not be sent.`
+    },
+    /** A copy's inherited work, ended by the copy rule (K 3.8): one notice per local session, nothing sent. */
+    copied: (ids: readonly string[]) =>
+      `This home is a copy of another, or was re-enrolled: the cross-service work it inherited belongs to the home that made it, so it was closed here and nothing was sent (${ids.join(", ")}).`,
   },
   /** What held an expiring item back (RK8, K-FI-NH10): named, never guessed at. */
   heldNote: (peer: string, since: number) => `the relationship with ${peer} has been on hold since ${localTime(since)}`,

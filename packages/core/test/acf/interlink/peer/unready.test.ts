@@ -44,7 +44,10 @@ const enrolled = testEffect(
     ...replacements({ enabled: true, network: { fact: active } }),
   ]),
 )
-/** The same graph with no fact: K stays `off` (a database copy whose detection found nothing to act on). */
+/**
+ * The same graph with no fact: K stays `off`. A NULL-sender row with no K footprint, or one a failed detection read
+ * left unread. (A database-only copy carrying K's tables is found by its footprint and reaches `stored`.)
+ */
 const plain = testEffect(
   AppNodeBuilder.build(LayerNode.group([...nodeList, SessionStore.node, SessionInbox.node, Instance.node]), [
     ...replacements({ enabled: true }),

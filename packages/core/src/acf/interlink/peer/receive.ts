@@ -1067,25 +1067,44 @@ export const make = (
      * order). The entry re-runs from C's frozen input on every pass, so a retry after a crash gives the holder the
      * caller's own words; still open → `reserved`.
      */
-    const carryOut = Effect.fnUntraced(function* (service: string, id: string, targetID: ID) {
-      const first = yield* receiptOf(service, id)
-      if (first === undefined) return yield* reserved(words.cancelling)
-      if (first.decision !== "pending") return yield* answerStored(first)
+    const settleCancel = Effect.fnUntraced(function* (first: Receipt, targetID: ID) {
       const reason = (first.pending_input as { readonly reason?: string } | null)?.reason
       yield* sendPart.cancelEntry(targetID, {}, InterlinkText.notice.cancelled(targetID, reason), true)
       const at = yield* now
-      const settled = yield* atomically(
+      return yield* atomically(
         Effect.gen(function* () {
-          const current = (yield* receiptOf(service, id))!
+          const current = (yield* receiptOf(first.peer_service, first.id))!
           const target = yield* sendPart.outbox.peerRow(targetID)
           if (current.decision !== "pending" || target === undefined) return current
-          const outcome = InterlinkPeerReceipts.cancelOutcome(target, yield* receiptOf(service, targetID), stamp)
+          const outcome = InterlinkPeerReceipts.cancelOutcome(
+            target,
+            yield* receiptOf(first.peer_service, targetID),
+            stamp,
+          )
           if (outcome === undefined) return current
           return yield* InterlinkPeerReceipts.settle(db, current, { decision: "accepted", result: outcome }, at)
         }),
       )
+    })
+
+    const carryOut = Effect.fnUntraced(function* (service: string, id: string, targetID: ID) {
+      const first = yield* receiptOf(service, id)
+      if (first === undefined) return yield* reserved(words.cancelling)
+      if (first.decision !== "pending") return yield* answerStored(first)
+      const settled = yield* settleCancel(first, targetID)
       if (settled.decision === "pending") return yield* reserved(words.cancelling)
       return yield* answerStored(settled)
+    })
+
+    /**
+     * K 3.8's sweep: a `pending` receipt of an ended relationship, settled from its row's facts now; its answer is
+     * never delivered, so nothing seals it. A start whose live preparation still runs stays `pending`, and its scope
+     * stays unswept until the native finisher settles it (V6-H2).
+     */
+    const endPending = Effect.fnUntraced(function* (stored: Receipt) {
+      if (stored.decision !== "pending") return stored
+      if (stored.kind === "cancel") return yield* settleCancel(stored, (stored.target ?? stored.id) as ID)
+      return (yield* settleStart(stored.peer_service, (stored.row_id ?? stored.id) as ID, null)) ?? stored
     })
 
     /**
@@ -1412,6 +1431,7 @@ export const make = (
       linked,
       collides,
       resumePending,
+      endPending,
     }
   })
 

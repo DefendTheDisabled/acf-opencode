@@ -7,6 +7,7 @@ import type { SessionID } from "../contract.js"
 import type { InterlinkBase } from "../base.js"
 import type { InterlinkRows } from "../rows.js"
 import type { InterlinkPeerDispatch } from "./dispatch.js"
+import type { InterlinkPeerLife } from "./life.js"
 import type { InterlinkPeerOutbox } from "./outbox.js"
 import type { InterlinkPeerReceive } from "./receive.js"
 import type { InterlinkPeerReconcile } from "./reconcile.js"
@@ -44,6 +45,7 @@ export const make = (
   outbox: InterlinkPeerOutbox.Part,
   reconcile: InterlinkPeerReconcile.Part,
   receive: Pick<InterlinkPeerReceive.Part, "resumePending">,
+  life: Pick<InterlinkPeerLife.Part, "apply">,
 ) =>
   Effect.gen(function* () {
     const db = base.db
@@ -111,23 +113,26 @@ export const make = (
       // With no `active` fact nothing is verified (K 2.8.2a): every scope stays parked, and no N read is made.
       if (scope === undefined || scope.state === "ended" || validity === undefined || peer.fact.type !== "active")
         return "dropped" as const
-      const read = yield* Effect.acquireUseRelease(
+      // The value is copied out and the guard released before anything is applied: the end handler takes the
+      // database's permit and recipients' gates, never while holding N's guard (K 2.4a's lock order).
+      const value = yield* Effect.acquireUseRelease(
         validity(service as ServiceID, context as ContextID),
-        (taken) =>
-          Effect.succeed(
-            "type" in taken
-              ? ("busy" as const)
-              : (taken.value.type === "valid" &&
-                    scope.state === "valid" &&
-                    taken.value.admission === scope.admission &&
-                    taken.value.ownAdmission === scope.own_admission) ||
-                  (taken.value.type === "held" && scope.state === "held")
-                ? ("verified" as const)
-                : ("dropped" as const),
-          ),
+        (taken) => Effect.succeed("type" in taken ? undefined : taken.value),
         (taken) => ("type" in taken ? Effect.void : Effect.sync(() => taken.release())),
       )
-      if (read !== "verified") return read
+      if (value === undefined) return "busy" as const
+      const verified =
+        (value.type === "valid" &&
+          scope.state === "valid" &&
+          value.admission === scope.admission &&
+          value.ownAdmission === scope.own_admission) ||
+        (value.type === "held" && scope.state === "held")
+      if (!verified) {
+        // ACF: CP-ocp-113 (slice 6): any other answer is applied through the fence: a hold, an end, a changed pair
+        // (the old lifetime ends, then revives), or a restore, whose re-trigger rereads it once more.
+        yield* life.apply(service, context, value)
+        return "dropped" as const
+      }
       yield* InterlinkPeerScope.sampled(peer, key, scope.epoch)
       const waiting = yield* db
         .select({ id: Rows.id, recipient: Rows.recipient_session })
