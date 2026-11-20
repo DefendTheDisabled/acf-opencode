@@ -509,7 +509,10 @@ located.live(
         const { item, frozen, attempt } = offer(task(), { to: target.id })
         const first = yield* receivePart.receive(member, attempt, frozen)
         expect(first.type).toBe("deferred")
-        expect((first as { observation: string }).observation).toContain("cannot read its agent roles")
+        // The generation check is what failed, so the answer may name the configuration.
+        expect((first as { observation: string }).observation).toContain(
+          "its role configuration is incompatible; nothing was decided, try again later",
+        )
         expect(yield* receiptOf(base.db, item.id)).toBeUndefined()
         expect(yield* rowOf(base.db, item.id)).toBeUndefined()
         // The owner fixes the configuration: the same item, retried, is decided on its merits.

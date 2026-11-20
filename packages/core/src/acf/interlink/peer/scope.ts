@@ -109,6 +109,18 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
   rereads: new Set<string>(),
   /** What K's item writers need from N's codec and slice 4 (`items.ts` `Port`); unset, they leave duties in place. */
   items: undefined as Port | undefined,
+  /** N's attempt and query, when N supplies them (contract.ts `NetworkInput`). */
+  deliver: input?.network?.deliver,
+  query: input?.network?.query,
+  attemptDeadline: input?.network?.attemptDeadline ?? 10_000,
+  /**
+   * When this process started, on the wall clock, and the scheduler gaps the worker detected: an item whose period
+   * ended in either gets the restart grace's one attempt (K 2.5, 4.1). Tests set them.
+   */
+  startedAt: Date.now(),
+  gaps: [] as { readonly from: number; readonly to: number }[],
+  /** K's notice rows whose admission failed after their commit, by row ID: the worker retries them (K 2.8.8). */
+  noticeRetry: new Map<string, string>(),
 })
 export type Peer = ReturnType<typeof make>
 

@@ -12,6 +12,7 @@ import { defaults, type NetworkInput, type PeerSettings } from "@opencode/core/a
 import { InterlinkPeerReceive } from "@opencode/core/acf/interlink/peer/receive"
 import { InterlinkPeerFacts } from "@opencode/core/acf/interlink/peer/facts"
 import { InterlinkPeerQuery } from "@opencode/core/acf/interlink/peer/query"
+import { InterlinkPeerDispatch } from "@opencode/core/acf/interlink/peer/dispatch"
 import { InterlinkGates } from "@opencode/core/acf/interlink/gates"
 import { InterlinkLifecycle } from "@opencode/core/acf/interlink/lifecycle"
 import type { Busy, ValidatedSnapshot, Validity } from "@opencode/core/acf/interlink/network/contract"
@@ -150,6 +151,9 @@ export const parts = (
     fact?: NetworkInput["fact"]
     cut?: (name: string) => Effect.Effect<void>
     peer?: Partial<PeerSettings>
+    deliver?: NetworkInput["deliver"]
+    query?: NetworkInput["query"]
+    attemptDeadline?: number
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -160,6 +164,9 @@ export const parts = (
           fact: input.fact ?? active,
           ...(input.validity === undefined ? {} : { validity: input.validity }),
           ...(input.labels === undefined ? {} : { labels: input.labels }),
+          ...(input.deliver === undefined ? {} : { deliver: input.deliver }),
+          ...(input.query === undefined ? {} : { query: input.query }),
+          ...(input.attemptDeadline === undefined ? {} : { attemptDeadline: input.attemptDeadline }),
         },
         ...(input.cut === undefined ? {} : { test: { cut: input.cut } }),
       },
@@ -175,9 +182,10 @@ export const parts = (
     const receivePart = yield* InterlinkPeerReceive.make(base, rowPart, readPart, sendPart, gatePart.limits)
     const facts = yield* InterlinkPeerFacts.make(base, readPart)
     const queryPart = yield* InterlinkPeerQuery.make(base, readPart, receivePart, facts)
+    const dispatch = yield* InterlinkPeerDispatch.make(base, rowPart)
     base.peer.readiness = readiness
     base.peer.items = portDouble
-    return { base, rowPart, readPart, sendPart, gatePart, life, receivePart, facts, queryPart }
+    return { base, rowPart, readPart, sendPart, gatePart, life, receivePart, facts, queryPart, dispatch }
   })
 
 /** A real top-level session, so native admission finds its recipient. */

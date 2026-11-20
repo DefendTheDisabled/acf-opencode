@@ -6,6 +6,7 @@ import path from "path"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import type { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "../../../agent.js"
+import { ProfileAgent } from "../../profiles/agent.js"
 import { Location } from "../../../location.js"
 import { Model } from "../../../model.js"
 import { AbsolutePath } from "../../../schema.js"
@@ -400,11 +401,17 @@ export const make = (
             ? Effect.failCause(cause)
             : Effect.logWarning("Interlink could not read a peer item's target roles").pipe(
                 Effect.annotateLogs({ cause: Cause.pretty(cause) }),
-                Effect.as({ type: "broken" } as const),
+                // The answer names the configuration only when the generation check is what failed; any other cause
+                // stays in the log, never asserted to the peer.
+                Effect.as({
+                  type: "broken",
+                  configuration: Cause.squash(cause) instanceof ProfileAgent.ConfigurationError,
+                } as const),
               ),
         ),
       )
-    const rolesBroken = (target: string) => deferred(InterlinkText.peer.roles(target), RETRY_LOADING_MS)
+    const rolesBroken = (target: string, broken: { readonly configuration: boolean }) =>
+      deferred(InterlinkText.peer.roles(target, broken.configuration), RETRY_LOADING_MS)
 
     /** The target's identity, read in its own Location, within the cold-load wait. */
     const identified = (session: SessionSchema.Info, context: string) =>
@@ -443,7 +450,7 @@ export const make = (
           )
           .pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(undefined))),
       )
-      if (resolved.type === "broken") return "broken" as const
+      if (resolved.type === "broken") return resolved
       if (resolved.value !== agentID) return false
       if (named === undefined) return true
       return profile.state === "known" && named === InterlinkIdentity.resources(agentID, profile)[1]
@@ -653,7 +660,7 @@ export const make = (
       // Steps 4-5, outside every lock: the target's own Location, loaded within the wait or deferred.
       const read = yield* identified(session, member.contextID)
       if (read.type === "defer") return read.answer
-      if (read.read.type === "broken") return yield* rolesBroken(to)
+      if (read.read.type === "broken") return yield* rolesBroken(to, read.read)
       const found = read.read.value
       if (found === undefined)
         return yield* refuse(
@@ -669,7 +676,7 @@ export const make = (
         const reachable = yield* roles(
           readPart.reachable(session).pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(false))),
         )
-        if (reachable.type === "broken") return yield* rolesBroken(to)
+        if (reachable.type === "broken") return yield* rolesBroken(to, reachable)
         if (!reachable.value)
           return yield* refuse(incoming, refusal(InterlinkText.peer.noReturnTool(to), InterlinkText.peer.revisitNew))
       }
@@ -681,7 +688,7 @@ export const make = (
         )
       // Step 6: the authorization match, after B's own pointer resolution (C1).
       const match = yield* authorized(session, item.resources, agentID, profile)
-      if (match === "broken") return yield* rolesBroken(to)
+      if (typeof match === "object") return yield* rolesBroken(to, match)
       if (!match) return yield* refuse(incoming, refusal(InterlinkText.peer.changed, InterlinkText.peer.changedRevisit))
       // Step 7: no pair refusal at B (L4); B observes after the commit.
       const facts = yield* peer.items!.describe(session.id)
@@ -1034,7 +1041,7 @@ export const make = (
         ),
       )
       if (read.type === "defer") return read.answer
-      if (read.read.type === "broken") return yield* rolesBroken(target)
+      if (read.read.type === "broken") return yield* rolesBroken(target, read.read)
       const catalog = read.read.value
       if (catalog === undefined) return yield* missing()
       if (!catalog.on)
@@ -1467,6 +1474,11 @@ export const make = (
                 ...InterlinkPeerMerge.columnsOf(merged.view, fresh),
                 ...(item.kind === "return" && fresh.return_id === null ? { return_id: item.id as ID } : {}),
                 ...(merged.view.state !== "open" && fresh.closed_seen_at === null ? { closed_seen_at: at } : {}),
+                // K 2.5: evidence of acceptance stops T's retries; a claim in flight still resolves by its own reply.
+                ...(merged.view.admission === "accepted" &&
+                (fresh.delivery === "owed" || fresh.delivery === "uncertain")
+                  ? { delivery: "accepted" }
+                  : {}),
               })
               .where(eq(Out.id, fresh.id))
               .run()
@@ -1483,6 +1495,8 @@ export const make = (
               .where(eq(Out.id, fresh.id))
               .run()
               .pipe(Effect.orDie)
+          // A citation held on T's admission may now go (K 5.2): the worker wakes after this commit.
+          if (merged !== undefined) yield* InterlinkPeerScope.mark
           const admit = merged?.conflict !== undefined ? undefined : merged?.admit
           const history =
             merged?.conflict !== undefined

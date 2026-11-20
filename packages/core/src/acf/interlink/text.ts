@@ -3,6 +3,8 @@ export * as InterlinkText from "./text.js"
 // Model-facing text for native Interlink (CP-ocp-103 §2.2). It defines the system and does not coach, and names no
 // configuration-specific tool or role. Reviewed under CP-ocp-105 D1 (v0.10.22).
 
+import type { CancelInputFate, CancelResult, FinalDecision } from "./network/contract.js"
+
 export const name = "interlink"
 export const statusName = "session_status"
 /** The permission action both tools register under, and the pair-limit reset ask's action. */
@@ -310,8 +312,11 @@ export const peer = {
   loading: (project: string) => `loading project ${project}; nothing was decided yet, retry`,
   loadsBusy: "this service is loading other projects for remote items; nothing was decided, retry",
   stopping: "the session is being stopped by its user; nothing was decided, retry",
-  roles: (target: string) =>
-    `this service cannot read its agent roles for ${target} (its role configuration is incompatible); nothing was decided, retry`,
+  /** Names the configuration only when the generation check is what failed; any other cause stays in the log. */
+  roles: (target: string, configuration: boolean) =>
+    configuration
+      ? `this service cannot read its agent roles for ${target}: its role configuration is incompatible; nothing was decided, try again later`
+      : `this service could not read its agent roles for ${target} right now; nothing was decided, try again later`,
   /** K 3.2 step 3: one wording for a session that does not exist and one this context may not reach. */
   nonexistent: (sessionID: string, context: string) =>
     `No session reachable from ${context} matches ${sessionID}: it does not exist here, or this context may not reach it.`,
@@ -397,6 +402,88 @@ export const peer = {
   /** CP-ocp-113 2.11: the project catalog has no 1a caller (a start names its agent; its refusal lists profiles). */
   catalogNot: "This build does not list its projects to other services.",
   catalogRevisit: "Start a session by naming its project and agent; a refusal names the agent's profiles.",
+  /**
+   * K 4.2: an item's outcome after the tool result, in its sender's session (a holder's, for a return or notice). D4:
+   * what was observed, never a guess at why.
+   */
+  outcome: {
+    delivered: (id: string, peer: string, at: number, sent: number) =>
+      `Interlink ${id} was delivered to ${peer} at ${localTime(at)}, ${Math.max(1, Math.round((at - sent) / 60_000))} minutes after it was sent.`,
+    beforeSent: (id: string) => `Interlink ${id} was cancelled before it was sent; nothing reached the other service.`,
+    refused: (row: { readonly id: string; readonly kind: string }, peer: string, decision: FinalDecision) => {
+      switch (decision.type) {
+        case "refused":
+          return `Interlink ${row.kind} ${row.id} was refused by ${peer}: ${decision.reason} Who decided: ${decision.decidedBy.serviceID === "" ? peer : `${peer}'s ${decision.decidedBy.component}`}. To revisit: ${decision.revisit}`
+        case "tombstone":
+          return `Interlink ${row.kind} ${row.id} was not admitted by ${peer}: it was cancelled before it arrived there.`
+        case "closed-before-input":
+          return `${peer} created session ${decision.result.sessionID} for ${row.id}, but the task was ${decision.result.taskState.state} there before its first prompt reached the session. The prompt did not run, and the session will not return to this task. To try again, start a new session.`
+        case "closed-input-unconfirmed":
+          return `${peer} created session ${decision.result.sessionID} for ${row.id} and closed it (${decision.result.taskState.state}); whether its first prompt reached the session is not known there. The session will not return to this task.`
+        default:
+          return `Interlink ${row.kind} ${row.id} was accepted by ${peer}.`
+      }
+    },
+    /** Expiry; `restart` when the period ended before this service started (S81). */
+    expired: (
+      row: {
+        readonly id: string
+        readonly kind: string
+        readonly task: string | null
+        readonly expires_at: number
+        readonly first_sent_at: number | null
+        readonly admission: string | null
+      },
+      peer: string,
+      exposed: boolean,
+      at: number,
+      last?: string,
+      restart?: { readonly startedAt: number },
+    ) => {
+      if (row.kind === "return" || row.kind === "notice")
+        return `Your ${row.kind} for task ${row.task} to ${peer} was not delivered by ${localTime(row.expires_at)}; it stopped trying. When ${peer} next answers, it can ask this service what became of the task.`
+      const item = `Interlink ${row.kind} ${row.id}`
+      const sent =
+        row.first_sent_at === null
+          ? ""
+          : ` It was sent to ${peer} at ${localTime(row.first_sent_at)} and no answer came back.`
+      if (restart !== undefined)
+        return exposed
+          ? `${item} was not retried: its retry period ended at ${localTime(row.expires_at)}, before this service started at ${localTime(restart.startedAt)}. Its earlier delivery is unknown.${sent} If it arrived, its outcome can still reach you while the relationship lasts. To stop it running if it arrived, cancel it.`
+          : `${item} was not delivered: its retry period ended at ${localTime(row.expires_at)}, before this service started at ${localTime(restart.startedAt)}, so it was not sent again.`
+      if (!exposed)
+        return `${item} was not delivered: ${peer} did not take it before ${localTime(row.expires_at)}${last === undefined ? "" : ` (last: ${last})`}. It will not be sent. Send it again when ${peer} is back.`
+      if (row.admission === "reserved")
+        return `${item}: ${peer} reserved it and had not finished preparing it by ${localTime(Math.min(at, row.expires_at))}. It may still start there. Its outcome can still reach you, or be checked when ${peer} next answers. To stop it, cancel it.`
+      return `${item}: delivery unknown.${sent} Retrying stopped at ${localTime(row.expires_at)}. If it arrived, its outcome can still reach you while the relationship lasts. To stop it running if it arrived, cancel it.`
+    },
+    cancelled: (task: string, peer: string, outcome: CancelResult) => {
+      const fate = (input: CancelInputFate) =>
+        ({
+          "withdrawn-before-read": "its input was withdrawn before it was read",
+          "notice-stored": "a notice was stored for its holder",
+          "first-input-may-still-be-delivered": "its first input may still be delivered",
+          "notice-still-owed": "its holder's notice is still owed",
+          "withdrawal-still-owed": "its input's withdrawal is still owed",
+          "not-delivered": "its input was not delivered",
+        })[input.kind]
+      const what =
+        outcome.kind === "cancelled"
+          ? `cancelled at your request; ${fate(outcome.input)}`
+          : outcome.kind === "closed-before-session-created"
+            ? "closed before its session was created"
+            : outcome.kind === "already-closed"
+              ? `it was already ${outcome.state.state}`
+              : outcome.kind === "never-admitted"
+                ? "it was never admitted there"
+                : outcome.kind === "tombstoned"
+                  ? "it never arrived there, and it will be refused if it does"
+                  : "the message was already delivered and cannot be recalled"
+      return `Cancel of ${task} at ${peer}: ${what}.`
+    },
+    dependentEnded: (id: string, task: string) =>
+      `Interlink message ${id} citing task ${task} was not sent: task ${task} was not delivered.`,
+  },
 }
 
 export const receipt = {

@@ -19,16 +19,20 @@ import { InterlinkSql } from "./tables.js"
 import type {
   Attempt,
   AuthenticatedMember,
+  Binding,
   Busy,
   ContextID,
   EnrollmentFact,
   FrozenItem,
   HostID,
   PeerSetupFailure,
+  PositiveDecimal,
+  QueryObservation,
   QueryPeerObservation,
   QueryRequest,
   ReceiverObservation,
   ServiceID,
+  TransportObservation,
   ValidatedSnapshot,
 } from "./network/contract.js"
 import type { LabelSnapshot } from "./network/format.js"
@@ -165,6 +169,22 @@ export interface NetworkInput {
    * never repaints it (K 6.2). Absent, the label shows N's own unknown-device/unknown-server form.
    */
   readonly labels?: (hostID: HostID, serviceID: ServiceID, contextID: ContextID) => LabelSnapshot
+  /**
+   * N's `deliver(context, target, frozen, binding, claim)` (N 16.2.2): one attempt of one claimed item, answered by its
+   * per-item observation. Absent, nothing is claimed and owed items wait (slice 5). A claim with no observation by
+   * `attemptDeadline` plus K's margin resolves `unknown` (K 2.5).
+   */
+  readonly deliver?: (
+    context: ContextID,
+    target: ServiceID,
+    frozen: FrozenItem,
+    binding: Binding,
+    claim: PositiveDecimal,
+  ) => Effect.Effect<TransportObservation>
+  /** N's `query(context, target, request)` (N 16.2.2): non-durable, never queued; reconciliation's probe (slice 5). */
+  readonly query?: (context: ContextID, target: ServiceID, request: QueryRequest) => Effect.Effect<QueryObservation>
+  /** N's `attemptDeadline` (N 16.2.2): 10,000 ms total, when N gives none. */
+  readonly attemptDeadline?: number
 }
 
 /** ACF: CP-ocp-113 (2.8.0, 2.11). K's state in memory, for the own view and `peers`; nothing about it is stored. */
