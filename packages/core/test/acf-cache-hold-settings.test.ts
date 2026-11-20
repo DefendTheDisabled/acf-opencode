@@ -869,3 +869,150 @@ describe("per-provider circuit and the hold log lines (CP-ocp-116 test 13)", () 
     }),
   )
 })
+
+describe("partial miss (CP-ocp-116 amendment A1)", () => {
+  // A partial read: the provider served the cached shared prefix but not this conversation's tail.
+  const partial = { cache_read_input_tokens: 60, cache_creation_input_tokens: 60, output_tokens: 1 }
+  const sse = { headers: { "content-type": "text/event-stream" } }
+  const missKeys = ["creation", "event", "expected", "holds", "kind", "output", "provider", "read", "session", "wait"]
+
+  it.effect("a partial miss releases only its session: no circuit, and the provider keeps holding", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      const second = model("plugin", "second-model")
+      current.catalog.entries.push({ info: info(second), resolved: second })
+      const remote = upstream((name) => Effect.succeed(name === "second-model" ? full : partial))
+      const service = yield* current.make(resolve(production).policy).pipe(Effect.provide(remote.layer))
+      const sessions = yield* Session.Service
+      const other = yield* sessions.create({ parentID: current.root.id, title: "second partner" })
+      expect(yield* capture(current, service, model(), current.root, remote.layer)).toBe(true)
+      expect(yield* capture(current, service, second, other, remote.layer)).toBe(true)
+      // Armed before any wait: the line leaves the absent wait out instead of writing it as undefined.
+      const armed = (yield* events("armed"))[0]
+      expect(Object.keys(armed?.fields ?? {}).sort()).toEqual(["event", "expected", "provider", "session"])
+      const jobs = yield* Job.Service
+      yield* child(jobs, "partial-wait", current.root.id)
+      yield* child(jobs, "second-wait", other.id)
+      // An observation already pending on the provider when the partial miss happens.
+      const fresh = yield* service.acquire(Session.ID.make("ses_after_partial"))
+      if (!fresh) return yield* Effect.die("missing attempt")
+      fresh.observe(observation({ resolved: model() }))
+      expect(service.stats().pending).toBe(1)
+      yield* TestClock.adjust("50 minutes")
+      expect(yield* count("miss", 1)).toBe(true)
+      expect(yield* count("read", 1)).toBe(true)
+
+      // The miss is logged with its kind and every existing field; no circuit opens and no warning is written.
+      const miss = (yield* events("miss"))[0]
+      expect(miss?.level).toContain("INFO")
+      expect(Object.keys(miss?.fields ?? {}).sort()).toEqual(missKeys)
+      expect(miss?.fields).toMatchObject({
+        session: current.root.id,
+        provider: "anthropic",
+        kind: "partial",
+        read: 60,
+        creation: 60,
+        expected: 120,
+        holds: 1,
+      })
+      expect(yield* events("circuit")).toHaveLength(0)
+      expect(service.status()).toMatchObject({ circuit: false, providers: [] })
+      // Only the missing session is released, with a reason that names it.
+      expect(service.get(current.root.id)).toBeUndefined()
+      const released = (yield* events("disarmed")).filter((line) => line.fields.session === current.root.id)
+      expect(released.map((line) => line.fields.reason)).toEqual(["partial-miss"])
+      expect(service.get(other.id)).toBeDefined()
+      // The pending observation survives the partial miss and is still kept.
+      expect(service.stats().pending).toBe(1)
+      expect(yield* fresh.accept(true, measured)).toBe(true)
+      // Released without a wait: that line too leaves the absent wait out.
+      yield* service.endTurn(Session.ID.make("ses_after_partial"))
+      const idle = (yield* events("disarmed")).find((line) => line.fields.session === "ses_after_partial")
+      expect(Object.keys(idle?.fields ?? {}).sort()).toEqual(["event", "provider", "reason", "session"])
+      // The other session keeps holding; the released one sends nothing more.
+      const before = remote.sent.length
+      yield* TestClock.adjust("50 minutes")
+      expect(yield* count("read", 2)).toBe(true)
+      expect(remote.sent).toHaveLength(before + 1)
+      yield* jobs.cancel("partial-wait")
+      yield* jobs.cancel("second-wait")
+    }),
+  )
+
+  it.effect("repeated partial misses in one wait never open the circuit, and they count against max_holds", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      const answers = [partial, partial, partial]
+      const remote = upstream(() => Effect.succeed(answers.shift() ?? full))
+      const service = yield* current.make(resolve(production).policy).pipe(Effect.provide(remote.layer))
+      const jobs = yield* Job.Service
+      expect(yield* capture(current, service, model(), current.root, remote.layer)).toBe(true)
+      yield* child(jobs, "repeat-wait", current.root.id)
+      for (const n of [1, 2]) {
+        yield* TestClock.adjust("50 minutes")
+        expect(yield* count("miss", n)).toBe(true)
+        expect(service.get(current.root.id)).toBeUndefined()
+        expect(service.status().circuit).toBe(false)
+        // A later real request in the same wait arms again.
+        expect(yield* capture(current, service, model(), current.root, remote.layer)).toBe(true)
+      }
+      yield* TestClock.adjust("50 minutes")
+      expect(yield* count("miss", 3)).toBe(true)
+      // Three holds in this wait, all partial: the cap is reached and the wait stops, so it takes no fourth capture.
+      expect(service.wait(current.root.id)).toMatchObject({ holds: 3, stopped: true })
+      expect(service.get(current.root.id)).toBeUndefined()
+      expect(yield* capture(current, service, model(), current.root, remote.layer)).toBe(false)
+      const pings = remote.sent.filter((text) => text.includes(keepalive))
+      expect(pings).toHaveLength(3)
+      yield* TestClock.adjust("4 hours")
+      expect(remote.sent.filter((text) => text.includes(keepalive))).toHaveLength(3)
+      expect(yield* events("circuit")).toHaveLength(0)
+      yield* jobs.cancel("repeat-wait")
+    }),
+  )
+
+  // Unchanged: anything other than a partial read is a provider-level signal and opens the circuit.
+  for (const fault of [
+    {
+      name: "a cold miss",
+      kind: "cold",
+      reply: (input: Parameters<Parameters<typeof handlerLayer>[0]>[0]) => input.respond(frames("end_turn", cold), sse),
+    },
+    {
+      name: "an HTTP error",
+      kind: undefined,
+      reply: (input: Parameters<Parameters<typeof handlerLayer>[0]>[0]) =>
+        input.respond("upstream unavailable", { status: 500 }),
+    },
+    {
+      name: "a refusal",
+      kind: "finish",
+      reply: (input: Parameters<Parameters<typeof handlerLayer>[0]>[0]) => input.respond(frames("refusal", full), sse),
+    },
+  ])
+    it.effect(`${fault.name} still opens the provider's circuit`, () =>
+      Effect.gen(function* () {
+        const current = yield* setup
+        const http = handlerLayer((input) =>
+          Effect.sync(() =>
+            input.text.includes(keepalive) ? fault.reply(input) : input.respond(frames("end_turn", full), sse),
+          ),
+        )
+        const layer = Layer.fresh(runtimeLayer(http).pipe(Layer.provideMerge(http)))
+        const service = yield* current.make(resolve(production).policy).pipe(Effect.provide(layer))
+        expect(yield* capture(current, service, model(), current.root, layer)).toBe(true)
+        const jobs = yield* Job.Service
+        yield* child(jobs, "fault-wait", current.root.id)
+        yield* TestClock.adjust("50 minutes")
+        expect(yield* count("circuit", 1)).toBe(true)
+        expect(service.status()).toMatchObject({ circuit: true, providers: ["anthropic"] })
+        const circuit = (yield* events("circuit"))[0]
+        expect(circuit?.level).toContain("WARN")
+        const miss = (yield* events("miss"))[0]
+        expect(miss?.fields.kind).toBe(circuit?.fields.reason)
+        if (fault.kind) expect(miss?.fields.kind).toBe(fault.kind)
+        expect((yield* events("disarmed")).map((line) => line.fields.reason)).toContain("circuit")
+        yield* jobs.cancel("fault-wait")
+      }),
+    )
+})
