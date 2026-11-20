@@ -55,12 +55,13 @@
     // "work_dir": "<path to an agent work folder>",
     // While an agent waits on a subagent, re-sends its last eligible request with a short ping to keep a one-hour
     // prompt cache warm. Each hold is a real request, billed or counted against usage limits, and may miss. Holds
-    // need requests on OpenCode's native HTTP transport with explicit cache breakpoints whose TTLs exceed the
-    // interval; five-minute breakpoints do not qualify at the default interval. To request one-hour breakpoints, set
-    // "settings": { "cache": { "ttl": "1h" } } on the provider's entry under "providers". The anthropic provider on
-    // Anthropic Messages needs no separate opt-in; other providers (Claude on Vertex, Bedrock, OpenRouter,
-    // Anthropic-compatible gateways) need their own entry inside this block, for example "providers":
-    // { "amazon-bedrock": { "enabled": true } } next to "enabled". agents.<name>.cache_hold overrides it per agent.
+    // require OpenCode's native HTTP transport with explicit cache breakpoints whose TTLs exceed the hold interval;
+    // five-minute breakpoints do not qualify at the default interval. To request a one-hour TTL on supported
+    // breakpoints, set "settings": { "cache": { "ttl": "1h" } } on the provider's entry in the top-level "providers"
+    // map. The anthropic provider on Anthropic Messages needs no separate opt-in; other providers (Claude on Vertex,
+    // Bedrock, OpenRouter, Anthropic-compatible gateways) also need their own entry inside this cache_hold block, for
+    // example "providers": { "amazon-bedrock": { "enabled": true } } next to "enabled". agents.<name>.cache_hold
+    // overrides it per agent.
     // OpenAI requests are not held; support for caches without explicit breakpoints is planned.
     // "cache_hold": { "enabled": true, "interval_seconds": 3000, "max_holds": 3 },
     // Replaces the built-in list of OpenAI model IDs eligible for per-conversation Fast requests; [] turns Fast off.
