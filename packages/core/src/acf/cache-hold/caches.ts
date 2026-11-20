@@ -11,17 +11,27 @@ const key = randomBytes(32)
 /** A process-keyed fingerprint of a URL, for equality only. */
 export const fingerprint = (value: string) => createHmac("sha256", key).update(value).digest("base64url")
 /**
- * A process-keyed digest of an HTTP request body, so a hold's client can tell the body it is handed is the one the
- * fence approved. Bodies that are not already in memory have none and are never sent.
+ * A process-keyed seal of a finished HTTP request (method, full URL, headers and an in-memory body), so a hold's
+ * client can tell it is handed exactly the request the fence approved. A request whose body is not already in memory
+ * has none and is never sent. Equality only: nothing of the request can be read back from it.
  */
-export const digest = (body: { readonly _tag: string; readonly body?: unknown }) => {
+export const seal = (request: {
+  readonly method: string
+  readonly url: string
+  readonly headers: Readonly<Record<string, string>>
+  readonly body: { readonly _tag: string; readonly body?: unknown }
+}) => {
+  const body = request.body
   const bytes =
     body._tag === "Uint8Array" || body._tag === "Raw"
       ? body.body instanceof Uint8Array || typeof body.body === "string"
         ? body.body
         : undefined
       : undefined
-  return bytes === undefined ? undefined : createHmac("sha256", key).update(bytes).digest("base64url")
+  if (bytes === undefined) return undefined
+  const hmac = createHmac("sha256", key).update(`${request.method}\n${request.url}\n`)
+  for (const name of Object.keys(request.headers).sort()) hmac.update(`${name}: ${request.headers[name]}\n`)
+  return hmac.update("\n").update(bytes).digest("base64url")
 }
 
 type Json = Record<string, unknown>

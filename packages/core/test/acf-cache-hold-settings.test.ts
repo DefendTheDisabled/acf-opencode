@@ -566,6 +566,11 @@ describe("the hold's client admits only the approved request, while it is curren
   for (const fixture of [
     { name: "a different body at the same destination", between: adjusted },
     {
+      name: "a different header at the same destination",
+      between: (approved: HttpClientRequest.HttpClientRequest) =>
+        Effect.succeed(HttpClientRequest.setHeader(approved, "content-encoding", "gzip")),
+    },
+    {
       name: "a different method",
       between: (approved: HttpClientRequest.HttpClientRequest) =>
         Effect.succeed(HttpClientRequest.setMethod(approved, "PUT")),

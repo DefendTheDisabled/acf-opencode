@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { LanguageModel, Usage } from "@opencode/ai/effect"
-import { Auth, LLMClient } from "@opencode/ai/route"
+import { Auth, LLMClient, type HttpMiddleware } from "@opencode/ai/route"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { CacheHoldCaches } from "@opencode/core/acf/cache-hold/caches"
 import { CacheHoldReplay } from "@opencode/core/acf/cache-hold/replay"
@@ -10,7 +10,7 @@ import { GoogleVertexMessages } from "@opencode/ai/providers"
 import { Job } from "@opencode/core/job"
 import { Session } from "@opencode/core/session"
 import { Clock, Deferred, Effect, Fiber, Layer, Ref } from "effect"
-import { FetchHttpClient, Headers as HttpHeaders, HttpClient, HttpClientResponse } from "effect/http"
+import { FetchHttpClient, Headers as HttpHeaders, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { TestClock } from "effect/testing"
 import { sseEvents } from "../../ai/test/lib/sse"
 import {
@@ -498,6 +498,49 @@ describe("cache-hold replay (CP-ocp-116)", () => {
           Effect.provide(current.response("end_turn", full)),
         ),
       ).toMatchObject({ type: "full" })
+      expect(current.sent).toHaveLength(2)
+    }),
+  )
+
+  // Once the hold was sent, a later local refusal cannot make it look unsent: the outcome stays a miss after dispatch,
+  // which a decline would hide from the circuit.
+  it.effect("a refusal after the hold was sent is a miss, not a decline: the first send stands", () =>
+    Effect.gen(function* () {
+      const current = yield* armed("api")
+      const inner = current.selected.model.route.transport
+      const transport = {
+        ...inner,
+        execute: (...args: Parameters<typeof inner.execute>) => {
+          const prepared = args[0] as { readonly middleware?: HttpMiddleware }
+          const middleware = prepared.middleware
+          // Sends through the middleware, then passes a changed request through it again, which the fence refuses.
+          const twice: HttpMiddleware | undefined =
+            middleware &&
+            ((request, handler) =>
+              middleware(request, handler).pipe(
+                Effect.flatMap((response) =>
+                  middleware(HttpClientRequest.setMethod(request, "PUT"), handler).pipe(Effect.as(response)),
+                ),
+              ))
+          return inner.execute(
+            { ...args[0], middleware: twice } as Parameters<typeof inner.execute>[0],
+            args[1],
+            args[2],
+            args[3],
+          )
+        },
+      }
+      const resolved = {
+        ...current.selected,
+        model: LanguageModel.update(current.selected.model, {
+          route: current.selected.model.route.with({ transport }),
+        }),
+      }
+      current.catalog.entries = [{ info: info(resolved), resolved }]
+      const result = yield* CacheHoldReplay.send(current.capture, current.dependencies()).pipe(
+        Effect.provide(current.response("end_turn", full)),
+      )
+      expect(result).toEqual({ type: "miss", reason: "failure" })
       expect(current.sent).toHaveLength(2)
     }),
   )
