@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import path from "node:path"
 import { Global } from "@opencode/util/global"
 import { KV } from "@opencode/core/kv"
@@ -32,6 +32,8 @@ import { TestLLM, compileRequest } from "@opencode/ai/testing"
 import { RequestExecutor } from "@opencode/ai/route"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import { ContextCommit } from "@opencode/core/acf/context/commit"
+import { ContextLabelMap } from "@opencode/core/acf/context/label-map"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { ContextOwnership } from "@opencode/core/acf/context/ownership"
 import { ContextHandover } from "@opencode/core/acf/context/handover"
@@ -76,6 +78,7 @@ import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionRunnerLLM } from "@opencode/core/session/runner/llm"
+import { MAX_STEPS_PROMPT } from "@opencode/core/session/runner/max-steps"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionUsage } from "@opencode/core/session/usage"
 import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
@@ -109,6 +112,7 @@ import { SessionSystemPrompt } from "@opencode/core/session/system-prompt"
 import { ID, Model } from "@opencode/core/model"
 import { Location } from "@opencode/core/location"
 import { Provider } from "@opencode/core/provider"
+import { Skill } from "@opencode/schema/skill"
 import {
   Cause,
   Context,
@@ -851,6 +855,181 @@ const scenario = (
       return yield* body(s)
     }),
   )
+
+describe("CP-ocp-097 pushed row labels", () => {
+  const model = AnthropicMessages.route.model({ id: "claude-sonnet-4-5", provider: "fake" })
+  const prompt = "Use the stored context"
+  const answer = () => TestLLM.text("Fixture answer", "pushed-label-answer")
+  const limit = Effect.gen(function* () {
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) =>
+      editor.update(Agent.ID.make("build"), (agent) => {
+        agent.steps = 1
+      }),
+    )
+  })
+  const textParts = (request: LLMRequest, id: SessionMessage.ID) =>
+    request.messages.flatMap((message) =>
+      message.id === id ? message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])) : [],
+    )
+
+  for (const item of [
+    "context",
+    "snapshot",
+    "max-steps",
+    "attached-zero",
+    "two in one step",
+    "interleaved skill",
+  ] as const)
+    scenario(`${item}: same label on the pushing step and the next load`, function* (s) {
+      s.currentModel = model
+      const owners = yield* ContextOwners.Service
+      const context = yield* SessionContext.Service
+      const registration = yield* owners.register("icm", ContextFixture.registration({ labels: contextTemplate }))
+      const selection = yield* context.select(sessionID)
+      const serving = yield* context.serving(selection.session)
+      let gap: SessionMessage.ID | undefined
+      if (item === "context") {
+        const original = yield* s.bus.publish(SessionEvent.Synthetic, { sessionID, text: "Original context" })
+        const enrolled = yield* owners.enroll({ sessionID, agent: selection.agent.id, model: serving.served.ref })
+        expect(enrolled?.owner).toBe("icm")
+        const commit = yield* ContextCommit.make(() => Effect.void)
+        expect(
+          yield* commit.commit("icm", sessionID, {
+            base: enrolled!.revision,
+            author: { kind: "preparation" },
+            records: [
+              {
+                id: "pushed-label-fixture",
+                kind: "carrier",
+                anchor: SessionMessage.ID.fromEvent(original.id),
+                text: "Managed context",
+              },
+            ],
+          }),
+        ).toMatchObject({ ok: true })
+        yield* registration.dispose()
+      }
+      if (item === "snapshot") {
+        s.snapshotEnabled = true
+        s.snapshotError = true
+        yield* s.llm.push(answer())
+        yield* s.runPrompt("Record an uncovered step")
+        s.requests.length = 0
+      }
+      if (item === "max-steps" || item === "two in one step" || item === "interleaved skill") yield* limit
+      if (item === "attached-zero" || item === "two in one step") {
+        s.attachedRunning = true
+        s.attachedEnabled = true
+        const attached = yield* s.bus.publish(SessionEvent.Synthetic, {
+          sessionID,
+          text: "Attached work returned",
+          metadata: { source: "subagent" },
+        })
+        if (item === "two in one step") {
+          // The frozen v1 ordinal is deliberately far from the native count.
+          yield* ContextLabelMap.write(s.db, sessionID, [
+            { messageID: SessionMessage.ID.fromEvent(attached.id), ordinal: 42 },
+          ])
+        }
+      }
+      if (item === "interleaved skill") {
+        // Session.skill can publish independently of the runner. Project the actual event after the actual load
+        // so it counts on disk, but was not in the loaded transcript or pushed by the runner.
+        const load = context.load
+        const spy = spyOn(context, "load").mockImplementation((...args) =>
+          load(...args).pipe(
+            Effect.tap(() =>
+              gap
+                ? Effect.void
+                : s.bus
+                    .publish(SessionEvent.Skill.Activated, {
+                      sessionID,
+                      id: Skill.ID.make("fixture"),
+                      name: Skill.Name.make("fixture"),
+                      text: "Interleaved skill",
+                    })
+                    .pipe(
+                      Effect.tap((event) =>
+                        Effect.sync(() => {
+                          gap = SessionMessage.ID.fromEvent(event.id)
+                        }),
+                      ),
+                    ),
+            ),
+          ),
+        )
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            spy.mockRestore()
+          }),
+        )
+      }
+      yield* s.llm.push(answer(), answer())
+      yield* s.runPrompt(prompt)
+      expect(s.requests).toHaveLength(1)
+      const next = yield* SessionHistory.loadPresentedEntries(s.db, sessionID, serving.served.ref)
+      const notices = next.entries.flatMap((row) =>
+        row.message.type === "synthetic" && SessionNotice.is(row.message) ? [{ ...row, message: row.message }] : [],
+      )
+      const keys = notices.map(({ message }) => {
+        const marker = SessionNotice.marker(message.metadata)!
+        return marker.kind === "context" ? marker.producer : marker.key.split(":")[0]
+      })
+      expect(keys).toEqual(
+        item === "context"
+          ? ["acf.context"]
+          : item === "two in one step"
+            ? ["max-steps", "attached-zero"]
+            : item === "interleaved skill"
+              ? ["max-steps"]
+              : [item],
+      )
+      const labels = notices.map(
+        ({ message }) => next.presentation?.labels.find((label) => label.messageID === message.id)?.text,
+      )
+      expect(labels.every((label) => label?.startsWith("\n<icm-id>msg"))).toBe(true)
+      if (item === "two in one step") {
+        expect(labels).toEqual(["\n<icm-id>msg0044</icm-id>", "\n<icm-id>msg0045</icm-id>"])
+      }
+      if (item === "interleaved skill") {
+        expect(gap).toBeDefined()
+        expect(s.requests[0]!.messages.some((message) => message.id === gap)).toBe(false)
+        expect(next.entries.find((row) => row.message.id === gap)?.seq).toBeLessThan(notices[0]!.seq)
+        expect(next.presentation?.labels.some((label) => label.messageID === gap)).toBe(true)
+      }
+      yield* s.runPrompt("Load the same notices")
+      expect(s.requests).toHaveLength(2)
+      for (const [index, { message }] of notices.entries()) {
+        const id = SessionMessage.ID.make(message.id)
+        expect(textParts(s.requests[1]!, id)).toEqual([message.text, labels[index]])
+        expect(textParts(s.requests[0]!, id)).toEqual([message.text, labels[index]])
+      }
+    })
+
+  for (const item of ["disabled", "null template", "unmanaged", "nothing pushed"] as const)
+    scenario(`${item}: leaves the request unextended`, function* (s) {
+      s.currentModel = model
+      const labels =
+        item === "disabled" ? { ...contextTemplate, emit: false } : item === "null template" ? null : contextTemplate
+      if (item !== "unmanaged") {
+        const owners = yield* ContextOwners.Service
+        yield* owners.register("icm", ContextFixture.registration({ labels }))
+      }
+      if (item !== "nothing pushed") yield* limit
+      yield* s.llm.push(answer())
+      yield* s.runPrompt(prompt)
+      expect(s.requests).toHaveLength(1)
+      const state = yield* ContextStore.session(s.db, sessionID)
+      expect(state?.owner).toBe(item === "unmanaged" ? undefined : "icm")
+      if (item !== "unmanaged") expect(state?.template).toEqual(labels)
+      const rows = (yield* s.context).filter(SessionNotice.is)
+      expect(rows).toHaveLength(item === "nothing pushed" ? 0 : 1)
+      if (rows.length)
+        expect(textParts(s.requests[0]!, SessionMessage.ID.make(rows[0]!.id))).toEqual([MAX_STEPS_PROMPT])
+      expect(requestText(s.requests[0]!).includes("\n<icm-id>msg0000</icm-id>")).toBe(item === "nothing pushed")
+    })
+})
 
 const loadAttachedStatus = Effect.gen(function* () {
   const hooks = yield* PluginHooks.Service

@@ -45,6 +45,7 @@ import { AttachedReturn } from "../attached-return.js"
 import { DelegationText } from "../../acf/delegation/text.js"
 import { CacheHold } from "../../acf/cache-hold/service.js"
 import { ContextOwners } from "../../acf/context/owners.js"
+import { ContextLoad } from "../../acf/context/load.js"
 import { ContextNotice } from "../../acf/context/notice.js"
 import { ContextPrepare } from "../../acf/context/prepare.js"
 import { ContextHold } from "../../acf/context/hold.js"
@@ -523,6 +524,7 @@ const layer = Layer.effect(
               )
               if (zero) yield* add(`attached-zero:${zero.generation}:${zero.attachment}`, DelegationText.STATUS)
             }
+            const labels = yield* ContextLoad.appendLabels(db, loaded.presentation, rows, loaded.messages.length)
             const transcript = SessionModelRequest.baseTranscript({
               agent: loaded.agent.info,
               model: loaded.model,
@@ -531,7 +533,7 @@ const layer = Layer.effect(
               messages: rows,
               identities: loaded.presentation !== undefined,
               items: loaded.presentation?.items,
-              labels: loaded.presentation?.labels,
+              labels,
             })
             const settings = yield* compaction.settings
             const management: ContextPrepare.Attempt | undefined = loaded.presentation && {
@@ -552,7 +554,7 @@ const layer = Layer.effect(
               reused: preparation.reused,
               sources: transcript.sources,
               identities: transcript.identities,
-              labels: loaded.presentation?.labels,
+              labels,
               session: loaded.session,
               agent: loaded.agent.id,
               model: loaded.model,
