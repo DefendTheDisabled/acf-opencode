@@ -6,6 +6,7 @@
 import { expect } from "bun:test"
 import { Effect } from "effect"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
+import { Agent } from "@opencode/core/agent"
 import type { ReceiverObservation, Validity } from "@opencode/core/acf/interlink/network/contract"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Session } from "@opencode/core/session"
@@ -356,6 +357,74 @@ located.live(
           },
         )
         expect(decision(yield* receivePart.receive(member, note.attempt, note.frozen))?.type).toBe("accepted")
+      }),
+    ),
+)
+
+located.live(
+  "K-T-AUTHMATCH (C1): a cold target stored under a superseded ID is read through B's own resolution; an alias is compared only when named; another role is refused",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const superseded = {
+          ...configuration,
+          providers: { test: { models: { parent: {}, other: {} } } },
+          agents: {
+            ...configuration.agents,
+            principal: {
+              ...configuration.agents.principal,
+              model_profiles: [
+                { alias: "one", model: "test/parent" },
+                { alias: "two", model: "test/other" },
+              ],
+            },
+            old: { superseded_by: "principal#one" },
+          },
+        }
+        const { base, receivePart } = yield* setup()
+        const where = yield* location(dir, superseded)
+        yield* party(where, "principal")
+        const sessions = yield* Session.Service
+        const stored = yield* sessions.create({ location: where, agent: Agent.ID.make("old") })
+        const locations = yield* LocationServiceMap.Service
+        yield* locations.invalidate(LocationServiceMap.canonical(where))
+        const send = (resources: string[]) =>
+          Effect.gen(function* () {
+            const { item, frozen, attempt } = offer(task(), { to: stored.id, resources })
+            const answer = decision(yield* receivePart.receive(member, attempt, frozen))
+            expect((yield* receiptOf(base.db, item.id))?.decision).toBe(
+              answer?.type === "accepted" ? "accepted" : "refused",
+            )
+            return answer?.type
+          })
+        // Cold, stored as `old`: loaded within the wait and read as `principal`, the pointer's profile `one`.
+        expect(yield* send(["principal"])).toBe("accepted")
+        // A's rule judged the stored ID it saw on the cold listing: B resolves it through its own `Agent.select`.
+        expect(yield* send(["old"])).toBe("accepted")
+        expect(yield* send(["principal", "principal#one"])).toBe("accepted")
+        // Its actual selection is `one`: a named `two` is refused, as is another role.
+        expect(yield* send(["principal", "principal#two"])).toBe("refused")
+        expect(yield* send(["plain"])).toBe("refused")
+      }),
+    ),
+)
+
+located.live(
+  "K-T-AUTHORITY: a target whose stored agent no longer resolves is refused by its own Location's reading, never authorized by its raw ID",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const { base, receivePart } = yield* setup()
+        const where = yield* location(dir)
+        yield* party(where, "principal")
+        const sessions = yield* Session.Service
+        const ghost = yield* sessions.create({ location: where, agent: Agent.ID.make("ghost") })
+        const { item, frozen, attempt } = offer(task(), { to: ghost.id, resources: ["ghost"] })
+        const answer = decision(yield* receivePart.receive(member, attempt, frozen)) as { type: string; reason: string }
+        expect(answer.type).toBe("refused")
+        expect(answer.reason).toContain("does not resolve here")
+        expect((yield* receiptOf(base.db, item.id))?.decision).toBe("refused")
+        expect(yield* rowOf(base.db, item.id)).toBeUndefined()
       }),
     ),
 )
