@@ -199,22 +199,23 @@ the conversation, and warns when it does.
 #### Delegation cache keep-alive
 
 _Off unless you turn it on with `experimental.cache_hold`; `agents.<name>.cache_hold` turns it on or off for one
-agent._ Providers such as Anthropic can cache the beginning of a request, so a later request that starts the same way
-is read from the cache at about a tenth of the input price instead of being processed again. An Anthropic cache entry
-lasts five minutes, or one hour when the request asks for it. A lead agent often waits longer than that for its
-subagents, and when it resumes, its whole conversation, often hundreds of thousands of tokens, is written into the cache
-again, at about twice the input price for a one-hour entry. With this feature on, while an agent waits on a subagent,
-OpenCode re-sends the agent's last request with a short ping before the cache expires, every 50 minutes by default and
-up to three times per wait, so the provider reads the prompt from the cache and keeps it. Each hold is a real request,
-charged or counted against usage limits like any other, and an attempt, not a guaranteed cache hit: it saves when the
-agent resumes after the cache would have expired and costs extra when it does not. A hold goes only to the destination
-of the request it repeats, with its authentication applied afresh, and only for a native HTTP request whose explicit
-cache markers outlast the interval. Once the feature is on, Anthropic's API qualifies; other routes that send the same
-markers, such as Claude on Vertex, Bedrock or OpenRouter, qualify after you enable them for that provider and are not
-yet tested against the live services. Caches without an explicit lifetime marker, such as OpenAI's automatic prefix
-cache, are not held yet; support is planned. On one day of ACF's own use in November 2026, before this feature was
-generalized, each of 11 holds read the waiting agent's whole prompt, 318,000 to 627,000 tokens, from the cache and wrote
-nothing to it.
+agent._ Some providers cache the beginning of a request up to points the request marks (cache breakpoints), so a later
+request that starts the same way is read from the cache instead of being processed again. At Claude API prices, reading
+a cached prefix costs a tenth of the base input price or less, depending on the model, and writing a one-hour cache
+entry costs twice it; an entry lasts five minutes, or one hour when the request asks for it. A lead agent often waits
+longer than that for its subagents, and when it resumes, a long conversation, often hundreds of thousands of tokens, may
+have to be written into the cache again. With this feature on, while an agent waits on a subagent, OpenCode re-sends the
+agent's last eligible request with a short ping before the cache expires, every 50 minutes by default and up to three
+times per wait, so the provider can read the prefix from the cache and keep it. Each hold is a real request, billed or
+counted against usage limits like other requests, and an attempt, not a guaranteed cache hit: it can spare a rewrite
+when the agent resumes after the cache would otherwise have expired, and it costs extra when it does not. A hold goes
+only to the destination of the request it repeats, with its authentication applied afresh, and only for a native HTTP
+request whose explicit cache breakpoints outlast the interval. The formats held are Anthropic Messages (Anthropic's API
+and Claude on Vertex), Amazon Bedrock Converse and OpenRouter Chat. Once the feature is on, Anthropic's API qualifies;
+the other providers qualify only after you enable each one. The generalized version is tested offline, not yet against
+the live services. Caches without explicit cache breakpoints, such as OpenAI's automatic prefix cache, are not held yet;
+support is planned. On one day of ACF's own use in November 2026, before this feature was generalized, each of 11 holds
+read the waiting agent's cached prefix, 318,000 to 627,000 tokens, from the cache and wrote nothing to it.
 
 #### Context-management API
 
