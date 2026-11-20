@@ -1,6 +1,8 @@
 import { expect } from "bun:test"
 import { ai, AIError, LanguageModel, LLMEvent, TransportError } from "@opencode/ai/effect"
+import { AnthropicMessages } from "@opencode/ai/protocols"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
+import { LLMClient, RequestExecutor } from "@opencode/ai/route"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -24,6 +26,7 @@ import { Money } from "@opencode/schema/money"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { asc, eq } from "drizzle-orm"
 import { Deferred, Effect, Exit, Fiber, Layer, Option, Stream } from "effect"
+import { HttpClientResponse } from "effect/http"
 import { TestClock } from "effect/testing"
 import { testEffect } from "./lib/effect"
 
@@ -565,5 +568,92 @@ it.effect("records the cost the endpoint reports instead of the catalog price", 
       .get()
     expect(message?.data).toMatchObject({ finish: "stop", cost: 0 })
     expect(yield* db.select().from(SessionTable).where(eq(SessionTable.id, sessionID)).get()).toMatchObject({ cost: 0 })
+  }),
+)
+
+it.effect("persists Anthropic input transformations as step-native data only when reported", () =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const db = database.db
+    const sessionID = Session.ID.create()
+    yield* db
+      .insert(ProjectTable)
+      .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+      .run()
+    yield* db
+      .insert(SessionTable)
+      .values({ id: sessionID, project_id: Project.ID.global, slug: "step", directory: "/project", version: "test" })
+      .run()
+    const model = SessionRunnerModel.resolved(
+      LanguageModel.make({ id: "claude-opus-5-5", provider: "test", route: AnthropicMessages.route }),
+      {
+        capabilities: { tools: true, input: ["text"], output: ["text"] },
+        limit: { context: 100_000, output: 1_000 },
+        cost: [],
+      },
+    )
+    const transformations = [
+      { type: "thinking_dropped", path: "messages.1.content.0", reason: "prefix_binding_mismatch" },
+      { future: { details: [true, null] } },
+      { type: "thinking_dropped", path: "messages.3.content.2", reason: "model_binding_mismatch" },
+      {},
+    ]
+    const stored = yield* Effect.forEach([transformations, undefined], (reported) =>
+      Effect.gen(function* () {
+        const body = [
+          {
+            type: "message_start",
+            message: { usage: { input_tokens: 5, output_tokens: 0 }, input_transformations: reported },
+          },
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "Answer" } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+          { type: "message_stop" },
+        ]
+          .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+          .join("")
+        const executor = Layer.succeed(RequestExecutor.Service, {
+          execute: (request) =>
+            Effect.sync(() =>
+              HttpClientResponse.fromWeb(
+                request,
+                new Response(body, { headers: { "content-type": "text/event-stream" } }),
+              ),
+            ),
+        })
+        const steps = yield* SessionStep.make.pipe(
+          Effect.provide(Snapshot.noopLayer),
+          Effect.provide(LLMClient.layer.pipe(Layer.provide(executor))),
+        )
+        const assistantMessageID = SessionMessage.ID.create()
+        const outcome = yield* steps.attempt({
+          isLocationClosed: () => false,
+          sessionID,
+          assistantMessageID,
+          agent: Agent.defaultID,
+          model,
+          prepared: {
+            retry: () => Effect.void,
+            request: ai.request({ model: model.model, prompt: "Fixture" }),
+            options: {},
+            executeTool: () => Effect.die("No tool expected"),
+          },
+          retry: () => Effect.succeed({ retry: false }),
+          recoverContinuation: true,
+          recoverOverflow: Effect.succeed(false),
+        })
+        expect(outcome).toEqual(SessionStep.Outcome.Completed({ needsContinuation: false }))
+        const row = yield* db
+          .select()
+          .from(SessionMessageTable)
+          .where(eq(SessionMessageTable.id, assistantMessageID))
+          .get()
+        expect(row?.type).toBe("assistant")
+        expect(row?.data).toMatchObject({ finish: "stop", content: [{ type: "text", text: "Answer" }] })
+        return row?.data
+      }),
+    )
+    expect(stored[1]).not.toHaveProperty("native")
+    expect(stored[0]).toHaveProperty("native", { inputTransformations: transformations })
   }),
 )

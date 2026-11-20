@@ -516,6 +516,7 @@ interface ParserState {
   readonly tools: ToolStream.State<number>
   readonly reasoningSignatures: Readonly<Record<number, string>>
   readonly usage?: Usage
+  readonly inputTransformations?: readonly Readonly<Record<string, unknown>>[]
   readonly pendingFinish?: {
     readonly reason: FinishReasonDetails
     readonly providerMetadata?: ProviderMetadata
@@ -1257,9 +1258,21 @@ type StepResult = readonly [ParserState, ReadonlyArray<LLMEvent>]
 
 const NO_EVENTS: StepResult["1"] = []
 
+const readInputTransformations = (input: unknown) => {
+  if (!Array.isArray(input)) return undefined
+  // Keep unfamiliar JSON objects: they still represent transformations.
+  const entries = input.filter(ProviderShared.isRecord)
+  return entries.length ? entries : undefined
+}
+
 const onMessageStart = (state: ParserState, event: AnthropicEvent): StepResult => {
   const usage = mapUsage(event.message?.usage, state.providerMetadataKey)
-  return [usage ? { ...state, usage: mergeUsage(state.usage, usage, state.providerMetadataKey) } : state, NO_EVENTS]
+  const inputTransformations = readInputTransformations(event.message?.input_transformations)
+  if (!usage && !inputTransformations) return [state, NO_EVENTS]
+  return [
+    { ...state, usage: mergeUsage(state.usage, usage, state.providerMetadataKey), inputTransformations },
+    NO_EVENTS,
+  ]
 }
 
 const onContentBlockStart = (
@@ -1489,6 +1502,11 @@ const onMessageDelta = (
       ...state,
       usage,
       pendingFinish,
+      // A server-side fallback reports the serving model's list here, not additions to the start list.
+      inputTransformations:
+        event.input_transformations == null
+          ? state.inputTransformations
+          : readInputTransformations(event.input_transformations),
     },
     NO_EVENTS,
   ]
@@ -1511,13 +1529,19 @@ const onMessageStop = Effect.fnUntraced(function* (state: ParserState) {
       ),
     lifecycle,
   )
+  const finishMetadata = state.pendingFinish?.providerMetadata
   const finished = Lifecycle.finish(closed, events, {
     reason: state.pendingFinish?.reason ?? {
       normalized: "unknown",
       raw: undefined,
     },
     usage: state.usage,
-    providerMetadata: state.pendingFinish?.providerMetadata,
+    providerMetadata: state.inputTransformations
+      ? providerMetadata(state.providerMetadataKey, {
+          ...finishMetadata?.[state.providerMetadataKey],
+          inputTransformations: state.inputTransformations,
+        })
+      : finishMetadata,
   })
   return [{ ...state, lifecycle: finished, tools: result.tools }, events] satisfies StepResult
 })
