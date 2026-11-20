@@ -415,7 +415,13 @@ export type HoldEvidence = {
   observedAt: Timestamp
   reason: "key-conflict" | "authority-incomplete" | "unknown-critical-end"
 }
-export type Busy = { type: "busy"; observation: Text; retryAfter?: Timestamp }
+export type Busy = {
+  type: "busy"
+  observation: Text
+  retryAfter?: Timestamp
+  /** Local verification diagnostic, absent for actual guard contention; K owns first-unverified time. */
+  failure?: { cause: "vault" | "home-mismatch" | "identity" | "attach"; observation: Text }
+}
 export type Validity =
   | { type: "valid"; admission: AdmissionID; ownAdmission: AdmissionID }
   | { type: "held"; evidence: HoldEvidence }

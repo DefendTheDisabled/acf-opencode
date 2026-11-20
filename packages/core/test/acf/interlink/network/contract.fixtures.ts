@@ -5,6 +5,7 @@ import type {
   AuthenticatedMember,
   BeforeInputState,
   Binding,
+  Busy,
   CancelInputFate,
   CancelResult,
   ClosedBeforeInputDecision,
@@ -380,6 +381,11 @@ const fUnknownLabels = {
   contextAlias: "unknown context",
   ownContext: false,
 } satisfies LabelSnapshot
+const fBusyVerification = {
+  type: "busy",
+  observation: "The current local admission could not be verified",
+  failure: { cause: "home-mismatch", observation: "The actual home folders no longer match their binding" },
+} satisfies Busy
 const fSetupFailure = {
   cause: "store-busy",
   observation: "host registry was busy at startup",
@@ -435,6 +441,9 @@ const fUnconfirmedCancel = {
 
 // Every negative is used below, so noUnusedLocals cannot masquerade as its type error.
 // Keep each bad literal on one line so its expected diagnostic stays anchored.
+// prettier-ignore
+// @ts-expect-error contention is plain Busy, not a verification-failure cause
+const badBusyContention:Busy = {...fBusyVerification,failure:{cause:"store-busy",observation:"contended"}}
 // prettier-ignore
 // @ts-expect-error an unverified peer header is not a verified label source
 const badLabelSource:LabelSnapshot = {...fLabels,device:{...fLabels.device,source:"peer-header"}}
@@ -554,6 +563,7 @@ const badOwnEndEvent:LocalPeerEvent = {type:"own-home-ended",serviceID:fA,contex
 const badDispatchResult:DispatchOpenResult = {type:"off"}
 
 export const negativeTypeBodies = [
+  badBusyContention,
   badLabelSource,
   badLabelContext,
   badMemberPrivateProof,
@@ -654,6 +664,7 @@ export const fixtureBodies = [
   { name: "local-authenticated-member", body: fMember },
   { name: "local-label-snapshot", body: fLabels },
   { name: "local-label-unknown", body: fUnknownLabels },
+  { name: "local-busy-verification", body: fBusyVerification },
 ]
 
 // Concrete exports are test inputs, not an independent decision cache.

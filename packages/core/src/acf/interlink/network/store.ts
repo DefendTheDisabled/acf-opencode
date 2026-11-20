@@ -143,6 +143,7 @@ export class StoreError extends Error {
   constructor(
     override readonly cause: "vault" | "home-mismatch" | "identity" | "attach",
     message: string,
+    readonly wrapped = false,
   ) {
     super(message)
   }
@@ -388,6 +389,7 @@ export class Vault {
       throw new StoreError(
         "vault",
         cause instanceof BackendError ? cause.message : "The current host registry could not be verified",
+        true,
       )
     }
   }
@@ -849,9 +851,16 @@ export class Provider {
             })
           this.controls.cut?.("validity-return")
           return read.snapshot
-        } catch {
+        } catch (cause) {
           acquired?.()
-          return busy("The current local admission could not be verified")
+          return {
+            ...busy("The current local admission could not be verified"),
+            failure:
+              // A strict read wraps backend/parser errors for helper use; it is not a safe sample observation.
+              cause instanceof StoreError && !cause.wrapped
+                ? { cause: cause.cause, observation: cause.message }
+                : { cause: "vault", observation: "The current local admission could not be verified" },
+          } satisfies Busy
         }
       }).pipe(Effect.onExit((exit) => (Exit.isFailure(exit) ? Effect.sync(() => acquired?.()) : Effect.void)))
     })

@@ -9,11 +9,11 @@ const snapshot = (body: unknown) => createHash("sha256").update(JSON.stringify(b
 
 describe("shared revision-8 bodies", () => {
   test("the full manifest has unique names and a frozen snapshot for every body", () => {
-    expect(fixtureBodies).toHaveLength(83)
+    expect(fixtureBodies).toHaveLength(84)
     expect(new Set(fixtureBodies.map((entry) => entry.name)).size).toBe(fixtureBodies.length)
     expect(golden.map((entry) => entry.name)).toEqual(fixtureBodies.map((entry) => entry.name))
     expect(golden.every((entry) => /^[0-9a-f]{64}$/.test(entry.sha256))).toBe(true)
-    expect(negativeTypeBodies).toHaveLength(39)
+    expect(negativeTypeBodies).toHaveLength(40)
   })
 
   test.each(fixtureBodies)("$name retains the complete structural body", ({ name, body }) => {

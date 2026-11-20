@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { tmpdir } from "../../../fixture/tmpdir.js"
 import { InterlinkNetworkStore } from "../../../../src/acf/interlink/network/store.js"
 import { InterlinkNetworkIdentity } from "../../../../src/acf/interlink/network/identity.js"
+import { InterlinkNetworkCodec } from "../../../../src/acf/interlink/network/codec.js"
 import type { ContextID, ServiceID } from "../../../../src/acf/interlink/network/contract.js"
 import { material, now } from "./identity.fixtures.js"
 import {
@@ -41,6 +42,86 @@ async function take(provider: InterlinkNetworkStore.Provider, service: ServiceID
 }
 
 describe("the private local registry", () => {
+  test("real contention stays plain Busy without a verification failure", () =>
+    withStore(async (f) => {
+      const provider = attach(f)
+      using snapshot = await take(provider, f.b.serviceID, f.context)
+      const contended = await Effect.runPromise(provider.validity(f.b.serviceID, f.context))
+      expect(contended).toEqual({ type: "busy", observation: expect.any(String) })
+      expect(Object.hasOwn(contended, "failure")).toBe(false)
+      snapshot.release()
+      using next = await take(provider, f.b.serviceID, f.context)
+      expect(next.value.type).toBe("valid")
+    }))
+
+  test("a lasting authority failure reports its typed safe cause without retaining the guard", () =>
+    withStore(async (f) => {
+      const provider = attach(f)
+      expect(
+        await Effect.runPromise(
+          provider.validity(f.b.serviceID, `host:${InterlinkNetworkIdentity.hostID(f.b.home.nodePublic)}`),
+        ),
+      ).toMatchObject({
+        type: "busy",
+        failure: { cause: "identity", observation: "This provider has no authority in that context" },
+      })
+      expect(
+        await Effect.runPromise(
+          provider.validity(InterlinkNetworkIdentity.serviceID(f.a.enroll.nodePublic), f.context),
+        ),
+      ).toMatchObject({
+        type: "busy",
+        failure: { cause: "identity", observation: "No verified selected home grant is known" },
+      })
+      using next = await take(provider, f.b.serviceID, f.context)
+      expect(next.value.type).toBe("valid")
+    }))
+
+  test("a changed folder stays closed with a typed home-mismatch diagnostic", () =>
+    withStore(async (f) => {
+      const provider = attach(f)
+      await rename(f.pathsA.state, `${f.pathsA.state}-old`)
+      await mkdir(f.pathsA.state)
+      expect(await Effect.runPromise(provider.validity(f.b.serviceID, f.context))).toMatchObject({
+        type: "busy",
+        failure: { cause: "home-mismatch", observation: "The actual home folders no longer match their binding" },
+      })
+      const read = f.vault.read()
+      expect("registry" in read).toBe(true)
+      if ("registry" in read) read.release()
+    }))
+
+  test.each(
+    [
+      { name: "unknown", error: new Error("fixture-private-error-detail") },
+      { name: "backend", error: new InterlinkNetworkStore.BackendError("fixture-private-error-detail", 5) },
+      { name: "codec", error: new InterlinkNetworkCodec.CodecError("json", "fixture-private-error-detail") },
+    ].flatMap((entry) => (["before-read", "snapshot-ready"] as const).map((cut) => ({ ...entry, cut }))),
+  )("$name error text never leaks into a validity failure at $cut", ({ error, cut }) => {
+    let fault: Error | undefined
+    return withStore(
+      async (f) => {
+        const provider = attach(f)
+        fault = error
+        const failure = await Effect.runPromise(provider.validity(f.b.serviceID, f.context))
+        expect(failure).toEqual({
+          type: "busy",
+          observation: "The current local admission could not be verified",
+          failure: { cause: "vault", observation: "The current local admission could not be verified" },
+        })
+        expect(JSON.stringify(failure)).not.toContain("fixture-private-error-detail")
+        fault = undefined
+        using next = await take(provider, f.b.serviceID, f.context)
+        expect(next.value.type).toBe("valid")
+      },
+      {
+        cut: (name) => {
+          if (name === cut && fault) throw fault
+        },
+      },
+    )
+  })
+
   test("loads the exact GrantID certificate and owns the guard until release", () =>
     withStore(async (f) => {
       const provider = attach(f)
