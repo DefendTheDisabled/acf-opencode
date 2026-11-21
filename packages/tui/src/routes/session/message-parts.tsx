@@ -11,6 +11,7 @@ import { createSyntaxStyleMemo, useTheme, useThemes } from "../../context/theme"
 import { reasoningSummary } from "../../context/thinking"
 import { usePlugin } from "../../plugin/context"
 import { SplitBorder } from "../../ui/border"
+import { usePathClick } from "../../ui/path-click"
 import { Locale } from "../../util/locale"
 import { use } from "./render-context"
 import { generateThinkingSyntax } from "./thinking-syntax"
@@ -48,6 +49,8 @@ export function ReasoningPart(props: {
   const theme = useTheme()
   const { currentSyntax: syntax } = useThemes()
   const renderer = useRenderer()
+  // ACF: a plain click on an absolute path shows it in the file manager (ui/path-click.ts).
+  const onPathClick = usePathClick()
   const thinkingSyntax = createSyntaxStyleMemo(() =>
     generateThinkingSyntax(syntax(), theme.text.muted, renderer.nativeScene),
   )
@@ -107,6 +110,7 @@ export function ReasoningPart(props: {
                 content={content()}
                 conceal={ctx.markdownMode() === "rendered"}
                 fg={theme.text.muted}
+                onMouseUp={onPathClick}
               />
             </box>
           </box>
@@ -179,6 +183,8 @@ export function TextPart(props: {
   const theme = useTheme()
   const { currentSyntax: syntax } = useThemes()
   const plugins = usePlugin()
+  // ACF: a plain click on an absolute path shows it in the file manager (ui/path-click.ts).
+  const onPathClick = usePathClick()
   return (
     <Show when={props.part.text.trim()}>
       <box paddingLeft={3} flexShrink={0}>
@@ -193,6 +199,7 @@ export function TextPart(props: {
           conceal={ctx.markdownMode() === "rendered"}
           fg={theme.markdown.text}
           bg={theme.background.base}
+          onMouseUp={onPathClick}
         />
       </box>
     </Show>

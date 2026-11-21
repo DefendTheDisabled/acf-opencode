@@ -1,0 +1,269 @@
+/** @jsxImportSource @opentui/solid */
+import { afterAll, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { CodeRenderable, SyntaxStyle, TextRenderable } from "@opentui/core"
+import { createTestRenderer, ManualClock, MouseButtons, type MouseButton } from "@opentui/core/testing"
+import { testRender, useRenderer } from "@opentui/solid"
+import { onCleanup } from "solid-js"
+import { clickedPath, revealLink, tell } from "../../src/ui/path-click"
+import { planReveal, reveal, type Reveal } from "../../src/ui/reveal"
+
+const where = process.platform === "win32" ? "win32" : "linux"
+const root = mkdtempSync(path.join(os.tmpdir(), "click-paths-"))
+const deep = path.join(root, "click paths", "deep")
+mkdirSync(deep, { recursive: true })
+const spaced = path.join(deep, "report final.md")
+writeFileSync(spaced, "x")
+const plain = path.join(root, "notes.txt")
+writeFileSync(plain, "x")
+afterAll(() => rmSync(root, { recursive: true, force: true }))
+
+const shown = async (candidates: string[] | undefined) => {
+  if (!candidates) return
+  const outcome = await reveal(candidates, { platform: where, run: async () => true })
+  return outcome.type === "shown" ? outcome.path : outcome.type
+}
+
+// Markdown lays out its blocks asynchronously, so wait until every `ready` text is on screen.
+async function mount(content: string, width: number, height = 60, ready = ["Saved", "Linked", "after a tab"]) {
+  const hits: (string[] | undefined)[] = []
+  let box: any
+  function Transcript() {
+    const renderer = useRenderer()
+    const syntaxStyle = SyntaxStyle.fromStyles({ default: { fg: "#ffffff" } }, renderer.nativeScene)
+    onCleanup(() => syntaxStyle.destroy())
+    return (
+      <scrollbox ref={box} height={height}>
+        <box paddingLeft={3}>
+          <markdown
+            syntaxStyle={syntaxStyle}
+            content={content}
+            conceal
+            internalBlockMode="top-level"
+            onMouseUp={(event) => hits.push(clickedPath(renderer, event, where)?.candidates)}
+          />
+        </box>
+      </scrollbox>
+    )
+  }
+  const clock = new ManualClock()
+  const app = await testRender(() => <Transcript />, { width, height, clock })
+  for (let i = 0; i < 200 && !ready.every((text) => app.captureCharFrame().includes(text)); i++) {
+    await app.renderOnce()
+    await Bun.sleep(10)
+  }
+  for (let i = 0; i < 20; i++) await app.renderOnce()
+  const rows = () => app.captureCharFrame().split("\n")
+  const cell = (needle: string, nth = 0) => {
+    const lines = rows()
+    let seen = 0
+    for (let y = 0; y < lines.length; y++) {
+      const x = lines[y]!.indexOf(needle)
+      if (x >= 0 && seen++ === nth) return [x, y] as const
+    }
+    throw new Error(`not on screen: ${needle}\n${lines.join("\n")}`)
+  }
+  // Each click is a separate click, not part of a double-click, unless `now` is set.
+  const clickAt = async (
+    x: number,
+    y: number,
+    options?: Parameters<typeof app.mockMouse.click>[3],
+    now = false,
+    button: MouseButton = MouseButtons.LEFT,
+  ) => {
+    hits.length = 0
+    if (!now) clock.setTime(clock.now() + 1000)
+    await app.mockMouse.click(x, y, button, options)
+    return hits[0]
+  }
+  const click = (needle: string, nth = 0, options?: Parameters<typeof app.mockMouse.click>[3]) => {
+    const [x, y] = cell(needle, nth)
+    return clickAt(x, y, options)
+  }
+  return { app, rows, cell, click, clickAt, box: () => box, [Symbol.dispose]: () => app.renderer.destroy() }
+}
+
+const content = [
+  `Saved \`${spaced}\` and **${plain}**.`,
+  "",
+  `Folder: ${deep}. Missing: ${path.join(root, "gone.txt")}.`,
+  "",
+  "Not paths: \\\\d+ regex, ratio 3:4/5, https://example.com/C:/x and/or /compact.",
+  "",
+  `Linked: [${plain}](https://example.com/doc) stays a link.`,
+  "",
+  "```",
+  `line two ${plain}`,
+  `\tafter a tab ${plain}`,
+  "```",
+].join("\n")
+
+test("clicks resolve the path the reader sees, on any wrapped row", async () => {
+  using view = await mount(content, 40)
+  // The spaced path wraps; both rows resolve it, and its existence picks the right reading.
+  expect(await shown(await view.click("click paths"))).toBe(spaced)
+  expect(await shown(await view.click("report final"))).toBe(spaced)
+  expect(await shown(await view.click("notes.txt"))).toBe(plain)
+  // The word before a path is prose; the path after it opens the folder.
+  expect(await view.click("Folder")).toBeUndefined()
+  const [fx, fy] = view.cell("Folder: ")
+  expect(await reveal((await view.clickAt(fx + 9, fy))!, { platform: where, run: async () => true })).toEqual({
+    type: "shown",
+    path: deep,
+  })
+  expect(await shown(await view.click("gone.txt"))).toBe("missing")
+  // Code block lines, including one indented with a tab.
+  expect(await shown(await view.click("notes.txt", 2))).toBe(plain)
+  expect(await shown(await view.click("notes.txt", 3))).toBe(plain)
+  // The last character after a tab: a tab miscounted by a column would land past the path.
+  const [tx, ty] = view.cell("notes.txt", 3)
+  expect(await shown(await view.clickAt(tx + "notes.tx".length, ty))).toBe(plain)
+})
+
+test("look-alikes, links, modified clicks and drags do nothing", async () => {
+  using view = await mount(content, 100)
+  expect(await view.click("notes.txt", 1)).toBeUndefined() // a link whose label is a path: the link handler owns it
+  expect(await view.click("C:/x")).toBeUndefined()
+  expect(await view.click("3:4/5")).toBeUndefined()
+  expect(await view.click("\\\\d+")).toBeUndefined()
+  expect(await view.click("ratio")).toBeUndefined()
+  expect(await view.click("and/or")).toBeUndefined()
+  expect(await view.click("notes.txt", 0, { modifiers: { ctrl: true } })).toBeUndefined()
+  expect(await view.click("notes.txt", 0, { modifiers: { shift: true } })).toBeUndefined()
+  expect(await view.click("notes.txt", 0, { modifiers: { alt: true } })).toBeUndefined()
+  const [x, y] = view.cell("notes.txt")
+  await view.app.mockMouse.drag(x, y, x + 5, y)
+  expect(await view.click("notes.txt")).toContain(plain) // a plain click still works afterwards
+  // A double-click: its first click shows the path, as a link opens on it, and its second selects a word.
+  expect(await view.clickAt(x, y)).toContain(plain)
+  expect(await view.clickAt(x, y, undefined, true)).toBeUndefined()
+  // Right and middle buttons are not path clicks.
+  expect(await view.clickAt(x + 1, y, undefined, false, MouseButtons.RIGHT)).toBeUndefined()
+  expect(await view.clickAt(x + 2, y, undefined, false, MouseButtons.MIDDLE)).toBeUndefined()
+})
+
+test("clicks map correctly after the transcript scrolls", async () => {
+  const lines = Array.from({ length: 400 }, (_, i) => `row ${i} wrote ${path.join(root, `run-${i}`, `result-${i}.json`)} ok`)
+  using view = await mount("Intro.\n\n```\n" + lines.join("\n") + "\n```", 60, 20, ["row 5 "])
+  view.box().scrollTo(500)
+  for (let i = 0; i < 10; i++) await view.app.renderOnce()
+  const rows = view.rows()
+  const y = rows.findIndex((row) => /row \d+ wrote/.test(row))
+  const n = Number(rows[y]!.match(/row (\d+)/)![1])
+  expect(n).toBeGreaterThan(200) // really scrolled
+  expect((await view.clickAt(rows[y]!.indexOf("wrote") + 7, y))?.at(-1)).toBe(path.join(root, `run-${n}`, `result-${n}.json`))
+})
+
+test("outcomes the reader needs to know about show a toast", () => {
+  const shownToasts: { variant: string; message: string; title?: string }[] = []
+  const toast = { show: (options: { variant: string; message: string; title?: string }) => void shownToasts.push(options) }
+  tell(toast, { type: "shown", path: plain }, true)
+  tell(toast, { type: "missing", path: plain }, false) // likely prose after a path: stay quiet
+  expect(shownToasts).toEqual([])
+  tell(toast, { type: "missing", path: plain }, true)
+  tell(toast, { type: "network", path: "\\\\nas\\x" }, false)
+  tell(toast, { type: "failed", path: plain }, false)
+  expect(shownToasts.map((item) => item.variant)).toEqual(["warning", "warning", "error"])
+  expect(shownToasts[0]!.message).toBe(`Not found: ${plain}`)
+  expect(shownToasts[1]!.title).toBe("Network path not opened")
+  expect(shownToasts[1]!.message).toContain("connect to that server with your sign-in")
+})
+
+test("local Markdown links are revealed, never opened; web links are left to the browser", async () => {
+  const plans: Reveal[] = []
+  const toasts: string[] = []
+  const toast = { show: (options: { message: string }) => void toasts.push(options.message) }
+  const options = { platform: where, run: async (plan: Reveal) => (plans.push(plan), true) } as const
+  const href = where === "win32" ? `file:///${plain.replaceAll("\\", "/")}` : `file://${plain}`
+  expect(revealLink(href, toast, options)).toBe(true)
+  expect(revealLink(plain, toast, options)).toBe(true)
+  expect(revealLink("https://example.com/a", toast, options)).toBe(false)
+  expect(revealLink("docs/a.md", toast, options)).toBe(false)
+  expect(revealLink(path.join(root, "gone.md"), toast, options)).toBe(true)
+  expect(revealLink("file://nas/share/a.md", toast, { ...options, platform: "win32" })).toBe(true)
+  for (let i = 0; i < 100 && (toasts.length < 2 || plans.length < 2); i++) await Bun.sleep(10)
+  expect(plans).toEqual([planReveal(plain, where)!, planReveal(plain, where)!])
+  expect(toasts.toSorted()).toEqual([`Not found: ${path.join(root, "gone.md")}`, expect.stringContaining("\\\\nas\\share\\a.md")])
+})
+
+// One text renderable drawn on its own, clicked through the real renderer.
+async function single(kind: "text" | "code", content: string, platform: "win32" | "wsl" = "win32", scroll = 0) {
+  const app = await createTestRenderer({ width: 60, height: 10, clock: new ManualClock() })
+  const style = SyntaxStyle.fromStyles({ default: { fg: "#ffffff" } }, app.renderer.nativeScene)
+  const node =
+    kind === "text"
+      ? new TextRenderable(app.renderer, { content, width: 60, ...(scroll ? { height: 1 } : {}) })
+      : new CodeRenderable(app.renderer, { content, width: 60, syntaxStyle: style, filetype: "markdown", conceal: true })
+  const hits: (string | undefined)[] = []
+  node.onMouseUp = (event) => hits.push(clickedPath(app.renderer, event, platform)?.candidates.at(-1))
+  app.renderer.root.add(node)
+  await app.renderOnce()
+  if (node instanceof CodeRenderable) await node.highlightingDone
+  if (scroll) node.scrollY = scroll
+  for (let i = 0; i < 10; i++) await app.renderOnce()
+  const rows = app.captureCharFrame().split("\n")
+  const find = (needle: string) => {
+    const y = rows.findIndex((row) => row.includes(needle))
+    if (y < 0) throw new Error(`not on screen: ${needle}\n${rows.join("\n")}`)
+    return [rows[y]!.indexOf(needle), y] as const
+  }
+  return {
+    app,
+    hits,
+    find,
+    [Symbol.dispose]: () => {
+      app.renderer.destroy()
+      style.destroy()
+    },
+  }
+}
+
+const beta = "C:\\work\\notes\\beta.txt"
+
+test("in concealed reasoning text, a line below a hidden code fence still maps to what is drawn", async () => {
+  using view = await single("code", "First C:\\work\\notes\\alpha.txt\n\n```text\nRow " + beta + "\n```\n\nDone")
+  const [x, y] = view.find("beta.txt")
+  expect(view.app.captureCharFrame()).not.toContain("```")
+  await view.app.mockMouse.click(x + 1, y)
+  expect(view.hits).toEqual([beta])
+  // The control row above it is unaffected.
+  const [ax, ay] = view.find("alpha.txt")
+  await view.app.mockMouse.click(ax, ay)
+  expect(view.hits.at(-1)).toBe("C:\\work\\notes\\alpha.txt")
+})
+
+test("zero-width characters take no cell", async () => {
+  using view = await single("text", "Cafe\u0301\u200B: " + beta)
+  // The drawn "C" of the path is in cell 6 (the frame text also holds the combining accent, so it is not searched);
+  // a miscount would land on the space before it.
+  await view.app.mockMouse.click(6, 0)
+  expect(view.hits).toEqual([beta])
+})
+
+test("a press and release on different cells with no motion between them is not a click", async () => {
+  using view = await single("text", "Path: " + beta)
+  const [x, y] = view.find("beta.txt")
+  await view.app.mockMouse.emitMouseEvent("down", 0, y)
+  await view.app.mockMouse.emitMouseEvent("up", x, y)
+  expect(view.hits).toEqual([undefined])
+  await view.app.mockMouse.click(x, y)
+  expect(view.hits.at(-1)).toBe(beta)
+})
+
+test("under WSL the nearer of a Windows and a Linux path wins", async () => {
+  using view = await single("text", "C:/work/a.txt or /home/test/report.txt", "wsl")
+  const [x, y] = view.find("report")
+  await view.app.mockMouse.click(x, y)
+  const [cx, cy] = view.find("a.txt")
+  await view.app.mockMouse.click(cx, cy)
+  expect(view.hits).toEqual(["/home/test/report.txt", "C:/work/a.txt"])
+})
+
+test("a text block scrolled inside itself maps the click to the row it shows", async () => {
+  using view = await single("text", "First C:\\work\\notes\\alpha.txt\nRow " + beta + "\nDone", "win32", 1)
+  const [x, y] = view.find("beta.txt")
+  await view.app.mockMouse.click(x, y)
+  expect(view.hits).toEqual([beta])
+})
