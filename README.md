@@ -61,6 +61,7 @@ Each feature below has one of five statuses:
 | [MCP boot wait](#mcp-boot-wait) | An existing conversation can wait for slow MCP servers to connect, so missing tools at startup don't needlessly invalidate its cached prompt or preserved thinking | On by default for sessions with recorded model usage |
 | [Delegation cache keep-alive](#delegation-cache-keep-alive) | Re-sending a waiting agent's last eligible request can keep its prompt cache alive while it waits for subagents, so resuming need not write it again | Off unless you turn it on |
 | [Context-management API](#context-management-api) | OpenCode saves and applies a context plugin's decisions for the sessions it manages | For plugins |
+| [Click a path to show it](#click-a-path-to-show-it) | A plain click on a full file path in a reply shows that file selected in your file manager; nothing runs until you click | On by default |
 | [Update and rollback launcher](#update-and-rollback-launcher) | Prepare a release or your own build while you keep working, switch to it with one command, and go back with one | Separate tool |
 
 The incidents and figures below come from ACF's own records of its work; [ACF-CHANGES.md](ACF-CHANGES.md) gives each
@@ -316,6 +317,18 @@ ownership of a session's context: OpenCode saves the plugin's decisions with the
 prepares each request. Native compaction stays off while a plugin manages a session. When preparing the session,
 OpenCode can hand it back to native compaction if the plugin declines it or OpenCode confirms the plugin was disabled or
 removed; a load failure alone does not hand it back.
+
+### In the terminal interface
+
+#### Click a path to show it
+
+_On by default in the full TUI._ Agents' replies often name files and folders by their full paths. A plain click on such
+a path in a reply or its reasoning, or on a Markdown link to a local file, shows that file or folder selected in your
+file manager: Explorer, Finder, or on Linux a file manager that answers the freedesktop request (otherwise the parent
+folder opens). It never opens or runs the file, and nothing happens until you click. Written network addresses such as
+`\\server\share` are refused, since Windows would connect to that server with your sign-in. Relative paths, tool output
+and your own messages are not handled; ACF-CHANGES.md lists the limits. Stock OpenCode does nothing on a click on a
+plain path, and refuses a link to a local file as not a web link.
 
 ### Running ACF
 
