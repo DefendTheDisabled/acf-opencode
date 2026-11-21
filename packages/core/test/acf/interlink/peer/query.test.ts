@@ -161,7 +161,9 @@ located.live(
             peer_service: A,
             peer_session: CALLER,
             local_session: target.id,
-            payload: { item: { kind: "return", payload: { text: "the answer" } }, digest: "a".repeat(52) },
+            // The shape the outbox keeps (`records.ts` `outValues`): the frozen Item itself, its digest apart.
+            payload: { kind: "return", payload: { text: "the answer" } },
+            digest: "a".repeat(52),
             delivery: "owed",
             attempts: 0,
             expires_at: Date.now() + 86_400_000,

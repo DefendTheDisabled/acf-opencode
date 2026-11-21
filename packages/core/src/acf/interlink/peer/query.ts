@@ -9,7 +9,7 @@ import type { InterlinkReads } from "../reads.js"
 import type {
   AuthenticatedMember,
   ContextID,
-  FrozenItem,
+  Item,
   ItemID,
   OutcomeDelivery,
   PerTaskAnswer,
@@ -190,8 +190,9 @@ export const make = (
       if (out === undefined) return { type: "unavailable", code: "record-missing" } satisfies ReturnText as ReturnText
       const bounded = (text: string, source: "outbox" | "holder-transcript"): ReturnText =>
         text.length > TEXT_LIMIT ? { type: "unavailable", code: "oversize" } : { type: "available", text, source }
-      const frozen = out.payload as unknown as FrozenItem | null
-      if (frozen !== null && frozen.item.kind === "return") return bounded(frozen.item.payload.text, "outbox")
+      // The outbox keeps the frozen Item itself (`records.ts` `outValues`), its digest in its own column.
+      const item = out.payload as unknown as Item | null
+      if (item !== null && item.kind === "return") return bounded(item.payload.text, "outbox")
       if (out.local_message !== null && out.local_call !== null) {
         const read = yield* readPart.toolParts(out.local_message as never)
         const part =
