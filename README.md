@@ -63,7 +63,8 @@ Each feature below has one of five statuses:
 | [Update and rollback launcher](#update-and-rollback-launcher) | Prepare a release or your own build while you keep working, switch to it with one command, and go back with one | Separate tool |
 
 The incidents and figures below come from ACF's own records of its work; [ACF-CHANGES.md](ACF-CHANGES.md) gives each
-with the change it prompted.
+with the change it prompted. Its _Plugin API_ section lists what ACF adds for plugin authors; TUI plugins should read
+`ctx.client` when they call it, because it follows a managed reconnect.
 
 ### Delegation and coordination
 
@@ -132,6 +133,7 @@ the inactive subagents of a session, up to five rows high, without the session a
 the session tree, from the top session through its agents' tasks and subagents, ordered by recent activity, and marks
 sessions with a permission request or question waiting for you. Its other views list the background shell commands of
 the session and its subagents, and the current session's terminals. You can stop a running subagent or command from the
+window. Separately, the sidebar toggle (`<leader>b`) is per window; Settings → Sidebar sets the default for every
 window.
 
 ### Safety
