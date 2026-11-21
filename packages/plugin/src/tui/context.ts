@@ -66,6 +66,20 @@ export interface Data {
     handler: (event: OpenCodeEventMap[Type]) => void,
   ) => () => void
   readonly listen: (handler: (event: { details: OpenCodeEvent }) => void) => () => void
+  // ACF: CP-int-017
+  /** Experimental: may change or be removed without a deprecated alias. */
+  readonly experimental: {
+    readonly eventStream: {
+      /**
+       * This TUI's own event-stream subscription ID: the one in its latest verified `server.connected` frame, or
+       * undefined while the stream is not connected. Reactive when read in a Solid computation. Each connection gets a
+       * new random ID, cleared when that connection ends, so read it before and after a server-info read and use the
+       * pair only when both reads return the same ID. Advisory, like server info's `experimental.eventStreamIDs`: it is
+       * not a credential, names no session, and no endpoint accepts it.
+       */
+      id(): string | undefined
+    }
+  }
   readonly session: {
     list(): SessionInfo[]
     get(sessionID: string): SessionInfo | undefined

@@ -34,6 +34,8 @@ import { MigrationHandler } from "./handlers/migration"
 import { ConfigHandler } from "./handlers/config"
 import { InterlinkHandler } from "./handlers/interlink"
 
+// ACF: CP-int-017. One EventFeed for every handler: the event route subscribes to it and server info counts
+// its subscriptions, so both must see the same instance.
 export const handlers = Layer.mergeAll(
   ServerHandler,
   DebugHandler,
@@ -59,7 +61,7 @@ export const handlers = Layer.mergeAll(
   CommandHandler,
   SkillHandler,
   RpcHandler,
-  EventHandler.pipe(Layer.provide(EventFeed.layer)),
+  EventHandler,
   PtyHandler,
   PersistentPtyHandler,
   ShellHandler,
@@ -68,4 +70,4 @@ export const handlers = Layer.mergeAll(
   VcsHandler,
   ConfigHandler,
   InterlinkHandler,
-)
+).pipe(Layer.provide(EventFeed.layer))

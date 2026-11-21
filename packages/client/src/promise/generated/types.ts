@@ -1,13 +1,6 @@
 export type JsonValue = null | boolean | number | string | Array<JsonValue> | { [key: string]: JsonValue }
 
-export type ServerInfo = {
-  version: string
-  pid: number
-  hostname?: string | undefined
-  urls: Array<string>
-  paths: { tmp: string }
-  capabilities?: { persistentPty?: boolean | undefined } | undefined
-}
+export type ServerEventSubscriptionID = string
 
 export type PairingCode = { code: string; expires_in: number }
 
@@ -427,6 +420,18 @@ export type ConfigContentFilterFallback = {
 }
 
 export type ConfigShellOption = { path: string; name: string; acceptable: boolean }
+
+export type ServerInfo = {
+  version: string
+  pid: number
+  hostname?: string | undefined
+  urls: Array<string>
+  paths: { tmp: string }
+  capabilities?: { persistentPty?: boolean | undefined } | undefined
+  experimental?:
+    | { eventStreamClients?: number | undefined; eventStreamIDs?: Array<ServerEventSubscriptionID> | undefined }
+    | undefined
+}
 
 export type LocationPublicRef = { directory: AbsolutePath }
 
@@ -1176,7 +1181,7 @@ export type V2EventServerConnected = {
   metadata?: { [x: string]: any } | undefined
   location?: LocationPublicRef | undefined
   type: "server.connected"
-  data: {}
+  data: { experimental?: { subscription?: ServerEventSubscriptionID } }
 }
 
 export type ReferenceSource = ReferenceLocalSource | ReferenceGitSource
