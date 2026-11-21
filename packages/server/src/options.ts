@@ -33,6 +33,12 @@ export const ServerOptions = Schema.Struct({
       content: Schema.optional(Schema.String),
     }),
   ),
+  // ACF: CP-int-015. A managed service's registration file; agent shells receive it as OPENCODE_SERVICE_FILE.
+  service: Schema.optional(
+    Schema.Struct({
+      registration: Schema.optional(Schema.String),
+    }),
+  ),
   windows: Schema.optional(
     Schema.Struct({
       gitbash: Schema.optional(Schema.String),

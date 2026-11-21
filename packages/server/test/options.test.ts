@@ -21,6 +21,15 @@ test("accepts optional app metadata", () => {
   })
 })
 
+// ACF: CP-int-015
+test("accepts an optional managed-service registration path", () => {
+  expect(Option.getOrThrow(decode({})).service).toBeUndefined()
+  expect(
+    Option.getOrThrow(decode({ service: { registration: "/state/opencode/service-local.json" } })).service,
+  ).toEqual({ registration: "/state/opencode/service-local.json" })
+  expect(Option.isNone(decode({ service: { registration: 1 } }))).toBe(true)
+})
+
 test("accepts durable event persistence configuration", () => {
   expect(Option.getOrThrow(decode({ events: { persist: true } })).events).toEqual({ persist: true })
 })

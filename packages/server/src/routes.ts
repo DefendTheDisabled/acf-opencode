@@ -22,6 +22,7 @@ import { SubagentJob } from "@opencode/core/session/subagent-job"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { ShellSelect } from "@opencode/core/shell/select"
+import { ServiceFile } from "@opencode/core/service-file"
 import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
 import { Mcp } from "@opencode/core/mcp/index"
@@ -146,6 +147,8 @@ function makeRoutes<AuthError, AuthServices>(
     ),
     InstructionDiscovery.node.replace(InstructionDiscovery.configured({ project: options.config?.project })),
     ShellSelect.node.replace(ShellSelect.configured({ gitbash: options.windows?.gitbash })),
+    // ACF: CP-int-015. Unset unless this process registered as the managed service.
+    ServiceFile.node.replace(ServiceFile.configured(options.service?.registration)),
     Mcp.node.replace(
       Mcp.configured({
         clientInfo: {

@@ -2,6 +2,8 @@
 // Effect plugin and a Promise plugin both observing `create.before`. The routes run in process through the web handler:
 // no socket, in-memory database, no network or credentials.
 import { expect, test } from "bun:test"
+import os from "os"
+import path from "path"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { Plugin } from "@opencode/plugin/effect"
 import { fromPromise } from "@opencode/plugin/promise/adapter"
@@ -42,7 +44,8 @@ const shellReply = (response: Response) => jsonBody(response).pipe(Effect.flatMa
 const sessionReply = (response: Response) => jsonBody(response).pipe(Effect.flatMap(decodeSessionReply))
 const messagesReply = (response: Response) => jsonBody(response).pipe(Effect.flatMap(decodeMessagesReply))
 
-const boot = Effect.gen(function* () {
+// ACF: CP-int-015. `registration` boots the routes as a managed service that wrote that registration file.
+const bootWith = (registration?: string) => Effect.gen(function* () {
   const tmp = yield* tmpdirScoped("opencode-shell-source-")
   const effectSaw: Seen[] = []
   const promiseSaw: Seen[] = []
@@ -53,6 +56,7 @@ const boot = Effect.gen(function* () {
       models: { fetch: false },
       fs: { filewatcher: false },
       config: { directory: tmp.path, project: false },
+      ...(registration === undefined ? {} : { service: { registration } }),
     }).pipe(Layer.provide(HttpServer.layerServices)),
   )
   const sdk = Context.get(context, SdkPlugins.Service)
@@ -106,6 +110,7 @@ const boot = Effect.gen(function* () {
   expect((yield* request("GET", "/api/agent")).status).toBe(200)
   return { tmp, request, settle, effectSaw, promiseSaw }
 })
+const boot = bootWith()
 
 test("the shell reply schema keeps a stray source, so the route test's absence check on a reply can fail", () => {
   const decode = Schema.decodeUnknownSync(ShellReply)
@@ -174,3 +179,69 @@ it.live(
     }),
   30_000,
 )
+
+// ACF: CP-int-015. The HTTP shell route and a session's ! shell get the same registration path as agent tool
+// shells: the exact path when the service is registered, nothing otherwise, and never a stale value, including
+// one spelled with other letter case, which Windows reads as the same variable.
+const registration = path.join(os.tmpdir(), "opencode-service-file-route", "state", "opencode", "service-local.json")
+const stale = path.join(os.tmpdir(), "elsewhere", "state", "opencode", "service-local.json")
+const staleKey = process.platform === "win32" ? "Opencode_Service_File" : "OPENCODE_SERVICE_FILE"
+// Any shell the service picks can run this: bun is on the test's PATH, and the program has no shell syntax.
+const printServiceFile = `bun -e "process.stdout.write('SF[' + (process.env.OPENCODE_SERVICE_FILE ?? 'unset') + ']')"`
+const marker = (value: string) => `SF[${value}]`
+const withStaleProcessEnv = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const previous = process.env.OPENCODE_SERVICE_FILE
+      delete process.env.OPENCODE_SERVICE_FILE
+      process.env[staleKey] = stale
+      return previous
+    }),
+    () => effect,
+    (previous) =>
+      Effect.sync(() => {
+        delete process.env[staleKey]
+        if (previous !== undefined) process.env.OPENCODE_SERVICE_FILE = previous
+      }),
+  )
+
+for (const [label, file, expected] of [
+  ["registered", registration, marker(registration)],
+  ["unregistered", undefined, marker("unset")],
+] as const) {
+  it.live(
+    `${label}: the HTTP shell route exports only the service's own registration path, clearing a stale value`,
+    () =>
+      withStaleProcessEnv(
+        Effect.gen(function* () {
+          const { request, settle } = yield* bootWith(file)
+          const created = yield* request("POST", "/api/shell", { command: printServiceFile })
+          expect(created.status).toBe(200)
+          const id = (yield* shellReply(created)).data.id
+          yield* settle(id)
+          const output = yield* request("GET", `/api/shell/${id}/output`).pipe(Effect.flatMap(jsonBody))
+          expect(JSON.stringify(output)).toContain(JSON.stringify(expected).slice(1, -1))
+          expect(JSON.stringify(output)).not.toContain(JSON.stringify(stale).slice(1, -1))
+        }),
+      ),
+    30_000,
+  )
+
+  it.live(
+    `${label}: a session's ! shell exports only the service's own registration path, clearing a stale value`,
+    () =>
+      withStaleProcessEnv(
+        Effect.gen(function* () {
+          const { tmp, request } = yield* bootWith(file)
+          const created = yield* request("POST", "/api/session", { title: "service file", location: { directory: tmp.path } })
+          expect(created.status).toBe(200)
+          const session = (yield* sessionReply(created)).data
+          expect((yield* request("POST", `/api/session/${session.id}/shell`, { command: printServiceFile })).status).toBe(204)
+          const rows = yield* request("GET", `/api/session/${session.id}/message?order=asc`).pipe(Effect.flatMap(jsonBody))
+          expect(JSON.stringify(rows)).toContain(JSON.stringify(expected).slice(1, -1))
+          expect(JSON.stringify(rows)).not.toContain(JSON.stringify(stale).slice(1, -1))
+        }),
+      ),
+    30_000,
+  )
+}
