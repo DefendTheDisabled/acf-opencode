@@ -236,58 +236,83 @@ export function sessionTreeTitle(session: SessionTreeInfo, depth: number, identi
 
 // Sessions arrive in the store as they are created or visited, so after a restart, or when a subagent is opened
 // directly, the family may be only partly loaded. Opening the tree reads what is missing: the session itself if
-// absent, its missing ancestors, then the family a level at a time — for each session not yet expanded, a session
-// read and its paged child list, the reads of a level in parallel. It stops after expanding `limit` sessions, or when
-// the dialog closes. Rows settle after loading or 400 ms; the dialog reports loading and what it could not load.
+// absent, its missing ancestors, then the family a level at a time — for each session not yet expanded, its paged
+// child list (its own info came in its parent's list), at most `WAVE_LIMIT` reads at once. ACF: a child list the store
+// already holds costs no read. Of the reads, those that find subagents count against `limit`: leaves end the family, so
+// they do not use it, but every read counts against `lookups`. The load stops before a wave once either is reached, or
+// when the dialog closes; the sessions it found but did not check for subagents are then reported with the limit that
+// stopped it. Rows settle after loading or 400 ms; the dialog reports loading and what it could not load.
 export const FAMILY_LIMIT = 200
+export const LOOKUP_LIMIT = 1000
+export const WAVE_LIMIT = 200
 
-export type FamilyLoad = { state: "loading" } | { state: "done"; failed: number; truncated: boolean }
+export type FamilyLoad =
+  | { state: "loading" }
+  | { state: "done"; failed: number; stopped?: { limit: "family" | "lookups"; unchecked: number } }
 
-export type FamilyStore = Pick<ReturnType<typeof useData>["session"], "get" | "list" | "root" | "sync">
+export type FamilyStore = Pick<ReturnType<typeof useData>["session"], "get" | "list" | "root" | "sync" | "children">
 
 export async function loadFamily(
   store: FamilyStore,
   sessionID: string,
-  options: { limit?: number; alive?: () => boolean } = {},
+  options: { limit?: number; lookups?: number; alive?: () => boolean } = {},
 ): Promise<FamilyLoad> {
   const limit = options.limit ?? FAMILY_LIMIT
+  const lookups = options.lookups ?? LOOKUP_LIMIT
   const alive = options.alive ?? (() => true)
   // Sessions, not reads: a session whose ancestor read and family read both fail counts once.
   const failed = new Set<string>()
-  const read = (id: string, children: boolean) =>
-    store.sync(id, children ? { children: true } : undefined).then(
+  const read = (id: string) =>
+    store.sync(id).then(
       () => true,
       () => {
         failed.add(id)
         return false
       },
     )
-  if (!store.get(sessionID)) await read(sessionID, false)
+  if (!store.get(sessionID)) await read(sessionID)
   const climbed = new Set([sessionID])
   let top = store.get(sessionID)
   while (alive() && top?.parentID && !climbed.has(top.parentID)) {
     const parentID = top.parentID
     climbed.add(parentID)
-    if (!store.get(parentID) && !(await read(parentID, false))) break
+    if (!store.get(parentID) && !(await read(parentID))) break
     top = store.get(parentID)
   }
   const expanded = new Set<string>()
+  const spent = { parents: 0, reads: 0 }
   // From the root, or from the highest session that could be read when an ancestor could not. Sessions found but not
   // yet expanded stay queued, so a cut-off family is reported as one.
   const root = store.root(sessionID) ?? sessionID
   let queue = [store.get(root) ? root : (top?.id ?? sessionID)]
-  while (alive() && queue.length > 0 && expanded.size < limit) {
-    const batch = queue.slice(0, limit - expanded.size)
+  const open = () => spent.parents < limit
+  while (alive() && queue.length > 0) {
+    const held = queue.filter((id) => store.children.known(id))
+    const read = open()
+      ? queue.filter((id) => !store.children.known(id)).slice(0, Math.min(WAVE_LIMIT, lookups - spent.reads))
+      : []
+    const batch = [...held, ...read]
+    if (batch.length === 0) break
+    spent.reads += read.length
     for (const id of batch) expanded.add(id)
-    const results = await Promise.all(batch.map((id) => read(id, true)))
-    const parents = new Set(batch.filter((_, index) => results[index]))
+    const missed = new Set(await store.children.sync(batch))
+    missed.forEach((id) => failed.add(id))
+    const parents = new Set(batch.filter((id) => !missed.has(id)))
     const found = store
       .list()
       .filter((session) => session.parentID !== undefined && parents.has(session.parentID) && !expanded.has(session.id))
-      .map((session) => session.id)
-    queue = [...queue.slice(batch.length), ...found]
+    const charged = new Set(read)
+    spent.parents += new Set(
+      found.flatMap((session) => (session.parentID && charged.has(session.parentID) ? [session.parentID] : [])),
+    ).size
+    queue = [...queue.filter((id) => !expanded.has(id)), ...found.map((session) => session.id)]
   }
-  return { state: "done", failed: failed.size, truncated: queue.length > 0 }
+  if (queue.length === 0 || !alive()) return { state: "done", failed: failed.size }
+  return {
+    state: "done",
+    failed: failed.size,
+    stopped: { limit: spent.parents >= limit ? "family" : "lookups", unchecked: queue.length },
+  }
 }
 
 export type WindowRow =
@@ -720,7 +745,12 @@ export function DialogSessionTree(
     return (
       [
         ...(value.failed > 0 ? [`${value.failed} session${value.failed === 1 ? "" : "s"} could not be loaded`] : []),
-        ...(value.truncated ? [`Load limit reached (${FAMILY_LIMIT})`] : []),
+        // ACF: which limit stopped the load, and what was left unknown: the sessions not checked for subagents.
+        ...(value.stopped
+          ? [
+              `${value.stopped.limit === "family" ? `Load limit reached (${FAMILY_LIMIT})` : `Lookup limit reached (${LOOKUP_LIMIT})`}: ${value.stopped.unchecked} session${value.stopped.unchecked === 1 ? "" : "s"} not checked for subagents`,
+            ]
+          : []),
       ].join("\n") || undefined
     )
   })
