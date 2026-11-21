@@ -24,7 +24,7 @@ import type {
   VcsInfo,
 } from "@opencode/client"
 import type { ResolvedTheme } from "@opencode/theme/tui"
-import type { CliRenderer, KeyEvent, MarkdownCodeBlockRenderer, Renderable } from "@opentui/core"
+import type { CliRenderer, KeyEvent, MarkdownCodeBlockRenderer, Renderable, RGBA } from "@opentui/core"
 import type { JSX } from "@opentui/solid"
 import type { Store } from "solid-js/store"
 
@@ -538,6 +538,16 @@ export interface UI {
     move(sessionID: string, index: number): boolean
     /** Closes a session tab, or the active session tab when omitted; false when none matched (including on plugin tabs). */
     close(sessionID?: string): boolean
+  }
+  // ACF: CP-int-014b
+  readonly agent: {
+    /**
+     * The host's resolved agent colour, reactive to its theme and experiments. Omit `agents` (or pass `undefined`) for
+     * the current location, or pass a raw server list already held for another location. The host filters hidden agents,
+     * preserves server order and uses its deduplicated palette, including its unknown-ID fallback. A caller without
+     * another location's list should leave that location uncoloured. No fetch or cache mutation is performed.
+     */
+    color(id: string, agents?: readonly AgentInfo[]): RGBA
   }
   readonly model: {
     /** The prompt's selected model; variant is undefined for the model default. Reactive when read in a Solid computation. */
