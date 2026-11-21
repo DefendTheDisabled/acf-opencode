@@ -540,6 +540,12 @@ export function Session(props: {
       scroll.scrollBy(amount)
       updateAwayFromBottom()
     },
+    onError: (error) =>
+      toast.show({
+        message: `Couldn't load earlier messages; scroll up again to retry. ${errorMessage(error)}`,
+        variant: "error",
+        duration: 5000,
+      }),
   })
   let revealingOlderRows = false
   const revealOlderRows = (scrollBy = 0) => {
