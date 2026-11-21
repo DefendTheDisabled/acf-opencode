@@ -885,8 +885,9 @@ function homeReferences(home: string) {
 }
 
 // The user's own OPENCODE_CONFIG_CONTENT, checked once, before a command changes anything: a JSON object whose skills,
-// if present, is an array of strings, with no {env:...} or {file:...} reference, written or produced by decoding (a
-// brace written as \u007b becomes one when the document is rewritten).
+// if present, is an array of strings, with no {env:...} or {file:...} reference: none in the text as written (a field
+// that JSON.parse drops as a duplicate included) and none produced by decoding (a brace written as \u007b becomes one
+// when the document is rewritten).
 function userContent(): { doc: Record<string, unknown>; text: string } | undefined {
   const key = Object.keys(baseEnv).find((name) => same(name, "OPENCODE_CONFIG_CONTENT"))
   if (key === undefined) return undefined
@@ -902,7 +903,7 @@ function userContent(): { doc: Record<string, unknown>; text: string } | undefin
   if (!value || typeof value !== "object" || Array.isArray(value) || (skills !== undefined && !(Array.isArray(skills) && skills.every((item) => typeof item === "string"))))
     refuse(`OPENCODE_CONFIG_CONTENT in your environment is not a JSON object the launcher can add its skills entry to; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
   const doc = value as Record<string, unknown>
-  if (opener.test(JSON.stringify(doc)))
+  if (opener.test(text) || opener.test(JSON.stringify(doc)))
     refuse(`OPENCODE_CONFIG_CONTENT in your environment uses OpenCode's {env:...} or {file:...} references, which the launcher cannot carry through the document it rewrites; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
   return { doc, text }
 }

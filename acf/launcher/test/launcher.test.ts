@@ -1710,7 +1710,9 @@ describe("bundled skills", () => {
       const escaped = '{"username":"\\u007benv:HOME}"}'
       const intended = '{"username":"{env:ACF_TEST_NAME}","skills":[]}'
       const file = '{"instructions":["{file:notes.md}"]}'
-      for (const doc of [escaped, intended, file])
+      // JSON.parse keeps the last of two equal keys; the dropped one still reaches OpenCode's substitution as written.
+      const duplicate = '{"username":"{env:ACF_TEST_NAME}","username":"me"}'
+      for (const doc of [escaped, intended, file, duplicate])
         for (const verb of [["apply", "--yes"], ["run", "models"]]) {
           const refused = await h.run(verb, { env: { OPENCODE_CONFIG_CONTENT: doc } })
           expect(refused.code, refused.out).toBe(1)
