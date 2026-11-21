@@ -172,6 +172,8 @@ export interface LocalProfileInput {
   now: number
 }
 
+export type LocalCertificateInput = Omit<LocalProfileInput, "grant">
+
 /** Local grant authority is independent of its replaceable TLS certificate attachment. Terminal readers need no expired/removed leaf. */
 export function verifyLocalGrant(value: unknown, pinned: KeyObject) {
   const proof = verifyRecord(value, pinned)
@@ -202,9 +204,48 @@ export function verifyLocalGrant(value: unknown, pinned: KeyObject) {
 
 /** This proves the fixed key/role/profile path, not current enrollment, folder custody or K's admission pair. */
 export function verifyLocalProfile(input: LocalProfileInput) {
+  const verified = localCertificate(input, true)
+  const { proof, grant, hostID: host, serviceID: service } = verifyLocalGrant(input.grant, verified.pinned)
+  if (
+    (input.expectedServiceID !== undefined && input.expectedServiceID !== service) ||
+    !Buffer.from(publicBytes(readKey(grant.homePublicKey))).equals(Buffer.from(publicBytes(verified.home.publicKey)))
+  )
+    throw new IdentityError("Home grant does not bind this local principal")
+  return {
+    hostID: host,
+    serviceID: service,
+    enrollKeyID: keyID(verified.pinned),
+    homeGrantID: grant.grantID,
+    bindingID: grant.bindingID,
+    grantRecordID: proof.id,
+    homePublicKey: grant.homePublicKey,
+    profile: InterlinkNetworkCodec.LOCAL_PROFILE,
+    role: "home" as const,
+  }
+}
+
+/** TLS path proof only. Current grant authority and the admission pair still come from the guarded store. */
+export function verifyLocalCertificate(input: LocalCertificateInput) {
+  const verified = localCertificate(input)
+  const service = serviceID(verified.home.publicKey)
+  if (input.expectedServiceID !== undefined && input.expectedServiceID !== service)
+    throw new IdentityError("The certificate does not bind the expected home")
+  return {
+    hostID: hostID(verified.pinned),
+    serviceID: service,
+    enrollKeyID: keyID(verified.pinned),
+    homePublicKey: key(verified.home.publicKey),
+    profile: InterlinkNetworkCodec.LOCAL_PROFILE,
+    role: "home" as const,
+  }
+}
+
+function localCertificate(input: LocalCertificateInput, allowGrant = false) {
   if (
     Object.keys(input).some(
-      (name) => !["profile", "chain", "grant", "pinnedAnchor", "expectedServiceID", "now"].includes(name),
+      (name) =>
+        !["profile", "chain", "pinnedAnchor", "expectedServiceID", "now"].includes(name) &&
+        !(allowGrant && name === "grant"),
     ) ||
     input.profile !== InterlinkNetworkCodec.LOCAL_PROFILE ||
     input.chain.length !== 2 ||
@@ -225,23 +266,7 @@ export function verifyLocalProfile(input: LocalProfileInput) {
   ) {
     throw new IdentityError("Local certificate chain did not verify")
   }
-  const { proof, grant, hostID: host, serviceID: service } = verifyLocalGrant(input.grant, pinned)
-  if (
-    (input.expectedServiceID !== undefined && input.expectedServiceID !== service) ||
-    !Buffer.from(publicBytes(readKey(grant.homePublicKey))).equals(Buffer.from(publicBytes(home.publicKey)))
-  )
-    throw new IdentityError("Home grant does not bind this local principal")
-  return {
-    hostID: host,
-    serviceID: service,
-    enrollKeyID: keyID(pinned),
-    homeGrantID: grant.grantID,
-    bindingID: grant.bindingID,
-    grantRecordID: proof.id,
-    homePublicKey: grant.homePublicKey,
-    profile: InterlinkNetworkCodec.LOCAL_PROFILE,
-    role: "home" as const,
-  }
+  return { pinned, home }
 }
 
 function certificate(bytes: Uint8Array, role: "home" | "enroll", now: number): X509Certificate {
