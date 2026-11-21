@@ -184,3 +184,14 @@ describe("Windows command lines", () => {
     expect(internal.role(L, { pid: 1, argv: ["bun", entry + ".bak", "serve", "--service"] })).toBeUndefined()
   })
 })
+
+describe("command output", () => {
+  test("a failed command reports the error's own lines, not the stack frames after them", async () => {
+    const script = 'console.error("Error: the service did not start\\n    at ensure (service.ts:49:30)\\n    at start (start.ts:10:10)"); process.exit(1)'
+    const result = await internal.command([process.execPath, "-e", script], { PATH: process.env.PATH ?? "" }, 20_000)
+    expect(result.code).toBe(1)
+    expect(result.err).toBe("Error: the service did not start")
+    const frames = 'console.error("    at ensure (service.ts:49:30)"); process.exit(1)'
+    expect((await internal.command([process.execPath, "-e", frames], { PATH: process.env.PATH ?? "" }, 20_000)).err).toBe("at ensure (service.ts:49:30)")
+  })
+})

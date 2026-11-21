@@ -859,7 +859,10 @@ async function command(cmd: string[], env: Record<string, string>, limit: number
   const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
   const code = await child.exited
   clearTimeout(timer)
-  const tail = err.trim().split("\n").slice(-3).join(" ")
+  // The error's own lines, not the stack frames after them.
+  const lines = err.split("\n").map((line) => line.trim()).filter(Boolean)
+  const message = lines.filter((line) => !/^at\s/.test(line))
+  const tail = (message.length ? message : lines).slice(-3).join(" ")
   return { code, out: out.trim(), err: timedOut ? `timed out after ${Math.round(limit / 1000)} s${tail ? `; ${tail}` : ""}` : tail, timedOut }
 }
 
@@ -1023,7 +1026,11 @@ function migrationLine(state: State, build: Build) {
   const record = [...state.migrated].reverse().find((item) => item.from === build.commit)
   if (!record) return undefined
   const by = [state.current, state.previous, state.next].find((item) => item?.commit === record.by)
-  return `acf-rollback cannot return to ${describe(build)}: the database gained migrations (${record.ids.join(", ")}) on ${record.at.slice(0, 10)} in the update to ${by ? by.ref : record.by.slice(0, 10)}, and ${build.ref} cannot open it. The launcher does not restore databases.`
+  const at = new Date(record.at)
+  const day = Number.isNaN(at.getTime())
+    ? record.at.slice(0, 10)
+    : `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`
+  return `acf-rollback cannot return to ${describe(build)}: the database gained migrations (${record.ids.join(", ")}) on ${day} in the update to ${by ? by.ref : record.by.slice(0, 10)}, and ${build.ref} cannot open it. The launcher does not restore databases.`
 }
 
 async function switchTo(L: Layout, cfg: Config, state: State, verb: "apply" | "rollback" | "install", target: Build, options: Options) {
@@ -1762,14 +1769,10 @@ async function install(args: string[]) {
     if (found.kind === "ok") {
       if (found.slot !== to.slot) refuse(`held: a service of slot ${found.slot} is running; stop it with acf service stop`, 3)
       // A ready service of the build being installed is kept only if every check of a boot holds for it now.
-      const expect = bootGuard(L, state, to)()
-      if (found.state === "ready" && typeof expect !== "string" && (await settle(L, found)).ok) {
-        const ledger = readLedger(L)
-        if (ledger.kind === "ok" && sameIds(ledger.ids, expect)) {
-          commit(L, state, to)
-          say(`Installed ${describe(state.current!)}.`)
-          return finishInstall(L, admission, change)
-        }
+      if (found.state === "ready" && (await settle(L, found)).ok && readyCheck(L, state, to, found) === undefined) {
+        commit(L, state, to)
+        say(`Installed ${describe(state.current!)}.`)
+        return finishInstall(L, admission, change)
       }
       await stopCandidate(L, cfg, to.slot)
     }
@@ -1951,6 +1954,17 @@ async function run(args: string[]) {
       if (found.kind !== "none")
         refuse(`stop ACF first (acf service stop), then run acf service ${life.verb} again: OpenCode stops the running service for it without the launcher's checks${found.kind === "held" ? ` (${found.reason})` : ""}`)
     } else {
+      if (state.pending) {
+        // A start or stop command of the interrupted switch may still be running; it could start a service after
+        // this one reports none.
+        const listing = await processes()
+        const helpers = listing.procs.filter((proc) => {
+          const r = role(L, proc)
+          return r !== undefined && !r.service
+        })
+        if (helpers.length || listing.unknown.length)
+          refuse(`not stopped: ${helpers.length ? `${helpers.map((proc) => summary(L, proc)).join("; ")} still running` : `Bun processes ${listing.unknown.join(", ")} could not be read`}; a step of the interrupted switch may be finishing. Wait for it to end, then run acf service stop again.`)
+      }
       const found = await identifyClean(L)
       if (found.kind === "held") refuse(`not stopped: ${found.reason}`)
       if (found.kind === "ok") {
@@ -2102,4 +2116,4 @@ if (import.meta.main) {
   )
 }
 
-export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, Stop }
+export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, command, Stop }

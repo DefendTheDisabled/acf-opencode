@@ -91,9 +91,10 @@ name it once the tag is set).
 
 ### Interrupted switches
 
-If the launcher is killed during a switch, `acf` refuses to open until the switch is resolved; `acf service stop` still
-works. `acf-update status` describes what it finds. The next `apply` or `acf-rollback` resolves it. It first waits for
-any of OpenCode's own stop or start commands that the killed launcher left running; then it stops only a service it
+If the launcher is killed during a switch, `acf` refuses to open until the switch is resolved. `acf service stop` still
+works once any OpenCode stop or start command that the switch left running has ended. `acf-update status` describes
+what it finds. The next `apply` or `acf-rollback` resolves it. It first waits for any of OpenCode's own stop or start
+commands that the killed launcher left running; then it stops only a service it
 identifies as this home's, and starts nothing unless the checks pass. When the build you had cannot start but the
 target can, running the same command again retries the switch.
 

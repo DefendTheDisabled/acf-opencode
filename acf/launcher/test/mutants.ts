@@ -35,7 +35,7 @@ const mutants: Mutant[] = [
   { id: "M17 the private start inherits the environment", test: "T-ENV-1", find: "  const env: Record<string, string> = {}\n  for (const name of keep)", replace: "  const env: Record<string, string> = { ...baseEnv }\n  for (const name of keep)" },
   { id: "M18 the private start reads project config", test: "T-ENV-1", find: "    OPENCODE_DISABLE_PROJECT_CONFIG: \"1\",\n", replace: "" },
   { id: "M19 remove a stale registration without reading it again", test: "T-STALE-1", find: "  await hook(\"stale-remove\")\n  if (readRegistration(L) !== found.text || alive(found.reg.pid)) return false\n", replace: "  await hook(\"stale-remove\")\n" },
-  { id: "M20 resume an interrupted install without the boot checks", test: "T-INSTALL-6", find: "      const expect = bootGuard(L, state, to)()\n", replace: "      const expect = to.migrations as MigrationSet | string\n" },
+  { id: "M20 resume an interrupted install without the boot checks", test: "T-INSTALL-6", find: "(await settle(L, found)).ok && readyCheck(L, state, to, found) === undefined) {", replace: "(await settle(L, found)).ok) {" },
   { id: "M21 recover while a stop or start command may still run", test: "T-HELPER-1", find: "  if (helpers.length)\n    return leave(", replace: "  if (false)\n    return leave(" },
   { id: "M22 retry the recorded build, not one prepared since", test: "T-FIX-1", find: "  const target = state.next && state.next.slot === pending.to.slot && state.slots[state.next.slot] === \"ready\" ? state.next : pending.to\n", replace: "  const target = pending.to\n" },
   { id: "M23 no check of the test database's migrations", test: "T-SMOKE-2", find: "      else if (!sameIds(ledger.ids, migrations))", replace: "      else if (false)" },
@@ -46,6 +46,7 @@ const mutants: Mutant[] = [
   { id: "M28 help runs the lifecycle stop", test: "T-LIFE-1", find: "  if (args.some((arg) => arg === \"--help\" || arg === \"-h\")) return undefined\n", replace: "" },
   { id: "M29 set and unset pass on while ACF runs", test: "T-LIFE-1", find: "      if (found.kind !== \"none\")\n        refuse(`stop ACF first", replace: "      if (false)\n        refuse(`stop ACF first" },
   { id: "M30 a held rollback gets a replacement build", test: "T-HELD-2", find: "    if (held.verb !== \"apply\") refuse(", replace: "    if (false) refuse(" },
+  { id: "M31 acf service stop during a switch ignores a running start command", test: "T-HELPER-1", find: "        if (helpers.length || listing.unknown.length)\n          refuse(`not stopped:", replace: "        if (false)\n          refuse(`not stopped:" },
 ]
 
 const dirOf = path.resolve(import.meta.dir, "..")

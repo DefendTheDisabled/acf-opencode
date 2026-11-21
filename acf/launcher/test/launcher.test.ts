@@ -337,7 +337,7 @@ describe("migrations", () => {
       expect(back.out).toContain("does not restore databases")
       expect(registration(h).pid).toBe(registration(h).pid)
       expect((await h.run(["status"])).out).toContain("acf-rollback cannot return to v1.0.0-acf.1")
-      ok(await h.run(["run", "--help"]))
+      ok(await h.run(["run", "models"]))
       expect(h.records_("client").at(-1).name).toBe("C")
     },
     T,
@@ -891,10 +891,12 @@ describe("run and wrappers", () => {
       }
       expect(await args()).toEqual([caller])
       expect(await args(".")).toEqual([caller])
-      expect(await args("--help")).toEqual(["--help"])
+      expect(await args("models")).toEqual(["models"])
+      ok(await h.run(["run", "--help"], { env: { ACF_CALLER_CWD: caller } }))
+      expect(h.records_("help").at(-1).args).toEqual(["--help"])
       expect(await args("./x")).toEqual(["./x"])
       h.setControl({ A: { clientExit: 7 } })
-      expect((await h.run(["run", "--help"])).code).toBe(7)
+      expect((await h.run(["run", "models"])).code).toBe(7)
       h.setControl({})
       const relative = await h.run(["run", "relative", "--session", "ses_abc"])
       expect(relative.code).toBe(1)
@@ -1072,31 +1074,41 @@ describe("review fixes", () => {
   )
 
   test(
-    "T-HELPER-1 a launcher killed while OpenCode's start command runs: recovery holds until that command ends, then recovers",
+    "T-HELPER-1 an OpenCode start command left running by a killed launcher: recovery holds until it ends, then recovers",
     async () => {
       const h = await prepared("helper")
+      // The launcher is killed just before its start; a start command of the target's slot is still running (on
+      // Linux a killed launcher's child survives; this starts one directly so the case holds on both platforms).
+      const clear = exitAt(h, "switch-starting")
+      expect((await h.run(["apply", "--yes"])).code).toBe(137)
+      clear()
       const holdFile = path.join(h.home, "..", "start-hold")
       fs.writeFileSync(holdFile, "")
       h.setControl({ B: { startHold: holdFile } })
-      const starts = h.records_("service-start").filter((item) => item.name === "B").length
-      const child = h.start(["apply", "--yes"])
-      const until = Date.now() + 60_000
-      while (h.records_("service-start").filter((item) => item.name === "B").length === starts) {
+      const cli = path.join(h.home, "slots", "b", "packages", "cli")
+      const helper = Bun.spawn({
+        cmd: [process.execPath, "--cwd", cli, "--no-env-file", "--no-install", path.join(cli, "src", "index.ts"), "service", "start"],
+        env: { ...h.env, XDG_STATE_HOME: path.join(h.home, "state"), XDG_CONFIG_HOME: path.join(h.home, "config"), XDG_DATA_HOME: path.join(h.home, "data"), OPENCODE_DB: path.join(h.home, "data", "acf.db") },
+        stdout: "ignore",
+        stderr: "ignore",
+      })
+      const until = Date.now() + 30_000
+      while (!h.records_("service-start").some((item) => item.pid === helper.pid)) {
         if (Date.now() > until) throw new Error("the start command did not run")
         await Bun.sleep(100)
       }
-      child.kill()
-      await child.exited
       const held = await h.run(["apply", "--yes"])
       expect(held.code, held.out).toBe(3)
       expect(held.out).toContain("still running")
       expect(h.state().pending.phase).toBe("starting")
+      // acf service stop refuses too while that command runs: it could start a service after the stop reports none.
+      const stop = await h.run(["run", "service", "stop"])
+      expect(stop.code, stop.out).toBe(1)
+      expect(stop.out).toContain("not stopped")
+      expect(stop.out).toContain("still running")
       fs.rmSync(holdFile)
-      let recovered = await h.run(["apply", "--yes"])
-      for (let i = 0; recovered.code === 3 && recovered.out.includes("still running") && i < 30; i++) {
-        await Bun.sleep(1000)
-        recovered = await h.run(["apply", "--yes"])
-      }
+      expect(await helper.exited).toBe(0)
+      const recovered = await h.run(["apply", "--yes"])
       ok(recovered)
       expect(recovered.out).toContain("Recovered")
       expect(h.state().pending).toBeUndefined()
@@ -1105,7 +1117,6 @@ describe("review fixes", () => {
     },
     T,
   )
-
   test(
     "T-READY-4 a 200 that does not name the service's process is not readiness: nothing is committed",
     async () => {
