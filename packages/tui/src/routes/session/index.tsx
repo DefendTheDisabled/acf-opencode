@@ -34,6 +34,7 @@ import {
 } from "@opentui/core"
 import { Prompt, type PromptRef } from "../../component/prompt"
 import {
+  isSessionNotFoundError,
   mediaHashFromUri,
   type PromptAttachment,
   type SessionMessageInfo,
@@ -88,6 +89,8 @@ import { PendingAsksList, pendingAskLine, pendingAsks } from "./pending-asks"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
+import { denied, retrySessionSync } from "../../util/session-sync"
+import { abort } from "@opencode/util/abort"
 import { needsInterruptConfirmation } from "../../util/session-interrupt"
 import { useToast } from "../../ui/toast"
 import stripAnsi from "strip-ansi"
@@ -349,6 +352,7 @@ export function Session(props: {
     (id) => {
       if (id === sessionID) setRowsSynced(true)
     },
+    (message) => toast.show({ title: "Failed to load session history", message, variant: "error", duration: 5000 }),
   )
   const boundaries = createMemo(() => messageBoundaryIDs(rows, messages()))
   const anchors = createTimelineAnchors()
@@ -393,42 +397,68 @@ export function Session(props: {
     }),
   )
 
-  createEffect(() => {
-    if (client.connection.status() !== "connected") return
-    setSynced(false)
-    const sessionID = route.sessionID
-    void (async () => {
-      await Promise.all([
-        data.session.sync(sessionID, { children: true }),
-        data.session.permission.sync(sessionID).catch(() => undefined),
-        data.session.form.sync(sessionID).catch(() => undefined),
-      ])
-      const info = data.session.get(sessionID)
-      // A plugin step abandoned this creation: the prompt's recovery shows the step's reason.
-      if (!info && data.session.steps.abandoned(sessionID)) return
-      // ACF: the window has left this session meanwhile, as a failed creation's recovery does: it stays where it is.
-      if (!info && route.sessionID !== sessionID) return
-      if (!info) {
-        toast.show({
-          message: `Session not found: ${sessionID}`,
-          variant: "error",
-          duration: 5000,
+  createEffect(
+    on([() => route.sessionID, () => client.connection.status()], ([sessionID, status]) => {
+      if (status !== "connected") return
+      setSynced(false)
+      const controller = new AbortController()
+      onCleanup(() => abort(controller))
+      void data.session.permission.sync(sessionID).catch(() => undefined)
+      void data.session.form.sync(sessionID).catch(() => undefined)
+      void retrySessionSync(() => data.session.sync(sessionID, { children: true }), controller.signal)
+        .then(() => {
+          if (controller.signal.aborted) return
+          const info = data.session.get(sessionID)
+          // A plugin step abandoned this creation: the prompt's recovery shows the step's reason.
+          if (!info && data.session.steps.abandoned(sessionID)) return
+          // ACF: the window has left this session meanwhile, as a failed creation's recovery does: it stays where it is.
+          if (!info && route.sessionID !== sessionID) return
+          if (!info)
+            return confirm("Couldn't load this session; its tab stays open and reloads when the connection returns.")
+          editor.reconnect(info.location.directory)
+          setSynced(true)
         })
-        sessionTabs.enabled() ? sessionTabs.close(sessionID) : navigate({ type: "home" })
-        return
+        .catch((error) => {
+          if (controller.signal.aborted || route.sessionID !== sessionID || data.session.steps.abandoned(sessionID))
+            return
+          // ACF: a failed, denied or partial read (a busy service, a refused permission, a failed child list) leaves the
+          // saved layout alone: closing on any error let one bad moment close every tab in turn and save an empty
+          // layout. A not-found answer is confirmed before the tab closes, since it may be an earlier request's.
+          if (isSessionNotFoundError(error) && error.sessionID === sessionID)
+            return confirm(`Couldn't reload this session; its tab stays open. ${errorMessage(error)}`)
+          keep(
+            denied(error)
+              ? `Access to this session was denied; its tab stays open. ${errorMessage(error)}`
+              : `Couldn't reload this session; its tab stays open and reloads when the connection returns. ${errorMessage(error)}`,
+          )
+        })
+
+      // ACF: a tab closes only on the service's answer, to a request made now on the current connection for exactly
+      // this session, that the session does not exist. A cached mark or an earlier request's answer can come from an
+      // older connection; any other outcome, including no answer, keeps the tab.
+      function confirm(fallback: string) {
+        void client.api.session
+          .get({ sessionID }, { signal: controller.signal })
+          .then(() => {
+            if (!controller.signal.aborted && route.sessionID === sessionID) keep(fallback)
+          })
+          .catch((error: unknown) => {
+            if (controller.signal.aborted || route.sessionID !== sessionID) return
+            if (isSessionNotFoundError(error) && error.sessionID === sessionID) return leave(errorMessage(error))
+            keep(fallback)
+          })
       }
-      editor.reconnect(info.location.directory)
-      setSynced(true)
-    })().catch((error) => {
-      if (route.sessionID !== sessionID || data.session.steps.abandoned(sessionID)) return
-      toast.show({
-        message: errorMessage(error),
-        variant: "error",
-        duration: 5000,
-      })
-      sessionTabs.enabled() ? sessionTabs.close(sessionID) : navigate({ type: "home" })
-    })
-  })
+
+      function keep(message: string) {
+        toast.show({ message, variant: "error", duration: 5000 })
+      }
+
+      function leave(message: string) {
+        toast.show({ message, variant: "error", duration: 5000 })
+        sessionTabs.enabled() ? sessionTabs.close(sessionID) : navigate({ type: "home" })
+      }
+    }),
+  )
 
   let seeded = false
   let sent = false
