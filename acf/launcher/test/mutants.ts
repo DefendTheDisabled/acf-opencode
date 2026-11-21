@@ -62,9 +62,14 @@ const mutants: Mutant[] = [
   { id: "M50 the user's own inline document is dropped", test: "T-REG-5", find: "  const base = user ? userContent() : undefined", replace: "  const base = undefined as { doc: Record<string, unknown>; text: string } | undefined" },
   { id: "M51 a document with references is accepted", test: "T-REG-10", find: "  if (opener.test(text) || opener.test(JSON.stringify(doc)))", replace: "  if (false)" },
   { id: "M55 a reference in the text as written is not checked", test: "T-REG-10", find: "  if (opener.test(text) || opener.test(JSON.stringify(doc)))", replace: "  if (opener.test(JSON.stringify(doc)))" },
-  { id: "M52 the test start's stop gets the skills document", test: "T-REG-7", find: "  const start = await run([\"service\", \"start\"], timing.smoke, skillsEnv(L, slot, false))\n", replace: "  Object.assign(env, skillsEnv(L, slot, false))\n  const start = await run([\"service\", \"start\"], timing.smoke)\n" },
+  { id: "M52 the test start's stop gets the skills document", test: "T-REG-7", find: "  const start = await command(startCommand, { ...env, ...skillsEnv(L, slot, false) }, timing.smoke, project)\n", replace: "  Object.assign(env, skillsEnv(L, slot, false))\n  const start = await command(startCommand, env, timing.smoke, project)\n" },
   { id: "M53 with nothing to add, the user's document is rewritten", test: "T-REG-10", find: "  if (!bundled) return base ? { OPENCODE_CONFIG_CONTENT: base.text } : {}", replace: "  if (!bundled) return base ? { OPENCODE_CONFIG_CONTENT: JSON.stringify(base.doc) } : {}" },
-  { id: "M54 a home path OpenCode would read as a reference is accepted", test: "T-REG-11", posix: true, find: "  if (opener.test(home))", replace: "  if (false)" },]
+  { id: "M54 a home path OpenCode would read as a reference is accepted", test: "T-REG-11", posix: true, find: "  if (opener.test(home))", replace: "  if (false)" },
+  { id: "M56 acf runs from packages/cli again", test: "T-CWD-1", find: "    cmd: cliCommand(L, cfg.bun, current.slot, passed),", replace: "    cmd: opencode(L, cfg.bun, current.slot, passed)," },
+  { id: "M57 the CLI's preloads are not named", test: "T-CWD-2", find: "  const preloads = cliPreloads(L, slot).flatMap((file) => [\"--preload\", file])", replace: "  const preloads = (cliPreloads(L, slot), [] as string[])" },
+  { id: "M58 bunfig is not pinned", test: "T-CWD-1", find: "  return [bun, `--config=${path.join(L.launcher, \"bunfig.toml\")}`, ...preloads, ", replace: "  return [bun, ...preloads, " },
+  { id: "M59 other packages/cli bunfig settings are not checked", test: "T-CWD-3", find: "  if (other.length)\n    refuse(", replace: "  if (false)\n    refuse(" },
+  { id: "M60 the test folder is made before the build is checked", test: "T-CWD-3", find: "  const startCommand = cliCommand(L, cfg.bun, slot, [\"service\", \"start\"])\n  fs.mkdirSync(L.tmp, { recursive: true })\n", replace: "  fs.mkdirSync(L.tmp, { recursive: true })\n  fs.mkdtempSync(path.join(L.tmp, \"smoke-\"))\n  const startCommand = cliCommand(L, cfg.bun, slot, [\"service\", \"start\"])\n" },]
 
 const dirOf = path.resolve(import.meta.dir, "..")
 const source = path.resolve(dirOf, "launcher.ts")
