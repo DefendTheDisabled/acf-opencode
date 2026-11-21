@@ -171,18 +171,18 @@ TUI has no such view.
 
 #### A busy service is waited for
 
-_On by default; departs from upstream._ Every window, agent and command shares one background service, and while one
-piece of work holds its thread, the service answers no one. Stock OpenCode treats about six seconds of that silence as
-a dead service: a window or command that connects then, including a window reconnecting after 45 seconds without
-events, stops the service and starts another, which interrupts every running session and drops its persistent
-terminals. Upstream issue [#64274](https://github.com/anomalyco/opencode/issues/64274) reports this under heavy load,
-and in November 2026 a window opened during an update ended ACF's newly started service this way while it was still
-busy starting up. In this fork no window or command ends a service for being silent. A window keeps reconnecting until
-the service answers; a command waits up to three minutes, then reports that the service may be busy and was left
-running, and names `service restart`, which replaces it when you choose to. A new service starts only when the old one
-is shown to be gone. When a session fails to reload, its tab stays open with a notice instead of closing, and a failed
-page of older history says so. Two local diagnostics come with this: the service's error output is kept in
-`service-output.log`, and the service logs when its thread was held for a second or more, with the work that was
+_On by default; departs from upstream._ The windows, agents and commands connected to OpenCode's managed background
+service share it, and while one piece of work holds the service's thread, it answers no one. Stock OpenCode v2.2.5
+treats about six seconds without an answer as a dead service: a window or command that connects then, including a window
+reconnecting after 45 seconds without stream data, stops the service and starts another, which interrupts every running
+session and loses its persistent terminals. Upstream issue [#64274](https://github.com/anomalyco/opencode/issues/64274)
+reports this. In this fork no window or command ends a service for being silent. A window keeps reconnecting until the
+service answers; a command waits through about three minutes of silence, then reports that the service may be busy and
+was left running, and names `service restart` for when you choose to replace it. Apart from replacing a settled service
+of another version, a new service starts only when none is registered or the registered address refuses connections.
+When a session fails to reload, its tab stays open with a notice instead of closing, and a failed page of older history
+says so. Two local diagnostics come with this: a service started by the CLI or its TUI keeps its error output in
+`service-output.log`, and the service logs event-loop delays of a second or more, with the work it had recorded as
 running. _Troubleshooting_ covers the messages you may see.
 
 ### Unattended work
@@ -364,11 +364,12 @@ from `experimental.*` to the top level: `interlink`, `permission_timeout`, `cont
 `content_filter_fallback` and `cache_hold`. Their old names still work and log a deprecation warning; within one file, a
 valid top-level value replaces its old name. `experimental.acf_role_profiles` is ignored with a warning.
 
-OpenCode reads configuration from every folder between the project and the root of its drive: `.opencode`,
-`.claude` and `.agents` folders and `opencode.json` or `opencode.jsonc` files. This is upstream behaviour, and a
-`.opencode` folder can hold plugins. By default on Windows any local account can create folders at the root of the
-system drive, so on a machine with more than one account, check that `C:\.opencode`, `C:\.claude` and
-`C:\.agents` don't exist unless you made them.
+By default OpenCode looks for configuration in the project's folder and in every folder above it, up to the root of the
+drive the project is on: `opencode.json` and `opencode.jsonc` files, and `.opencode` folders, which can hold plugins.
+`.claude` and `.agents` folders on that path can supply skills. This is upstream behaviour. On many Windows
+installations any signed-in account can create folders (not files) at the drive root, so on a machine that other people
+sign in to, check the project's parent folders, including the drive root, for files or folders of these names that you
+didn't make.
 
 OpenCode's own documentation applies to everything ACF does not change:
 [configuration](https://opencode.ai/v2/docs/config), [providers](https://opencode.ai/v2/docs/providers) and the [command
@@ -376,21 +377,29 @@ line](https://opencode.ai/v2/docs/cli).
 
 ## Troubleshooting
 
-- **"The background service (PID n) has not answered for 180 s and was left running"**: the service is busy, often with
-  plugin work. Wait and try again, or run `acf service restart`, which replaces it and interrupts the current step of
-  every session.
-- **"The background service registration … exists but could not be read"**: nothing is started or stopped until that
-  file is gone. Delete the named file only when no service is running. `acf service status` can't tell you, because it
-  reads the same file and reports `stopped`; check instead that no process with `serve --service` in its command line
-  is running for this installation. A running service shuts itself down within about five seconds once it can't read
-  its own registration, so if one is running, wait and check again.
-- **Session tabs:** the TUI saves them in `tabs.json` under `<channel>/tui` in OpenCode's state folder
-  (`acf debug paths state`; the channel is `local` for a source run) and keeps `tabs.last-good.json` beside it, a copy
-  of the fullest recent layout. If a layout is lost or `tabs.json` can't be read, copy `tabs.last-good.json` over
-  `tabs.json` while no TUI window is open.
-- **Logs:** `acf debug paths log` prints the log folder. `service-output.log` there holds the service's error output
-  and can contain plugins' raw error text; the service log records "event loop delayed" warnings with the work that was
-  running.
+- **"The background service (PID n) has not answered for 180 s and was left running"**: the service did not answer its
+  health checks. It may be busy or stuck; the message does not say which. Wait and try again. If it stays stuck, run
+  `acf service restart`. Restart tries to close the service's persistent terminals and interrupts every session using
+  the service, so check with anyone else using it first; it refuses if it cannot confirm which process holds the
+  service's address.
+- **"The background service registration … exists but could not be read"**: while that file can't be read, nothing
+  starts or stops the service it names. `acf service status` can't tell you whether one is running: it reads the same
+  file and reports `stopped`. Close every window and command that uses this installation, then look in your system's
+  process list, with command lines shown (on Windows, Task Manager's Details tab), for an OpenCode process with `serve
+  --service` in its command line. If you run more than one OpenCode installation, such a process may belong to another
+  one; if you can't tell, leave the file alone. A service that can't read its own registration shuts itself down; it
+  checks about every five seconds, and stopping can take longer. Once no service for this installation is running,
+  delete only the named file and try again.
+- **Session tabs:** the TUI saves them in `tabs.json` under `<channel>/tui` in OpenCode's state folder (`acf debug paths
+  state`; the channel is `local` for a source run). If `tabs.json` can't be read at startup, the TUI shows a valid
+  last-good copy instead and doesn't save over the file. Before each save it tries to keep the previous layout as
+  `tabs.last-good.json` beside it; that copy may be missing or older than your latest tabs. To restore it, close every
+  TUI window that uses this state folder, move the current `tabs.json` aside, and copy `tabs.last-good.json` to
+  `tabs.json`. If there is no last-good copy, leave `tabs.json` as it is.
+- **Logs:** `acf debug paths log` prints the log folder. A service started by the CLI or its TUI appends its error
+  output to `service-output.log` there; it can contain plugins' raw error text, so treat it as private. "event loop
+  delayed" warnings are in the main log, `opencode-local.log` for a source run (`opencode.log` for a release build),
+  with labels of the work that was recorded as running. The labels are not redacted, so read the log before sharing it.
 
 ## Tests
 
