@@ -160,7 +160,10 @@ export const parts = (
     query?: NetworkInput["query"]
     attemptDeadline?: number
     /** Slice 6: the rest of N's local surface, for peer resume. */
-    surface?: Pick<NetworkInput, "ownServiceID" | "registerHandlers" | "openDispatch" | "dispatchState" | "subscribe">
+    surface?: Pick<
+      NetworkInput,
+      "ownServiceID" | "registerHandlers" | "openDispatch" | "dispatchState" | "subscribe" | "resolve"
+    >
   } = {},
 ) =>
   Effect.gen(function* () {

@@ -472,7 +472,7 @@ export const peer = {
   /** ACF: CP-ocp-113 (K 3.1 step 2; the lead's decision on revision 8.5): what a call's `service` names. */
   address: {
     noService: (label: string) =>
-      `No service named "${label}" is known here. Nothing was sent. Run session_status with mode "peers" to see the services this one works with, or name the service by its reference (interlink://…).`,
+      `No service named "${label}" is known here. Nothing was sent. Run session_status with mode "peers" to see the services this one works with, or name the service by its reference (interlink://…). A colon inside a name is written %3A.`,
     manyServices: (label: string, references: readonly string[]) =>
       `"${label}" names ${references.length} services here: ${references.join(", ")}. Nothing was sent; name one by its reference.`,
     unresolvable: (label: string) =>

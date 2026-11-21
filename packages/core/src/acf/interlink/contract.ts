@@ -35,6 +35,7 @@ import type {
   QueryRequest,
   ReceiverObservation,
   ServiceID,
+  ServiceMatches,
   SessionDescriptor,
   TransportObservation,
   ValidatedSnapshot,
@@ -178,11 +179,13 @@ export interface NetworkInput {
    */
   readonly labels?: (hostID: HostID, serviceID: ServiceID, contextID: ContextID) => LabelSnapshot
   /**
-   * N's `resolve(label, context?)` (N 16.2 revision 8.5, local, never on the wire; the lead's decision): the
-   * services N's verified label view knows by that label, with no async wait. K never guesses among several, and
-   * never resolves a label any other way. Absent, a label is refused and only a reference or `srv_` ID reaches a peer.
+   * N's `Provider.resolve(label, context?)` (N 16.2 revision 8.5, local, never on the wire; the lead's decision): the
+   * services N's verified label view knows by that label, canonical and sorted, with no async wait and no guard.
+   * The label's normalization is N's alone; K passes the label as written. K never guesses among several, and never
+   * resolves a label any other way. N-07's composition passes the provider's member here; until it does, a label is
+   * refused and only a reference or `srv_` ID reaches a peer.
    */
-  readonly resolve?: (label: string, context?: ContextID) => readonly ServiceID[]
+  readonly resolve?: (label: string, context?: ContextID) => ServiceMatches
   /**
    * N's `deliver(context, target, frozen, binding, claim)` (N 16.2.2): one attempt of one claimed item, answered by its
    * per-item observation. Absent, nothing is claimed and owed items wait (slice 5). A claim with no observation by
