@@ -77,7 +77,6 @@ import { SessionInstructions } from "../session/instructions.js"
 import { SubagentJob } from "../session/subagent-job.js"
 import { Shell } from "../shell.js"
 import { ShellSelect } from "../shell/select.js"
-import { ServiceFile } from "../service-file.js"
 import { Snapshot } from "../snapshot.js"
 import { Skill } from "../skill.js"
 import { SkillDiscovery } from "../skill/discovery.js"
@@ -172,8 +171,6 @@ const services = [
   SubagentJob.Service,
   Shell.Service,
   ShellSelect.Service,
-  // ACF: CP-int-015. Activation picks only these, so the shell tool's registration path must be listed.
-  ServiceFile.Metadata,
   Snapshot.Service,
   Skill.Service,
   SkillDiscovery.Service,
@@ -236,8 +233,6 @@ export const requirements = LayerNode.group([
   SubagentJob.node,
   Shell.node,
   ShellSelect.node,
-  // ACF: CP-int-015. The shell tool exports the service's own registration path.
-  ServiceFile.node,
   Snapshot.node,
   Skill.node,
   SkillDiscovery.node,

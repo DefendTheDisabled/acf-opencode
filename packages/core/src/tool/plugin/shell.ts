@@ -25,7 +25,6 @@ import { Global } from "@opencode/util/global"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Location } from "../../location.js"
 import { WorkDir } from "../../work-dir.js"
-import { ServiceFile } from "../../service-file.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
@@ -148,7 +147,6 @@ export const Plugin = {
     const global = yield* Global.Service
     const fs = yield* FSUtil.Service
     const location = yield* Location.Service
-    const serviceFile = yield* ServiceFile.Metadata
     const tmp = location.workspaceID === undefined && global.systemTmp !== undefined ? global.tmp : undefined
 
     const prepare = Effect.fn("ShellTool.prepare")(function* (invocation: ShellCreateBefore, context: Tool.Context) {
@@ -352,8 +350,6 @@ export const Plugin = {
                     invocation.env.AI_AGENT ||= "opencode"
                     invocation.env.OPENCODE_SESSION_ID = context.sessionID
                     invocation.env.OPENCODE_TOOL_CALL_ID = context.id
-                    // ACF: CP-int-015. Only the running service's own registration path; never a client-supplied one.
-                    ServiceFile.apply(invocation.env, serviceFile.file)
                     finalTimeout = yield* prepare(invocation, context)
                   }),
               )
