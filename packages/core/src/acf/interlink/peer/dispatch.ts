@@ -15,6 +15,7 @@ import type {
   Item,
   ServiceID,
   SessionAttestation,
+  SessionDescriptor,
   Timestamp,
   TransportObservation,
 } from "../network/contract.js"
@@ -579,8 +580,17 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
                   notice = { text: InterlinkText.peer.outcome.cancelled(target.id, label, outcome), passive: false }
                 } else notice = { text: InterlinkText.peer.outcome.refused(row, label, decision), passive: false }
               } else {
-                const result = "result" in decision ? (decision.result as { readonly sessionID?: string }) : undefined
+                const result =
+                  "result" in decision
+                    ? (decision.result as { readonly sessionID?: string; readonly recipient?: SessionDescriptor })
+                    : undefined
                 evidence = InterlinkPeerMerge.fromDecision(decision, result?.sessionID)
+                // K 3.1 step 4: an accepted answer names its session's descriptor; A's cache keeps it for the boot.
+                if (decision.type === "accepted" && result?.recipient !== undefined)
+                  peer.sessions.set(
+                    InterlinkPeerScope.remoteParty(row.peer_service, result.recipient.sessionID),
+                    result.recipient,
+                  )
                 if (refused || decision.type === "closed-before-input" || decision.type === "closed-input-unconfirmed")
                   notice = { text: InterlinkText.peer.outcome.refused(row, label, decision), passive: false }
                 else if (row.attempts > 1 && OWNED.has(row.kind))

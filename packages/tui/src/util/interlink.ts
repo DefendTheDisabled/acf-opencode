@@ -38,6 +38,42 @@ export function interlinkInput(message: {
   }
 }
 
+/** ACF: CP-ocp-113 (CP 2.16): an input another service sent, as that service attested it. */
+export type PeerInput = {
+  readonly kind: InterlinkKind
+  readonly task?: string
+  /** The sending service's account of its session, worded by N's formatter at admission and never repainted. */
+  readonly label: string
+  readonly at: number
+}
+
+/**
+ * ACF: CP-ocp-113 (CP 2.16; K 6). A task, return or message from a session on another service: the stored peer
+ * origin (channel `interlink-peer`, `attested`, no `sender`), or undefined. A separate branch: native
+ * `interlinkInput` and its first-hand navigation are unchanged, and nothing here can name a local session.
+ */
+export function peerInput(message: {
+  readonly type: string
+  readonly metadata?: Readonly<Record<string, unknown>>
+}): PeerInput | undefined {
+  if (message.type !== "synthetic" && message.type !== "user") return undefined
+  const origin = AcfOrigin.read(message.metadata)
+  if (origin?.kind !== "agent" || origin.channel !== AcfOrigin.channels.peer) return undefined
+  if (origin.attested === undefined || origin.relation === undefined || !kinds.has(origin.relation.kind))
+    return undefined
+  return {
+    kind: origin.relation.kind as InterlinkKind,
+    ...(origin.relation.task === undefined ? {} : { task: origin.relation.task }),
+    label: origin.attested.label,
+    at: origin.at,
+  }
+}
+
+/** "Interlink: task from workstation:daily, as reported by it": shown, never linked. */
+export function peerHeading(input: PeerInput) {
+  return `Interlink: ${input.kind} from ${input.label}, as reported by it`
+}
+
 /**
  * The sender as the harness names it everywhere (CP-ocp-103 §2.6, C-6): `agent:model@project:session`, with the
  * agent's ID, never its configured name, and the model its issuing call served. It matches the label the recipient's
@@ -63,7 +99,7 @@ export function interlinkModelNote(identity: AcfAgentIdentity.Info) {
 }
 
 /** The task line under an opened row: what the input is to its task. */
-export function interlinkTask(input: InterlinkInput) {
+export function interlinkTask(input: Pick<InterlinkInput, "kind" | "task">) {
   if (input.task === undefined) return undefined
   if (input.kind === "task") return `task ${input.task}`
   if (input.kind === "return") return `returns task ${input.task}`

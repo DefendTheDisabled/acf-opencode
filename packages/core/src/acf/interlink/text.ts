@@ -3,8 +3,67 @@ export * as InterlinkText from "./text.js"
 // Model-facing text for native Interlink (CP-ocp-103 §2.2). It defines the system and does not coach, and names no
 // configuration-specific tool or role. Reviewed under CP-ocp-105 D1 (v0.10.22).
 
-import type { CancelInputFate, CancelResult, FinalDecision } from "./network/contract.js"
+import type {
+  CancelInputFate,
+  CancelResult,
+  FinalDecision,
+  SessionActivity,
+  SessionDescriptor,
+} from "./network/contract.js"
 import type { InterlinkPeerScope } from "./peer/scope.js"
+import type { InterlinkPeerTables } from "./peer/tables.js"
+
+/** ACF: CP-ocp-113: an outbox row, as `session_status` words it. */
+type PeerOutRow = typeof InterlinkPeerTables.OutboxTable.$inferSelect
+
+/** ACF: CP-ocp-113 (K 4.2): an outbox item's delivery, in words. */
+const delivered = (row: PeerOutRow) => {
+  switch (row.delivery) {
+    case "owed":
+      return `not delivered yet; retrying until ${localTime(row.expires_at)}`
+    case "uncertain":
+      return `delivery unknown (it may have arrived); retrying until ${localTime(row.expires_at)}`
+    case "accepted":
+      return "accepted there"
+    case "refused":
+      return "refused there"
+    case "expired":
+      return "not retried: its period ended"
+    case "withdrawn":
+      return "withdrawn"
+    case "ended":
+      return "its relationship ended"
+    default:
+      return row.delivery
+  }
+}
+
+/** ACF: CP-ocp-113 (K 8.1): a remote session's activity as its service reports it, "waiting for its user" included. */
+const activityOf = (activity: SessionActivity | undefined) => {
+  if (activity === undefined) return "state not reported"
+  switch (activity.state) {
+    case "running":
+      return `running${
+        activity.retrying === null
+          ? ""
+          : ` · retrying after a provider error (attempt ${activity.retrying.attempt}, next try at ${localTime(Date.parse(activity.retrying.at))})`
+      }${
+        activity.waitingForUser === null
+          ? ""
+          : ` · waiting for its user (${activity.waitingForUser.asks} ask${activity.waitingForUser.asks === 1 ? "" : "s"}${
+              activity.waitingForUser.since === null
+                ? ""
+                : ` since ${localTime(Date.parse(activity.waitingForUser.since))}`
+            })`
+      }`
+    case "idle":
+      return activity.inputUnread ? "idle · input not yet read" : "idle"
+    case "stopped":
+      return "stopped"
+    case "failed":
+      return `failed${activity.error === null ? "" : `: ${activity.error}`}`
+  }
+}
 
 export const name = "interlink"
 export const statusName = "session_status"
@@ -32,11 +91,14 @@ export const description = [
 /** The description with the agents the caller is not denied: the agents a new session may run (§2.2). */
 export const withCatalog = (
   entries: ReadonlyArray<{ readonly id: string; readonly description?: string; readonly profiles: readonly string[] }>,
-) =>
-  entries.length === 0
-    ? description
+  // ACF: CP-ocp-113 (C-1): the remote paragraph on a home whose enrolment fact is present; otherwise today's text.
+  remote = false,
+) => {
+  const base = remote ? [description, "", remoteParagraph].join("\n") : description
+  return entries.length === 0
+    ? base
     : [
-        description,
+        base,
         "",
         "Agents you may contact or start a session with:",
         ...entries.map(
@@ -44,6 +106,14 @@ export const withCatalog = (
             `- ${entry.id}${entry.profiles.length === 0 ? "" : ` (profiles: ${entry.profiles.join(", ")})`}${entry.description ? `: ${entry.description}` : ""}`,
         ),
       ].join("\n")
+}
+
+/**
+ * ACF: CP-ocp-113 (CP 5.1): the remote paragraph, on a home whose enrolment fact is present (C-1). Its final wording
+ * passes the prompt landing gate (§9 gate 3).
+ */
+export const remoteParagraph =
+  'On a service joined to other services on this computer, give "service" to reach a session there, or give the reference shown in its labels as "sessionID". An item to another service is kept and retried until that service decides it or its time runs out (1 hour; 24 hours for a return). The result says whether it was accepted, is still waiting, or may have arrived; you are told the outcome later. Answer a remote task with a "return" citing the task, as for a local one. A cancel withdraws a task its session has not read yet; if the session has read it, the task is closed there and its session is told, but a turn already running is not interrupted.'
 
 export const field = {
   kind: 'What to send: "message" (default), "task" or "return".',
@@ -62,6 +132,9 @@ export const field = {
   description:
     "Optional short title for this input, shown in some lists and clients; it is not sent to the recipient's model.",
   cancel: "Cancel a task you sent, by its ID. Use it alone; prompt may give a reason.",
+  /** ACF: CP-ocp-113 (CP 5.1): only on a home whose enrolment fact is present (C-1). */
+  service:
+    'The recipient\'s service, when it is not this one: its label (for example "laptop:daily") or ID. Omit it for a session on this service.',
 }
 
 /** CP-ocp-111 §2.8: the subagent's tool. It states the contract; it names no role or configuration. */
@@ -104,6 +177,17 @@ export const status = {
     '"task": one Interlink task\'s record, prompt and return, for its two parties only; or one of your subagent calls, by call or notification ID, with its exact prompt.',
     '"report": how often tasks were returned or left unreturned, by the recipient\'s model.',
   ].join("\n"),
+  /**
+   * ACF: CP-ocp-113 (CP 5.1): on a home whose enrolment fact is present (C-1). Their final wording passes the prompt
+   * landing gate (§9 gate 3).
+   */
+  remote: {
+    peers:
+      '"peers": items to and from other services that are not final, open relationships, whether this service\'s links to them are on, and whether a retirement has finished here.',
+    mode: 'One of "session", "active", "task", "report" or "peers". Omit for your own view.',
+    service: "The service of the sessions asked about, when it is not this one. Omit it for this service.",
+    return: 'With mode "task", also show the text of a return that expired before it reached you.',
+  },
   field: {
     mode: 'One of "session", "active", "task" or "report". Omit for your own view.',
     sessionIDs: 'For "session": the sessions to show.',
@@ -348,6 +432,214 @@ export const peer = {
         ? ""
         : ` · sent ${localTime(input.sentAt)} (${input.server}'s clock)`
     }]`,
+  /** ACF: CP-ocp-113 (C29; CP 5.1): K's input guard's refusals of a malformed selector or a switched-off project. */
+  guard: {
+    service: (status: boolean) =>
+      `\`service\` must name a service, such as \`laptop:daily\`. Nothing was ${status ? "read" : "sent"}.`,
+    return: "`return` must be true or false. Nothing was read.",
+    reference: (value: string, status: boolean) =>
+      `${value} is not an Interlink reference; one looks like interlink://srv_…/session/ses_…?local=host_…. Nothing was ${status ? "read" : "sent"}.`,
+    off: (status: boolean) =>
+      status
+        ? "Interlink is off in this project, so `service`, `return` and `interlink://` references cannot be used here. Nothing was read."
+        : "Interlink is off in this project, so `service` and `interlink://` references cannot be used here. Nothing was sent.",
+  },
+  /**
+   * ACF: CP-ocp-113 (CP 2.15, 5.1, 8.10 C-1): a call carrying `service`, `return` or a peer reference while K is not
+   * `linked`, refused before anything is counted or written, with the state's own text and the plain local
+   * instruction (§7 row y).
+   */
+  unready: (state: InterlinkPeerScope.LinkState, status: boolean) => {
+    const nothing = status ? "Nothing was read." : "Nothing was sent."
+    const local = status
+      ? "To read a session on this service, call again without `service` or `return`."
+      : "To reach a session on this service, call again without `service`."
+    switch (state.type) {
+      case "not-joined":
+        return status
+          ? `This service is not joined to other services, so \`service\`, \`return\` and \`interlink://\` references cannot be used here. ${nothing} ${local}`
+          : `This service is not joined to other services, so \`service\` and \`interlink://\` references cannot be used here. ${nothing} To reach a session on this service, call again without \`service\`, naming the session by its own ID.`
+      case "starting":
+        return `This service's links to other services are still starting (since ${localTime(state.since)}). ${nothing} Try again shortly. ${local}`
+      case "failed":
+        return `This service's links to other services did not start: ${state.cause}. ${nothing} Restarting this service tries again. ${local}`
+      case "links-off":
+        return `This service's links to other services are off since ${localTime(state.since)}${state.cause === "" ? "" : `: ${state.cause}`}. ${nothing} ${local}`
+      case "retired":
+        return `This service has left its links to other services (retired at ${localTime(state.at)}). ${nothing} ${local}`
+    }
+  },
+  /** ACF: CP-ocp-113 (K 3.1 step 2; the lead's decision on revision 8.5): what a call's `service` names. */
+  address: {
+    noService: (label: string) =>
+      `No service named "${label}" is known here. Nothing was sent. Run session_status with mode "peers" to see the services this one works with, or name the service by its reference (interlink://…).`,
+    manyServices: (label: string, references: readonly string[]) =>
+      `"${label}" names ${references.length} services here: ${references.join(", ")}. Nothing was sent; name one by its reference.`,
+    unresolvable: (label: string) =>
+      `This service cannot look up a service by its label yet, so "${label}" could not be resolved. Nothing was sent; name the service by its reference (interlink://srv_…) or its srv_ ID.`,
+    notService: (value: string) => `${value} names a host, not a service. Nothing was sent.`,
+    notSession: (value: string) =>
+      `${value} is not a session ID. Nothing was sent; name the session by its ID with \`service\`, or by its reference as sessionID.`,
+    conflict: "The reference in sessionID names a different service from `service`. Nothing was sent.",
+    otherContext: (context: string) => `This service shares no context ${context} with that service. Nothing was sent.`,
+    taskRouted:
+      "A return, or a message citing a task, goes to that task's other party, wherever it is; leave out `service`. Nothing was sent.",
+    returnOutsideTask: '`return` applies only to mode "task". Nothing was read.',
+    taskByID:
+      "A task is named by its own ID, wherever its other party is; leave out `service` and references. Nothing was read.",
+    serviceMode: '`service` applies to modes "session" and "active". Nothing was read.',
+    noRemoteTask: (id: string) => `No task ${id} was sent to another service from this session. Nothing was read.`,
+    cancelRemote: "A cancel names your task by its own ID; leave out `service` and references. Nothing was cancelled.",
+    /** The lead's decision: a label-addressed call says what the label resolved to. */
+    addressed: (label: string, reference: string) => `${label} is ${reference}.`,
+  },
+  /** ACF: CP-ocp-113 (K 3.1 step 4): the target's descriptor for the sender's rule. */
+  lookup: {
+    noSession: (sessionID: string, peer: string) =>
+      `No session ${sessionID} on ${peer} is one this service may reach: it does not exist there, or ${peer} does not let this service reach it. Nothing was sent.`,
+    refused: (peer: string, reason: string, revisit: string) =>
+      `${peer} would not look the session up: ${reason} ${revisit} Nothing was sent.`,
+    unanswered: (peer: string, observation?: string) =>
+      `Cannot check your \`interlink\` rule for this session: ${peer} did not answer${observation === undefined || observation === "" ? "" : ` (${observation})`}, and this session is not known here. Nothing was sent. Send it again when ${peer} answers.`,
+    noAgent: (sessionID: string, peer: string) =>
+      `Session ${sessionID} on ${peer} runs no agent this service can check your \`interlink\` rule against. Nothing was sent.`,
+  },
+  /** ACF: CP-ocp-113 (K 3.1 step 7): a new reach the outbox could not write. */
+  reach: (
+    why: "ended" | "older-lifetime" | "links-off" | "busy" | "too-large" | "no-port",
+    state?: InterlinkPeerScope.LinkState,
+  ) => {
+    switch (why) {
+      case "ended":
+      case "older-lifetime":
+        return "This service's relationship with that service has ended here, so nothing new can be sent to it. Nothing was sent."
+      case "links-off":
+        return `This service's links to other services went off while this request was waiting${
+          state?.type === "links-off"
+            ? ` (since ${localTime(state.since)})${state.cause === "" ? "" : `: ${state.cause}`}`
+            : ""
+        }. Nothing was sent.`
+      case "busy":
+        return "This service's link records are busy. Nothing was sent. Send it again in a moment."
+      case "too-large":
+        return "This item is over 1 MiB once framed for another service. Nothing was sent; shorten it and send it again."
+      case "no-port":
+        return "This service is not joined to other services now. Nothing was sent."
+    }
+  },
+  /** ACF: CP-ocp-113 (CP 2.11, 2.12, 2.16; K 8.1; slice 7 (b)): `session_status`'s remote lines. */
+  status: {
+    links: (state: InterlinkPeerScope.LinkState | undefined) => {
+      if (state === undefined) return "Links to other services: on."
+      switch (state.type) {
+        case "not-joined":
+          return "Links to other services: this service is not joined to other services."
+        case "starting":
+          return `Links to other services: starting (since ${localTime(state.since)}).`
+        case "failed":
+          return `Links to other services: did not start: ${state.cause}. Restarting this service tries again.`
+        case "links-off":
+          return `Links to other services: off since ${localTime(state.since)}${state.cause === "" ? "" : `: ${state.cause}`}.`
+        case "retired":
+          return `Links to other services: this service left them (retired at ${localTime(state.at)}).`
+      }
+    },
+    /** Revision 8.4's summary line, in the own view and `peers`. */
+    unverified: (count: number, since: number) =>
+      `${count} relationship${count === 1 ? "" : "s"} could not be verified since ${localTime(since)} (see session_status peers).`,
+    party: (session: string | null, peer: string) => `${session ?? "a session"} on ${peer}`,
+    sentTitle: (total: number, shown: number) =>
+      `Open tasks you sent to other services: ${total}${shown < total ? ` (newest ${shown} shown)` : ""}`,
+    sent: (row: PeerOutRow, peer: string) =>
+      `- ${row.kind === "start" ? "start" : "task"} ${row.id} to ${row.peer_session ?? "a new session"} on ${peer} · opened ${localTime(row.time_created)} · ${delivered(row)}`,
+    notAnswered: (sessionID: string, peer: string, why: string) =>
+      `${sessionID} on ${peer}: not answered (${why}). Nothing was read.`,
+    noSession: (sessionID: string, peer: string) =>
+      `${sessionID} on ${peer}: no session there that this service may see.`,
+    session: (descriptor: SessionDescriptor, activity: SessionActivity | undefined, peer: string) =>
+      `${descriptor.agentID ?? "unknown agent"}${descriptor.profileAlias === null ? "" : `#${descriptor.profileAlias}`}@${descriptor.projectLabel ?? descriptor.projectID}:${descriptor.sessionID} on ${peer}, as ${peer} reports it · ${activityOf(activity)}`,
+    between: (count: number, complete: boolean) =>
+      `Open tasks between it and this service: ${count}${complete ? "" : " (not all listed)"}`,
+    task: (task: { id: string; callerSessionID: string; holderSessionID: string; state: { state: string } }) =>
+      `- task ${task.id} · ${task.state.state} · from ${task.callerSessionID} to ${task.holderSessionID}`,
+    listNotAnswered: (peer: string, why: string) => `${peer} did not list its sessions (${why}). Nothing was read.`,
+    listTitle: (peer: string, count: number) =>
+      `Sessions on ${peer} this service may contact, as it reports them: ${count}`,
+    listMore: "More sessions exist there; name one by its ID with `service`.",
+    notParty: (id: string) => `Task ${id}: not visible; only its two parties may read it.`,
+    record: (row: PeerOutRow, peer: string) => [
+      `Task ${row.id}${row.kind === "start" ? " (a new session)" : ""}, sent to ${row.peer_session ?? "a new session"} on ${peer}: ${row.task_state ?? "open"}${row.task_reason === null ? "" : ` (${row.task_reason})`}`,
+      `Delivery: ${delivered(row)}${row.admission === null ? "" : ` · admission ${row.admission}`}`,
+      `Opened ${localTime(row.time_created)}${row.time_closed === null ? "" : ` · closed ${localTime(row.time_closed)} (${peer}'s clock)`} · follow-ups ${row.followups ?? 0}`,
+    ],
+    textGone: "original text no longer held here",
+    returnNotAnswered: (peer: string, why: string) => `${peer} did not send the return's text (${why}).`,
+    returnText: (type: string, code?: string) =>
+      type === "not-returned"
+        ? "No return was made there."
+        : type === "not-requested"
+          ? "The return's text was not asked for."
+          : `The return's text is not available there${code === undefined ? "" : ` (${code})`}.`,
+    reportRemote: (rows: readonly { readonly state: string; readonly count: number }[]) =>
+      `Tasks sent to other services, counted apart from local ones (their states as their holders reported them): ${rows.map((row) => `${row.state} ${row.count}`).join(", ")}`,
+    notStored: (readiness: string, failed?: { readonly step: string; readonly cause: string }) =>
+      failed !== undefined
+        ? `Cross-service records here: setup failed at ${failed.step}: ${failed.cause.split("\n")[0]}. Restarting this service tries again.`
+        : readiness === "storing"
+          ? "Cross-service records here: being set up."
+          : "Cross-service records here: none.",
+    itemsTitle: (count: number) => `Items to other services not yet final: ${count}`,
+    item: (row: PeerOutRow, peer: string) => {
+      const observation = row.last_observation?.["observation"]
+      return `- ${row.kind} ${row.id} to ${row.peer_session ?? "a new session"} on ${peer} · ${delivered(row)}${
+        row.in_flight === null ? "" : ` · attempt ${row.in_flight} in flight`
+      }${typeof observation === "string" && observation !== "" ? ` · the link's last diagnostic: ${observation}` : ""}`
+    },
+    more: (count: number, kind: string) => `- and ${count} more ${kind} item${count === 1 ? "" : "s"}`,
+    relationships: (sent: number, held: number) =>
+      `Open relationships: ${sent} task${sent === 1 ? "" : "s"} sent and accepted there, ${held} held here`,
+    counts: (input: { receipts: number; waiting: number; due: number; copies: number }) =>
+      `Decisions pending here: ${input.receipts} · peer inputs waiting: ${input.waiting} · reports owed: ${input.due} · peer inputs still holding a replay copy: ${input.copies}`,
+    scope: (
+      scope: { context: string; state: string; swept: boolean | null; end_cause: string | null },
+      peer: string,
+      sample: { readonly since: number; readonly observation: string } | undefined,
+      retired: boolean,
+    ) =>
+      `- ${peer} (${scope.context}): ${scope.state}${scope.state === "ended" ? ` (${scope.end_cause ?? "other"})` : ""}${
+        scope.swept === false ? " · not swept" : ""
+      }${
+        retired && scope.state !== "ended"
+          ? " · no proof of its end here: it was made under an admission this retirement did not revoke"
+          : ""
+      }${sample === undefined ? "" : ` · could not be verified since ${localTime(sample.since)}: ${sample.observation}`}`,
+    /** CP 2.11 and 2.12: the local completion line, at the retired fact's `revokedAt` (zero printed as its instant). */
+    completion: (
+      at: number,
+      done: boolean,
+      facts: {
+        scopes: number
+        unswept: number
+        receipts: number
+        pending: number
+        open: number
+        due: number
+        copies: number
+      },
+    ) =>
+      done
+        ? `Retired at ${localTime(at)}: local completion done (${facts.scopes} scope${facts.scopes === 1 ? "" : "s"} ended and swept; no open peer task; nothing left for an older build to admit).`
+        : `Retired at ${localTime(at)}: local completion NOT done (${[
+            facts.unswept > 0 ? `${facts.unswept} scope(s) not ended and swept` : undefined,
+            facts.receipts > 0 ? `${facts.receipts} decision(s) pending` : undefined,
+            facts.pending > 0 ? `${facts.pending} peer input(s) waiting` : undefined,
+            facts.open > 0 ? `${facts.open} open peer task(s)` : undefined,
+            facts.due > 0 ? `${facts.due} report(s) owed` : undefined,
+            facts.copies > 0 ? `${facts.copies} peer input(s) still holding a replay copy` : undefined,
+          ]
+            .filter((part) => part !== undefined)
+            .join("; ")}). Restart this build so it can finish, then read this again before stopping.`,
+  },
   starting: "this service's links to other services are not open yet; nothing was decided",
   stale: (context: string) => `sent under an earlier admission in ${context}; nothing was decided, retry`,
   held: (context: string) => `the relationship in ${context} is on hold here; nothing was decided`,
@@ -582,6 +874,46 @@ export const peer = {
       `${peer} had no record of task ${task} at ${localTime(at)}, though it had accepted it earlier. Nothing was changed here.`,
   },
   /**
+   * ACF: CP-ocp-113, K-T-OBSERVATION-TEXT (X1 M9): why another service did not answer, in K's words from the
+   * observation's type. Its text is shown only when the other service's kernel decided it (K wrote it there); any
+   * other component's text, N's included, stays in `peers` detail, labelled.
+   */
+  observed: (
+    observation:
+      | {
+          readonly type: string
+          readonly observation?: unknown
+          readonly decidedBy?: { readonly component: string }
+        }
+      | undefined,
+  ) => {
+    if (observation === undefined) return "no answer came"
+    if (
+      observation.decidedBy?.component === "interlink" &&
+      typeof observation.observation === "string" &&
+      observation.observation !== ""
+    )
+      return observation.observation
+    switch (observation.type) {
+      case "deferred":
+        return "it deferred the request"
+      case "reserved":
+        return "it is still preparing it"
+      case "blocked":
+        return "the link to it is blocked now"
+      case "notSent":
+        return "it could not be reached"
+      case "unknown":
+        return "no answer came back"
+      case "ended":
+        return "the relationship has ended"
+      case "refused":
+        return "it refused the request"
+      default:
+        return observation.type
+    }
+  },
+  /**
    * K 4.2 item 1: the tool's result for an item written to the outbox, from its first attempt's observation, or from
    * the row alone when no attempt was made (no link, a scope not yet verified, a held relationship). D4: what was
    * observed, never a guess at why; a deferred or blocked result names who said so.
@@ -595,7 +927,12 @@ export const peer = {
       readonly last_attempt_at: number | null
     },
     peer: string,
-    observation?: { readonly type: string; readonly observation?: string; readonly retryAfter?: string },
+    observation?: {
+      readonly type: string
+      readonly observation?: string
+      readonly retryAfter?: string
+      readonly decidedBy?: { readonly component: string }
+    },
   ) => {
     const item = `${row.kind} ${row.id}`
     const until = localTime(row.expires_at)
@@ -610,9 +947,13 @@ export const peer = {
       case "reserved":
         return `Reserved: ${peer} holds ${item} and has not finished preparing it. Asking again with the same ID until ${until}.${notice}${withdraw}`
       case "deferred":
-        return `Not delivered yet: ${peer} deferred ${item} (${observation.observation}). Retrying until ${until}.${notice}${withdraw}`
+        return `Not delivered yet: ${peer} deferred ${item}${
+          observation.decidedBy?.component === "interlink" && observation.observation
+            ? ` (${observation.observation})`
+            : ""
+        }. Retrying until ${until}.${notice}${withdraw}`
       case "blocked":
-        return `Not delivered yet: ${item} cannot reach ${peer} now (${observation.observation}). Retrying until ${until}.${notice}${withdraw}`
+        return `Not delivered yet: ${item} cannot reach ${peer} now. Retrying until ${until}.${notice}${withdraw}`
       case "notSent":
         return `Not delivered yet: ${peer} has not answered since ${localTime(row.last_attempt_at ?? row.first_sent_at ?? 0)}. Retrying ${item} until ${until}.${notice}${withdraw}`
       case "ended":

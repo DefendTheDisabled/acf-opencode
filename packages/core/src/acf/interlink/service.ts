@@ -36,6 +36,8 @@ import { InterlinkPeerBoot } from "./peer/boot.js"
 import { InterlinkPeerItems } from "./peer/items.js"
 import { InterlinkPeerLife } from "./peer/life.js"
 import { InterlinkPeerReconcile } from "./peer/reconcile.js"
+import { InterlinkPeerScope } from "./peer/scope.js"
+import { InterlinkPeerStatus } from "./peer/status.js"
 import { InterlinkPeerWorker } from "./peer/worker.js"
 
 // Native multi-caller Interlink, the home-global service (CP-ocp-103 §2.1). It owns the `_acf_interlink` rows, their
@@ -60,6 +62,9 @@ export type {
   SenderRef,
   RemoteParty,
   RemoteSent,
+  RemoteTarget,
+  RemoteAddress,
+  RemoteReach,
   DeliverInput,
   Receipt,
   TaskView,
@@ -109,6 +114,7 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
     // ACF: CP-ocp-113 (K 2.5, 3.1, 3.6, 2.8.4): A's outbox dispatch and the tool's remote paths.
     const dispatchPart = yield* InterlinkPeerDispatch.make(base, rowPart, gatePart.limits)
     const toolPart = yield* InterlinkPeerTool.make(base, sendPart, dispatchPart)
+    const statusPart = yield* InterlinkPeerStatus.make(base, sendPart.outbox)
     // ACF: CP-ocp-113 (K 2.8, 3.8, 4.4; slice 6): reconciliation, the relationship's lifetime, the worker, and K's
     // half of startup; the item port from this service's own facts (its timestamp form is N-02's).
     const reconcilePart = yield* InterlinkPeerReconcile.make(base, rowPart, dispatchPart)
@@ -346,6 +352,20 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
       remoteCite: toolPart.cite,
       remoteAttempt: toolPart.attempt,
       remoteCancel: toolPart.cancel,
+      // ACF: CP-ocp-113 (C-1): fixed per boot by whether the enrolment fact is present; never `active` alone.
+      remoteSchema: settings.enabled && base.peer.fact.type !== "absent",
+      remoteState: Effect.sync(() => InterlinkPeerScope.linkState(base.peer)),
+      remoteAddress: toolPart.address,
+      remoteLookup: toolPart.lookup,
+      remoteReach: toolPart.reach,
+      remoteHeldFrom: statusPart.heldFrom,
+      remoteOwn: statusPart.own,
+      remoteSession: statusPart.session,
+      remoteActive: statusPart.active,
+      remoteTask: statusPart.task,
+      remoteReport: statusPart.report(),
+      remotePeers: statusPart.peers(),
+      remoteView: statusPart.view,
     })
   })
 
@@ -413,6 +433,19 @@ const disabled = Effect.gen(function* () {
     remoteCite: () => refuse,
     remoteAttempt: () => none(undefined),
     remoteCancel: () => none(undefined),
+    remoteSchema: false,
+    remoteState: none({ type: "not-joined" }),
+    remoteAddress: () => none({ type: "local" }),
+    remoteLookup: () => refuse,
+    remoteReach: () => refuse,
+    remoteHeldFrom: () => none(undefined),
+    remoteOwn: () => none([]),
+    remoteSession: () => none([]),
+    remoteActive: () => none([]),
+    remoteTask: () => none(undefined),
+    remoteReport: none([]),
+    remotePeers: none([]),
+    remoteView: () => none([]),
   })
 })
 

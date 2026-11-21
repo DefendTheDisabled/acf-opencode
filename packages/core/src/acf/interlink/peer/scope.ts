@@ -12,6 +12,7 @@ import type {
   LocalPeerEvent,
   PeerSetupFailure,
   ServiceID,
+  SessionDescriptor,
   ValidatedSnapshot,
 } from "../network/contract.js"
 import type { KCut, KTestControls, NetworkInput } from "../contract.js"
@@ -83,6 +84,29 @@ export const unready = (peer: Peer): Unready | undefined => {
   return { type: "not-joined" }
 }
 
+/** `Unready`, and a retired home (its time is the retired fact's `revokedAt`). */
+export type LinkState = Unready | { readonly type: "retired"; readonly at: number }
+
+/**
+ * Why a call carrying remote intent cannot go now (CP 2.15 and 8.10, C-1): undefined only while K is `linked`. A home
+ * whose fact is present is never "not joined": below `classified` and while publishing its links are starting.
+ */
+export const linkState = (peer: Peer): LinkState | undefined => {
+  if (peer.readiness === "linked") return undefined
+  if (peer.readiness === "retired")
+    return { type: "retired", at: peer.fact.type === "retired" ? peer.fact.revokedAt : peer.since }
+  if (peer.readiness === "links-off")
+    return {
+      type: "links-off",
+      cause: peer.unavailable?.observation ?? "",
+      since: peer.unavailable?.since ?? peer.since,
+    }
+  if (peer.failed !== undefined) return { type: "failed", cause: peer.failed.cause.split("\n")[0] ?? "" }
+  const below = unready(peer)
+  if (below !== undefined && (below.type !== "not-joined" || peer.fact.type === "absent")) return below
+  return { type: "starting", since: peer.since }
+}
+
 /**
  * The reason K's own fence paths store on a task they cancel because its relationship ended (K 3.8). Native paths
  * never write it, so a cancel with this reason is a relationship end, never a cancel the peer requested (K 2.8.3).
@@ -137,6 +161,13 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
   validity: input?.network?.validity,
   /** N's label snapshot (revision 8.2), when N supplies one (contract.ts `NetworkInput`). */
   labels: input?.network?.labels,
+  /** N's label resolution (revision 8.5), when N supplies one (contract.ts `NetworkInput`). */
+  resolve: input?.network?.resolve,
+  /**
+   * A's peer-session cache (K 3.1 step 4), by remote pair (`remoteParty`): the descriptors B's lookups and accepted
+   * answers named, in memory for the boot. A send whose target is cached can be authorized while its service is away.
+   */
+  sessions: new Map<string, SessionDescriptor>(),
   /**
    * Per scope (`scopeKey`), its last successful validity read: the lifetime it was of and when, on the monotonic
    * clock (K 2.8.0, V6-M1). A scope with no entry is unverified this boot. The prepass, the reread, the minute

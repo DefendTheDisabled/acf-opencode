@@ -46,6 +46,9 @@ export const read = Effect.fn("InterlinkWindow.read")(function* (sessionID: Sess
     )),
   ])
   const now = yield* Clock.currentTimeMillis
+  // ACF: CP-ocp-113 (CP 2.16): tasks with other services in their own list, only when there are any, so a home with
+  // none keeps today's response exactly. Their other party is never in `counts` and never looked up here.
+  const peerTasks = yield* interlink.remoteView(root.id)
   return {
     root: root.id,
     counts,
@@ -73,6 +76,9 @@ export const read = Effect.fn("InterlinkWindow.read")(function* (sessionID: Sess
         age: Math.max(0, now - task.created),
       }
     }),
+    ...(peerTasks.length === 0
+      ? {}
+      : { peerTasks: peerTasks.map((task) => ({ ...task, age: Math.max(0, now - task.created) })) }),
   } satisfies AcfInterlinkView.Info
 }, Effect.scoped)
 

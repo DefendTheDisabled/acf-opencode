@@ -22,6 +22,33 @@ export function interlinkCount(view: AcfInterlinkView.Info | undefined, running:
   ).size
 }
 
+/**
+ * ACF: CP-ocp-113 (CP 2.16). The root's open tasks sent to sessions on other services, by service: never counted
+ * among local sessions, never linked. Undefined when there are none.
+ */
+export function peerTaskLine(view: AcfInterlinkView.Info | undefined, width = Number.MAX_SAFE_INTEGER) {
+  const sent = view?.peerTasks?.filter((task) => task.direction === "sent" && task.sessionID === view.root) ?? []
+  if (sent.length === 0) return undefined
+  const groups = new Map<string, { count: number; owed: number; unknown: number }>()
+  for (const task of sent) {
+    const group = groups.get(task.label) ?? { count: 0, owed: 0, unknown: 0 }
+    groups.set(task.label, {
+      count: group.count + 1,
+      owed: group.owed + (task.delivery === "owed" ? 1 : 0),
+      unknown: group.unknown + (task.delivery === "uncertain" ? 1 : 0),
+    })
+  }
+  const line = `Sent to other services: ${sent.length} · ${[...groups]
+    .map(
+      ([label, group]) =>
+        `${group.count} to ${label}${group.owed > 0 ? ` (${group.owed} not delivered yet)` : ""}${
+          group.unknown > 0 ? ` (${group.unknown} delivery unknown)` : ""
+        }`,
+    )
+    .join("; ")}`
+  return Locale.truncateWidth(line, width)
+}
+
 /** The caller's frozen issuing identity is not repainted from a later selection. Ages are as of the last read. */
 export function openTaskLine(
   view: AcfInterlinkView.Info | undefined,
@@ -31,16 +58,23 @@ export function openTaskLine(
   const tasks = view?.tasks.filter((task) => task.holder === (sessionID ?? view.root)) ?? []
   if (tasks.length === 0) return undefined
   const groups = new Map<string, { id?: string; label: string; count: number; age: number }>()
+  // ACF: CP-ocp-113 (CP 2.16): a task held for a session on another service is named by its service, as reported,
+  // with no ID to title or open.
+  const remote = new Map(
+    (view?.peerTasks ?? []).filter((task) => task.direction === "held").map((task) => [task.id, task.label]),
+  )
   for (const task of tasks) {
     const identity = task.other?.identity
+    const peer = task.other === undefined && task.sender === undefined ? remote.get(task.id) : undefined
     // The agent's ID, never a configured name, as the sender's formatter writes it (row 4, a6fee87a §6.1).
     const label =
+      (peer === undefined ? undefined : `${peer} (as reported)`) ??
       (identity
         ? AcfAgentIdentity.format({ ...identity, agentLabel: undefined }, identity.scope, { compact: true })
         : undefined) ??
       task.sender ??
       "unknown caller"
-    const id = task.other?.sessionID ?? task.sender
+    const id = peer === undefined ? (task.other?.sessionID ?? task.sender) : undefined
     const key = JSON.stringify([id, label])
     const group = groups.get(key)
     groups.set(key, { id, label, count: (group?.count ?? 0) + 1, age: Math.max(group?.age ?? 0, task.age) })

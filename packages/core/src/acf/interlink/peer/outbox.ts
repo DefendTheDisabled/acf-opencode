@@ -593,7 +593,33 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       return marked
     })
 
-    return { peerRow, recorded, writeReport, holderSettle, failureNotices, recordSettlement, byCall, backstop }
+    /**
+     * The duty's size (CP 2.12 item 4; slice 7): peer rows `reportDue` says owe a report, blocked and parked ones
+     * included, marked or not. `peers` counts it; the rollback-completion predicate requires none.
+     */
+    const due = Effect.fnUntraced(function* () {
+      const rows = yield* db
+        .select()
+        .from(Rows)
+        .where(
+          and(
+            sql`${Rows.sender_session} IS NULL`,
+            sql`${Rows.peer_service} IS NOT NULL`,
+            inArray(Rows.kind, ["task", "message"]),
+            or(inArray(Rows.state, ["stopped", "closed", "cancelled"]), eq(Rows.admitted, "undeliverable")),
+          ),
+        )
+        .all()
+        .pipe(Effect.orDie)
+      let owed = 0
+      for (const row of rows) {
+        const read = yield* factsOf(row)
+        if (InterlinkPeerScope.reportDue(read.facts, read.scope, read.recorded)) owed++
+      }
+      return owed
+    })
+
+    return { peerRow, recorded, writeReport, holderSettle, failureNotices, recordSettlement, byCall, backstop, due }
   })
 
 export type Part = Effect.Success<ReturnType<typeof make>>

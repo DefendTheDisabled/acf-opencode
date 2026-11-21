@@ -4,6 +4,7 @@ import { LLMClient } from "@opencode/ai/effect"
 import { AcfDelegation } from "../acf/delegation/plugin.js"
 import { AcfInterlink } from "../acf/interlink/service.js"
 import { AcfInterlinkPlugin } from "../acf/interlink/plugin.js"
+import { InterlinkPeerGuard } from "../acf/interlink/peer/guard.js"
 import { AcfPermission } from "../acf/permission/plugin.js"
 import { AcfSpeed } from "../acf/speed/plugin.js"
 import { ContextOwners } from "../acf/context/owners.js"
@@ -252,6 +253,8 @@ export type InternalPlugin = Plugin<Requirements | Scope.Scope>
 const pre = [
   // ACF (CP-ocp-055): must precede input repair, which drops the obsolete `background` key before later hooks see it.
   AcfDelegation.InputGuard,
+  // ACF: CP-ocp-113 (C29): refuses a `service` or peer reference repair would strip on a home that declares none.
+  InterlinkPeerGuard.InputGuard,
   ToolInputRepairPlugin.Plugin,
   ConfigWorktreePlugin.Plugin,
   ConfigMcpPlugin.Plugin,

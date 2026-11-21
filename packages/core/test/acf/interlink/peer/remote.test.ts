@@ -1,0 +1,309 @@
+// ACF: CP-ocp-113 slice 7 (a) (CP 2.2, 2.15, 8.10 C-1; K 3.1; the lead's decision on revision 8.5). The `interlink`
+// tool's remote schema, fixed per boot by whether the enrolment fact is present; K's input guard before repair on a
+// home that declares none; the executor's refusal by K's state before anything is counted or written; what `service`
+// names (a label through N's `resolve` only, a `srv_` ID, a reference); and new reach to another service through the
+// real tool path. One discriminating pair per condition, with mutants where it is subtle. Synthetic IDs only.
+import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
+import { AcfInterlinkPlugin } from "@opencode/core/acf/interlink/plugin"
+import type { EnrollmentFact, Item } from "@opencode/core/acf/interlink/network/contract"
+import { InterlinkPeerTables } from "@opencode/core/acf/interlink/peer/tables"
+import { Database } from "@opencode/core/database/database"
+import { InterlinkPeerGuard } from "@opencode/core/acf/interlink/peer/guard"
+import { allow, call, configuration, enabled, location, party, text, withDir } from "../harness"
+import { valid, validityDouble } from "./harness"
+import { A, B, CONTEXT, HOST, fact } from "./receive.fixtures"
+import { OTHER, REMOTE, doubles, home, inputOf, linkedUp, nativeRows, outbox, reference } from "./remote.fixtures"
+
+describe("K's input guard reads route-bearing fields only (V5-M1)", () => {
+  test("intent pair: an own `service`, a reference in a routed field; prose and a bare ID are none", () => {
+    const carried = InterlinkPeerGuard.carried
+    expect(carried("interlink", { service: "laptop:daily", sessionID: REMOTE }).type).toBe("intent")
+    expect(carried("interlink", { sessionID: reference(A, REMOTE) }).type).toBe("intent")
+    expect(carried("interlink", JSON.stringify({ cancel: reference(A, REMOTE) })).type).toBe("intent")
+    expect(carried("session_status", { sessionIDs: JSON.stringify([REMOTE, reference(A, REMOTE)]) }).type).toBe(
+      "intent",
+    )
+    expect(carried("session_status", { return: true, task: "msg_x" }).type).toBe("intent")
+    // Confusable: the same reference quoted in a prompt, and a bare session ID, carry nothing.
+    expect(carried("interlink", { sessionID: REMOTE, prompt: `see ${reference(A, REMOTE)}` }).type).toBe("none")
+    expect(carried("session_status", { sessionIDs: [REMOTE], project: reference(A) }).type).toBe("none")
+  })
+  test("malformed explicit selectors are refused, never read as absent", () => {
+    const carried = InterlinkPeerGuard.carried
+    expect(carried("interlink", { service: "" }).type).toBe("malformed")
+    expect(carried("interlink", { service: 7 }).type).toBe("malformed")
+    expect(carried("interlink", { sessionID: "interlink://nothing-here" }).type).toBe("malformed")
+    expect(carried("session_status", { return: "yes" }).type).toBe("malformed")
+    // A string with no remote syntax is left to native normalization (V6-L1).
+    expect(carried("session_status", { sessionIDs: "not json" }).type).toBe("none")
+  })
+})
+
+const present = (value: EnrollmentFact) => home({ fact: value })
+const unavailable: EnrollmentFact = {
+  type: "unavailable",
+  failure: { cause: "vault", observation: "the host store could not be read (fixture)", since: 0 },
+}
+const retired = { type: "retired", own: fact.own, endRecordID: "record-fixture", revokedAt: 0 } as EnrollmentFact
+
+for (const [name, value] of [
+  ["active", fact as EnrollmentFact],
+  ["unavailable", unavailable],
+  ["retired", retired],
+] as const)
+  present(value).live(`K-T-REGISTRY (C-1): a home whose fact is ${name} declares the remote fields`, () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const a = yield* party(yield* location(dir), "principal")
+        expect(yield* inputOf(a)).toBe(AcfInterlinkPlugin.RemoteInput)
+      }),
+    ),
+  )
+
+enabled.live("K-T-REGISTRY (C-1) control: a never-joined home registers today's input object", () =>
+  withDir((dir) =>
+    Effect.gen(function* () {
+      const a = yield* party(yield* location(dir), "principal")
+      expect(yield* inputOf(a)).toBe(AcfInterlinkPlugin.Input)
+    }),
+  ),
+)
+
+enabled.live(
+  "K-T-REGISTRY (C-1): a database-only copy (K's tables, fact absent) answers as never-joined; K-T-PREDECODE: the guard refuses before repair, object and string input",
+  () =>
+    withDir((earlier) =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          // Native's table from an ordinary local message, then K's tables beside it: a database copied from a home
+          // that once joined, under a fact that is absent.
+          const first = yield* location(earlier)
+          const x = yield* party(first, "principal")
+          const y = yield* party(first, "principal")
+          yield* call(x, "interlink", { kind: "message", sessionID: y.session.id, prompt: "make the table" })
+          const db = (yield* Database.Service).db
+          yield* InterlinkPeerTables.baseStep(db)
+          yield* InterlinkPeerTables.peerTables(db)
+          const service = yield* AcfInterlink.Service
+          yield* service.afterRecovery(yield* service.boot)
+          // K found its footprint and runs, links off; the schema follows the fact alone, also for a Location built
+          // after K left `off` (a mutant keyed on K's tables or state registers the remote fields here).
+          expect((yield* service.peerState).readiness).toBe("links-off")
+          const where = yield* location(dir)
+          const a = yield* party(where, "principal")
+          const b = yield* party(where, "principal")
+          expect(yield* inputOf(a)).toBe(AcfInterlinkPlugin.Input)
+          // Repair would strip the undeclared `service` and the message would go to b here: the guard refuses first.
+          const refused = text(
+            yield* call(a, "interlink", {
+              kind: "message",
+              sessionID: b.session.id,
+              service: "laptop:daily",
+              prompt: "x",
+            }),
+          )
+          expect(refused).toContain("This service is not joined to other services")
+          expect(refused).toContain("call again without `service`, naming the session by its own ID")
+          const asString = text(
+            yield* call(
+              a,
+              "interlink",
+              JSON.stringify({
+                kind: "message",
+                sessionID: b.session.id,
+                service: "laptop:daily",
+                prompt: "x",
+              }) as never,
+            ),
+          )
+          expect(asString).toContain("This service is not joined to other services")
+          expect(yield* nativeRows).toBe(1)
+          // Control: without `service` the same call is an ordinary local message.
+          const local = text(yield* call(a, "interlink", { kind: "message", sessionID: b.session.id, prompt: "x" }))
+          expect(local).not.toContain("not joined")
+          expect(yield* nativeRows).toBe(2)
+        }),
+      ),
+    ),
+)
+
+const starting = home({ fact, validity: validityDouble(() => valid).read })
+starting.live(
+  "C-1 executor pair (refused side): links still starting, a call with `service` is refused before `counted`; nothing is written",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const service = yield* AcfInterlink.Service
+        yield* service.boot
+        const a = yield* party(yield* location(dir), "principal")
+        const refused = text(
+          yield* call(a, "interlink", { kind: "task", sessionID: REMOTE, service: A, prompt: "make the table" }),
+        )
+        expect(refused).toContain("This service's links to other services are still starting")
+        expect(refused).toContain("To reach a session on this service, call again without `service`.")
+        expect(yield* outbox).toHaveLength(0)
+        expect(yield* nativeRows).toBe(0)
+      }),
+    ),
+)
+
+present(unavailable).live("C-1 executor: an unavailable fact refuses with N's cause, never as not joined", () =>
+  withDir((dir) =>
+    Effect.gen(function* () {
+      const service = yield* AcfInterlink.Service
+      yield* service.afterRecovery(yield* service.boot)
+      const a = yield* party(yield* location(dir), "principal")
+      const refused = text(yield* call(a, "interlink", { kind: "message", sessionID: REMOTE, service: A, prompt: "x" }))
+      expect(refused).toContain("are off since")
+      expect(refused).toContain("the host store could not be read (fixture)")
+      expect(refused).not.toContain("not joined")
+    }),
+  ),
+)
+
+home({ fact: retired, validity: validityDouble(() => valid).read }).live(
+  "C-1 executor: a retired home refuses with its retirement",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const service = yield* AcfInterlink.Service
+        yield* service.afterRecovery(yield* service.boot)
+        expect((yield* service.peerState).readiness).toBe("retired")
+        const a = yield* party(yield* location(dir), "principal")
+        const refused = text(
+          yield* call(a, "interlink", { kind: "message", sessionID: REMOTE, service: A, prompt: "x" }),
+        )
+        expect(refused).toContain("This service has left its links to other services (retired at")
+      }),
+    ),
+)
+
+const linked = doubles({ "workstation:daily": [A], twin: [A, OTHER] })
+home(linked.network).live(
+  "C-1 executor pair (linked side) and new reach: a task to a session on another service is looked up once, authorized, written and attempted inline",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        expect(yield* linkedUp).toBe("linked")
+        const a = yield* party(yield* location(dir), "principal")
+        const sent = text(
+          yield* call(a, "interlink", { kind: "task", sessionID: REMOTE, service: A, prompt: "make the table" }),
+        )
+        expect(sent).toContain("Not delivered yet")
+        const rows = yield* outbox
+        expect(rows).toHaveLength(1)
+        expect(rows[0]).toMatchObject({
+          kind: "task",
+          peer_service: A,
+          peer_session: REMOTE,
+          peer_host: HOST,
+          context: CONTEXT,
+          resources: ["principal"],
+        })
+        expect(linked.log.delivered).toHaveLength(1)
+        expect(linked.log.delivered[0]!.kind).toBe("task")
+        // A second send to the same session uses A's cache: no second lookup; `srv_` and references bypass resolve.
+        yield* call(a, "interlink", { kind: "message", sessionID: reference(A, REMOTE), prompt: "and then" })
+        expect(linked.log.lookups).toBe(1)
+        expect(linked.log.resolved).toEqual([])
+        expect(yield* outbox).toHaveLength(2)
+        expect(yield* nativeRows).toBe(0)
+      }),
+    ),
+)
+
+const denied = doubles({}, "guarded")
+home(denied.network).live(
+  "new reach pair (denied side): the sender's rule over the descriptor B named refuses; nothing is written or sent",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        yield* linkedUp
+        const where = yield* location(dir, {
+          ...configuration,
+          agents: {
+            ...configuration.agents,
+            principal: {
+              ...configuration.agents.principal,
+              permissions: [...allow, { action: "interlink", resource: "guarded", effect: "deny" }],
+            },
+          },
+        })
+        const a = yield* party(where, "principal")
+        const refused = text(yield* call(a, "interlink", { kind: "task", sessionID: REMOTE, service: A, prompt: "x" }))
+        expect(refused).toBe(`Permission denied: you may not contact ${REMOTE} on ${reference(A, REMOTE)}.`)
+        expect(yield* outbox).toHaveLength(0)
+        expect(denied.log.delivered).toHaveLength(0)
+      }),
+    ),
+)
+
+const resolving = doubles({ "workstation:daily": [A], twin: [A, OTHER] })
+home(resolving.network).live(
+  "revision 8.5 (the lead's tests): zero and several matches refuse and never guess; N's normalization decides; the result names what the label resolved to",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        yield* linkedUp
+        const a = yield* party(yield* location(dir), "principal")
+        const none = text(yield* call(a, "interlink", { sessionID: REMOTE, service: "nobody:here", prompt: "x" }))
+        expect(none).toContain('No service named "nobody:here" is known here')
+        expect(none).toContain('mode "peers"')
+        const two = text(yield* call(a, "interlink", { sessionID: REMOTE, service: "twin", prompt: "x" }))
+        expect(two).toContain('"twin" names 2 services here')
+        expect(two).toContain(reference(A))
+        expect(two).toContain(reference(OTHER))
+        expect(yield* outbox).toHaveLength(0)
+        // Confusable: matches only after N's own normalization; K passes the label as given.
+        const sent = text(
+          yield* call(a, "interlink", { sessionID: REMOTE, service: " Workstation:Daily ", prompt: "x" }),
+        )
+        expect(resolving.log.resolved).toContain(" Workstation:Daily ")
+        expect(sent).toContain(`Workstation:Daily is ${reference(A, REMOTE)}.`)
+        const rows = yield* outbox
+        expect(rows).toHaveLength(1)
+        expect(rows[0]!.peer_service).toBe(A)
+      }),
+    ),
+)
+
+const routed = doubles()
+home(routed.network).live(
+  "a start on another service, this service named as `service`, and a task-routed send with `service`",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        yield* linkedUp
+        const where = yield* location(dir)
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        // A start names B's project and agent; it counts per turn only and has no session there yet.
+        yield* call(a, "interlink", {
+          kind: "task",
+          target_project: "fixture",
+          agent: "principal",
+          service: A,
+          prompt: "start there",
+        })
+        const [start] = yield* outbox
+        expect(start).toMatchObject({ kind: "start", peer_service: A, peer_session: null, resources: ["principal"] })
+        const item = routed.log.delivered[0] as Extract<Item, { kind: "start" }>
+        expect(item.payload.targetProject).toEqual({ kind: "name", value: "fixture" })
+        // This service, however it is named, is the local path.
+        const local = text(
+          yield* call(a, "interlink", { kind: "message", sessionID: b.session.id, service: B, prompt: "here" }),
+        )
+        expect(local).not.toContain("another service")
+        expect(yield* nativeRows).toBe(1)
+        expect(yield* outbox).toHaveLength(1)
+        // A message citing a task goes to its task's other party: `service` is refused, never used to route it.
+        const cited = text(
+          yield* call(a, "interlink", { kind: "message", task: start!.id, service: A, prompt: "about it" }),
+        )
+        expect(cited).toContain("leave out `service`")
+        expect(yield* outbox).toHaveLength(1)
+      }),
+    ),
+)

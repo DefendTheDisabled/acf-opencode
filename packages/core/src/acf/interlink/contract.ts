@@ -35,11 +35,12 @@ import type {
   QueryRequest,
   ReceiverObservation,
   ServiceID,
+  SessionDescriptor,
   TransportObservation,
   ValidatedSnapshot,
 } from "./network/contract.js"
 import type { LabelSnapshot } from "./network/format.js"
-import type { Readiness } from "./peer/scope.js"
+import type { LinkState, Readiness } from "./peer/scope.js"
 
 export type ID = SessionMessage.ID
 export type SessionID = SessionSchema.ID
@@ -177,6 +178,12 @@ export interface NetworkInput {
    */
   readonly labels?: (hostID: HostID, serviceID: ServiceID, contextID: ContextID) => LabelSnapshot
   /**
+   * N's `resolve(label, context?)` (N 16.2 revision 8.5, local, never on the wire; the lead's decision): the
+   * services N's verified label view knows by that label, with no async wait. K never guesses among several, and
+   * never resolves a label any other way. Absent, a label is refused and only a reference or `srv_` ID reaches a peer.
+   */
+  readonly resolve?: (label: string, context?: ContextID) => readonly ServiceID[]
+  /**
    * N's `deliver(context, target, frozen, binding, claim)` (N 16.2.2): one attempt of one claimed item, answered by its
    * per-item observation. Absent, nothing is claimed and owed items wait (slice 5). A claim with no observation by
    * `attemptDeadline` plus K's margin resolves `unknown` (K 2.5).
@@ -263,6 +270,44 @@ export interface RemoteParty {
   readonly label: string
 }
 
+/**
+ * ACF: CP-ocp-113 (K 3.1 step 2; the lead's decision on revision 8.5): another service a call addresses, by the
+ * ServiceID it resolved to; from here on the ServiceID is its identity, whatever its label later becomes.
+ */
+export interface RemoteTarget {
+  readonly service: ServiceID
+  readonly host: HostID
+  readonly context: ContextID
+  /** The session there; a start names none. */
+  readonly session?: SessionID
+  /** The canonical reference of what was resolved (N's `formatReference`). */
+  readonly reference: string
+  /** The label the call named, when it named one. */
+  readonly label?: string
+}
+
+/** Where a call carrying `service` or a peer reference leads: this service (with the bare session, if any), or a peer. */
+export type RemoteAddress =
+  | { readonly type: "local"; readonly sessionID?: SessionID }
+  | ({ readonly type: "remote" } & RemoteTarget)
+
+/** ACF: CP-ocp-113 (K 3.1): one new reach to another service, after the sender's rule and counts passed. */
+export interface RemoteReach {
+  readonly kind: "task" | "message" | "start"
+  readonly target: RemoteTarget
+  readonly prompt: string
+  readonly delivery?: "queue" | "steer"
+  /** A start's project, agent and selection, as the caller named them. */
+  readonly start?: {
+    readonly project: string
+    readonly agent: string
+    readonly profile?: string
+    readonly model?: string
+  }
+  /** What the sender's `interlink` rule authorized. */
+  readonly resources: readonly string[]
+}
+
 /** ACF: CP-ocp-113 (K 4.2 item 1): an outbox item's tool result. */
 export interface RemoteSent {
   readonly id: ID
@@ -346,6 +391,9 @@ export interface View {
   readonly held: Counted
   readonly sent: Counted
 }
+
+/** ACF: CP-ocp-113 (CP 2.16): an open task with another service, beside `TaskView`; the window adds its age. */
+export type PeerTaskView = Omit<AcfInterlinkView.PeerTask, "age">
 
 /** A target's identity read in its own loaded Location, after its plugins have activated (§2.3 send step 1.3–1.4). */
 export interface Identified {
@@ -638,6 +686,44 @@ export interface Interface {
     task: ID,
     reason: string | undefined,
   ) => Effect.Effect<string | undefined, Refused>
+  // ACF: CP-ocp-113 (CP 2.15 and 8.10, C-1; K 3.1; slice 7): new reach, and the remote schema.
+  /**
+   * C-1: the tools declare their remote fields for the whole boot when this boot's enrolment fact is present
+   * (`active`, `retired` or `unavailable`), never on `active` alone and never on K's tables; `absent` keeps today's.
+   */
+  readonly remoteSchema: boolean
+  /** Why a call carrying remote intent cannot go now; undefined only while K is `linked`. Reads memory only. */
+  readonly remoteState: Effect.Effect<LinkState | undefined>
+  /** Where a call's `service` and peer reference lead: a label through N's `resolve`, a `srv_` ID or a reference. */
+  readonly remoteAddress: (input: {
+    readonly service?: string
+    readonly sessionID?: string
+  }) => Effect.Effect<RemoteAddress, Refused>
+  /** The target session's descriptor, for the sender's rule: the peer-session cache, else `query lookup`. */
+  readonly remoteLookup: (target: RemoteTarget) => Effect.Effect<SessionDescriptor, Refused>
+  /** One new reach written to the outbox, its first attempt inline. */
+  readonly remoteReach: (sender: SenderRef, request: RemoteReach) => Effect.Effect<RemoteSent, Refused>
+  // ACF: CP-ocp-113 (CP 2.11, 2.16; K 8.1; slice 7 (b)): `session_status`'s remote lines (`peer/status.ts`).
+  /** A held peer task's other party, shown and never linked; undefined for a native task. */
+  readonly remoteHeldFrom: (id: ID) => Effect.Effect<string | undefined>
+  /** The own view's remote part: tasks sent to other services, the links line, revision 8.4's summary. */
+  readonly remoteOwn: (sessionID: SessionID) => Effect.Effect<readonly string[]>
+  /** `mode: "session"` for a session on another service, through `query`; never loads a project there. */
+  readonly remoteSession: (target: RemoteTarget) => Effect.Effect<readonly string[]>
+  /** `mode: "active"` with another service, through `query list`. */
+  readonly remoteActive: (target: RemoteTarget) => Effect.Effect<readonly string[]>
+  /** `mode: "task"` on an outbox task (C15), before native's fallback; undefined for any other ID. */
+  readonly remoteTask: (
+    sessionID: SessionID,
+    id: string,
+    withReturn: boolean,
+  ) => Effect.Effect<{ readonly lines: readonly string[]; readonly returnID?: ID } | undefined>
+  /** `report`'s remote part, counted apart from local tasks. */
+  readonly remoteReport: Effect.Effect<readonly string[]>
+  /** `peers`: the home's inventory and, after a retirement, the one rollback-completion predicate. */
+  readonly remotePeers: Effect.Effect<readonly string[]>
+  /** ACF: CP-ocp-113 (CP 2.16): a session's open tasks with other services, for the window's `peerTasks`. */
+  readonly remoteView: (sessionID: SessionID) => Effect.Effect<readonly PeerTaskView[]>
 }
 
 /** A Stop's closure, in its two parts (§2.8 item 4). */

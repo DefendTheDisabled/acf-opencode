@@ -2,20 +2,36 @@ export * as InterlinkPeerTool from "./tool.js"
 
 import { and, eq } from "drizzle-orm"
 import { Effect } from "effect"
+import path from "path"
+import { Model } from "../../../model.js"
 import { InterlinkSql } from "../tables.js"
 import { InterlinkText } from "../text.js"
-import { Refused, type ID, type RemoteParty, type RemoteSent, type SenderRef, type SessionID } from "../contract.js"
+import {
+  Refused,
+  type ID,
+  type RemoteAddress,
+  type RemoteParty,
+  type RemoteReach,
+  type RemoteSent,
+  type RemoteTarget,
+  type SenderRef,
+  type SessionID,
+} from "../contract.js"
 import type {
   CancelResult,
   ContextID,
   FinalDecision,
   HostID,
+  ProjectSelector,
+  QueryObservation,
   ServiceID,
   TransportObservation,
 } from "../network/contract.js"
+import { InterlinkNetworkFormat } from "../network/format.js"
 import type { InterlinkBase } from "../base.js"
 import type { InterlinkSend } from "../send.js"
 import type { InterlinkPeerDispatch } from "./dispatch.js"
+import type { InterlinkPeerItems } from "./items.js"
 import { InterlinkPeerScope } from "./scope.js"
 import { InterlinkPeerTables } from "./tables.js"
 
@@ -33,6 +49,16 @@ type OutRow = InterlinkPeerDispatch.OutRow
 
 /** Final decisions that refused the item with no effect: the call refunds its pair slot (K 7.2, R-M8). */
 const EFFECT_FREE = new Set(["refused", "tombstone", "closed-before-input"])
+const REFERENCE = "interlink://"
+/** K's margin past N's attempt deadline before a call to N counts as unanswered (K 2.5). */
+const MARGIN = 2_000
+const parseModel = (value: string) => {
+  try {
+    return Model.Ref.parse(value)
+  } catch {
+    return undefined
+  }
+}
 
 export const make = (base: InterlinkBase.Part, sendPart: InterlinkSend.Part, dispatch: InterlinkPeerDispatch.Part) =>
   Effect.gen(function* () {
@@ -256,7 +282,194 @@ export const make = (base: InterlinkBase.Part, sendPart: InterlinkSend.Part, dis
       }
     })
 
-    return { byCall, party, cite, attempt, cancel }
+    /**
+     * Where a call carrying `service` or a peer reference leads (K 3.1 step 2; the lead's decision on revision 8.5): a
+     * label resolves through N's `resolve` only, and zero or several matches refuse; a `srv_` ID and a reference
+     * bypass it. From here on the ServiceID is the identity. This service, however named, is the local path.
+     */
+    const address = Effect.fnUntraced(function* (input: { readonly service?: string; readonly sessionID?: string }) {
+      const self = InterlinkPeerScope.own(peer)
+      if (self === undefined)
+        return yield* new Refused({
+          message: InterlinkText.peer.unready(InterlinkPeerScope.linkState(peer) ?? { type: "not-joined" }, false),
+        })
+      const words = InterlinkText.peer.address
+      const fromSession = input.sessionID?.startsWith(REFERENCE)
+        ? InterlinkNetworkFormat.parseReference(input.sessionID)
+        : undefined
+      if (fromSession !== undefined && fromSession.kind !== "session")
+        return yield* new Refused({ message: words.notSession(input.sessionID!) })
+      let service = fromSession?.serviceID
+      let context = fromSession?.contextID
+      let session = fromSession?.kind === "session" ? fromSession.sessionID : undefined
+      let label: string | undefined
+      if (input.service !== undefined) {
+        const named = input.service.trim()
+        let resolved: ServiceID
+        if (named.startsWith(REFERENCE)) {
+          const reference = InterlinkNetworkFormat.parseReference(named)
+          if (reference.kind === "host") return yield* new Refused({ message: words.notService(named) })
+          resolved = reference.serviceID
+          context ??= reference.contextID
+          if (reference.kind === "session") session ??= reference.sessionID
+        } else if (InterlinkNetworkFormat.isServiceID(named)) resolved = named
+        else {
+          // N defines a label's normalization: K passes the label exactly as given and shows it trimmed.
+          label = named
+          if (peer.resolve === undefined) return yield* new Refused({ message: words.unresolvable(named) })
+          const found = [...new Set(peer.resolve(input.service, context))]
+          if (found.length === 0) return yield* new Refused({ message: words.noService(named) })
+          if (found.length > 1)
+            return yield* new Refused({
+              message: words.manyServices(
+                named,
+                found.map((id) =>
+                  InterlinkNetworkFormat.formatReference({
+                    kind: "service",
+                    serviceID: id,
+                    contextID: context ?? self.context,
+                  }),
+                ),
+              ),
+            })
+          resolved = found[0]
+        }
+        if (service !== undefined && service !== resolved) return yield* new Refused({ message: words.conflict })
+        service = resolved
+      }
+      const bare = fromSession === undefined ? input.sessionID : session
+      if (service === undefined || service === self.serviceID)
+        return {
+          type: "local",
+          ...(bare === undefined ? {} : { sessionID: bare as SessionID }),
+        } satisfies RemoteAddress as RemoteAddress
+      context ??= self.context
+      // 1a: one context, this host's own (K 3.1 step 2; CP 2.2 step 1).
+      if (context !== self.context || !context.startsWith("host:"))
+        return yield* new Refused({ message: words.otherContext(context) })
+      if (bare !== undefined && !InterlinkNetworkFormat.isSessionID(bare))
+        return yield* new Refused({ message: words.notSession(bare) })
+      const target = bare as SessionID | undefined
+      const reference = InterlinkNetworkFormat.formatReference(
+        target === undefined
+          ? { kind: "service", serviceID: service, contextID: context }
+          : { kind: "session", serviceID: service, sessionID: target, contextID: context },
+      )
+      return {
+        type: "remote",
+        service,
+        host: context.slice(5) as HostID,
+        context,
+        ...(target === undefined ? {} : { session: target }),
+        reference,
+        ...(label === undefined ? {} : { label }),
+      } satisfies RemoteAddress as RemoteAddress
+    })
+
+    /**
+     * The target session's descriptor for the sender's rule (K 3.1 step 4): A's peer-session cache, else one `query
+     * lookup` within N's attempt deadline. With neither, the send is refused at A: queueing is offered only for targets
+     * A can authorize.
+     */
+    const lookup = Effect.fnUntraced(function* (target: RemoteTarget) {
+      const sessionID = target.session!
+      const key = InterlinkPeerScope.remoteParty(target.service, sessionID)
+      const cached = peer.sessions.get(key)
+      if (cached !== undefined) return cached
+      const peerLabel =
+        target.label ?? label({ peer_host: target.host, peer_service: target.service, context: target.context })
+      const words = InterlinkText.peer.lookup
+      const ask = peer.query
+      const observed =
+        ask === undefined
+          ? undefined
+          : yield* InterlinkPeerScope.bounded(
+              ask(target.context, target.service, { kind: "lookup", sessionID }).pipe(
+                Effect.map((value): QueryObservation | undefined => value),
+              ),
+              peer.attemptDeadline + MARGIN,
+              undefined,
+              undefined,
+            )
+      if (observed?.type === "answer" && observed.answer.kind === "lookup") {
+        const found = observed.answer.session
+        if (found === null) return yield* new Refused({ message: words.noSession(sessionID, peerLabel) })
+        peer.sessions.set(key, found)
+        return found
+      }
+      if (observed?.type === "refused" && observed.decidedBy.component === "interlink")
+        return yield* new Refused({ message: words.refused(peerLabel, observed.reason, observed.revisit) })
+      // K-T-OBSERVATION-TEXT: K's words from the type; another component's text is not shown here.
+      return yield* new Refused({ message: words.unanswered(peerLabel, InterlinkText.peer.observed(observed)) })
+    })
+
+    /** A start's project as the caller named it: a path, a project ID, else a name (B matches only the kind named). */
+    const project = (value: string): ProjectSelector =>
+      path.isAbsolute(value) || /[\\/]/.test(value)
+        ? { kind: "directory", value }
+        : /^[0-9a-f]{40}$/.test(value) || value === "global"
+          ? { kind: "id", value }
+          : { kind: "name", value }
+
+    /** One new reach (K 3.1 steps 7-8), after the sender's rule and counts passed: the outbox write, its attempt. */
+    const reach = Effect.fnUntraced(function* (sender: SenderRef, request: RemoteReach) {
+      const port = peer.items
+      if (port === undefined) return yield* new Refused({ message: InterlinkText.peer.reach("no-port") })
+      let body: InterlinkPeerItems.Body
+      if (request.kind === "task")
+        body = { kind: "task", payload: { text: request.prompt, delivery: request.delivery ?? "queue" } }
+      else if (request.kind === "message")
+        body = {
+          kind: "message",
+          payload: { type: "plain", text: request.prompt, delivery: request.delivery ?? "steer" },
+        }
+      else {
+        const start = request.start!
+        const model = start.model === undefined ? undefined : parseModel(start.model)
+        if (start.model !== undefined && model === undefined)
+          return yield* new Refused({ message: InterlinkText.refusal.unavailableModel(start.model) })
+        body = {
+          kind: "start",
+          payload: {
+            targetProject: project(start.project),
+            agentID: start.agent,
+            ...(start.profile === undefined ? {} : { modelProfile: start.profile }),
+            ...(model === undefined
+              ? {}
+              : {
+                  model: {
+                    providerID: model.providerID,
+                    modelID: model.id,
+                    ...(model.variant === undefined ? {} : { variant: model.variant }),
+                  },
+                }),
+            text: request.prompt,
+          },
+        }
+      }
+      const target = request.target
+      const enqueued = yield* dispatch.enqueue({
+        kind: request.kind,
+        caller: sender.sessionID,
+        call: { message: sender.messageID, call: sender.callID },
+        service: target.service,
+        host: target.host,
+        context: target.context,
+        ...(target.session === undefined ? {} : { session: target.session }),
+        body,
+        attestation: yield* port.attest(sender.sessionID),
+        identity: sender.identity,
+        resources: request.resources,
+      })
+      if (enqueued.type === "refused")
+        return yield* new Refused({
+          message: InterlinkText.peer.reach(enqueued.why, InterlinkPeerScope.linkState(peer)),
+        })
+      if (enqueued.type === "existing") return describe(enqueued.row, undefined, true)
+      return yield* firstAttempt(enqueued.row)
+    })
+
+    return { byCall, party, cite, attempt, cancel, address, lookup, reach }
   })
 
 export type Part = Effect.Success<ReturnType<typeof make>>

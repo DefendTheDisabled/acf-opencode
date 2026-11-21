@@ -25,6 +25,8 @@ import { InterlinkConfig } from "./config.js"
 import { InterlinkIdentity } from "./identity.js"
 import type { InterlinkLimits } from "./limits.js"
 import { InterlinkMarker } from "./marker.js"
+import { InterlinkPeerGuard } from "./peer/guard.js"
+import { InterlinkPeerScope } from "./peer/scope.js"
 import { InterlinkReads } from "./reads.js"
 import { AcfInterlink } from "./service.js"
 import { InterlinkStatus } from "./status.js"
@@ -64,6 +66,26 @@ export const StatusInput = Schema.Struct({
   task: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.status.field.task }),
 })
 export type StatusInput = typeof StatusInput.Type
+
+/**
+ * ACF: CP-ocp-113 (CP 2.15 and 8.10, C-1): the inputs on a home whose enrolment fact is present, declared for the
+ * whole boot so repair keeps `service` and the executor decides by K's state. A never-joined home registers the
+ * objects above, unchanged.
+ */
+export const RemoteInput = Schema.Struct({
+  ...Input.fields,
+  service: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.service }),
+})
+export type RemoteInput = typeof RemoteInput.Type
+export const RemoteStatusInput = Schema.Struct({
+  ...StatusInput.fields,
+  mode: Schema.optionalKey(Schema.Literals(["session", "active", "task", "report", "peers"])).annotate({
+    description: InterlinkText.status.remote.mode,
+  }),
+  service: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.status.remote.service }),
+  return: Schema.optionalKey(Schema.Boolean).annotate({ description: InterlinkText.status.remote.return }),
+})
+export type RemoteStatusInput = typeof RemoteStatusInput.Type
 
 /** CP-ocp-111 §2.2: a message to the caller's own parent; no kind, recipient, task, cancel or delivery can be given. */
 export const ParentInput = Schema.Struct({
@@ -417,6 +439,96 @@ export const Plugin = {
     })
 
     /**
+     * ACF: CP-ocp-113 (K 3.1; CP 2.2): new reach to another service. A task or message to a session there is authorized
+     * over the descriptor B's lookup named (the cache, else `query lookup`); a start over the agent and alias the caller
+     * names, which B checks against what it would assert. Then the counts through native `counted` with the remote
+     * pair key (a start counts per turn only), and the outbox write with its first attempt inline. A label-addressed
+     * call's result names what the label resolved to.
+     */
+    const reachRemote = Effect.fnUntraced(function* (
+      input: RemoteInput,
+      kind: "task" | "message",
+      prompt: string,
+      context: Tool.Context,
+      sender: AcfInterlink.SenderRef,
+      target: AcfInterlink.RemoteTarget,
+    ) {
+      const shown = target.label ?? target.reference
+      const addressed =
+        target.label === undefined ? undefined : InterlinkText.peer.address.addressed(target.label, target.reference)
+      if (kind === "task" && input.target_project !== undefined) {
+        if (input.sessionID !== undefined) return yield* fail(InterlinkText.refusal.target)
+        if (input.agent === undefined) return yield* fail(InterlinkText.refusal.noAgent)
+        const resources = InterlinkIdentity.resources(
+          input.agent,
+          input.model_profile === undefined ? { state: "none" } : { state: "known", alias: input.model_profile },
+        )
+        yield* authorizeOver(context, resources, {
+          kind: "task",
+          target: `${input.agent} in ${input.target_project} on ${shown} (new session)`,
+        })
+        const sent = yield* service
+          .counted(
+            { sender: context.sessionID, first: InterlinkText.firstLine(prompt), ...(yield* limitsOf(context)) },
+            () => Effect.void,
+            () =>
+              service.remoteReach(sender, {
+                kind: "start",
+                target,
+                prompt,
+                start: {
+                  project: input.target_project!,
+                  agent: input.agent!,
+                  ...(input.model_profile === undefined ? {} : { profile: input.model_profile }),
+                  ...(input.model === undefined ? {} : { model: input.model }),
+                },
+                resources,
+              }),
+            // Its pair is bound once B names the session, by the merge (K 7.2): a repeat here.
+            (value) => ({ id: value.id, kind: "task", recipient: context.sessionID, state: "pending", repeated: true }),
+          )
+          .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        return remoteResult(sent, context.sessionID, addressed)
+      }
+      if (target.session === undefined) return yield* fail(InterlinkText.refusal.target)
+      const descriptor = yield* service.remoteLookup(target).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      if (descriptor.agentID === null) return yield* fail(InterlinkText.peer.lookup.noAgent(target.session, shown))
+      const resources = InterlinkIdentity.resources(
+        descriptor.agentID,
+        descriptor.profileAlias === null ? { state: "none" } : { state: "known", alias: descriptor.profileAlias },
+      )
+      // As native's first check: the bare agent without asking, then the whole set, which may ask.
+      if (!(yield* contactable(context, [resources[0]!])))
+        return yield* fail(InterlinkText.refusal.denied(`${target.session} on ${shown}`))
+      yield* authorizeOver(context, resources, {
+        kind,
+        target: `${descriptor.agentID}${descriptor.profileAlias === null ? "" : `#${descriptor.profileAlias}`}:${target.session} on ${shown}`,
+      })
+      const recipient = InterlinkPeerScope.remoteParty(target.service, target.session) as SessionSchema.ID
+      const sent = yield* service
+        .counted(
+          {
+            sender: context.sessionID,
+            recipient,
+            first: InterlinkText.firstLine(prompt),
+            ...(yield* limitsOf(context)),
+          },
+          resetAsk(context, resources),
+          () =>
+            service.remoteReach(sender, {
+              kind,
+              target,
+              prompt,
+              ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
+              resources,
+            }),
+          (value) => ({ id: value.id, kind, recipient, state: "pending", repeated: value.repeated }),
+        )
+        .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      return remoteResult(sent, context.sessionID, addressed)
+    })
+
+    /**
      * A send's result. It says when the send woke an idle recipient (2.5), or when the recipient is running but
      * waiting to retry its provider (ISC 517): one indexed read, only for a running recipient the send did not wake.
      */
@@ -588,7 +700,8 @@ export const Plugin = {
       return yield* accepted(receipt, context.sessionID, `${read.agent.id} (new session ${receipt.recipient})`)
     })
 
-    const execute = Effect.fnUntraced(function* (input: Input, context: Tool.Context) {
+    const execute = Effect.fnUntraced(function* (given: RemoteInput, context: Tool.Context) {
+      let input = given
       const ref = { sessionID: context.sessionID, messageID: context.messageID, callID: context.id }
       // L-076: a re-executed tool call finds the row its first execution wrote, and finishes that admission.
       const earlier = yield* service.byCall(ref)
@@ -606,6 +719,15 @@ export const Plugin = {
       // P-1: frozen now, before any ask or wait.
       const identity = yield* service.sender(context).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       const sender = { ...ref, identity }
+      // ACF: CP-ocp-113 (CP 2.15, 8.10 C-1): a call carrying `service` or a peer reference goes only while K is
+      // `linked`; otherwise it is refused with K's state before anything is counted or written.
+      const carried = service.remoteSchema ? InterlinkPeerGuard.carried(InterlinkText.name, input) : undefined
+      if (carried?.type === "malformed") return yield* fail(carried.message)
+      if (carried?.type === "intent") {
+        const state = yield* service.remoteState
+        if (state !== undefined) return yield* fail(InterlinkText.peer.unready(state, false))
+        if (input.cancel !== undefined) return yield* fail(InterlinkText.peer.address.cancelRemote)
+      }
 
       if (input.cancel !== undefined) {
         const extra = (["kind", "sessionID", "task", "delivery", "description", ...creation] as const).filter(
@@ -651,6 +773,21 @@ export const Plugin = {
       // reads it where it becomes counted, below).
       if (kind !== "return") yield* senderOn(caller)
 
+      if (carried?.type === "intent") {
+        // A return, or a message citing a task, is routed by its task (K 3.1 step 2): never by `service`.
+        if (kind === "return" || input.task !== undefined) return yield* fail(InterlinkText.peer.address.taskRouted)
+        const address = yield* service
+          .remoteAddress({
+            ...(input.service === undefined ? {} : { service: input.service }),
+            ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
+          })
+          .pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+        if (address.type === "remote") return yield* reachRemote(input, kind, prompt, context, sender, address)
+        // This service, however it was named: the local path, with the bare session.
+        const { service: _named, ...local } = input
+        input = { ...local, ...(address.sessionID === undefined ? {} : { sessionID: address.sessionID }) }
+      }
+
       if (kind === "return") {
         if (input.task === undefined) return yield* fail(InterlinkText.refusal.returnTask)
         const task = yield* service.row(input.task as AcfInterlink.ID)
@@ -664,7 +801,7 @@ export const Plugin = {
           .answer({
             sender,
             task: task.id,
-            prompt: input.prompt,
+            prompt,
             description: input.description,
             delivery: input.delivery,
           })
@@ -933,8 +1070,8 @@ export const Plugin = {
       return yield* accepted(receipt, context.sessionID, label, extra)
     })
 
-    const status = Effect.fnUntraced(function* (input: StatusInput, context: Tool.Context) {
-      const text = yield* InterlinkStatus.render(service, input, {
+    const status = Effect.fnUntraced(function* (input: RemoteStatusInput, context: Tool.Context) {
+      const caller: InterlinkStatus.Caller = {
         sessionID: context.sessionID,
         // The bare agent for a cold target; the full set, `#alias` included, once its profile is read (§2.7, A1-01).
         // A session whose agent is not known is not visible: there is nothing to judge it on.
@@ -947,8 +1084,62 @@ export const Plugin = {
                   ? [InterlinkIdentity.resource(agent)]
                   : InterlinkIdentity.resources(agent, profile),
               ),
-      })
-      return { output: text, content: text, metadata: { title: "session_status" } }
+      }
+      const done = (text: string) => ({ output: text, content: text, metadata: { title: "session_status" } })
+      // ACF: CP-ocp-113 (CP 2.11, 8.10 C-1): `service`, `return` and peer references read another service only
+      // while K is `linked`; qualification is explicit, never a local-twin lookup.
+      if (service.remoteSchema) {
+        const carried = InterlinkPeerGuard.carried(InterlinkText.statusName, input)
+        if (carried.type === "malformed") return yield* fail(carried.message)
+        if (input.return !== undefined && input.mode !== "task")
+          return yield* fail(InterlinkText.peer.address.returnOutsideTask)
+        if (carried.type === "intent") {
+          const state = yield* service.remoteState
+          if (state !== undefined) return yield* fail(InterlinkText.peer.unready(state, true))
+          return done((yield* remoteStatus(input, caller)).join("\n").trimEnd())
+        }
+      }
+      return done(yield* InterlinkStatus.render(service, input, caller))
+    })
+
+    /** ACF: CP-ocp-113 (CP 2.11): a status call carrying remote intent, routed by what it names, while `linked`. */
+    const remoteStatus = Effect.fnUntraced(function* (input: RemoteStatusInput, caller: InterlinkStatus.Caller) {
+      const address = (value: { readonly service?: string; readonly sessionID?: string }) =>
+        service.remoteAddress(value).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
+      const native = (rest: StatusInput) => InterlinkStatus.render(service, rest, caller)
+      if (input.mode === "session") {
+        const ids = input.sessionIDs ?? []
+        if (ids.length === 0) return ['"session" needs sessionIDs.']
+        const blocks: string[] = []
+        for (const id of ids) {
+          const found = yield* address({
+            ...(input.service === undefined ? {} : { service: input.service }),
+            sessionID: id,
+          })
+          blocks.push(
+            ...(found.type === "remote"
+              ? yield* service.remoteSession(found)
+              : [yield* native({ mode: "session", sessionIDs: [found.sessionID ?? id] })]),
+            "",
+          )
+        }
+        return blocks
+      }
+      if (input.mode === "active") {
+        const found = yield* address({ service: input.service! })
+        if (found.type === "remote") return yield* service.remoteActive(found)
+        const { service: _named, return: _return, ...rest } = input
+        return [yield* native({ ...rest, mode: "active" })]
+      }
+      if (input.mode === "task") {
+        if (input.task === undefined) return ['"task" needs a task ID.']
+        if (input.service !== undefined || input.task.startsWith("interlink://"))
+          return yield* fail(InterlinkText.peer.address.taskByID)
+        const remote = yield* service.remoteTask(caller.sessionID, input.task, input.return === true)
+        if (remote === undefined) return [InterlinkText.peer.address.noRemoteTask(input.task)]
+        return [...remote.lines]
+      }
+      return yield* fail(InterlinkText.peer.address.serviceMode)
     })
 
     yield* ctx.tool.transform((editor) => {
@@ -956,16 +1147,20 @@ export const Plugin = {
       editor.add({
         name: InterlinkText.name,
         options: { permission: InterlinkText.action, codemode: false },
-        description: InterlinkText.description,
-        input: Input,
+        // ACF: CP-ocp-113 (C-1): the remote fields and paragraph for the whole boot where the enrolment fact is present.
+        description: service.remoteSchema ? InterlinkText.withCatalog([], true) : InterlinkText.description,
+        input: service.remoteSchema ? RemoteInput : Input,
         output: Schema.String,
-        execute: (input: Input, context: Tool.Context) => execute(input, context),
+        execute: (input: RemoteInput, context: Tool.Context) => execute(input, context),
       })
       editor.add({
         name: InterlinkText.statusName,
         options: { permission: InterlinkText.action, codemode: false },
-        description: InterlinkText.status.description,
-        input: StatusInput,
+        // ACF: CP-ocp-113 (C-1): `service`, `return` and `peers` for the whole boot where the enrolment fact is present.
+        description: service.remoteSchema
+          ? [InterlinkText.status.description, InterlinkText.status.remote.peers].join("\n")
+          : InterlinkText.status.description,
+        input: service.remoteSchema ? RemoteStatusInput : StatusInput,
         output: Schema.String,
         execute: status,
       })
@@ -1021,6 +1216,7 @@ export const Plugin = {
             description: agent.description,
             profiles: agent.modelProfiles?.map((profile) => profile.alias) ?? [],
           })),
+          service.remoteSchema,
         )
       })
     yield* ctx.session.hook("context", hook)
