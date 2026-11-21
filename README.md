@@ -347,8 +347,8 @@ premise. ACF's plugins have their own repositories:
 
 - ICM, Intelligent Context Management, with which agents manage their own context; it supersedes automatic compaction:
   <https://github.com/DefendTheDisabled/intelligent-context-management>
-- SAMS, Stateful Agentic Modeling System, ACF's state system, which keeps a project's understanding across sessions; its
-  repository starts with documentation, and its code is not part of the first release:
+- SAMS, Stateful Agentic Modeling System, ACF's state system, which keeps a project's understanding across sessions; it
+  is off until you name the project folders it covers:
   <https://github.com/DefendTheDisabled/stateful-agentic-modeling-system>
 - ISC, InterSession Coordination, which gives cooperating sessions on one machine a shared plan, an append-only message
   log and a queue for work that needs to reserve machine time:
@@ -403,7 +403,7 @@ your clone, giving the release to start with, and add the folder it prints to yo
 bun --no-env-file --no-install acf/launcher/launcher.ts install v2.2.5-acf.1   # creates ~/acf-oc-home, starts ACF's service
 acf auth login                         # connect a model provider
 acf models                             # list the models it can use
-acf ~/path/to/project                  # a full path; Windows: acf C:\path\to\project
+acf /home/you/project                  # a full path; on Windows: acf C:\Users\you\project
 acf-update stop                        # stop ACF's service when you are done
 ```
 
