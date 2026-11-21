@@ -2,17 +2,21 @@
 import { describe, expect, test } from "bun:test"
 import { Clock, Context, Deferred, Effect, Fiber } from "effect"
 import { once } from "node:events"
+import { readdirSync } from "node:fs"
 import type { Http2SecureServer } from "node:http2"
 import { createServer } from "node:net"
 import type { Socket } from "node:net"
+import { join } from "node:path"
 import { tmpdir } from "../../../fixture/tmpdir.js"
 import { advance } from "../../../lib/clock.js"
 import { it } from "../../../lib/effect.js"
 import { InterlinkNetworkProtocol } from "../../../../src/acf/interlink/network/protocol.js"
 import { InterlinkNetworkCodec } from "../../../../src/acf/interlink/network/codec.js"
 import { InterlinkNetworkSetup } from "../../../../src/acf/interlink/network/setup.js"
+import type { WorkControls } from "../../../../src/acf/interlink/network/store-address-job.js"
 import type { Busy, QueryRequest } from "../../../../src/acf/interlink/network/contract.js"
 import { material } from "./identity.fixtures.js"
+import { holder } from "./store.fixtures.js"
 import {
   accepts,
   answer,
@@ -742,6 +746,92 @@ describe("same-host peer transport", () => {
       },
     )
   })
+
+  for (const fault of ["crash", "js-stuck", "native-sleep"] as const) {
+    test(`address worker ${fault}: off does not release a busy home lease, and recovery after join is possible`, () => {
+      let mode: WorkControls["mode"] = fault
+      let entered = 0
+      let joined = 0
+      return withHomes(
+        async (h) => {
+          let kPublications = 0
+          const start = performance.now()
+          const opened = await run(
+            h.b.transport.openDispatch(() =>
+              Effect.sync(() => {
+                kPublications++
+              }),
+            ),
+          )
+          const elapsed = performance.now() - start
+          const stages = () =>
+            readdirSync(join(h.f.root, "vault")).filter((name) => name.startsWith("registry.json.tmp."))
+          expect(opened).toMatchObject({ type: "off", failure: { cause: "address" } })
+          expect(h.b.transport.dispatchState().type).toBe("off")
+          expect(h.b.provider.fact.type).toBe("active")
+          expect(kPublications).toBe(0)
+          expect(h.b.events).toEqual([])
+          expect(snapshot(h).generation).toBe("1")
+          expect(entered).toBe(fault === "crash" ? 0 : 1)
+
+          if (fault === "native-sleep") {
+            // Compare these observations against a native call that is still running, not just a delayed reply.
+            expect(elapsed).toBeLessThan(2_000)
+            expect(joined).toBe(0)
+            expect(stages()).toHaveLength(1)
+            expect(h.f.vault.lease(h.f.pathsB.home, holder("helper"))).toMatchObject({ type: "busy" })
+            expect(() => h.f.leaseB.release()).toThrow("publication still owns")
+            expect(await h.b.provider.publishAddress("https://127.0.0.1:42001/peer/v1", id())).toMatchObject({
+              type: "busy",
+            })
+            let closed = false
+            const closing = stop(h.b).then(() => {
+              closed = true
+            })
+            await new Promise((resolve) => setTimeout(resolve, 30))
+            expect(closed).toBe(false)
+            expect(joined).toBe(0)
+            expect(entered).toBe(1)
+            await closing
+            expect(closed).toBe(true)
+          } else {
+            await stop(h.b)
+          }
+          expect(joined).toBe(1)
+          expect(stages()).toEqual([])
+          h.f.leaseB.release()
+          const lease = h.f.vault.lease(h.f.pathsB.home, holder("service"))
+          if ("type" in lease) throw new Error("The fixture home could not be leased after join")
+          h.f.leaseB = lease
+          const provider = h.f.vault.attach(h.f.referenceB, h.f.pathsB, lease, h.f.clock)
+          if ("type" in provider) throw new Error("The fixture home could not be attached after join")
+          mode = undefined
+          h.b = revive({ ...h.b, provider })
+          expect(await open(h.b)).toMatchObject({ type: "open" })
+          expect(snapshot(h).generation).toBe("2")
+          expect(joined).toBe(2)
+        },
+        {
+          store: {
+            address: {
+              get mode() {
+                return mode
+              },
+              get budgetMs() {
+                return mode === undefined ? 10_000 : 900
+              },
+              waiting: () => {
+                entered++
+              },
+              joined: () => {
+                joined++
+              },
+            },
+          },
+        },
+      )
+    }, 12_000)
+  }
 
   test("interrupting one opening flight completes its waiters without leaking its listener", () => {
     const reached = Deferred.makeUnsafe<void>()

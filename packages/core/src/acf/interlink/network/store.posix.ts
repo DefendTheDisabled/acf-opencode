@@ -3,6 +3,7 @@ export * as InterlinkNetworkStorePosix from "./store.posix.js"
 
 import { dlopen, read } from "bun:ffi"
 import { randomUUID } from "node:crypto"
+import { fsync } from "node:fs"
 import { basename, dirname, isAbsolute, normalize } from "node:path"
 import { BackendError } from "./store.js"
 import type { Backend, BackendControls, BoundObject, Release } from "./store.js"
@@ -146,6 +147,9 @@ export function make(controls: BackendControls = {}): Backend {
       throw cause
     }
   }
+  const fileID = (value: Buffer) => `${value.readBigUInt64LE(32)}:${value.readBigInt64LE(80)}:${value.readUInt32LE(88)}`
+  const stageMetadata = (value: Buffer) =>
+    `${fileID(value)}:${value.readBigUInt64LE(40)}:${value.readBigInt64LE(96)}:${value.readUInt32LE(104)}:${value.readBigInt64LE(112)}:${value.readUInt32LE(120)}:${value.readUInt16LE(28)}:${value.readUInt32LE(20)}:${value.readUInt32LE(16)}`
 
   return {
     close() {
@@ -244,6 +248,71 @@ export function make(controls: BackendControls = {}): Backend {
       } catch (cause) {
         // Only this call's unreferenced unique temp, best effort; crashes may still leave ignored private orphans.
         if (created) native.unlinkat(target.fd, bytes(temp), 0)
+        throw cause
+      }
+    },
+    stageAddress(path) {
+      const target = parent(path)
+      const dir = native.openat(target.fd, bytes("."), directory | cloexec | nofollow, 0)
+      if (dir < 0) throw fail("stage-parent")
+      const temp = bytes(`${target.name}.tmp.${randomUUID()}`)
+      const fd = native.openat(dir, temp, 2 | create | exclusive | cloexec | nofollow, 0o600)
+      if (fd < 0) {
+        const cause = fail("temp-open")
+        close(dir)
+        throw cause
+      }
+      const linked = () => {
+        const value = Buffer.alloc(256)
+        if (native.statx(dir, temp, 0x100, 0xfff, value) !== 0) throw fail("stage-identity")
+        return value
+      }
+      let owned = true
+      const dispose = () => {
+        try {
+          if (owned && fileID(linked()) === fileID(stat(fd))) native.unlinkat(dir, temp, 0)
+        } catch {
+          /* A missing or unproved name is not ours to clean. */
+        } finally {
+          try {
+            close(fd)
+          } finally {
+            close(dir)
+          }
+        }
+      }
+      try {
+        privateFD(dir, true)
+        const directoryPath = canonical(dir)
+        const original = fileID(privateFD(fd, false))
+        let sealed: string | undefined
+        return {
+          handle: fd,
+          seal(size) {
+            const value = privateFD(fd, false)
+            if (fileID(value) !== original || value.readBigUInt64LE(40) !== BigInt(size))
+              throw new BackendError("stage-identity", "invalid")
+            sealed = stageMetadata(value)
+          },
+          replace() {
+            if (canonical(dir) !== directoryPath || sealed === undefined || stageMetadata(linked()) !== sealed)
+              throw new BackendError("stage-identity", "changed")
+            controls.cut?.("before-replace")
+            if (native.renameat2(dir, temp, dir, bytes(target.name), 0) !== 0) throw fail("replace", "uncertain")
+            owned = false
+            try {
+              controls.cut?.("after-replace")
+            } catch {
+              throw new BackendError("replace", "post-publication", "uncertain")
+            }
+          },
+          // libuv flushes this same pinned directory descriptor, no pathname reopen or early close.
+          flushDirectory: () =>
+            new Promise<void>((resolve, reject) => fsync(dir, (error) => (error ? reject(error) : resolve()))),
+          dispose,
+        }
+      } catch (cause) {
+        dispose()
         throw cause
       }
     },

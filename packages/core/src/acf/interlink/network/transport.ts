@@ -15,7 +15,6 @@ import { InterlinkNetworkCodec } from "./codec.js"
 import { InterlinkNetworkIdentity } from "./identity.js"
 import { InterlinkNetworkProtocol } from "./protocol.js"
 import { InterlinkNetworkSettings } from "./settings.js"
-import { InterlinkNetworkSetup } from "./setup.js"
 import { InterlinkNetworkStore } from "./store.js"
 import type {
   Attempt,
@@ -766,18 +765,24 @@ export function make(config: Config) {
         )
         .pipe(Effect.provideService(Scope.Scope, resources.scope), Effect.provideContext(config.services))
       if (yield* faulted(controls.beforePublish)) return yield* abandon(failure("address", text.off))
-      const publication = yield* InterlinkNetworkSetup.acquire(
-        () => {
-          try {
-            return provider.publishAddress(endpoint, bootID)
-          } catch (error) {
-            return { type: "fault" as const, failure: fault(error) }
-          }
-        },
-        {
-          budgetMs: settings.registrySetupWaitMs,
-          stopped: () => resources.closing || applicationClosed(),
-        },
+      if (!live() || resources.closing || applicationClosed()) return
+      const publication = yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const cancel = new AbortController()
+          const revoke = Effect.sync(() => cancel.abort())
+          // Dispatch-off closes the listener, not the application. The caller can see off while a
+          // native call is still blocked; only application shutdown must wait out its custody.
+          yield* Scope.addFinalizer(resources.scope, revoke)
+          yield* Scope.addFinalizer(config.scope, revoke.pipe(Effect.andThen(Effect.promise(provider.addressSettled))))
+          if (cancel.signal.aborted) return { type: "fault" as const, failure: failure("shutdown", text.inactive) }
+          const pending = provider
+            .publishAddress(endpoint, bootID, {
+              signal: cancel.signal,
+              guardWaitMs: settings.registrySetupWaitMs,
+            })
+            .catch((error: unknown) => ({ type: "fault" as const, failure: fault(error) }))
+          return yield* restore(Effect.promise(() => pending)).pipe(Effect.onInterrupt(() => revoke))
+        }),
       )
       if (publication.type === "busy") return yield* abandon(failure("store-busy", text.busy))
       if (publication.type === "fault") return yield* abandon(publication.failure)

@@ -144,6 +144,8 @@ export async function homes(
   const serviceB = f.vault.lease(f.pathsB.home, holder("service"))
   const helper = f.vault.lease(spare, holder("helper"))
   if ("type" in serviceA || "type" in serviceB || "type" in helper) throw new Error("Fixture lease is busy")
+  f.leaseA = serviceA
+  f.leaseB = serviceB
   const attachedA = f.vault.attach(f.referenceA, f.pathsA, serviceA, f.clock)
   const attachedB = f.vault.attach(f.referenceB, f.pathsB, serviceB, f.clock)
   if ("type" in attachedA || "type" in attachedB) throw new Error("Fixture attach is busy")
