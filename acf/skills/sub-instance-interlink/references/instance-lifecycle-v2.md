@@ -1,9 +1,6 @@
 # Instance lifecycle — OpenCode v2
 
-Author: Partner-Opus 2026-10-25T14:43-05:00
-Edited by: Partner-GPT 2026-11-20T20:27-06:00 — clarify protected scratch and control-root setup on Windows
-
-This reference owns the v2 mechanics: the home client, owned scratch homes, viewers and Gate A on v2. `SKILL.md`'s **Permanent trust boundary**, **Who may stop it** (scratch homes) and Gate A's epistemic limits govern them. `$IL2` is the absolute path to `oc-interlink-v2.ts` in this skill's directory, and `$ILCFG` is the adjacent `bunfig.toml`; it never falls back to v1, and a command pointed at a v1 endpoint refuses before any mutation.
+This reference owns the v2 mechanics for the home client, owned scratch homes, viewers and diagnosing a quiet session. `SKILL.md`'s **Permanent trust boundary**, **Who may stop it** (scratch homes) and the evidence limits under **Diagnosing a quiet session** govern them. `$IL2` is the absolute path to `oc-interlink-v2.ts` in this skill's directory, and `$ILCFG` is the adjacent `bunfig.toml`; it never falls back to v1, and a command pointed at a v1 endpoint refuses before any mutation.
 
 ## Source and Bun for local launches
 
@@ -106,7 +103,7 @@ Copy the reported command into that isolated terminal after refreshing status. I
 
 For a service whose original registration has no password, do not invent one: leave both password variables unset. Keep the terminal private; do not include the registration contents, password or environment in receipts or shared output. The selected server can change between inspection and attach; a native attach is not a generation fence.
 
-## Gate A on v2
+## Diagnosing a quiet session on v2
 
 ```powershell
 bun "--config=$ILCFG" --no-env-file --no-install $IL2 inspect --session $SID --scan-messages 50

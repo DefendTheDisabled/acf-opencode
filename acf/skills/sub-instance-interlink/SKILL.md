@@ -5,8 +5,6 @@ description: "OpenCode instance orchestration through the `oc-interlink-v2` CLI.
 
 # Instance Interlink
 
-Edited by: Assistant-Terra 2026-11-20T18:57-06:00 — CP-int-016 public Windows/Linux skill, preserving permission and lifecycle boundaries
-
 In one OpenCode v2 home, one service runs every project's sessions. An isolated test home uses a separate service, XDG roots and database so you can try a different build or configuration. `task --directory` puts work inside the named project's scope on the selected service.
 
 Use it for:
@@ -93,7 +91,7 @@ On v2, scratch homes included, a busy session takes a message at its next step a
 
 Use an owned scratch home for changed runtime code on a supported platform. Task an agent to run the real behaviour, collect every turn, then retire under **Who may stop it** and serve a new generation to load the next change. Changed config or plugins are not reloaded by reuse (`owner:null`). The creating receipt permits creator retirement only once no nonreleased client remains; otherwise the reason/acceptance path applies. See **Owned scratch homes** in `references/instance-lifecycle-v2.md` for setup and a local model for tests without credentials.
 
-## Gate A diagnostics — preserve epistemic limits
+## Diagnosing a quiet session — preserve epistemic limits
 
 Before calling an interlinked session stalled, failed, or complete:
 
