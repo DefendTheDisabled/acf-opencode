@@ -176,6 +176,9 @@ enabled.live("K-T-T17 (a), the control: never joined, the descriptions carry no 
       expect(tools.find((tool) => tool.id === "session_status")?.description).not.toContain(
         InterlinkText.status.remote.peers,
       )
+      // Pinned exactly (the co-owner's C29 SHOULD): today's descriptions, byte for byte.
+      expect(tools.find((tool) => tool.id === "interlink")?.description).toBe(InterlinkText.description)
+      expect(tools.find((tool) => tool.id === "session_status")?.description).toBe(InterlinkText.status.description)
     }),
   ),
 )

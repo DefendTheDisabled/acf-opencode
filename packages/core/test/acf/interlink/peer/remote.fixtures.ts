@@ -1,6 +1,7 @@
 // ACF: CP-ocp-113 slice 7. Shared fixtures for A's remote tool paths through the real tool registry: a home built
 // with N's local doubles (lookup, session, list and task reads, delivery, label resolution), K brought to `linked`,
 // and K's tables read back. Synthetic IDs in N's shapes only.
+import { sql } from "drizzle-orm"
 import { Effect } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -119,6 +120,16 @@ export const linkedUp = Effect.gen(function* () {
   return (yield* service.peerState).readiness
 })
 
+/** Whether K's outbox table exists: an `unavailable` fact with no footprint creates none (M2). */
+export const outboxExists = Effect.gen(function* () {
+  const db = (yield* Database.Service).db
+  const found = yield* db
+    .all<{
+      name: string
+    }>(sql.raw("SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_acf_interlink_out'"))
+    .pipe(Effect.orDie)
+  return found.length === 1
+})
 export const outbox = Effect.gen(function* () {
   const db = (yield* Database.Service).db
   return yield* db.select().from(InterlinkPeerTables.OutboxTable).all().pipe(Effect.orDie)

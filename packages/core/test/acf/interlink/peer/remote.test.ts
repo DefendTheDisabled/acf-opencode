@@ -11,10 +11,22 @@ import type { EnrollmentFact, Item } from "@opencode/core/acf/interlink/network/
 import { InterlinkPeerTables } from "@opencode/core/acf/interlink/peer/tables"
 import { Database } from "@opencode/core/database/database"
 import { InterlinkPeerGuard } from "@opencode/core/acf/interlink/peer/guard"
+import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { allow, call, configuration, enabled, location, party, text, withDir } from "../harness"
 import { valid, validityDouble } from "./harness"
 import { A, B, CONTEXT, HOST, fact } from "./receive.fixtures"
-import { OTHER, REMOTE, doubles, home, inputOf, linkedUp, nativeRows, outbox, reference } from "./remote.fixtures"
+import {
+  OTHER,
+  REMOTE,
+  doubles,
+  home,
+  inputOf,
+  linkedUp,
+  nativeRows,
+  outbox,
+  outboxExists,
+  reference,
+} from "./remote.fixtures"
 
 describe("K's input guard reads route-bearing fields only (V5-M1)", () => {
   test("intent pair: an own `service`, a reference in a routed field; prose and a bare ID are none", () => {
@@ -159,6 +171,9 @@ present(unavailable).live("C-1 executor: an unavailable fact refuses with N's ca
       expect(refused).toContain("are off since")
       expect(refused).toContain("the host store could not be read (fixture)")
       expect(refused).not.toContain("not joined")
+      // Refused before `counted` and before any write (C-1 condition 1); with no footprint K made no table at all (M2).
+      expect(yield* outboxExists).toBe(false)
+      expect(yield* nativeRows).toBe(0)
     }),
   ),
 )
@@ -176,7 +191,79 @@ home({ fact: retired, validity: validityDouble(() => valid).read }).live(
           yield* call(a, "interlink", { kind: "message", sessionID: REMOTE, service: A, prompt: "x" }),
         )
         expect(refused).toContain("This service has left its links to other services (retired at")
+        // Refused before `counted` and before any write (C-1 condition 1).
+        expect(yield* outbox).toHaveLength(0)
+        expect(yield* nativeRows).toBe(0)
       }),
+    ),
+)
+
+// C-1 condition 1, the count (the co-owner's C29 AMEND 1): the per-turn count is read from what a turn has written
+// (`gates.ts` `turnOf`), so a refused call that wrote nothing consumes nothing either way. What discriminates the
+// state check's place is the order once the budget is spent: refused before `counted`, a carried call still gets
+// K's state; after it, the budget's refusal.
+const budget = { ...configuration, interlink: { enabled: true, per_turn: 1 } }
+const carriedStart = { kind: "task", target_project: "fixture", agent: "principal", service: A, prompt: "start one" }
+starting.live(
+  "C-1 condition 1 pair: a refused carried call is counted nowhere, and K's state refusal comes before the per-turn budget",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const service = yield* AcfInterlink.Service
+        yield* service.boot
+        const where = yield* location(dir, budget)
+        const b = yield* party(where, "principal")
+        const local = { kind: "message", sessionID: b.session.id, prompt: "x" }
+        // Refused first: the turn's one local send still goes through.
+        const a = yield* party(where, "principal")
+        expect(text(yield* call(a, "interlink", carriedStart))).toContain("still starting")
+        expect(text(yield* call(a, "interlink", local))).not.toContain("per_turn")
+        expect(yield* nativeRows).toBe(1)
+        // Control: the budget is one send (the second local send is refused per turn) ...
+        const c = yield* party(where, "principal")
+        expect(text(yield* call(c, "interlink", local))).not.toContain("per_turn")
+        expect(text(yield* call(c, "interlink", local))).toContain("per_turn")
+        // ... and with it spent, a carried call is still refused by K's state, never by the budget.
+        const after = text(yield* call(c, "interlink", carriedStart))
+        expect(after).toContain("still starting")
+        expect(after).not.toContain("per_turn")
+        expect(yield* outbox).toHaveLength(0)
+        expect(yield* nativeRows).toBe(2)
+      }),
+    ),
+)
+
+// C29's real invocation boundary on a never-joined home (V6-G1's 1a remainder): the guard runs in `beforeExecute`,
+// before the definition lookup (`core/tool.ts:324-335`) and before the input is decoded.
+enabled.live(
+  "C29 boundary: a project whose switch is off (no `interlink` definition at all) and an input that would not decode are refused by the guard",
+  () =>
+    withDir((off) =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          // The switch off: no definition is registered, and the guard's wording names the switch.
+          const x = yield* party(yield* location(off, { ...configuration, interlink: { enabled: false } }), "principal")
+          expect(yield* inputOf(x)).toBeUndefined()
+          const refused = text(
+            yield* call(x, "interlink", { kind: "message", sessionID: REMOTE, service: "laptop:daily", prompt: "x" }),
+          )
+          expect(refused).toBe(InterlinkText.peer.guard.off(false))
+          // Control: the same call without `service` reaches the lookup and finds no tool.
+          expect(text(yield* call(x, "interlink", { kind: "message", sessionID: REMOTE, prompt: "x" }))).toContain(
+            "No tool named",
+          )
+          // An input that would fail decoding: the carried `service` is refused before decode, never as a decode error.
+          const where = yield* location(dir)
+          const a = yield* party(where, "principal")
+          const b = yield* party(where, "principal")
+          const bad = { kind: "message", sessionID: b.session.id, service: "laptop:daily", prompt: 7 }
+          expect(text(yield* call(a, "interlink", bad))).toContain("This service is not joined to other services")
+          // Control: without `service`, the same input is the decoder's error, not the guard's.
+          const { service: _service, ...unrouted } = bad
+          expect(text(yield* call(a, "interlink", unrouted))).not.toContain("not joined")
+          expect(yield* nativeRows).toBe(0)
+        }),
+      ),
     ),
 )
 
