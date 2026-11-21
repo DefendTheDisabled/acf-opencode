@@ -56,6 +56,19 @@ function writeLedger(h: Home, change: (db: Database) => void) {
   handle.close()
 }
 const settingsFile = (h: Home) => path.join(h.home, "config", "opencode", "service-local.json")
+// A live process that is not ACF's, for registrations that must not be acted on.
+function bystander() {
+  const child = Bun.spawn({ cmd: [process.execPath, "-e", "setInterval(() => {}, 1000)"], stdout: "ignore", stderr: "ignore" })
+  const alive = () => {
+    try {
+      process.kill(child.pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  return { pid: child.pid, alive, end: () => child.kill() }
+}
 
 describe("install", () => {
   test(
@@ -437,6 +450,8 @@ describe("start failures and readiness", () => {
       const point = pause(h, "switch-starting")
       const child = h.start(["apply", "--yes"])
       await point.reached()
+      expect(h.state().current.commit).toBe(commits.A) // the target is not current while it starts
+      expect(h.state().pending.phase).toBe("starting")
       h.setControl({ B: { serve: "fail", startTimeout: 4000 }, A: { serve: "fail", startTimeout: 4000 } })
       point.release()
       expect(await child.exited).toBe(3)
@@ -457,6 +472,30 @@ describe("start failures and readiness", () => {
     },
     T,
   )
+
+  test(
+    "T-READY-2 a first 200 is not readiness: a service that fails during the quiet period is not committed",
+    async () => {
+      const h = await prepared("ready-flap")
+      h.setControl({ B: { serve: "flap:3" } })
+      const result = await h.run(["apply", "--yes"])
+      expect(result.code, result.out).toBe(2)
+      expect(h.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
+
+  test(
+    "T-READY-3 at the limit, commit only on a fresh 200: a service that stops answering ready is not committed",
+    async () => {
+      const h = await prepared("ready-stall")
+      h.setControl({ B: { serve: "stall:3" } })
+      const result = await h.run(["apply", "--yes"])
+      expect(result.code, result.out).toBe(2)
+      expect(h.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
 })
 
 describe("identification and stopping", () => {
@@ -466,16 +505,20 @@ describe("identification and stopping", () => {
       const h = await installed("stop-foreign")
       ok(await h.run(["run", "service", "stop"]))
       const file = path.join(h.home, "state", "opencode", "service-local.json")
-      fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: process.pid, password: "p" }))
+      const other = bystander()
+      fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: other.pid, password: "p" }))
       const stops = h.records_("service-stop").length
       const refused = await h.run(["run", "service", "stop"])
       expect(refused.code).toBe(1)
       expect(refused.out).toContain("not this home's ACF service")
       expect(h.records_("service-stop").length).toBe(stops)
+      expect(other.alive()).toBe(true)
       ok(await h.run(["prepare", "v1.0.0-acf.2"]))
       const apply = await h.run(["apply", "--yes"])
       expect(apply.code).toBe(1)
       expect(h.state().pending).toBeUndefined()
+      expect(other.alive()).toBe(true)
+      other.end()
       fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: 4_000_000, password: "p" }))
       const stale = await h.run(["run", "service", "stop"])
       ok(stale)
@@ -513,10 +556,13 @@ describe("identification and stopping", () => {
       ok(stopped)
       expect(registration(h)).toBeUndefined()
       const file = path.join(h.home, "state", "opencode", "service-local.json")
-      fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: process.pid, password: "p" }))
+      const other = bystander()
+      fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: other.pid, password: "p" }))
       const stops = h.records_("service-stop").length
       expect((await h.run(["run", "service", "stop"])).code).toBe(1)
       expect(h.records_("service-stop").length).toBe(stops)
+      expect(other.alive()).toBe(true)
+      other.end()
       fs.rmSync(file)
     },
     T,
@@ -569,10 +615,10 @@ describe("windows at the door, locks and interrupted switches", () => {
       const h = await prepared("admit")
       const hold = path.join(h.home, "..", "hold")
       fs.writeFileSync(hold, "")
-      const opening = pause(h, "run-admitted")
+      // Paused after it read the selection and before its process exists: it still holds the door.
+      const opening = pause(h, "run-spawning")
       const early = h.start(["run", "C:\\x"], { env: { ACF_FIXTURE_HOLD: hold } })
       await opening.reached()
-      fs.rmSync(path.join(h.hooks, "run-admitted.reached"))
       const switching = pause(h, "switch-admitted")
       const apply = h.start(["apply", "--yes"])
       await Bun.sleep(1500)
@@ -755,6 +801,13 @@ describe("environment and settings", () => {
       point.release()
       expect(await child.exited).toBe(3)
       expect(h.records_("service-start").filter((item) => item.name === "B").length).toBe(starts)
+      // A matching ledger alone never clears the record: the binding checks must pass too.
+      const held = await h.run(["apply", "--yes"])
+      expect(held.code, held.out).toBe(3)
+      expect(h.state().pending).toBeDefined()
+      fs.writeFileSync(settingsFile(h), original)
+      ok(await h.run(["apply", "--yes"]))
+      expect(h.state().pending).toBeUndefined()
     },
     T,
   )

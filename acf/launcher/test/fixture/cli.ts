@@ -121,6 +121,7 @@ async function serve() {
   if (mode === "exit-after-migrate") process.exit(1)
   const password = crypto.randomBytes(16).toString("hex")
   const born = Date.now()
+  let answered = 0
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: settings.port ?? 0,
@@ -130,8 +131,17 @@ async function serve() {
       const url = new URL(request.url)
       const current: string = control().serve ?? mode
       if (url.pathname === "/api/info") {
-        const pause = /^pause:(\d+)$/.exec(current)
-        const status = current === "never" ? 503 : current === "fail" ? 500 : pause && Date.now() - born < Number(pause[1]) ? 503 : 200
+        // pause:<ms> answers 503 until that age; flap:<n> and stall:<n> answer 200 to the first n requests, then 500 or 503.
+        answered++
+        const timed = /^(pause|flap|stall):(\d+)$/.exec(current)
+        const after = timed !== null && (timed[1] === "pause" ? Date.now() - born >= Number(timed[2]) : answered > Number(timed[2]))
+        const status =
+          current === "never" ? 503
+          : current === "fail" ? 500
+          : timed?.[1] === "pause" ? (after ? 200 : 503)
+          : timed?.[1] === "flap" ? (after ? 500 : 200)
+          : timed?.[1] === "stall" ? (after ? 503 : 200)
+          : 200
         return Response.json({ version: "local", pid: process.pid }, { status })
       }
       if (url.pathname === "/api/session/active") {

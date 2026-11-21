@@ -1,0 +1,158 @@
+# The ACF launcher: update and rollback
+
+Prepare a release while you keep working, switch to it with one command, and go back with one.
+
+The launcher is a separate program in `acf/launcher`, run by Bun. It is not part of OpenCode and changes nothing in it:
+it drives OpenCode through OpenCode's own commands (`service start`, `service stop`), the background service's
+registration file and two read-only requests to the service (`/api/info`, `/api/session/active`).
+
+## What it keeps
+
+The launcher works in one folder, the _launcher home_ (`~/acf-oc-home` unless you choose another):
+
+```
+acf(.cmd)  acf-update(.cmd)  acf-rollback(.cmd)   the commands
+launcher/                                       the launcher's own copy, its settings and state.json
+slots/a  slots/b                                two builds: Git worktrees of your clone
+config/opencode/                                ACF's configuration folder
+data/acf.db                                     ACF's database
+state/  cache/  tmp/                            OpenCode's state and cache; temporary test folders
+```
+
+Each slot is a worktree of your clone, detached at one commit, with its own installed packages. One slot holds the
+_current_ build, the one that runs. The other holds the _previous_ build, or a _prepared_ one waiting to be applied.
+These are the folders the [first-run guide](first-run.md) uses, so the launcher can take over a home the guide made.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `acf [OpenCode arguments]` | Runs the current build. No arguments, or `.`, means the folder you are in; otherwise give a full path. Other arguments, such as `acf auth login` or `acf models`, go to OpenCode unchanged. |
+| `acf-update install <release>` | Sets up the launcher home. Run it from your clone: `bun --no-env-file --no-install acf/launcher/launcher.ts install <release> [--home <folder>] [--fresh]`. |
+| `acf-update prepare <ref> [--note <text>]` | Checks a release tag, or any branch or commit of your clone, out into the slot not in use, installs its packages and starts it once in a throwaway folder. You can keep working meanwhile. |
+| `acf-update apply [--migrate]` | Switches to the prepared build. |
+| `acf-rollback` | Switches back to the previous build. On Windows, `acf-rollback.cmd` can be double-clicked. |
+| `acf-update status` | Shows the builds, the database, the service, any interrupted switch, and the configuration paths. It changes nothing. |
+
+`apply` and `acf-rollback` ask before they stop sessions that are still running; `--yes` answers for them. Run them in a
+terminal of your own, not in a shell inside OpenCode: stopping the service would end that shell.
+
+### Installing
+
+`install` needs Git and Bun at the version the release declares (`packageManager` in `package.json`). It refuses while
+the home's service is running (stop it first with `acf service stop`), and when it finds ACF data in OpenCode's
+default folders: the launcher does not use or move that data, and `--fresh` starts a separate home. It creates the
+home, gives the service a port of its own, prepares the release in slot `a` and starts it. Then add the home to your
+`PATH` as it prints. If your shell profile defines an `acf` function from the first-run guide, remove it.
+
+Running `install` again from a newer clone, once a build is current, replaces only the launcher's own files and the
+commands. To change builds, use `prepare` and `apply`.
+
+### Your own builds
+
+Deploying a build you made is an ordinary `prepare`: give a branch or a commit of your clone. A branch or commit is
+resolved to its commit when you prepare it; uncommitted changes in your clone are not included, and `prepare` says so
+when the ref is your current branch.
+
+Two release tags on the same OpenCode base (for example `v2.2.5-acf.1` and `v2.2.5-acf.2`) are a _release pair_; their
+release notes say when going back needs a configuration change. For any other pair the launcher prints "not a release
+pair: config compatibility is yours to check". It does not judge whether an older build reads your current
+configuration.
+
+## How a switch works
+
+1. Before anything stops, the launcher checks the target slot (its commit, its files, no changes to tracked files),
+   the home's folders and service settings, and the database (below).
+2. It holds new ACF windows at the door: an `acf` started now waits and opens on whichever build is current afterwards.
+3. It lists the ACF windows already open and waits for you to close them. Ctrl+C here stops with nothing changed.
+4. It asks before stopping sessions that are running.
+5. It identifies the running service: its process runs from one of this home's slots and answers with the
+   registration's password. Then it runs that slot's own `service stop`. It stops nothing it cannot identify.
+6. It checks the folders, settings and database again, confirms nothing is registered or running, and runs the target
+   slot's own `service start`.
+7. The switch is committed once the new service answers as ready and keeps answering for a short quiet period. Held
+   windows then open on it.
+
+The launcher records each step. If the new build does not start, it stops it and starts the build you had, provided that
+build still passes its checks; then `apply` exits with code 2, "not updated". Otherwise it leaves ACF stopped, says
+why, and exits with code 3.
+
+### Interrupted switches
+
+If the launcher is killed during a switch, `acf` refuses to open until the switch is resolved; `acf service stop` still
+works. `acf-update status` describes what it finds. The next `apply` or `acf-rollback` resolves it: it stops only a
+service it identifies as this home's, and starts nothing unless the checks pass. When the build you had cannot start
+but the target can, running the same command again retries the switch.
+
+### Exit codes
+
+| Code | Meaning |
+| ---: | --- |
+| 0 | Done. |
+| 1 | Refused; nothing was changed. The message says why. |
+| 2 | Not updated; the build you had is running. |
+| 3 | Held: ACF is stopped, or its state is unknown. The message says what to do. |
+| 130 | Interrupted before anything changed. |
+
+## The database
+
+OpenCode keeps one database file. A newer build can change its tables (a migration), and an older build should not
+open it afterwards. Before it starts any build, the launcher compares the `migration` table in `data/acf.db` with the
+migration files in that build's slot, read from disk.
+
+- When they match, the build starts and the database is left as it is. Such builds switch both ways.
+- A build that would migrate the database is refused before anything stops, unless you run
+  `acf-update apply --migrate`.
+- A database with migrations the build does not know is refused. Starting old code on a newer database is what this
+  check prevents.
+
+`apply --migrate` is one way. Before anything stops, the launcher names the migrations and says that `acf-rollback`
+cannot return to the build you have afterwards. **The launcher makes no copy of the database and does not restore
+one.** If you want a way back, stop ACF (`acf service stop`), copy the launcher home's `data` folder yourself, and then
+apply. After the migration, `acf-rollback` refuses before it stops anything, naming the migration and the build it
+cannot return to. If the new build migrates the database and then fails to start, the build you had cannot open it:
+ACF stays stopped, and the way on is a build that carries those migrations (`apply --migrate` again retries).
+
+Going back to an older build runs it on your current configuration; settings only the newer build knows are not
+applied. A rollback does not undo files changed on disk or actions taken through tools or providers.
+
+## Configuration and the ISC console
+
+`acf-update status`, and `install` when it finishes, print:
+
+- the configuration folder, `config/opencode` in the home, with the configuration files already there, or where to save
+  [acf/config/opencode.example.jsonc](../../acf/config/opencode.example.jsonc) as `opencode.jsonc`;
+- the path of `isc.jsonc` in the same folder, the settings file of ACF's ISC plugin (not your OpenCode configuration);
+- the value to set as `launcher` under that file's `console` key, so the ISC console's "Open in new window" opens a
+  session through the launcher. It is a list of arguments that runs Bun directly, so no shell reads the folder name.
+
+The launcher never writes `isc.jsonc` or your OpenCode configuration.
+
+## Limits
+
+- One layout: the launcher home. ACF data in OpenCode's default folders is not used or moved. Setting `OPENCODE_CONFIG`
+  or the folder variables yourself is not supported; every OpenCode process the launcher starts clears them and uses
+  the home's folders. The service's saved `env` setting must not move them either.
+- Windows that were not started through the launcher, including the desktop app, are not seen. A service they start is
+  not this home's, so a switch holds and says why; close them first.
+- Through `acf.cmd`, folder names containing `%`, `^`, `&`, `!` or `"` are not supported, because `cmd` reads those
+  characters before the launcher sees them. Use the Bun command the launcher's `.cmd` files contain instead.
+- A relative path other than `.` is read from the build's own folder, as with the first-run guide's `acf`; give a full
+  path.
+- Moving or deleting your clone breaks the slots, which are its worktrees; `git -C <clone> worktree repair` mends them
+  after a move.
+- When it reads the database, SQLite can leave its side files (`acf.db-wal`, `acf.db-shm`) beside it; this changes
+  nothing in the database.
+- TODO(release): Windows 10 and Ubuntu 24.04 under WSL 2 were tested; macOS is refused until it is tested.
+
+## Tests
+
+From `acf/launcher`, with the clone's packages installed (`bun install --frozen-lockfile` at the root):
+
+```bash
+bun test                # unit tests, then process tests that run fake builds with real Git, SQLite and processes
+bun test/mutants.ts     # breaks each safety rule in a copy and checks that its test then fails
+```
+
+The process tests start and stop real processes and take several minutes on Windows. Set `ACF_LAUNCHER_TEST_ROOT` to
+choose where their temporary folders go.

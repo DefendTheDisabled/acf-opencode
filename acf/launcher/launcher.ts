@@ -509,17 +509,28 @@ async function processes(): Promise<{ procs: Proc[]; unknown: number[] }> {
 async function listOnce(): Promise<{ procs: Proc[]; unknown: number[] }> {
   if (WIN) {
     const script =
-      "$ProgressPreference='SilentlyContinue'; Get-CimInstance Win32_Process | Select-Object ProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
-    const child = Bun.spawn({
-      cmd: ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
-      stdout: "pipe",
-      stderr: "pipe",
-      stdin: "ignore",
-      windowsHide: true,
-    })
-    const [text] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
-    if ((await child.exited) !== 0) return refuse("could not list processes (Get-CimInstance failed)")
-    const rows = JSON.parse(text) as any
+      "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Select-Object ProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
+    let rows: any
+    for (let attempt = 1; ; attempt++) {
+      const child = Bun.spawn({
+        cmd: ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+        stdout: "pipe",
+        stderr: "pipe",
+        stdin: "ignore",
+        windowsHide: true,
+      })
+      const [text, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
+      const code = await child.exited
+      try {
+        if (code !== 0) throw new Error(err.trim().split("\n")[0] || `exit ${code}`)
+        rows = JSON.parse(text)
+        break
+      } catch (error: any) {
+        // A listing taken while processes start and end can come back unusable; take it again.
+        if (attempt >= 3) return refuse(`could not list processes with Get-CimInstance (${error.message})`)
+        await sleep(200)
+      }
+    }
     const procs: Proc[] = []
     const unknown: number[] = []
     for (const row of Array.isArray(rows) ? rows : [rows]) {
@@ -1505,6 +1516,7 @@ async function run(args: string[]) {
   if (session === 1 && !passed[0].startsWith("-")) {
     if (!path.isAbsolute(passed[0]) || !fs.existsSync(passed[0]) || !fs.statSync(passed[0]).isDirectory()) refuse(`${passed[0]} is not an existing full folder path`)
   }
+  await hook("run-spawning")
   const child = Bun.spawn({
     cmd: opencode(L, cfg.bun, state.current.slot, passed),
     cwd: fs.existsSync(caller) ? caller : os.homedir(),
