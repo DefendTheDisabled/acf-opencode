@@ -1,3 +1,4 @@
+import { ServerEvent } from "@opencode/schema/server-event"
 import { Schema } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api"
 import { UnauthorizedError } from "../errors.js"
@@ -16,6 +17,23 @@ export const ServerInfo = Schema.Struct({
   capabilities: Schema.optional(
     Schema.Struct({
       persistentPty: Schema.optional(Schema.Boolean),
+    }),
+  ),
+  // ACF: CP-int-017. Experimental fields on this stable endpoint; optional at every level, as above.
+  experimental: Schema.optional(
+    Schema.Struct({
+      eventStreamClients: Schema.optional(
+        Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).annotate({
+          description:
+            "Experimental: may change without compatibility guarantees. Advisory and instantaneous: the number of /api/event subscriptions this server holds when it answers, typed or not, from any client (windows, web, SDK clients, collectors and viewers). In-process plugins are not counted. A dropped connection can stay counted until the server notices, at the latest at the next heartbeat write (every 15 seconds). Read it again right before acting on it.",
+        }),
+      ),
+      eventStreamIDs: Schema.optional(
+        Schema.Array(ServerEvent.SubscriptionID).annotate({
+          description:
+            "Experimental: may change without compatibility guarantees. The subscription IDs of those same streams, from the same instant; each stream's first server.connected frame carries its own. A client can tell that the only stream counted is its own by finding its latest ID here alone. No endpoint accepts these IDs.",
+        }),
+      ),
     }),
   ),
 }).annotate({ identifier: "ServerInfo" })

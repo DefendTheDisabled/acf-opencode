@@ -2,6 +2,7 @@ export * as EventFeed from "./event-feed"
 
 import { Bus } from "@opencode/core/bus"
 import { Event } from "@opencode/schema/event"
+import { ServerEvent } from "@opencode/schema/server-event"
 import { isOpenCodeEvent, type OpenCodeEvent } from "@opencode/protocol/groups/event"
 import { Cause, Context, Effect, Layer, Queue, Schema, Scope, Stream } from "effect"
 
@@ -20,8 +21,21 @@ export class EncodingError extends Schema.TaggedError<EncodingError>()("EventFee
 
 export type Error = SubscriberOverflowError | EncodingError
 
+/** ACF: CP-int-017. A subscription and its random ID, which `live` lists for as long as the subscription is held. */
+export interface Subscription {
+  readonly id: ServerEvent.SubscriptionID
+  readonly stream: Stream.Stream<string, Error>
+}
+
 export interface Interface {
   readonly subscribe: (types?: ReadonlyArray<string>) => Effect.Effect<Stream.Stream<string, Error>, never, Scope.Scope>
+  /** ACF: CP-int-017. `subscribe`, also returning the subscription's ID. */
+  readonly open: (types?: ReadonlyArray<string>) => Effect.Effect<Subscription, never, Scope.Scope>
+  /**
+   * ACF: CP-int-017. The IDs of the subscriptions live at this instant, in one snapshot, so its length is their count.
+   * A subscription is added when it is opened and removed on release, overflow or failure. Nothing here takes an ID.
+   */
+  readonly live: Effect.Effect<ReadonlyArray<ServerEvent.SubscriptionID>>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/server/EventFeed") {}
@@ -30,13 +44,18 @@ export function frame(event: OpenCodeEvent) {
   return `data: ${JSON.stringify(event)}\n\n`
 }
 
+interface Subscriber {
+  readonly id: ServerEvent.SubscriptionID
+  readonly types: ReadonlySet<string> | undefined
+}
+
 export const make = Effect.fn("EventFeed.make")(function* (
   observe: (subscriber: Bus.Subscriber) => Effect.Effect<Bus.Unsubscribe>,
   options?: { readonly capacity?: number; readonly encode?: (event: OpenCodeEvent) => string },
 ) {
   const capacity = options?.capacity ?? SubscriberCapacity
   const render = options?.encode ?? frame
-  const subscribers = new Map<Queue.Queue<string, Error>, ReadonlySet<string> | undefined>()
+  const subscribers = new Map<Queue.Queue<string, Error>, Subscriber>()
 
   const fail = (error: Error) =>
     Effect.sync(() => {
@@ -48,7 +67,7 @@ export const make = Effect.fn("EventFeed.make")(function* (
   const publish = Effect.fnUntraced(function* (event: Event.Payload) {
     if (!isOpenCodeEvent(event)) return
     let encoded: string | undefined
-    for (const [subscriber, types] of subscribers) {
+    for (const [subscriber, { types }] of subscribers) {
       if (types && !types.has(event.type)) continue
       encoded ??= yield* Effect.try({
         try: () => render(event),
@@ -72,15 +91,22 @@ export const make = Effect.fn("EventFeed.make")(function* (
   const unsubscribe = yield* observe(publish)
   yield* Effect.addFinalizer(() => unsubscribe)
 
+  const open = (types?: ReadonlyArray<string>) =>
+    Effect.acquireRelease(
+      Effect.gen(function* () {
+        const queue = yield* Queue.dropping<string, Error>(capacity)
+        const id = ServerEvent.SubscriptionID.create()
+        subscribers.set(queue, { id, types: types?.length ? new Set(types) : undefined })
+        return { queue, id }
+      }),
+      ({ queue }) =>
+        Effect.sync(() => subscribers.delete(queue)).pipe(Effect.andThen(Queue.shutdown(queue)), Effect.asVoid),
+    ).pipe(Effect.map(({ queue, id }): Subscription => ({ id, stream: Stream.fromQueue(queue) })))
+
   return Service.of({
-    subscribe: (types) =>
-      Effect.acquireRelease(
-        Queue.dropping<string, Error>(capacity).pipe(
-          Effect.tap((queue) => Effect.sync(() => subscribers.set(queue, types?.length ? new Set(types) : undefined))),
-        ),
-        (queue) =>
-          Effect.sync(() => subscribers.delete(queue)).pipe(Effect.andThen(Queue.shutdown(queue)), Effect.asVoid),
-      ).pipe(Effect.map(Stream.fromQueue)),
+    subscribe: (types) => open(types).pipe(Effect.map((subscription) => subscription.stream)),
+    open,
+    live: Effect.sync(() => Array.from(subscribers.values(), (subscriber) => subscriber.id)),
   })
 })
 

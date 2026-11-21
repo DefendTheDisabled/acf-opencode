@@ -6,6 +6,7 @@ import { PersistentPty } from "@opencode/core/persistent-pty"
 import { UnauthorizedError } from "@opencode/protocol/errors"
 import { Api } from "../api"
 import { ServerAuth } from "../auth"
+import { EventFeed } from "../event-feed"
 import { ServerInfo } from "../server-info"
 import { ServerPairing } from "../pairing"
 import { echoSupport, noLoadMarker } from "../no-load"
@@ -14,6 +15,8 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
   Effect.gen(function* () {
     const pairing = yield* ServerPairing.Service
     const auth = yield* ServerAuth.Config
+    // ACF: CP-int-017. The same feed instance the event route subscribes to (handlers.ts provides it to both).
+    const feed = yield* EventFeed.Service
 
     return handlers
       .handle("server.info", () =>
@@ -21,6 +24,8 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
           const request = yield* HttpServerRequest.HttpServerRequest
           if (noLoadMarker(request) === "1") yield* echoSupport
           const info = yield* ServerInfo.Service
+          // ACF: CP-int-017. One snapshot, so the count is the length of the list beside it.
+          const streams = yield* feed.live
           return {
             version: info.app.version ?? "unknown",
             pid: process.pid ?? 0,
@@ -28,6 +33,7 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
             urls: info.urls(),
             paths: info.paths,
             capabilities: { persistentPty: PersistentPty.available },
+            experimental: { eventStreamClients: streams.length, eventStreamIDs: streams },
           }
         }),
       )

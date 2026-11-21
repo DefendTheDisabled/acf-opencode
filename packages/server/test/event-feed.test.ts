@@ -198,4 +198,52 @@ describe("EventFeed", () => {
       expect(Array.from(yield* Fiber.join(received))).toEqual(["evt_good"])
     }),
   )
+
+  // ACF: CP-int-017. The live IDs server info reports; the HTTP test proves both handlers share this feed.
+  it.effect("lists live subscriptions by random ID; release, overflow and an encoding failure each remove theirs", () =>
+    Effect.gen(function* () {
+      const source = makeSource()
+      const feed = yield* EventFeed.make(source.observe, {
+        capacity: 1,
+        encode: (event) => {
+          if (event.id === Event.ID.make("evt_bad")) throw new Error("invalid event")
+          return event.id
+        },
+      })
+      expect(yield* feed.live).toEqual([])
+      const released = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const subscription = yield* feed.open()
+          expect(subscription.id).toMatch(/^evs_[0-9a-f]{32}$/)
+          expect(yield* feed.live).toEqual([subscription.id])
+          return subscription.id
+        }),
+      )
+      expect(yield* feed.live).toEqual([])
+
+      const overflowing = yield* feed.open() // never read, so it overflows at capacity 1
+      const typed = yield* feed.open([Credential.Event.Switched.type]) // typed: agent events pass it by
+      expect(new Set([released, overflowing.id, typed.id]).size).toBe(3)
+      expect(yield* feed.live).toEqual([overflowing.id, typed.id])
+      yield* source.publish(event("one"))
+      yield* source.publish(event("two"))
+      expect(yield* feed.live).toEqual([typed.id])
+
+      yield* source.publish({
+        id: Event.ID.make("evt_bad"),
+        created: Date.now(),
+        type: Credential.Event.Switched.type,
+        data: { credentialID: Credential.ID.make("cred_test"), integrationID: IntegrationID.make("openai") },
+      })
+      expect(yield* feed.live).toEqual([])
+    }),
+  )
+
+  test("offers nothing that takes a subscription ID: subscribe and open take only event types", () => {
+    // ACF: CP-int-017. A source check of the feed's whole surface: a lookup, close or resume by ID would add a key here.
+    const surface = Effect.runSync(
+      Effect.scoped(EventFeed.make(makeSource().observe).pipe(Effect.map((feed) => Object.keys(feed).sort()))),
+    )
+    expect(surface).toEqual(["live", "open", "subscribe"])
+  })
 })
