@@ -34,7 +34,7 @@ merge. Many of these changes began as patches that ACF's agents used daily on Op
 
 ## What ACF adds
 
-Each feature below has one of four statuses:
+Each feature below has one of five statuses:
 
 - _On by default_: active without any setting. The entry says how it differs from upstream.
 - _On in ACF's configuration_: off by default, and turned on by ACF's [configuration
@@ -42,6 +42,7 @@ Each feature below has one of four statuses:
   _Configure_).
 - _Off unless you turn it on_: off by default and in the template.
 - _For plugins_: does nothing until a plugin uses it.
+- _Separate tool_: not part of OpenCode; you install it and run ACF through it.
 
 | Feature | What it does | Status |
 | --- | --- | --- |
@@ -59,6 +60,7 @@ Each feature below has one of four statuses:
 | [Stored notices](#stored-notices) | Supported notices are stored as messages in the conversation, removing one cause of invalidated thinking blocks on Claude models and of prompt-cache misses on GPT models | On by default |
 | [Delegation cache keep-alive](#delegation-cache-keep-alive) | Re-sending a waiting agent's last eligible request can keep its prompt cache alive while it waits for subagents, so resuming need not write it again | Off unless you turn it on |
 | [Context-management API](#context-management-api) | OpenCode saves and applies a context plugin's decisions for the sessions it manages | For plugins |
+| [Update and rollback launcher](#update-and-rollback-launcher) | Prepare a release or your own build while you keep working, switch to it with one command, and go back with one | Separate tool |
 
 The incidents and figures below come from ACF's own records of its work; [ACF-CHANGES.md](ACF-CHANGES.md) gives each
 with the change it prompted.
@@ -289,6 +291,53 @@ prepares each request. Native compaction stays off while a plugin manages a sess
 OpenCode can hand it back to native compaction if the plugin declines it or OpenCode confirms the plugin was disabled or
 removed; a load failure alone does not hand it back.
 
+### Running ACF
+
+#### Update and rollback launcher
+
+_A separate tool in `acf/launcher`; it changes nothing in OpenCode._ Prepare a release while you keep working, switch
+to it with one command, and go back with one. ACF's own daily build is updated the same way, by the launcher this one
+generalizes.
+
+When you run ACF from a clone, moving to a new build means checking it out and installing its packages in the folder
+you run from, while OpenCode's background service keeps running the code it started with; going back means doing it
+again.
+
+The launcher keeps two builds, called slots, as Git worktrees of your clone. `acf-update prepare <release>` checks a
+release, or any branch or commit of your own, out into the slot not in use, installs its packages and test-starts it in
+a throwaway folder while you keep working. `acf-update apply` holds new ACF windows, waits for open ones to close, asks
+before stopping sessions that are still running, switches to the prepared build and lets the held windows open once its
+service answers. `acf-rollback` returns to the build you updated from. The `acf` command it installs runs the current
+build with the launcher's own folders.
+
+If the new build does not start, the launcher returns to the one you had, or, if it cannot do that safely, leaves ACF
+stopped and tells you why; to fix forward, prepare a corrected build and run the same command again. The launcher
+stops only a service it identifies as its own home's, through OpenCode's own `service stop`. A window opened with `acf`
+while no switch runs connects as OpenCode's windows do; that it cannot end a service that is slow to start relies on
+the client fix in this release, [A busy service is waited for](#a-busy-service-is-waited-for).
+
+A newer build can change the tables in OpenCode's database (a migration), and an older build should not open the
+database afterwards. The launcher switches freely between builds that leave the database as it is, such as releases on
+the same OpenCode base; it refuses a build that would migrate the database before stopping anything, and you stay on the
+build you have. `acf-update apply --migrate` goes ahead anyway: it is one-way, the launcher makes no copy of the
+database, and afterwards `acf-rollback` cannot return to the build you had; if you want a way back, close ACF's windows,
+stop ACF and copy `~/acf-oc-home/data` yourself first. Going back runs the older build on your current configuration, so settings
+only the newer build knows are not applied; release notes say when going back between releases needs a configuration
+change, and for your own builds that is yours to check. It does not undo files changed on disk or actions taken through
+tools or providers.
+
+```bash
+git fetch --tags                         # in your clone, for a new release
+acf-update prepare <release or commit>
+acf-update apply
+acf-rollback                             # only if you need to go back
+```
+
+On Windows the commands are `.cmd` files, and `acf-rollback.cmd` can be double-clicked; on Linux they are shell
+scripts. TODO(release): Linux was tested on Ubuntu 24.04 under WSL 2; macOS is not supported yet. Run `apply` and
+`acf-rollback` in a terminal of your own, not in a shell inside OpenCode, and close ACF windows you started some other
+way, including the desktop app. [docs/acf/launcher.md](docs/acf/launcher.md) has the details.
+
 ## Part of ACF
 
 ACF itself, the protocols, roles and skills its agents work by, lives in the [ACF
@@ -328,7 +377,8 @@ existing one.
 - [Git](https://git-scm.com).
 - [Bun](https://bun.sh) 1.4.4, the version `package.json` declares (`packageManager`). The source run described here
   also works with Bun 1.4.2 (see _Platform status_), but the build and release scripts require `^1.4.4` and `bun run
-  typecheck` uses `bun check`, so use 1.4.4 for those.
+  typecheck` uses `bun check`, so use 1.4.4 for those. The launcher prepares a build only with the Bun version that
+  build declares.
 - [Node.js](https://nodejs.org) on `PATH` if you run the test suites; a few tests start it (tested with 24.12).
 
 ## Get the source
@@ -338,24 +388,38 @@ git clone https://github.com/DefendTheDisabled/acf-opencode.git
 cd acf-opencode
 git tag --list '*-acf.*'        # ACF's releases
 git checkout v2.2.5-acf.1       # use the release your plugins name
-bun install --frozen-lockfile
+bun install --frozen-lockfile   # for the tests and the manual first run; the launcher installs each build it prepares
 ```
 
 ## First run: keep it separate
 
 A source checkout uses OpenCode's usual config, data, state and cache folders unless you override them, and an existing
 OpenCode installation keeps its settings, plugins and sign-ins there. Source checkouts that share a data folder and keep
-the default database for source runs open the same `opencode-local.db` file. The [first-run
-guide](docs/acf/first-run.md), with commands for bash and PowerShell, gives ACF its own folders, database and service
-port, defines the `acf` command that the rest of this README uses, connects a model provider and starts ACF in a project
-you trust. Follow it before the first launch, then turn on ACF's features as _Configure_ describes.
+the default database for source runs open the same `opencode-local.db` file. The
+[launcher](#update-and-rollback-launcher) gives ACF folders, a database and a service port of its own. Install it from
+your clone, giving the release to start with, and add the folder it prints to your `PATH`:
+
+```bash
+bun --no-env-file --no-install acf/launcher/launcher.ts install v2.2.5-acf.1   # creates ~/acf-oc-home, starts ACF's service
+acf auth login                         # connect a model provider
+acf models                             # list the models it can use
+acf ~/path/to/project                  # a full path; Windows: acf C:\path\to\project
+acf-update stop                        # stop ACF's service when you are done
+```
+
+TODO(release): confirm after the fresh-install qualification on Windows and Linux. Start in a project you trust:
+OpenCode reads configuration from the project and the folders above it. To set things up by hand instead, follow the
+[first-run guide](docs/acf/first-run.md), which defines its own `acf` command. If you set a home up that way first,
+stop its service with that `acf service stop` and close its windows before you install the launcher there. Then turn
+on ACF's features as _Configure_ describes.
 
 ## Configure
 
 Start from [acf/config/opencode.example.jsonc](acf/config/opencode.example.jsonc). Copy it, fill in the values in angle
-brackets, and save it as `opencode.jsonc` in OpenCode's config folder (`acf debug paths` shows it), or set
-`OPENCODE_CONFIG` to its path in the shell that starts the background service. Save it while ACF's service is stopped
-(the first-run guide ends with `acf service stop`), so the service reads it when it starts. One provider and one model
+brackets, and save it as `opencode.jsonc` in OpenCode's config folder: `acf-update status` prints it, or, after the
+manual first run, `acf debug paths` does. With the manual route you can instead set `OPENCODE_CONFIG` to its path in the
+shell that starts the background service; the launcher clears that variable and uses its own folder. Save it while
+ACF's service is stopped (`acf-update stop`, or `acf service stop` on the manual route), so the service reads it when it starts. One provider and one model
 profile per agent are enough to begin. The agents' prompts come from the ACF hub: put its prompts folder next to your
 copy of the template, or delete the template's `system` lines to use OpenCode's default prompt. OpenCode logs a warning
 if a referenced prompt file is missing or unreadable; an agent whose `system` resolves to empty uses OpenCode's default
@@ -414,6 +478,9 @@ bun run --cwd packages/tui test
 
 Most packages use `bun run --cwd packages/<name> test`. _Platform status_ lists the failures ACF knows about.
 
+The launcher's tests run from its folder, `bun test` in `acf/launcher`; they start and stop real processes and take
+several minutes on Windows. [docs/acf/launcher.md](docs/acf/launcher.md#tests) describes them.
+
 On Windows, if your user folder holds a `.opencode` folder, run the suites with `TEMP` set outside your user folder. Config discovery walks up from each test's temporary project, so two upstream config tests otherwise find that folder and fail.
 
 ## Platform status
@@ -456,6 +523,8 @@ release's last code changes. Apart from the timeouts above, the only differences
 that check for Bun 1.4.4 and fail on 1.4.2.
 
 In a shallow clone, 2 tests that compare a file with an earlier ACF commit are skipped.
+
+TODO(release): the launcher's tests (`acf/launcher`) and its qualification on a real build, on both platforms.
 
 macOS has not been tested.
 
