@@ -20,6 +20,7 @@ import type {
   PeerSetupFailure,
   RegisteredContact,
   ServiceID,
+  ServiceMatches,
   ValidatedSnapshot,
   Validity,
 } from "./contract.js"
@@ -651,41 +652,41 @@ export class Vault {
         )
       }
       requireActive(taken.registry, profile, ownGrant)
-      try {
-        const checked = verifyCertificate(profile, ownGrant, clock())
-        const id = InterlinkNetworkIdentity.keyID(InterlinkNetworkIdentity.readKey(ownGrant.grant.homePublicKey))
-        const key = this.keyHeld(taken.registry, id, ownGrant.grant.homePublicKey)
-        return new Provider(
-          this,
-          reference,
-          paths,
-          lease,
-          clock,
-          { type: "active", own },
-          { key, chain: checked.chain },
-          null,
-          checked.verify,
-          this.controls,
-        )
-      } catch (cause) {
-        // Positive grant/binding proof survives a credential fault. N-07 consumes this off result, never unavailable.
-        return new Provider(
-          this,
-          reference,
-          paths,
-          lease,
-          clock,
-          { type: "active", own },
-          null,
-          {
-            cause: "identity",
-            observation: cause instanceof Error ? cause.message : "The local TLS credential could not be loaded",
-            since: clock(),
-          },
-          null,
-          this.controls,
-        )
-      }
+      const credential = (() => {
+        try {
+          const checked = verifyCertificate(profile, ownGrant, clock())
+          const id = InterlinkNetworkIdentity.keyID(InterlinkNetworkIdentity.readKey(ownGrant.grant.homePublicKey))
+          const key = this.keyHeld(taken.registry, id, ownGrant.grant.homePublicKey)
+          return { material: { key, chain: checked.chain }, failure: null, verify: checked.verify }
+        } catch (cause) {
+          // Positive grant/binding proof survives a credential fault; N-07 must not map it to unavailable.
+          return {
+            material: null,
+            failure: {
+              cause: "identity",
+              observation: cause instanceof Error ? cause.message : "The local TLS credential could not be loaded",
+              since: clock(),
+            } satisfies PeerSetupFailure,
+            verify: null,
+          }
+        }
+      })()
+      // C20: all authority/credential IO is complete. Descriptive verification uses these immutable bytes after release.
+      taken.release()
+      const initialLabels = seedLabels(profile, taken.registry.generation, clock())
+      return new Provider(
+        this,
+        reference,
+        paths,
+        lease,
+        clock,
+        { type: "active", own },
+        credential.material,
+        credential.failure,
+        credential.verify,
+        this.controls,
+        initialLabels,
+      )
     } finally {
       taken.release()
     }
@@ -788,11 +789,16 @@ const unknownLabels = (): LabelSnapshot => ({
   ownContext: false,
 })
 
+type LabelEntry = {
+  hostID: HostID
+  serviceID: ServiceID
+  contextID: ContextID
+  value: LabelSnapshot
+  matchable: boolean
+}
+
 export class Provider {
-  private readonly labels = new Map<
-    string,
-    { hostID: HostID; serviceID: ServiceID; contextID: ContextID; value: LabelSnapshot }
-  >()
+  private readonly labels = new Map<string, LabelEntry>()
   constructor(
     private readonly vault: Vault,
     private readonly reference: Reference,
@@ -804,7 +810,14 @@ export class Provider {
     private readonly credentialFailure: PeerSetupFailure | null = null,
     private readonly checkCertificate: ((now: number) => void) | null = null,
     private readonly controls: BackendControls = {},
-  ) {}
+    initialLabels: readonly LabelEntry[] = [],
+  ) {
+    for (const entry of initialLabels)
+      this.labels.set(`${entry.contextID}\0${entry.hostID}\0${entry.serviceID}`, {
+        ...entry,
+        value: structuredClone(entry.value),
+      })
+  }
 
   /** Credential readiness is separate from the fixed enrollment fact; this does not open a listener. */
   readonly credentials = ():
@@ -842,13 +855,19 @@ export class Provider {
           const read = this.vault.sample(this.reference, this.paths, this.lease, service, context, this.clock())
           if ("type" in read) return read
           acquired = read.snapshot.release
+          const key = `${context}\0${read.hostID}\0${service}`
           if (read.labels)
-            this.labels.set(`${context}\0${read.hostID}\0${service}`, {
+            this.labels.set(key, {
               hostID: read.hostID,
               serviceID: service,
               contextID: context,
               value: structuredClone(read.labels),
+              matchable: read.snapshot.value.type === "valid",
             })
+          else {
+            const previous = this.labels.get(key)
+            if (previous) previous.matchable = false
+          }
           this.controls.cut?.("validity-return")
           return read.snapshot
         } catch (cause) {
@@ -894,6 +913,52 @@ export class Provider {
     if (hostIDs.length || serviceIDs.length) value.collisions = { hostIDs, serviceIDs }
     return value
   }
+
+  /** Descriptive lookup of the same verified view, not a fresh authority check or a service/context selection. */
+  readonly resolve = (label: string, context?: ContextID): ServiceMatches => {
+    const key = InterlinkNetworkFormat.serviceLabelKey(label)
+    if (key === null) return Object.freeze([])
+    const matches = [...this.labels.values()].flatMap((entry) => {
+      if (!entry.matchable || (context !== undefined && entry.contextID !== context)) return []
+      return verifiedLabelKey(entry.value) === key ? [entry.serviceID] : []
+    })
+    return Object.freeze([...new Set(matches)].sort())
+  }
+}
+
+function verifiedLabelKey(value: LabelSnapshot): string | null {
+  if (
+    value.device.value === null ||
+    value.server.value === null ||
+    value.device.source === "unknown" ||
+    value.server.source === "unknown" ||
+    value.device.revision === null ||
+    value.server.revision === null
+  )
+    return null
+  return InterlinkNetworkFormat.serviceLabelKey(
+    `${InterlinkNetworkFormat.atom(value.device.value)}:${InterlinkNetworkFormat.atom(value.server.value)}`,
+  )
+}
+
+/** Descriptive boot seed from the already-held attachment snapshot, never a second read or authority cache. */
+function seedLabels(profile: LoadedProfile, revision: string, now: number): LabelEntry[] {
+  if (profile.state !== "active" || profile.requiredFeatures.length) return []
+  const context: ContextID = `host:${profile.hostID}`
+  return Object.entries(profile.selected).flatMap(([service, id]) => {
+    try {
+      const peer = grant(profile, id, service)
+      const admission = InterlinkNetworkIdentity.admissionID(context, service, peer.grant.grantID, null)
+      if (ended(profile, peer, admission, now)) return []
+      const address = registeredAddress(profile, peer)
+      if (address.conflict) return []
+      const value = labelFacts(profile, peer, revision, address.label, address.contact.addressVersion)
+      if (verifiedLabelKey(value) === null) return []
+      return [{ hostID: profile.hostID, serviceID: service, contextID: context, value, matchable: true }]
+    } catch {
+      return []
+    }
+  })
 }
 
 function grant(profile: LoadedProfile, id: string, service: ServiceID): Grant {

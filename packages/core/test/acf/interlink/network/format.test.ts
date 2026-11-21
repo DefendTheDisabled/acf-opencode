@@ -56,6 +56,27 @@ describe("peer reference grammar", () => {
 })
 
 describe("peer labels", () => {
+  test("service-label keys pin Unicode full uppercase, lossless escapes and their confusable boundaries", () => {
+    const key = InterlinkNetworkFormat.serviceLabelKey
+    expect(key("Café:daily")).toBe(key("cafe%CC%81:DAILY"))
+    expect(key("Straße:home")).toBe(key("STRASSE:HOME"))
+    expect(key("Fixture desk:Fixture%3Ahome")).toBe("FIXTURE%20DESK:FIXTURE%3AHOME")
+    expect(key("desk:%2541")).not.toBe(key("desk:%41"))
+    expect(key("İ:daily")).not.toBe(key("i:daily"))
+    expect(key("А:daily")).not.toBe(key("A:daily")) // Cyrillic versus Latin, not compatibility folding.
+    expect(key(" desk:daily")).not.toBe(key("desk:daily"))
+    for (const input of [
+      "desk:daily:extra",
+      "desk%3Adaily",
+      "desk:",
+      ":daily",
+      "desk:%",
+      "desk:%C0%AF",
+      "\ud800:daily",
+    ])
+      expect(key(input)).toBeNull()
+  })
+
   test("atoms are UTF-8 lossless and never expose delimiter or control bytes", () => {
     const input = "é😀 :@/%\u0000\n!'()*"
     const output = InterlinkNetworkFormat.atom(input)

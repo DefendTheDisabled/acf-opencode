@@ -383,7 +383,7 @@ describe("the private local registry", () => {
     withStore(async (f) => {
       const provider = attach(f)
       expect(provider.labelSnapshot(f.a.hostID, f.b.serviceID, f.context)).toMatchObject({
-        device: { value: null, source: "unknown", revision: null },
+        device: { value: "Fixture device", source: "host-profile", revision: "1" },
       })
       using snapshot = await take(provider, f.b.serviceID, f.context)
       const frozen = provider.labelSnapshot(f.a.hostID, f.b.serviceID, f.context)

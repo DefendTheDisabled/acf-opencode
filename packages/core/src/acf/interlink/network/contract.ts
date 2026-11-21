@@ -63,6 +63,8 @@ export type LabelSnapshot = {
   ownContext: boolean
   collisions?: { hostIDs: readonly HostID[]; serviceIDs: readonly ServiceID[] }
 }
+// ACF: CP-ocp-114 (revision-8.5 local label lookup; every match, never a routing choice).
+export type ServiceMatches = readonly ServiceID[]
 export type CredentialHolder = {
   kind: "credential-holder"
   serviceID: ServiceID

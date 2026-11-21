@@ -74,6 +74,19 @@ export function atom(value: string): string {
   )
 }
 
+/** ACF: CP-ocp-114. One reversible component grammar, one locale-independent label comparison rule. */
+export function serviceLabelKey(value: string): string | null {
+  const parts = value.split(":")
+  if (parts.length !== 2) return null
+  try {
+    const components = parts.map((part) => decodeURIComponent(part))
+    if (components.some((part) => !part.length)) return null
+    return components.map((part) => atom(part.normalize("NFC").toUpperCase().normalize("NFC"))).join(":")
+  } catch {
+    return null
+  }
+}
+
 export interface PeerFormatInput {
   hostID: HostID
   serviceID: ServiceID
