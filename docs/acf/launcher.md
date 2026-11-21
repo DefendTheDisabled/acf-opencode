@@ -152,6 +152,27 @@ applied. A rollback does not undo files changed on disk or actions taken through
 
 The launcher never writes `isc.jsonc` or your OpenCode configuration.
 
+Each OpenCode process the launcher starts that runs a build also gets that build's bundled skills, the `acf/skills`
+folder of its slot, as one inline configuration document in `OPENCODE_CONFIG_CONTENT`; `status` prints the folder. The
+launcher's own stops get none. OpenCode adds these skills to the ones your configuration lists. A skill name resolves
+once, from the source that loads last: the launcher's document loads after your global and project configuration
+(managed settings load later still), so for a skill of the same name the bundled copy is normally the one used; a
+configuration that itself names the slot's folder keeps that entry's earlier place. After a switch the service starts
+with the new build's copy. An `OPENCODE_CONFIG_CONTENT` you set yourself must be a JSON object whose `skills`, if
+present, is an array of strings; it is kept, with the launcher's entry added to its `skills`. Anything else refuses
+before anything changes, including JSONC and a document with OpenCode's `{env:...}` or `{file:...}` references, which
+the launcher cannot carry through the document it rewrites; put such settings in a configuration file. The launcher
+checks your document the same way whether or not the build bundles skills; with one that bundles none, a document it
+accepts passes on as written. Saved service settings may not set the variable, and a home whose path contains `{env:` or
+`{file:` is refused. The document applies when the service starts; an `acf` command does not reconfigure a service
+already running. Programs started from a shell inside ACF, an agent's included, inherit the whole document, so an
+OpenCode run from there sees the same skills and settings; keep secrets out of it. Interlink's test homes start without
+it. To turn the bundled Interlink skill off, deny it in your configuration: with
+`"permission": { "skill": { "sub-instance-interlink": "deny" } }` in effect, agents' skill guidance leaves it out and
+the skill tool refuses it by name, whichever configuration supplied it; an agent's or session's own rule can allow it
+again. It still appears in the skill list (`/api/skill`), and a deny does not withdraw a skill an agent has already
+loaded.
+
 ## Limits
 
 - One layout: the launcher home. ACF data in OpenCode's default folders is not used or moved. Setting `OPENCODE_CONFIG`

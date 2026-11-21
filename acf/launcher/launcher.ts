@@ -470,7 +470,7 @@ function bindingCheck(L: Layout, input: { settingsMayBeAbsent?: boolean; dbMayBe
       LAYOUT_NAMES.some((name) => (WIN ? name.toUpperCase() === key.toUpperCase() : name === key)),
     )
     if (moved.length)
-      refuse(`the service settings set ${moved.join(", ")}, which would move ACF's folders; with ACF stopped, remove ${moved.length === 1 ? "that name" : "those names"} from "env" in ${L.settings}`)
+      refuse(`the service settings set ${moved.join(", ")}, which would move ACF's folders or replace the configuration the launcher supplies; with ACF stopped, remove ${moved.length === 1 ? "that name" : "those names"} from "env" in ${L.settings}`)
   }
   // The database leaf: a regular file, or no entry at all (the plan decides whether a missing one may boot).
   try {
@@ -845,7 +845,8 @@ async function identifyClean(L: Layout): Promise<Found> {
   return again.kind === "stale" ? { kind: "held", reason: "another old service registration appeared; run the command again" } : again
 }
 
-function layoutEnv(L: Layout) {
+// A process that runs a build (slot given) gets that build's bundled skills; a stop gets none.
+function layoutEnv(L: Layout, slot?: Slot) {
   return {
     // OPENCODE_SERVICE_FILE names the service of the shell the launcher was started from, which may be another home's.
     ...without(baseEnv, [...LAYOUT_NAMES, "OPENCODE_SERVICE_FILE"]),
@@ -854,7 +855,57 @@ function layoutEnv(L: Layout) {
     XDG_STATE_HOME: path.join(L.home, "state"),
     XDG_CACHE_HOME: L.cache,
     OPENCODE_DB: L.db,
+    ...(slot ? skillsEnv(L, slot) : {}),
   }
+}
+
+// The bundled skills of the build a process runs, added to the config's own skills lists through one inline config
+// document (OPENCODE_CONFIG_CONTENT); the launcher writes no config file. A build without acf/skills gets none. A
+// document the user already passes in that variable is kept, with the launcher's entry added to its skills.
+const slotSkills = (L: Layout, slot: Slot) => path.join(slotDir(L, slot), "acf", "skills")
+function skillsEnv(L: Layout, slot: Slot, user = true): Record<string, string> {
+  const base = user ? userContent() : undefined
+  const dir = slotSkills(L, slot)
+  const bundled = fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true
+  // With nothing to add, the user's document passes on as written.
+  if (!bundled) return base ? { OPENCODE_CONFIG_CONTENT: base.text } : {}
+  const skills = [...((base?.doc.skills as string[] | undefined) ?? []), dir]
+  return { OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...base?.doc, skills }) }
+}
+
+// OpenCode replaces {env:NAME} and {file:path} anywhere in the variable's text before it parses it
+// (packages/core/src/config/variable.ts), matching from an opener up to the next closing brace, which may be the
+// document's own, and decoding the result with the text around it. The launcher rewrites the document to add its entry,
+// so neither the entry nor the user's document may carry an opener.
+const opener = /\{(?:env|file):/
+// Checked where a build starts (install, prepare's test start, a switch, acf), before the home is created at install.
+function homeReferences(home: string) {
+  if (opener.test(home))
+    refuse(`the home folder ${home} contains text OpenCode reads as the start of a {env:...} or {file:...} reference; install the launcher into another folder`)
+}
+
+// The user's own OPENCODE_CONFIG_CONTENT, checked once, before a command changes anything: a JSON object whose skills,
+// if present, is an array of strings, with no {env:...} or {file:...} reference: none in the text as written (a field
+// that JSON.parse drops as a duplicate included) and none produced by decoding (a brace written as \u007b becomes one
+// when the document is rewritten).
+function userContent(): { doc: Record<string, unknown>; text: string } | undefined {
+  const key = Object.keys(baseEnv).find((name) => same(name, "OPENCODE_CONFIG_CONTENT"))
+  if (key === undefined) return undefined
+  const text = baseEnv[key]
+  const value = (() => {
+    try {
+      return JSON.parse(text) as unknown
+    } catch {
+      return undefined
+    }
+  })()
+  const skills = value && typeof value === "object" ? (value as Record<string, unknown>).skills : undefined
+  if (!value || typeof value !== "object" || Array.isArray(value) || (skills !== undefined && !(Array.isArray(skills) && skills.every((item) => typeof item === "string"))))
+    refuse(`OPENCODE_CONFIG_CONTENT in your environment is not a JSON object the launcher can add its skills entry to; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
+  const doc = value as Record<string, unknown>
+  if (opener.test(text) || opener.test(JSON.stringify(doc)))
+    refuse(`OPENCODE_CONFIG_CONTENT in your environment uses OpenCode's {env:...} or {file:...} references, which the launcher cannot carry through the document it rewrites; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
+  return { doc, text }
 }
 
 function opencode(L: Layout, bun: string, slot: Slot, args: string[]) {
@@ -953,7 +1004,7 @@ async function startService(L: Layout, cfg: Config, slot: Slot, guard: () => Mig
   const expect = guard()
   if (typeof expect === "string") return { ok: false, spawned: false, reason: expect }
   if (fs.existsSync(L.registration)) return { ok: false, held: true, spawned: false, reason: "a registration appeared before start; nothing was started" }
-  const result = await command(opencode(L, cfg.bun, slot, ["service", "start"]), layoutEnv(L), timing.start)
+  const result = await command(opencode(L, cfg.bun, slot, ["service", "start"]), layoutEnv(L, slot), timing.start)
   const failure = `service start failed${result.err ? `: ${result.err}` : ""}`
   const found = await identify(L)
   if (found.kind !== "ok") return { ok: false, spawned: true, reason: result.code === 0 ? (found.kind === "held" ? found.reason : "no service registered") : failure }
@@ -1642,9 +1693,11 @@ async function smoke(L: Layout, cfg: Config, slot: Slot, migrations: MigrationSe
   })
   writeJson(path.join(dir, "config", "opencode", "service-local.json"), { port }, 0o600)
   const registration = path.join(dir, "state", "opencode", "service-local.json")
-  const run = (args: string[], limit: number) => command(opencode(L, cfg.bun, slot, args), env, limit)
+  // Only the test start gets the build's skills document; its stop, like every launcher-owned stop, gets none.
+  const run = (args: string[], limit: number, extra: Record<string, string> = {}) =>
+    command(opencode(L, cfg.bun, slot, args), { ...env, ...extra }, limit)
   say(`Test-starting slot ${slot} in a private folder...`)
-  const start = await run(["service", "start"], timing.smoke)
+  const start = await run(["service", "start"], timing.smoke, skillsEnv(L, slot, false))
   let problem: string | undefined
   // The test service is owned only when its registration's process is slot's service and answers with that
   // registration's password, naming itself.
@@ -1716,6 +1769,24 @@ function consoleLines(L: Layout, cfg: Config) {
       ? `  config files there: ${files.join(", ")}`
       : `  no config file yet; save acf/config/opencode.example.jsonc from the clone as ${path.join(L.config, "opencode.jsonc")}`,
   )
+  const current = loadState(L).current
+  if (current) {
+    const skills = fs.statSync(slotSkills(L, current.slot), { throwIfNoEntry: false })?.isDirectory() ? slotSkills(L, current.slot) : undefined
+    say(
+      skills
+        ? `Skills: ${skills} (the bundled skills of the current build; the launcher adds this folder to OpenCode's skills each time it starts that build and writes no config file)`
+        : `Skills: ${describe(current)} bundles none`,
+    )
+    // A home first set up by the manual first-run guide may list the clone's copy. A note only: skills only the clone has
+    // still come from that entry, and for a skill of the same name the launcher's later entry is normally the one used.
+    const clone = path.join(cfg.clone, "acf", "skills")
+    const forms = [clone, JSON.stringify(clone).slice(1, -1), clone.replace(/\\/g, "/")]
+    for (const name of files) {
+      const text = (() => { try { return fs.readFileSync(path.join(L.config, name), "utf8") } catch { return "" } })()
+      if (skills && forms.some((form) => text.includes(form)))
+        say(`  ${name} mentions ${clone}; for a skill of the same name, OpenCode normally uses the current build's copy, which the launcher adds after your configuration`)
+    }
+  }
   say(`ISC's settings file: ${path.join(L.config, "isc.jsonc")} (ISC's own file, not your OpenCode config)`)
   say("  in that file, under the console key, set launcher to:")
   say("  " + JSON.stringify([cfg.bun, "--cwd", L.launcher, "--no-env-file", "--no-install", path.join(L.launcher, "launcher.ts"), "run", "{folder}", "--session", "{session}"]))
@@ -1782,6 +1853,7 @@ const INSTALL_USAGE = "usage: launcher.ts install <release> [--home <folder>] [-
 async function install(args: string[]) {
   if (inShell()) refuse("run acf-update install in a terminal of your own, not in a shell inside OpenCode")
   const parsed = parseArgs(args, { flags: ["--fresh", "--yes"], values: ["--home"], positional: 1, usage: INSTALL_USAGE })
+  userContent()
   const ref = parsed.positional[0]
   const fresh = parsed.flags.has("--fresh")
   const yes = parsed.flags.has("--yes")
@@ -1795,6 +1867,7 @@ async function install(args: string[]) {
   if (WIN && !cmdPath(home)) refuse(`the home folder ${home} has characters a .cmd file cannot carry; choose another with --home`)
   if (WIN && !cmdPath(process.execPath)) refuse(`Bun's path ${process.execPath} has characters a .cmd file cannot carry; install Bun in a folder with plain letters`)
   if (inside(home, clone) || same(home, clone)) refuse("the launcher home cannot be inside the clone")
+  homeReferences(home)
   fs.mkdirSync(home, { recursive: true })
   const L = layout(home)
   const real = fs.realpathSync.native(home)
@@ -1927,6 +2000,7 @@ async function prepare(args: string[]) {
   platformCheck()
   const parsed = parseArgs(args, { flags: ["--yes"], values: ["--note"], positional: 1, usage: PREPARE_USAGE })
   const L = requireHome()
+  homeReferences(L.home)
   const change = (await lock(L, "change")) ?? refuse("another launcher command is running in this home; try again when it ends")
   const cfg = loadConfig(L)
   const state = loadState(L)
@@ -1966,6 +2040,7 @@ async function switchCommand(verb: "apply" | "rollback", args: string[]) {
   platformCheck()
   if (inShell()) refuse(`run ${verb === "apply" ? "acf-update apply" : "acf-rollback"} in a terminal of your own, not in a shell inside OpenCode`)
   if (verb === "rollback" && args.includes("--migrate")) refuse("acf-rollback does not accept --migrate")
+  userContent()
   const parsed = parseArgs(
     args,
     verb === "apply"
@@ -1974,6 +2049,7 @@ async function switchCommand(verb: "apply" | "rollback", args: string[]) {
   )
   const options = { yes: parsed.flags.has("--yes"), migrate: parsed.flags.has("--migrate") }
   const L = requireHome()
+  homeReferences(L.home)
   const change = (await lock(L, "change")) ?? refuse("another launcher command is running in this home; try again when it ends")
   const cfg = loadConfig(L)
   const state = loadState(L)
@@ -2050,6 +2126,8 @@ async function stopCommand(args: string[]) {
 async function run(args: string[]) {
   platformCheck()
   const L = requireHome()
+  homeReferences(L.home)
+  userContent()
   const admission = await lock(L, "admission", "ACF is switching builds; this window opens when it is done (Ctrl+C to leave).")
   await hook("run-admitted")
   const cfg = loadConfig(L)
@@ -2079,7 +2157,7 @@ async function run(args: string[]) {
   const child = Bun.spawn({
     cmd: opencode(L, cfg.bun, current.slot, passed),
     cwd: fs.existsSync(caller) ? caller : os.homedir(),
-    env: layoutEnv(L),
+    env: layoutEnv(L, current.slot),
     stdin: "inherit",
     stdout: "inherit",
     stderr: "inherit",
@@ -2208,4 +2286,4 @@ if (import.meta.main) {
   )
 }
 
-export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, command, Stop }
+export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, command, Stop, homeReferences }
