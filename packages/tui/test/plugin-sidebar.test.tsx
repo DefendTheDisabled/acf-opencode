@@ -34,16 +34,90 @@ test.each([150, 100])(
     await setup.waitFor(() => sidebar(setup, title) === !inline)
     // Only an inline sidebar takes width from the page; the overlay covers it.
     expect(page.width).toBe(width)
-    expect(setup.config().session?.sidebar).toBe(inline ? "hide" : "auto")
+    // ACF: the toggle is this window's; it never writes the shared TUI config (upstream saves it there).
+    expect(setup.config().session?.sidebar).toBeUndefined()
 
     setup.mockInput.pressKey("b", { ctrl: true })
     await setup.waitFor(() => sidebar(setup, title) === inline)
     expect(page.width).toBe(inline ? width - SESSION_SIDEBAR_WIDTH : width)
-    expect(setup.config().session?.sidebar).toBe(inline ? "auto" : "hide")
+    expect(setup.config().session?.sidebar).toBeUndefined()
     expect(await events(setup)).toEqual(["render:page-a"])
     expect(page.isDestroyed).toBe(false)
   },
 )
+
+// ACF: a toggle changes only the window it is made in. It holds while that window moves between sessions, each of
+// which has its own frame, and never writes the shared TUI config, so other windows keep the Settings value.
+test("the toggle is this window's: it holds across sessions and leaves the shared config alone", async () => {
+  await using setup = await createSidebarFixture({ width: 150 })
+  await ready(setup)
+  const root = setup.sessions.root
+  const other = setup.sessions.other
+  // A framed page shows the sidebar with no session header beside it, so the title in the right columns is the sidebar.
+  await press(setup, "F7", (frame) => frame.includes("PLUGIN PAGE A"))
+  expect(sidebar(setup, root.title)).toBe(true)
+  setup.mockInput.pressKey("b", { ctrl: true })
+  await setup.waitFor(() => !sidebar(setup, root.title))
+
+  // Another session gets a new frame; the window's choice holds there too.
+  await press(setup, "F12", (frame) => frame.includes(other.message.text))
+  await press(setup, "F7", (frame) => frame.includes("PLUGIN PAGE A"))
+  await setup.flush()
+  expect(sidebar(setup, other.title)).toBe(false)
+  expect(setup.config().session?.sidebar).toBeUndefined()
+
+  // Control: that session's sidebar does show once this window toggles it back on.
+  setup.mockInput.pressKey("b", { ctrl: true })
+  await setup.waitFor(() => sidebar(setup, other.title))
+  expect(setup.config().session?.sidebar).toBeUndefined()
+})
+
+// ACF: the Sidebar setting stays every window's default. Changing it, in this window or another, replaces this
+// window's earlier toggle.
+test("a change to the Sidebar setting replaces this window's toggle", async () => {
+  await using setup = await createSidebarFixture({ width: 150 })
+  await ready(setup)
+  const title = setup.sessions.root.title
+  await press(setup, "F7", (frame) => frame.includes("PLUGIN PAGE A"))
+  setup.mockInput.pressKey("b", { ctrl: true })
+  await setup.waitFor(() => !sidebar(setup, title))
+
+  // From its default, auto, the Settings row cycles the value to hide and then back to auto.
+  await openSidebarSetting(setup)
+  setup.mockInput.pressEnter()
+  await setup.waitFor(() => setup.config().session?.sidebar === "hide")
+  setup.mockInput.pressEnter()
+  await setup.waitFor(() => setup.config().session?.sidebar === "auto")
+  setup.mockInput.pressEscape()
+  await setup.waitForFrame((frame) => !frame.includes("Settings"))
+  // The setting is auto, and this window's earlier hide no longer holds.
+  await setup.waitFor(() => sidebar(setup, title))
+})
+
+// ACF: the same holds for a show. Hiding and then showing the sidebar here makes the frame force it open; the
+// Settings value hide still replaces that, without leaving the frame. Control: the same change with no earlier show.
+test.each([true, false])("the Sidebar setting hide replaces this window's show (earlier show: %p)", async (shown) => {
+  await using setup = await createSidebarFixture({ width: 150 })
+  await ready(setup)
+  const title = setup.sessions.root.title
+  await press(setup, "F7", (frame) => frame.includes("PLUGIN PAGE A"))
+  const pane = node(setup, "session-pane")
+  if (shown) {
+    setup.mockInput.pressKey("b", { ctrl: true })
+    await setup.waitFor(() => !sidebar(setup, title))
+    setup.mockInput.pressKey("b", { ctrl: true })
+    await setup.waitFor(() => sidebar(setup, title))
+  }
+  expect(sidebar(setup, title)).toBe(true)
+
+  await openSidebarSetting(setup)
+  setup.mockInput.pressEnter()
+  await setup.waitFor(() => setup.config().session?.sidebar === "hide")
+  setup.mockInput.pressEscape()
+  await setup.waitForFrame((frame) => !frame.includes("Settings"))
+  await setup.waitFor(() => !sidebar(setup, title))
+  expect(node(setup, "session-pane") === pane).toBe(true)
+})
 
 test("the page's own focused input and the native toggle key coexist", async () => {
   await using setup = await createSidebarFixture({ width: 150 })
@@ -356,6 +430,16 @@ async function search(setup: Fixture, query: string) {
   await setup.waitForFrame((frame) => frame.includes(query))
   await setup.flush()
   return setup.captureCharFrame()
+}
+
+// Opens Settings on its Sidebar row through the palette, as a user would.
+async function openSidebarSetting(setup: Fixture) {
+  setup.mockInput.pressKey("p", { ctrl: true })
+  await setup.waitFor(() => setup.renderer.currentFocusedEditor instanceof InputRenderable)
+  await setup.mockInput.typeText("side panel")
+  await setup.waitForFrame((frame) => /Sidebar\s+Settings · Session/.test(frame))
+  setup.mockInput.pressEnter()
+  await setup.waitForFrame((frame) => frame.includes("Settings") && /Sidebar\s+auto/.test(frame))
 }
 
 async function listed(setup: Fixture, query: string) {
