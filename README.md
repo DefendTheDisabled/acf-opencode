@@ -118,6 +118,12 @@ release's preparation was coordinated that way, across ACF's component projects.
 only a session's own subagents. Before Interlink, ACF's leads used an external messaging script that could not see a
 session stop, its work undone or OpenCode restart, and that came with a long written procedure.
 
+The fork also ships the `/sub-instance-interlink` skill with its command-line client, in `acf/skills`. Agents use it to
+reach a session by its ID, on their own service or on another one, and to set up and retire isolated test homes for
+trying a changed build; it works without native Interlink and grants no Interlink permission. The first-run guide's
+registration step lists `acf/skills` in a new home's `skills`; for an existing home, add the checkout's absolute
+`acf/skills` path to `skills` yourself. TODO(release): the launcher route.
+
 _In development: Interlink networking._ Its design is approved, and its first phase is being built: it links separate
 OpenCode homes, each running its own service, on one computer, over loopback with mutual TLS. It is not part of this
 release; it lands in a later one, after two-home tests pass on Windows and WSL and a field test is done. Later phases,
