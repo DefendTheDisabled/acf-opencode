@@ -173,7 +173,12 @@ export function createPluginContext(input: {
     },
     app: { version: host.app.version, channel: host.app.channel },
     renderer: host.renderer,
-    client: host.client.api,
+    // ACF: read when a plugin uses it. A managed reconnect replaces the window's client (context/client.tsx), and a
+    // client captured once at setup kept the old address and credentials, so a plugin's calls went to the old service.
+    // A plugin that keeps `ctx.client` in a variable still holds the client of that moment.
+    get client() {
+      return host.client.api
+    },
     data: host.data,
     session: {
       beforeCreate: (step) => sessionStep("beforeCreate", step),

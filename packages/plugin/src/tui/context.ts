@@ -604,6 +604,11 @@ export interface Context {
   readonly location: LocationRef | undefined
   readonly app: App
   readonly renderer: CliRenderer
+  /**
+   * The window's current client. Read it when you make a call: after a reconnect to a service that moved, it is a
+   * new client with the new address and credentials. A client kept in a variable, a handle made from it (such as
+   * `client.rpc(...)`) and a call already in flight stay with the service they were made for.
+   */
   readonly client: OpenCodeClient
   readonly data: Data
   readonly session: SessionSteps
