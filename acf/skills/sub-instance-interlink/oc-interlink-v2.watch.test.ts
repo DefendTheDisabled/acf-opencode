@@ -1068,6 +1068,20 @@ describe("CP-int-016 C2: one launch description, recorded once, rebuilt only fro
 })
 
 describe("CP-int-016 Q5: Windows Terminal receives literal arguments, and no ';'", () => {
+  function attachParameterBlock(script: string): string {
+    const block = /^param\(\n([\s\S]*?)\n\)\n\$ErrorActionPreference[ \t]*=/m.exec(script.replaceAll("\r\n", "\n"))?.[1]
+    if (block === undefined) throw new Error("Expected the attach-watch parameter block boundary")
+    return block
+  }
+  test("slices the same attach parameters with LF or CRLF and refuses a wrong boundary", async () => {
+    const lf = (await readFile(ATTACH, "utf8")).replaceAll("\r\n", "\n")
+    const block = attachParameterBlock(lf)
+    expect(attachParameterBlock(lf.replaceAll("\n", "\r\n"))).toBe(block)
+    expect(block).toContain("$Ledger"); expect(block).toContain("$TestRoot"); expect(block).not.toContain("$ErrorActionPreference")
+    const wrong = lf.replace("\n)\n$ErrorActionPreference", "\n)\n$WrongBoundary")
+    expect(wrong).not.toBe(lf)
+    expect(() => attachParameterBlock(wrong)).toThrow("Expected the attach-watch parameter block boundary")
+  })
   test("assertWatchArguments refuses a ';' anywhere in a named value, naming it, and accepts every other path character", () => {
     expect(() => assertWatchArguments({})).not.toThrow()
     expect(() => assertWatchArguments({ a: undefined, "control root": "C:\\Fixture Root\\a b\\control 'x' %y% Ω\\" })).not.toThrow()
@@ -1120,8 +1134,7 @@ describe("CP-int-016 Q5: Windows Terminal receives literal arguments, and no ';'
       "-BunConfig": bunArgv(f.launch)[1]!.slice("--config=".length), "-PathList": f.launch.path.split(";").join("|"), "-TestRoot": ROOT })
     expect(JSON.stringify(command)).not.toContain(PASSWORD)
     // Every parameter the CLI passes is a parameter the shipped script declares, and every mandatory one is passed.
-    const script = await readFile(ATTACH, "utf8")
-    const declared = [...script.slice(script.indexOf("param("), script.indexOf(")\n$ErrorActionPreference")).matchAll(/\$(\w+)/g)].map((match) => `-${match[1]}`)
+    const declared = [...attachParameterBlock(await readFile(ATTACH, "utf8")).matchAll(/\$(\w+)/g)].map((match) => `-${match[1]}`)
     expect(Object.keys(named).sort()).toEqual([...declared].sort())
   })
   test("a control root spelled with a trailing backslash and spaces reaches the same literal arguments as its canonical spelling", async () => {
