@@ -26,7 +26,7 @@
     "typecheck": "bun turbo typecheck --concurrency=3",
     "typecheck:tsc": "bun turbo typecheck:tsc --concurrency=3",
     "check": "bun run lint && bun run typecheck && bun run typecheck:acf",
-    "typecheck:acf": "bun check --no-script -p acf/launcher/tsconfig.json",
+    "typecheck:acf": "bun check --no-script -p acf/launcher/tsconfig.json && bun check --no-script -p acf/skills/tsconfig.json",
     "typecheck:profile": "bun script/profile-typecheck.ts",
     "typecheck:profile:packages": "bun script/profile-typecheck-packages.ts",
     "pack": "bun run script/pack.ts",
@@ -35,7 +35,8 @@
     "prepare": "husky",
     "random": "echo 'Random script'",
     "sso": "aws sso login --sso-session=opencode --no-browser",
-    "test": "echo 'do not run tests from root' && exit 1"
+    "test": "echo 'do not run tests from root' && exit 1",
+    "test:acf": "bun --cwd=acf/skills/sub-instance-interlink --config=./bunfig.toml --no-env-file --no-install test --max-concurrency=1 --timeout=45000 ./oc-interlink-v2.diagnostics.test.ts ./oc-interlink-v2.lifecycle.test.ts ./oc-interlink-v2.query.test.ts ./oc-interlink-v2.test.ts ./oc-interlink-v2.watch.test.ts ./watch-window.test.ts ./v2/test/linux-adapter.test.ts ./v2/test/loopback-model.test.ts ./v2/test/source-guards.test.ts"
   },
   "workspaces": {
     "packages": [

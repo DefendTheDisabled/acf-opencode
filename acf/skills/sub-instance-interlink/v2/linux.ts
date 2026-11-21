@@ -1,0 +1,247 @@
+// CP-int-016 Part L: Linux process and listener evidence for owned headless test homes (Ubuntu 24.04 on WSL2).
+// Evidence only. Nothing here stops, signals or adopts a process, and importing this module reads nothing:
+// ordinary HTTP commands never call it.
+import { readFileSync, readlinkSync, realpathSync, statSync } from "node:fs"
+import { lstat, readFile, readlink, realpath, stat, statfs } from "node:fs/promises"
+import { isIP } from "node:net"
+import { posix } from "node:path"
+
+export const LINUX_ONLY = "Linux process and listener evidence is available only on Linux"
+function demand(condition: unknown, message: string): asserts condition { if (!condition) throw new Error(message) }
+function requireLinux(): void { demand(process.platform === "linux", LINUX_ONLY) }
+const errno = (error: unknown): unknown => (error as { code?: unknown } | null)?.code
+function unprivileged(uid: number, euid: number): number {
+  demand(Number.isSafeInteger(uid) && uid > 0 && uid === euid, "Linux managed test homes need one unprivileged user: not root, no setuid")
+  return uid
+}
+
+// ---- Host: which boot, PID namespace, network namespace and user a record's numbers belong to ----
+
+export type LinuxHost = { ss: string; bootId: string; pidNamespace: string; netNamespace: string; uid: number }
+type Epoch = Omit<LinuxHost, "ss">
+export type RawEpoch = { uid: number; euid: number; pid: number; bootId: string; pidNamespace: string; netNamespace: string; status: string }
+
+// Pure validation of the facts epoch() reads, so the refusals can be tested without a Linux host.
+export function linuxEpochFrom(raw: RawEpoch): Epoch {
+  const uid = unprivileged(raw.uid, raw.euid)
+  const bootId = raw.bootId.trim()
+  demand(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(bootId), "Linux boot identity unavailable")
+  demand(/^pid:\[\d+\]$/.test(raw.pidNamespace) && /^net:\[\d+\]$/.test(raw.netNamespace), "Linux namespace identity unavailable")
+  // Exactly one NSpid value, equal to getpid(): this /proc numbers processes in the caller's own PID namespace.
+  // A /proc mounted from an outer namespace lists two or more values and would describe other processes.
+  const own = /^NSpid:\t(\d+)$/m.exec(raw.status)
+  demand(own && Number(own[1]) === raw.pid, "/proc does not describe the caller's own PID namespace")
+  return { bootId, pidNamespace: raw.pidNamespace, netNamespace: raw.netNamespace, uid }
+}
+function epoch(): Epoch {
+  requireLinux()
+  return linuxEpochFrom({ uid: process.getuid!(), euid: process.geteuid!(), pid: process.pid,
+    bootId: readFileSync("/proc/sys/kernel/random/boot_id", "utf8"), pidNamespace: readlinkSync("/proc/self/ns/pid"),
+    netNamespace: readlinkSync("/proc/self/ns/net"), status: readFileSync("/proc/self/status", "utf8") })
+}
+// Start ticks restart at every boot and PIDs are per namespace: a record is comparable only within one epoch.
+export function linuxEpoch(): string {
+  const now = epoch()
+  return `linux:${now.bootId}:${now.pidNamespace}:${now.netNamespace}:uid:${now.uid}`
+}
+export function linuxHost(ss: string): LinuxHost {
+  requireLinux()
+  demand(posix.isAbsolute(ss), "absolute Linux ss path required")
+  const tool = realpathSync(ss)
+  const info = statSync(tool)
+  demand(info.isFile() && (info.mode & 0o111) !== 0, "Linux ss is not an executable file")
+  return { ss: tool, ...epoch() }
+}
+export function assertLinuxHost(host: LinuxHost): void {
+  const now = linuxHost(host.ss)
+  for (const key of ["ss", "bootId", "pidNamespace", "netNamespace", "uid"] as const)
+    demand(now[key] === host[key], `Linux host ${key} differs from the recorded launch host; its records stay held`)
+}
+
+// ---- Process: /proc/<pid>/stat, exe and cmdline ----
+
+export type LinuxIdentity = { pid: number; parentPid: number; processStartedAtMs: number; executable: string; commandLine: string }
+export type LinuxProcess = { present: false } | { present: true; stamp: number; identity?: LinuxIdentity }
+export type LinuxStat = { state: string; parentPid: number; stamp: number }
+
+// "pid (comm) state ppid ... starttime ...". comm is set by the process and may hold spaces, parentheses and
+// newlines, so fields are counted from the LAST ")": the kernel's own fields after it never contain one.
+export function parseLinuxStat(text: string, pid: number): LinuxStat {
+  const close = text.lastIndexOf(")")
+  const fields = text.slice(close + 2).split(" ")
+  demand(text.startsWith(`${pid} (`) && text[close + 1] === " " && text.endsWith("\n") && fields.length > 20 &&
+    /^[A-Za-z]$/.test(fields[0]!) && fields.slice(1, 20).every((field) => /^-?\d+$/.test(field)), "unfamiliar /proc stat")
+  const parentPid = Number(fields[1]), stamp = Number(fields[19]) // stat fields 4 (ppid) and 22 (starttime, clock ticks since boot)
+  demand(Number.isSafeInteger(parentPid) && parentPid >= 0 && Number.isSafeInteger(stamp) && stamp >= 0, "unfamiliar /proc stat")
+  return { state: fields[0]!, parentPid, stamp }
+}
+// NUL-delimited argv, kept as an array; never re-tokenized. Undefined when it cannot be an exact argv
+// (kernel thread or zombie, a rewritten argument area without its terminator, bytes that are not UTF-8).
+export function parseLinuxCmdline(bytes: Uint8Array): string[] | undefined {
+  if (bytes.length === 0 || bytes[bytes.length - 1] !== 0) return undefined
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, -1)).split("\0") }
+  catch { return undefined }
+}
+
+export type ProcIo = { read: (path: string) => Promise<Uint8Array>; link: (path: string) => Promise<string>;
+  owner: (path: string) => Promise<number>; exists: (pid: number) => boolean }
+const procIo: ProcIo = {
+  read: (path) => readFile(path), link: (path) => readlink(path), owner: async (path) => (await stat(path)).uid,
+  // Signal 0 delivers nothing; it is the kernel's existence check in the caller's own PID namespace.
+  exists: (pid) => {
+    try { process.kill(pid, 0); return true } catch (error) {
+      if (errno(error) === "ESRCH") return false
+      if (errno(error) === "EPERM") return true // exists, another user's
+      throw error
+    }
+  },
+}
+async function statOf(pid: number, io: ProcIo): Promise<LinuxStat | undefined> {
+  let bytes: Uint8Array
+  try { bytes = await io.read(`/proc/${pid}/stat`) } catch (error) {
+    // Absence needs both witnesses: no /proc entry AND the kernel's ESRCH. An entry that is hidden (hidepid),
+    // unreadable or numbered by another namespace is unknown, never absent.
+    if ((errno(error) === "ENOENT" || errno(error) === "ESRCH") && !io.exists(pid)) return undefined
+    throw new Error("Linux process evidence unavailable")
+  }
+  return parseLinuxStat(Buffer.from(bytes).toString("latin1"), pid)
+}
+async function identityOf(pid: number, uid: number, seen: LinuxStat, io: ProcIo): Promise<LinuxIdentity | undefined> {
+  // Only the caller's own processes: another user's executable and command line are never read.
+  if (await io.owner(`/proc/${pid}`) !== uid) return undefined
+  // Same PID and network namespace as the caller; a visible process of a nested namespace is not this host's.
+  for (const name of ["pid", "net"])
+    if (await io.link(`/proc/${pid}/ns/${name}`) !== await io.link(`/proc/self/ns/${name}`)) return undefined
+  const executable = await io.link(`/proc/${pid}/exe`)
+  const argv = parseLinuxCmdline(await io.read(`/proc/${pid}/cmdline`))
+  // The kernel appends " (deleted)" once the file is replaced or removed: that path no longer proves the executable.
+  if (!posix.isAbsolute(executable) || executable.endsWith(" (deleted)") || !argv) return undefined
+  // processStartedAtMs carries the start ticks on Linux: exact for equality and order within one epoch, not wall-clock time.
+  return { pid, parentPid: seen.parentPid, processStartedAtMs: seen.stamp, executable, commandLine: JSON.stringify(argv) }
+}
+// { present: false } is positive absence. Anything that cannot be established throws: unknown is never absent.
+// identity is omitted when the process is present but its full proof is unavailable (another user's process,
+// a zombie, another namespace, a replaced executable, or a parent that changed during the sample).
+export async function sampleLinuxProcess(pid: number, uid: number, io: ProcIo, signal?: AbortSignal): Promise<LinuxProcess> {
+  demand(Number.isSafeInteger(pid) && pid > 0, "invalid PID")
+  signal?.throwIfAborted()
+  const before = await statOf(pid, io)
+  if (!before) return { present: false }
+  // A zombie thread-group leader can still have live threads holding its sockets, so it stays present.
+  const identity = before.stamp > 0 && !"ZXx".includes(before.state) ? await identityOf(pid, uid, before, io).catch(() => undefined) : undefined
+  signal?.throwIfAborted()
+  // The start identity is read again after the other reads: one PID, one incarnation for the whole sample.
+  const after = await statOf(pid, io)
+  if (!after) return { present: false }
+  demand(after.stamp === before.stamp, "Linux process changed while sampled")
+  return identity && after.parentPid === before.parentPid ? { present: true, stamp: before.stamp, identity } : { present: true, stamp: before.stamp }
+}
+function within<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((done, fail) => {
+    const abort = () => fail(signal.reason)
+    signal.addEventListener("abort", abort, { once: true })
+    work.then(done, fail).finally(() => signal.removeEventListener("abort", abort))
+  })
+}
+export async function linuxProcess(pid: number, signal?: AbortSignal): Promise<LinuxProcess> {
+  requireLinux()
+  const deadline = AbortSignal.timeout(5_000)
+  const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline
+  return await within(sampleLinuxProcess(pid, unprivileged(process.getuid!(), process.geteuid!()), procIo, bounded), bounded)
+}
+
+// ---- Listeners: `ss -ltnp` for the selected port, IPv4 and IPv6 ----
+
+export type ListenerEvidence = { known: boolean; pids: number[] }
+function address(value: string): boolean {
+  if (value === "*") return true // dual-stack wildcard
+  const match = /^(?:\[([0-9A-Fa-f:.]+)(?:%[^\s\]]+)?\]|([0-9.]+))(?:%\S+)?$/.exec(value)
+  return !!match && (match[1] ? isIP(match[1]) === 6 : isIP(match[2]!) === 4)
+}
+// One address family's output. known needs the header and, for every row, the selected port and a readable owner.
+// A listener whose owner ss cannot show (another user's socket), a row for another port, an unfamiliar or
+// incomplete line, or no header at all is unknown, never an empty result.
+export function parseSsListeners(text: string, port: number): ListenerEvidence {
+  const unknown: ListenerEvidence = { known: false, pids: [] }
+  const lines = text.split("\n")
+  if (lines.pop() !== "" || !/^State\s+Recv-Q\s+Send-Q\s+Local Address:Port\s+Peer Address:Port\s*Process\s*$/.test(lines.shift() ?? "")) return unknown
+  const found = new Set<number>()
+  for (const line of lines) {
+    // The process name is set by the process: one holding a quote cannot be parsed apart from a forged owner entry.
+    const row = /^LISTEN\s+\d+\s+\d+\s+(\S+):(\d+)\s+(\S+):\*\s+users:\((\("[^"]*",pid=\d+,fd=\d+\)(?:,\("[^"]*",pid=\d+,fd=\d+\))*)\)\s*$/.exec(line)
+    if (!row || Number(row[2]) !== port || !address(row[1]!) || !address(row[3]!)) return unknown
+    for (const owner of row[4]!.matchAll(/",pid=(\d+),fd=\d+\)/g)) {
+      const pid = Number(owner[1])
+      if (!Number.isSafeInteger(pid) || pid <= 0) return unknown
+      found.add(pid)
+    }
+  }
+  return { known: true, pids: [...found].sort((a, b) => a - b) }
+}
+async function family(ss: string, flag: "-4" | "-6", port: number, signal?: AbortSignal, remaining?: () => number): Promise<ListenerEvidence> {
+  const unknown: ListenerEvidence = { known: false, pids: [] }
+  const deadline = AbortSignal.timeout(Math.max(1, Math.floor(Math.min(5_000, remaining?.() ?? Infinity))))
+  const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline
+  if (bounded.aborted) return unknown
+  try {
+    // Numeric, listening TCP, owners, restricted by ss itself to the selected local port: no other port's owners are read.
+    const child = Bun.spawn([ss, "-l", "-t", "-n", "-p", flag, "sport", "=", `:${port}`],
+      { cwd: "/", env: { LC_ALL: "C" }, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+    let exited = false
+    const ended = child.exited.then((exitCode) => { exited = true; return exitCode })
+    const abort = () => { if (!exited) child.kill() } // Only this probe's own ss handle; never a listener's PID.
+    bounded.addEventListener("abort", abort, { once: true })
+    try {
+      const [exitCode, stdout, stderr] = await Promise.all([ended, new Response(child.stdout).text(), new Response(child.stderr).text()])
+      return exitCode === 0 && stderr === "" && !bounded.aborted ? parseSsListeners(stdout, port) : unknown
+    } finally { bounded.removeEventListener("abort", abort); if (!exited) { child.kill(); await ended } }
+  } catch { return unknown }
+}
+// One sample of both families for the selected port; either family unknown makes the whole sample unknown.
+export async function linuxListeners(port: number, ss: string, signal?: AbortSignal, remaining?: () => number): Promise<ListenerEvidence> {
+  requireLinux()
+  demand(Number.isInteger(port) && port > 0 && port <= 65535 && posix.isAbsolute(ss), "invalid Linux listener query")
+  signal?.throwIfAborted()
+  const samples = await Promise.all([family(ss, "-4", port, signal, remaining), family(ss, "-6", port, signal, remaining)])
+  signal?.throwIfAborted()
+  if (!samples.every((sample) => sample.known)) return { known: false, pids: [] }
+  return { known: true, pids: [...new Set(samples.flatMap((sample) => sample.pids))].sort((a, b) => a - b) }
+}
+
+// ---- Scratch parent: a real directory of the caller's own, closed to others, on local ext4 ----
+
+// ext2/3/4 share the magic. Bind the path to the deepest covering mount as well; do not accept 9p, overlay or unknown.
+const EXT_MAGIC = 0xef53
+export function coveringFileSystem(path: string, rows: string): string | undefined {
+  if (!posix.isAbsolute(path) || rows.length > 1024 * 1024 || !rows.endsWith("\n")) return undefined
+  let mount = "", type: string | undefined
+  for (const row of rows.trimEnd().split("\n")) {
+    const split = row.indexOf(" - ")
+    if (split < 0) return undefined
+    const encoded = row.slice(0, split).split(" ")[4], fs = row.slice(split + 3).split(" ")[0]
+    if (!encoded?.startsWith("/") || !fs) return undefined
+    const prefix = encoded.replace(/\\(040|011|012|134)/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)))
+    if (!(path === prefix || path.startsWith(prefix === "/" ? "/" : `${prefix}/`))) continue
+    if (prefix.length > mount.length) { mount = prefix; type = fs }
+    else if (prefix === mount && type !== fs) type = undefined // Ambiguous overmount, never upgrade evidence.
+  }
+  return type
+}
+export type RootFacts = { real: string; directory: boolean; uid: number; mode: number; filesystem: number; mountType: string | undefined }
+export function assertPrivateLinuxRoot(path: string, facts: RootFacts, uid: number): void {
+  demand(posix.isAbsolute(path) && facts.real === path, "scratch root must be an absolute canonical path: no symlink, no relative part")
+  demand(facts.directory, "scratch root is not a directory")
+  demand(facts.uid === uid, "scratch root is owned by another user; it is never adopted, create your own")
+  demand((facts.mode & 0o777) === 0o700, "scratch root must be mode 0700: your own directory, closed to group and others")
+  demand(facts.filesystem === EXT_MAGIC && facts.mountType === "ext4", "scratch root must be on a verified local ext4 filesystem")
+}
+// For an existing path. Checks only: it never creates, chmods or adopts anything, and it does not vouch for the
+// directories above this one.
+export async function requirePrivateLinuxRoot(path: string): Promise<void> {
+  requireLinux()
+  const uid = unprivileged(process.getuid!(), process.geteuid!())
+  demand(posix.isAbsolute(path), "scratch root must be an absolute canonical path: no symlink, no relative part")
+  const [info, real, filesystem, mounts] = await Promise.all([lstat(path), realpath(path), statfs(path), readFile("/proc/self/mountinfo", "utf8")])
+  assertPrivateLinuxRoot(path, { real, directory: info.isDirectory(), uid: info.uid, mode: info.mode,
+    filesystem: Number(filesystem.type), mountType: coveringFileSystem(path, mounts) }, uid)
+}
