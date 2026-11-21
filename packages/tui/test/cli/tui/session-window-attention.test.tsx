@@ -103,20 +103,15 @@ for (const resource of ["permission", "form"] as const)
       if (!data) throw new Error("The real Data provider was not observed")
       app.mockInput.pressKey("F6")
       const other = resource === "permission" ? "form" : "permission"
-      await app.waitForFrame(
-        (frame) =>
-          frame.includes("2 inactive sessions") &&
-          fake.replies.size === 2 &&
-          data.session[other].list(a) !== undefined &&
-          data.session[other].list(b) !== undefined,
-      )
+      await app.waitForFrame((frame) => frame.includes("2 inactive sessions") && fake.replies.size === 2)
+      // ACF: an empty reply over nothing is not stored, so a read's end shows as its in-flight sync settling, not as a
+      // stored empty list. Each call here joins the view's read of that session; it starts none.
+      await Promise.all([a, b].map((id) => data.session[other].sync(id)))
       // Positive calibration: this observer must see the production component's actual fold calls, never just zero.
       expect(builds.mock.calls.length).toBeGreaterThan(0)
       const before = builds.mock.calls.length
       for (const reply of fake.replies.values()) reply.resolve(json({ data: [] }))
-      await app.waitForFrame(
-        () => data.session[resource].list(a) !== undefined && data.session[resource].list(b) !== undefined,
-      )
+      await Promise.all([a, b].map((id) => data.session[resource].sync(id)))
       await app.renderOnce()
       expect(builds.mock.calls.length).toBe(before)
       app.events.emit({

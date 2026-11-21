@@ -2174,6 +2174,10 @@ export function createData(config: CreateDataInput) {
                 if (request === undefined) current.delete(id)
                 else current.set(id, request)
               })
+              // ACF: nothing to record over nothing. A large family's members are read at once, almost all with no
+              // request, and each new empty entry notified every reader of the permission map. Readers treat a
+              // missing entry as an empty one.
+              if (current.size === 0 && !store.session.permission[sessionID]?.length) return
               setStore("session", "permission", sessionID, [...current.values()])
             } finally {
               if (permissionUpdates.get(sessionID) === updates) permissionUpdates.delete(sessionID)
@@ -2228,6 +2232,8 @@ export function createData(config: CreateDataInput) {
             const started = deletionEpoch
             const list = await api().session.form.list({ sessionID }).catch(evictMissing)
             if ((deletedAt.get(sessionID) ?? 0) > started) return
+            // ACF: as for permissions, an empty reply over no forms writes nothing.
+            if (list.length === 0 && !store.session.form[sessionID]?.length) return
             setStore("session", "form", sessionID, list)
           })
         },
