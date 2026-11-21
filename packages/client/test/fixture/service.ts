@@ -44,7 +44,27 @@ if (mode === "delayed" || mode === "delayed-failed" || mode === "coordinated" ||
 
 let requests = 0
 let version = "test"
-if (mode === "old" || mode === "handoff") version = "old"
+// ACF: old-starting reports 503 until released; rewrite-on-probe points the registration at the service registered in
+// the file named by its third argument when first probed; handoff-stall stops answering once it hands off terminals;
+// handoff-starting reports 503 once it hands off terminals; handoff-rekey rewrites its registration's password at every
+// handoff; probe-rekey rewrites it at every health probe after its first handoff, never at the handoff itself;
+// redirect sends its health probe to a closed port.
+let stalled = false
+let handed = false
+let rekeyed = 0
+if (
+  [
+    "old",
+    "handoff",
+    "old-starting",
+    "rewrite-on-probe",
+    "handoff-stall",
+    "handoff-starting",
+    "handoff-rekey",
+    "probe-rekey",
+  ].includes(mode)
+)
+  version = "old"
 if (mode === "incompatible") version = "1.9.0"
 if (mode === "compatible" || mode === "delayed-compatible") version = "2.1.0-next.1"
 const id = crypto.randomUUID()
@@ -70,12 +90,53 @@ const server = Bun.serve({
     }
     if (pathname === "/api/experimental/persistent-pty/handoff" && mode === "handoff-broken")
       return new Response(null, { status: 500 })
+    if (
+      pathname === "/api/experimental/persistent-pty/handoff" &&
+      (mode === "handoff-stall" || mode === "handoff-starting")
+    ) {
+      await writeFile(registration + ".prepared", JSON.stringify(handoff))
+      stalled = true
+      return Response.json({ handoff })
+    }
+    if (pathname === "/api/experimental/persistent-pty/handoff" && mode === "handoff-rekey") {
+      await writeFile(registration + ".prepared", JSON.stringify(handoff))
+      await rekey()
+      return Response.json({ handoff })
+    }
+    if (pathname === "/api/experimental/persistent-pty/handoff" && mode === "probe-rekey") {
+      await writeFile(registration + ".prepared", JSON.stringify(handoff))
+      handed = true
+      return Response.json({ handoff })
+    }
     if (pathname !== "/api/info") return new Response(null, { status: 404 })
+    // Once it has handed off, it keeps rewriting its credential, so no checked binding stands until a signal.
+    if (mode === "handoff-rekey" && rekeyed > 0) await rekey()
+    // The registration changes while the last health answer is on its way, after any check made before that probe.
+    if (mode === "probe-rekey" && handed) await rekey()
+    if (mode === "redirect") return Response.redirect("http://127.0.0.1:9/api/info", 302)
+    if (mode === "handoff-starting" && stalled) {
+      await appendFile(registration + ".requests", process.pid + "\n")
+      return Response.json(
+        { version, pid: process.pid, urls: [server.url.toString()], paths: { tmp: "/tmp/opencode" } },
+        { status: 503 },
+      )
+    }
+    if (mode === "handoff-stall" && stalled) {
+      await appendFile(registration + ".requests", process.pid + "\n")
+      return new Promise<Response>(() => {})
+    }
+    if (mode === "unauthorized" && !(await Bun.file(registration + ".release").exists()))
+      return Response.json({ error: "unauthorized" }, { status: 401 })
+    if (mode === "rewrite-on-probe" && delay !== undefined && !(await Bun.file(registration + ".rewritten").exists())) {
+      await writeFile(registration + ".rewrite", await Bun.file(delay).text())
+      await rename(registration + ".rewrite", registration)
+      await writeFile(registration + ".rewritten", "")
+    }
     if (mode === "protocol" && (await Bun.file(registration + ".missing-health").exists()))
       return new Response(null, { status: 404 })
     requests += 1
-    if (mode === "starting") await writeFile(registration + ".status-request", "")
-    if (mode === "hanging" || controlled === "hang") {
+    if (mode === "starting" || mode === "old-starting") await writeFile(registration + ".status-request", "")
+    if ((mode === "hanging" || controlled === "hang") && !(await Bun.file(registration + ".release").exists())) {
       await appendFile(registration + ".requests", process.pid + "\n")
       return new Promise<Response>(() => {})
     }
@@ -84,7 +145,7 @@ const server = Bun.serve({
       while (!(await Bun.file(registration + ".release").exists())) await Bun.sleep(5)
       return new Response(null, { status: 503 })
     }
-    if (mode === "starting" && !(await Bun.file(registration + ".release").exists()))
+    if ((mode === "starting" || mode === "old-starting") && !(await Bun.file(registration + ".release").exists()))
       return Response.json(
         { version, pid: process.pid, urls: [server.url.toString()], paths: { tmp: "/tmp/opencode" } },
         { status: 503 },
@@ -121,6 +182,16 @@ await writeFile(
   { mode: 0o600 },
 )
 await rename(registration + ".tmp", registration)
+// A service that reports something on stderr long after startup, when no client reads a pipe anymore.
+
+async function rekey() {
+  rekeyed += 1
+  await writeFile(
+    registration + ".rekey",
+    JSON.stringify({ id, version, url: server.url.toString(), pid: process.pid, password: `rotated-${rekeyed}` }),
+  )
+  await rename(registration + ".rekey", registration)
+}
 
 async function shutdown(signal?: NodeJS.Signals) {
   if (signal !== undefined) await writeFile(registration + ".signal", signal)
