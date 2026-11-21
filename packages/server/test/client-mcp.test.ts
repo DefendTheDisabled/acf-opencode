@@ -110,7 +110,7 @@ const until = (check: () => boolean | Promise<boolean>) =>
 
 const registryIDs = Effect.gen(function* () {
   const registration = yield* McpTool.Service
-  yield* registration.flush
+  yield* registration.flush()
   const registry = yield* Tool.Service
   return (yield* registry.list()).map((tool) => tool.id)
 })

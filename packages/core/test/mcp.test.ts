@@ -2283,7 +2283,7 @@ testEffect(Layer.empty).live("preserves plugin transforms through MCP catalog up
       const registry = yield* Tool.Service
       const registration = yield* McpTool.Service
       const bus = yield* Bus.Service
-      yield* registration.flush
+      yield* registration.flush()
       expect((yield* toolDefinitions(registry)).map((tool) => tool.name)).toEqual([
         "demo_search",
         "other_lookup",
@@ -2428,7 +2428,7 @@ testEffect(Layer.empty).effect("coalesces queued MCP tool notifications after in
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
     const bus = yield* Bus.Service
-    yield* registration.flush
+    yield* registration.flush()
     // Initial registration plus the flush's check that the registry is current.
     expect(reads).toBe(2)
     expect((yield* toolDefinitions(registry)).map((tool) => tool.name)).toEqual(["demo_read_1", "execute"])
@@ -2495,7 +2495,7 @@ testEffect(Layer.empty).effect("flush waits for a server that connects within it
       const registry = yield* Tool.Service
       const registration = yield* McpTool.Service
       yield* Deferred.await(gated.started)
-      const flush = yield* registration.flush.pipe(Effect.forkChild({ startImmediately: true }))
+      const flush = yield* registration.flush().pipe(Effect.forkChild({ startImmediately: true }))
       yield* Effect.yieldNow
       expect(flush.pollUnsafe()).toBeUndefined()
 
@@ -2516,14 +2516,14 @@ testEffect(Layer.empty).effect("flush stops waiting for a hung server when its s
       const mcp = yield* Mcp.Service
       const registration = yield* McpTool.Service
       yield* Deferred.await(gated.started)
-      const flush = yield* registration.flush.pipe(Effect.forkChild({ startImmediately: true }))
+      const flush = yield* registration.flush().pipe(Effect.forkChild({ startImmediately: true }))
       yield* TestClock.adjust("1999 millis")
       expect(flush.pollUnsafe()).toBeUndefined()
 
       yield* TestClock.adjust("1 millis")
       yield* Fiber.join(flush)
       // Past its window, the still-pending server no longer holds up a model call.
-      yield* registration.flush
+      yield* registration.flush()
       expect((yield* mcp.servers())[0]?.status).toEqual({ status: "pending" })
     }).pipe(
       // Shutting down mid-handshake would wait on the held request.
@@ -2537,7 +2537,7 @@ it.effect("advertises MCP output schemas to Code Mode", () =>
   Effect.gen(function* () {
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
     const toolSet = yield* registry.snapshot()
     const execute = toolSet.definitions.find((tool) => tool.name === "execute")
 
@@ -2563,7 +2563,7 @@ it.effect("forwards the invoking session through direct and Code Mode MCP tools"
     invocations = []
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
     const toolSet = yield* registry.snapshot()
 
     expect(toolSet.definitions.find((tool) => tool.name === "direct_lookup")?.inputSchema).not.toHaveProperty(
@@ -2612,7 +2612,7 @@ it.effect("returns content-only MCP results through Code Mode", () =>
     decision = Effect.void
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
     const toolSet = yield* registry.snapshot()
 
     expect(codeModeListings(toolSet.codeModeCatalog!).some((tool) => tool.path === "demo.status")).toBe(true)
@@ -2641,7 +2641,7 @@ it.effect("parses JSON text results from MCP tools without an output schema", ()
     decision = Effect.void
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
     const toolSet = yield* registry.snapshot()
 
     const run = (code: string) =>
@@ -2672,7 +2672,7 @@ it.effect("advertises MCP tools directly when Code Mode is disabled for the serv
   Effect.gen(function* () {
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
     const definitions = yield* toolDefinitions(registry)
     const execute = definitions.find((tool) => tool.name === "execute")
 
@@ -2689,7 +2689,7 @@ it.effect("fails the call when MCP reports isError", () =>
     decision = Effect.void
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
 
     const execution = yield* executeTool(registry, {
       sessionID: Session.ID.make("ses_mcp_is_error"),
@@ -2708,7 +2708,7 @@ it.effect("preserves MCP text and media content for the model", () =>
     decision = Effect.void
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
 
     const execution = yield* executeTool(registry, {
       sessionID: Session.ID.make("ses_mcp_media"),
@@ -2730,7 +2730,7 @@ it.effect("decodes text blobs and saves other MCP blobs instead of attaching the
     decision = Effect.void
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
 
     const execution = yield* executeTool(registry, {
       sessionID: Session.ID.make("ses_mcp_attachments"),
@@ -2757,7 +2757,7 @@ it.effect("waits for permission before calling an MCP tool", () =>
     decision = Deferred.await(permission)
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
     const toolSet = yield* registry.snapshot()
     expect(codeModeListings(toolSet.codeModeCatalog!).some((tool) => tool.path === "demo.search")).toBe(true)
 
@@ -2808,7 +2808,7 @@ it.effect("does not call MCP when permission is blocked", () =>
     )
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
     const toolSet = yield* registry.snapshot()
     expect(codeModeListings(toolSet.codeModeCatalog!).some((tool) => tool.path === "demo.search")).toBe(true)
 
@@ -2848,7 +2848,7 @@ it.effect("returns permission feedback instead of calling MCP", () =>
     decision = Effect.fail(new Permission.CorrectedError({ feedback: "Search the docs folder instead" }))
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
     const toolSet = yield* registry.snapshot()
 
     const execution = yield* toolSet.execute({

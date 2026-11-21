@@ -161,7 +161,7 @@ export const evaluate = Effect.fnUntraced(function* (
 const resolveCodeTools = Effect.fnUntraced(function* (paths: ReadonlyArray<string>) {
   const mcp = yield* McpTool.Service
   const tools = yield* Tool.Service
-  if (paths.length > 0) yield* mcp.flush
+  if (paths.length > 0) yield* mcp.flush()
   const registered = yield* tools.list()
   const resolved: Array<(typeof registered)[number]> = []
   for (const path of paths) {

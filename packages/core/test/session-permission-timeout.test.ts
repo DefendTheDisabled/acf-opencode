@@ -331,7 +331,7 @@ for (const codemode of [false, true]) {
             // McpTool.layer needs ToolOutput since upstream 94bc5662c4 (#57640); upstream's mcp.test.ts provides it the same way.
             Effect.provide(AppNodeBuilder.build(ToolOutput.node)),
           )
-          yield* Context.get(registered, McpTool.Service).flush
+          yield* Context.get(registered, McpTool.Service).flush()
           expect((yield* current.tools.list()).map((entry) => entry.id)).toContain("fixture_probe")
           const snapshot = yield* current.tools.snapshot()
           expect(snapshot.definitions.map((entry) => entry.name)).toContain(codemode ? "execute" : "fixture_probe")
@@ -436,7 +436,7 @@ for (const codemode of [false, true]) {
         ),
         Effect.provide(AppNodeBuilder.build(ToolOutput.node)),
       )
-      yield* Context.get(registered, McpTool.Service).flush
+      yield* Context.get(registered, McpTool.Service).flush()
       const asked = yield* requestFor("mcp_reason")
       const scripted = yield* TestLLM.Test
       yield* scripted.push(

@@ -3028,6 +3028,7 @@ export type ConfigEntry =
         continue_loop_on_deny?: boolean
         work_dir?: string
         content_filter_fallback?: ConfigContentFilterFallback
+        mcp_boot_wait_ms?: number
         cache_hold?: JsonValue
         experimental?: {
           fast_models?: Array<string>
