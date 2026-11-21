@@ -180,7 +180,7 @@ describe("install", () => {
     "T-INSTALL-5 a database deleted after the first start: acf and apply refuse 'database missing'",
     async () => {
       const h = await prepared("install-deleted")
-      ok(await h.run(["run", "service", "stop"]))
+      ok(await h.run(["stop"]))
       for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(db(h) + suffix, { force: true })
       const run = await h.run(["run", "--help"])
       expect(run.code).toBe(1)
@@ -385,7 +385,7 @@ describe("migrations", () => {
       const h = await installed("migrate-never")
       ok(await h.run(["prepare", "v1.1.0-acf.1"]))
       expect((await h.run(["rollback", "--migrate"])).out).toContain("does not accept --migrate")
-      ok(await h.run(["run", "service", "stop"]))
+      ok(await h.run(["stop"]))
       writeLedger(h, (handle) => handle.query("INSERT INTO migration VALUES ('20260101000009_elsewhere', 1)").run())
       const refused = await h.run(["apply", "--migrate", "--yes"])
       expect(refused.code).toBe(1)
@@ -514,12 +514,12 @@ describe("identification and stopping", () => {
     "T-STOP-2/3 a registration naming another live process refuses with no stop; a dead one with unchanged content is removed",
     async () => {
       const h = await installed("stop-foreign")
-      ok(await h.run(["run", "service", "stop"]))
+      ok(await h.run(["stop"]))
       const file = path.join(h.home, "state", "opencode", "service-local.json")
       const other = bystander()
       fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: other.pid, password: "p" }))
       const stops = h.records_("service-stop").length
-      const refused = await h.run(["run", "service", "stop"])
+      const refused = await h.run(["stop"])
       expect(refused.code).toBe(1)
       expect(refused.out).toContain("not this home's ACF service")
       expect(h.records_("service-stop").length).toBe(stops)
@@ -531,7 +531,7 @@ describe("identification and stopping", () => {
       expect(other.alive()).toBe(true)
       other.end()
       fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: 4_000_000, password: "p" }))
-      const stale = await h.run(["run", "service", "stop"])
+      const stale = await h.run(["stop"])
       ok(stale)
       expect(stale.out).toContain("Removed an old service registration")
       expect(stale.out).toContain("not running")
@@ -547,7 +547,7 @@ describe("identification and stopping", () => {
       h.setControl({ "*": { noSelfCheck: true } })
       const pid = registration(h).pid
       fs.rmSync(path.join(h.home, "state", "opencode", "service-local.json"))
-      const refused = await h.run(["run", "service", "stop"])
+      const refused = await h.run(["stop"])
       expect(refused.code).toBe(1)
       expect(refused.out).toContain("not registered")
       process.kill(pid)
@@ -556,7 +556,7 @@ describe("identification and stopping", () => {
   )
 
   test(
-    "T-STOP-5 acf service stop during an interrupted switch stops an identified service of this home; an unidentified one is refused",
+    "T-STOP-5 acf-update stop during an interrupted switch stops an identified service of this home; an unidentified one is refused; acf refuses OpenCode's own stop then",
     async () => {
       const h = await prepared("stop-pending")
       const clear = exitAt(h, "switch-admitted")
@@ -564,14 +564,17 @@ describe("identification and stopping", () => {
       clear()
       writeLedger(h, (handle) => handle.query("INSERT INTO migration VALUES ('20260101000009_elsewhere', 1)").run())
       expect((await h.run(["run", "--help"])).code).toBe(1)
-      const stopped = await h.run(["run", "service", "stop"])
+      const native = await h.run(["run", "service", "stop"])
+      expect(native.code, native.out).toBe(1)
+      expect(native.out).toContain("acf-update stop")
+      const stopped = await h.run(["stop"])
       ok(stopped)
       expect(registration(h)).toBeUndefined()
       const file = path.join(h.home, "state", "opencode", "service-local.json")
       const other = bystander()
       fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: other.pid, password: "p" }))
       const stops = h.records_("service-stop").length
-      expect((await h.run(["run", "service", "stop"])).code).toBe(1)
+      expect((await h.run(["stop"])).code).toBe(1)
       expect(h.records_("service-stop").length).toBe(stops)
       expect(other.alive()).toBe(true)
       other.end()
@@ -691,7 +694,7 @@ describe("windows at the door, locks and interrupted switches", () => {
       const run = await h.run(["run", "--help"])
       expect(run.code).toBe(1)
       expect(run.out).toContain("interrupted")
-      expect((await h.run(["run", "service", "stop"])).out).toContain("not running")
+      expect((await h.run(["stop"])).out).toContain("not running")
       const before = fs.readFileSync(path.join(h.home, "launcher", "state.json"), "utf8")
       const status = await h.run(["status"])
       ok(status)
@@ -701,7 +704,7 @@ describe("windows at the door, locks and interrupted switches", () => {
       ok(recovered)
       expect(recovered.out).toContain("Recovered")
       ok(await h.run(["run", "--help"]))
-      ok(await h.run(["run", "service", "stop"]))
+      ok(await h.run(["stop"]))
 
       const clear2 = exitAt(h, "switch-ready")
       expect((await h.run(["apply", "--yes"])).code).toBe(137)
@@ -830,7 +833,7 @@ describe("environment and settings", () => {
     "T-ENV-4 a data folder that is a junction or link refuses",
     async () => {
       const h = await installed("junction")
-      ok(await h.run(["run", "service", "stop"]))
+      ok(await h.run(["stop"]))
       const data = path.join(h.home, "data")
       fs.renameSync(data, data + "-real")
       fs.symlinkSync(data + "-real", data, WIN ? "junction" : "dir")
@@ -933,52 +936,31 @@ describe("review fixes", () => {
   const regFile = (h: Home) => path.join(h.home, "state", "opencode", "service-local.json")
 
   test(
-    "T-LIFE-1 lifecycle commands: stop and restart use the identified stop; help, extra arguments, misplaced or unsupported forms stop nothing; set and unset wait for ACF to be stopped",
+    "T-LIFE-1 OpenCode's own service commands go to OpenCode unchanged; acf-update stop is the identified stop and stops nothing it cannot identify",
     async () => {
       const h = await installed("lifecycle")
       const stops = () => h.records_("service-stop").length
-      const pid = () => registration(h)?.pid
-      const s0 = stops()
-      const p0 = pid()
-      // Help, extra arguments, misplaced commands, uninstall and set/unset while running: zero stops, same service.
       ok(await h.run(["run", "service", "stop", "--help"]))
-      for (const [args, text] of [
-        [["service", "stop", "now"], "takes no arguments"],
-        [["service", "restart", "now"], "takes no arguments"],
-        [["--session", "ses_x", "service", "stop"], "must come first"],
-        [["uninstall"], "not supported"],
-        [["service", "set", "port", "not-a-port"], "stop ACF first"],
-        [["service", "unset", "port"], "stop ACF first"],
-      ] as const) {
-        const refused = await h.run(["run", ...args])
-        expect(refused.code, refused.out).toBe(1)
-        expect(refused.out).toContain(text)
-      }
-      expect(stops()).toBe(s0)
-      expect(pid()).toBe(p0)
-      expect(h.records_("service-set").length).toBe(0)
-      // restart: the launcher's stop, then OpenCode's start of the current build (never OpenCode's restart).
-      const starts = h.records_("service-start").length
+      expect(h.records_("help").length).toBe(1)
       ok(await h.run(["run", "service", "restart"]))
+      expect(h.records_("service-restart").length).toBe(1)
+      expect(registration(h)).toBeDefined()
+      ok(await h.run(["run", "run", "--", "Please", "document", "service", "stop"]))
+      expect(h.records_("client").at(-1).args).toEqual(["run", "--", "Please", "document", "service", "stop"])
+      const s0 = stops()
+      ok(await h.run(["run", "service", "stop"]))
       expect(stops()).toBe(s0 + 1)
-      expect(h.records_("service-restart").length).toBe(0)
-      expect(h.records_("service-start").length).toBe(starts + 1)
-      expect(pid()).toBeDefined()
-      expect(pid()).not.toBe(p0)
-      // --print-logs may come first.
-      ok(await h.run(["run", "--print-logs", "service", "stop"]))
       expect(registration(h)).toBeUndefined()
-      // With ACF stopped, set passes on to OpenCode.
       ok(await h.run(["run", "service", "set", "port", "28999"]))
       expect(h.records_("service-set").length).toBe(1)
-      // A foreign registration: restart and stop refuse with no stop, set refuses.
+      // acf-update stop: strict arguments; a foreign registration is refused with nothing stopped.
+      expect((await h.run(["stop", "now"])).code).toBe(1)
+      expect((await h.run(["stop"])).out).toContain("not running")
       const other = bystander()
       fs.writeFileSync(regFile(h), JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: other.pid, password: "p" }))
       const s1 = stops()
-      for (const args of [["service", "restart"], ["service", "stop"], ["service", "set", "port", "1234"]]) {
-        const refused = await h.run(["run", ...args])
-        expect(refused.code, refused.out).toBe(1)
-      }
+      const refused = await h.run(["stop"])
+      expect(refused.code, refused.out).toBe(1)
       expect(stops()).toBe(s1)
       expect(other.alive()).toBe(true)
       other.end()
@@ -986,12 +968,11 @@ describe("review fixes", () => {
     },
     T,
   )
-
   test(
     "T-STATE-1 a stale registration reached through a redirected state folder is left as it is",
     async () => {
       const h = await installed("state-link")
-      ok(await h.run(["run", "service", "stop"]))
+      ok(await h.run(["stop"]))
       const state = path.join(h.home, "state", "opencode")
       const elsewhere = path.join(h.home, "..", "elsewhere-state")
       fs.renameSync(state, elsewhere)
@@ -999,7 +980,7 @@ describe("review fixes", () => {
       const stale = JSON.stringify({ id: "old", version: "local", url: "http://127.0.0.1:9", pid: 4_000_000, password: "p" })
       fs.writeFileSync(path.join(elsewhere, "service-local.json"), stale)
       try {
-        const refused = await h.run(["run", "service", "stop"])
+        const refused = await h.run(["stop"])
         expect(refused.code, refused.out).toBe(1)
         expect(refused.out).toContain("link or junction")
         expect(fs.readFileSync(path.join(elsewhere, "service-local.json"), "utf8")).toBe(stale)
@@ -1065,10 +1046,10 @@ describe("review fixes", () => {
     "T-STALE-1 a registration rewritten while an old one is being removed is kept",
     async () => {
       const h = await installed("stale-race")
-      ok(await h.run(["run", "service", "stop"]))
+      ok(await h.run(["stop"]))
       fs.writeFileSync(regFile(h), JSON.stringify({ id: "old", version: "local", url: "http://127.0.0.1:9", pid: 4_000_000, password: "p" }))
       const point = pause(h, "stale-remove")
-      const child = h.start(["run", "service", "stop"])
+      const child = h.start(["stop"])
       await point.reached()
       const other = bystander()
       const replacement = JSON.stringify({ id: "new", version: "local", url: "http://127.0.0.1:9", pid: other.pid, password: "p" })
@@ -1111,7 +1092,7 @@ describe("review fixes", () => {
       expect(held.out).toContain("still running")
       expect(h.state().pending.phase).toBe("starting")
       // acf service stop refuses too while that command runs: it could start a service after the stop reports none.
-      const stop = await h.run(["run", "service", "stop"])
+      const stop = await h.run(["stop"])
       expect(stop.code, stop.out).toBe(1)
       expect(stop.out).toContain("not stopped")
       expect(stop.out).toContain("still running")
@@ -1254,54 +1235,6 @@ describe("second review fixes", () => {
   }
 
   test(
-    "T-LIFE-2 a message that names a lifecycle command goes to OpenCode unchanged; set waits for windows to close and holds the door until it ends",
-    async () => {
-      const h = await installed("lifecycle-2")
-      const stops = () => h.records_("service-stop").length
-      const s0 = stops()
-      const p0 = registration(h).pid
-      ok(await h.run(["run", "run", "--", "Please", "document", "service", "stop"]))
-      expect(h.records_("client").at(-1).args).toEqual(["run", "--", "Please", "document", "service", "stop"])
-      ok(await h.run(["run", "run", "please", "uninstall", "the", "service", "stop", "thing"]))
-      expect(h.records_("client").at(-1).args).toEqual(["run", "please", "uninstall", "the", "service", "stop", "thing"])
-      // Words before the command can hide where it is: refused, nothing stopped.
-      const hidden = await h.run(["run", "-c", "run", "service", "stop"])
-      expect(hidden.code, hidden.out).toBe(1)
-      expect(hidden.out).toContain("must come first")
-      expect(stops()).toBe(s0)
-      expect(registration(h).pid).toBe(p0)
-      ok(await h.run(["run", "service", "stop"]))
-      // A window open while ACF is stopped could start the service again: set refuses.
-      const clientHold = path.join(h.home, "..", "client-hold")
-      fs.writeFileSync(clientHold, "")
-      const clientsBefore = h.records_("client").length
-      const window = h.start(["run", "models"], { env: { ACF_FIXTURE_HOLD: clientHold } })
-      await until(() => h.records_("client").length > clientsBefore, "the window")
-      const refused = await h.run(["run", "service", "set", "port", "28999"])
-      expect(refused.code, refused.out).toBe(1)
-      expect(refused.out).toContain("close ACF's windows first")
-      expect(h.records_("service-set").length).toBe(0)
-      fs.rmSync(clientHold)
-      expect(await window.exited).toBe(0)
-      // Nothing runs: set runs, and a window opened meanwhile waits until it ends.
-      const setHold = path.join(h.home, "..", "set-hold")
-      fs.writeFileSync(setHold, "")
-      h.setControl({ "*": { setHold } })
-      const set = h.start(["run", "service", "set", "port", "28999"])
-      await until(() => h.records_("service-set").length === 1, "service set")
-      const before = h.records_("client").length
-      const opening = h.start(["run", "models"])
-      await Bun.sleep(3000)
-      expect(h.records_("client").length).toBe(before)
-      fs.rmSync(setHold)
-      expect(await set.exited).toBe(0)
-      expect(await opening.exited).toBe(0)
-      expect(h.records_("client").length).toBe(before + 1)
-    },
-    T,
-  )
-
-  test(
     "T-FALLBACK-2 the build you had stops before its record clears: held with the record kept, then recovered",
     async () => {
       const h = await prepared("fallback-owner")
@@ -1361,7 +1294,7 @@ describe("second review fixes", () => {
       expect((await h.install(c, "v1.0.0-acf.1")).code).toBe(137)
       clear()
       expect(h.state().fresh_db).toBe(false)
-      ok(await h.run(["run", "service", "stop"]))
+      ok(await h.run(["stop"]))
       const aside = path.join(h.home, "..", "db-aside")
       fs.mkdirSync(aside)
       for (const name of ["acf.db", "acf.db-wal", "acf.db-shm"]) {
@@ -1397,7 +1330,7 @@ describe("second review fixes", () => {
   )
 
   test.skipIf(WIN)(
-    "T-BUN-1 a configured Bun of another version than the build declares: apply and restart refuse before anything stops",
+    "T-BUN-1 a configured Bun of another version than the build declares: apply refuses before anything stops",
     async () => {
       const h = await prepared("bun-other")
       const fake = path.join(h.home, "..", "fake-bun")
@@ -1411,9 +1344,6 @@ describe("second review fixes", () => {
         const apply = await h.run(["apply", "--yes"])
         expect(apply.code, apply.out).toBe(1)
         expect(apply.out).toContain("9.9.9")
-        const restart = await h.run(["run", "service", "restart"])
-        expect(restart.code, restart.out).toBe(1)
-        expect(restart.out).toContain("9.9.9")
         expect(registration(h).pid).toBe(p0)
         expect(h.records_("service-stop").length).toBe(stops)
         expect(h.state().pending).toBeUndefined()
@@ -1435,6 +1365,77 @@ describe("second review fixes", () => {
       const kept = fs.readdirSync(path.join(h.home, "tmp")).filter((name) => name.startsWith("smoke-"))
       expect(kept.length).toBe(1)
       for (const item of h.records_("serve").filter((record) => record.name === "F")) if (alive(item.pid)) process.kill(item.pid)
+    },
+    T,
+  )
+
+  test(
+    "T-FALLBACK-3 after a held fallback, another service of the old slot is neither adopted nor stopped; acf-update stop, then recovery",
+    async () => {
+      const h = await prepared("fallback-replaced")
+      h.setControl({ B: { serve: "fail", startTimeout: 4000 } })
+      const point = pause(h, "fallback-ready")
+      const child = h.start(["apply", "--yes"])
+      await point.reached()
+      const owner = registration(h)
+      process.kill(owner.pid)
+      await until(() => !alive(owner.pid), "the old service to end")
+      point.release()
+      expect(await child.exited).toBe(3)
+      expect(h.state().pending.owner.pid).toBe(owner.pid)
+      expect(startSlotService(h, "a")).toBe(0)
+      const replacement = registration(h)
+      const stops = h.records_("service-stop").length
+      const held = await h.run(["apply", "--yes"])
+      expect(held.code, held.out).toBe(3)
+      expect(held.out).toContain("cannot confirm")
+      expect(h.records_("service-stop").length).toBe(stops)
+      expect(alive(replacement.pid)).toBe(true)
+      expect(h.state().pending).toBeDefined()
+      ok(await h.run(["stop"]))
+      const recovered = await h.run(["apply", "--yes"])
+      ok(recovered)
+      expect(recovered.out).toContain("Recovered")
+      expect(h.state().pending).toBeUndefined()
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-8 a first install interrupted after its start was recorded: no database is created again without --fresh",
+    async () => {
+      const h = track(home("install-dispatched"))
+      const clear = exitAt(h, "switch-starting")
+      expect((await h.install(c, "v1.0.0-acf.1")).code).toBe(137)
+      clear()
+      expect(h.state().pending.phase).toBe("starting")
+      expect(fs.existsSync(db(h))).toBe(false)
+      const refused = await h.install(c, "v1.0.0-acf.1")
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("may have created a database")
+      expect(fs.existsSync(db(h))).toBe(false)
+      expect(h.state().pending).toBeDefined()
+      const fresh = await h.install(c, "v1.0.0-acf.1", ["--fresh"])
+      ok(fresh)
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.ledger()).toEqual(BASE)
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-9 the same interrupted install --fresh run again with its database present resumes on that database",
+    async () => {
+      const h = track(home("install-fresh-again"))
+      const clear = exitAt(h, "switch-ready")
+      expect((await h.install(c, "v1.0.0-acf.1", ["--fresh"])).code).toBe(137)
+      clear()
+      ok(await h.run(["stop"]))
+      expect(fs.existsSync(db(h))).toBe(true)
+      const again = await h.install(c, "v1.0.0-acf.1", ["--fresh"])
+      ok(again)
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.sentinel()).toEqual(["kept"])
     },
     T,
   )

@@ -27,7 +27,8 @@ These are the folders the [first-run guide](first-run.md) uses, so the launcher 
 
 | Command | What it does |
 | --- | --- |
-| `acf [OpenCode arguments]` | Runs the current build. No arguments, or `.`, means the folder you are in; otherwise give a full path. Other arguments, such as `acf auth login` or `acf models`, go to OpenCode unchanged. `acf service stop` stops the service the way a switch does (below); `acf service restart` checks the current build, stops the service the same way and starts it with OpenCode's `service start`. `acf service set`, `acf service unset` and `acf pair --remote` make OpenCode stop the service without the launcher's checks, so they run only while ACF is stopped and its windows are closed, and no window opens until they end. `acf uninstall` is refused (see _Removing the launcher_). These are recognized only as the command itself: a message that mentions them (`acf run -- ...`) goes to OpenCode unchanged. |
+| `acf [OpenCode arguments]` | Runs the current build. No arguments, or `.`, means the folder you are in; otherwise give a full path. All other arguments go to OpenCode unchanged, including OpenCode's own service commands (`acf service stop`, `restart`, `set`, `pair`, ...): those act on this home's service through OpenCode's own checks, as they would without the launcher. While a switch runs, `acf` waits; while a switch is interrupted, it refuses. |
+| `acf-update stop` | Stops ACF's service the way a switch does (below): only a service it identifies as this home's. It also works while a switch is interrupted. |
 | `acf-update install <release>` | Sets up the launcher home. Run it from your clone: `bun --no-env-file --no-install acf/launcher/launcher.ts install <release> [--home <folder>] [--fresh]`. |
 | `acf-update prepare <ref> [--note <text>] [--yes]` | Checks a release tag, or any branch or commit of your clone, out into the slot not in use, installs its packages and starts it once in a throwaway folder. You can keep working meanwhile. |
 | `acf-update apply [--migrate] [--yes]` | Switches to the prepared build. |
@@ -94,7 +95,7 @@ name it once the tag is set).
 
 ### Interrupted switches
 
-If the launcher is killed during a switch, `acf` refuses to open until the switch is resolved. `acf service stop` still
+If the launcher is killed during a switch, `acf` refuses to open until the switch is resolved. `acf-update stop` still
 works once any OpenCode stop or start command that the switch left running has ended. `acf-update status` describes
 what it finds. The next `apply` or `acf-rollback` resolves it. It first waits for any of OpenCode's own stop or start
 commands that the killed launcher left running; then it stops only a service it identifies as this home's, and starts
@@ -130,7 +131,7 @@ migration files in that build's slot, read from disk.
 
 `apply --migrate` is one way. Before anything stops, the launcher names the migrations and says that `acf-rollback`
 cannot return to the build you have afterwards. **The launcher makes no copy of the database and does not restore
-one.** If you want a way back, close every ACF window, stop ACF (`acf service stop`), copy the launcher home's `data`
+one.** If you want a way back, close every ACF window, stop ACF (`acf-update stop`), copy the launcher home's `data`
 folder yourself while nothing uses it, and then apply. After the migration, `acf-rollback` refuses before it stops
 anything, naming the migration and the build it cannot return to. If the new build migrates the database and then
 fails to start, the build you had cannot open it: ACF stays stopped, and the way on is a build that carries those
@@ -167,10 +168,10 @@ The launcher never writes `isc.jsonc` or your OpenCode configuration.
   path.
 - Moving or deleting your clone breaks the slots, which are its worktrees; `git -C <clone> worktree repair` mends them
   after a move.
-- `acf service stop` runs OpenCode's own stop, which needs the home's folders to be usable. If one is not (for example,
-  a folder replaced by a file), repair the folder. End a process yourself only when `acf-update status` identifies it
-  as this home's service ("Service: process N, slot a, ..."); a process number in a held or unidentified message
-  does not say whose the process is.
+- `acf-update stop` runs OpenCode's own stop for the service it identifies, which needs the home's folders to be
+  usable. If one is not (for example, a folder replaced by a file), repair the folder. End a process yourself only
+  when `acf-update status` identifies it as this home's service ("Service: process N, slot a, ..."); a process number
+  in a held or unidentified message does not say whose the process is.
 - When it reads the database, SQLite can leave its side files (`acf.db-wal`, `acf.db-shm`) beside it; this changes
   nothing in the database.
 - TODO(release): Windows 10 and Ubuntu 24.04 under WSL 2 were tested; macOS is refused until it is tested.
@@ -178,7 +179,7 @@ The launcher never writes `isc.jsonc` or your OpenCode configuration.
 ## Removing the launcher
 
 1. Close every ACF window (a window can start the service again), and let any switch in progress finish.
-2. Stop ACF: `acf service stop`.
+2. Stop ACF: `acf-update stop`.
 3. Check with `acf-update status` that it says "Service: not running" and no interrupted switch. If it says anything
    else, resolve that first; do not copy or delete while something may still write to the database.
 4. The launcher home holds ACF's database and configuration: copy what you want to keep, and check the copy.
