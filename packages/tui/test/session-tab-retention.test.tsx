@@ -24,13 +24,17 @@ function session(id: string, title: string) {
     title,
     projectID: "project",
     location: { directory },
+    agent: "build",
+    model: { providerID: "provider", id: "model" },
     cost: 0,
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
     time: { created: 0, updated: 0 },
   }
 }
 
-async function launch(failure: Failure) {
+// A prompt given at launch is sent only once the shown session's view has synced, so its arrival shows the view was
+// restored, not merely that the tab stayed.
+async function launch(failure: Failure, prompt?: string) {
   const state = await tmpdir()
   const file = path.join(state.path, "test", "tui", "tabs.json")
   await mkdir(path.dirname(file), { recursive: true })
@@ -42,18 +46,36 @@ async function launch(failure: Failure) {
     }),
   )
   const reads = { shown: 0 }
-  // "stale": every read of the shown session that arrives in the first half second is answered not-found when that
-  // half second ends, as by an older connection's requests; later reads find the session.
-  const burst = { closes: undefined as Promise<void> | undefined, closed: false }
+  const prompts: unknown[] = []
+  // "stale": reads of the shown session are answered not-found, as by an older connection's requests, until half a
+  // second after the route's own reload began (its child list is the family read's other half); later reads find the
+  // session. Keyed to the route's reload, so the route itself meets the stale answer, not only the speed label.
+  const burst = { closes: Promise.withResolvers<void>(), started: false, closed: false }
   const app = await createAppFixture({
     state: state.path,
     config: { animations: false, tabs: { enabled: true, scope: "global" } },
-    args: { sessionID: shown.id },
-    fetch: async (url) => {
+    args: prompt === undefined ? { sessionID: shown.id } : { sessionID: shown.id, prompt },
+    // With a launch prompt, the event stream is never dropped for idleness, so a view restored without a reconnect
+    // is the route's own doing: otherwise the stream's reconnect after Bun's 10 s idle limit reloads it anyway.
+    ...(prompt === undefined ? {} : { idleTimeout: 0 }),
+    fetch: async (url, request) => {
       if (url.pathname === "/api/agent")
         return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+      if (url.pathname === "/api/model")
+        return json({ location, data: [{ id: "model", providerID: "provider", name: "Model", variants: [] }] })
+      if (url.pathname === `/api/session/${shown.id}/prompt`) {
+        prompts.push(await request.json())
+        return json({ data: {} })
+      }
       if (url.pathname === "/api/session") {
         const parent = url.searchParams.get("parentID")
+        if (parent === shown.id && failure === "stale" && !burst.started) {
+          burst.started = true
+          void Bun.sleep(500).then(() => {
+            burst.closed = true
+            burst.closes.resolve()
+          })
+        }
         if (parent === shown.id && failure === "children")
           return json({ message: "child list unavailable" }, { status: 400 })
         return json({ data: parent ? [] : [shown, other], cursor: {} })
@@ -62,12 +84,7 @@ async function launch(failure: Failure) {
       if (url.pathname === `/api/session/${shown.id}`) {
         reads.shown++
         const early = failure === "stale" && !burst.closed
-        if (early) {
-          burst.closes ??= Bun.sleep(500).then(() => {
-            burst.closed = true
-          })
-          await burst.closes
-        }
+        if (early) await burst.closes.promise
         if (failure === "missing" || early)
           return json(
             { _tag: "SessionNotFoundError", sessionID: shown.id, message: `Session not found: ${shown.id}` },
@@ -90,6 +107,7 @@ async function launch(failure: Failure) {
   return {
     ...app,
     reads,
+    prompts,
     async saved() {
       const value: {
         global: { tabs: { sessionID: string }[] }
@@ -135,9 +153,6 @@ test.each([
   ["denied", "Access to this session was denied; its tab stays open"],
   ["children", "Couldn't reload this session; its tab stays open"],
   ["uncached", "Couldn't load this session; its tab stays open"],
-  // Which reader meets the old not-found answer (the route's reload, or the speed label's read before it) decides the
-  // wording; either way the current read finds the session.
-  ["stale", "its tab stays open"],
 ] satisfies [Failure, string][])(
   "after a reload that ends %s, the tab stays on screen and on disk",
   async (failure, notice) => {
@@ -151,6 +166,15 @@ test.each([
     expect(setup.captureCharFrame()).toContain(notice)
   },
 )
+
+test("after an earlier connection's not-found answer, the tab stays and its view is restored", async () => {
+  await using setup = await launch("stale", "RESUME_READY")
+  // The current read finds the session; the view reloads and the launch prompt then goes out, with no navigation and
+  // no reconnect.
+  await eventually(async () => setup.prompts.length > 0, "the launch prompt, sent once the view is restored")
+  expect(setup.prompts[0]).toMatchObject({ text: "RESUME_READY" })
+  expect(await settled(setup)).toEqual({ global: [shown.id, other.id], elsewhere: ["ses_elsewhere"] })
+})
 
 test("an archived session keeps its tab", async () => {
   await using setup = await launch("archived")
