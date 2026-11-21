@@ -46,6 +46,53 @@ test("releases the history load after a failed request", async () => {
   expect(attempts).toBe(2)
 })
 
+test("reports a failed page once, and the next page-up retries", async () => {
+  const failures: unknown[] = []
+  const loads = [Promise.reject(new Error("offline")), Promise.resolve()]
+  const prepend = createHistoryPrepend({
+    sessionID: () => "session-1",
+    more: () => true,
+    loadMore: () => loads.shift() ?? Promise.resolve(),
+    afterLayout: (continuation) => continuation(),
+    active: () => true,
+    scrollBy: () => undefined,
+    onError: (error) => failures.push(error),
+  })
+
+  expect(prepend()).toBe(true)
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(failures.map((error) => (error as Error).message)).toEqual(["offline"])
+
+  expect(prepend()).toBe(true)
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(failures).toHaveLength(1)
+  expect(loads).toHaveLength(0)
+})
+
+test("does not report a failed page for a session the reader has left", async () => {
+  let current = "session-1"
+  const failures: unknown[] = []
+  const load = Promise.withResolvers<void>()
+  const prepend = createHistoryPrepend({
+    sessionID: () => current,
+    more: () => true,
+    loadMore: () => load.promise,
+    afterLayout: (continuation) => continuation(),
+    active: (sessionID) => current === sessionID,
+    scrollBy: () => undefined,
+    onError: (error) => failures.push(error),
+  })
+
+  expect(prepend()).toBe(true)
+  current = "session-2"
+  load.reject(new Error("offline"))
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(failures).toEqual([])
+})
+
 test("does not move a different session after history loads", async () => {
   let current = "session-1"
   let resolveLoad: (() => void) | undefined

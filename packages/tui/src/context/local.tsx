@@ -8,6 +8,7 @@ import path from "path"
 import { useTuiPaths } from "./runtime"
 import { useArgs } from "./args"
 import { RGBA } from "@opentui/core"
+import type { AgentInfo } from "@opencode/client"
 import { readJson, writeJsonAtomic } from "../util/persistence"
 import {
   createModelPreferenceRepository,
@@ -68,9 +69,9 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     function createAgent() {
       const catalog = () => data.location.agent.list(location.ref)
       const agents = createMemo(() => (catalog() ?? []).filter((agent) => agent.mode !== "subagent" && !agent.hidden))
-      const visibleAgents = createMemo(() =>
-        (data.location.agent.list(location.ref) ?? []).filter((agent) => !agent.hidden),
-      )
+      // ACF: CP-int-014b — normalize native and caller-supplied catalogs identically, without changing their order.
+      const visible = (list: readonly AgentInfo[]) => list.filter((agent) => !agent.hidden)
+      const visibleAgents = createMemo(() => visible(data.location.agent.list(location.ref) ?? []))
       const [agentStore, setAgentStore] = createStore({
         current: undefined as string | undefined,
         draftBySession: {} as Record<string, { agent?: string } | undefined>,
@@ -148,10 +149,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             this.set(value.id)
           })
         },
-        color(id: string) {
-          const index = visibleAgents().findIndex((agent) => agent.id === id)
+        // ACF: CP-int-014b — plugins reuse this resolver with a catalog they already hold for another location.
+        color(id: string, catalog?: readonly AgentInfo[]) {
+          const list = catalog === undefined ? visibleAgents() : visible(catalog)
+          const index = list.findIndex((agent) => agent.id === id)
           if (index === -1) return colors()[0]
-          const agent = visibleAgents()[index]
+          const agent = list[index]
 
           if (agent?.color) return RGBA.fromHex(agent.color)
           return colors()[index % colors().length]

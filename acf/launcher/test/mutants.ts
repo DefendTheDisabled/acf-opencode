@@ -1,0 +1,113 @@
+// Mutation check for the launcher's safety rules (CP-ocp-118 §9.2): each mutant breaks one rule in a copy of
+// launcher.ts, and the named test must then fail. Each named test first runs on the unchanged launcher and must pass,
+// so a test that matches nothing or fails anyway cannot count as a kill.
+// Run from acf/launcher: bun test/mutants.ts [mutant id prefix]
+// Writes the copies under ACF_LAUNCHER_TEST_ROOT (or the system temporary folder) and removes them afterwards.
+
+import fs from "node:fs"
+import path from "node:path"
+import os from "node:os"
+
+type Mutant = { id: string; test: string; find: string; replace: string; posix?: boolean }
+
+const mutants: Mutant[] = [
+  { id: "M01 fallback start without the boot guard", test: "T-MIG-2", find: "  const guard = bootGuard(L, state, pending.from)\n", replace: "  const guard = () => slotMigrations(L, pending.from!.slot) as MigrationSet | string\n" },
+  { id: "M02 clear pending on a matching ledger without the binding checks", test: "T-ENV-2/3", find: "  const blocked = bootable(L, state, state.current)\n  if (blocked === undefined) {", replace: "  const blocked = plan(L, state, slotMigrations(L, state.current!.slot)).kind === \"boot\" ? undefined : \"x\"\n  if (blocked === undefined) {" },
+  { id: "M03 clear pending before the fallback is ready", test: "T-START-3", find: "  pending.fallback = true\n  pending.phase = \"starting\"\n  saveState(L, state)\n", replace: "  delete state.pending\n  saveState(L, state)\n" },
+  { id: "M04 read the selection before the admission lock", test: "T-ADMIT-1", find: '  const admission = await lock(L, "admission", "ACF is switching builds; this window opens when it is done (Ctrl+C to leave).")\n  await hook("run-admitted")\n  const cfg = loadConfig(L)\n  const state = loadState(L)', replace: '  const cfg = loadConfig(L)\n  const state = loadState(L)\n  const admission = await lock(L, "admission", "ACF is switching builds; this window opens when it is done (Ctrl+C to leave).")\n  await hook("run-admitted")' },
+  { id: "M05 spawn after releasing the admission lock", test: "T-ADMIT-1", find: '  await hook("run-spawning")', replace: '  unlock(admission)\n  await hook("run-spawning")' },
+  { id: "M06 stop without identifying again after the wait", test: "T-ID-1", find: "    const now = await identifyClean(L)\n    if (now.kind === \"held\") abandon", replace: "    const now = first\n    if (now.kind === \"held\") abandon" },
+  {
+    id: "M07 start without checking for a registration or a running service",
+    test: "T-ID-2",
+    find: "  const before = await identifyClean(L)\n  if (before.kind !== \"none\")\n    return {\n      ok: false,\n      held: true,\n      spawned: false,\n      reason: before.kind === \"held\" ? before.reason : `a service is already registered (process ${before.reg.pid}); nothing was started`,\n    }\n  // The last checks, immediately before the spawn.\n  const expect = guard()\n  if (typeof expect === \"string\") return { ok: false, spawned: false, reason: expect }\n  if (fs.existsSync(L.registration)) return { ok: false, held: true, spawned: false, reason: \"a registration appeared before start; nothing was started\" }\n",
+    replace: "  const expect = guard()\n  if (typeof expect === \"string\") return { ok: false, spawned: false, reason: expect }\n",
+  },
+  { id: "M08 acf service stop without identification", test: "T-STOP-5", find: "    if (found.kind === \"held\") refuse(`not stopped: ${found.reason}`)", replace: "    if (found.kind === \"held\") return (await command(opencode(L, cfg.bun, state.current!.slot, [\"service\", \"stop\"]), layoutEnv(L), timing.stop)).code" },
+  { id: "M09 plan a boot from the recorded list instead of the slot", test: "T-SLOT-1", find: "  return slotMigrations(L, build.slot)\n}", replace: "  return build.migrations\n}" },
+  { id: "M10 write current before readiness", test: "T-START-3", find: "    pending.phase = \"starting\"\n    saveState(L, state)\n    await hook(\"switch-starting\")", replace: "    pending.phase = \"starting\"\n    state.current = target\n    saveState(L, state)\n    await hook(\"switch-starting\")" },
+  { id: "M11 ready on the first good answer", test: "T-READY-2", find: "      quietSince ??= Date.now()\n      if (Date.now() - quietSince >= timing.quiet) {", replace: "      quietSince ??= Date.now()\n      if (true) {" },
+  { id: "M12 commit at the limit without a fresh answer", test: "T-READY-3", find: "      if (last?.status === 200 && last.pid === found.reg.pid) {", replace: "      if (true) {" },
+  { id: "M13 no boot guard immediately before the start", test: "T-ENV-2/3", find: "  const expect = guard()\n", replace: "  const expect = slotMigrations(L, slot) as MigrationSet | string\n" },
+  { id: "M14 drop previous before the dirty-slot check", test: "T-GIT-2", find: "  const resolved = resolveRef(cfg.clone, ref)\n  const dir = slotDir(L, slot)", replace: "  if (state.previous?.slot === slot) {\n    delete state.previous\n    saveState(L, state)\n  }\n  const resolved = resolveRef(cfg.clone, ref)\n  const dir = slotDir(L, slot)" },
+  { id: "M15 allow a migrating boot without --migrate", test: "T-MIG-1", find: "    if (verb !== \"apply\" || !options.migrate)", replace: "    if (verb !== \"apply\")" },
+  { id: "M16 a generic rollback refusal", test: "T-MIG-1", find: "  if (!record) return undefined", replace: "  return undefined" },
+  { id: "M17 the private start inherits the environment", test: "T-ENV-1", find: "  const env: Record<string, string> = {}\n  for (const name of keep)", replace: "  const env: Record<string, string> = { ...baseEnv }\n  for (const name of keep)" },
+  { id: "M18 the private start reads project config", test: "T-ENV-1", find: "    OPENCODE_DISABLE_PROJECT_CONFIG: \"1\",\n", replace: "" },
+  { id: "M19 remove a stale registration without reading it again", test: "T-STALE-1", find: "  await hook(\"stale-remove\")\n  if (readRegistration(L) !== found.text || alive(found.reg.pid)) return false\n", replace: "  await hook(\"stale-remove\")\n" },
+  { id: "M20 resume an interrupted install without the boot checks", test: "T-INSTALL-6", find: "(await settle(L, found)).ok && readyCheck(L, state, to, found) === undefined) {", replace: "(await settle(L, found)).ok) {" },
+  { id: "M21 recover while a stop or start command may still run", test: "T-HELPER-1", find: "  if (helpers.length)\n    return leave(", replace: "  if (false)\n    return leave(" },
+  { id: "M22 retry the recorded build, not one prepared since", test: "T-FIX-1", find: "  const target = state.next && state.next.slot === pending.to.slot && state.slots[state.next.slot] === \"ready\" ? state.next : pending.to\n", replace: "  const target = pending.to\n" },
+  { id: "M23 no check of the test database's migrations", test: "T-SMOKE-2", find: "      else if (!sameIds(ledger.ids, migrations))", replace: "      else if (false)" },
+  { id: "M25 no check of the database after the start", test: "T-START-4", find: "const sameIds = (ids: string[], set: MigrationSet) => ", replace: "const sameIds = (ids: string[], set: MigrationSet) => true || " },
+  { id: "M26 identify a 200 that names no process", test: "T-READY-4", find: "    if (answer?.status === 200 && answer.pid === found.reg.pid) {", replace: "    if (answer?.status === 200) {" },
+  { id: "M27 clear a fallback record without the boot checks", test: "T-FALLBACK-1", find: "        const problem = readyCheck(L, state, pending.from!, found)\n", replace: "        const problem = undefined as string | undefined\n" },
+  { id: "M30 a held rollback gets a replacement build", test: "T-HELD-2", find: "    if (held.verb !== \"apply\") refuse(", replace: "    if (false) refuse(" },
+  { id: "M31 acf service stop during a switch ignores a running start command", test: "T-HELPER-1", find: "      if (helpers.length || listing.unknown.length)\n        refuse(`not stopped:", replace: "      if (false)\n        refuse(`not stopped:" },
+  { id: "M35 the ordinary fallback clears without the last check", test: "T-FALLBACK-2", find: "  const problem = readyCheck(L, state, pending.from, back.found)\n", replace: "  const problem = undefined as string | undefined\n" },
+  { id: "M36 cleanup stops whatever service of the slot is registered", test: "T-READY-5", find: "    if (!sameService(now.reg, owner.reg))\n", replace: "    if (false)\n" },
+  { id: "M37 a first start's database is recorded only at commit", test: "T-INSTALL-7", find: "    noteDb(L, state)\n    await hook(\"switch-ready\")", replace: "    await hook(\"switch-ready\")" },
+  { id: "M38 an unreadable process does not hold a switch", test: "T-UNKNOWN-1", find: "      if (listing.unknown.length) abandon(", replace: "      if (false) abandon(" },
+  { id: "M39 the switch checks the launcher's own Bun, not the configured one", test: "T-BUN-1", posix: true, find: "  const runs = bunVersion(cfg.bun)\n  if (target.bun && target.bun !== runs)", replace: "  const runs = Bun.version\n  if (target.bun && target.bun !== runs)" },
+  { id: "M40 the test start owns a service that does not name its process", test: "T-SMOKE-3", find: "    owned = answer !== undefined && answer.pid === reg.pid && [200, 500, 503].includes(answer.status)", replace: "    owned = answer !== undefined && [200, 500, 503].includes(answer.status)" },
+  { id: "M41 fallback recovery adopts a service other than the one it started", test: "T-FALLBACK-3", find: "(!pending.owner || sameService(found.reg, pending.owner))", replace: "true" },
+  { id: "M42 a dispatched first install creates its database again without --fresh", test: "T-INSTALL-8", find: "      if (dispatched && !fresh)\n", replace: "      if (false)\n" },
+  { id: "M43 --fresh refuses the interrupted install's own database", test: "T-INSTALL-9", find: "state?.fresh_db !== true && !resuming)", replace: "state?.fresh_db !== true)" },
+  { id: "M44 a resumed install drops its record before its checks", test: "T-INSTALL-10", find: "    // The record stays until this attempt's own switch replaces it or commits, so a refusal below leaves the same\n", replace: "    delete state.pending\n    saveState(L, state)\n" },
+  { id: "M45 acf-update stop reports not running while a command of the home runs", test: "T-STOP-6", find: "      if (open.length)\n        refuse(`not confirmed:", replace: "      if (false)\n        refuse(`not confirmed:" },
+  { id: "M46 acf-update stop reports not running without checking for a service again", test: "T-STOP-7", find: "      if (again.kind !== \"none\")", replace: "      if (false)" },
+]
+
+const dirOf = path.resolve(import.meta.dir, "..")
+const source = path.resolve(dirOf, "launcher.ts")
+// Line endings as Git stores them, whatever the checkout turned them into.
+const text = fs.readFileSync(source, "utf8").replace(/\r\n/g, "\n")
+const root = fs.mkdtempSync(path.join(process.env.ACF_LAUNCHER_TEST_ROOT ?? os.tmpdir(), "acf-launcher-mutants-"))
+const only = process.argv[2]
+
+function runTest(name: string, file?: string) {
+  const env: Record<string, string | undefined> = { ...process.env }
+  if (file) env.ACF_LAUNCHER_SOURCE = file
+  else delete env.ACF_LAUNCHER_SOURCE
+  const child = Bun.spawnSync({ cmd: [process.execPath, "test", "test/launcher.test.ts", "-t", name], cwd: dirOf, env, stdout: "pipe", stderr: "pipe" })
+  const output = child.stdout.toString() + child.stderr.toString()
+  return { code: child.exitCode, pass: Number(/(\d+) pass/.exec(output)?.[1] ?? 0), fail: Number(/(\d+) fail/.exec(output)?.[1] ?? 0) }
+}
+
+const results: string[] = []
+const baseline = new Map<string, boolean>()
+let survived = 0
+for (const mutant of mutants.filter((item) => !only || item.id.startsWith(only))) {
+  if (mutant.posix && process.platform === "win32") {
+    console.log(`${mutant.id}: not run on Windows (its test runs on Linux)`)
+    continue
+  }
+  const count = text.split(mutant.find).length - 1
+  if (count !== 1) {
+    results.push(`${mutant.id}: NOT APPLIED (found ${count} times)`)
+    console.log(results.at(-1))
+    survived++
+    continue
+  }
+  if (!baseline.has(mutant.test)) {
+    const base = runTest(mutant.test)
+    baseline.set(mutant.test, base.code === 0 && base.pass > 0 && base.fail === 0)
+    console.log(`baseline ${mutant.test}: ${base.pass} pass, ${base.fail} fail`)
+  }
+  if (!baseline.get(mutant.test)) {
+    results.push(`${mutant.id}: NO BASELINE (${mutant.test} does not pass on the unchanged launcher)`)
+    console.log(results.at(-1))
+    survived++
+    continue
+  }
+  const file = path.join(root, `${mutant.id.slice(0, 3)}.ts`)
+  fs.writeFileSync(file, text.replace(mutant.find, mutant.replace))
+  const result = runTest(mutant.test, file)
+  const killed = result.code !== 0 && result.fail > 0
+  if (!killed) survived++
+  results.push(`${mutant.id}: ${killed ? "killed" : "SURVIVED"} by ${mutant.test} (${result.fail} fail, ${result.pass} pass)`)
+  console.log(results.at(-1))
+}
+fs.rmSync(root, { recursive: true, force: true })
+console.log(`\n${results.length - survived} of ${results.length} mutants killed`)
+process.exit(survived ? 1 : 0)

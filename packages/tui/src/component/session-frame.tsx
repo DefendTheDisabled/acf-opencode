@@ -104,10 +104,19 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
     }),
   )
   const wide = createMemo(() => dimensions().width - props.verticalTabsWidth > 120)
+  // ACF: a change to the Sidebar setting also replaces a show made in this frame, which otherwise outranks the setting
+  // below; the window's own choice is cleared in context/panel.tsx.
+  createEffect(
+    on(
+      () => config.data.session?.sidebar,
+      () => setSidebarOpen(false),
+      { defer: true },
+    ),
+  )
   const sidebarVisible = createMemo(() => {
     if (data.session.get(props.sessionID)?.parentID) return false
     if (sidebarOpen()) return true
-    return (config.data.session?.sidebar ?? "auto") === "auto" && wide()
+    return (panels.sidebar() ?? config.data.session?.sidebar ?? "auto") === "auto" && wide()
   })
   const rightPane = createMemo(() => {
     if (activePanel()) return "panel"
@@ -118,11 +127,9 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
   const toggleSidebar = () => {
     batch(() => {
       const visible = rightPane() === "sidebar"
-      void config
-        .update((draft) => {
-          draft.session = { ...draft.session, sidebar: visible ? "hide" : "auto" }
-        })
-        .catch(toast.error)
+      // ACF: this window only. Upstream saves the toggle to the shared TUI config, so every open window followed it;
+      // the Settings value stays every window's default until this window toggles (context/panel.tsx).
+      panels.setSidebar(visible ? "hide" : "auto")
       setSidebarOpen(!visible)
       if (!visible && activePanel()) panels.close()
       if (!visible && selectedTerminal()) void sessions.selectTerminal(props.sessionID, null).catch(toast.error)

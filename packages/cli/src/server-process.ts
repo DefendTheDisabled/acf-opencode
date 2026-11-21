@@ -132,6 +132,8 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
             file: process.env.OPENCODE_CONFIG,
             content: process.env.OPENCODE_CONFIG_CONTENT,
           },
+          // ACF: CP-int-015. Only a managed service has a registration; standalone and foreground runs leave it unset.
+          ...(serviceOptions === undefined ? {} : { service: { registration: serviceOptions.file } }),
           windows: {
             gitbash: process.env.OPENCODE_GIT_BASH_PATH,
           },

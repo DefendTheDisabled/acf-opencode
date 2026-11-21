@@ -1,5 +1,8 @@
 # First run: keep ACF separate
 
+The README's first run uses the [launcher](launcher.md), which sets up these folders for you and adds update and
+rollback. This guide is the manual way: it runs ACF straight from your clone, with no launcher.
+
 Running from source uses OpenCode's `local` channel. That gives it its own database file (`opencode-local.db`) and
 its own background-service registration, but it still uses OpenCode's usual config, data, state and cache folders,
 where another OpenCode installation may keep its settings, plugins and sign-ins. For a first try, give ACF folders,

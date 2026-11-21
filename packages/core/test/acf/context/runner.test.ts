@@ -44,6 +44,7 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Snapshot } from "@opencode/core/snapshot"
 import { ToolOutput } from "@opencode/core/tool-output"
+import { McpTool } from "@opencode/core/tool/mcp"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Queue, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
@@ -61,6 +62,7 @@ import { template } from "./suite"
 interface RunState {
   model: SessionRunnerModel.Resolved
   requests: unknown[]
+  mcpBootWaits: boolean[]
   overflow: number
   failures: number
   reply?: string
@@ -68,7 +70,7 @@ interface RunState {
 class Run extends Context.Service<Run, RunState>()("test/context-runner") {}
 const layer = Layer.unwrap(
   Effect.gen(function* () {
-    const run: RunState = { model: model(), requests: [], overflow: 0, failures: 0 }
+    const run: RunState = { model: model(), requests: [], mcpBootWaits: [], overflow: 0, failures: 0 }
     return makePluginRunnerTestLayer([
       LayerNodePlatform.httpClient.replace(
         handlerLayer((input) =>
@@ -99,6 +101,11 @@ const layer = Layer.unwrap(
       ),
       Snapshot.node.replace(Snapshot.noopLayer),
       ToolOutput.node.replace(outputs),
+      McpTool.node.replace(
+        Layer.mock(McpTool.Service, {
+          flush: (extendBootWait = false) => Effect.sync(() => void run.mcpBootWaits.push(extendBootWait)),
+        }),
+      ),
       SessionRunnerModel.node.replace(
         Layer.succeed(SessionRunnerModel.Service, { resolve: () => Effect.succeed(run.model) }),
       ),
@@ -348,8 +355,11 @@ for (const decision of ["decline", "throw"] as const)
         { type: "message_stop" },
       )
       const requests = f.run.requests.length
+      f.run.mcpBootWaits.length = 0
       yield* f.sessions.compact({ sessionID: f.session.id })
       yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id, force: false })
+      // The serialized ownership check never extends MCP grace, even in a session with usage.
+      expect(f.run.mcpBootWaits[0]).toBe(false)
       const rows = yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })
       const compactions = rows.filter((row) => row.type === "compaction")
       const state = yield* f.store.session(f.session.id)
@@ -359,6 +369,7 @@ for (const decision of ["decline", "throw"] as const)
         expect(compactions[0]!.metadata).toMatchObject({ acf: { handover: { owner: "icm" } } })
         expect(compactions[1]!.metadata?.acf).toBeUndefined()
         expect(f.run.requests).toHaveLength(requests + 1)
+        expect(f.run.mcpBootWaits.slice(1)).toContain(true)
         expect(state?.handoverID).toBe(compactions[0]!.id)
         return
       }

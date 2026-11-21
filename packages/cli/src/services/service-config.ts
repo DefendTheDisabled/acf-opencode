@@ -128,6 +128,8 @@ const paths = Effect.gen(function* () {
       ...(name !== "service.json" && OPENCODE_CHANNEL !== "local" ? [path.join(global.state, "service.json")] : []),
     ],
     configFile: path.join(global.config, name),
+    // ACF: a service started by a client writes its stderr here, not into a pipe nothing reads later.
+    output: path.join(global.log, "service-output.log"),
   }
 })
 
@@ -141,13 +143,14 @@ export function processEnv(env: Info["env"]) {
 }
 
 export const options = Effect.fnUntraced(function* (input: { readonly checkVersion?: boolean } = {}) {
-  const { file, legacyRegistrationFiles } = yield* paths
+  const { file, legacyRegistrationFiles, output } = yield* paths
   yield* Effect.forEach(legacyRegistrationFiles, (legacy) => migrateRegistration(legacy, file))
   return {
     file,
     version: input.checkVersion ? OPENCODE_VERSION : undefined,
     env: processEnv((yield* read()).env),
     command: [...selfCommand(), "serve", "--service"],
+    output,
   }
 })
 
