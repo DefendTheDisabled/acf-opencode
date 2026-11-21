@@ -544,6 +544,9 @@ export const peer = {
           return `Links to other services: this service left them (retired at ${localTime(state.at)}).`
       }
     },
+    /** CP 2.8 (K 2.8.2a): N's disable-startup diagnostic, labelled as the link's, in place of the generic cause. */
+    disabled: (since: number | undefined, diagnostic: string) =>
+      `Links to other services: off${since === undefined ? "" : ` since ${localTime(since)}`} · the link's diagnostic: ${diagnostic}.`,
     /** Revision 8.4's summary line, in the own view and `peers`. */
     unverified: (count: number, since: number) =>
       `${count} relationship${count === 1 ? "" : "s"} could not be verified since ${localTime(since)} (see session_status peers).`,

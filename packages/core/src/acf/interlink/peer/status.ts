@@ -44,9 +44,26 @@ export const make = (base: InterlinkBase.Part, outbox: Pick<InterlinkPeerOutbox.
     const label = (host: string | null, service: string, context: string) =>
       InterlinkPeerScope.serverLabel(peer, host, service, context)
 
-    /** The links line, from memory only, in every state (CP 2.11: below `stored` nothing else is read). */
+    /**
+     * N's disable-startup diagnostic (CP 2.8; K 2.8.2a): with the fact `absent`, N's memory-only `dispatchState()`
+     * reading `off` with cause `not-active` is the disabled-startup marker's. Read from memory; no K rule follows.
+     */
+    const disabled = () => {
+      if (peer.fact.type !== "absent") return undefined
+      const state = peer.network?.dispatchState?.()
+      return state?.type === "off" && state.failure.cause === "not-active" ? state.failure.observation : undefined
+    }
+
+    /**
+     * The links line, from memory only, in every state (CP 2.11: below `stored` nothing else is read). With the
+     * marker, the absent fact's own lines (never joined, and links off with K's generic cause) give N's diagnostic in
+     * their place; K's own `starting` and `failed` lines stand.
+     */
     const links = () => {
       const state = InterlinkPeerScope.linkState(peer)
+      const diagnostic = state?.type === "not-joined" || state?.type === "links-off" ? disabled() : undefined
+      if (diagnostic !== undefined)
+        return [words.disabled(state?.type === "links-off" ? state.since : undefined, diagnostic)]
       if (state?.type === "not-joined" && peer.fact.type === "absent") return []
       return [words.links(state)]
     }
