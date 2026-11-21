@@ -196,7 +196,7 @@ export function addEnd(fixture: StoreFixture, end: InterlinkNetworkIdentity.Sign
     issuedHashes: [...profile.issuedHashes, end.id],
   }))
 }
-export function address(fixture: StoreFixture, item: Material, version: string, port: number) {
+export function address(fixture: StoreFixture, item: Material, version: string, port: number, homeLabel?: string) {
   return InterlinkNetworkIdentity.signRecord(
     {
       format: 1,
@@ -216,7 +216,7 @@ export function address(fixture: StoreFixture, item: Material, version: string, 
         homeGrantID: item.data.grantID,
         addressVersion: version,
         bootID: nonce(),
-        homeLabel: `${item.data.homeLabel} address`,
+        homeLabel: homeLabel ?? `${item.data.homeLabel} address`,
         hostProfileID: fixture.a.hostID,
         endpoints: [{ kind: "direct-tls", url: `https://127.0.0.1:${port}/peer/v1`, scope: "host" }],
         issuedAt: "2030-01-01T13:00:00Z",

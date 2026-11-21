@@ -58,7 +58,7 @@ describe("revision-8 codec conformance", () => {
   }
 
   test("accounts explicitly for every structural fixture, including later and local-only bodies", () => {
-    expect(fixtureBodies).toHaveLength(84)
+    expect(fixtureBodies).toHaveLength(85)
     expect(fixtureBodies.filter((entry) => schemaFor(entry.name) !== null)).toHaveLength(58)
   })
 

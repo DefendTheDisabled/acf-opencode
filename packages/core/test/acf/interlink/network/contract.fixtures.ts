@@ -51,6 +51,7 @@ import type {
   ReturnPayload,
   ReverseAnswer,
   Revision,
+  ServiceMatches,
   SessionDescriptor,
   TaskSnapshot,
   TaskState,
@@ -386,6 +387,7 @@ const fBusyVerification = {
   observation: "The current local admission could not be verified",
   failure: { cause: "home-mismatch", observation: "The actual home folders no longer match their binding" },
 } satisfies Busy
+const fServiceMatches = [fA, fB] satisfies ServiceMatches
 const fSetupFailure = {
   cause: "store-busy",
   observation: "host registry was busy at startup",
@@ -441,6 +443,9 @@ const fUnconfirmedCancel = {
 
 // Every negative is used below, so noUnusedLocals cannot masquerade as its type error.
 // Keep each bad literal on one line so its expected diagnostic stays anchored.
+// prettier-ignore
+// @ts-expect-error a label resolver returns every match, not a chosen ServiceID
+const badServiceMatches:ServiceMatches = fA
 // prettier-ignore
 // @ts-expect-error contention is plain Busy, not a verification-failure cause
 const badBusyContention:Busy = {...fBusyVerification,failure:{cause:"store-busy",observation:"contended"}}
@@ -563,6 +568,7 @@ const badOwnEndEvent:LocalPeerEvent = {type:"own-home-ended",serviceID:fA,contex
 const badDispatchResult:DispatchOpenResult = {type:"off"}
 
 export const negativeTypeBodies = [
+  badServiceMatches,
   badBusyContention,
   badLabelSource,
   badLabelContext,
@@ -665,6 +671,7 @@ export const fixtureBodies = [
   { name: "local-label-snapshot", body: fLabels },
   { name: "local-label-unknown", body: fUnknownLabels },
   { name: "local-busy-verification", body: fBusyVerification },
+  { name: "local-service-matches", body: fServiceMatches },
 ]
 
 // Concrete exports are test inputs, not an independent decision cache.
