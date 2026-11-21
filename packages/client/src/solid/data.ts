@@ -85,6 +85,8 @@ export type CreateDataInput = {
   }
   readonly connection?: {
     readonly status: () => "connected" | "connecting" | "reconnecting"
+    /** ACF: CP-int-017. The live event stream's subscription ID; see `experimental.eventStream.id`. */
+    readonly subscription?: () => string | undefined
   }
   /** Receives failed event-driven reads. Explicit reads still reject to their caller. */
   readonly onError?: (error: unknown) => void
@@ -1626,6 +1628,12 @@ export function createData(config: CreateDataInput) {
   const result = {
     on: config.event.on,
     listen: config.event.listen,
+    // ACF: CP-int-017
+    experimental: {
+      eventStream: {
+        id: () => config.connection?.subscription?.(),
+      },
+    },
     session: {
       list() {
         return sessions()
