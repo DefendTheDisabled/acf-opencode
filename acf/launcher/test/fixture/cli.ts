@@ -34,7 +34,8 @@ const record = (kind: string, extra: Record<string, unknown> = {}) => {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => /^(XDG_|OPENCODE|HOME$|USERPROFILE$|APPDATA$|LOCALAPPDATA$|TEMP$|TMP$|TMPDIR$|HUSKY$|ACF_|ICM_|GIT_|HTTPS?_PROXY$|ALL_PROXY$|NO_PROXY$)/i.test(key)),
   )
-  fs.writeFileSync(file, JSON.stringify({ name, kind, pid: process.pid, argv: process.argv, cwd: process.cwd(), env, names: Object.keys(process.env), ...extra }))
+  const preloaded = Reflect.get(globalThis, "acfFixturePreload") === true
+  fs.writeFileSync(file, JSON.stringify({ name, kind, pid: process.pid, argv: process.argv, execArgv: process.execArgv, cwd: process.cwd(), preloaded, env, names: Object.keys(process.env), ...extra }))
 }
 const xdg = (variable: string, fallback: string[]) => path.join(process.env[variable] ?? path.join(os.homedir(), ...fallback), "opencode")
 const registration = path.join(xdg("XDG_STATE_HOME", [".local", "state"]), "service-local.json")
@@ -66,7 +67,18 @@ async function probe(reg: any) {
     return undefined
   }
 }
-const self = [process.execPath, "--cwd", start, "--no-env-file", "--no-install", entry]
+// As Core's selfCommand forwards Bun's flags (packages/cli/src/util/process.ts): the start folder for --cwd, the env-file
+// and install flags, and the pinned bunfig and preloads made absolute.
+const forwarded = process.execArgv.flatMap((arg, index, args) => {
+  const previous = index > 0 ? args[index - 1] : undefined
+  if (previous === "--cwd" || previous === "--preload" || previous === "-r") return []
+  if (arg === "--cwd" || arg.startsWith("--cwd=")) return ["--cwd", start]
+  if (arg === "--no-env-file" || arg === "--no-install") return [arg]
+  if (arg.startsWith("--config=")) return [`--config=${path.resolve(start, arg.slice("--config=".length))}`]
+  if (arg === "--preload" || arg === "-r") return args[index + 1] ? ["--preload", path.resolve(start, args[index + 1])] : []
+  return []
+})
+const self = [process.execPath, ...forwarded, entry]
 
 async function ensure() {
   const limit = control().startTimeout ?? 15_000

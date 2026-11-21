@@ -908,8 +908,44 @@ function userContent(): { doc: Record<string, unknown>; text: string } | undefin
   return { doc, text }
 }
 
+// The launcher's own service starts and stops run from the build's packages/cli folder.
 function opencode(L: Layout, bun: string, slot: Slot, args: string[]) {
   return [bun, "--cwd", slotCli(L, slot), "--no-env-file", "--no-install", slotEntry(L, slot), ...args]
+}
+
+// What `acf` runs: the build's CLI in the caller's own folder, which OpenCode's commands take for the project. `--cwd`
+// would put them in packages/cli. Without it Bun would read the caller's bunfig.toml, so --config pins the launcher's
+// empty one; and Bun reads packages/cli/bunfig.toml's preloads only with that folder as the working folder, so they are
+// named by path. A service this process starts gets both flags from OpenCode (packages/cli/src/util/process.ts).
+function cliCommand(L: Layout, bun: string, slot: Slot, args: string[]) {
+  const preloads = cliPreloads(L, slot).flatMap((file) => ["--preload", file])
+  return [bun, `--config=${path.join(L.launcher, "bunfig.toml")}`, ...preloads, "--no-env-file", "--no-install", slotEntry(L, slot), ...args]
+}
+
+function cliPreloads(L: Layout, slot: Slot) {
+  const cli = slotCli(L, slot)
+  const file = path.join(cli, "bunfig.toml")
+  if (!fs.existsSync(file)) return []
+  const settings = (() => {
+    try {
+      return Bun.TOML.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>
+    } catch (error) {
+      refuse(`${file} cannot be read (${error instanceof Error ? error.message : String(error)})`)
+    }
+  })()
+  // [test] and [install] do not affect a run; any other setting would be lost outside packages/cli.
+  const other = Object.keys(settings).filter((key) => key !== "preload" && key !== "test" && key !== "install")
+  if (other.length)
+    refuse(`${file} sets ${other.join(", ")}; the launcher runs OpenCode in your own folder and can carry only that file's preload, so it does not run this build`)
+  const list = settings.preload === undefined ? [] : Array.isArray(settings.preload) ? settings.preload : [settings.preload]
+  return list.map((spec) => {
+    if (typeof spec !== "string") refuse(`${file} has a preload entry that is not a string`)
+    try {
+      return Bun.resolveSync(spec, cli)
+    } catch {
+      refuse(`${file} preloads ${spec}, which cannot be found from ${cli}; the build may not be installed completely`)
+    }
+  })
 }
 
 async function command(cmd: string[], env: Record<string, string>, limit: number, cwd?: string) {
@@ -1654,6 +1690,8 @@ async function prepareSlot(L: Layout, cfg: Config, state: State, ref: string, sl
 
 // A private start: its own folders, database and port, an allowlisted environment, no project and no user config.
 async function smoke(L: Layout, cfg: Config, slot: Slot, migrations: MigrationSet) {
+  // Built first: a build the launcher cannot run refuses here, before any test folder exists.
+  const startCommand = cliCommand(L, cfg.bun, slot, ["service", "start"])
   fs.mkdirSync(L.tmp, { recursive: true })
   const dir = fs.mkdtempSync(path.join(L.tmp, "smoke-"))
   const keep = WIN ? ["PATH", "SystemRoot", "ComSpec", "PATHEXT", "WINDIR"] : ["PATH"]
@@ -1697,7 +1735,11 @@ async function smoke(L: Layout, cfg: Config, slot: Slot, migrations: MigrationSe
   const run = (args: string[], limit: number, extra: Record<string, string> = {}) =>
     command(opencode(L, cfg.bun, slot, args), { ...env, ...extra }, limit)
   say(`Test-starting slot ${slot} in a private folder...`)
-  const start = await run(["service", "start"], timing.smoke, skillsEnv(L, slot, false))
+  // The test start runs as `acf` does, from a folder whose own bunfig.toml would fail any process that read it: the
+  // client and the service it starts must both use the pinned one and the named preloads.
+  const project = sub("project")
+  fs.writeFileSync(path.join(project, "bunfig.toml"), 'preload = ["./not-the-launcher-preload.ts"]\n')
+  const start = await command(startCommand, { ...env, ...skillsEnv(L, slot, false) }, timing.smoke, project)
   let problem: string | undefined
   // The test service is owned only when its registration's process is slot's service and answers with that
   // registration's password, naming itself.
@@ -2155,7 +2197,7 @@ async function run(args: string[]) {
   }
   await hook("run-spawning")
   const child = Bun.spawn({
-    cmd: opencode(L, cfg.bun, current.slot, passed),
+    cmd: cliCommand(L, cfg.bun, current.slot, passed),
     cwd: fs.existsSync(caller) ? caller : os.homedir(),
     env: layoutEnv(L, current.slot),
     stdin: "inherit",

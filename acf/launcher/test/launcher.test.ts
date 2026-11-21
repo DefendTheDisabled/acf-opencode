@@ -35,6 +35,16 @@ beforeAll(() => {
     fs.writeFileSync(path.join(root, "acf", "skills", "sub-instance-interlink", "SKILL.md"), "---\nname: sub-instance-interlink\ndescription: fixture\n---\n")
   })
   commits.H = c.build("H", BASE, "v1.0.0-acf.4")
+  // P: a build whose packages/cli/bunfig.toml names a preload, as OpenCode's does. Q: one whose file also sets something
+  // the launcher cannot carry outside packages/cli.
+  const cliBunfig = (root: string, text: string) => fs.writeFileSync(path.join(root, "packages", "cli", "bunfig.toml"), text)
+  commits.P = c.build("P", BASE, undefined, (root) => {
+    fs.writeFileSync(path.join(root, "packages", "cli", "fixture-preload.ts"), 'Reflect.set(globalThis, "acfFixturePreload", true)\n')
+    cliBunfig(root, 'preload = ["./fixture-preload.ts"]\n\n[test]\npreload = ["./fixture-preload.ts"]\n')
+  })
+  git(c.root, "branch", "preload", commits.P)
+  commits.Q = c.build("Q", BASE, undefined, (root) => cliBunfig(root, 'smol = true\npreload = ["./fixture-preload.ts"]\n'))
+  git(c.root, "branch", "badbunfig", commits.Q)
   git(c.root, "checkout", "--quiet", commits.A)
 })
 
@@ -1737,6 +1747,105 @@ describe("bundled skills", () => {
       expect(refused.code, refused.out).toBe(1)
       expect(refused.out).toContain("{env:...} or {file:...} reference")
       expect(fs.existsSync(h.home)).toBe(false)
+    },
+    T,
+  )
+})
+
+describe("the caller's working folder", () => {
+  const real = (folder: string) => fs.realpathSync.native(folder)
+  const caller = (h: Home) => {
+    const folder = path.join(h.home, "..", "project")
+    fs.mkdirSync(folder, { recursive: true })
+    // A project's own bunfig.toml, which no process of the build may read.
+    fs.writeFileSync(path.join(folder, "bunfig.toml"), 'preload = ["./not-the-launcher-preload.ts"]\n')
+    return folder
+  }
+  const pinned = (h: Home) => `--config=${path.join(h.home, "launcher", "bunfig.toml")}`
+
+  test(
+    "T-CWD-1 acf runs OpenCode in the caller's folder with bunfig pinned; a service the client starts gets the pin",
+    async () => {
+      const h = await installed("cwd")
+      const folder = caller(h)
+      ok(await h.run(["stop"]))
+      h.setControl({ A: { clientEnsure: true } })
+      ok(await h.run(["run", "models"], { env: { ACF_CALLER_CWD: folder } }))
+      const client = h.records_("client").at(-1)
+      expect(real(client.cwd)).toBe(real(folder))
+      expect(client.args).toEqual(["models"])
+      expect(client.execArgv).toContain(pinned(h))
+      expect(client.execArgv).not.toContain("--cwd")
+      // The client started the service, from a folder whose bunfig.toml would fail it: OpenCode forwards the pinned one.
+      // (OpenCode's own service changes to the user's home folder at boot; the fixture's stays where it started.)
+      const service = serves(h, "A").at(-1)
+      expect(service.pid).toBe(registration(h)?.pid)
+      expect(service.execArgv).toContain(pinned(h))
+      h.setControl({})
+      ok(await h.run(["stop"]))
+      expect(registration(h)).toBeUndefined()
+      // `.` and no argument still name the caller's folder for the TUI.
+      ok(await h.run(["run"], { env: { ACF_CALLER_CWD: folder } }))
+      expect(h.records_("client").at(-1).args).toEqual([folder])
+    },
+    T,
+  )
+
+  test(
+    "T-CWD-2 the CLI's preloads are named by path, for acf and its test start, and reach a service the client starts",
+    async () => {
+      const h = track(home("cwd-preload"))
+      ok(await h.install(c, "preload"))
+      const preload = real(path.join(h.home, "slots", "a", "packages", "cli", "fixture-preload.ts"))
+      // The test start ran from a folder with a failing bunfig.toml of its own, and passed.
+      const smoke = serves(h, "P").find((item) => item.env.OPENCODE_TEST_HOME?.includes("smoke-"))
+      expect(smoke.preloaded).toBe(true)
+      expect(smoke.execArgv).toContain(pinned(h))
+      const folder = caller(h)
+      ok(await h.run(["stop"]))
+      h.setControl({ P: { clientEnsure: true } })
+      ok(await h.run(["run", "models"], { env: { ACF_CALLER_CWD: folder } }))
+      const client = h.records_("client").at(-1)
+      expect(client.preloaded).toBe(true)
+      const index = client.execArgv.indexOf("--preload")
+      expect(index).toBeGreaterThan(-1)
+      expect(real(client.execArgv[index + 1])).toBe(preload)
+      const service = serves(h, "P").at(-1)
+      expect(service.pid).toBe(registration(h)?.pid)
+      expect(service.preloaded).toBe(true)
+      h.setControl({})
+    },
+    T,
+  )
+
+  test(
+    "T-CWD-3 a bunfig setting the launcher cannot carry refuses by name, at prepare and at acf; a missing preload refuses",
+    async () => {
+      const h = track(home("cwd-refuse"))
+      ok(await h.install(c, "preload"))
+      const smokes = () => (fs.existsSync(path.join(h.home, "tmp")) ? fs.readdirSync(path.join(h.home, "tmp")).filter((name) => name.startsWith("smoke-")) : [])
+      const refused = await h.run(["prepare", "badbunfig"])
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("sets smol")
+      expect(h.state().next).toBeUndefined()
+      // Refused before any test folder exists.
+      expect(smokes()).toEqual([])
+      const file = path.join(h.home, "slots", "a", "packages", "cli", "bunfig.toml")
+      const original = fs.readFileSync(file, "utf8")
+      const clients = () => h.records_("client").length
+      const before = clients()
+      fs.writeFileSync(file, 'logLevel = "debug"\n' + original)
+      const named = await h.run(["run", "models"])
+      expect(named.code, named.out).toBe(1)
+      expect(named.out).toContain("sets logLevel")
+      fs.writeFileSync(file, 'preload = ["./missing-preload.ts"]\n')
+      const missing = await h.run(["run", "models"])
+      expect(missing.code, missing.out).toBe(1)
+      expect(missing.out).toContain("missing-preload.ts")
+      expect(clients()).toBe(before)
+      fs.writeFileSync(file, original)
+      ok(await h.run(["run", "models"]))
+      expect(clients()).toBe(before + 1)
     },
     T,
   )

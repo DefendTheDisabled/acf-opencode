@@ -27,7 +27,7 @@ These are the folders the [first-run guide](first-run.md) uses, so the launcher 
 
 | Command | What it does |
 | --- | --- |
-| `acf [OpenCode arguments]` | Runs the current build. No arguments, or `.`, means the folder you are in; otherwise give a full path. All other arguments go to OpenCode unchanged, including OpenCode's own service commands (`acf service stop`, `restart`, `set`, `pair`, ...): those act on this home's service through OpenCode's own checks, as they would without the launcher. While a switch runs, `acf` waits; while a switch is interrupted, it refuses. |
+| `acf [OpenCode arguments]` | Runs the current build. No arguments, or `.`, means the folder you are in, and a relative path is read from it; a folder given before `--session` (the ISC console's form) must be a full path. All other arguments go to OpenCode unchanged, including OpenCode's own service commands (`acf service stop`, `restart`, `set`, `pair`, ...): those act on this home's service through OpenCode's own checks, as they would without the launcher. While a switch runs, `acf` waits; while a switch is interrupted, it refuses. |
 | `acf-update stop` | Stops ACF's service the way a switch does (below): only a service it identifies as this home's. It also works while a switch is interrupted. It reports "not running" only when no ACF window or OpenCode command of this home is open that could start the service again; otherwise it exits 3 and names them. |
 | `acf-update install <release>` | Sets up the launcher home. Run it from your clone: `bun --no-env-file --no-install acf/launcher/launcher.ts install <release> [--home <folder>] [--fresh]`. |
 | `acf-update prepare <ref> [--note <text>] [--yes]` | Checks a release tag, or any branch or commit of your clone, out into the slot not in use, installs its packages and starts it once in a throwaway folder. You can keep working meanwhile. |
@@ -182,13 +182,19 @@ loaded.
 - Windows that were not started through the launcher, including the desktop app, are not seen. A service they start is
   not this home's, so a switch holds and says why; close them first.
 - Through `acf.cmd`, folder names containing `%`, `^`, `&`, `!` or `"` are not supported, because `cmd` reads those
-  characters before the launcher sees them. Use the Bun command the launcher's `.cmd` files contain instead. Where the
+  characters before the launcher sees them. Use the Bun command the launcher's `.cmd` files contain instead, with
+  `ACF_CALLER_CWD` set to the folder as they set it; without it, OpenCode's commands work on your user folder. Where the
   home or Bun's folder is outside your user folder, its whole path must use plain characters: printable ASCII (English
   letters, digits, spaces and punctuation) other than `%`, `^`, `&`, `!` and `"`. Inside your user folder only the part
   below it must, because the `.cmd` files reach your user folder through `%USERPROFILE%`. `install` refuses a path that
   does not.
-- A relative path other than `.` is read from the build's own folder, as with the first-run guide's `acf`; give a full
-  path.
+- The launcher carries only the `preload` setting of a build's `packages/cli/bunfig.toml` into the folder you start
+  `acf` from, and ignores its `[test]` and `[install]` sections, which do not affect a run; a build whose file sets
+  anything else is refused, at `prepare` and at `acf`, with the setting named.
+- `acf` starts OpenCode without `--cwd`, so a service an `acf` window starts gets the launcher's Bun settings from
+  OpenCode itself, which passes them on from v2.2.5-acf.1 (TODO(release): confirm the tag carries it). `prepare` refuses
+  an older build, since its test start fails. Installing this launcher over a home whose builds are older does not check
+  them; set that home up fresh instead.
 - Moving or deleting your clone breaks the slots, which are its worktrees; `git -C <clone> worktree repair` mends them
   after a move.
 - `acf-update stop` runs OpenCode's own stop for the service it identifies, which needs the home's folders to be
