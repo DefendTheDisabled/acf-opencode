@@ -1732,7 +1732,7 @@ describe("bundled skills", () => {
       const h = track(home("skills {env:HOME} ref"))
       const refused = await h.install(c, "v1.0.0-acf.3")
       expect(refused.code, refused.out).toBe(1)
-      expect(refused.out).toContain("reads as a {env:...} or {file:...} reference")
+      expect(refused.out).toContain("{env:...} or {file:...} reference")
       expect(fs.existsSync(path.join(h.home, "launcher"))).toBe(false)
     },
     T,

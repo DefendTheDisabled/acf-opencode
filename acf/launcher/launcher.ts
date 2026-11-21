@@ -874,12 +874,14 @@ function skillsEnv(L: Layout, slot: Slot, user = true): Record<string, string> {
 }
 
 // OpenCode replaces {env:NAME} and {file:path} anywhere in the variable's text before it parses it
-// (packages/core/src/config/variable.ts). The launcher's entry must carry none, and adding it must not change the
-// user's: rewriting the document turns a brace written as \u007b into a literal one, for example.
+// (packages/core/src/config/variable.ts), matching from an opener up to the next closing brace, which may be the
+// document's own. The launcher's entry must carry no opener, and adding it must not change the user's references:
+// rewriting the document turns a brace written as \u007b into a literal one, for example.
 const references = (text: string) => JSON.stringify(text.match(/\{env:[^}]+\}|\{file:[^}]+\}/g) ?? [])
-function homeReferences(L: Layout) {
-  if ((["a", "b"] as Slot[]).some((slot) => references(JSON.stringify(slotSkills(L, slot))) !== "[]"))
-    refuse(`the home folder ${L.home} contains text OpenCode reads as a {env:...} or {file:...} reference; install the launcher into another folder`)
+// Checked where a build starts (install, prepare's test start, a switch, acf), before the home is created at install.
+function homeReferences(home: string) {
+  if (/\{(?:env|file):/.test(home))
+    refuse(`the home folder ${home} contains text OpenCode reads as the start of a {env:...} or {file:...} reference; install the launcher into another folder`)
 }
 
 // The user's own OPENCODE_CONFIG_CONTENT, checked once, before a command changes anything: a JSON object whose skills,
@@ -1530,9 +1532,7 @@ function homeFromLauncher() {
 
 function requireHome() {
   const home = homeFromLauncher() ?? refuse("run this through the launcher home's commands (acf, acf-update, acf-rollback)")
-  const L = layout(home)
-  homeReferences(L)
-  return L
+  return layout(home)
 }
 
 function platformCheck() {
@@ -1865,9 +1865,9 @@ async function install(args: string[]) {
   if (WIN && !cmdPath(home)) refuse(`the home folder ${home} has characters a .cmd file cannot carry; choose another with --home`)
   if (WIN && !cmdPath(process.execPath)) refuse(`Bun's path ${process.execPath} has characters a .cmd file cannot carry; install Bun in a folder with plain letters`)
   if (inside(home, clone) || same(home, clone)) refuse("the launcher home cannot be inside the clone")
+  homeReferences(home)
   fs.mkdirSync(home, { recursive: true })
   const L = layout(home)
-  homeReferences(L)
   const real = fs.realpathSync.native(home)
   if (!same(real, home)) refuse(`${home} is reached through a link or junction (${real}); choose a real folder with --home`)
   const change = (await lock(L, "change")) ?? refuse("another launcher command is running in this home; try again when it ends")
@@ -1998,6 +1998,7 @@ async function prepare(args: string[]) {
   platformCheck()
   const parsed = parseArgs(args, { flags: ["--yes"], values: ["--note"], positional: 1, usage: PREPARE_USAGE })
   const L = requireHome()
+  homeReferences(L.home)
   const change = (await lock(L, "change")) ?? refuse("another launcher command is running in this home; try again when it ends")
   const cfg = loadConfig(L)
   const state = loadState(L)
@@ -2046,6 +2047,7 @@ async function switchCommand(verb: "apply" | "rollback", args: string[]) {
   )
   const options = { yes: parsed.flags.has("--yes"), migrate: parsed.flags.has("--migrate") }
   const L = requireHome()
+  homeReferences(L.home)
   const change = (await lock(L, "change")) ?? refuse("another launcher command is running in this home; try again when it ends")
   const cfg = loadConfig(L)
   const state = loadState(L)
@@ -2122,6 +2124,7 @@ async function stopCommand(args: string[]) {
 async function run(args: string[]) {
   platformCheck()
   const L = requireHome()
+  homeReferences(L.home)
   userContent()
   const admission = await lock(L, "admission", "ACF is switching builds; this window opens when it is done (Ctrl+C to leave).")
   await hook("run-admitted")
@@ -2281,4 +2284,4 @@ if (import.meta.main) {
   )
 }
 
-export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, command, Stop }
+export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, command, Stop, homeReferences }

@@ -63,7 +63,7 @@ const mutants: Mutant[] = [
   { id: "M51 the rewrite is not checked for changed references", test: "T-REG-10", find: "  if (references(text) !== references(", replace: "  if (false && references(text) !== references(" },
   { id: "M52 the test start's stop gets the skills document", test: "T-REG-7", find: "  const start = await run([\"service\", \"start\"], timing.smoke, skillsEnv(L, slot, false))\n", replace: "  Object.assign(env, skillsEnv(L, slot, false))\n  const start = await run([\"service\", \"start\"], timing.smoke)\n" },
   { id: "M53 with nothing to add, the user's document is rewritten", test: "T-REG-10", find: "  if (!bundled) return base ? { OPENCODE_CONFIG_CONTENT: base.text } : {}", replace: "  if (!bundled) return base ? { OPENCODE_CONFIG_CONTENT: JSON.stringify(base.doc) } : {}" },
-  { id: "M54 a home path OpenCode would read as a reference is accepted", test: "T-REG-11", posix: true, find: "  if (([\"a\", \"b\"] as Slot[]).some(", replace: "  if (false && ([\"a\", \"b\"] as Slot[]).some(" },]
+  { id: "M54 a home path OpenCode would read as a reference is accepted", test: "T-REG-11", posix: true, find: "  if (/\\{(?:env|file):/.test(home))", replace: "  if (false && /\\{(?:env|file):/.test(home))" },]
 
 const dirOf = path.resolve(import.meta.dir, "..")
 const source = path.resolve(dirOf, "launcher.ts")
