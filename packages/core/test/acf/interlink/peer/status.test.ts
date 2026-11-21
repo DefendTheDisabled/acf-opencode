@@ -189,8 +189,8 @@ routes.live(
       expect(failed[0]).toBe(
         "Links to other services: did not start: disk full (fixture). Restarting this service tries again.",
       )
-      // Links off with N's cause (an `unavailable` fact's), shown as given. The disable-startup marker, with the fact
-      // `absent`, is `status-marker.test.ts`'s.
+      // Links off with N's cause in K's state (the fixture's fact is `active`), shown as given. The disable-startup
+      // marker, with the fact `absent`, is `status-marker.test.ts`'s.
       made.base.peer.failed = undefined
       made.base.peer.readiness = "links-off"
       made.base.peer.unavailable = {

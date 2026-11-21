@@ -26,7 +26,10 @@ const absent: EnrollmentFact = { type: "absent" }
 /** N's disable-startup observation (CP-ocp-114 2.10's template), with synthetic values. */
 const OBSERVATION =
   "cross-home links disabled at startup by the enrolment helper at 2026-01-02 03:04 +00:00 (target home-fixture); run the helper's enable-startup to restore, or retire"
-const DISABLED_AT = 1_000
+/** N's marker time, K's links-off time and K's own readiness time fall in different rendered minutes. */
+const DISABLED_AT = 2 * 60_000
+const LINKS_OFF_AT = 10 * 60_000
+const K_SINCE = 15 * 60_000
 const off = (cause: PeerSetupFailure["cause"], observation: string): DispatchState => ({
   type: "off",
   failure: { cause, observation, since: DISABLED_AT },
@@ -157,6 +160,9 @@ home({ fact: absent, dispatchState: marker }).live(
           expect(seen.own.split("\n")).toContain(disabledLine(since))
           expect(seen.own).not.toContain("has no current enrolment")
           expect(seen.peers[0]).toBe(disabledLine(since))
+          // Rendering wrote nothing to K's state.
+          const service = yield* AcfInterlink.Service
+          expect(yield* service.peerState).toEqual(state)
         }),
       ),
     ),
@@ -205,6 +211,8 @@ const partLines = (
       fact: value,
       ...(dispatchState === undefined ? {} : { surface: { dispatchState } }),
     })
+    // Pinned, so two builds render the same `starting (since ...)`.
+    made.base.peer.since = K_SINCE
     if (down !== undefined) made.base.peer.unavailable = down
     if (failed !== undefined) made.base.peer.failed = failed
     const status = yield* InterlinkPeerStatus.make(made.base, made.sendPart.outbox)
@@ -218,7 +226,7 @@ routes.live(
       const generic: PeerSetupFailure = {
         cause: "not-active",
         observation: "this service holds cross-service records but has no current enrolment",
-        since: 3_000,
+        since: LINKS_OFF_AT,
       }
       for (const [readiness, down] of [
         ["off", undefined],
@@ -263,9 +271,20 @@ routes.live(
         ["off", unavailable, (unavailable as Extract<EnrollmentFact, { type: "unavailable" }>).failure],
       ] as const) {
         const plain = yield* partLines(readiness, value, undefined, down)
-        const read = yield* partLines(readiness, value, marker, down)
+        let reads = 0
+        const read = yield* partLines(
+          readiness,
+          value,
+          () => {
+            reads++
+            return marker()
+          },
+          down,
+        )
         expect(read).toEqual(plain)
         expect([...read.own, ...read.peers].join("\n")).not.toContain(OBSERVATION)
+        // A present fact never reads N's dispatch state for status.
+        expect(reads).toBe(0)
       }
     }),
 )
