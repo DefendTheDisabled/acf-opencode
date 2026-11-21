@@ -1579,9 +1579,9 @@ describe("bundled skills", () => {
       ok(await h.run(["stop"]))
       ok(await h.run(["status"]))
       expect(userFiles(h)).toEqual(before)
-      // A home set up by the manual guide lists the clone's copy: status names it as a duplicate.
+      // A home set up by the manual guide lists the clone's copy: status notes it.
       fs.writeFileSync(path.join(folder, "opencode.json"), JSON.stringify({ skills: [path.join(c.root, "acf", "skills")] }))
-      expect((await h.run(["status"])).out).toContain("also lists")
+      expect((await h.run(["status"])).out).toContain("mentions")
     },
     T,
   )
@@ -1637,6 +1637,103 @@ describe("bundled skills", () => {
       const doc = content(live(h, "G"))
       expect(doc.skills).toEqual([skillsOf(h, "a")])
       expect(fs.existsSync(path.join(doc.skills[0], "sub-instance-interlink", "SKILL.md"))).toBe(true)
+    },
+    T,
+  )
+  test(
+    "T-REG-7 the launcher's own stops carry no skills document, the test start's stop included, with a document of the user's set",
+    async () => {
+      const mine = path.join(c.root, "..", "user-skills")
+      const h = await installed("skills-stops", "v1.0.0-acf.3", { OPENCODE_CONFIG_CONTENT: JSON.stringify({ username: "me", skills: [mine] }) })
+      ok(await h.run(["prepare", "v1.0.0-acf.4"]))
+      ok(await h.run(["apply", "--yes"]))
+      ok(await h.run(["stop"]))
+      const stops = h.records_("service-stop")
+      expect(stops.filter((item) => item.env.OPENCODE_TEST_HOME?.includes("smoke-")).length).toBeGreaterThanOrEqual(2)
+      expect(stops.filter((item) => !item.env.OPENCODE_TEST_HOME).length).toBeGreaterThanOrEqual(2)
+      for (const item of stops) expect(item.env.OPENCODE_CONFIG_CONTENT, JSON.stringify(item.argv)).toBeUndefined()
+      // The test start itself had its document.
+      expect(content(smokeOf(h, "H"))).toEqual({ skills: [skillsOf(h, "b")] })
+    },
+    T,
+  )
+
+  test(
+    "T-REG-8 a user's document survives a failed switch: the target start carries the target slot's entry, the fallback start the old slot's",
+    async () => {
+      const mine = path.join(c.root, "..", "user-skills")
+      const user = { username: "me", skills: [mine] }
+      const h = await installed("skills-fallback", "v1.0.0-acf.3", { OPENCODE_CONFIG_CONTENT: JSON.stringify(user) })
+      ok(await h.run(["prepare", "v1.0.0-acf.4"]))
+      const before = serves(h, "G").filter((item) => !item.env.OPENCODE_TEST_HOME).length
+      h.setControl({ H: { serve: "fail", startTimeout: 4000 } })
+      const failed = await h.run(["apply", "--yes"])
+      expect(failed.code, failed.out).toBe(2)
+      expect(content(live(h, "H"))).toEqual({ ...user, skills: [mine, skillsOf(h, "b")] })
+      expect(serves(h, "G").filter((item) => !item.env.OPENCODE_TEST_HOME).length).toBe(before + 1)
+      expect(content(live(h, "G"))).toEqual({ ...user, skills: [mine, skillsOf(h, "a")] })
+      expect(h.state().current.commit).toBe(commits.G)
+    },
+    T,
+  )
+
+  test(
+    "T-REG-9 saved service settings that set the variable refuse a prepared apply before anything stops" + (WIN ? ", the name matched in any case" : ""),
+    async () => {
+      const h = await installed("skills-saved-apply", "v1.0.0-acf.3")
+      ok(await h.run(["prepare", "v1.0.0-acf.4"]))
+      const before = registration(h)
+      const original = fs.readFileSync(settingsFile(h), "utf8")
+      const name = WIN ? "opencode_Config_Content" : "OPENCODE_CONFIG_CONTENT"
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ ...JSON.parse(original), env: { [name]: "{}" } }))
+      const stops = h.records_("service-stop").length
+      const refused = await h.run(["apply", "--yes"])
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain(name)
+      expect(h.records_("service-stop").length).toBe(stops)
+      expect(registration(h).pid).toBe(before.pid)
+      expect(h.state().pending).toBeUndefined()
+      expect(h.state().current.commit).toBe(commits.G)
+      fs.writeFileSync(settingsFile(h), original)
+      ok(await h.run(["apply", "--yes"]))
+    },
+    T,
+  )
+
+  test(
+    "T-REG-10 OpenCode's {env:...} and {file:...} references: a rewrite that would change them refuses, an intended one passes as written, and with nothing to add the document passes unchanged",
+    async () => {
+      const h = await installed("skills-references", "v1.0.0-acf.3")
+      ok(await h.run(["prepare", "v1.0.0-acf.4"]))
+      const pid = registration(h).pid
+      // A brace written as \u007b keeps the text literal for OpenCode; the rewrite would make it a reference.
+      const escaped = '{"username":"\\u007benv:HOME}"}'
+      for (const verb of [["apply", "--yes"], ["run", "models"]]) {
+        const refused = await h.run(verb, { env: { OPENCODE_CONFIG_CONTENT: escaped } })
+        expect(refused.code, refused.out).toBe(1)
+        expect(refused.out).toContain("would change meaning")
+      }
+      expect(registration(h).pid).toBe(pid)
+      const intended = '{"username":"{env:ACF_TEST_NAME}","skills":[]}'
+      ok(await h.run(["apply", "--yes"], { env: { OPENCODE_CONFIG_CONTENT: intended } }))
+      expect(content(live(h, "H"))).toEqual({ username: "{env:ACF_TEST_NAME}", skills: [skillsOf(h, "b")] })
+      // A build without bundled skills: the document passes on exactly as written.
+      const spaced = '{ "username" : "me" }'
+      ok(await h.run(["prepare", "v1.0.0-acf.2", "--yes"]))
+      ok(await h.run(["apply", "--yes"], { env: { OPENCODE_CONFIG_CONTENT: spaced } }))
+      expect(live(h, "B").env.OPENCODE_CONFIG_CONTENT).toBe(spaced)
+    },
+    T,
+  )
+
+  test.skipIf(WIN)(
+    "T-REG-11 a home whose path OpenCode would read as a reference is refused at install, before anything is written",
+    async () => {
+      const h = track(home("skills {env:HOME} ref"))
+      const refused = await h.install(c, "v1.0.0-acf.3")
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("reads as a {env:...} or {file:...} reference")
+      expect(fs.existsSync(path.join(h.home, "launcher"))).toBe(false)
     },
     T,
   )

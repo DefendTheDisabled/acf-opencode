@@ -123,7 +123,7 @@ reach a session by its ID, on their own service or on another one, and to set up
 trying a changed build; it works without native Interlink and grants no Interlink permission. The first-run guide's
 registration step lists `acf/skills` in a new home's `skills`; for an existing home, add the checkout's absolute
 `acf/skills` path to `skills` yourself. A home run through the [launcher](#update-and-rollback-launcher) needs neither
-step: the launcher adds the running build's `acf/skills` each time it starts ACF.
+step: the launcher adds the current build's `acf/skills` each time it starts ACF.
 
 _In development: Interlink networking._ Its design is approved, and its first phase is being built: it links separate
 OpenCode homes, each running its own service, on one computer, over loopback with mutual TLS. It is not part of this
@@ -448,13 +448,14 @@ shell that starts the background service; the launcher clears that variable and 
 service is stopped (`acf-update stop`, or `acf service stop` on the manual route), so the service reads it when it
 starts. One provider and one model profile per agent are enough to begin. The launcher adds the skills bundled with the
 build it runs, its `acf/skills`, through `OPENCODE_CONFIG_CONTENT` rather than a file; the skills your own configuration
-lists still load beside them. The agents' prompts come from the ACF hub: put its prompts folder next to your copy of the
-template, or delete the template's `system` lines to use OpenCode's default prompt. OpenCode logs a warning if a
-referenced prompt file is missing or unreadable; an agent whose `system` resolves to empty uses OpenCode's default
-system prompt. The template's `<OpenCode temp folder>` is the path `acf debug paths` prints as tmp. Six settings moved
-from `experimental.*` to the top level: `interlink`, `permission_timeout`, `continue_loop_on_deny`, `work_dir`,
-`content_filter_fallback` and `cache_hold`. Their old names still work and log a deprecation warning; within one file, a
-valid top-level value replaces its old name. `experimental.acf_role_profiles` is ignored with a warning.
+lists still load beside them, and for a skill of the same name the bundled copy is normally the one used. The agents'
+prompts come from the ACF hub: put its prompts folder next to your copy of the template, or delete the template's
+`system` lines to use OpenCode's default prompt. OpenCode logs a warning if a referenced prompt file is missing or
+unreadable; an agent whose `system` resolves to empty uses OpenCode's default system prompt. The template's
+`<OpenCode temp folder>` is the path `acf debug paths` prints as tmp. Six settings moved from `experimental.*` to the
+top level: `interlink`, `permission_timeout`, `continue_loop_on_deny`, `work_dir`, `content_filter_fallback` and
+`cache_hold`. Their old names still work and log a deprecation warning; within one file, a valid top-level value
+replaces its old name. `experimental.acf_role_profiles` is ignored with a warning.
 
 By default OpenCode looks for configuration in the project's folder and in every folder above it, up to the root of the
 drive the project is on: `opencode.json` and `opencode.jsonc` files, and `.opencode` folders, which can hold plugins.

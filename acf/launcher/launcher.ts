@@ -867,18 +867,30 @@ function skillsEnv(L: Layout, slot: Slot, user = true): Record<string, string> {
   const base = user ? userContent() : undefined
   const dir = slotSkills(L, slot)
   const bundled = fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true
-  if (!bundled && !base) return {}
-  const doc = bundled ? { ...base, skills: [...((base?.skills as string[] | undefined) ?? []), dir] } : base
-  return { OPENCODE_CONFIG_CONTENT: JSON.stringify(doc) }
+  // With nothing to add, the user's document passes on as written.
+  if (!bundled) return base ? { OPENCODE_CONFIG_CONTENT: base.text } : {}
+  const skills = [...((base?.doc.skills as string[] | undefined) ?? []), dir]
+  return { OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...base?.doc, skills }) }
 }
 
-// The user's own OPENCODE_CONFIG_CONTENT, checked once, before a command changes anything.
-function userContent(): Record<string, unknown> | undefined {
+// OpenCode replaces {env:NAME} and {file:path} anywhere in the variable's text before it parses it
+// (packages/core/src/config/variable.ts). The launcher's entry must carry none, and adding it must not change the
+// user's: rewriting the document turns a brace written as \u007b into a literal one, for example.
+const references = (text: string) => JSON.stringify(text.match(/\{env:[^}]+\}|\{file:[^}]+\}/g) ?? [])
+function homeReferences(L: Layout) {
+  if ((["a", "b"] as Slot[]).some((slot) => references(JSON.stringify(slotSkills(L, slot))) !== "[]"))
+    refuse(`the home folder ${L.home} contains text OpenCode reads as a {env:...} or {file:...} reference; install the launcher into another folder`)
+}
+
+// The user's own OPENCODE_CONFIG_CONTENT, checked once, before a command changes anything: a JSON object whose skills,
+// if present, is an array of strings, and whose references survive the launcher's rewrite unchanged.
+function userContent(): { doc: Record<string, unknown>; text: string } | undefined {
   const key = Object.keys(baseEnv).find((name) => same(name, "OPENCODE_CONFIG_CONTENT"))
   if (key === undefined) return undefined
+  const text = baseEnv[key]
   const value = (() => {
     try {
-      return JSON.parse(baseEnv[key]) as unknown
+      return JSON.parse(text) as unknown
     } catch {
       return undefined
     }
@@ -886,7 +898,10 @@ function userContent(): Record<string, unknown> | undefined {
   const skills = value && typeof value === "object" ? (value as Record<string, unknown>).skills : undefined
   if (!value || typeof value !== "object" || Array.isArray(value) || (skills !== undefined && !(Array.isArray(skills) && skills.every((item) => typeof item === "string"))))
     refuse(`OPENCODE_CONFIG_CONTENT in your environment is not a JSON object the launcher can add its skills entry to; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
-  return value as Record<string, unknown>
+  const doc = value as Record<string, unknown>
+  if (references(text) !== references(JSON.stringify({ ...doc, skills: [...((doc.skills as string[] | undefined) ?? []), ""] })))
+    refuse(`OPENCODE_CONFIG_CONTENT in your environment would change meaning when the launcher adds its skills entry: OpenCode reads {env:...} and {file:...} in its text, and the rewritten document changes them; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
+  return { doc, text }
 }
 
 function opencode(L: Layout, bun: string, slot: Slot, args: string[]) {
@@ -1515,7 +1530,9 @@ function homeFromLauncher() {
 
 function requireHome() {
   const home = homeFromLauncher() ?? refuse("run this through the launcher home's commands (acf, acf-update, acf-rollback)")
-  return layout(home)
+  const L = layout(home)
+  homeReferences(L)
+  return L
 }
 
 function platformCheck() {
@@ -1662,7 +1679,6 @@ async function smoke(L: Layout, cfg: Config, slot: Slot, migrations: MigrationSe
     OPENCODE_DISABLE_PROJECT_CONFIG: "1",
     OPENCODE_DISABLE_CLAUDE_CODE: "1",
     OPENCODE_DISABLE_MODELS_FETCH: "1",
-    ...skillsEnv(L, slot, false),
   })
   if (WIN) Object.assign(env, { USERPROFILE: env.HOME, APPDATA: sub("appdata"), LOCALAPPDATA: sub("localappdata") })
   const port = await new Promise<number>((resolve, reject) => {
@@ -1675,9 +1691,11 @@ async function smoke(L: Layout, cfg: Config, slot: Slot, migrations: MigrationSe
   })
   writeJson(path.join(dir, "config", "opencode", "service-local.json"), { port }, 0o600)
   const registration = path.join(dir, "state", "opencode", "service-local.json")
-  const run = (args: string[], limit: number) => command(opencode(L, cfg.bun, slot, args), env, limit)
+  // Only the test start gets the build's skills document; its stop, like every launcher-owned stop, gets none.
+  const run = (args: string[], limit: number, extra: Record<string, string> = {}) =>
+    command(opencode(L, cfg.bun, slot, args), { ...env, ...extra }, limit)
   say(`Test-starting slot ${slot} in a private folder...`)
-  const start = await run(["service", "start"], timing.smoke)
+  const start = await run(["service", "start"], timing.smoke, skillsEnv(L, slot, false))
   let problem: string | undefined
   // The test service is owned only when its registration's process is slot's service and answers with that
   // registration's password, naming itself.
@@ -1754,17 +1772,17 @@ function consoleLines(L: Layout, cfg: Config) {
     const skills = fs.statSync(slotSkills(L, current.slot), { throwIfNoEntry: false })?.isDirectory() ? slotSkills(L, current.slot) : undefined
     say(
       skills
-        ? `Skills: ${skills} (the running build's bundled skills; the launcher adds them when it starts ACF and writes no config file)`
+        ? `Skills: ${skills} (the bundled skills of the current build; the launcher adds this folder to OpenCode's skills each time it starts that build and writes no config file)`
         : `Skills: ${describe(current)} bundles none`,
     )
-    // A home first set up by the manual first-run guide lists the clone's copy; the running build's copy wins, so the
-    // entry only duplicates it.
+    // A home first set up by the manual first-run guide may list the clone's copy. A note only: skills only the clone has
+    // still come from that entry, and for a skill of the same name the launcher's later entry is normally the one used.
     const clone = path.join(cfg.clone, "acf", "skills")
     const forms = [clone, JSON.stringify(clone).slice(1, -1), clone.replace(/\\/g, "/")]
     for (const name of files) {
       const text = (() => { try { return fs.readFileSync(path.join(L.config, name), "utf8") } catch { return "" } })()
       if (skills && forms.some((form) => text.includes(form)))
-        say(`  ${name} also lists ${clone}; the running build's copy is used, so you can remove that entry`)
+        say(`  ${name} mentions ${clone}; for a skill of the same name, OpenCode normally uses the current build's copy, which the launcher adds after your configuration`)
     }
   }
   say(`ISC's settings file: ${path.join(L.config, "isc.jsonc")} (ISC's own file, not your OpenCode config)`)
@@ -1849,6 +1867,7 @@ async function install(args: string[]) {
   if (inside(home, clone) || same(home, clone)) refuse("the launcher home cannot be inside the clone")
   fs.mkdirSync(home, { recursive: true })
   const L = layout(home)
+  homeReferences(L)
   const real = fs.realpathSync.native(home)
   if (!same(real, home)) refuse(`${home} is reached through a link or junction (${real}); choose a real folder with --home`)
   const change = (await lock(L, "change")) ?? refuse("another launcher command is running in this home; try again when it ends")
