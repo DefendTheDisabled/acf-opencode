@@ -21,6 +21,10 @@ beforeAll(() => {
   commits.C = c.build("C", MORE, "v1.1.0-acf.1")
   commits.D = c.build("D", BASE)
   git(c.root, "branch", "dev", commits.D)
+  // C2: a corrected build carrying C's migration. E: a build whose own bootstrap writes a migration its files lack.
+  commits.C2 = c.build("C2", MORE, "v1.1.0-acf.2")
+  commits.E = c.build("E", BASE, undefined, (root) => fs.writeFileSync(path.join(root, "migrations.json"), JSON.stringify([...BASE, "20260101000005_hidden"])))
+  git(c.root, "branch", "hidden", commits.E)
   git(c.root, "checkout", "--quiet", commits.A)
 })
 
@@ -522,7 +526,8 @@ describe("identification and stopping", () => {
       fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: 4_000_000, password: "p" }))
       const stale = await h.run(["run", "service", "stop"])
       ok(stale)
-      expect(stale.out).toContain("removed its old registration")
+      expect(stale.out).toContain("Removed an old service registration")
+      expect(stale.out).toContain("not running")
       expect(fs.existsSync(file)).toBe(false)
     },
     T,
@@ -765,14 +770,16 @@ describe("environment and settings", () => {
       const records = serves(h, "A")
       const smoke = records.find((item) => item.env.OPENCODE_TEST_HOME?.includes("smoke-"))
       const live = records.find((item) => !item.env.OPENCODE_TEST_HOME)
-      const keys = (env: Record<string, string>) => Object.keys(env).map((key) => key.toUpperCase())
+      // Every variable name the process saw (the fixture records values only for the variables tests read).
+      const keys = (item: { names: string[] }) => item.names.map((key) => key.toUpperCase())
       expect(live.env.XDG_DATA_HOME).toBe(path.join(h.home, "data"))
       expect(live.env.OPENCODE_DB).toBe(db(h))
-      for (const name of ["OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_SERVICE_FILE"]) expect(keys(live.env)).not.toContain(name)
+      expect(keys(live)).toContain("ANTHROPIC_API_KEY")
+      for (const name of ["OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_SERVICE_FILE"]) expect(keys(live)).not.toContain(name)
       expect(smoke.env.OPENCODE_DISABLE_PROJECT_CONFIG).toBe("1")
       expect(smoke.env.OPENCODE_DISABLE_CLAUDE_CODE).toBe("1")
-      expect(keys(smoke.env)).not.toContain("ANTHROPIC_API_KEY")
-      expect(keys(smoke.env)).not.toContain("OPENCODE_CONFIG_CONTENT")
+      expect(keys(smoke)).not.toContain("ANTHROPIC_API_KEY")
+      expect(keys(smoke)).not.toContain("OPENCODE_CONFIG_CONTENT")
       expect(smoke.env.OPENCODE_DB.startsWith(path.join(h.home, "tmp"))).toBe(true)
       expect(fs.readdirSync(path.join(h.home, "tmp"))).toEqual([])
     },
@@ -908,6 +915,201 @@ describe("run and wrappers", () => {
       const rollback = cmd(path.join(h.home, "acf-rollback.cmd"), [], { ACF_NO_PAUSE: "1" })
       expect(rollback.exitCode).toBe(1)
       expect(rollback.stderr.toString()).toContain("no previous build")
+    },
+    T,
+  )
+})
+
+describe("review fixes", () => {
+  const regFile = (h: Home) => path.join(h.home, "state", "opencode", "service-local.json")
+
+  test(
+    "T-LIFE-1 acf service restart, set and unset stop through the identified stop; a foreign registration refuses them with no stop",
+    async () => {
+      const h = await installed("lifecycle")
+      const stops = h.records_("service-stop").length
+      ok(await h.run(["run", "service", "restart"]))
+      expect(h.records_("service-stop").length).toBe(stops + 1)
+      expect(h.records_("client").at(-1).args).toEqual(["service", "restart"])
+      expect(registration(h)).toBeUndefined()
+      const other = bystander()
+      fs.writeFileSync(regFile(h), JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: other.pid, password: "p" }))
+      const clients = h.records_("client").length
+      for (const args of [["service", "set", "port", "1234"], ["service", "unset", "port"], ["service", "restart"]]) {
+        const refused = await h.run(["run", ...args])
+        expect(refused.code, refused.out).toBe(1)
+        expect(refused.out).toContain("not stopped")
+      }
+      expect(h.records_("service-stop").length).toBe(stops + 1)
+      expect(h.records_("client").length).toBe(clients)
+      expect(other.alive()).toBe(true)
+      other.end()
+      fs.rmSync(regFile(h))
+    },
+    T,
+  )
+
+  test(
+    "T-STALE-1 a registration rewritten while an old one is being removed is kept",
+    async () => {
+      const h = await installed("stale-race")
+      ok(await h.run(["run", "service", "stop"]))
+      fs.writeFileSync(regFile(h), JSON.stringify({ id: "old", version: "local", url: "http://127.0.0.1:9", pid: 4_000_000, password: "p" }))
+      const point = pause(h, "stale-remove")
+      const child = h.start(["run", "service", "stop"])
+      await point.reached()
+      const other = bystander()
+      const replacement = JSON.stringify({ id: "new", version: "local", url: "http://127.0.0.1:9", pid: other.pid, password: "p" })
+      fs.writeFileSync(regFile(h), replacement)
+      point.release()
+      expect(await child.exited).toBe(1)
+      expect(fs.readFileSync(regFile(h), "utf8")).toBe(replacement)
+      other.end()
+      fs.rmSync(regFile(h))
+    },
+    T,
+  )
+
+  test(
+    "T-HELPER-1 a launcher killed while OpenCode's start command runs: recovery holds until that command ends, then recovers",
+    async () => {
+      const h = await prepared("helper")
+      const holdFile = path.join(h.home, "..", "start-hold")
+      fs.writeFileSync(holdFile, "")
+      h.setControl({ B: { startHold: holdFile } })
+      const starts = h.records_("service-start").filter((item) => item.name === "B").length
+      const child = h.start(["apply", "--yes"])
+      const until = Date.now() + 60_000
+      while (h.records_("service-start").filter((item) => item.name === "B").length === starts) {
+        if (Date.now() > until) throw new Error("the start command did not run")
+        await Bun.sleep(100)
+      }
+      child.kill()
+      await child.exited
+      const held = await h.run(["apply", "--yes"])
+      expect(held.code, held.out).toBe(3)
+      expect(held.out).toContain("still running")
+      expect(h.state().pending.phase).toBe("starting")
+      fs.rmSync(holdFile)
+      let recovered = await h.run(["apply", "--yes"])
+      for (let i = 0; recovered.code === 3 && recovered.out.includes("still running") && i < 30; i++) {
+        await Bun.sleep(1000)
+        recovered = await h.run(["apply", "--yes"])
+      }
+      ok(recovered)
+      expect(recovered.out).toContain("Recovered")
+      expect(h.state().pending).toBeUndefined()
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(registration(h)).toBeUndefined()
+    },
+    T,
+  )
+
+  test(
+    "T-READY-4 a 200 that does not name the service's process is not readiness: nothing is committed",
+    async () => {
+      const h = await prepared("ready-nopid")
+      // The start command's check and the launcher's identification get answers naming the process; later ones do not.
+      h.setControl({ B: { serve: "nopid:2" } })
+      const result = await h.run(["apply", "--yes"])
+      expect([2, 3], result.out).toContain(result.code)
+      expect(h.state().current.commit).toBe(commits.A)
+      await h.stopAll()
+    },
+    T,
+  )
+
+  test(
+    "T-START-4 a build that starts without applying the migrations it was expected to apply is not committed",
+    async () => {
+      const h = await installed("start-unmigrated")
+      ok(await h.run(["prepare", "v1.1.0-acf.1"]))
+      h.setControl({ C: { migrate: false } })
+      const result = await h.run(["apply", "--migrate", "--yes"])
+      expect(result.code, result.out).toBe(2)
+      expect(result.out).toContain("does not carry exactly this build's migrations")
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.ledger()).toEqual(BASE)
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-6 an interrupted first install whose slot moved is not committed as it is; install prepares it again",
+    async () => {
+      const h = track(home("install-moved"))
+      const clear = exitAt(h, "switch-ready")
+      expect((await h.install(c, "v1.0.0-acf.1")).code).toBe(137)
+      clear()
+      const slotA = path.join(h.home, "slots", "a")
+      git(slotA, "checkout", "--quiet", "--detach", commits.D)
+      const again = await h.install(c, "v1.0.0-acf.1")
+      ok(again)
+      expect(again.out).toContain("Resuming")
+      expect(git(slotA, "rev-parse", "HEAD")).toBe(commits.A)
+      expect(h.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
+
+  test(
+    "T-FIX-1 fix forward: after a migrating apply fails, a corrected build prepared while held is the one retried",
+    async () => {
+      const h = await installed("fix-forward")
+      ok(await h.run(["prepare", "v1.1.0-acf.1"]))
+      h.setControl({ C: { serve: "exit-after-migrate", startTimeout: 4000 } })
+      const failed = await h.run(["apply", "--migrate", "--yes"])
+      expect(failed.code, failed.out).toBe(3)
+      expect(failed.out).toContain("fix forward")
+      expect(h.ledger()).toEqual(MORE)
+      // A build that cannot open the migrated database is refused at prepare; the held record keeps C.
+      const other = await h.run(["prepare", "v1.0.0-acf.2", "--yes"])
+      expect(other.code, other.out).toBe(1)
+      expect(other.out).toContain("preparing a replacement in slot b")
+      expect(h.state().next.commit).toBe(commits.C)
+      const fixed = await h.run(["prepare", "v1.1.0-acf.2", "--yes"])
+      expect(fixed.code, fixed.out).toBe(0)
+      expect(fixed.out).toContain("it retries with this build")
+      const retried = await h.run(["apply", "--yes"])
+      ok(retried)
+      expect(retried.out).toContain("v1.1.0-acf.2")
+      expect(h.state().current.commit).toBe(commits.C2)
+      expect(h.state().migrated).toEqual([expect.objectContaining({ by: commits.C2, from: commits.A, ids: ["20260201000000_three"] })])
+      const back = await h.run(["rollback", "--yes"])
+      expect(back.code).toBe(1)
+      expect(back.out).toContain("v1.1.0-acf.2 migrated this database")
+      expect(h.sentinel()).toEqual(["kept"])
+    },
+    T,
+  )
+
+  test(
+    "T-SMOKE-2 a build whose own bootstrap disagrees with its migration files is refused at prepare",
+    async () => {
+      const h = await installed("smoke-ledger")
+      const result = await h.run(["prepare", "hidden", "--yes"])
+      expect(result.code, result.out).toBe(1)
+      expect(result.out).toContain("test database's migrations differ")
+      expect(h.state().next).toBeUndefined()
+      expect(fs.readdirSync(path.join(h.home, "tmp")).length).toBeLessThanOrEqual(1)
+    },
+    T,
+  )
+
+  test(
+    "T-ARGS-1 a flag's value cannot be the next flag; unknown flags refuse; acf-rollback takes --yes",
+    async () => {
+      const h = await prepared("args")
+      const note = await h.run(["prepare", "dev", "--note", "--yes"])
+      expect(note.code).toBe(1)
+      expect(note.out).toContain("--note needs a value")
+      const bogus = await h.run(["apply", "--bogus"])
+      expect(bogus.code).toBe(1)
+      expect(bogus.out).toContain("unknown option --bogus")
+      expect(h.state().pending).toBeUndefined()
+      ok(await h.run(["apply", "--yes"]))
+      ok(await h.run(["rollback", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.A)
     },
     T,
   )

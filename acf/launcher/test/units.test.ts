@@ -112,7 +112,49 @@ describe("migration parsing", () => {
   })
 })
 
+describe("small rules", () => {
+  test("an empty migration table refuses (OpenCode would seed it from an older format)", () => {
+    const home = dir("plan-empty")
+    db(home, ledger())
+    const outcome = internal.plan(internal.layout(home), state(), set("a")) as any
+    expect(outcome.kind).toBe("refuse")
+    expect(outcome.reason).toContain("empty migration table")
+  })
+  test("one migration file imported under two names refuses", () => {
+    const G = "packages/core/src/database/migration.gen.ts"
+    const files: Record<string, string> = {
+      [G]: 'import m00 from "./migration/x.js"\nimport m01 from "./migration/x.js"\nexport const migrations = [m00, m01]\n',
+      "packages/core/src/database/migration/x.ts": 'const migration = { id: "x" }\n',
+    }
+    expect(() => internal.parseMigrations((rel) => files[rel])).toThrow("two names")
+  })
+  test("alive: this process is running; an unused process id is not", () => {
+    expect(internal.alive(process.pid)).toBe(true)
+    expect(internal.alive(4_000_000)).toBe(false)
+  })
+  test("strict arguments: unknown flags, a value taken from the next flag and extra positionals refuse", () => {
+    const spec = { flags: ["--yes"], values: ["--note"], positional: 1, usage: "usage" }
+    expect(internal.parseArgs(["ref", "--note", "n", "--yes"], spec)).toEqual({ flags: new Set(["--yes"]), values: { "--note": "n" }, positional: ["ref"] })
+    expect(() => internal.parseArgs(["ref", "--note", "--yes"], spec)).toThrow("--note needs a value")
+    expect(() => internal.parseArgs(["ref", "--bogus"], spec)).toThrow("unknown option --bogus")
+    expect(() => internal.parseArgs(["ref", "other"], spec)).toThrow("usage")
+    expect(() => internal.parseArgs(["ref", "--note"], spec)).toThrow("needs a value")
+  })
+  test("cmdPath: plain paths pass, the profile prefix becomes %USERPROFILE%, characters cmd would change refuse", () => {
+    const os = require("node:os") as typeof import("node:os")
+    expect(internal.cmdPath("C:\\tools\\bun.exe")).toBe("C:\\tools\\bun.exe")
+    expect(internal.cmdPath(path.join(os.homedir(), "acf-oc-home"))).toBe(`%USERPROFILE%${path.sep}acf-oc-home`)
+    expect(internal.cmdPath("C:\\a%b")).toBeUndefined()
+    expect(internal.cmdPath("C:\\a&b")).toBeUndefined()
+    expect(internal.cmdPath("C:\\café")).toBeUndefined()
+    expect(internal.cmdPath(path.join(os.homedir(), "café"))).toBeUndefined()
+  })
+})
+
 describe("Windows command lines", () => {
+  test("a line starting with white space has an empty program name", () => {
+    expect(internal.splitWindows(' "a b" c')).toEqual(["", "a b", "c"])
+  })
   test("CommandLineToArgvW rules", () => {
     expect(internal.splitWindows('"C:\\Program Files\\bun.exe" --cwd "C:\\a b\\cli" C:\\x\\index.ts serve --service')).toEqual([
       "C:\\Program Files\\bun.exe",

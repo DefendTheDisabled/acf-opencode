@@ -311,14 +311,17 @@ service answers. `acf-rollback` returns to the build you updated from. The `acf`
 build with the launcher's own folders.
 
 If the new build does not start, the launcher returns to the one you had, or, if it cannot do that safely, leaves ACF
-stopped and tells you why.
+stopped and tells you why; to fix forward, prepare a corrected build and run the same command again. The launcher
+stops only a service it identifies as its own home's, through OpenCode's own `service stop`. A window opened with `acf`
+while no switch runs connects as OpenCode's windows do; that it cannot end a service that is slow to start relies on
+the client fix in this release (TODO(release): confirm the tag carries it).
 
 A newer build can change the tables in OpenCode's database (a migration), and an older build should not open the
 database afterwards. The launcher switches freely between builds that leave the database as it is, such as releases on
 the same OpenCode base; it refuses a build that would migrate the database before stopping anything, and you stay on the
 build you have. `acf-update apply --migrate` goes ahead anyway: it is one-way, the launcher makes no copy of the
-database, and afterwards `acf-rollback` cannot return to the build you had; copy `~/acf-oc-home/data` yourself first,
-with ACF stopped, if you want a way back. Going back runs the older build on your current configuration, so settings
+database, and afterwards `acf-rollback` cannot return to the build you had; if you want a way back, close ACF's windows,
+stop ACF and copy `~/acf-oc-home/data` yourself first. Going back runs the older build on your current configuration, so settings
 only the newer build knows are not applied; release notes say when going back between releases needs a configuration
 change, and for your own builds that is yours to check. It does not undo files changed on disk or actions taken through
 tools or providers.
@@ -406,8 +409,9 @@ acf service stop                       # stop ACF's service when you are done
 
 TODO(release): confirm after the fresh-install qualification on Windows and Linux. Start in a project you trust:
 OpenCode reads configuration from the project and the folders above it. To set things up by hand instead, follow the
-[first-run guide](docs/acf/first-run.md), which defines its own `acf` command. Then turn on ACF's features as
-_Configure_ describes.
+[first-run guide](docs/acf/first-run.md), which defines its own `acf` command. If you set a home up that way first,
+stop its service with that `acf service stop` and close its windows before you install the launcher there. Then turn
+on ACF's features as _Configure_ describes.
 
 ## Configure
 

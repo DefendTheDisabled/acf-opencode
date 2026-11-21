@@ -29,7 +29,11 @@ const record = (kind: string, extra: Record<string, unknown> = {}) => {
   const dir = process.env.ACF_FIXTURE_RECORDS ?? path.join(root, ".fixture-records")
   fs.mkdirSync(dir, { recursive: true })
   const file = path.join(dir, `${Date.now()}-${process.pid}-${kind}.json`)
-  fs.writeFileSync(file, JSON.stringify({ name, kind, pid: process.pid, argv: process.argv, cwd: process.cwd(), env: process.env, ...extra }))
+  // Only the values the tests look at are recorded; for the rest, only the names.
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => /^(XDG_|OPENCODE|HOME$|USERPROFILE$|APPDATA$|LOCALAPPDATA$|TEMP$|TMP$|TMPDIR$|HUSKY$|ACF_|ICM_|GIT_|HTTPS?_PROXY$|ALL_PROXY$|NO_PROXY$)/i.test(key)),
+  )
+  fs.writeFileSync(file, JSON.stringify({ name, kind, pid: process.pid, argv: process.argv, cwd: process.cwd(), env, names: Object.keys(process.env), ...extra }))
 }
 const xdg = (variable: string, fallback: string[]) => path.join(process.env[variable] ?? path.join(os.homedir(), ...fallback), "opencode")
 const registration = path.join(xdg("XDG_STATE_HOME", [".local", "state"]), "service-local.json")
@@ -142,6 +146,10 @@ async function serve() {
           : timed?.[1] === "flap" ? (after ? 500 : 200)
           : timed?.[1] === "stall" ? (after ? 503 : 200)
           : 200
+        // nopid:<n> answers 200 naming its process to the first n requests, then 200 without naming it.
+        const nopid = /^nopid:(\d+)$/.exec(current)
+        if (nopid && answered > Number(nopid[1])) return Response.json({ version: "local" }, { status: 200 })
+        if (nopid) return Response.json({ version: "local", pid: process.pid }, { status: 200 })
         return Response.json({ version: "local", pid: process.pid }, { status })
       }
       if (url.pathname === "/api/session/active") {
@@ -174,6 +182,9 @@ async function main() {
   if (args[0] === "serve" && args[1] === "--service") return serve()
   if (args[0] === "service") {
     record(`service-${args[1]}`)
+    // startHold / stopHold: the command waits while that file exists, before it does anything.
+    const holdFile = control()[`${args[1]}Hold`]
+    if (holdFile) while (fs.existsSync(holdFile)) await sleep(100)
     if (args[1] === "start") {
       try {
         console.log(await ensure())
