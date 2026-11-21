@@ -13,7 +13,12 @@ test("only an absolute registration path is exported", () => {
 })
 
 test("Windows removes every case alias before setting or clearing; elsewhere only the exact name is ours", () => {
-  const stale = () => ({ opencode_service_file: "stale-a", Opencode_Service_File: "stale-b", OPENCODE_SERVICE_FILE: "stale-c", PATH: "p" })
+  const stale = (): Record<string, string> => ({
+    opencode_service_file: "stale-a",
+    Opencode_Service_File: "stale-b",
+    OPENCODE_SERVICE_FILE: "stale-c",
+    PATH: "p",
+  })
   const cleared = stale()
   ServiceFile.apply(cleared, undefined, "win32")
   expect(cleared).toEqual({ PATH: "p" })
