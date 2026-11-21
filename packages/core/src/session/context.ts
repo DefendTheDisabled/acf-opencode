@@ -2,6 +2,7 @@ export * as SessionContext from "./context.js"
 
 import { Model } from "../model.js"
 import { Provider } from "@opencode/schema/provider"
+import { TokenUsage } from "@opencode/schema/token-usage"
 import { Permission } from "../permission.js"
 import { Context, Effect, Layer } from "effect"
 import { Agent } from "../agent.js"
@@ -220,7 +221,8 @@ const layer = Layer.effect(
       if (session.location.directory !== location.directory || session.location.workspaceID !== location.workspaceID)
         return yield* Effect.interrupt
 
-      yield* mcpTools.flush
+      // ACF: A session with recorded usage can have cached input or preserved thinking to protect.
+      yield* mcpTools.flush(TokenUsage.total(session.tokens) > 0)
       const agent = yield* agents.select(session.agent)
       if (!agent.info)
         return yield* new AgentNotFoundError({

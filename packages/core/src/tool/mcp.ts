@@ -27,7 +27,7 @@ export interface Interface {
    * Wait for the initial MCP tool registration, give servers still connecting a bounded chance to
    * finish, then bring the registry up to date without waiting for the debounced reload.
    */
-  readonly flush: Effect.Effect<void>
+  readonly flush: (extendBootWait?: boolean) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/McpTool") {}
@@ -144,9 +144,9 @@ export const layer = Layer.effect(
       Effect.forkScoped({ startImmediately: true }),
     )
     return Service.of({
-      flush: Effect.gen(function* () {
+      flush: Effect.fnUntraced(function* (extendBootWait = false) {
         yield* Fiber.await(initial)
-        yield* mcp.awaitStartup()
+        yield* mcp.awaitStartup(extendBootWait)
         // Each catalog refresh creates new tool objects, so identity shows whether the registry is behind.
         const current = yield* mcp.tools()
         if (current.length !== discovered.length || current.some((tool, index) => tool !== discovered[index]))

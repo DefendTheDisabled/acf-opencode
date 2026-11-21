@@ -113,7 +113,7 @@ const registered = (id: string, present = true) =>
   Effect.gen(function* () {
     const registry = yield* Tool.Service
     const registration = yield* McpTool.Service
-    yield* registration.flush
+    yield* registration.flush()
     const ids = (yield* registry.list()).map((tool) => tool.id)
     if (ids.includes(id) !== present) return yield* Effect.fail("pending")
   }).pipe(Effect.retry({ times: 500, schedule: Schedule.spaced("2 millis") }))

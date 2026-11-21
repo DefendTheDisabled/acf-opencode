@@ -4,7 +4,7 @@ export * as ConfigAcf from "./acf.js"
 // Info). Their former `experimental.*` names are still read as deprecated aliases (core `config/normalize.ts`).
 
 import { Schema } from "effect"
-import { PositiveInt, optional } from "../schema.js"
+import { NonNegativeInt, PositiveInt, optional } from "../schema.js"
 
 /** ACF content-filter recovery (CP-ocp-053; v1 CP-ocp-045/047/049). Descriptions are CP-049 C-7's. */
 export const ContentFilterFallback = Schema.Struct({
@@ -67,6 +67,10 @@ export const fields = {
   content_filter_fallback: ContentFilterFallback.pipe(optional).annotate({
     description:
       "Retry a response blocked by the provider's content filter, then continue on a paired fallback model. Off unless configured.",
+  }),
+  mcp_boot_wait_ms: NonNegativeInt.pipe(optional).annotate({
+    description:
+      "Milliseconds from a project's first MCP connection attempts that a request in a session with recorded model usage may wait for them. Read at project startup. Default 15000. Values at or below 2000 leave only the normal two-second grace. Does not change server connection timeouts.",
   }),
   // Unknown absorbs undefined in the decoded type and makes SDK generation require this optional key.
   // Json still admits every config-file value; the policy owner validates its shape.

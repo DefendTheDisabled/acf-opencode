@@ -25,6 +25,7 @@ import {
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Credential } from "../credential.js"
 import { Bus } from "../bus.js"
+import { Config } from "../config.js"
 import { Environment } from "../environment/index.js"
 import { Form } from "../form.js"
 import { Integration } from "../integration.js"
@@ -95,7 +96,7 @@ type ServerEntry = {
   status: Status
   readonly startup: Latch.Latch
   // The connection attempt in flight: when it began and a latch that opens once it settles.
-  attempt?: { readonly started: number; readonly settled: Latch.Latch }
+  attempt?: { readonly started: number; readonly settled: Latch.Latch; readonly bootGrace?: number }
   scope?: Scope.Closeable
   client?: McpClient.Connection
   tools?: ReadonlyArray<Tool>
@@ -159,7 +160,7 @@ export interface Interface extends State.Transformable<Editor> {
    * Waits for servers that are still connecting, each until it settles or until its startup grace
    * window ends. Servers past their window never wait.
    */
-  readonly awaitStartup: () => Effect.Effect<void>
+  readonly awaitStartup: (extendBootWait?: boolean) => Effect.Effect<void>
   readonly callTool: (input: {
     readonly server: ServerName | string
     readonly name: string
@@ -200,6 +201,7 @@ export const layer = (options?: Options) =>
       const location = yield* Location.Service
       const environment = yield* Environment.Service
       const bus = yield* Bus.Service
+      const config = yield* Config.Service
       const forms = yield* Form.Service
       const integration = yield* Integration.Service
       const credentials = yield* Credential.Service
@@ -701,13 +703,18 @@ export const layer = (options?: Options) =>
       const reconcile = Effect.fnUntraced(function* () {
         const servers = state.get().servers
         if (!applied && entries.size === 0) {
+          // ACF: Keep the tool list stable for resumed work; only this boot's initial attempts get the longer window.
+          const bootGrace = Math.max(
+            STARTUP_GRACE_MS,
+            Config.latest(yield* config.entries(), "mcp_boot_wait_ms") ?? 15_000,
+          )
           const started = yield* Clock.currentTimeMillis
           for (const [name, server] of servers) {
             entries.set(name, {
               config: server,
               status: { status: "pending" },
               startup: Latch.makeUnsafe(),
-              attempt: { started, settled: Latch.makeUnsafe() },
+              attempt: { started, settled: Latch.makeUnsafe(), bootGrace },
             })
           }
           yield* Effect.forEach(entries, ([name, entry]) => register(name, entry), { discard: true })
@@ -854,12 +861,13 @@ export const layer = (options?: Options) =>
             ...clients,
           ].toSorted((a, b) => a.server.localeCompare(b.server) || a.name.localeCompare(b.name))
         }),
-        awaitStartup: Effect.fn("MCP.awaitStartup")(function* () {
+        awaitStartup: Effect.fn("MCP.awaitStartup")(function* (extendBootWait = false) {
           const now = yield* Clock.currentTimeMillis
           yield* Effect.all(
             Array.from(entries.values()).flatMap((entry) => {
               if (entry.status.status !== "pending" || !entry.attempt) return []
-              const remaining = entry.attempt.started + STARTUP_GRACE_MS - now
+              const grace = extendBootWait ? (entry.attempt.bootGrace ?? STARTUP_GRACE_MS) : STARTUP_GRACE_MS
+              const remaining = entry.attempt.started + grace - now
               return remaining > 0 ? [entry.attempt.settled.await.pipe(Effect.raceFirst(Effect.sleep(remaining)))] : []
             }),
             { concurrency: "unbounded", discard: true },
@@ -993,7 +1001,7 @@ export function configured(options?: Options) {
   return makeLocationNode({
     service: Service,
     layer: layer(options),
-    deps: [Location.node, Environment.node, Bus.node, Form.node, Integration.node, Credential.node],
+    deps: [Location.node, Environment.node, Bus.node, Config.node, Form.node, Integration.node, Credential.node],
   })
 }
 
