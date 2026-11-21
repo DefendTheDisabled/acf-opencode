@@ -1,7 +1,7 @@
 import { testRender } from "@opentui/solid"
 import type { AgentInfo, ModelInfo, SessionInfo } from "@opencode/client"
 import path from "node:path"
-import { ConfigProvider } from "../../src/config"
+import { ConfigProvider, type Info } from "../../src/config"
 import { ArgsProvider, type Args } from "../../src/context/args"
 import { ClientProvider } from "../../src/context/client"
 import { DataProvider, useData } from "../../src/context/data"
@@ -10,7 +10,7 @@ import { Keymap } from "../../src/context/keymap"
 import { LocationProvider, useLocation } from "../../src/context/location"
 import { PermissionProvider } from "../../src/context/permission"
 import { RouteProvider, useRoute } from "../../src/context/route"
-import { ThemeProvider } from "../../src/context/theme"
+import { ThemeProvider, useThemes } from "../../src/context/theme"
 import { ToastProvider } from "../../src/ui/toast"
 import { DialogProvider, useDialog } from "../../src/ui/dialog"
 import type { ModelPreference } from "../../src/model-preference"
@@ -27,6 +27,8 @@ export async function renderLocal(
     preferences?: Partial<ModelPreference>
     args?: Args
     fetch?: FetchHandler
+    // ACF: CP-int-014b — drive the real native colour resolver under either experiment state.
+    config?: Info
   } = {},
 ) {
   const temporary = await tmpdir()
@@ -46,6 +48,7 @@ export async function renderLocal(
   let data!: ReturnType<typeof useData>
   let location!: ReturnType<typeof useLocation>
   let dialog!: ReturnType<typeof useDialog>
+  let themes!: ReturnType<typeof useThemes>
 
   function Probe() {
     local = useLocal()
@@ -53,6 +56,7 @@ export async function renderLocal(
     data = useData()
     location = useLocation()
     dialog = useDialog()
+    themes = useThemes()
     return <box />
   }
 
@@ -60,7 +64,7 @@ export async function renderLocal(
     () => (
       <TestTuiContexts paths={{ state: temporary.path }}>
         <ArgsProvider {...input.args}>
-          <ConfigProvider config={createTuiResolvedConfig()}>
+          <ConfigProvider config={createTuiResolvedConfig(input.config)}>
             <Keymap.Provider>
               <ThemeProvider mode="dark" source={{ discover: async () => ({}) }}>
                 <ToastProvider>
@@ -97,6 +101,7 @@ export async function renderLocal(
     data,
     location,
     dialog,
+    themes,
     events,
     state: temporary.path,
     async [Symbol.asyncDispose]() {

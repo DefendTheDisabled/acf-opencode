@@ -306,6 +306,10 @@ export function createPluginContext(input: {
           return true
         },
       },
+      // ACF: CP-int-014b — one native resolver, including its live palette and caller-list normalization.
+      agent: {
+        color: (id, agents) => host.local.agent.color(id, agents),
+      },
       model: {
         current() {
           const selection = host.local.model.selection()
