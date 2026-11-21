@@ -272,7 +272,9 @@ const locations = makeGlobalNode({
                 ),
               ),
             ),
-            Layer.mock(McpTool.Service, { flush: () => Effect.void }),
+            Layer.mock(McpTool.Service, {
+              flush: (extendBootWait = false) => Effect.sync(() => expect(extendBootWait).toBe(false)),
+            }),
             Layer.succeed(
               ShellSelect.Service,
               ShellSelect.Service.of({

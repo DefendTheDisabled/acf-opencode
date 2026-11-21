@@ -1798,6 +1798,16 @@ describe("Config", () => {
         diagnostics: [],
       })
     }
+    expect(ConfigNormalize.normalize({ experimental: { mcp_boot_wait_ms: 6500 } })).toEqual({
+      type: "normalized",
+      encoded: {},
+      diagnostics: [],
+    })
+    expect(ConfigNormalize.normalize({ mcp_boot_wait_ms: -1 })).toMatchObject({
+      type: "normalized",
+      encoded: {},
+      diagnostics: [{ kind: "invalid", path: ["mcp_boot_wait_ms"] }],
+    })
   })
 
   // CP-ocp-112: the agent work folder survives normalization; WorkDir validates the path later.

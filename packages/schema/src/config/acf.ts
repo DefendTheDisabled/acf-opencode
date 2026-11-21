@@ -1,7 +1,7 @@
 export * as ConfigAcf from "./acf.js"
 
 // ACF: CP-ocp-117. Core ACF settings, at the top level of the configuration (`config.ts` spreads `fields` into its
-// Info). Their former `experimental.*` names are still read as deprecated aliases (core `config/normalize.ts`).
+// Info). Settings that had `experimental.*` names still accept those names as deprecated aliases (core `config/normalize.ts`).
 
 import { Schema } from "effect"
 import { NonNegativeInt, PositiveInt, optional } from "../schema.js"

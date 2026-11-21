@@ -159,6 +159,7 @@ export interface Interface extends State.Transformable<Editor> {
   /**
    * Waits for servers that are still connecting, each until it settles or until its startup grace
    * window ends. Servers past their window never wait.
+   * ACF: `extendBootWait` uses the configured deadline only on a Location's initial attempts.
    */
   readonly awaitStartup: (extendBootWait?: boolean) => Effect.Effect<void>
   readonly callTool: (input: {
@@ -866,6 +867,7 @@ export const layer = (options?: Options) =>
           yield* Effect.all(
             Array.from(entries.values()).flatMap((entry) => {
               if (entry.status.status !== "pending" || !entry.attempt) return []
+              // ACF: Never extend a reconnect or restart the grace window at request time.
               const grace = extendBootWait ? (entry.attempt.bootGrace ?? STARTUP_GRACE_MS) : STARTUP_GRACE_MS
               const remaining = entry.attempt.started + grace - now
               return remaining > 0 ? [entry.attempt.settled.await.pipe(Effect.raceFirst(Effect.sleep(remaining)))] : []

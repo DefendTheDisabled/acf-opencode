@@ -26,6 +26,7 @@ export interface Interface {
   /**
    * Wait for the initial MCP tool registration, give servers still connecting a bounded chance to
    * finish, then bring the registry up to date without waiting for the debounced reload.
+   * ACF: Only eligible model requests pass `extendBootWait`; other callers keep the normal grace.
    */
   readonly flush: (extendBootWait?: boolean) => Effect.Effect<void>
 }

@@ -61,7 +61,6 @@ const acfMoved = {
   continue_loop_on_deny: Info.fields.continue_loop_on_deny,
   work_dir: Info.fields.work_dir,
   content_filter_fallback: Info.fields.content_filter_fallback,
-  mcp_boot_wait_ms: Info.fields.mcp_boot_wait_ms,
   cache_hold: Info.fields.cache_hold,
 }
 const unsupportedProvider = ["id", "whitelist", "blacklist"] as const
@@ -266,6 +265,7 @@ export function normalize(input: unknown): Result {
     worktree: Info.fields.worktree,
     warming: Info.fields.warming,
     retry: Info.fields.retry,
+    mcp_boot_wait_ms: Info.fields.mcp_boot_wait_ms, // ACF: top-level only; there is no legacy alias.
     // ACF: CP-ocp-117. Core ACF settings at the top level; a top-level value wins over its deprecated alias.
     ...acfMoved,
   }

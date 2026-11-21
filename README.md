@@ -250,14 +250,16 @@ requests through its `context` hook, and warns when it does.
 _On by default for sessions with recorded model usage._ When a project starts after a service restart or is reopened
 after idle eviction, its MCP servers connect in the background. If a model request goes out before they are ready,
 the missing tools can invalidate the session's cached prompt prefix and Claude's [preserved thinking][preserved-thinking].
-A new session has neither to lose, so it keeps upstream's two-second grace. The longer wait uses recorded token usage
-from earlier requests; a reply without recorded usage does not qualify.
+A new chat has no earlier reply to protect, so its first request keeps upstream's two-second grace. The longer wait uses
+recorded token usage from earlier requests, including title generation and compaction, not a count of saved replies.
+Sessions without recorded usage, including a fork that has not yet recorded its own usage, keep the two-second grace.
 
 For a qualifying session, a request can wait up to 15 seconds from the start of the project's first connection attempts,
 not 15 seconds per server or per request. It proceeds once those servers connect or fail. Disabled servers do not hold
 it up, and a later reconnect still gets two seconds. If time runs out, the request goes ahead with tools that are ready.
-Set top-level `mcp_boot_wait_ms` to change the cap; `2000` or less turns off the extension without shortening the
-two-second grace. The setting is read when the project starts, and does not change any server's connection timeout.
+Set top-level `mcp_boot_wait_ms` to change the cap; `0` through `2000` turn off the extension without shortening the
+two-second grace. Use a nonnegative whole number. The setting is read when the project starts, and does not change
+any server's connection timeout.
 
 #### Delegation cache keep-alive
 

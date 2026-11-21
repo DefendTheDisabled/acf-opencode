@@ -78,7 +78,10 @@ export interface Loaded {
  */
 export interface Interface {
   /** Selects the Session, agent, instructions, and tools used by subsequent work. */
-  readonly select: (sessionID: SessionSchema.ID) => Effect.Effect<Selection, AgentNotFoundError>
+  readonly select: (
+    sessionID: SessionSchema.ID,
+    options?: { readonly extendMcpBootWait?: boolean },
+  ) => Effect.Effect<Selection, AgentNotFoundError>
   /** Resolves the model and active history for that selection. */
   readonly load: (selection: Selection, serving?: Serving) => Effect.Effect<Loaded, SessionRunnerModel.Error>
   readonly serving: (session: SessionSchema.Info) => Effect.Effect<Serving, SessionRunnerModel.Error>
@@ -215,14 +218,17 @@ const layer = Layer.effect(
       return { agent, primary, selected }
     })
 
-    const select = Effect.fn("SessionContext.select")(function* (sessionID: SessionSchema.ID) {
+    const select = Effect.fn("SessionContext.select")(function* (
+      sessionID: SessionSchema.ID,
+      options?: { readonly extendMcpBootWait?: boolean },
+    ) {
       const session = yield* store.get(sessionID)
       if (!session) return yield* Effect.die(new Error(`Session not found: ${sessionID}`))
       if (session.location.directory !== location.directory || session.location.workspaceID !== location.workspaceID)
         return yield* Effect.interrupt
 
       // ACF: A session with recorded usage can have cached input or preserved thinking to protect.
-      yield* mcpTools.flush(TokenUsage.total(session.tokens) > 0)
+      yield* mcpTools.flush(options?.extendMcpBootWait !== false && TokenUsage.total(session.tokens) > 0)
       const agent = yield* agents.select(session.agent)
       if (!agent.info)
         return yield* new AgentNotFoundError({
