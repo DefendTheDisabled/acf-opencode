@@ -440,7 +440,21 @@ export function Session(props: {
         void client.api.session
           .get({ sessionID }, { signal: controller.signal })
           .then(() => {
-            if (!controller.signal.aborted && route.sessionID === sessionID) keep(fallback)
+            if (controller.signal.aborted || route.sessionID !== sessionID) return
+            // ACF: the session exists, so the earlier answer was stale. Reload the view once, so the kept tab shows it
+            // now rather than at the next navigation or reconnect; if that fails too, the tab stays and says so.
+            return data.session.sync(sessionID, { children: true }).then(
+              () => {
+                if (controller.signal.aborted || route.sessionID !== sessionID) return
+                const info = data.session.get(sessionID)
+                if (!info) return keep(fallback)
+                editor.reconnect(info.location.directory)
+                setSynced(true)
+              },
+              () => {
+                if (!controller.signal.aborted && route.sessionID === sessionID) keep(fallback)
+              },
+            )
           })
           .catch((error: unknown) => {
             if (controller.signal.aborted || route.sessionID !== sessionID) return
