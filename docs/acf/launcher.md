@@ -195,4 +195,4 @@ bun test/mutants.ts     # breaks each safety rule in a copy and checks that its 
 ```
 
 The process tests start and stop real processes and take several minutes on Windows. Set `ACF_LAUNCHER_TEST_ROOT` to
-choose where their temporary folders go.
+choose where their temporary folders go; they are removed when the tests end unless `ACF_LAUNCHER_KEEP=1` is set.

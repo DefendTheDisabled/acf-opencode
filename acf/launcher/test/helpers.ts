@@ -11,7 +11,15 @@ export const SOURCE = process.env.ACF_LAUNCHER_SOURCE ?? path.resolve(import.met
 const CLI = path.join(import.meta.dir, "fixture", "cli.ts")
 const ROOT = process.env.ACF_LAUNCHER_TEST_ROOT ?? os.tmpdir()
 const RUN = fs.mkdtempSync(path.join(fs.realpathSync.native(ROOT), "acf-launcher-test-"))
-
+// Called once after every test file (test/setup.ts); ACF_LAUNCHER_KEEP=1 keeps the folders to look at after a failure.
+export function removeRun() {
+  if (process.env.ACF_LAUNCHER_KEEP === "1") return void console.error(`acf-launcher tests: kept ${RUN}`)
+  try {
+    fs.rmSync(RUN, { recursive: true, force: true })
+  } catch (error) {
+    console.error(`acf-launcher tests: could not remove ${RUN}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
 export const TIMING = { quiet: 1200, limit: 8000, answer: 1000, poll: 150, start: 25000, stop: 20000, exit: 10000, smoke: 25000 }
 
 let count = 0
