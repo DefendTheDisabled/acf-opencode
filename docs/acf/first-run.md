@@ -10,6 +10,9 @@ a database and a service port of its own, in this order: `auth login` and `model
 which keeps the settings of the shell that started it until it stops.
 
 These steps assume you have the source and its packages, as the [README](../../README.md) describes.
+The registration command saves the checkout's absolute `acf/skills` directory in the new home's `skills` list.
+It does not start a service or overwrite an existing home. The bundled `/sub-instance-interlink` skill loads
+on demand whether or not native Interlink tools are enabled.
 
 ## Linux (bash)
 
@@ -24,6 +27,7 @@ export XDG_STATE_HOME="$ACF_HOME/state" XDG_CACHE_HOME="$ACF_HOME/cache"
 export OPENCODE_DB="$ACF_HOME/data/acf.db"
 acf() { bun --cwd "$ACF_SRC/packages/cli" --no-env-file --no-install "$ACF_SRC/packages/cli/src/index.ts" "$@"; }
 
+bun --no-env-file --no-install "$ACF_SRC/acf/skills/register.ts" # stop if registration fails
 acf debug paths              # stop here unless the config, data, state, cache and db lines are under $ACF_HOME
 acf service set port 28911   # any free port, so ACF's service never meets another OpenCode's
 acf service status           # should say "stopped"
@@ -46,6 +50,7 @@ $env:XDG_STATE_HOME = "$env:ACF_HOME\state"; $env:XDG_CACHE_HOME = "$env:ACF_HOM
 $env:OPENCODE_DB = "$env:ACF_HOME\data\acf.db"
 function acf { bun --cwd "$env:ACF_SRC\packages\cli" --no-env-file --no-install "$env:ACF_SRC\packages\cli\src\index.ts" @args }
 
+bun --no-env-file --no-install "$env:ACF_SRC\acf\skills\register.ts" # stop if registration fails
 acf debug paths              # stop here unless the config, data, state, cache and db lines are under $env:ACF_HOME
 acf service set port 28911   # any free port, so ACF's service never meets another OpenCode's
 acf service status           # should say "stopped"
@@ -56,6 +61,10 @@ acf service stop             # stop ACF's service when you are done
 ```
 
 ## Notes
+
+For an existing ACF home, add the checkout's absolute `acf/skills` directory to `skills` in its `opencode.json`
+or `opencode.jsonc` instead of rerunning registration. Keep that list when merging other configuration, and
+update it if you move the checkout. This is skill discovery, not a change to native Interlink permissions.
 
 Give the project as a full path, for example `acf "$PWD"` for the current folder: `--cwd` runs the command from the
 fork's `packages/cli` folder, so a relative path is read from there.
