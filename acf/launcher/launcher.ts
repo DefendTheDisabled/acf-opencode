@@ -1838,7 +1838,7 @@ async function install(args: string[]) {
     const found = await identifyClean(L)
     if (found.kind === "held") refuse(`held: ${found.reason}`, 3)
     if (found.kind === "ok") {
-      if (found.slot !== to.slot) refuse(`held: a service of slot ${found.slot} is running; stop it with acf-update stop`, 3)
+      if (found.slot !== to.slot) refuse(`held: a service of slot ${found.slot} is running, which this install did not start; stop it through the route that started it (acf-update stop does not stop it), then run install again`, 3)
       // A ready service of the build being installed is kept only if every check of a boot holds for it now.
       if (found.state === "ready" && (await settle(L, found)).ok && readyCheck(L, state, to, found) === undefined) {
         commit(L, state, to)
@@ -1857,8 +1857,8 @@ async function install(args: string[]) {
     }
     resuming = true
     say("Resuming the interrupted install.")
-    delete state.pending
-    saveState(L, state)
+    // The record stays until this attempt's own switch replaces it or commits, so a refusal below leaves the same
+    // command able to resume again.
     if (state.slots[to.slot] === "ready" && slotHead(slotDir(L, to.slot)) === to.commit) resumed = to
   }
   // The home's folders must be real, and nothing of this home may be running.
@@ -2011,11 +2011,24 @@ async function stopCommand(args: string[]) {
     }
     const found = await identifyClean(L)
     if (found.kind === "held") refuse(`not stopped: ${found.reason}`)
-    if (found.kind !== "ok") return say("ACF's service is not running."), 0
+    // ACF windows and OpenCode commands of this home can start the service again (a restart between its stop and its
+    // start, a window reconnecting): "not running" is reported only when none runs.
+    const others = async () => {
+      const listing = await clients(L)
+      return [...listing.procs.map((proc) => summary(L, proc)), ...(listing.unknown.length ? [unreadable(listing.unknown)] : [])]
+    }
+    if (found.kind !== "ok") {
+      const open = await others()
+      if (open.length)
+        refuse(`not confirmed: no service is registered now, but ${open.join("; ")} can start one. Close or wait for them, then run acf-update stop again.`, 3)
+      return say("ACF's service is not running."), 0
+    }
     const known = [state.current?.slot, state.pending?.to.slot].filter(Boolean)
     if (!known.includes(found.slot)) refuse(`not stopped: the running service is slot ${found.slot}'s, which is not this home's current build`)
     await stopService(L, cfg, found)
     say("ACF's service is stopped.")
+    const open = await others()
+    if (open.length) say(`Still open, and able to start it again: ${open.join("; ")}.`)
     return 0
   } finally {
     unlock(admission)

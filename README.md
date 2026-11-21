@@ -404,7 +404,7 @@ bun --no-env-file --no-install acf/launcher/launcher.ts install v2.2.5-acf.1   #
 acf auth login                         # connect a model provider
 acf models                             # list the models it can use
 acf ~/path/to/project                  # a full path; Windows: acf C:\path\to\project
-acf service stop                       # stop ACF's service when you are done
+acf-update stop                        # stop ACF's service when you are done
 ```
 
 TODO(release): confirm after the fresh-install qualification on Windows and Linux. Start in a project you trust:

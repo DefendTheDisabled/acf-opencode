@@ -53,6 +53,8 @@ const mutants: Mutant[] = [
   { id: "M41 fallback recovery adopts a service other than the one it started", test: "T-FALLBACK-3", find: "(!pending.owner || sameService(found.reg, pending.owner))", replace: "true" },
   { id: "M42 a dispatched first install creates its database again without --fresh", test: "T-INSTALL-8", find: "      if (dispatched && !fresh)\n", replace: "      if (false)\n" },
   { id: "M43 --fresh refuses the interrupted install's own database", test: "T-INSTALL-9", find: "state?.fresh_db !== true && !resuming)", replace: "state?.fresh_db !== true)" },
+  { id: "M44 a resumed install drops its record before its checks", test: "T-INSTALL-10", find: "    // The record stays until this attempt's own switch replaces it or commits, so a refusal below leaves the same\n", replace: "    delete state.pending\n    saveState(L, state)\n" },
+  { id: "M45 acf-update stop reports not running while a command of the home runs", test: "T-STOP-6", find: "      if (open.length)\n        refuse(`not confirmed:", replace: "      if (false)\n        refuse(`not confirmed:" },
 ]
 
 const dirOf = path.resolve(import.meta.dir, "..")

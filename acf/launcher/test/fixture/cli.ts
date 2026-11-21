@@ -208,6 +208,9 @@ async function main() {
     // As OpenCode's restart does: stop whatever is registered, then ensure a service of this build.
     if (args[1] === "restart") {
       await stop()
+      // restartMidHold: between the stop and the start.
+      const mid = control().restartMidHold
+      if (mid) while (fs.existsSync(mid)) await sleep(100)
       try {
         console.log(await ensure())
         process.exit(0)

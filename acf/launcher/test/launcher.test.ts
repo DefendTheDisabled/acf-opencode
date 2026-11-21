@@ -152,7 +152,7 @@ describe("install", () => {
   )
 
   test(
-    "T-INSTALL-4 a first install killed after its service is ready commits on install again; one killed before start resumes",
+    "T-INSTALL-4 a first install killed after its service is ready commits on install again; one killed before its start was recorded resumes",
     async () => {
       const h = track(home("install-killed"))
       const clear = exitAt(h, "switch-ready")
@@ -165,7 +165,8 @@ describe("install", () => {
       expect(h.state().pending).toBeUndefined()
 
       const h2 = track(home("install-killed-early"))
-      const clear2 = exitAt(h2, "switch-starting")
+      // Before the start was recorded (the record at "stopped"): nothing could have created a database yet.
+      const clear2 = exitAt(h2, "switch-stopped")
       expect((await h2.install(c, "v1.0.0-acf.1")).code).toBe(137)
       clear2()
       const again = await h2.install(c, "v1.0.0-acf.1")
@@ -1436,6 +1437,51 @@ describe("second review fixes", () => {
       ok(again)
       expect(h.state().current.commit).toBe(commits.A)
       expect(h.sentinel()).toEqual(["kept"])
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-10 a resumed install --fresh refused by a settings check keeps its record; after the repair the same command resumes",
+    async () => {
+      const h = track(home("install-repair"))
+      const clear = exitAt(h, "switch-ready")
+      expect((await h.install(c, "v1.0.0-acf.1", ["--fresh"])).code).toBe(137)
+      clear()
+      ok(await h.run(["stop"]))
+      const original = fs.readFileSync(settingsFile(h), "utf8")
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ ...JSON.parse(original), env: { XDG_DATA_HOME: path.join(h.home, "..", "elsewhere") } }))
+      const refused = await h.install(c, "v1.0.0-acf.1", ["--fresh"])
+      expect(refused.code, refused.out).toBe(1)
+      expect(h.state().pending.operation).toBe("install")
+      fs.writeFileSync(settingsFile(h), original)
+      const again = await h.install(c, "v1.0.0-acf.1", ["--fresh"])
+      ok(again)
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.sentinel()).toEqual(["kept"])
+    },
+    T,
+  )
+
+  test(
+    "T-STOP-6 acf-update stop does not report 'not running' while an OpenCode restart is between its stop and its start",
+    async () => {
+      const h = await installed("stop-restart")
+      const mid = path.join(h.home, "..", "restart-mid")
+      fs.writeFileSync(mid, "")
+      h.setControl({ "*": { restartMidHold: mid } })
+      const restart = h.start(["run", "service", "restart"])
+      await until(() => h.records_("service-restart").length === 1 && registration(h) === undefined, "the restart's stop")
+      const held = await h.run(["stop"])
+      expect(held.code, held.out).toBe(3)
+      expect(held.out).toContain("not confirmed")
+      fs.rmSync(mid)
+      expect(await restart.exited).toBe(0)
+      expect(registration(h)).toBeDefined()
+      const stopped = await h.run(["stop"])
+      ok(stopped)
+      expect(stopped.out).toContain("is stopped")
+      expect(registration(h)).toBeUndefined()
     },
     T,
   )
