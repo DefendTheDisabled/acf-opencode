@@ -5,6 +5,7 @@ import type { SessionMessageAssistantTool, SessionMessageInfo } from "@opencode/
 import { createSyntaxStyleMemo, useTheme, useThemes } from "../../context/theme"
 import { reasoningSummary } from "../../context/thinking"
 import { SplitBorder } from "../../ui/border"
+import { usePathClick } from "../../ui/path-click"
 import { Locale } from "../../util/locale"
 import { EntryAnchor, GroupAnchor, visitEntries } from "./anchor-view"
 import { groupID } from "./anchors"
@@ -360,6 +361,8 @@ function ThoughtEntry(props: { entry: SessionEntry; message: Renderers["message"
   const theme = useTheme()
   const { currentSyntax: syntax } = useThemes()
   const renderer = useRenderer()
+  // ACF: a plain click on an absolute path shows it in the file manager (ui/path-click.ts).
+  const onPathClick = usePathClick()
   const thinkingSyntax = createSyntaxStyleMemo(() =>
     generateThinkingSyntax(syntax(), theme.text.muted, renderer.nativeScene),
   )
@@ -395,6 +398,7 @@ function ThoughtEntry(props: { entry: SessionEntry; message: Renderers["message"
             content={content()}
             conceal={ctx.markdownMode() === "rendered"}
             fg={theme.text.muted}
+            onMouseUp={onPathClick}
           />
         </box>
       </EntryAnchor>
