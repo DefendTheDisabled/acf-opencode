@@ -1247,7 +1247,8 @@ describe("second review fixes", () => {
       process.kill(reg.pid)
       await until(() => !alive(reg.pid), "the old service to end")
       point.release()
-      const out = await new Response(child.stdout as ReadableStream).text()
+      const [stdout, stderr] = await Promise.all([new Response(child.stdout as ReadableStream).text(), new Response(child.stderr as ReadableStream).text()])
+      const out = stdout + stderr
       expect(await child.exited, out).toBe(3)
       expect(out).toContain("the build you had was started")
       expect(h.state().pending.fallback).toBe(true)
@@ -1275,7 +1276,8 @@ describe("second review fixes", () => {
       expect(second.pid).not.toBe(first.pid)
       const stops = h.records_("service-stop").length
       point.release()
-      const out = await new Response(child.stdout as ReadableStream).text()
+      const [stdout, stderr] = await Promise.all([new Response(child.stdout as ReadableStream).text(), new Response(child.stderr as ReadableStream).text()])
+      const out = stdout + stderr
       expect(await child.exited, out).toBe(3)
       expect(out).toContain("nothing was stopped")
       expect(h.records_("service-stop").length).toBe(stops)
