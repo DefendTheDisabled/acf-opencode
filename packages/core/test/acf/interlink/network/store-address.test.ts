@@ -159,6 +159,47 @@ describe("running-home address publication", () => {
       expect(direct("b", b)).toMatchObject({ addressVersion: "1" })
     }))
 
+  test("an equivocation refuses publication at the highest contact version, not below a clean contact", () => {
+    let replacements = 0
+    return fixture(
+      (f) => {
+        const left = address(f, f.a, "1", 42001)
+        const right = address(f, f.a, "1", 42002)
+        const clean = address(f, f.a, "2", 42003)
+        const withAddresses = (...bodies: (typeof left)[]) =>
+          candidate(f, (p) => ({
+            ...p,
+            records: { ...p.records, ...Object.fromEntries(bodies.map((body) => [body.id, body])) },
+            addresses: { ...p.addresses, [f.a.serviceID]: bodies[0].id },
+            issuedHashes: [...p.issuedHashes, ...bodies.map((body) => body.id)],
+          }))
+        publish(f, withAddresses(left, right))
+        const provider = running(f)
+        const before = read(f)
+        const beforeWrites = replacements
+        expect(() => provider.publishAddress(endpoint, boot)).toThrow(
+          "The local address has conflicting signed versions",
+        )
+        expect(replacements).toBe(beforeWrites)
+        expect(read(f)).toEqual(before)
+
+        expect(f.vault.publish(f.leaseB, before.generation, withAddresses(clean)).type).toBe("published")
+        const withoutTopConflict = replacements
+        expect(provider.publishAddress(endpoint, boot)).toMatchObject({ type: "published", addressVersion: "3" })
+        expect(replacements).toBe(withoutTopConflict + 1)
+        const stored = profile(read(f), f)
+        expect(stored.records[left.id]).toEqual(left)
+        expect(stored.records[right.id]).toEqual(right)
+        expect(stored.records[clean.id]).toBeUndefined()
+      },
+      {
+        cut: (name) => {
+          if (name === "before-replace") replacements++
+        },
+      },
+    )
+  })
+
   test("pruning keeps old equivocations, other grants, services and contexts, and unverified bodies", () =>
     fixture((f) => {
       const removable = address(f, f.a, "3", 42003)
