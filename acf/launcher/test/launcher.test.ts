@@ -25,6 +25,10 @@ beforeAll(() => {
   commits.C2 = c.build("C2", MORE, "v1.1.0-acf.2")
   commits.E = c.build("E", BASE, undefined, (root) => fs.writeFileSync(path.join(root, "migrations.json"), JSON.stringify([...BASE, "20260101000005_hidden"])))
   git(c.root, "branch", "hidden", commits.E)
+  // F: a build whose test start answers without naming its process (its own control file; the test start passes no
+  // fixture variables).
+  commits.F = c.build("F", BASE, undefined, (root) => fs.writeFileSync(path.join(root, ".fixture-control.json"), JSON.stringify({ F: { serve: "nopid:0" } })))
+  git(c.root, "branch", "smokebad", commits.F)
   git(c.root, "checkout", "--quiet", commits.A)
 })
 
@@ -330,12 +334,15 @@ describe("migrations", () => {
       expect(h.ledger()).toEqual(MORE)
       expect(h.sentinel()).toEqual(["kept"])
       expect(h.state().migrated[0]).toMatchObject({ by: commits.C, from: commits.A, ids: ["20260201000000_three"] })
+      const stopsBefore = h.records_("service-stop").length
+      const pidBefore = registration(h).pid
       const back = await h.run(["rollback", "--yes"])
       expect(back.code).toBe(1)
       expect(back.out).toContain(`acf-rollback cannot return to v1.0.0-acf.1 (${commits.A.slice(0, 10)})`)
       expect(back.out).toContain("in the update to v1.1.0-acf.1")
       expect(back.out).toContain("does not restore databases")
-      expect(registration(h).pid).toBe(registration(h).pid)
+      expect(registration(h).pid).toBe(pidBefore)
+      expect(h.records_("service-stop").length).toBe(stopsBefore)
       expect((await h.run(["status"])).out).toContain("acf-rollback cannot return to v1.0.0-acf.1")
       ok(await h.run(["run", "models"]))
       expect(h.records_("client").at(-1).name).toBe("C")
@@ -938,7 +945,7 @@ describe("review fixes", () => {
       for (const [args, text] of [
         [["service", "stop", "now"], "takes no arguments"],
         [["service", "restart", "now"], "takes no arguments"],
-        [["--session", "ses_x", "service", "stop"], "write the command first"],
+        [["--session", "ses_x", "service", "stop"], "must come first"],
         [["uninstall"], "not supported"],
         [["service", "set", "port", "not-a-port"], "stop ACF first"],
         [["service", "unset", "port"], "stop ACF first"],
@@ -950,10 +957,12 @@ describe("review fixes", () => {
       expect(stops()).toBe(s0)
       expect(pid()).toBe(p0)
       expect(h.records_("service-set").length).toBe(0)
-      // restart: the launcher's stop, then OpenCode's restart starts the current build again.
+      // restart: the launcher's stop, then OpenCode's start of the current build (never OpenCode's restart).
+      const starts = h.records_("service-start").length
       ok(await h.run(["run", "service", "restart"]))
       expect(stops()).toBe(s0 + 1)
-      expect(h.records_("service-restart").length).toBe(1)
+      expect(h.records_("service-restart").length).toBe(0)
+      expect(h.records_("service-start").length).toBe(starts + 1)
       expect(pid()).toBeDefined()
       expect(pid()).not.toBe(p0)
       // --print-logs may come first.
@@ -1222,6 +1231,210 @@ describe("review fixes", () => {
       ok(await h.run(["apply", "--yes"]))
       ok(await h.run(["rollback", "--yes"]))
       expect(h.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
+})
+
+describe("second review fixes", () => {
+  const until = async (check: () => boolean, label: string, limit = 30_000) => {
+    const end = Date.now() + limit
+    while (!check()) {
+      if (Date.now() > end) throw new Error(`timed out waiting for ${label}`)
+      await Bun.sleep(100)
+    }
+  }
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  test(
+    "T-LIFE-2 a message that names a lifecycle command goes to OpenCode unchanged; set waits for windows to close and holds the door until it ends",
+    async () => {
+      const h = await installed("lifecycle-2")
+      const stops = () => h.records_("service-stop").length
+      const s0 = stops()
+      const p0 = registration(h).pid
+      ok(await h.run(["run", "run", "--", "Please", "document", "service", "stop"]))
+      expect(h.records_("client").at(-1).args).toEqual(["run", "--", "Please", "document", "service", "stop"])
+      ok(await h.run(["run", "run", "please", "uninstall", "the", "service", "stop", "thing"]))
+      expect(h.records_("client").at(-1).args).toEqual(["run", "please", "uninstall", "the", "service", "stop", "thing"])
+      // Words before the command can hide where it is: refused, nothing stopped.
+      const hidden = await h.run(["run", "-c", "run", "service", "stop"])
+      expect(hidden.code, hidden.out).toBe(1)
+      expect(hidden.out).toContain("must come first")
+      expect(stops()).toBe(s0)
+      expect(registration(h).pid).toBe(p0)
+      ok(await h.run(["run", "service", "stop"]))
+      // A window open while ACF is stopped could start the service again: set refuses.
+      const clientHold = path.join(h.home, "..", "client-hold")
+      fs.writeFileSync(clientHold, "")
+      const clientsBefore = h.records_("client").length
+      const window = h.start(["run", "models"], { env: { ACF_FIXTURE_HOLD: clientHold } })
+      await until(() => h.records_("client").length > clientsBefore, "the window")
+      const refused = await h.run(["run", "service", "set", "port", "28999"])
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("close ACF's windows first")
+      expect(h.records_("service-set").length).toBe(0)
+      fs.rmSync(clientHold)
+      expect(await window.exited).toBe(0)
+      // Nothing runs: set runs, and a window opened meanwhile waits until it ends.
+      const setHold = path.join(h.home, "..", "set-hold")
+      fs.writeFileSync(setHold, "")
+      h.setControl({ "*": { setHold } })
+      const set = h.start(["run", "service", "set", "port", "28999"])
+      await until(() => h.records_("service-set").length === 1, "service set")
+      const before = h.records_("client").length
+      const opening = h.start(["run", "models"])
+      await Bun.sleep(3000)
+      expect(h.records_("client").length).toBe(before)
+      fs.rmSync(setHold)
+      expect(await set.exited).toBe(0)
+      expect(await opening.exited).toBe(0)
+      expect(h.records_("client").length).toBe(before + 1)
+    },
+    T,
+  )
+
+  test(
+    "T-FALLBACK-2 the build you had stops before its record clears: held with the record kept, then recovered",
+    async () => {
+      const h = await prepared("fallback-owner")
+      h.setControl({ B: { serve: "fail", startTimeout: 4000 } })
+      const point = pause(h, "fallback-ready")
+      const child = h.start(["apply", "--yes"])
+      await point.reached()
+      const reg = registration(h)
+      process.kill(reg.pid)
+      await until(() => !alive(reg.pid), "the old service to end")
+      point.release()
+      const out = await new Response(child.stdout as ReadableStream).text()
+      expect(await child.exited, out).toBe(3)
+      expect(out).toContain("the build you had was started")
+      expect(h.state().pending.fallback).toBe(true)
+      const recovered = await h.run(["apply", "--yes"])
+      ok(recovered)
+      expect(recovered.out).toContain("Recovered")
+      expect(h.state().pending).toBeUndefined()
+      expect(h.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
+
+  test(
+    "T-READY-5 a service replaced before the last check: not committed, and the replacement is not stopped",
+    async () => {
+      const h = await prepared("owner-change")
+      const point = pause(h, "switch-ready")
+      const child = h.start(["apply", "--yes"])
+      await point.reached()
+      const first = registration(h)
+      process.kill(first.pid)
+      await until(() => !alive(first.pid), "the new service to end")
+      expect(startSlotService(h, "b")).toBe(0)
+      const second = registration(h)
+      expect(second.pid).not.toBe(first.pid)
+      const stops = h.records_("service-stop").length
+      point.release()
+      const out = await new Response(child.stdout as ReadableStream).text()
+      expect(await child.exited, out).toBe(3)
+      expect(out).toContain("nothing was stopped")
+      expect(h.records_("service-stop").length).toBe(stops)
+      expect(alive(second.pid)).toBe(true)
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.state().pending).toBeDefined()
+      process.kill(second.pid)
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-7 a first install interrupted once its database exists: the database missing afterwards is refused, not created again",
+    async () => {
+      const h = track(home("install-db"))
+      const clear = exitAt(h, "switch-ready")
+      expect((await h.install(c, "v1.0.0-acf.1")).code).toBe(137)
+      clear()
+      expect(h.state().fresh_db).toBe(false)
+      ok(await h.run(["run", "service", "stop"]))
+      const aside = path.join(h.home, "..", "db-aside")
+      fs.mkdirSync(aside)
+      for (const name of ["acf.db", "acf.db-wal", "acf.db-shm"]) {
+        const file = path.join(h.home, "data", name)
+        if (fs.existsSync(file)) fs.renameSync(file, path.join(aside, name))
+      }
+      const again = await h.install(c, "v1.0.0-acf.1")
+      expect(again.code, again.out).toBe(1)
+      expect(again.out).toContain("database missing")
+      expect(fs.existsSync(db(h))).toBe(false)
+    },
+    T,
+  )
+
+  test(
+    "T-UNKNOWN-1 a Bun process that cannot be read: apply refuses before anything stops",
+    async () => {
+      const h = await prepared("unknown")
+      const p0 = registration(h).pid
+      const stops = h.records_("service-stop").length
+      const injected = path.join(h.hooks, "unknown-pids.json")
+      fs.writeFileSync(injected, JSON.stringify([4_000_001]))
+      const refused = await h.run(["apply", "--yes"])
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("could not be read")
+      expect(registration(h).pid).toBe(p0)
+      expect(h.records_("service-stop").length).toBe(stops)
+      expect(h.state().pending).toBeUndefined()
+      fs.rmSync(injected)
+      ok(await h.run(["apply", "--yes"]))
+    },
+    T,
+  )
+
+  test.skipIf(WIN)(
+    "T-BUN-1 a configured Bun of another version than the build declares: apply and restart refuse before anything stops",
+    async () => {
+      const h = await prepared("bun-other")
+      const fake = path.join(h.home, "..", "fake-bun")
+      fs.writeFileSync(fake, "#!/bin/sh\necho 9.9.9\n", { mode: 0o755 })
+      const file = path.join(h.home, "launcher", "launcher.json")
+      const original = fs.readFileSync(file, "utf8")
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(original), bun: fake }))
+      const p0 = registration(h).pid
+      const stops = h.records_("service-stop").length
+      try {
+        const apply = await h.run(["apply", "--yes"])
+        expect(apply.code, apply.out).toBe(1)
+        expect(apply.out).toContain("9.9.9")
+        const restart = await h.run(["run", "service", "restart"])
+        expect(restart.code, restart.out).toBe(1)
+        expect(restart.out).toContain("9.9.9")
+        expect(registration(h).pid).toBe(p0)
+        expect(h.records_("service-stop").length).toBe(stops)
+        expect(h.state().pending).toBeUndefined()
+      } finally {
+        fs.writeFileSync(file, original)
+      }
+    },
+    T,
+  )
+
+  test(
+    "T-SMOKE-3 a test start whose service does not name its own process: nothing is stopped and the test folder is kept",
+    async () => {
+      const h = await installed("smoke-owner")
+      const refused = await h.run(["prepare", "smokebad", "--yes"])
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("test folder kept")
+      expect(h.records_("service-stop").filter((item) => item.name === "F").length).toBe(0)
+      const kept = fs.readdirSync(path.join(h.home, "tmp")).filter((name) => name.startsWith("smoke-"))
+      expect(kept.length).toBe(1)
+      for (const item of h.records_("serve").filter((record) => record.name === "F")) if (alive(item.pid)) process.kill(item.pid)
     },
     T,
   )

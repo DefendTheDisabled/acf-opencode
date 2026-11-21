@@ -16,9 +16,10 @@ const start = process.cwd()
 const entry = path.resolve(process.argv[1])
 const root = path.resolve(path.dirname(entry), "..", "..", "..")
 const name: string = JSON.parse(fs.readFileSync(path.join(root, "fixture.json"), "utf8")).name
+// The launcher's private test start passes no ACF_FIXTURE_* variables; a build can carry its own .fixture-control.json.
 const control = (): Record<string, any> => {
   try {
-    const all = JSON.parse(fs.readFileSync(process.env.ACF_FIXTURE_CONTROL!, "utf8"))
+    const all = JSON.parse(fs.readFileSync(process.env.ACF_FIXTURE_CONTROL ?? path.join(root, ".fixture-control.json"), "utf8"))
     return { ...(all["*"] ?? {}), ...(all[name] ?? {}) }
   } catch {
     return {}
@@ -202,6 +203,8 @@ async function main() {
       }
     }
     if (args[1] === "stop") return stop().then(() => process.exit(0))
+    // As OpenCode's settings commands do for a port or password: stop whatever is registered, without identifying it.
+    if (args[1] === "set" || args[1] === "unset") return stop().then(() => process.exit(0))
     // As OpenCode's restart does: stop whatever is registered, then ensure a service of this build.
     if (args[1] === "restart") {
       await stop()

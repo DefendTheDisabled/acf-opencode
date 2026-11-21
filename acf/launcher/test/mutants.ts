@@ -8,7 +8,7 @@ import fs from "node:fs"
 import path from "node:path"
 import os from "node:os"
 
-type Mutant = { id: string; test: string; find: string; replace: string }
+type Mutant = { id: string; test: string; find: string; replace: string; posix?: boolean }
 
 const mutants: Mutant[] = [
   { id: "M01 fallback start without the boot guard", test: "T-MIG-2", find: "  const guard = bootGuard(L, state, pending.from)\n", replace: "  const guard = () => slotMigrations(L, pending.from!.slot) as MigrationSet | string\n" },
@@ -43,15 +43,25 @@ const mutants: Mutant[] = [
   { id: "M25 no check of the database after the start", test: "T-START-4", find: "const sameIds = (ids: string[], set: MigrationSet) => ", replace: "const sameIds = (ids: string[], set: MigrationSet) => true || " },
   { id: "M26 identify a 200 that names no process", test: "T-READY-4", find: "    if (answer?.status === 200 && answer.pid === found.reg.pid) {", replace: "    if (answer?.status === 200) {" },
   { id: "M27 clear a fallback record without the boot checks", test: "T-FALLBACK-1", find: "        const problem = readyCheck(L, state, pending.from, found)\n", replace: "        const problem = undefined as string | undefined\n" },
-  { id: "M28 help runs the lifecycle stop", test: "T-LIFE-1", find: "  if (args.some((arg) => arg === \"--help\" || arg === \"-h\")) return undefined\n", replace: "" },
+  { id: "M28 help for a lifecycle command is refused instead of passed on", test: "T-LIFE-1", find: "  if (first && first.placed) return (first.verb === \"stop\" || first.verb === \"restart\" || first.verb === \"uninstall\") && first.rest.length === 1 && isHelp(first.rest[0]) ? undefined : first\n", replace: "  if (first && first.placed) return first\n" },
   { id: "M29 set and unset pass on while ACF runs", test: "T-LIFE-1", find: "      if (found.kind !== \"none\")\n        refuse(`stop ACF first", replace: "      if (false)\n        refuse(`stop ACF first" },
   { id: "M30 a held rollback gets a replacement build", test: "T-HELD-2", find: "    if (held.verb !== \"apply\") refuse(", replace: "    if (false) refuse(" },
-  { id: "M31 acf service stop during a switch ignores a running start command", test: "T-HELPER-1", find: "        if (helpers.length || listing.unknown.length)\n          refuse(`not stopped:", replace: "        if (false)\n          refuse(`not stopped:" },
+  { id: "M31 acf service stop during a switch ignores a running start command", test: "T-HELPER-1", find: "      if (helpers.length || listing.unknown.length)\n        refuse(`not stopped:", replace: "      if (false)\n        refuse(`not stopped:" },
+  { id: "M32 a message that mentions a lifecycle command is taken as one", test: "T-LIFE-2", find: "  const at = head.findIndex((arg) => COMMANDS.has(arg))\n", replace: "  const at = head.findIndex((arg) => arg === \"service\" || arg === \"uninstall\" || arg === \"pair\")\n" },
+  { id: "M33 set releases the window door before OpenCode's command ends", test: "T-LIFE-2", find: "    const code = await child.exited\n    unlock(admission)\n    return code\n", replace: "    unlock(admission)\n    const code = await child.exited\n    return code\n" },
+  { id: "M34 set runs while a window is open", test: "T-LIFE-2", find: "      if (open.procs.length) refuse(", replace: "      if (false) refuse(" },
+  { id: "M35 the ordinary fallback clears without the last check", test: "T-FALLBACK-2", find: "  const problem = readyCheck(L, state, pending.from, back.found)\n", replace: "  const problem = undefined as string | undefined\n" },
+  { id: "M36 cleanup stops whatever service of the slot is registered", test: "T-READY-5", find: "    if (!sameService(now.reg, owner.reg))\n", replace: "    if (false)\n" },
+  { id: "M37 a first start's database is recorded only at commit", test: "T-INSTALL-7", find: "    noteDb(L, state)\n    await hook(\"switch-ready\")", replace: "    await hook(\"switch-ready\")" },
+  { id: "M38 an unreadable process does not hold a switch", test: "T-UNKNOWN-1", find: "      if (listing.unknown.length) abandon(", replace: "      if (false) abandon(" },
+  { id: "M39 the switch checks the launcher's own Bun, not the configured one", test: "T-BUN-1", posix: true, find: "  const runs = bunVersion(cfg.bun)\n  if (target.bun && target.bun !== runs)", replace: "  const runs = Bun.version\n  if (target.bun && target.bun !== runs)" },
+  { id: "M40 the test start owns a service that does not name its process", test: "T-SMOKE-3", find: "    owned = answer !== undefined && answer.pid === reg.pid && [200, 500, 503].includes(answer.status)", replace: "    owned = answer !== undefined && [200, 500, 503].includes(answer.status)" },
 ]
 
 const dirOf = path.resolve(import.meta.dir, "..")
 const source = path.resolve(dirOf, "launcher.ts")
-const text = fs.readFileSync(source, "utf8")
+// Line endings as Git stores them, whatever the checkout turned them into.
+const text = fs.readFileSync(source, "utf8").replace(/\r\n/g, "\n")
 const root = fs.mkdtempSync(path.join(process.env.ACF_LAUNCHER_TEST_ROOT ?? os.tmpdir(), "acf-launcher-mutants-"))
 const only = process.argv[2]
 
@@ -68,6 +78,10 @@ const results: string[] = []
 const baseline = new Map<string, boolean>()
 let survived = 0
 for (const mutant of mutants.filter((item) => !only || item.id.startsWith(only))) {
+  if (mutant.posix && process.platform === "win32") {
+    console.log(`${mutant.id}: not run on Windows (its test runs on Linux)`)
+    continue
+  }
   const count = text.split(mutant.find).length - 1
   if (count !== 1) {
     results.push(`${mutant.id}: NOT APPLIED (found ${count} times)`)

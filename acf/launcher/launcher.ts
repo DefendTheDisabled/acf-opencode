@@ -621,13 +621,16 @@ async function processes(): Promise<{ procs: Proc[]; unknown: number[] }> {
     await sleep(250)
     result = await listOnce()
   }
+  // Tests stand in an unreadable process with a file of process ids in the hook folder.
+  const injected = baseEnv.ACF_LAUNCHER_TEST_HOOKS ? path.join(baseEnv.ACF_LAUNCHER_TEST_HOOKS, "unknown-pids.json") : undefined
+  if (injected && fs.existsSync(injected)) result.unknown.push(...(JSON.parse(fs.readFileSync(injected, "utf8")) as number[]))
   return result
 }
 
 async function listOnce(): Promise<{ procs: Proc[]; unknown: number[] }> {
   if (WIN) {
     const script =
-      "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Select-Object ProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
+      "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Select-Object ProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
     let rows: any
     for (let attempt = 1; ; attempt++) {
       const child = Bun.spawn({
@@ -646,6 +649,10 @@ async function listOnce(): Promise<{ procs: Proc[]; unknown: number[] }> {
         if (late) throw new Error("no answer within 30 s")
         if (code !== 0) throw new Error(err.trim().split("\n")[0] || `exit ${code}`)
         rows = JSON.parse(text)
+        // Only a whole listing counts: every row a process with a numeric id.
+        const list = Array.isArray(rows) ? rows : [rows]
+        if (list.length === 0 || !list.every((row) => row !== null && typeof row === "object" && Number.isInteger(row.ProcessId)))
+          throw new Error("an incomplete listing")
         break
       } catch (error: any) {
         // A listing taken while processes start and end can come back unusable; take it again.
@@ -924,7 +931,10 @@ async function settle(L: Layout, found: Extract<Found, { kind: "ok" }>): Promise
   }
 }
 
-type Started = { ok: true; found: Extract<Found, { kind: "ok" }>; slow: boolean } | { ok: false; reason: string; held?: boolean; spawned: boolean }
+// A failed start names the service it identified, when it identified one, so cleanup stops only that service.
+type Started =
+  | { ok: true; found: Extract<Found, { kind: "ok" }>; slow: boolean }
+  | { ok: false; reason: string; held?: boolean; spawned: boolean; found?: Extract<Found, { kind: "ok" }> }
 
 // Confirms nothing is registered or running, runs the boot guard, then the slot's own `service start`, and waits for
 // readiness. The database must then carry exactly the migrations the guard expected.
@@ -946,14 +956,15 @@ async function startService(L: Layout, cfg: Config, slot: Slot, guard: () => Mig
   const found = await identify(L)
   if (found.kind !== "ok") return { ok: false, spawned: true, reason: result.code === 0 ? (found.kind === "held" ? found.reason : "no service registered") : failure }
   if (found.slot !== slot) return { ok: false, held: true, spawned: true, reason: `the service that answered runs slot ${found.slot}, not slot ${slot}` }
-  if (result.code !== 0 || found.state !== "ready") return { ok: false, spawned: true, reason: result.code !== 0 ? failure : `service start failed (service ${found.state})` }
+  if (result.code !== 0 || found.state !== "ready") return { ok: false, spawned: true, found, reason: result.code !== 0 ? failure : `service start failed (service ${found.state})` }
   const settled = await settle(L, found)
-  if (!settled.ok) return { ok: false, spawned: true, reason: settled.reason }
+  if (!settled.ok) return { ok: false, spawned: true, found, reason: settled.reason }
   const ledger = readLedger(L)
   if (ledger.kind !== "ok" || !sameIds(ledger.ids, expect))
     return {
       ok: false,
       spawned: true,
+      found,
       reason: `after it started, the database ${ledger.kind === "ok" ? "does not carry exactly this build's migrations" : ledger.kind === "absent" ? "does not exist" : ledger.reason}`,
     }
   return { ok: true, found, slow: settled.slow }
@@ -967,6 +978,26 @@ async function stopCandidate(L: Layout, cfg: Config, slot: Slot) {
     if (found.slot !== slot) refuse(`held: a service of slot ${found.slot} is running (process ${found.reg.pid}), not the one this switch started`, 3)
     await stopService(L, cfg, found)
   }
+  await slotGone(L, slot)
+}
+
+// Cleanup after a start the launcher checked: stops that service only while it is still the one registered. A service
+// that replaced it, or an unreadable state, holds with nothing stopped.
+async function stopOwner(L: Layout, cfg: Config, owner: Extract<Found, { kind: "ok" }>) {
+  const now = await identifyClean(L)
+  if (now.kind === "held") refuse(`held; service state unknown: ${now.reason}`, 3)
+  if (now.kind === "ok") {
+    if (!sameService(now.reg, owner.reg))
+      refuse(`held: the service changed (process ${owner.reg.pid} was started; process ${now.reg.pid} of slot ${now.slot} is registered now); nothing was stopped`, 3)
+    await stopService(L, cfg, now)
+  }
+  await slotGone(L, owner.slot)
+}
+
+// Stops a service the launcher identified, or the candidate of a slot when the start never identified one.
+const cleanup = (L: Layout, cfg: Config, slot: Slot, owner?: Extract<Found, { kind: "ok" }>) => (owner ? stopOwner(L, cfg, owner) : stopCandidate(L, cfg, slot))
+
+async function slotGone(L: Layout, slot: Slot) {
   const until = Date.now() + timing.exit
   for (;;) {
     const left = (await processes()).procs.filter((proc) => {
@@ -979,12 +1010,17 @@ async function stopCandidate(L: Layout, cfg: Config, slot: Slot) {
   }
 }
 
+// This home's processes that are not its service (windows, and OpenCode's own stop or start commands), and the Bun
+// processes that could not be read, which might be either.
 async function clients(L: Layout) {
-  return (await processes()).procs.filter((proc) => {
+  const listing = await processes()
+  const procs = listing.procs.filter((proc) => {
     const r = role(L, proc)
     return r !== undefined && !r.service
   })
+  return { procs, unknown: listing.unknown }
 }
+const unreadable = (pids: number[]) => `Bun processes ${pids.join(", ")} could not be read, so the launcher cannot tell whether they are ACF's`
 
 async function activity(found: Extract<Found, { kind: "ok" }>) {
   try {
@@ -1030,14 +1066,16 @@ function migrationLine(state: State, build: Build) {
   const day = Number.isNaN(at.getTime())
     ? record.at.slice(0, 10)
     : `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`
-  return `acf-rollback cannot return to ${describe(build)}: the database gained migrations (${record.ids.join(", ")}) on ${day} in the update to ${by ? by.ref : record.by.slice(0, 10)}, and ${build.ref} cannot open it. The launcher does not restore databases.`
+  return `acf-rollback cannot return to ${describe(build)}: the database gained migrations (${record.ids.join(", ")}) in the update to ${by ? by.ref : record.by.slice(0, 10)} completed on ${day}, and ${build.ref} cannot open it. The launcher does not restore databases.`
 }
 
 async function switchTo(L: Layout, cfg: Config, state: State, verb: "apply" | "rollback" | "install", target: Build, options: Options) {
   // Step 2: the target slot, its Bun version and the bindings.
   const set = slotCheck(L, target, true)
-  if (target.bun && target.bun !== Bun.version)
-    refuse(`${describe(target)} declares Bun ${target.bun}; this launcher runs on Bun ${Bun.version}. Install Bun ${target.bun} and run acf-update install again from the clone; nothing was changed.`)
+  // The Bun that will run OpenCode's stop and start is the configured one, not necessarily the one running this command.
+  const runs = bunVersion(cfg.bun)
+  if (target.bun && target.bun !== runs)
+    refuse(`${describe(target)} declares Bun ${target.bun}; the launcher's Bun (${cfg.bun}) is ${runs ?? "unreadable"}. Install Bun ${target.bun} and run acf-update install again from the clone; nothing was changed.`)
   bindingCheck(L, { dbMayBeAbsent: state.fresh_db, settingsMayBeAbsent: false })
   if (verb !== "install") pairNote(state.current, target)
   // Step 3: the database plan, before anything waits or stops.
@@ -1100,7 +1138,9 @@ async function switchTo(L: Layout, cfg: Config, state: State, verb: "apply" | "r
     // Step 5: open windows close; running sessions are asked about.
     let listed = ""
     for (;;) {
-      const open = await clients(L)
+      const listing = await clients(L)
+      if (listing.unknown.length) abandon(`${unreadable(listing.unknown)}; nothing was changed`, 1)
+      const open = listing.procs
       if (open.length === 0) break
       const text = open.map((proc) => summary(L, proc)).join("\n  ")
       if (text !== listed) say(`Waiting for these ACF windows to close (Ctrl+C to stop; nothing has changed):\n  ${text}`)
@@ -1146,11 +1186,13 @@ async function switchTo(L: Layout, cfg: Config, state: State, verb: "apply" | "r
       unlock(admission)
       return refuse(`held; nothing was started: ${started.reason}. Stop it (acf service stop), then run acf-update ${verb} again.`, 3)
     }
-    if (!started.ok) return await failed(L, cfg, state, started.reason, admission, started.spawned)
+    if (!started.ok) return await failed(L, cfg, state, started.reason, admission, started.spawned, started.found)
+    // The database now exists: record that before anything can interrupt, so a later absence reads as missing.
+    noteDb(L, state)
     await hook("switch-ready")
     // Step 9: the last check, then commit.
     const last = readyCheck(L, state, target, started.found, migrating)
-    if (last) return await failed(L, cfg, state, last, admission, true)
+    if (last) return await failed(L, cfg, state, last, admission, true, started.found)
     commit(L, state, target)
     unlock(admission)
     say(`${verb === "rollback" ? "Rolled back to" : verb === "install" ? "Installed" : "Updated to"} ${describe(target)}.${started.slow ? " The service was slow to settle." : ""}`)
@@ -1203,9 +1245,18 @@ function commit(L: Layout, state: State, target: Build) {
   saveState(L, state)
 }
 
-// Failure before commit: stop the candidate if one was started, then start the build the user had only if it can
-// safely boot.
-async function failed(L: Layout, cfg: Config, state: State, reason: string, admission: net.Server | undefined, spawned: boolean): Promise<number> {
+// Failure before commit: stop the candidate if one was started (only the identified service, when there is one), then
+// start the build the user had only if it can safely boot, and clear the record only after the same last check a
+// commit gets.
+async function failed(
+  L: Layout,
+  cfg: Config,
+  state: State,
+  reason: string,
+  admission: net.Server | undefined,
+  spawned: boolean,
+  owner?: Extract<Found, { kind: "ok" }>,
+): Promise<number> {
   const pending = state.pending!
   say(`The new build did not start: ${reason}`)
   noteDb(L, state)
@@ -1219,7 +1270,7 @@ async function failed(L: Layout, cfg: Config, state: State, reason: string, admi
   }
   if (spawned) {
     try {
-      await stopCandidate(L, cfg, pending.to.slot)
+      await cleanup(L, cfg, pending.to.slot, owner)
     } catch (error) {
       if (error instanceof Stop) return hold(error.message)
       throw error
@@ -1229,16 +1280,19 @@ async function failed(L: Layout, cfg: Config, state: State, reason: string, admi
   const guard = bootGuard(L, state, pending.from)
   const check = guard()
   if (typeof check === "string") {
-    // Ids the old build lacks, all of them the new build's: the database moved forward during this update.
+    // What the database holds now that the build you had does not know. Gained: added since the old service stopped
+    // (the ledger recorded then), whichever start applied them.
     const ledger = readLedger(L)
-    const extra = ledger.kind === "ok" ? ledger.ids.filter((id) => !(id in pending.from!.migrations)) : []
-    const forward = extra.length > 0 && extra.every((id) => id in pending.to.migrations)
+    const now = ledger.kind === "ok" ? ledger.ids : []
+    const unknownToOld = now.filter((id) => !(id in pending.from!.migrations))
+    const gained = pending.ledger_before ? now.filter((id) => !pending.ledger_before!.includes(id)) : []
+    const forward = unknownToOld.length > 0 && unknownToOld.every((id) => id in pending.to.migrations)
     const fix = `fix forward: run acf-update apply --migrate to try the same build again, or prepare a corrected build that carries these migrations (acf-update prepare <ref>) and then run acf-update apply --migrate.`
     return hold(
-      forward && spawned && pending.migrate
-        ? `ACF is stopped: the database was migrated (${extra.join(", ")}) by the new build before it failed, and the build you had cannot open it; ${fix}`
+      forward && gained.length > 0
+        ? `ACF is stopped: the database gained migrations (${gained.join(", ")}) during this update, and the build you had cannot open it; ${fix}`
         : forward
-          ? `ACF is stopped: the database carries migrations (${extra.join(", ")}) that the build you had cannot open; ${fix}`
+          ? `ACF is stopped: the database carries migrations (${unknownToOld.join(", ")}) that the build you had cannot open; ${fix}`
           : `ACF is stopped: the build you had cannot start safely (${check}). Fix that, then run acf-update ${pending.verb === "rollback" ? "rollback" : "apply"} again or acf-update status.`,
     )
   }
@@ -1250,7 +1304,7 @@ async function failed(L: Layout, cfg: Config, state: State, reason: string, admi
   if (!back.ok) {
     if (back.spawned) {
       try {
-        await stopCandidate(L, cfg, pending.from.slot)
+        await cleanup(L, cfg, pending.from.slot, back.found)
       } catch (error) {
         if (error instanceof Stop) return hold(error.message)
         throw error
@@ -1259,6 +1313,15 @@ async function failed(L: Layout, cfg: Config, state: State, reason: string, admi
     return hold(back.held ? `held; nothing was started: ${back.reason}. Stop it (acf service stop), then run acf-update ${pending.verb} again.` : `ACF is stopped: the build you had did not start either (${back.reason}).`)
   }
   await hook("fallback-ready")
+  // The record clears, and windows open, only if the build you had is still the one running and every check holds.
+  // Otherwise the record stays as a fallback start; acf-update status and the next run of the command handle it.
+  const problem = readyCheck(L, state, pending.from, back.found)
+  if (problem) {
+    pending.reason = problem
+    saveState(L, state)
+    unlock(admission)
+    return refuse(`held: the build you had was started (process ${back.found.reg.pid}), but ${problem}; nothing more was stopped. Run acf-update status, then acf-update ${pending.verb} again.`, 3)
+  }
   delete state.pending
   saveState(L, state)
   unlock(admission)
@@ -1328,7 +1391,7 @@ async function recover(L: Layout, cfg: Config, state: State, verb: "apply" | "ro
         return leave(`held: the build you had runs (process ${found.reg.pid}), but ${problem}. Stop it with acf service stop, fix that, then run acf-update ${verb} again.`)
       }
       try {
-        await stopCandidate(L, cfg, pending.from.slot)
+        await stopOwner(L, cfg, found)
       } catch (error) {
         if (error instanceof Stop) return hold(error.message)
         throw error
@@ -1336,7 +1399,7 @@ async function recover(L: Layout, cfg: Config, state: State, verb: "apply" | "ro
     } else if (pending.phase === "starting" && found.slot === pending.to.slot && pending.from?.slot !== pending.to.slot) {
       // Only a start this switch issued can have left a service of the target's slot.
       try {
-        await stopCandidate(L, cfg, pending.to.slot)
+        await stopOwner(L, cfg, found)
       } catch (error) {
         if (error instanceof Stop) return hold(error.message)
         throw error
@@ -1385,7 +1448,7 @@ async function recover(L: Layout, cfg: Config, state: State, verb: "apply" | "ro
   if (!started.ok) {
     if (started.spawned) {
       try {
-        await stopCandidate(L, cfg, target.slot)
+        await cleanup(L, cfg, target.slot, started.found)
       } catch (error) {
         if (error instanceof Stop) return hold(error.message)
         throw error
@@ -1396,7 +1459,7 @@ async function recover(L: Layout, cfg: Config, state: State, verb: "apply" | "ro
   const last = readyCheck(L, state, target, started.found, allow)
   if (last) {
     try {
-      await stopCandidate(L, cfg, target.slot)
+      await stopOwner(L, cfg, started.found)
     } catch (error) {
       if (error instanceof Stop) return hold(error.message)
       throw error
@@ -1438,7 +1501,7 @@ function resolveRef(clone: string, ref: string) {
   return { commit: out.text, tag: isTag ? ref : undefined, base }
 }
 
-function declaredBun(clone: string, commit: string) {
+function declaredBun(clone: string, commit: string, bin: string) {
   const out = git(["show", `${commit}:package.json`], clone)
   const declared = (() => {
     try {
@@ -1448,7 +1511,9 @@ function declaredBun(clone: string, commit: string) {
     }
   })()
   if (!declared) return refuse(`cannot find the Bun version ${commit.slice(0, 10)} declares (packageManager in package.json)`)
-  if (declared !== Bun.version) refuse(`${commit.slice(0, 10)} declares Bun ${declared}; this launcher runs on Bun ${Bun.version}. Install Bun ${declared} and run acf-update install again from the clone.`)
+  // The Bun that installs and runs the build is the configured one.
+  const runs = bunVersion(bin)
+  if (declared !== runs) refuse(`${commit.slice(0, 10)} declares Bun ${declared}; the launcher's Bun (${bin}) is ${runs ?? "unreadable"}. Install Bun ${declared} and run acf-update install again from the clone.`)
   return declared
 }
 
@@ -1477,7 +1542,7 @@ async function prepareSlot(L: Layout, cfg: Config, state: State, ref: string, sl
   } else if (fs.existsSync(dir) && fs.readdirSync(dir).length) refuse(`${dir} exists but is not a worktree; remove it and run again`)
   const room = freeSpace(L.home)
   if (room !== undefined && room < 3 * 1024 ** 3) refuse(`about 3 GB of free disk is needed for a build; ${(room / 1024 ** 3).toFixed(1)} GB is free`)
-  const bun = declaredBun(cfg.clone, resolved.commit)
+  const bun = declaredBun(cfg.clone, resolved.commit, cfg.bun)
   const migrations = commitMigrations(cfg.clone, resolved.commit)
   // The plan reads the database only through checked folders.
   bindingCheck(L, { dbMayBeAbsent: state.fresh_db, settingsMayBeAbsent: options.install })
@@ -1762,8 +1827,11 @@ async function install(args: string[]) {
     const to = state.pending.to
     if (to.ref !== ref) refuse(`an install of ${describe(to)} was interrupted; run install ${to.ref} again to finish it`)
     stateBinding(L)
+    // A database seen now is recorded before the record can be cleared, so a later absence reads as missing.
+    noteDb(L, state)
     const helpers = await clients(L)
-    if (helpers.length) refuse(`held: ${helpers.map((proc) => summary(L, proc)).join("; ")} still running; wait for it to end, then run install again`, 3)
+    if (helpers.procs.length) refuse(`held: ${helpers.procs.map((proc) => summary(L, proc)).join("; ")} still running; wait for it to end, then run install again`, 3)
+    if (helpers.unknown.length) refuse(`held: ${unreadable(helpers.unknown)}; wait for them to end, then run install again`, 3)
     const found = await identifyClean(L)
     if (found.kind === "held") refuse(`held: ${found.reason}`, 3)
     if (found.kind === "ok") {
@@ -1774,7 +1842,7 @@ async function install(args: string[]) {
         say(`Installed ${describe(state.current!)}.`)
         return finishInstall(L, admission, change)
       }
-      await stopCandidate(L, cfg, to.slot)
+      await stopOwner(L, cfg, found)
     }
     say("Resuming the interrupted install.")
     delete state.pending
@@ -1800,7 +1868,7 @@ async function install(args: string[]) {
   const draft: State = state ?? { schema: SCHEMA, fresh_db: !hasDb, migrated: [], slots: {} }
   if (!resumed) {
     const resolved = resolveRef(clone, ref)
-    declaredBun(clone, resolved.commit)
+    declaredBun(clone, resolved.commit, process.execPath)
     const outcome = plan(L, draft, commitMigrations(clone, resolved.commit))
     if (outcome.kind === "refuse") refuse(`${outcome.reason}; install the build that matches the database, then use acf-update`)
     if (outcome.kind === "migrates") refuse(`${ref} would migrate the existing database (${outcome.ids.join(", ")}); install the build that matches it, then use acf-update`)
@@ -1907,20 +1975,42 @@ async function switchCommand(verb: "apply" | "rollback", args: string[]) {
   return switchTo(L, cfg, state, verb, target!, options).finally(() => unlock(change))
 }
 
-// OpenCode's commands that stop the running service. Through acf, `service stop` is the launcher's identified stop;
-// `service restart` checks the current build first, then stops the same way and passes on; `service set` and `unset`
-// pass on only while nothing of this home runs, since OpenCode stops for them without the launcher's identification;
-// `uninstall` is not supported. Help (--help, -h) never runs a command and passes on unchanged.
+// OpenCode's top-level commands (packages/cli/src/commands/commands.ts). The first of these words in the arguments is
+// the command; what follows it, and anything after `--`, is that command's own input (a message to `acf run`, say),
+// which the launcher never reads.
+const COMMANDS = new Set(["upgrade", "update", "uninstall", "acp", "api", "debug", "auth", "mcp", "plugin", "models", "stats", "mini", "run", "session", "service", "reload", "pair", "serve"])
+// The commands that stop the running service. Through acf, `service stop` is the launcher's identified stop and
+// `service restart` is that stop followed by OpenCode's start. `service set`, `service unset` and `pair --remote` (which
+// changes a setting) make OpenCode stop the service without the launcher's identification, so they run only while
+// nothing of this home runs, with the window door held until they end. `uninstall` is not supported.
 const LIFECYCLE = ["stop", "restart", "set", "unset"]
+const isHelp = (arg: string) => arg === "--help" || arg === "-h"
+type Life = { verb: string; placed: boolean; rest: string[] }
 
-function lifecycle(args: string[]) {
-  if (args.some((arg) => arg === "--help" || arg === "-h")) return undefined
-  const at = args.findIndex((arg, i) => arg === "uninstall" || (arg === "service" && LIFECYCLE.includes(args[i + 1])))
+function lifecycle(args: string[]): Life | undefined {
+  const end = args.indexOf("--")
+  const head = end < 0 ? args : args.slice(0, end)
+  const named = (at: number): Life | undefined => {
+    const words = head.slice(at + 1).filter((arg) => arg !== "--print-logs")
+    const placed = head.slice(0, at).every((arg) => arg === "--print-logs")
+    if (head[at] === "uninstall") return { verb: "uninstall", placed, rest: words }
+    if (head[at] === "pair") return words.includes("--remote") ? { verb: "pair", placed, rest: words } : undefined
+    if (head[at] === "service" && LIFECYCLE.includes(words[0])) return { verb: words[0], placed, rest: words.slice(1) }
+    return undefined
+  }
+  const at = head.findIndex((arg) => COMMANDS.has(arg))
   if (at < 0) return undefined
-  // OpenCode's one global flag, --print-logs, may come first; any other word before the command hides it.
-  const placed = args.slice(0, at).every((arg) => arg === "--print-logs")
-  const verb = args[at] === "uninstall" ? "uninstall" : args[at + 1]
-  return { verb, placed, rest: args.slice(args[at] === "uninstall" ? at + 1 : at + 2) }
+  const first = named(at)
+  // Help never runs a command (`acf service stop --help`).
+  if (first && first.placed) return (first.verb === "stop" || first.verb === "restart" || first.verb === "uninstall") && first.rest.length === 1 && isHelp(first.rest[0]) ? undefined : first
+  // Words before the first command name, which OpenCode may read as options of its own, can hide where the command
+  // is: then any of these commands before `--` is refused rather than guessed at.
+  if (head.slice(0, at).every((arg) => arg === "--print-logs")) return undefined
+  for (let i = at; i < head.length; i++) {
+    const hidden = named(i)
+    if (hidden) return { ...hidden, placed: false }
+  }
+  return undefined
 }
 
 async function run(args: string[]) {
@@ -1941,40 +2031,62 @@ async function run(args: string[]) {
     if (outcome.kind === "refuse") refuse(`${outcome.reason}; run acf-update status`)
     return state.current
   }
+  // OpenCode's own command for the current build, with the window door held until it ends.
+  const passOn = async (slot: Slot, passed: string[]) => {
+    const child = Bun.spawn({ cmd: opencode(L, cfg.bun, slot, passed), env: layoutEnv(L), stdin: "inherit", stdout: "inherit", stderr: "inherit" })
+    process.on("SIGINT", () => {})
+    const code = await child.exited
+    unlock(admission)
+    return code
+  }
   const life = lifecycle(args)
   if (life) {
+    const named = life.verb === "uninstall" ? "acf uninstall" : life.verb === "pair" ? "acf pair --remote" : `acf service ${life.verb}`
+    if (!life.placed) refuse(`${named} must come first in the command (other words that are a message go after --); nothing was stopped`)
     if (life.verb === "uninstall") refuse("acf uninstall is not supported; docs/acf/launcher.md says how to remove the launcher home")
-    if (!life.placed) refuse(`write the command first: acf service ${life.verb}`)
-    if ((life.verb === "stop" || life.verb === "restart") && life.rest.length) refuse(`acf service ${life.verb} takes no arguments; nothing was stopped`)
+    if ((life.verb === "stop" || life.verb === "restart") && life.rest.length) refuse(`${named} takes no arguments; nothing was stopped`)
     if (state.pending && life.verb !== "stop") refuse("an update was interrupted; until it is resolved only acf service stop works; run acf-update status")
-    if (life.verb === "restart") checkCurrent()
     stateBinding(L)
-    if (life.verb === "set" || life.verb === "unset") {
+    if (life.verb === "set" || life.verb === "unset" || life.verb === "pair") {
+      // OpenCode stops the service for these without the launcher's identification, so they run only while nothing
+      // of this home runs (a window could start the service again), and no window opens until they end.
+      const build = life.verb === "pair" ? checkCurrent() : (state.current ?? refuse("not installed; run acf-update install"))
       const found = await identifyClean(L)
       if (found.kind !== "none")
-        refuse(`stop ACF first (acf service stop), then run acf service ${life.verb} again: OpenCode stops the running service for it without the launcher's checks${found.kind === "held" ? ` (${found.reason})` : ""}`)
-    } else {
-      if (state.pending) {
-        // A start or stop command of the interrupted switch may still be running; it could start a service after
-        // this one reports none.
-        const listing = await processes()
-        const helpers = listing.procs.filter((proc) => {
-          const r = role(L, proc)
-          return r !== undefined && !r.service
-        })
-        if (helpers.length || listing.unknown.length)
-          refuse(`not stopped: ${helpers.length ? `${helpers.map((proc) => summary(L, proc)).join("; ")} still running` : `Bun processes ${listing.unknown.join(", ")} could not be read`}; a step of the interrupted switch may be finishing. Wait for it to end, then run acf service stop again.`)
-      }
-      const found = await identifyClean(L)
-      if (found.kind === "held") refuse(`not stopped: ${found.reason}`)
-      if (found.kind === "ok") {
-        const known = [state.current?.slot, state.pending?.to.slot].filter(Boolean)
-        if (!known.includes(found.slot)) refuse(`not stopped: the running service is slot ${found.slot}'s, which is not this home's current build`)
-        await stopService(L, cfg, found)
-        if (life.verb === "stop") return say("ACF's service is stopped."), 0
-      } else if (life.verb === "stop") return say("ACF's service is not running."), 0
-      // restart goes on to OpenCode, which now finds no service to stop and starts the current build.
+        refuse(`stop ACF first (acf service stop) and close its windows, then run ${named} again: OpenCode stops the running service for it without the launcher's checks${found.kind === "held" ? ` (${found.reason})` : ""}`)
+      const open = await clients(L)
+      if (open.procs.length) refuse(`close ACF's windows first, then run ${named} again (a window can start the service again): ${open.procs.map((proc) => summary(L, proc)).join("; ")}`)
+      if (open.unknown.length) refuse(`${unreadable(open.unknown)}; run ${named} again once they have ended`)
+      slotCheck(L, build, false)
+      return passOn(build.slot, args)
     }
+    // restart: the current build's checks, including the Bun that will start it, before anything stops.
+    const restart = life.verb === "restart" ? checkCurrent() : undefined
+    if (restart) {
+      const runs = bunVersion(cfg.bun)
+      if (restart.bun && restart.bun !== runs) refuse(`${describe(restart)} declares Bun ${restart.bun}; the launcher's Bun (${cfg.bun}) is ${runs ?? "unreadable"}; nothing was stopped`)
+    }
+    if (state.pending) {
+      // A start or stop command of the interrupted switch may still be running; it could start a service after
+      // this one reports none.
+      const listing = await processes()
+      const helpers = listing.procs.filter((proc) => {
+        const r = role(L, proc)
+        return r !== undefined && !r.service
+      })
+      if (helpers.length || listing.unknown.length)
+        refuse(`not stopped: ${helpers.length ? `${helpers.map((proc) => summary(L, proc)).join("; ")} still running` : unreadable(listing.unknown)}; a step of the interrupted switch may be finishing. Wait for it to end, then run acf service stop again.`)
+    }
+    const found = await identifyClean(L)
+    if (found.kind === "held") refuse(`not stopped: ${found.reason}`)
+    if (found.kind === "ok") {
+      const known = [state.current?.slot, state.pending?.to.slot].filter(Boolean)
+      if (!known.includes(found.slot)) refuse(`not stopped: the running service is slot ${found.slot}'s, which is not this home's current build`)
+      await stopService(L, cfg, found)
+      if (life.verb === "stop") return say("ACF's service is stopped."), 0
+    } else if (life.verb === "stop") return say("ACF's service is not running."), 0
+    // restart: OpenCode's start of the current build (not its restart, which would stop again without the checks).
+    return passOn(restart!.slot, ["service", "start"])
   }
   const current = checkCurrent()
   const runs = bunVersion(cfg.bun)
@@ -2050,7 +2162,7 @@ async function status() {
     say(
       p.operation === "install"
         ? "  acf-update install again resumes it."
-        : `  acf-update ${p.verb} again recovers it: it stops only what it identifies and starts nothing unless the database check passes.${p.phase === "stopped-held" ? ` To fix forward, acf-update prepare <ref> puts a corrected build in slot ${p.to.slot} first.` : ""}`,
+        : `  acf-update ${p.verb} again recovers it: it stops only what it identifies and starts nothing unless the database check passes.${p.verb === "apply" && p.phase === "stopped-held" && bootable(L, state, state.current) !== undefined ? ` To fix forward, acf-update prepare <ref> puts a corrected build in slot ${p.to.slot} first.` : ""}`,
     )
   }
   const found = await identify(L)

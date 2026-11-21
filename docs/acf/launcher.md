@@ -27,7 +27,7 @@ These are the folders the [first-run guide](first-run.md) uses, so the launcher 
 
 | Command | What it does |
 | --- | --- |
-| `acf [OpenCode arguments]` | Runs the current build. No arguments, or `.`, means the folder you are in; otherwise give a full path. Other arguments, such as `acf auth login` or `acf models`, go to OpenCode unchanged. `acf service stop` stops the service the way a switch does (below); `acf service restart` checks the current build, stops the service the same way and starts it again; `acf service set` and `unset` run only while ACF is stopped; `acf uninstall` is refused (see _Removing the launcher_). |
+| `acf [OpenCode arguments]` | Runs the current build. No arguments, or `.`, means the folder you are in; otherwise give a full path. Other arguments, such as `acf auth login` or `acf models`, go to OpenCode unchanged. `acf service stop` stops the service the way a switch does (below); `acf service restart` checks the current build, stops the service the same way and starts it with OpenCode's `service start`. `acf service set`, `acf service unset` and `acf pair --remote` make OpenCode stop the service without the launcher's checks, so they run only while ACF is stopped and its windows are closed, and no window opens until they end. `acf uninstall` is refused (see _Removing the launcher_). These are recognized only as the command itself: a message that mentions them (`acf run -- ...`) goes to OpenCode unchanged. |
 | `acf-update install <release>` | Sets up the launcher home. Run it from your clone: `bun --no-env-file --no-install acf/launcher/launcher.ts install <release> [--home <folder>] [--fresh]`. |
 | `acf-update prepare <ref> [--note <text>] [--yes]` | Checks a release tag, or any branch or commit of your clone, out into the slot not in use, installs its packages and starts it once in a throwaway folder. You can keep working meanwhile. |
 | `acf-update apply [--migrate] [--yes]` | Switches to the prepared build. |
@@ -51,8 +51,10 @@ service with the guide's own `acf service stop` before you install, and close it
 home, gives the service a port of its own, prepares the release in slot `a` and starts it. Then add the home to your
 `PATH` as it prints. If your shell profile defines an `acf` function from the first-run guide, remove it.
 
-Running `install` again from a newer clone, once a build is current, replaces only the launcher's own files and the
-commands, and records the Bun it runs on. To change builds, use `prepare` and `apply`.
+Running `install` again from a newer clone, once a build is current and no switch is interrupted, replaces only the
+launcher's own files and the commands, and records the Bun it runs on. To change builds, use `prepare` and `apply`.
+While a switch is interrupted, `install` does not change the Bun the home uses: if that Bun is gone, put the same
+version back at the path `acf-update status` shows, then resolve the switch.
 
 ### Your own builds
 
@@ -81,7 +83,8 @@ configuration.
    short quiet period, and once the database carries exactly the migrations expected. Held windows then open on it.
 
 The launcher records each step. If the new build does not start, it stops it and starts the build you had, provided that
-build still passes its checks, and waits until that build is ready; then `apply` exits with code 2, "not updated".
+build still passes its checks, and waits until that build is ready and passes the same last check as a commit; then
+`apply` exits with code 2, "not updated".
 Otherwise it leaves ACF stopped, or, where it cannot confirm what runs, holds and says so; it then says why and exits
 with code 3.
 
@@ -94,12 +97,14 @@ name it once the tag is set).
 If the launcher is killed during a switch, `acf` refuses to open until the switch is resolved. `acf service stop` still
 works once any OpenCode stop or start command that the switch left running has ended. `acf-update status` describes
 what it finds. The next `apply` or `acf-rollback` resolves it. It first waits for any of OpenCode's own stop or start
-commands that the killed launcher left running; then it stops only a service it
-identifies as this home's, and starts nothing unless the checks pass. When the build you had cannot start but the
-target can, running the same command again retries the switch.
+commands that the killed launcher left running; then it stops only a service it identifies as this home's, and starts
+nothing unless the checks pass. When the build you had cannot start but the target can, running the same command again
+retries the switch.
 
-To fix forward while a switch is held with ACF stopped, prepare a corrected build: `acf-update prepare <ref>` puts it
-in the held switch's slot, and running the held command again retries with it.
+To fix forward when an `apply` is held with ACF stopped and the build you had cannot start (for example, after a
+migrating build failed), prepare a corrected build: `acf-update prepare <ref>` puts it in the held switch's slot, and
+`acf-update apply` again retries with it. A held `acf-rollback` is resolved by running it again; `prepare` refuses
+then.
 
 ### Exit codes
 
@@ -163,15 +168,21 @@ The launcher never writes `isc.jsonc` or your OpenCode configuration.
 - Moving or deleting your clone breaks the slots, which are its worktrees; `git -C <clone> worktree repair` mends them
   after a move.
 - `acf service stop` runs OpenCode's own stop, which needs the home's folders to be usable. If one is not (for example,
-  a folder replaced by a file), end the service's process yourself; `acf-update status` names it.
+  a folder replaced by a file), repair the folder. End a process yourself only when `acf-update status` identifies it
+  as this home's service ("Service: process N, slot a, ..."); a process number in a held or unidentified message
+  does not say whose the process is.
 - When it reads the database, SQLite can leave its side files (`acf.db-wal`, `acf.db-shm`) beside it; this changes
   nothing in the database.
 - TODO(release): Windows 10 and Ubuntu 24.04 under WSL 2 were tested; macOS is refused until it is tested.
 
 ## Removing the launcher
 
-Stop ACF (`acf service stop`) and close its windows. The launcher home holds ACF's database and configuration; copy
-what you want to keep. Then delete the home and, in your clone, run `git worktree prune` so Git forgets the slots.
+1. Close every ACF window (a window can start the service again), and let any switch in progress finish.
+2. Stop ACF: `acf service stop`.
+3. Check with `acf-update status` that it says "Service: not running" and no interrupted switch. If it says anything
+   else, resolve that first; do not copy or delete while something may still write to the database.
+4. The launcher home holds ACF's database and configuration: copy what you want to keep, and check the copy.
+5. Delete the home and, in your clone, run `git worktree prune` so Git forgets the slots.
 
 ## Tests
 
