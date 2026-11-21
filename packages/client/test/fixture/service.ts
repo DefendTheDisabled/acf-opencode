@@ -183,6 +183,7 @@ await writeFile(
 )
 await rename(registration + ".tmp", registration)
 // A service that reports something on stderr long after startup, when no client reads a pipe anymore.
+if (mode === "stderr-later") setTimeout(() => process.stderr.write("late service warning\n"), 200)
 
 async function rekey() {
   rekeyed += 1
