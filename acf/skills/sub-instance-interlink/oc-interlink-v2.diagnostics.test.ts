@@ -132,7 +132,7 @@ describe("semantic-message budget and separately disclosed coverage evidence", (
   })
 })
 
-describe("Gate A requires exact unresolved fact + actual child relationship + current child activity", () => {
+describe("quiet-session classification requires exact unresolved fact + actual child relationship + current child activity", () => {
   test("durable creating-call metadata proves linkage when running progress metadata was not persisted", async () => {
     const memory = memoryTransport([user(), running()], { children: [child()], active: { [CHILD]: { type: "running" } } })
     const result = await inspect(memory)

@@ -421,7 +421,7 @@ async function runMain(args: string[], injected?: Runtime, watchEffects?: WatchE
       output(receipt); return ["refused", "unknown"].includes(receipt.outcome) ? 1 : undefined
     }
     if (info && ["info", "read", "inspect"].includes(parsed.command)) {
-      if (parsed.command === "inspect") { // C5: bounded, evidence-qualified Gate A diagnosis; never collection/release authority.
+      if (parsed.command === "inspect") { // C5: bounded, evidence-qualified quiet-session classification; never collection/release authority.
         const result = await inspectSession(reader, { sessionID: info.id, directory: place, scanLimit: Number(flags["scan-messages"] ?? 50) })
         const evidence = observation()
         console.log(flags.json === "true" ? JSON.stringify({ ...result, ...evidence }, null, 2) : renderInspection(result)); return
@@ -433,7 +433,7 @@ async function runMain(args: string[], injected?: Runtime, watchEffects?: WatchE
         ...(flags.wait === undefined ? {} : { waitMs: wait * 1_000 }) })
       if (view.timedOut) console.error(`Timeout after ${wait}s waiting for a native idle close: a collection timeout, not a stall determination. Do not re-send; run inspect with these exact handles, then wait, watch or escalate.`)
       const evidence = observation()
-      console.log(flags.json === "true" ? JSON.stringify({ label: "RAW NATIVE PROGRESS — not collection/release or Gate A classification", info, ...view, ...evidence }, null, 2) :
+      console.log(flags.json === "true" ? JSON.stringify({ label: "RAW NATIVE PROGRESS — not collection/release or quiet-session classification", info, ...view, ...evidence }, null, 2) :
         `${renderNativeProgress(view.rows, flags["text-only"] === "true")}\n${JSON.stringify({ order: view.order, cursor: view.cursor, nextSince: view.nextSince })}`)
       return
     }
