@@ -1,0 +1,341 @@
+// ACF: CP-ocp-114. Read or recover public startup metadata without loading the peer runtime.
+export * as InterlinkPeerStartup from "./interlink-peer-startup"
+
+import type { Reference } from "@opencode/core/acf/interlink/network/store"
+import { createHash, randomUUID } from "node:crypto"
+import { constants } from "node:fs"
+import { lstat, link, open, realpath, rename, unlink } from "node:fs/promises"
+import path from "node:path"
+import { setTimeout } from "node:timers/promises"
+
+export const lookupName = "interlink-peer.json"
+const maxBytes = 128 * 1024
+const quarantineName = /^interlink-peer\.quarantine-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json$/
+const utf8 = new TextDecoder("utf-8", { fatal: true })
+export class OperatorError extends Error {}
+
+export type Marker = {
+  readonly format: 1
+  readonly kind: "disabled-startup"
+  readonly homeRoot: string
+  readonly channel: string
+  readonly disabledAt: number
+  readonly reference: { readonly basename: string; readonly sha256: string }
+}
+
+export type StartupTarget = { readonly home: string; readonly state: string; readonly channel: string }
+export type RecoveryTarget = StartupTarget & {
+  readonly vault: string
+  readonly registrations: readonly [string, ...string[]]
+}
+export type Observation =
+  | { readonly type: "absent" | "unavailable" }
+  | { readonly type: "disabled"; readonly marker: Marker }
+  | { readonly type: "reference"; readonly reference: Reference }
+
+function code(error: unknown) {
+  return (error as NodeJS.ErrnoException | null)?.code
+}
+
+export function samePath(a: string, b: string) {
+  return path.relative(a, b) === ""
+}
+
+export function beneath(root: string, selected: string) {
+  const relative = path.relative(root, selected)
+  return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+}
+
+export function localPath(value: unknown): value is string {
+  if (typeof value !== "string" || !value.isWellFormed() || value.includes("\0") || !path.isAbsolute(value))
+    return false
+  return process.platform !== "win32" || /^(?:[a-z]:[\\/]|\\\\\?\\(?:[a-z]:\\|Volume\{[a-f0-9-]+\}\\))/i.test(value)
+}
+
+export function validChannel(channel: unknown): channel is string {
+  return typeof channel === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(channel)
+}
+
+async function exists(file: string) {
+  try {
+    await lstat(file)
+    return true
+  } catch (error) {
+    if (code(error) === "ENOENT") return false
+    throw error
+  }
+}
+
+// Replace with Core's pure reader once it lands. Until then a present registration is never proved dead.
+const registrationLiveness: (file: string) => Promise<"dead" | "unknown"> = async () => "unknown"
+
+async function readBytes(file: string): Promise<Buffer | null> {
+  // Do not follow a supplied symlink, open a special file, or read an unbounded public record.
+  // Only the opened descriptor supplies bytes. A concurrent capture can leave ENOENT between lstat and open.
+  try {
+    const named = await lstat(file)
+    if (!named.isFile() || named.size > maxBytes) throw new Error("Not a bounded public metadata file")
+    const fd = await open(
+      file,
+      process.platform === "win32"
+        ? constants.O_RDONLY
+        : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    )
+    try {
+      const opened = await fd.stat()
+      if (!opened.isFile() || opened.size > maxBytes) throw new Error("Not a bounded public metadata file")
+      const bytes = Buffer.alloc(opened.size + 1)
+      let offset = 0
+      while (offset < bytes.length) {
+        const { bytesRead } = await fd.read(bytes, offset, bytes.length - offset, offset)
+        if (bytesRead === 0) break
+        offset += bytesRead
+      }
+      if (offset !== opened.size) throw new Error("Public metadata changed while being read")
+      return bytes.subarray(0, offset)
+    } finally {
+      await fd.close()
+    }
+  } catch (error) {
+    if (code(error) === "ENOENT") return null
+    throw error
+  }
+}
+
+function decode(bytes: Uint8Array): Reference | Marker {
+  const data = JSON.parse(utf8.decode(bytes))
+  if (data?.format === 1 && localPath(data.homeRoot)) {
+    if (data.kind === "disabled-startup") {
+      if (
+        Object.keys(data).length === 6 &&
+        validChannel(data.channel) &&
+        Number.isSafeInteger(data.disabledAt) &&
+        data.disabledAt >= 0 &&
+        data.disabledAt <= 8.64e15 &&
+        typeof data.reference?.basename === "string" &&
+        quarantineName.test(data.reference.basename) &&
+        typeof data.reference.sha256 === "string" &&
+        /^[0-9a-f]{64}$/.test(data.reference.sha256) &&
+        Object.keys(data.reference).length === 2
+      )
+        return data
+    } else if (
+      Object.keys(data).length === 7 &&
+      localPath(data.vault) &&
+      [data.bindingID, data.serviceID, data.homeGrantID, data.profileID].every(
+        (id) => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id),
+      )
+    )
+      return data
+  }
+  throw new Error("Invalid public startup metadata")
+}
+
+export async function observe(target: StartupTarget, signal?: AbortSignal): Promise<Observation> {
+  for (let retry = 0; ; retry++) {
+    try {
+      signal?.throwIfAborted()
+      const bytes = await readBytes(path.join(target.state, lookupName))
+      if (bytes === null) return { type: "absent" }
+      const data = decode(bytes)
+      if (!("kind" in data)) return { type: "reference", reference: data }
+      return data.channel === target.channel && samePath(data.homeRoot, await realpath(target.home))
+        ? { type: "disabled", marker: data }
+        : { type: "unavailable" }
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (retry === 20 || (code(error) !== "EPERM" && code(error) !== "EBUSY")) return { type: "unavailable" }
+      await setTimeout(10, undefined, { signal })
+    }
+  }
+}
+
+// All names are direct children of the exact canonical state root. Registration content is never opened.
+export async function requireNoRegistration(state: string, names: RecoveryTarget["registrations"], recovery = false) {
+  if (!names.length || names.some((name) => !/^service(?:-[A-Za-z0-9._-]+)?\.json$/.test(name)))
+    throw new Error("Cannot establish the target channel's registration paths")
+  for (const name of names) {
+    const file = path.join(state, name)
+    const present = await exists(file).catch(() => true)
+    if (present && (!recovery || (await registrationLiveness(file).catch(() => "unknown")) !== "dead"))
+      throw new OperatorError(
+        `The target's service registration ${JSON.stringify(file)} is present or unreadable. Use its existing lifecycle procedure; this helper stops nothing and cannot clear a stale registration.`,
+      )
+  }
+}
+
+function hash(bytes: Uint8Array) {
+  return createHash("sha256").update(bytes).digest("hex")
+}
+
+async function referenceBytes(file: string) {
+  try {
+    const bytes = await readBytes(file)
+    if (bytes) return { bytes, value: decode(bytes) }
+  } catch {
+    // Never echo a file's contents or a parser error containing them.
+  }
+  throw new OperatorError("The exact public startup metadata could not be verified")
+}
+
+export async function helperReference(target: StartupTarget) {
+  const raw = await readBytes(path.join(target.state, lookupName))
+  if (raw === null) return null
+  const value = decode(raw)
+  if (!("kind" in value)) return { reference: value, bytes: raw, disabled: false }
+  if (!samePath(value.homeRoot, target.home) || value.channel !== target.channel)
+    throw new Error("Wrong disabled target")
+  const original = await referenceBytes(path.join(target.state, value.reference.basename))
+  if ("kind" in original.value || hash(original.bytes) !== value.reference.sha256)
+    throw new Error("The preserved public reference does not match the marker")
+  return { reference: original.value, bytes: raw, disabled: true }
+}
+
+async function place(lookup: string, bytes: Buffer) {
+  const stage = `${lookup}.stage-${randomUUID()}`
+  const fd = await open(stage, "wx", 0o600)
+  try {
+    try {
+      await fd.writeFile(bytes)
+      await fd.sync()
+    } finally {
+      await fd.close()
+    }
+    await link(stage, lookup) // Publish the complete name, without replacing any concurrent reference.
+  } finally {
+    await unlink(stage).catch(() => undefined)
+  }
+}
+
+/** Called under the stopped helper's home lease, after complete registry publication. */
+export async function publishReference(state: string, reference: Reference, expected: Buffer | undefined) {
+  const lookup = path.join(state, lookupName)
+  const before = await readBytes(lookup)
+  if (expected === undefined ? before !== null : !before?.equals(expected))
+    throw new OperatorError(
+      "Startup metadata changed after the registry write; no new reference was placed. Inspect this home.",
+    )
+  const bytes = Buffer.from(JSON.stringify(reference) + "\n")
+  if (expected === undefined) {
+    await place(lookup, bytes)
+  } else {
+    const { quarantine, basename } = await capture(lookup, state)
+    try {
+      if (!(await readBytes(quarantine))?.equals(expected))
+        throw new OperatorError("The old reference changed before capture")
+      await place(lookup, bytes)
+    } catch (error) {
+      return refuseAfterCapture(error, lookup, quarantine, basename)
+    }
+  }
+  const visible = await readBytes(lookup)
+  if (!visible?.equals(bytes)) throw new OperatorError("The new reference could not be verified. Inspect this home.")
+}
+
+async function capture(lookup: string, state: string) {
+  const basename = `interlink-peer.quarantine-${randomUUID()}.json`
+  const quarantine = path.join(state, basename)
+  if (await exists(quarantine)) throw new OperatorError("The quarantine name is already in use")
+  try {
+    await rename(lookup, quarantine)
+  } catch {
+    throw new OperatorError("Could not capture the startup file; the helper did not place any new metadata")
+  }
+  return { quarantine, basename }
+}
+
+async function refuseAfterCapture(
+  error: unknown,
+  lookup: string,
+  quarantine: string,
+  basename: string,
+): Promise<never> {
+  const restoration = await link(quarantine, lookup).then(
+    () => "The captured file was restored to the lookup path.",
+    (failure) =>
+      code(failure) === "EEXIST"
+        ? "The lookup was filled concurrently and left unchanged."
+        : "The lookup could not be restored; its current state is unknown.",
+  )
+  const reason = error instanceof OperatorError ? error.message : "Could not complete startup recovery"
+  throw new OperatorError(`${reason}. ${restoration} The capture is retained as ${basename}.`)
+}
+
+type Enabled = { readonly type: "enabled"; readonly capturedMarker: string; readonly observation: string }
+
+export function recover(action: "disable-startup", target: RecoveryTarget, attestedStopped: boolean): Promise<Marker>
+export function recover(action: "enable-startup", target: RecoveryTarget, attestedStopped: boolean): Promise<Enabled>
+export function recover(
+  action: "disable-startup" | "enable-startup",
+  target: RecoveryTarget,
+  attestedStopped: boolean,
+): Promise<Marker | Enabled>
+export async function recover(
+  action: "disable-startup" | "enable-startup",
+  target: RecoveryTarget,
+  attestedStopped: boolean,
+) {
+  if (!attestedStopped) throw new OperatorError("Confirm that the exact home is stopped and no restart is in progress")
+  if (![target.home, target.state, target.vault].every(localPath) || !validChannel(target.channel))
+    throw new OperatorError("Invalid explicit startup-recovery target")
+  const home = await realpath(target.home)
+  const state = await realpath(target.state)
+  if (!beneath(home, state)) throw new OperatorError("The state folder does not belong to the commissioned home")
+  await requireNoRegistration(state, target.registrations, true)
+
+  const lookup = path.join(state, lookupName)
+  const matches = (ref: Reference) => samePath(ref.homeRoot, home) && samePath(ref.vault, target.vault)
+  const before = await referenceBytes(lookup)
+  let restore: Buffer | undefined
+  if ("kind" in before.value) {
+    const marker = before.value
+    if (!samePath(marker.homeRoot, home) || marker.channel !== target.channel)
+      throw new OperatorError("Wrong disabled target")
+    const preserved = await referenceBytes(path.join(state, marker.reference.basename))
+    if ("kind" in preserved.value || !matches(preserved.value) || hash(preserved.bytes) !== marker.reference.sha256)
+      throw new OperatorError("The preserved public reference does not match the marker and commissioned target")
+    if (action === "disable-startup") return marker
+    restore = preserved.bytes
+  } else if (!matches(before.value) || action !== "disable-startup") {
+    throw new OperatorError("No matching disabled marker or enrollment reference for this action")
+  }
+
+  await requireNoRegistration(state, target.registrations, true)
+  const { quarantine, basename } = await capture(lookup, state)
+
+  let marker: Marker | undefined
+  let next: Buffer
+  try {
+    const captured = await referenceBytes(quarantine)
+    if (restore !== undefined) {
+      if (!captured.bytes.equals(before.bytes)) throw new OperatorError("The disabled marker changed before capture")
+      next = restore
+    } else {
+      if ("kind" in captured.value || !matches(captured.value))
+        throw new OperatorError("The captured reference has another target")
+      marker = {
+        format: 1,
+        kind: "disabled-startup",
+        homeRoot: home,
+        channel: target.channel,
+        disabledAt: Date.now(),
+        reference: { basename, sha256: hash(captured.bytes) },
+      }
+      next = Buffer.from(JSON.stringify(marker) + "\n")
+    }
+    await place(lookup, next)
+  } catch (error) {
+    // Best-effort restore of the captured name only if still vacant. Never delete evidence or displace a winner.
+    return refuseAfterCapture(error, lookup, quarantine, basename)
+  }
+  const visible = await readBytes(lookup).catch(() => null)
+  if (!visible?.equals(next))
+    throw new OperatorError(`The lookup changed or its result is unknown; capture retained as ${basename}`)
+  return (
+    marker ?? {
+      type: "enabled",
+      capturedMarker: basename,
+      observation: "The original public bytes were restored; no startup fault or identity was repaired.",
+    }
+  )
+}
