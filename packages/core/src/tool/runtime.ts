@@ -1,5 +1,6 @@
 import { emptyInputJsonSchema, type ToolDefinition } from "@opencode/ai/effect"
 import { isRecord } from "@opencode/util/record"
+import { EventLoop } from "@opencode/util/observability/event-loop"
 import { Tool } from "@opencode/schema/tool"
 import type { StandardJSONSchemaV1, StandardSchemaV1 } from "@standard-schema/spec"
 import { Cache, Effect, JsonPointer, JsonSchema, Schema, SchemaIssue, SchemaRepresentation } from "effect"
@@ -34,7 +35,8 @@ export const execute = (tool: Tool.Info<any, any>, input: unknown, context: Tool
     // downstream and leave its call permanently unsettled, so the declared contract is
     // enforced here at the untrusted boundary. Declines tunnel through as defects and
     // interrupts are not errors; neither is touched.
-    const result = yield* tool.execute(decoded, context).pipe(
+    // ACF: names the tool as running work when the service thread is held (EventLoop).
+    const result = yield* EventLoop.track(`tool ${effectiveName(tool)}`, tool.execute(decoded, context)).pipe(
       Effect.mapError((error: unknown) =>
         error instanceof Tool.Error
           ? error

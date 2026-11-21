@@ -8,6 +8,7 @@ import type { ModelHookOptions } from "@opencode/plugin/effect/registration"
 import type { PermissionHooks } from "@opencode/plugin/effect/permission"
 import { Context, Effect, Layer, Scope } from "effect"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { EventLoop } from "@opencode/util/observability/event-loop"
 import { State } from "../state.js"
 import type { Permission } from "../permission.js"
 
@@ -111,9 +112,13 @@ const layer = Layer.effect(
     const dispatch: Interface["dispatch"] = Effect.fnUntraced(function* (domain, name, event, run) {
       for (const entry of callbacks.get(key(domain, name)) ?? []) {
         if (entry.options?.providerID !== undefined && entry.options.providerID !== eventProviderID(event)) continue
-        yield* run(
-          entry.callback as Callback<Domains[typeof domain][typeof name], Failures[typeof domain][typeof name]>,
-          entry.owner,
+        // ACF: names the hook and its plugin as running work when the service thread is held (EventLoop).
+        yield* EventLoop.track(
+          `hook ${domain}.${String(name)} ${entry.owner?.id ?? "core"}`,
+          run(
+            entry.callback as Callback<Domains[typeof domain][typeof name], Failures[typeof domain][typeof name]>,
+            entry.owner,
+          ),
         )
       }
       return event

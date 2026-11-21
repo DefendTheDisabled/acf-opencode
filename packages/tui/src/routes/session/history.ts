@@ -8,6 +8,9 @@ export function createHistoryPrepend(input: {
   afterLayout: (continuation: () => void) => void
   active: (sessionID: string) => boolean
   scrollBy: (amount: number) => void
+  // ACF: a failed page was dropped silently, so a reader paging up through a slow or restarting service saw nothing
+  // happen. The next page-up still retries; this only says so.
+  onError?: (error: unknown) => void
 }) {
   let pending: { scrollBy: number; continuation?: () => void; after?: () => void } | undefined
 
@@ -36,11 +39,13 @@ export function createHistoryPrepend(input: {
             current.continuation?.()
             after?.()
           }),
-        () => {
+        (error) => {
           if (pending !== current) return
           const after = pending.after
           pending = undefined
-          if (input.active(sessionID)) after?.()
+          if (!input.active(sessionID)) return
+          input.onError?.(error)
+          after?.()
         },
       )
       return true
