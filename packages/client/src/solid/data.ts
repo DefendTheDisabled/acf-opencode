@@ -1708,6 +1708,12 @@ export function createData(config: CreateDataInput) {
         list(sessionID: string) {
           return store.session.pending[sessionID] ?? []
         },
+        // ACF: the sessions with pending items, so a family-wide check reads these rather than every member.
+        sessions() {
+          return Object.entries(store.session.pending).flatMap(([sessionID, items]) =>
+            items.length > 0 ? [sessionID] : [],
+          )
+        },
         // An execution's idle boundary promotes every pending steer at once, so a steer only waits behind work
         // once the current execution has delivered input.
         status(sessionID: string, inboxID: string): DataPendingStatus | undefined {

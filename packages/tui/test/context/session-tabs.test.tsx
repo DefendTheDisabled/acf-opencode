@@ -1,9 +1,10 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test"
 import type { OpenCodeEvent } from "@opencode/client"
+import type { ProgramStatus } from "@opentui/core"
 import { testRender } from "@opentui/solid"
 import { mkdirSync, watch } from "fs"
-import { createComputed, createRoot } from "solid-js"
+import { createComputed, createRoot, on } from "solid-js"
 import path from "path"
 import { ConfigProvider, useConfig } from "../../src/config"
 import { ClientProvider, useClient } from "../../src/context/client"
@@ -193,6 +194,7 @@ async function renderSessionTabs(
     tabs,
     route,
     data,
+    renderer: app.renderer,
     sessions,
     requests,
     views,
@@ -649,6 +651,175 @@ test("distinguishes family questions and permissions without clearing them on se
   }
 })
 
+// ACF: tab and terminal-title status test each family's members against the sessions with pending requests or work.
+// A deep member's request or work must still show on its root's tab, and in the title, in the same tick.
+test("a deep member's request or work flips its root's tab and title at once; quiet replies and other families do not", async () => {
+  const setup = await renderSessionTabs("root", {
+    home: true,
+    persisted: ["root", "other"],
+    sessionParents: { child: "root", grand: "child", stranger: "other" },
+  })
+  const records: ProgramStatus[] = []
+  const send = setup.renderer.setProgramStatus.bind(setup.renderer)
+  setup.renderer.setProgramStatus = (status: ProgramStatus) => {
+    records.push(status)
+    send(status)
+    // As a terminal that shows these records does, so cleared records are sent too.
+    return true
+  }
+  // The terminal title's record for the root tab: blocked or working while it waits or works, cleared after.
+  const title = () => records.findLast((record) => record.id === "root")?.state ?? "clear"
+  const dispose: (() => void)[] = []
+  // Reads the tab and title status in the tick a store write makes `ready` true: the tab inside that update, the title
+  // in a microtask after it, before any timer could run.
+  const observe = (ready: () => boolean) => {
+    const seen = Promise.withResolvers<{ tab: ReturnType<typeof setup.tabs.status>; title: string }>()
+    createRoot((done) => {
+      dispose.push(done)
+      createComputed(
+        on(ready, (value) => {
+          if (!value) return
+          const tab = { ...setup.tabs.status("root") }
+          queueMicrotask(() => seen.resolve({ tab, title: title() }))
+        }),
+      )
+    })
+    return seen.promise
+  }
+  const grand = (type: OpenCodeEvent["type"], data: unknown, seq: number) =>
+    setup.emit({
+      id: `evt_grand_${seq}`,
+      created: seq,
+      type,
+      durable: { aggregateID: "grand", seq, version: 1 },
+      data,
+    } as OpenCodeEvent)
+  try {
+    await wait(() => setup.data.session.get("child") !== undefined && setup.data.session.get("stranger") !== undefined)
+    await setup.data.session.sync("child", { children: true })
+    expect(setup.data.session.family("root")).toContain("grand")
+
+    // Controls: members whose reads return nothing pending, parked synthetic context on the deep member, and requests
+    // and work in another family, none of which is this tab's.
+    await Promise.all(
+      ["child", "grand"].flatMap((id) => [setup.data.session.permission.sync(id), setup.data.session.form.sync(id)]),
+    )
+    grand(
+      "session.inbox.enqueued",
+      {
+        sessionID: "grand",
+        inboxID: "msg_parked",
+        item: { type: "synthetic", payload: { text: "editor context" }, delivery: "steer" },
+      },
+      1,
+    )
+    setup.emit({
+      id: "evt_stranger_ask",
+      created: 2,
+      type: "permission.asked",
+      data: { id: "per_stranger", sessionID: "stranger", action: "shell", resources: ["ls"] },
+    })
+    setup.emit({
+      id: "evt_stranger_run",
+      created: 3,
+      type: "session.execution.started",
+      durable: { aggregateID: "stranger", seq: 1, version: 1 },
+      data: { sessionID: "stranger" },
+    } as OpenCodeEvent)
+    await wait(() => setup.tabs.status("other").attention === "permission" && setup.tabs.status("other").busy)
+    await wait(() => setup.data.session.pending.list("grand").length === 1)
+    expect(setup.tabs.status("root")).toMatchObject({ attention: false, busy: false })
+    expect(title()).toBe("clear")
+
+    const asked = observe(() => (setup.data.session.permission.list("grand")?.length ?? 0) > 0)
+    setup.emit({
+      id: "evt_grand_ask",
+      created: 4,
+      type: "permission.asked",
+      data: { id: "per_grand", sessionID: "grand", action: "shell", resources: ["bun test"] },
+    })
+    expect(await asked).toMatchObject({ tab: { attention: "permission" }, title: "blocked" })
+
+    const answered = observe(() => setup.data.session.permission.list("grand")?.length === 0)
+    setup.emit({
+      id: "evt_grand_reply",
+      created: 5,
+      type: "permission.replied",
+      data: { sessionID: "grand", requestID: "per_grand", reply: "once" },
+    })
+    expect(await answered).toMatchObject({ tab: { attention: false }, title: "clear" })
+
+    const questioned = observe(() => (setup.data.session.form.list("grand")?.length ?? 0) > 0)
+    setup.emit({
+      id: "evt_grand_form",
+      created: 6,
+      type: "form.created",
+      data: {
+        form: {
+          id: "frm_grand",
+          sessionID: "grand",
+          title: "Choose",
+          fields: [{ key: "choice", type: "string", title: "Choice" }],
+        },
+      },
+    })
+    expect(await questioned).toMatchObject({ tab: { attention: "question" }, title: "blocked" })
+
+    const settled = observe(() => setup.data.session.form.list("grand")?.length === 0)
+    setup.emit({
+      id: "evt_grand_form_reply",
+      created: 7,
+      type: "form.replied",
+      data: { sessionID: "grand", id: "frm_grand", answer: {} },
+    })
+    expect(await settled).toMatchObject({ tab: { attention: false }, title: "clear" })
+
+    const working = observe(() => setup.data.session.status("grand") === "running")
+    grand("session.execution.started", { sessionID: "grand" }, 8)
+    expect(await working).toMatchObject({ tab: { busy: true, attention: false }, title: "working" })
+
+    const finished = observe(() => setup.data.session.status("grand") === "idle")
+    grand("session.execution.succeeded", { sessionID: "grand" }, 9)
+    expect(await finished).toMatchObject({ tab: { busy: false }, title: "clear" })
+    expect(setup.tabs.status("other")).toMatchObject({ attention: "permission", busy: true })
+  } finally {
+    dispose.forEach((done) => done())
+    await setup.destroy()
+  }
+})
+
+// ACF: the members a tab answers for are its family's, as before. A member stays in its root's family when the session
+// between them is deleted, though it then resolves to that deleted session as its root.
+test("a member left in its root's family after its parent is deleted still flips the root's tab", async () => {
+  const setup = await renderSessionTabs("root", {
+    home: true,
+    persisted: ["root"],
+    sessionParents: { middle: "root", leaf: "middle" },
+  })
+  try {
+    await wait(() => setup.data.session.get("middle") !== undefined)
+    await setup.data.session.sync("middle", { children: true })
+    setup.emit({
+      id: "evt_middle_deleted",
+      created: 1,
+      type: "session.deleted",
+      durable: { aggregateID: "middle", seq: 1, version: 2 },
+      data: { sessionID: "middle" },
+    } as OpenCodeEvent)
+    await wait(() => setup.data.session.get("middle") === undefined)
+    expect(setup.data.session.family("root")).toContain("leaf")
+    expect(setup.tabs.status("root").attention).toBe(false)
+    setup.emit({
+      id: "evt_leaf_ask",
+      created: 2,
+      type: "permission.asked",
+      data: { id: "per_leaf", sessionID: "leaf", action: "shell", resources: ["ls"] },
+    })
+    await wait(() => setup.tabs.status("root").attention === "permission")
+  } finally {
+    await setup.destroy()
+  }
+})
 test("concurrent TUIs do not alternate shared tab titles from divergent session caches", async () => {
   await using temporary = await tmpdir()
   const state = temporary.path
