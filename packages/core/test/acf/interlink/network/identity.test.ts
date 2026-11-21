@@ -145,6 +145,31 @@ describe("the fixed local certificate profile", () => {
     expect(() => InterlinkNetworkIdentity.verifyLocalProfile(withRoot)).toThrow()
   })
 
+  test("the same strict certificate path is reusable without pretending it proves a current grant", () => {
+    const input = certificateInput(fixture.input)
+    const verified = InterlinkNetworkIdentity.verifyLocalCertificate(input)
+    expect(verified).toEqual({
+      hostID: fixture.hostID,
+      serviceID: fixture.serviceID,
+      enrollKeyID: fixture.data.enrollKeyID,
+      homePublicKey: fixture.data.homePublicKey,
+      profile: "local-1a-v1",
+      role: "home",
+    })
+    expect(Object.hasOwn(verified, "homeGrantID")).toBe(false)
+    expect(() => InterlinkNetworkIdentity.verifyLocalProfile({ ...fixture.input, grant: null })).toThrow()
+    const withRoot = { ...input, root: null }
+    const withGrant = { ...input, grant: fixture.grant }
+    expect(() => InterlinkNetworkIdentity.verifyLocalCertificate(withRoot)).toThrow()
+    expect(() => InterlinkNetworkIdentity.verifyLocalCertificate(withGrant)).toThrow()
+    expect(() =>
+      InterlinkNetworkIdentity.verifyLocalCertificate({
+        ...input,
+        expectedServiceID: InterlinkNetworkIdentity.serviceID(fixture.enroll.nodePublic),
+      }),
+    ).toThrow()
+  })
+
   test("wrong pin or expected home and host/home certificate substitution stay closed", () => {
     expect(() =>
       InterlinkNetworkIdentity.verifyLocalProfile({
@@ -185,6 +210,7 @@ describe("the fixed local certificate profile", () => {
   ])("rejects an independently issued but nonconforming certificate: %p", async (options) => {
     const other = await material(options)
     expect(() => InterlinkNetworkIdentity.verifyLocalProfile(other.input)).toThrow()
+    expect(() => InterlinkNetworkIdentity.verifyLocalCertificate(certificateInput(other.input))).toThrow()
   })
 
   test("expired, not-yet-valid and damaged certificates cannot establish identity", () => {
@@ -249,3 +275,15 @@ describe("the fixed local certificate profile", () => {
     expect(renewed.rawData).not.toEqual(fixture.leaf.rawData)
   })
 })
+
+function certificateInput(
+  input: InterlinkNetworkIdentity.LocalProfileInput,
+): InterlinkNetworkIdentity.LocalCertificateInput {
+  return {
+    profile: input.profile,
+    chain: input.chain,
+    pinnedAnchor: input.pinnedAnchor,
+    ...(input.expectedServiceID === undefined ? {} : { expectedServiceID: input.expectedServiceID }),
+    now: input.now,
+  }
+}

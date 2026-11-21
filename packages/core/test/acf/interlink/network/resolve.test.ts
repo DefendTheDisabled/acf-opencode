@@ -115,6 +115,7 @@ describe("verified service-label resolution", () => {
           counts.lock++
           return raw.lock(path)
         },
+        stageAddress: (path) => raw.stageAddress(path),
         close: () => raw.close(),
       }
       const vault = new InterlinkNetworkStore.Vault(root, backend)

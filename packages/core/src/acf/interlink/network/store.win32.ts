@@ -3,7 +3,7 @@ export * as InterlinkNetworkStoreWin32 from "./store.win32.js"
 
 import { dlopen, toBuffer } from "bun:ffi"
 import { randomUUID } from "node:crypto"
-import { isAbsolute } from "node:path"
+import { dirname, isAbsolute } from "node:path"
 import { BackendError } from "./store.js"
 import type { Backend, BackendControls, BoundObject, Release } from "./store.js"
 
@@ -174,6 +174,11 @@ export function make(controls: BackendControls = {}): Backend {
       throw cause
     }
   }
+  const fileID = (file: Buffer) =>
+    `${file.readUInt32LE(28)}:${file.readBigUInt64LE(4)}:${file.readUInt32LE(44)}:${file.readUInt32LE(48)}`
+  const stageSize = (file: Buffer) => (BigInt(file.readUInt32LE(32)) << 32n) | BigInt(file.readUInt32LE(36))
+  const stageMetadata = (file: Buffer) =>
+    `${fileID(file)}:${stageSize(file)}:${file.readBigUInt64LE(20)}:${file.readUInt32LE(40)}`
 
   return {
     close() {
@@ -291,6 +296,108 @@ export function make(controls: BackendControls = {}): Backend {
       } catch (cause) {
         // Only this call's unreferenced unique temp, best effort; never retract the destination or collect orphans.
         if (created) k.DeleteFileW(tempName)
+        throw cause
+      }
+    },
+    stageAddress(path) {
+      // Deny renaming the private parent while its stage is lent; the stage itself is a new protected file.
+      const directory = open(dirname(path), readAccess, 3, 3, backup | noReparse)
+      const temp = `${path}.tmp.${randomUUID()}`
+      const name = wide(temp)
+      let writer: bigint | undefined
+      let witness: bigint | undefined
+      let original: string | undefined
+      let sealed: string | undefined
+      let replaced = false
+      const closeWriter = () => {
+        const handle = writer
+        writer = undefined
+        if (handle !== undefined) close(handle)
+      }
+      const closeWitness = () => {
+        const handle = witness
+        witness = undefined
+        if (handle !== undefined) close(handle)
+      }
+      const dispose = () => {
+        try {
+          closeWriter()
+          if (!replaced && original !== undefined) {
+            try {
+              const linked = open(temp, 0, 1 | 4, 3, noReparse)
+              try {
+                if (fileID(info(linked)) === original) k.DeleteFileW(name)
+              } finally {
+                close(linked)
+              }
+            } catch {
+              /* A missing or unproved name is not ours to clean. */
+            }
+          }
+        } finally {
+          try {
+            closeWitness()
+          } finally {
+            close(directory)
+          }
+        }
+      }
+      try {
+        ntfs(directory)
+        privateHandle(directory, true)
+        const sd = descriptor(false)
+        try {
+          writer = open(temp, readAccess | writeAccess, 0, 1, 0x80 | noReparse, sd)
+        } finally {
+          k.LocalFree(sd)
+        }
+        original = fileID(info(writer))
+        privateHandle(writer, false)
+        return {
+          handle: writer,
+          seal(size) {
+            closeWriter()
+            // The writing handle stayed exclusive through the worker's flush and actual exit. This witness
+            // denies new writes and shares DELETE for the already-qualified atomic write-through rename.
+            witness = open(temp, readAccess, 1 | 4, 3, noReparse)
+            privateHandle(witness, false)
+            const file = info(witness)
+            if (fileID(file) !== original || stageSize(file) !== BigInt(size))
+              throw new BackendError("stage-identity", "invalid")
+            sealed = stageMetadata(file)
+          },
+          replace() {
+            let attempted = false
+            try {
+              try {
+                const linked = open(temp, 0, 1 | 4, 3, noReparse)
+                try {
+                  if (sealed === undefined || stageMetadata(info(linked)) !== sealed)
+                    throw new BackendError("stage-identity", "changed")
+                  controls.cut?.("before-replace")
+                  const target = wide(path)
+                  attempted = true
+                  if (k.MoveFileExW(name, target, 8 | 1) === 0) throw error("replace", "uncertain")
+                  replaced = true
+                } finally {
+                  close(linked)
+                }
+                controls.cut?.("after-replace")
+              } finally {
+                // After rename this handle refers to the live registry. Close it before another writer acquires the guard.
+                closeWitness()
+              }
+            } catch (cause) {
+              if (attempted && !(cause instanceof BackendError && cause.phase === "uncertain"))
+                throw new BackendError("replace", "post-publication", "uncertain")
+              throw cause
+            }
+          },
+          flushDirectory: () => Promise.resolve(),
+          dispose,
+        }
+      } catch (cause) {
+        dispose()
         throw cause
       }
     },

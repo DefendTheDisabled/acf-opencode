@@ -6,6 +6,7 @@ import { InterlinkNetworkStore } from "../../../../src/acf/interlink/network/sto
 import { InterlinkNetworkIdentity } from "../../../../src/acf/interlink/network/identity.js"
 import { InterlinkNetworkCodec } from "../../../../src/acf/interlink/network/codec.js"
 import { material, now } from "./identity.fixtures.js"
+import type { Validity } from "./identity.fixtures.js"
 
 export type Material = Awaited<ReturnType<typeof material>>
 export type StoreFixture = Awaited<ReturnType<typeof storeFixture>>
@@ -29,9 +30,9 @@ export const holder = (kind: "helper" | "service" = "helper"): InterlinkNetworkS
 export async function storeFixture(
   root: string,
   controls: InterlinkNetworkStore.BackendControls = {},
-  options: { peerCutsEnroll?: boolean } = {},
+  options: { peerCutsEnroll?: boolean; validity?: Validity; clock?: () => number } = {},
 ) {
-  const a = await material({ homeLabel: "Fixture A" })
+  const a = await material({ homeLabel: "Fixture A", validity: options.validity })
   const b = await material({
     enroll: a.enroll,
     grantID: "grt_" + "p".repeat(21) + "A",
@@ -39,6 +40,7 @@ export async function storeFixture(
     homeLabel: "Fixture B",
     nonce: "r".repeat(21) + "A",
     notNarrowableBy: options.peerCutsEnroll ? [InterlinkNetworkIdentity.keyID(a.enroll.nodePublic)] : [],
+    validity: options.validity,
   })
   const folders = (name: string): InterlinkNetworkStore.FolderPaths => ({
     home: join(root, name),
@@ -129,7 +131,7 @@ export async function storeFixture(
     referenceA: reference(a, pathsA),
     referenceB: reference(b, pathsB),
     context: `host:${a.hostID}` as const,
-    clock: () => now,
+    clock: options.clock ?? (() => now),
   }
 }
 
