@@ -49,7 +49,7 @@ export type StoreCut =
 export type BackendControls = {
   readonly cut?: (name: StoreCut) => void
   /** Internal fixture controls; neither startup config nor K supplies these. */
-  readonly address?: WorkControls & { staged?: () => void; replaced?: () => void }
+  readonly address?: WorkControls & { staged?: () => void; replaced?: () => void; spanClock?: () => number }
 }
 
 /** Native errors contain an operation/code, never key bytes. Uncertain replacement is never assumed rolled back. */
@@ -160,6 +160,7 @@ export type AddressPublication = { type: "published"; generation: string; addres
 interface AddressOptions {
   readonly signal?: AbortSignal
   readonly guardWaitMs?: number
+  readonly onSlow?: (phase: string, durationMs: number) => void
 }
 type Publication = { type: "published"; generation: string } | { type: "stale"; generation: string | null }
 
@@ -751,35 +752,60 @@ export class Vault {
     clock: () => number,
     options: AddressOptions = {},
   ): Promise<AddressPublication | Busy> {
-    const held = this.requireLease(lease)
-    if (lease.holder.kind !== "service")
-      throw new StoreError("vault", "Only the leased running home publishes its address")
-    if (held.publishing) return busy("The home address publication is in progress")
-    const actual = this.bind(paths)
-    if (
-      !same(actual.home, held.home) ||
-      this.backend.canonical(reference.homeRoot).canonicalPath !== actual.home.canonicalPath ||
-      this.backend.canonical(reference.vault).canonicalPath !== this.path
-    )
-      throw new StoreError("home-mismatch", "The enrollment reference does not name the leased home and vault")
-    const url = InterlinkNetworkCodec.localEndpoint(endpoint).url
-    InterlinkNetworkCodec.body(scalar.correlation, bootID)
+    const controls = this.controls.address
+    const spanClock = controls?.spanClock ?? (() => performance.now())
+    let warned = false
+    // Only synchronous cuts, not worker/flush/backoff elapsed. The native guard is entirely inside its cut;
+    // by the time this finally runs, the cut's own finally has discharged it.
+    const span = <A>(phase: string, run: () => A): A => {
+      const started = spanClock()
+      try {
+        return run()
+      } finally {
+        const durationMs = spanClock() - started
+        if (durationMs >= 1_000 && !warned) {
+          warned = true
+          try {
+            options.onSlow?.(phase, durationMs)
+          } catch {
+            // A diagnostic cannot change the outcome or discard an in-flight worker promise.
+          }
+        }
+      }
+    }
+    const binding = span("check-home", () => {
+      const held = this.requireLease(lease)
+      if (lease.holder.kind !== "service")
+        throw new StoreError("vault", "Only the leased running home publishes its address")
+      if (held.publishing) return busy("The home address publication is in progress")
+      const actual = this.bind(paths)
+      if (
+        !same(actual.home, held.home) ||
+        this.backend.canonical(reference.homeRoot).canonicalPath !== actual.home.canonicalPath ||
+        this.backend.canonical(reference.vault).canonicalPath !== this.path
+      )
+        throw new StoreError("home-mismatch", "The enrollment reference does not name the leased home and vault")
+      const url = InterlinkNetworkCodec.localEndpoint(endpoint).url
+      InterlinkNetworkCodec.body(scalar.correlation, bootID)
+      return { held, actual, url, publicKey: InterlinkNetworkIdentity.key(key) }
+    })
+    if ("type" in binding) return binding
+    const { held, actual, url, publicKey } = binding
     // Freeze the caller's metadata before the first asynchronous boundary.
     const ref = { ...reference }
     const boundPaths = { ...paths }
-    const publicKey = InterlinkNetworkIdentity.key(key)
     const path = join(this.path, registryName)
     const signal = options.signal
     const stopped = () => signal?.aborted === true
-    const controls = this.controls.address
     const deadline = performance.now() + (controls?.budgetMs ?? 10_000)
     let guardWait = options.guardWaitMs ?? 0
-    const take = async <A>(attempt: () => A | Busy): Promise<A | Busy> => {
+    const take = async <A>(phase: string, attempt: () => A | Busy): Promise<A | Busy> => {
       if (stopped()) throw new BackendError("address-publication", "stopped")
-      if (guardWait <= 0) return attempt()
+      const tryOnce = () => span(phase, attempt)
+      if (guardWait <= 0) return tryOnce()
       const start = performance.now()
       try {
-        return await Effect.runPromise(InterlinkNetworkSetup.acquire(attempt, { budgetMs: guardWait, stopped }))
+        return await Effect.runPromise(InterlinkNetworkSetup.acquire(tryOnce, { budgetMs: guardWait, stopped }))
       } finally {
         guardWait = Math.max(0, guardWait - (performance.now() - start))
       }
@@ -790,7 +816,7 @@ export class Vault {
     const operation = (async () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         // These bytes are preparation input, not a current K authority read. The worker starts after release.
-        const bytes = await take(() => this.addressImage())
+        const bytes = await take("registry-read", () => this.addressImage())
         if ("type" in bytes) return bytes
         const request: AddressRequest = {
           vault: this.path,
@@ -803,22 +829,29 @@ export class Vault {
           now: clock(),
           nonce: randomBytes(16).toString("base64url"),
         }
-        const stage = this.backend.stageAddress(path)
+        const stage = span("create-stage", () => this.backend.stageAddress(path))
         try {
-          const prepared = await prepareInWorker(
-            request,
-            bytes,
-            stage.handle,
-            deadline,
-            signal,
-            (version, label) => InterlinkNetworkIdentity.signRecord(addressBody(request, version, label), key),
-            controls,
-            timedOut.reject,
+          const prepared = await span("start-worker", () =>
+            prepareInWorker(
+              request,
+              bytes,
+              stage.handle,
+              deadline,
+              signal,
+              (version, label) =>
+                span("sign-address", () =>
+                  InterlinkNetworkIdentity.signRecord(addressBody(request, version, label), key),
+                ),
+              controls,
+              timedOut.reject,
+            ),
           )
-          stage.seal(prepared.size)
-          controls?.staged?.()
+          span("seal-stage", () => {
+            stage.seal(prepared.size)
+            controls?.staged?.()
+          })
           let uncertainImage: Uint8Array | null = null
-          const committed = await take(() => {
+          const committed = await take("registry-replace", () => {
             // A retry after Busy checks paths again. The guarded section contains no preparation or await.
             this.requireLease(lease)
             if (!same(actual, this.bind(boundPaths)))
@@ -861,10 +894,11 @@ export class Vault {
           if (!durable) {
             let visible: string | null = null
             try {
-              const observed = committed === "uncertain" ? uncertainImage : this.addressImage()
+              const observed =
+                committed === "uncertain" ? uncertainImage : span("observe-registry", () => this.addressImage())
               if (observed !== null && !("type" in observed)) {
                 visible =
-                  registryDigest(observed) === prepared.image
+                  span("observe-digest", () => registryDigest(observed)) === prepared.image
                     ? prepared.publication.generation
                     : await inspectInWorker(observed, performance.now() + 2_000, signal)
               }
@@ -875,7 +909,7 @@ export class Vault {
           }
           return prepared.publication
         } finally {
-          stage.dispose()
+          span("dispose-stage", () => stage.dispose())
         }
       }
       return busy("The host registry changed during address preparation")

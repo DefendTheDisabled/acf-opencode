@@ -1,6 +1,6 @@
 // ACF: CP-ocp-114 (N-06 transport). Real sockets and certificates under the real clock; K is a local test double.
 import { describe, expect, test } from "bun:test"
-import { Clock, Context, Deferred, Effect, Fiber } from "effect"
+import { Clock, Context, Deferred, Effect, Fiber, Logger } from "effect"
 import { once } from "node:events"
 import { readdirSync } from "node:fs"
 import type { Http2SecureServer } from "node:http2"
@@ -741,6 +741,66 @@ describe("same-host peer transport", () => {
         store: {
           cut: (name) => {
             if (armed && name === "after-replace") throw new Error("Fixture flush failure")
+          },
+        },
+      },
+    )
+  })
+
+  test.each([
+    { name: "999ms guarded", replace: 999, seal: 0, join: 0, warning: null },
+    {
+      name: "1000ms guarded",
+      replace: 1_000,
+      seal: 0,
+      join: 0,
+      warning: { phase: "registry-replace", durationMs: 1_000 },
+    },
+    {
+      name: "two slow phases warn once",
+      replace: 1_010,
+      seal: 1_250,
+      join: 0,
+      warning: { phase: "seal-stage", durationMs: 1_250 },
+    },
+    { name: "awaited worker time does not warn", replace: 0, seal: 0, join: 1_250, warning: null },
+  ])("address publication warning: $name", ({ replace, seal, join, warning }) => {
+    let at = 0
+    let warnedWithGuardFree = false
+    return withHomes(
+      async (h) => {
+        const messages: unknown[] = []
+        const logger = Logger.make(({ logLevel, message }) => {
+          if (logLevel !== "Warn") return
+          messages.push(message)
+          const read = h.f.vault.read()
+          if (!("type" in read)) {
+            read.release()
+            warnedWithGuardFree = true
+          }
+          throw new Error("Fixture logger defect after capture")
+        })
+        const opened = await run(
+          h.b.transport.openDispatch(() => Effect.void).pipe(Effect.provide(Logger.layer([logger]))),
+        )
+        expect(opened).toEqual({ type: "open" })
+        expect(snapshot(h).generation).toBe("2")
+        expect(messages).toEqual(warning ? [["slow Interlink address publication", warning]] : [])
+        expect(warnedWithGuardFree).toBe(warning !== null)
+      },
+      {
+        store: {
+          cut: (cut) => {
+            if (cut === "before-replace") at += replace
+          },
+          address: {
+            spanClock: () => at,
+            staged: () => {
+              at += seal
+            },
+            joined: () => {
+              at += join
+            },
           },
         },
       },

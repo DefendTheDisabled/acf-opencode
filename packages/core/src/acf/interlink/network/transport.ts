@@ -775,10 +775,15 @@ export function make(config: Config) {
           yield* Scope.addFinalizer(resources.scope, revoke)
           yield* Scope.addFinalizer(config.scope, revoke.pipe(Effect.andThen(Effect.promise(provider.addressSettled))))
           if (cancel.signal.aborted) return { type: "fault" as const, failure: failure("shutdown", text.inactive) }
+          const logContext = yield* Effect.context()
           const pending = provider
             .publishAddress(endpoint, bootID, {
               signal: cancel.signal,
               guardWaitMs: settings.registrySetupWaitMs,
+              onSlow: (phase, durationMs) =>
+                Effect.runSyncWith(logContext)(
+                  Effect.logWarning("slow Interlink address publication", { phase, durationMs }),
+                ),
             })
             .catch((error: unknown) => ({ type: "fault" as const, failure: fault(error) }))
           return yield* restore(Effect.promise(() => pending)).pipe(Effect.onInterrupt(() => revoke))
