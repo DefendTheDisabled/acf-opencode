@@ -35,6 +35,7 @@ import { Plugin } from "@opencode/core/plugin"
 import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Shell } from "@opencode/core/shell"
 import { ShellSelect } from "@opencode/core/shell/select"
+import { ServiceFile } from "@opencode/core/service-file"
 import { ID } from "@opencode/schema/shell"
 import { ShellTool } from "@opencode/core/tool/plugin/shell"
 import { ToolOutput } from "@opencode/core/tool-output"
@@ -170,6 +171,26 @@ const replacements = [
   offlineModels,
 ] satisfies LayerNode.Replacements
 const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements))
+// ACF: CP-int-015. Run with the service process's own environment carrying a value, then restore it.
+const withProcessEnv = <A, E, R>(value: string, effect: Effect.Effect<A, E, R>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const previous = process.env[ServiceFile.ENV]
+      process.env[ServiceFile.ENV] = value
+      return previous
+    }),
+    () => effect,
+    (previous) =>
+      Effect.sync(() => {
+        if (previous === undefined) delete process.env[ServiceFile.ENV]
+        else process.env[ServiceFile.ENV] = previous
+      }),
+  )
+// ACF: CP-int-015. A managed service's own registration file, as server-process passes it.
+const registration = path.join(os.tmpdir(), "opencode-service-file-test", "state", "opencode", "service-local.json")
+const registeredIt = testEffect(
+  AppNodeBuilder.build(nodes, [...replacements, ServiceFile.node.replace(ServiceFile.configured(registration))]),
+)
 // CP-ocp-112: config the test changes between requests inside one Location graph.
 const hot = { entries: [] as Document[] }
 const workDocument = (work: string) =>
@@ -1382,6 +1403,70 @@ describe("ShellTool", () => {
 
               expect(settled.status).toBe("completed")
               expect(settled.content?.[0]).toEqual({ type: "text", text: `1|1|opencode|${sessionID}|${input.call.id}` })
+            }),
+          )
+        },
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
+      ),
+    { timeout: 15_000 },
+  )
+
+  // ACF: CP-int-015. The shell receives only the running service's own registration path.
+  const serviceFileCommand = isWindows
+    ? "if ($null -eq $env:OPENCODE_SERVICE_FILE) { [Console]::Out.Write('unset') } else { [Console]::Out.Write('set:' + $env:OPENCODE_SERVICE_FILE) }"
+    : 'if [ -z "${OPENCODE_SERVICE_FILE+x}" ]; then printf unset; else printf "set:%s" "$OPENCODE_SERVICE_FILE"; fi'
+  const staleServiceFile = path.join(os.tmpdir(), "elsewhere", "state", "opencode", "service-local.json")
+
+  registeredIt.live(
+    "a registered service exports its exact registration path, overwriting a client-supplied one",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => {
+          reset()
+          return withSession(tmp.path, (registry) =>
+            Effect.gen(function* () {
+              const sessions = yield* Session.Service
+              // Inherited by the service process itself, e.g. one started from another service's agent shell.
+              const inherited = yield* withProcessEnv(
+                staleServiceFile,
+                executeTool(registry, call({ command: serviceFileCommand }, "call-inherited")),
+              )
+              expect(inherited.content?.[0]).toEqual({ type: "text", text: `set:${registration}` })
+              yield* sessions.environment({ sessionID, variables: { OPENCODE_SERVICE_FILE: staleServiceFile } })
+              const settled = yield* executeTool(registry, call({ command: serviceFileCommand }))
+
+              expect(settled.status).toBe("completed")
+              expect(settled.content?.[0]).toEqual({ type: "text", text: `set:${registration}` })
+            }),
+          )
+        },
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
+      ),
+    { timeout: 15_000 },
+  )
+
+  productionIt.live(
+    "a service without a registration leaves the variable unset, removing a client-supplied one",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => {
+          reset()
+          return withSession(tmp.path, (registry) =>
+            Effect.gen(function* () {
+              const sessions = yield* Session.Service
+              // Inherited by the service process itself, e.g. one started from another service's agent shell.
+              const inherited = yield* withProcessEnv(
+                staleServiceFile,
+                executeTool(registry, call({ command: serviceFileCommand }, "call-inherited")),
+              )
+              expect(inherited.content?.[0]).toEqual({ type: "text", text: "unset" })
+              yield* sessions.environment({ sessionID, variables: { OPENCODE_SERVICE_FILE: staleServiceFile } })
+              const settled = yield* executeTool(registry, call({ command: serviceFileCommand }))
+
+              expect(settled.status).toBe("completed")
+              expect(settled.content?.[0]).toEqual({ type: "text", text: "unset" })
             }),
           )
         },
