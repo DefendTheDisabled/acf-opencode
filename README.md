@@ -57,6 +57,7 @@ Each feature below has one of four statuses:
 | [Persistent retries](#persistent-retries) | Longer retry waits give a provider outage more time to clear | On by default |
 | [Content-filter recovery](#content-filter-recovery) | OpenCode can retry the request after a `content-filter` finish and switch to a configured fallback after repeated blocks | Off unless you turn it on |
 | [Stored notices](#stored-notices) | Supported notices are stored as messages in the conversation, removing one cause of invalidated thinking blocks on Claude models and of prompt-cache misses on GPT models | On by default |
+| [MCP boot wait](#mcp-boot-wait) | An existing conversation can wait for slow MCP servers to connect, so missing tools at startup don't needlessly invalidate its cached prompt or preserved thinking | On by default for sessions with recorded model usage |
 | [Delegation cache keep-alive](#delegation-cache-keep-alive) | Re-sending a waiting agent's last eligible request can keep its prompt cache alive while it waits for subagents, so resuming need not write it again | Off unless you turn it on |
 | [Context-management API](#context-management-api) | OpenCode saves and applies a context plugin's decisions for the sessions it manages | For plugins |
 
@@ -243,6 +244,20 @@ back into request-only notices, OpenCode removes request-only text that an exter
 requests through its `context` hook, and warns when it does.
 
 [preserved-thinking]: https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+
+#### MCP boot wait
+
+_On by default for sessions with recorded model usage._ When a project starts after a service restart or is reopened
+after idle eviction, its MCP servers connect in the background. If a model request goes out before they are ready,
+the missing tools can invalidate the session's cached prompt prefix and Claude's [preserved thinking][preserved-thinking].
+A new session has neither to lose, so it keeps upstream's two-second grace. The longer wait uses recorded token usage
+from earlier requests; a reply without recorded usage does not qualify.
+
+For a qualifying session, a request can wait up to 15 seconds from the start of the project's first connection attempts,
+not 15 seconds per server or per request. It proceeds once those servers connect or fail. Disabled servers do not hold
+it up, and a later reconnect still gets two seconds. If time runs out, the request goes ahead with tools that are ready.
+Set top-level `mcp_boot_wait_ms` to change the cap; `2000` or less turns off the extension without shortening the
+two-second grace. The setting is read when the project starts, and does not change any server's connection timeout.
 
 #### Delegation cache keep-alive
 
