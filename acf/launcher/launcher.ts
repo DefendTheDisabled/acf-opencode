@@ -1,7 +1,7 @@
 // ACF update and rollback launcher. Keeps two builds of an acf-opencode clone as Git worktrees ("slots") in a
 // launcher home, runs the current one, and switches between them with OpenCode's own `service stop` and
 // `service start`. It is not part of OpenCode: Bun and Node built-ins only, never an import from packages/.
-// Design and test specifications: CP-ocp-118 (ACF). User guide: docs/acf/launcher.md.
+// User guide, including how a switch works and what each refusal protects: docs/acf/launcher.md.
 
 import fs from "node:fs"
 import path from "node:path"

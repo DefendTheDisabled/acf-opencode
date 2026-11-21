@@ -314,7 +314,7 @@ If the new build does not start, the launcher returns to the one you had, or, if
 stopped and tells you why; to fix forward, prepare a corrected build and run the same command again. The launcher
 stops only a service it identifies as its own home's, through OpenCode's own `service stop`. A window opened with `acf`
 while no switch runs connects as OpenCode's windows do; that it cannot end a service that is slow to start relies on
-the client fix in this release (TODO(release): confirm the tag carries it).
+the client fix in this release, [A busy service is waited for](#a-busy-service-is-waited-for).
 
 A newer build can change the tables in OpenCode's database (a migration), and an older build should not open the
 database afterwards. The launcher switches freely between builds that leave the database as it is, such as releases on
@@ -419,7 +419,7 @@ Start from [acf/config/opencode.example.jsonc](acf/config/opencode.example.jsonc
 brackets, and save it as `opencode.jsonc` in OpenCode's config folder: `acf-update status` prints it, or, after the
 manual first run, `acf debug paths` does. With the manual route you can instead set `OPENCODE_CONFIG` to its path in the
 shell that starts the background service; the launcher clears that variable and uses its own folder. Save it while
-ACF's service is stopped (`acf service stop`), so the service reads it when it starts. One provider and one model
+ACF's service is stopped (`acf-update stop`, or `acf service stop` on the manual route), so the service reads it when it starts. One provider and one model
 profile per agent are enough to begin. The agents' prompts come from the ACF hub: put its prompts folder next to your
 copy of the template, or delete the template's `system` lines to use OpenCode's default prompt. OpenCode logs a warning
 if a referenced prompt file is missing or unreadable; an agent whose `system` resolves to empty uses OpenCode's default

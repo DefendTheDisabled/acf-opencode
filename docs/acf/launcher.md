@@ -90,8 +90,8 @@ Otherwise it leaves ACF stopped, or, where it cannot confirm what runs, holds an
 with code 3.
 
 Windows opened with `acf` while no switch runs connect to the service as OpenCode does. That a window cannot end a
-service that is starting or slow to answer relies on the client fix that ships in the same release (TODO(release):
-name it once the tag is set).
+service that is starting or slow to answer relies on the client fix that ships in the same release,
+[A busy service is waited for](../../README.md#a-busy-service-is-waited-for) (ACF-CHANGES V2-82).
 
 ### Interrupted switches
 
