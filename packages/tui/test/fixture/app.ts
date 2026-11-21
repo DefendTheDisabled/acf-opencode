@@ -7,6 +7,18 @@ import type { Config } from "../../src/config"
 import { tmpdir } from "./fixture"
 import { createEventStream, createFetch, type FetchHandler } from "./tui-client"
 
+const endpoint = (url: string, password: string) => ({
+  url,
+  auth: { type: "basic" as const, username: "opencode", password },
+})
+
+function managed(url: string, passwords: { first: string; next: string }) {
+  return {
+    endpoint: endpoint(url, passwords.first),
+    service: { reconnect: async () => endpoint(url, passwords.next), restart: async () => {} },
+  }
+}
+
 export async function createAppFixture(
   input: {
     width?: number
@@ -19,6 +31,8 @@ export async function createAppFixture(
     setup?: TestRendererSetup
     // Seconds the fixture server keeps an idle connection open (Bun's default, 10 s, when absent; 0 = no limit).
     idleTimeout?: number
+    // ACF: a managed service whose reconnect answers with other credentials, so requests show which client sent them.
+    reconnect?: { first: string; next: string }
   } = {},
 ) {
   const { run } = await import("../../src/app")
@@ -46,7 +60,9 @@ export async function createAppFixture(
   const task = Effect.runPromise(
     run({
       app: { name: "test", version: "test", channel: "test" },
-      server: { endpoint: { url: server.url.toString() } },
+      server: input.reconnect
+        ? managed(server.url.toString(), input.reconnect)
+        : { endpoint: { url: server.url.toString() } },
       config: {
         get: async () => config,
         update: async (mutate) => {
