@@ -260,7 +260,10 @@ enabled.live(
           expect(text(yield* call(a, "interlink", bad))).toContain("This service is not joined to other services")
           // Control: without `service`, the same input is the decoder's error, not the guard's.
           const { service: _service, ...unrouted } = bad
-          expect(text(yield* call(a, "interlink", unrouted))).not.toContain("not joined")
+          const decoded = text(yield* call(a, "interlink", unrouted))
+          expect(decoded).toContain('Invalid arguments for tool "interlink"')
+          expect(decoded).toContain("prompt")
+          expect(decoded).not.toContain("not joined")
           expect(yield* nativeRows).toBe(0)
         }),
       ),
