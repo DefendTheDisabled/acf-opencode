@@ -4,7 +4,22 @@ import { contenderPool, spawnServiceContender } from "../service-contender.js"
 import { defaultEnsureTiming, ensureTiming, type EnsureTiming } from "../service-timing.js"
 import { matchesVersion } from "../service-version.js"
 import { PtyHandoff } from "../pty-handoff.js"
-import { decide, fallback, headers, probeResult, same } from "../service-probe.js"
+import { listeners, running } from "../service-owner.js"
+import {
+  busyError,
+  decide,
+  fallback,
+  headers,
+  isUninterruptibleDiskSleep,
+  lingering,
+  probeResult,
+  same,
+  unconfirmed,
+  unreadableError,
+  unresponsiveOwner,
+  unverifiedError,
+  type LocalService,
+} from "../service-probe.js"
 
 export * from "../service.js"
 export { fallback, headers }
@@ -29,7 +44,7 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
   const timing = ensureTiming(options)
   const deadline = Date.now() + timing.promiseTimeout
   const pool = contenderPool(timing)
-  let timeouts: { readonly info: Info; readonly count: number } | undefined
+  const unresponsive = unresponsiveOwner(timing.unresponsiveTimeout)
   let announced = false
 
   const announce = (reason: "missing" | "version-mismatch", previousVersion?: string) => {
@@ -41,34 +56,58 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
     const [command, ...args] = options.command ?? ["opencode", "serve", "--service"]
     if (command === undefined) throw new Error("Missing service command")
     try {
-      return spawnServiceContender(command, args, await PtyHandoff.environment(options.file ?? fallback(), options.env))
+      return spawnServiceContender(
+        command,
+        args,
+        await PtyHandoff.environment(options.file ?? fallback(), options.env),
+        options.output,
+      )
     } catch (cause) {
       throw new Error("Failed to start server", { cause })
     }
   }
 
   try {
+    let unanswered = false
+    let unreadable = false
+    let busy: Info | undefined
+    let unverified: { readonly info: Info; readonly detail: string } | undefined
     while (true) {
-      if (Date.now() >= deadline)
-        throw pool.failure() ?? new Error("Timed out waiting for the background service to start")
+      // An owner still within its unresponsive budget holds the deadline open, so a long budget is not cut short.
+      // ACF: an owner that holds the address explains the wait better than a competitor that could not bind it.
+      if (Date.now() >= deadline && !unresponsive.waiting())
+        throw busy !== undefined
+          ? busyError(busy, timing)
+          : unverified !== undefined
+            ? unverifiedError(unverified.info, unverified.detail)
+            : unreadable
+              ? unreadableError(options.file ?? fallback())
+              : (pool.failure() ??
+                new Error(
+                  unanswered
+                    ? "Timed out waiting for the background service to respond"
+                    : "Timed out waiting for the background service to start",
+                ))
+      const probedAt = Date.now()
       const registration = await registered(options.file, timing.requestTimeout)
-      if (registration.timedOut && registration.info !== undefined) {
-        timeouts = {
-          info: registration.info,
-          count: timeouts !== undefined && same(timeouts.info, registration.info) ? timeouts.count + 1 : 1,
-        }
-        if (timeouts.count >= 3) {
-          announce("missing")
-          console.warn("Background service is unresponsive; recovery cannot preserve persistent terminals")
-          await PtyHandoff.clear(options.file ?? fallback())
-          await terminate(registration.info, options, timing)
-          pool.evict(registration.info.pid)
-          pool.recruitNow()
-          timeouts = undefined
-        }
-      } else timeouts = undefined
+      const info = registration.info
+      unreadable = registration.unreadable
+      // A server this call started can block its event loop while it boots, opening a large database on a slow disk.
+      // The startup deadline bounds it rather than the unresponsive budget, so that boot is never killed and repeated.
+      const owner = registration.timedOut && info !== undefined && !pool.spawned(info.pid) ? info : undefined
+      unanswered = owner !== undefined
+      const diskSleep = owner !== undefined && (await isUninterruptibleDiskSleep(owner.pid))
+      const expired = unresponsive.observe(owner, probedAt, Date.now(), diskSleep)
+      // ACF: silence does not identify a hung service. A timed-out probe can be a long synchronous step, a slow boot or
+      // a cold disk, and every window and agent shares the service, so a client that only noticed the silence never
+      // signals it, clears its terminal handoff or starts a competitor. Once the budget passes this call reports the
+      // service busy and names the deliberate, identity-checked restart instead.
+      if (expired !== undefined && busy === undefined)
+        console.warn(`Background service (PID ${expired.pid}) is not answering; leaving it running`)
+      busy = expired
 
       if (registration.service !== undefined) {
+        unverified = undefined
         pool.serviceAnswered()
         const service = registration.service
         const decision = decide(service, options)
@@ -81,16 +120,34 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
           announce("version-mismatch", service.version)
           if (service.state !== "ready")
             console.warn("Background service is not ready; replacement cannot preserve persistent terminals")
-          await stop({ file: options.file, pty: decision.pty }).catch(() => undefined)
-          pool.evict(service.info.pid)
+          // ACF: the generation that was probed is the one replaced, and only while it still warrants replacement; if
+          // the registration or its answer changed meanwhile, look again.
+          const still = (next: LocalService) => {
+            const again = decide(next, options)
+            return again._tag === "replace" && again.pty === decision.pty
+          }
+          if (await terminate(service.info, options, timing, { pty: decision.pty, automatic: true, still }))
+            pool.evict(service.info.pid)
         }
-      } else {
+      } else if (registration.unreadable) {
+        // ACF: a registration that exists but cannot be read is not absence; wait for it to become readable.
+        unverified = undefined
+        pool.reap()
+      } else if (info === undefined || registration.refused) {
+        // Nothing is registered, or nothing listens at the registered address: the address is free for a new service.
+        unverified = undefined
         const failed = pool.reap()
         if (failed !== undefined) throw failed
-        if (pool.shouldRecruit(registration.info !== undefined)) {
+        if (pool.shouldRecruit(info !== undefined)) {
           announce("missing")
           pool.add(await spawnContender())
         }
+      } else {
+        // ACF: a process holds the registered address. It timed out, or it answered without confirming it is the
+        // registered service. Neither frees the address, so a contender could not bind it and would only add load; and
+        // an attempt that already failed to bind does not describe this owner. Wait instead.
+        pool.reap()
+        unverified = registration.detail === undefined ? undefined : { info, detail: registration.detail }
       }
       await delay(timing.pollInterval)
     }
@@ -101,30 +158,64 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
 
 /** Stop the registered local service. */
 export async function stop(options: StopOptions = {}) {
-  const info = await read(options.file)
-  // Terminal handoff is best-effort; it must never keep the old service running.
-  await (
-    options.pty === "handoff" && info !== undefined
-      ? PtyHandoff.prepare(options.file ?? fallback(), info, defaultEnsureTiming.requestTimeout)
-      : PtyHandoff.clear(options.file ?? fallback())
-  ).catch((cause: unknown) => console.warn("Failed to prepare persistent terminals for replacement", cause))
-  if (info !== undefined) await terminate(info, options, ensureTiming(options))
+  const info = await record(options.file)
+  if (info === "unreadable") throw unreadableError(options.file ?? fallback())
+  if (info === undefined)
+    return PtyHandoff.clear(options.file ?? fallback()).catch((cause: unknown) =>
+      console.warn("Failed to prepare persistent terminals for replacement", cause),
+    )
+  await terminate(info, options, ensureTiming(options), { pty: options.pty ?? "clear", automatic: false })
+}
+
+// ACF: only a missing file is absence. A file that exists but cannot be read, or is not a registration, is
+// "unreadable": its owner may still run, so callers that would start or stop a service do neither (the owner's own
+// check shuts it down if its registration stays unreadable; the file stays for the operator). Lookups that only
+// compare a registration use `read`.
+async function record(file?: string): Promise<Info | "unreadable" | undefined> {
+  const text = await readFile(file ?? fallback(), "utf8").catch((error: unknown) =>
+    error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")
+      ? undefined
+      : null,
+  )
+  if (text === undefined) return undefined
+  if (text === null) return "unreadable"
+  return registration(text) ?? "unreadable"
 }
 
 async function read(file?: string) {
-  const text = await readFile(file ?? fallback(), "utf8").catch(() => undefined)
-  if (text === undefined) return undefined
-  try {
-    return JSON.parse(text) as Info
-  } catch {
+  const found = await record(file)
+  return found === "unreadable" ? undefined : found
+}
+
+// The same shape the Effect client's schema accepts.
+function registration(text: string) {
+  const value: unknown = (() => {
+    try {
+      return JSON.parse(text)
+    } catch {
+      return undefined
+    }
+  })()
+  if (typeof value !== "object" || value === null) return undefined
+  const fields = value as Record<string, unknown>
+  if (typeof fields.url !== "string" || !Number.isInteger(fields.pid) || (fields.pid as number) <= 0) return undefined
+  if ([fields.id, fields.version, fields.password].some((field) => field !== undefined && typeof field !== "string"))
     return undefined
-  }
+  return value as Info
 }
 
 async function registered(file?: string, timeout?: number) {
-  const info = await read(file)
-  if (info === undefined) return { info: undefined, service: undefined, timedOut: false }
-  return { info, ...(await probeResult(info, timeout)) }
+  const found = await record(file)
+  if (found === undefined || found === "unreadable")
+    return {
+      info: undefined,
+      service: undefined,
+      timedOut: false,
+      refused: false,
+      detail: undefined,
+      unreadable: found === "unreadable",
+    }
+  return { info: found, unreadable: false, ...(await probeResult(found, timeout)) }
 }
 
 function signal(pid: number, name: NodeJS.Signals) {
@@ -133,33 +224,72 @@ function signal(pid: number, name: NodeJS.Signals) {
   } catch {}
 }
 
-function stopped(pid: number) {
-  try {
-    process.kill(pid, 0)
-    return false
-  } catch {
-    return true
-  }
-}
-
 async function waitUntilStopped(pid: number, timing: EnsureTiming) {
   for (let attempt = 0; attempt <= timing.stopPollAttempts; attempt++) {
-    if (stopped(pid)) return true
+    if (!running(pid)) return true
     if (attempt < timing.stopPollAttempts) await delay(timing.stopPollInterval)
   }
   return false
 }
 
-async function terminate(info: Info, options: { readonly file?: string }, timing: EnsureTiming) {
+/**
+ * Stop the service `info` names, if the registration still names it. Returns whether it was stopped.
+ *
+ * ACF: nothing is changed, terminals included, until the operating system shows the registered PID listening on the
+ * registered address. Nothing listening means the registration is stale: it stays for the next service to replace,
+ * since deleting a registration a new service has just written would make that service shut down. A port owned
+ * only by other PIDs, or an owner the lookup cannot confirm, is refused, naming what to do. An automatic replacement
+ * must still be warranted by the owner's answer after the terminal step (`still`), and after that last wait the
+ * registration must still be the one checked; otherwise nothing is signalled. A process that outlives SIGTERM is force-stopped only
+ * while it still listens there.
+ */
+async function terminate(
+  info: Info,
+  options: { readonly file?: string },
+  timing: EnsureTiming,
+  how: {
+    readonly pty: "handoff" | "clear"
+    readonly automatic: boolean
+    readonly still?: (service: LocalService) => boolean
+  },
+) {
+  const file = options.file ?? fallback()
   const current = await read(options.file)
-  if (current === undefined || !same(current, info)) return
+  if (current === undefined || !same(current, info)) return false
+  const owners = await listeners(info.url)
+  if (owners !== null && owners.length === 0) return false
+  if (owners !== null && !owners.includes(info.pid))
+    throw new Error(
+      `Port of ${info.url} belongs to PID ${owners.join(", ")}, not the registered service PID ${info.pid}; nothing was stopped`,
+    )
+  if (owners === null) throw unconfirmed(info, how.automatic)
+  // Terminal handoff is best-effort; it must never keep the old service running.
+  await (
+    how.pty === "handoff" ? PtyHandoff.prepare(file, info, defaultEnsureTiming.requestTimeout) : PtyHandoff.clear(file)
+  ).catch((cause: unknown) => console.warn("Failed to prepare persistent terminals for replacement", cause))
+  if (how.still !== undefined) {
+    const answer = (await probeResult(info, timing.requestTimeout)).service
+    if (answer === undefined || !how.still(answer)) return false
+  }
+  // After every wait above, as near the signal as this can be, the registration must still be the one checked.
+  const latest = await read(options.file)
+  if (latest === undefined || !same(latest, info)) return false
   signal(info.pid, "SIGTERM")
   // The registration can disappear or change hands before this process exits. Only the PID we
   // signalled can tell us whether it has stopped, so escalate based on that process.
   if (!(await waitUntilStopped(info.pid, timing))) {
+    const holders = await listeners(info.url)
+    if (holders === null || !holders.includes(info.pid)) throw lingering(info)
     signal(info.pid, "SIGKILL")
     if (!(await waitUntilStopped(info.pid, timing))) throw new Error(`Server process ${info.pid} is still running`)
   }
+  // On Windows a signal ends the process without letting it remove its own registration.
+  await forget(info, options)
+  return true
+}
+
+/** Remove the registration, unless another service has registered since. */
+async function forget(info: Info, options: { readonly file?: string }) {
   const latest = await read(options.file)
   if (latest === undefined || !same(latest, info)) return
   await rm(options.file ?? fallback(), { force: true })

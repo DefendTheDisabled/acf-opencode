@@ -11,29 +11,37 @@ import { DialogFooter, DialogHeader, DialogLayout, type DialogFooterAction } fro
  */
 export function createGoal(context: Plugin.Context, sessionID: Accessor<string | undefined>) {
   const [goal, setGoal] = createSignal<Goal.State>()
-  const rpc = context.client.rpc(Goal.Definition)
+  // ACF: an RPC handle, and the event subscription made through it, stay with the client they were made from. A
+  // managed reconnect can give the window a new client for a service that moved, so when the connection returns with a
+  // different client, both are made again from the window's current one.
+  const [handle, setHandle] = createSignal(connect(context))
   // A change that arrives while a fetch is in flight is newer than its reply, so each change or fetch takes a turn.
   const turn = { value: 0 }
   const load = (id: string) => {
     const current = ++turn.value
     const directory = context.data.session.get(id)?.location.directory
     // A server without the goal plugin answers with an error, and the Session shows no goal.
-    void rpc.get({ sessionID: id }, directory ? { location: { directory } } : undefined).then(
-      (next) => {
-        if (current === turn.value && sessionID() === id) setGoal(next ?? undefined)
-      },
-      () => undefined,
-    )
+    void handle()
+      .rpc.get({ sessionID: id }, directory ? { location: { directory } } : undefined)
+      .then(
+        (next) => {
+          if (current === turn.value && sessionID() === id) setGoal(next ?? undefined)
+        },
+        () => undefined,
+      )
   }
-  onCleanup(
-    rpc.events.on("changed", (event) => {
-      if (event.data.sessionID !== sessionID()) return
-      turn.value++
-      setGoal(event.data.goal ?? undefined)
-    }),
+  createEffect(() =>
+    onCleanup(
+      handle().rpc.events.on("changed", (event) => {
+        if (event.data.sessionID !== sessionID()) return
+        turn.value++
+        setGoal(event.data.goal ?? undefined)
+      }),
+    ),
   )
   onCleanup(
     context.data.on("server.connected", () => {
+      if (handle().client !== context.client) setHandle(connect(context))
       const id = sessionID()
       if (id) load(id)
     }),
@@ -45,6 +53,11 @@ export function createGoal(context: Plugin.Context, sessionID: Accessor<string |
     }),
   )
   return goal
+}
+
+function connect(context: Plugin.Context) {
+  const client = context.client
+  return { client, rpc: client.rpc(Goal.Definition) }
 }
 
 function goalColor(theme: Plugin.Context["theme"], goal: Goal.State) {

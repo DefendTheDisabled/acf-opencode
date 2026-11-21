@@ -23,6 +23,7 @@ import { Config } from "./config.js"
 import { ToolOutput } from "./tool-output.js"
 import { ShellResult } from "./shell/result.js"
 import { WorkDir } from "./work-dir.js"
+import { ServiceFile } from "./service-file.js"
 
 export class NotFoundError extends Schema.TaggedError<NotFoundError>()("Shell.NotFoundError", {
   id: Shell.ID,
@@ -141,6 +142,7 @@ const layer = () =>
       const hooks = yield* PluginHooks.Service
       const environments = yield* SessionEnvironment.Service
       const config = yield* Config.Service
+      const serviceFile = yield* ServiceFile.Metadata
       const context = yield* Effect.context()
       const runFork = Effect.runForkWith(context)
       const commands = new Map<Shell.ID, Active>()
@@ -306,6 +308,9 @@ const layer = () =>
           ...(input.source === undefined ? {} : { source: input.source }),
         }
         yield* hooks.trigger("shell", "create.before", invocation)
+        // ACF: CP-int-015. Every shell the service starts (agent tool, session ! and the HTTP route) gets only the
+        // running service's own registration path, set after the plugin hooks so none can substitute another.
+        ServiceFile.apply(invocation.env, serviceFile.file)
         if (before) yield* before(invocation)
 
         const id = Shell.ID.ascending()
@@ -492,6 +497,8 @@ export const node = makeLocationNode({
     PluginHooks.node,
     SessionEnvironment.node,
     Config.node,
+    // ACF: CP-int-015. The registration path every shell receives.
+    ServiceFile.node,
     cleanupNode,
   ],
 })

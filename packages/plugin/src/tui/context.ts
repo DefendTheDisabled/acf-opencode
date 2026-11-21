@@ -24,7 +24,7 @@ import type {
   VcsInfo,
 } from "@opencode/client"
 import type { ResolvedTheme } from "@opencode/theme/tui"
-import type { CliRenderer, KeyEvent, MarkdownCodeBlockRenderer, Renderable } from "@opentui/core"
+import type { CliRenderer, KeyEvent, MarkdownCodeBlockRenderer, Renderable, RGBA } from "@opentui/core"
 import type { JSX } from "@opentui/solid"
 import type { Store } from "solid-js/store"
 
@@ -66,6 +66,20 @@ export interface Data {
     handler: (event: OpenCodeEventMap[Type]) => void,
   ) => () => void
   readonly listen: (handler: (event: { details: OpenCodeEvent }) => void) => () => void
+  // ACF: CP-int-017
+  /** Experimental: may change or be removed without a deprecated alias. */
+  readonly experimental: {
+    readonly eventStream: {
+      /**
+       * This TUI's own event-stream subscription ID: the one in its latest verified `server.connected` frame, or
+       * undefined while the stream is not connected. Reactive when read in a Solid computation. Each connection gets a
+       * new random ID, cleared when that connection ends, so read it before and after a server-info read and use the
+       * pair only when both reads return the same ID. Advisory, like server info's `experimental.eventStreamIDs`: it is
+       * not a credential, names no session, and no endpoint accepts it.
+       */
+      id(): string | undefined
+    }
+  }
   readonly session: {
     list(): SessionInfo[]
     get(sessionID: string): SessionInfo | undefined
@@ -539,6 +553,16 @@ export interface UI {
     /** Closes a session tab, or the active session tab when omitted; false when none matched (including on plugin tabs). */
     close(sessionID?: string): boolean
   }
+  // ACF: CP-int-014b
+  readonly agent: {
+    /**
+     * The host's resolved agent colour, reactive to its theme and experiments. Omit `agents` (or pass `undefined`) for
+     * the current location, or pass a raw server list already held for another location. The host filters hidden agents,
+     * preserves server order and uses its deduplicated palette, including its unknown-ID fallback. A caller without
+     * another location's list should leave that location uncoloured. No fetch or cache mutation is performed.
+     */
+    color(id: string, agents?: readonly AgentInfo[]): RGBA
+  }
   readonly model: {
     /** The prompt's selected model; variant is undefined for the model default. Reactive when read in a Solid computation. */
     current(): { readonly providerID: string; readonly modelID: string; readonly variant?: string } | undefined
@@ -580,6 +604,11 @@ export interface Context {
   readonly location: LocationRef | undefined
   readonly app: App
   readonly renderer: CliRenderer
+  /**
+   * The window's current client. Read it when you make a call: after a reconnect to a service that moved, it is a
+   * new client with the new address and credentials. A client kept in a variable, a handle made from it (such as
+   * `client.rpc(...)`) and a call already in flight stay with the service they were made for.
+   */
   readonly client: OpenCodeClient
   readonly data: Data
   readonly session: SessionSteps

@@ -11,6 +11,7 @@ import { hasPersistentPtyConnectTicketURL } from "@opencode/protocol/groups/pers
 import { hasMcpClientTicketURL } from "@opencode/protocol/groups/mcp"
 import { isPairingConnectURL } from "@opencode/protocol/groups/server"
 import { Global } from "@opencode/util/global"
+import { EventLoop } from "@opencode/util/observability/event-loop"
 import { Cause, Context, Effect, Exit, Latch, Layer, Option, Ref, Scope } from "effect"
 import { HttpMiddleware, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { NetAddress } from "effect/net"
@@ -88,6 +89,8 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     )
 
   const parentScope = yield* Scope.Scope
+  // ACF: the managed service is the one process every window and session shares; its thread is sampled for delays.
+  if (lifecycle) yield* Effect.forkIn(EventLoop.monitor(), parentScope)
   const applicationScope = yield* Scope.fork(parentScope)
   yield* Effect.addFinalizer(() =>
     status.beginStopping.pipe(
@@ -209,9 +212,21 @@ function dispatch(
       !(yield* authorizedRequest(request, auth))
     )
       return unauthorizedResponse(request)
-    if (ready) return yield* app.value
+    if (ready) return yield* EventLoop.track(requestLabel(request.method, url.pathname), app.value)
     return unavailable(state)
   })
+}
+
+// ACF: a request's kind for EventLoop labels: its first two path segments, the API group (`/api/session`). Later
+// segments can be identifiers or user-chosen names, such as an MCP server's, so they are left out; a first or second
+// segment that is not a short lower-case word becomes :id.
+function requestLabel(method: string, pathname: string) {
+  const parts = pathname
+    .split("/")
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => (/^[a-z][a-z-]{0,23}$/.test(part) ? part : ":id"))
+  return `http ${method} /${parts.join("/")}`
 }
 
 const infoResponse = Effect.fnUntraced(function* (

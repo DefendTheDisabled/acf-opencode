@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/schema/plugin"
 import { Node } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { EventLoop } from "@opencode/util/observability/event-loop"
 import type { PersistentPty } from "./persistent-pty.js"
 import { Cause, Context, Effect, Exit, Latch, Layer, Logger, Queue, References, Scope, Semaphore } from "effect"
 import { Bus } from "./bus.js"
@@ -136,18 +137,22 @@ const layer = Layer.effect(
           release: holdUnsafe(),
         })
       })
-      const exit = yield* Effect.suspend(() =>
-        plugin.effect(
-          PluginHost.activation(
-            host,
-            {
-              pluginID: plugin.id,
-              contextSource: ContextInventory.source(plugin.source),
-              builtin: plugin.source?.type === "builtin",
-              kv,
-              integration,
-            },
-            activation.scope,
+      // ACF: names the plugin's setup as running work when the service thread is held (EventLoop).
+      const exit = yield* EventLoop.track(
+        `plugin setup ${plugin.id}`,
+        Effect.suspend(() =>
+          plugin.effect(
+            PluginHost.activation(
+              host,
+              {
+                pluginID: plugin.id,
+                contextSource: ContextInventory.source(plugin.source),
+                builtin: plugin.source?.type === "builtin",
+                kv,
+                integration,
+              },
+              activation.scope,
+            ),
           ),
         ),
       ).pipe(

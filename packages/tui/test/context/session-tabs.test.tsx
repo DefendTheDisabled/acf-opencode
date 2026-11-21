@@ -1292,3 +1292,44 @@ test("closing the shown plugin tab hands the selection straight to its next neig
     await setup.destroy()
   }
 })
+
+// ACF: the user's own close of the last tab still saves an empty layout; the guard only refuses to write over a
+// layout file it cannot read.
+test("closing the last tab saves an empty layout and keeps the closed layout aside", async () => {
+  const setup = await renderSessionTabs("first", { persisted: ["first"] })
+  try {
+    await wait(() => setup.tabs.tabs().length === 1)
+    setup.tabs.close("first")
+    await wait(() => setup.tabs.tabs().length === 0)
+    await setup.flush()
+    const saved = await Bun.file(path.join(setup.state, "test", "tui", "tabs.json")).json()
+    expect(saved.cwd[directory].tabs).toEqual([])
+    const kept = await Bun.file(path.join(setup.state, "test", "tui", "tabs.last-good.json")).json()
+    expect(kept.cwd[directory].tabs.map((tab: { sessionID: string }) => tab.sessionID)).toEqual(["first"])
+  } finally {
+    await setup.destroy()
+  }
+})
+
+test.each([
+  [
+    "that cannot be parsed",
+    '{"global": {"tabs": [], "unread": {}}, "cwd": {"/elsewhere": {"tabs": [{"sessionID": "ses_a"',
+  ],
+  ["with folder scopes in a list", '{"global": {"tabs": [], "unread": {}}, "cwd": [{"tabs": []}]}'],
+  ["with an empty tab entry", '{"global": {"tabs": [null], "unread": {}}, "cwd": {}}'],
+  ["with a tab naming no session", '{"global": {"tabs": [{"title": "x"}], "unread": {}}, "cwd": {}}'],
+])("a saved layout %s is not written over when a tab opens", async (_, bytes) => {
+  await using temporary = await tmpdir()
+  const file = path.join(temporary.path, "test", "tui", "tabs.json")
+  mkdirSync(path.dirname(file), { recursive: true })
+  await Bun.write(file, bytes)
+  const setup = await renderSessionTabs("first", { state: temporary.path })
+  try {
+    await wait(() => setup.tabs.tabs().some((tab) => tab.sessionID === "first"))
+    await setup.flush().catch(() => undefined)
+    expect(await Bun.file(file).text()).toBe(bytes)
+  } finally {
+    await setup.destroy().catch(() => undefined)
+  }
+})

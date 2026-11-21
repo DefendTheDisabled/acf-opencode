@@ -19589,6 +19589,11 @@
           "content_filter_fallback": {
             "$ref": "#/components/schemas/Config.ContentFilterFallback"
           },
+          "mcp_boot_wait_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
           "cache_hold": {},
           "experimental": {
             "type": "object",
@@ -25256,6 +25261,10 @@
         "required": ["_tag", "scheduleID", "message"],
         "additionalProperties": false
       },
+      "ServerEvent.SubscriptionID": {
+        "type": "string",
+        "pattern": "^evs_[0-9a-f]{32}$"
+      },
       "ServerInfo": {
         "type": "object",
         "properties": {
@@ -25302,6 +25311,46 @@
                     "anyOf": [
                       {
                         "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "experimental": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "eventStreamClients": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991,
+                        "description": "Experimental: may change without compatibility guarantees. Advisory and instantaneous: the number of /api/event subscriptions this server holds when it answers, filtered by type or not, from any client (windows, web and SDK clients, collectors and viewers); in-process plugins are not counted. A stream stays counted until its subscription ends: a disconnected client stays counted until the server observes the close or a failed write, and a stream that overflowed stays counted until its output has drained. The server's heartbeat every 15 seconds surfaces many dead connections, but it is not a liveness deadline. Read it again right before acting on it."
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "eventStreamIDs": {
+                    "anyOf": [
+                      {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/ServerEvent.SubscriptionID"
+                        },
+                        "description": "Experimental: may change without compatibility guarantees. The subscription IDs of those same streams, from the same snapshot; each stream's first server.connected frame carries its own. A client whose latest own ID is the only one listed knows that no other counted stream was held at that instant. No endpoint accepts these IDs."
                       },
                       {
                         "type": "null"

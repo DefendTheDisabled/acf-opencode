@@ -1,7 +1,9 @@
 import { expect } from "bun:test"
+import { createMcpHandler, Server } from "@modelcontextprotocol/server"
 import {
   AIError,
   LLMClient,
+  type LLMClientService,
   LLMEvent,
   LLMResponse,
   LanguageModel,
@@ -14,7 +16,14 @@ import {
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { TestLLM } from "@opencode/ai/testing"
 import type { StreamOptions } from "@opencode/ai/route"
+import { Document, Info } from "@opencode/schema/config"
+import { ConfigMCP } from "@opencode/schema/config/mcp"
+import { McpEvent } from "@opencode/schema/mcp-event"
+import { Money } from "@opencode/schema/money"
+import { TokenUsage } from "@opencode/schema/token-usage"
 import { Agent } from "@opencode/core/agent"
+import { Config } from "@opencode/core/config"
+import { ConfigMcpPlugin } from "@opencode/core/config/plugin/mcp"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { llmClient } from "@opencode/core/effect/app-node-platform"
@@ -27,6 +36,7 @@ import { Instructions } from "@opencode/core/instructions/index"
 import { InstructionBuiltIns } from "@opencode/core/instructions/builtins"
 import { Location } from "@opencode/core/location"
 import { McpInstructions } from "@opencode/core/mcp/instructions"
+import { Mcp } from "@opencode/core/mcp/index"
 import { ID } from "@opencode/core/model"
 import { Project } from "@opencode/core/project"
 import { Provider } from "@opencode/core/provider"
@@ -55,7 +65,7 @@ import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Tool } from "@opencode/core/tool"
 import { Permission } from "@opencode/core/permission"
 import { asc, eq } from "drizzle-orm"
-import { Effect, Fiber, Layer, Schema, Stream } from "effect"
+import { Clock, Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { testEffect } from "./lib/effect"
 
@@ -144,7 +154,7 @@ const tools = Layer.mock(Tool.Service, {
   transform: () => Effect.die(new Error("unused")),
 })
 
-const it = testEffect(
+const generateLayer = (config?: Document) =>
   AppNodeBuilder.build(
     LayerNode.group([
       Database.node,
@@ -154,6 +164,8 @@ const it = testEffect(
       SessionStore.node,
       Agent.node,
       Tool.node,
+      Mcp.node,
+      Config.node,
       InstructionBuiltIns.node,
       SessionContext.node,
       PluginHooks.node,
@@ -169,11 +181,12 @@ const it = testEffect(
       ReferenceInstructions.node.replace(references),
       McpInstructions.node.replace(mcp),
       PluginSupervisor.node.replace(Layer.empty),
-      Tool.node.replace(tools),
+      ...(config ? [Config.node.replace(Config.testLayer([config]))] : [Tool.node.replace(tools)]),
       Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
     ],
-  ),
-)
+  )
+
+const it = testEffect(generateLayer())
 
 const durableState = (db: Database.Interface["db"], sessionID: SessionSchema.ID) =>
   Effect.all({
@@ -506,4 +519,257 @@ it.effect(
       expect(yield* durableState(db, sessionID)).toEqual(before)
     }),
   { timeout: 15_000 },
+)
+
+// Run the real config registration, MCP transport, tool registry and session selection. Only
+// the provider is synthetic: the existing generate client exposes the actual prepared request.
+const boot = (input: { cap?: number; state?: "disabled" | "failed" | "empty"; prior?: "used" | "no-usage" } = {}) =>
+  Effect.gen(function* () {
+    const attempts = yield* Effect.forEach([0, 1], () =>
+      Effect.all({ started: Deferred.make<void>(), release: Deferred.make<void>() }),
+    )
+    let attemptIndex = 0
+    const handler = createMcpHandler(
+      () => {
+        const protocol = new Server({ name: "fixture", version: "1" }, { capabilities: { tools: {} } })
+        protocol.setRequestHandler("tools/list", async () => ({
+          tools: [{ name: "echo", inputSchema: { type: "object" } }],
+        }))
+        return protocol
+      },
+      { legacy: "reject" },
+    )
+    const http = yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          fetch: async (request) => {
+            if (request.method === "POST") {
+              const attempt = attempts[attemptIndex]
+              await Effect.runPromise(
+                Deferred.succeed(attempt.started, undefined).pipe(Effect.andThen(Deferred.await(attempt.release))),
+              )
+              if (input.state === "failed") return new Response(null, { status: 403 })
+            }
+            return handler.fetch(request)
+          },
+        }),
+      ),
+      (http) =>
+        Effect.promise(async () => {
+          await handler.close()
+          await http.stop(true)
+        }),
+    )
+    const document = new Document({
+      type: "document",
+      info: new Info({
+        ...(input.cap === undefined ? {} : { mcp_boot_wait_ms: input.cap }),
+        mcp: new ConfigMCP.Info({
+          servers:
+            input.state === "empty"
+              ? {}
+              : {
+                  fixture: new ConfigMCP.Remote({
+                    type: "remote",
+                    url: http.url.toString(),
+                    protocol: "2026-07-28",
+                    oauth: false,
+                    codemode: false,
+                    disabled: input.state === "disabled",
+                    timeout: { startup: 30_000 },
+                  }),
+                },
+        }),
+      }),
+    })
+    return {
+      holdReconnect: () => (attemptIndex = 1),
+      attempts,
+      // Release held requests on any assertion exit, before closing MCP's layer.
+      run: <A, E>(
+        body: (fixture: {
+          mcp: Mcp.Interface
+          generate: Effect.Effect<string, SessionGenerate.Error, Database.Service | LLMClientService>
+          connected: Effect.Effect<void>
+          started: number
+        }) => Effect.Effect<A, E, Database.Service | LLMClientService>,
+      ) =>
+        Effect.gen(function* () {
+          requests.length = 0
+          instruction = "Initial context"
+          const { bus, session, instances } = yield* setup
+          if (input.prior !== undefined) {
+            const assistantMessageID = SessionMessage.ID.create()
+            yield* bus.publish(SessionEvent.Step.Started, {
+              sessionID,
+              assistantMessageID,
+              agent: Agent.ID.make("build"),
+              model: { id: ID.make("generate-model"), providerID: Provider.ID.make("test") },
+              started: 0,
+            })
+            if (input.prior === "used") {
+              yield* bus.publish(SessionEvent.Step.Ended, {
+                sessionID,
+                assistantMessageID,
+                finish: "stop",
+                cost: Money.USD.make(0),
+                tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 100, write: 0 } },
+              })
+            } else {
+              yield* bus.publish(SessionEvent.Step.Failed, {
+                sessionID,
+                assistantMessageID,
+                error: { type: "aborted", message: "Stopped before usage" },
+              })
+            }
+          }
+          const store = yield* SessionStore.Service
+          const row = yield* store.get(sessionID)
+          expect(row && TokenUsage.total(row.tokens)).toBe(input.prior === "used" ? 100 : 0)
+          const mcp = yield* Mcp.Service
+          const ready = yield* Deferred.make<void>()
+          yield* Effect.acquireRelease(
+            bus.listen((event) =>
+              Effect.gen(function* () {
+                if (event.type === McpEvent.StatusChanged.type && (yield* mcp.tools()).length > 0)
+                  yield* Deferred.succeed(ready, undefined)
+              }),
+            ),
+            (unsubscribe) => unsubscribe,
+          )
+          const started = yield* Clock.currentTimeMillis
+          yield* ConfigMcpPlugin.register(bus.subscribe())
+          return yield* body({
+            mcp,
+            started,
+            connected: Deferred.await(ready),
+            generate: SessionGenerate.generate({ session, prompt: "Fixture prompt" }).pipe(
+              Effect.provideService(Instance.Service, instances),
+            ),
+          })
+        }).pipe(
+          Effect.ensuring(Effect.forEach(attempts, (attempt) => Deferred.succeed(attempt.release, undefined))),
+          Effect.provide(generateLayer(document)),
+        ),
+    }
+  })
+
+const hasEcho = (index: number) => requests[index]?.tools?.some((tool) => tool.name === "fixture_echo") === true
+const forkRequest = { startImmediately: true } as const
+const bootIt = testEffect(Layer.empty)
+
+bootIt.effect("MCP boot wait sends the slow server's tools on a resumed session's first request", () =>
+  Effect.gen(function* () {
+    const fixture = yield* boot({ prior: "used" })
+    yield* fixture.run(({ generate }) =>
+      Effect.gen(function* () {
+        yield* Deferred.await(fixture.attempts[0].started)
+        const result = yield* generate.pipe(Effect.forkChild(forkRequest))
+        yield* TestClock.adjust(5000)
+        yield* Deferred.succeed(fixture.attempts[0].release, undefined)
+        yield* Fiber.join(result)
+        expect(hasEcho(0)).toBe(true)
+      }),
+    )
+  }),
+)
+
+for (const prior of [undefined, "no-usage"] as const) {
+  bootIt.effect(`MCP boot wait leaves upstream grace for ${prior ? "a reply without usage" : "a fresh session"}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* boot({ prior })
+      yield* fixture.run(({ generate }) =>
+        Effect.gen(function* () {
+          yield* Deferred.await(fixture.attempts[0].started)
+          const result = yield* generate.pipe(Effect.forkChild(forkRequest))
+          yield* TestClock.adjust(1999)
+          expect(result.pollUnsafe()).toBeUndefined()
+          yield* TestClock.adjust(1)
+          yield* Fiber.join(result)
+          expect(hasEcho(0)).toBe(false)
+        }),
+      )
+    }),
+  )
+}
+
+for (const [cap, deadline] of [
+  [undefined, 15_000],
+  [6500, 6500],
+  [1000, 2000],
+] as const) {
+  bootIt.effect(`MCP boot wait ends at ${deadline} ms from boot with cap ${cap ?? "unset"}`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* boot({ cap, prior: "used" })
+      yield* fixture.run(({ connected, generate }) =>
+        Effect.gen(function* () {
+          yield* Deferred.await(fixture.attempts[0].started)
+          // Enter partway through startup, not at the start of a new grace window.
+          yield* TestClock.adjust(1000)
+          const result = yield* generate.pipe(Effect.forkChild(forkRequest))
+          yield* TestClock.adjust(deadline - 1001)
+          expect(result.pollUnsafe()).toBeUndefined()
+          yield* TestClock.adjust(1)
+          yield* Fiber.join(result)
+          expect(hasEcho(0)).toBe(false)
+
+          yield* Deferred.succeed(fixture.attempts[0].release, undefined)
+          yield* connected
+          yield* generate
+          expect(hasEcho(1)).toBe(true)
+        }),
+      )
+    }),
+  )
+}
+
+for (const state of ["failed", "disabled", "empty"] as const) {
+  bootIt.effect(`MCP boot wait does not hold a request for ${state} MCP`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* boot({ state, prior: "used" })
+      yield* fixture.run(({ mcp, generate, started }) =>
+        Effect.gen(function* () {
+          if (state === "failed") yield* Deferred.await(fixture.attempts[0].started)
+          const request = yield* generate.pipe(Effect.forkChild(forkRequest))
+          yield* Deferred.succeed(fixture.attempts[0].release, undefined)
+          yield* Fiber.join(request)
+          expect(yield* Clock.currentTimeMillis).toBe(started)
+          expect(hasEcho(0)).toBe(false)
+          expect((yield* mcp.servers()).map((server) => server.status.status)).toEqual(state === "empty" ? [] : [state])
+          if (state !== "failed") expect(yield* Deferred.isDone(fixture.attempts[0].started)).toBe(false)
+        }),
+      )
+    }),
+  )
+}
+
+bootIt.effect("MCP boot wait leaves a reconnect at 2 s even within the initial boot cap", () =>
+  Effect.gen(function* () {
+    const fixture = yield* boot({ prior: "used" })
+    yield* fixture.run(({ mcp, generate, connected, started }) =>
+      Effect.gen(function* () {
+        yield* Deferred.await(fixture.attempts[0].started)
+        yield* Deferred.succeed(fixture.attempts[0].release, undefined)
+        yield* connected
+        yield* generate
+        expect(hasEcho(0)).toBe(true)
+        expect(yield* Clock.currentTimeMillis).toBe(started)
+
+        yield* mcp.disconnect("fixture")
+        fixture.holdReconnect()
+        const reconnect = yield* mcp.connect("fixture").pipe(Effect.forkChild(forkRequest))
+        yield* Deferred.await(fixture.attempts[1].started)
+        const result = yield* generate.pipe(Effect.forkChild(forkRequest))
+        yield* TestClock.adjust(1999)
+        expect(result.pollUnsafe()).toBeUndefined()
+        yield* TestClock.adjust(1)
+        yield* Fiber.join(result)
+        expect(hasEcho(1)).toBe(false)
+        yield* Deferred.succeed(fixture.attempts[1].release, undefined)
+        yield* Fiber.join(reconnect)
+      }),
+    )
+  }),
 )

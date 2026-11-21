@@ -6,6 +6,7 @@ import { GuiBundle } from "@opencode/schema/plugin"
 import { createPluginSources } from "@opencode/plugin/source"
 import { Hash } from "@opencode/util/hash"
 import { Npm } from "@opencode/util/npm"
+import { EventLoop } from "@opencode/util/observability/event-loop"
 import { Deferred, Effect, FiberSet, PubSub, Schema, Stream } from "effect"
 import path from "path"
 import { readFile, stat } from "node:fs/promises"
@@ -119,13 +120,16 @@ const load = Effect.fn("PluginModule.load")(function* (
   yield* Effect.log({ msg: "loading plugin", id: operation.target, entrypoint: found })
   // A package with only a GUI part (and maybe a TUI part) has nothing to run here: its id is its package name, and its
   // other parts load from this listing.
+  const id = Host.packageID(installed ?? { directory: operation.target })
   const server = entrypoint
-    ? yield* loadServer(entrypoint, local ? sources : undefined, installed?.revision)
+    ? // ACF: names the import as running work when the service thread is held (EventLoop), by package name only: a
+      // local plugin without one, whose id falls back to its folder's name, is "local plugin", so no path is logged.
+      yield* EventLoop.track(
+        `plugin import ${installed !== undefined || id !== path.basename(operation.target) ? id : "local plugin"}`,
+        loadServer(entrypoint, local ? sources : undefined, installed?.revision),
+      )
     : undefined
-  const plugin = server?.plugin ?? {
-    id: Host.packageID(installed ?? { directory: operation.target }),
-    effect: () => Effect.void,
-  }
+  const plugin = server?.plugin ?? { id, effect: () => Effect.void }
   const revision = JSON.stringify([operation, server ? server.version : installed?.revision])
   // A local plugin's `./gui-experimental` bundle is outside the server entry's import graph: watch it, and let its
   // content change the GUI's revision, so an edit reloads the GUI like a server or TUI edit reloads theirs. A package's

@@ -1790,6 +1790,26 @@ describe("Config", () => {
     })
   })
 
+  test("preserves the top-level MCP boot wait setting through normalization", () => {
+    for (const value of [0, 1000, 6500]) {
+      expect(ConfigNormalize.normalize({ mcp_boot_wait_ms: value })).toEqual({
+        type: "normalized",
+        encoded: { mcp_boot_wait_ms: value },
+        diagnostics: [],
+      })
+    }
+    expect(ConfigNormalize.normalize({ experimental: { mcp_boot_wait_ms: 6500 } })).toEqual({
+      type: "normalized",
+      encoded: {},
+      diagnostics: [],
+    })
+    expect(ConfigNormalize.normalize({ mcp_boot_wait_ms: -1 })).toMatchObject({
+      type: "normalized",
+      encoded: {},
+      diagnostics: [{ kind: "invalid", path: ["mcp_boot_wait_ms"] }],
+    })
+  })
+
   // CP-ocp-112: the agent work folder survives normalization; WorkDir validates the path later.
   test("normalizes the agent work folder", () => {
     expect(ConfigNormalize.normalize({ work_dir: "C:\\work\\agent-scratch" })).toEqual({

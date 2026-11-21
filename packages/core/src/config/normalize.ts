@@ -265,6 +265,7 @@ export function normalize(input: unknown): Result {
     worktree: Info.fields.worktree,
     warming: Info.fields.warming,
     retry: Info.fields.retry,
+    mcp_boot_wait_ms: Info.fields.mcp_boot_wait_ms, // ACF: top-level only; there is no legacy alias.
     // ACF: CP-ocp-117. Core ACF settings at the top level; a top-level value wins over its deprecated alias.
     ...acfMoved,
   }

@@ -42,6 +42,38 @@ type PersistedState = {
   cwd: Record<string, TabsState>
 }
 
+// ACF: the shape the tab code reads: a global scope and a map of folder scopes, each holding tabs that name a session.
+// Other fields, such as the kept-empty `unread`, are left to their readers.
+function validLayout(value: object) {
+  if (!("global" in value) || !("cwd" in value) || !record(value.cwd)) return false
+  return [value.global, ...Object.values(value.cwd)].every(
+    (scope) =>
+      record(scope) &&
+      "tabs" in scope &&
+      Array.isArray(scope.tabs) &&
+      scope.tabs.every(
+        (tab) =>
+          record(tab) &&
+          "sessionID" in tab &&
+          typeof tab.sessionID === "string" &&
+          (!("title" in tab) || tab.title === undefined || typeof tab.title === "string"),
+      ),
+  )
+}
+
+function record(value: unknown): value is object {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+// ACF: whether `next` keeps at least as many tabs as `saved` in every scope `saved` has. A total would let a folder's
+// loss hide behind tabs opened in another.
+function covers(next: PersistedState, saved: PersistedState) {
+  return (
+    next.global.tabs.length >= saved.global.tabs.length &&
+    Object.entries(saved.cwd).every(([folder, scope]) => (next.cwd[folder]?.tabs.length ?? 0) >= scope.tabs.length)
+  )
+}
+
 // Presentation keys never enter saved session tabs, retention or server APIs.
 type PluginTab = SessionTab & { route: PluginRoute }
 
@@ -79,6 +111,8 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
         cwd: {},
       },
       key: "sessionID",
+      // ACF: the saved layout is never written over while unreadable, and its fullest recent version is kept aside.
+      guard: { valid: validLayout, covers },
     })
     const fallback = empty()
     const [promptPulses, setPromptPulses] = createSignal<Record<string, number>>({})

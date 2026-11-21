@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process"
+import { closeSync, fstatSync, mkdirSync, openSync, readSync, renameSync, statSync, writeSync } from "node:fs"
+import { dirname } from "node:path"
 import type { EnsureTiming } from "./service-timing.js"
 
 export type ServiceContender = {
@@ -10,18 +12,20 @@ export type ServiceContender = {
 }
 
 const stderrLimit = 8 * 1024
+const outputLimit = 8 * 1024 * 1024
 
 export function spawnServiceContender(
   command: string,
   args: ReadonlyArray<string>,
   env?: Readonly<Record<string, string | undefined>>,
+  output?: string,
 ): ServiceContender {
-  const child = spawn(command, args, {
-    detached: true,
-    windowsHide: true,
-    stdio: ["ignore", "ignore", "pipe"],
-    env: { ...process.env, ...env },
-  })
+  // ACF: a pipe to this client is read only while the service starts, and nothing reads it once this client exits,
+  // so a crash report from a service that ran for hours went nowhere. With an output file stderr goes there; stdout
+  // stays discarded, as before, so plugins' ordinary console output cannot fill it. The file is best effort: one that
+  // cannot be opened leaves this attempt on the pipe, and never stops the service from starting.
+  const log = output === undefined ? undefined : openOutput(output)
+  const child = spawnWith(command, args, env, log?.fd)
   let error: Error | undefined
   let closed = false
   let stderr = Buffer.alloc(0)
@@ -45,13 +49,95 @@ export function spawnServiceContender(
     child,
     error: () => error,
     closed: () => closed,
-    stderr: () => stderr.toString("utf8").trim(),
+    stderr: () =>
+      (log === undefined || output === undefined ? stderr.toString("utf8") : tail(output, log.offset)).trim(),
     release: () => {
       child.stderr?.off("data", onStderr)
       child.stderr?.resume()
       stderr = Buffer.alloc(0)
     },
   }
+}
+
+// The parent's copy of the output descriptor is closed however the spawn or the header goes; the child keeps its own.
+// The header names the processes, not the command line, which can carry configuration.
+function spawnWith(
+  command: string,
+  args: ReadonlyArray<string>,
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  fd: number | undefined,
+) {
+  try {
+    const child = spawn(command, args, {
+      detached: true,
+      windowsHide: true,
+      stdio: fd === undefined ? ["ignore", "ignore", "pipe"] : ["ignore", "ignore", fd],
+      env: { ...process.env, ...env },
+    })
+    if (fd !== undefined)
+      writeQuietly(fd, `--- ${new Date().toISOString()} service PID ${child.pid} started by PID ${process.pid}\n`)
+    return child
+  } finally {
+    if (fd !== undefined) closeQuietly(fd)
+  }
+}
+
+// One file per home, rotated to a single `.1` once it passes the limit when an attempt starts, so it holds only rare
+// output: startup failures, warnings written to the console and crash reports. A service still writing keeps its
+// handle; where the rename is refused (Windows, while that handle is open) the file grows until a later start.
+function openOutput(file: string) {
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    const size = statSync(file, { throwIfNoEntry: false })?.size ?? 0
+    const rotated = size > outputLimit && renameQuietly(file, file + ".1")
+    const fd = openSync(file, "a", 0o600)
+    // Windows opens a directory for appending without complaint; writes to it then fail.
+    if (fstatSync(fd).isFile()) return { fd, offset: rotated ? 0 : size }
+    closeQuietly(fd)
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+// The startup failure message quotes at most the last part of what was written since this attempt began. Another
+// attempt can append to the same file meanwhile.
+function tail(file: string, offset: number) {
+  try {
+    const fd = openSync(file, "r")
+    try {
+      const size = fstatSync(fd).size
+      const start = Math.max(offset, size - stderrLimit)
+      const bytes = Buffer.alloc(Math.max(0, size - start))
+      readSync(fd, bytes, 0, bytes.length, start)
+      return bytes.toString("utf8")
+    } finally {
+      closeQuietly(fd)
+    }
+  } catch {
+    return ""
+  }
+}
+
+function renameQuietly(from: string, to: string) {
+  try {
+    renameSync(from, to)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function writeQuietly(fd: number, text: string) {
+  try {
+    writeSync(fd, text)
+  } catch {}
+}
+
+function closeQuietly(fd: number) {
+  try {
+    closeSync(fd)
+  } catch {}
 }
 
 /**
@@ -83,6 +169,10 @@ export function contenderPool(timing: EnsureTiming) {
       }
       failure = undefined
       lastSpawn = 0
+    },
+    /** Whether this call started the process `pid`. */
+    spawned(pid: number) {
+      return [...contenders].some((item) => item.child.pid === pid)
     },
     /** Let the next attempt start without waiting a spawn delay. */
     recruitNow() {

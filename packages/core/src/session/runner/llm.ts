@@ -155,7 +155,8 @@ const layer = Layer.effect(
                     const resolution = yield* restore(
                       Effect.gen(function* () {
                         yield* plugins.awaitActivation
-                        const selected = yield* context.select(sessionID)
+                        // ACF: This ownership check holds the inbox lock and does not prepare a model request.
+                        const selected = yield* context.select(sessionID, { extendMcpBootWait: false })
                         const model = yield* context.resolveServing(selected.session)
                         return yield* ownership.resolve({
                           sessionID,

@@ -4,7 +4,7 @@ import { Bus } from "@opencode/core/bus"
 import { Credential } from "@opencode/schema/credential"
 import { Event } from "@opencode/schema/event"
 import { IntegrationID } from "@opencode/schema/integration-id"
-import { Deferred, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
+import { Deferred, Effect, Exit, Fiber, Option, Schema, Scope, Stream } from "effect"
 import { it } from "../../core/test/lib/effect"
 import { EventFeed } from "../src/event-feed"
 
@@ -198,4 +198,104 @@ describe("EventFeed", () => {
       expect(Array.from(yield* Fiber.join(received))).toEqual(["evt_good"])
     }),
   )
+
+  // ACF: CP-int-017. The live IDs server info reports; the HTTP test proves both handlers share this feed.
+  it.effect("lists each subscription by random ID until its scope ends, through overflow and encoding failure", () =>
+    Effect.gen(function* () {
+      const source = makeSource()
+      const feed = yield* EventFeed.make(source.observe, {
+        capacity: 1,
+        encode: (event) => {
+          if (event.id === Event.ID.make("evt_bad")) throw new Error("invalid event")
+          return event.id
+        },
+      })
+      expect(yield* feed.live).toEqual([])
+      const released = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const subscription = yield* feed.open()
+          expect(subscription.id).toMatch(/^evs_[0-9a-f]{32}$/)
+          expect(yield* feed.live).toEqual([subscription.id])
+          return subscription.id
+        }),
+      )
+      expect(yield* feed.live).toEqual([])
+
+      // B's subscription lives in its own scope, as the event route's lives in its response stream's.
+      const typed = yield* feed.open([Credential.Event.Switched.type]) // A: typed, so agent events pass it by
+      const scopeB = yield* Scope.make()
+      const overflowing = yield* feed.open().pipe(Scope.provide(scopeB)) // B: not read yet, so it overflows
+      expect(new Set([released, overflowing.id, typed.id]).size).toBe(3)
+      expect(yield* feed.live).toEqual([typed.id, overflowing.id])
+      yield* source.publish(event("one"))
+      yield* source.publish(event("two"))
+      // B gets nothing more, but it still holds a buffered frame: it must stay counted, or A could look alone.
+      expect(yield* feed.live).toEqual([typed.id, overflowing.id])
+      const drained = yield* overflowing.stream.pipe(Stream.runCollect, Effect.exit)
+      expect(Exit.isFailure(drained)).toBe(true)
+      expect(yield* feed.live).toEqual([typed.id, overflowing.id])
+      yield* Scope.close(scopeB, Exit.void)
+      expect(yield* feed.live).toEqual([typed.id])
+
+      // An encoding failure ends delivery to every stream, and each stays listed until its own scope ends.
+      const scopeC = yield* Scope.make()
+      const c = yield* feed.open().pipe(Scope.provide(scopeC))
+      yield* source.publish({
+        id: Event.ID.make("evt_bad"),
+        created: Date.now(),
+        type: Credential.Event.Switched.type,
+        data: { credentialID: Credential.ID.make("cred_test"), integrationID: IntegrationID.make("openai") },
+      })
+      expect(yield* feed.live).toEqual([typed.id, c.id])
+      yield* Scope.close(scopeC, Exit.void)
+      expect(yield* feed.live).toEqual([typed.id])
+    }),
+  )
+
+  it.effect("the route's glue: a stream whose subscription opens inside it leaves the list once it has ended", () =>
+    Effect.gen(function* () {
+      // ACF: CP-int-017. The event route builds its body as `Stream.unwrap(feed.open(...))`, so the subscription's scope
+      // closes when the body stream ends, after its buffered frames have gone out.
+      const source = makeSource()
+      const feed = yield* EventFeed.make(source.observe, { capacity: 1, encode: (event) => event.id })
+      let id: string | undefined
+      const body = Stream.unwrap(
+        feed.open().pipe(
+          Effect.map((subscription) => {
+            id = subscription.id
+            return subscription.stream
+          }),
+        ),
+      )
+      const started = yield* Deferred.make<void>()
+      const frames: string[] = []
+      const run = yield* body.pipe(
+        Stream.runForEach((frame) =>
+          Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.sync(() => frames.push(frame)))),
+        ),
+        Effect.exit,
+        Effect.forkScoped,
+      )
+      while (id === undefined) yield* Effect.yieldNow
+      yield* source.publish(event("one"))
+      yield* Deferred.await(started)
+      expect(yield* feed.live).toEqual([id!])
+      // Overflow it: two events land before the body can read one more.
+      yield* source.publish(event("two"))
+      yield* source.publish(event("three"))
+      const exit = yield* Fiber.join(run)
+      expect(Exit.isFailure(exit)).toBe(true)
+      // The buffered frame went out before the stream failed; only then did the subscription leave the list.
+      expect(frames).toEqual(["evt_one", "evt_two"])
+      expect(yield* feed.live).toEqual([])
+    }),
+  )
+
+  test("offers nothing that takes a subscription ID: subscribe and open take only event types", () => {
+    // ACF: CP-int-017. A source check of the feed's whole surface: a lookup, close or resume by ID would add a key here.
+    const surface = Effect.runSync(
+      Effect.scoped(EventFeed.make(makeSource().observe).pipe(Effect.map((feed) => Object.keys(feed).sort()))),
+    )
+    expect(surface).toEqual(["live", "open", "subscribe"])
+  })
 })

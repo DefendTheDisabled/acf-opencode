@@ -17,6 +17,15 @@ export const now = Date.parse("2030-01-02T00:00:00Z")
 const notBefore = new Date("2030-01-01T00:00:00Z")
 export const notAfter = new Date("2040-01-01T00:00:00Z")
 
+/** Both CA and leaf share one window and its verification time. The default is the fixed 2030-2040 window; native TLS needs a window around the actual clock. */
+export type Validity = { readonly notBefore: Date; readonly notAfter: Date; readonly now: number }
+
+/** A window around the real clock for native TLS, which checks certificates against the operating system's time. */
+export function actualValidity(): Validity {
+  const real = Date.now()
+  return { notBefore: new Date(real - 86_400_000), notAfter: new Date(real + 365 * 86_400_000), now: real }
+}
+
 async function keys() {
   const pair = generateKeyPairSync("ed25519")
   return {
@@ -56,8 +65,10 @@ export async function material(
     homeLabel?: string
     nonce?: string
     notNarrowableBy?: string[]
+    validity?: Validity
   } = {},
 ) {
+  const window = options.validity ?? { notBefore, notAfter, now }
   const enroll = options.enroll ?? (await keys()),
     home = options.home ?? (await keys())
   const ca = await X509CertificateGenerator.createSelfSigned(
@@ -65,8 +76,8 @@ export async function material(
       name: InterlinkNetworkIdentity.ENROLL_SUBJECT,
       keys: enroll,
       serialNumber: "01",
-      notBefore,
-      notAfter,
+      notBefore: window.notBefore,
+      notAfter: window.notAfter,
       signingAlgorithm: { name: "Ed25519" },
       extensions: [
         new BasicConstraintsExtension(true, options.pathLength ?? 0, true),
@@ -92,8 +103,8 @@ export async function material(
       publicKey: home.publicKey,
       signingKey: enroll.privateKey,
       serialNumber: options.serialNumber ?? "02",
-      notBefore: options.homeNotBefore ?? notBefore,
-      notAfter: options.homeNotAfter ?? notAfter,
+      notBefore: options.homeNotBefore ?? window.notBefore,
+      notAfter: options.homeNotAfter ?? window.notAfter,
       signingAlgorithm: { name: "Ed25519" },
       extensions,
     },
@@ -134,7 +145,7 @@ export async function material(
     grant,
     pinnedAnchor: InterlinkNetworkIdentity.key(enroll.nodePublic),
     expectedServiceID: serviceID,
-    now,
+    now: window.now,
   }
   return { input, grant, data, enroll, home, ca, leaf, hostID, serviceID }
 }
