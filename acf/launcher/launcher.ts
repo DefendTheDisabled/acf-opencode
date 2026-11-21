@@ -1953,7 +1953,7 @@ async function prepare(args: string[]) {
   say(`Prepared ${describe(prepared.build)} in slot ${slot}.`)
   const migrates = prepared.outcome.kind === "migrates"
   if (migrates)
-    say(`Note: this build migrates your database (${(prepared.outcome as { ids: string[] }).ids.join(", ")}); acf-update apply --migrate is needed, and acf-rollback to ${describe(state.current)} ends with it.`)
+    say(`Note: this build migrates your database (${(prepared.outcome as { ids: string[] }).ids.join(", ")}); acf-update apply --migrate is needed, and afterwards acf-rollback cannot return to ${describe(state.current)}.`)
   else say(held ? "Database: this build opens it as it is." : "Database: this build opens it as it is; it can switch both ways.")
   for (const id of changedMigrations(state.current.migrations, prepared.build.migrations))
     say(`Warning: this release changed migration ${id} after it shipped; databases that ran the earlier version keep it.`)
