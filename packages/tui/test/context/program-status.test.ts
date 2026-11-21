@@ -71,3 +71,70 @@ test("clips long titles to the protocol byte limit", () => {
   expect(title?.endsWith("é…")).toBe(true)
   status.dispose()
 })
+
+// ACF: the sessions passed in now change only when one starts or stops needing input or working, so reports the
+// renderer refused (output backpressure) are sent again on their own: a bounded number of times for one set of reports,
+// and afresh for a changed set.
+function refusing(sessions: () => PendingSession[]) {
+  const accepted: ProgramStatus[] = []
+  const renderer = { refuse: true, attempts: 0 }
+  const status = createRoot((dispose) => {
+    createProgramStatus({
+      renderer: {
+        setProgramStatus(status) {
+          renderer.attempts++
+          if (renderer.refuse) return false
+          accepted.push(status)
+          return true
+        },
+      },
+      sessions,
+    })
+    return { dispose }
+  })
+  return { accepted, renderer, dispose: status.dispose }
+}
+
+test("refused reports are sent again without a session change, however many there are", async () => {
+  const sessions = Array.from({ length: 21 }, (_, index): PendingSession => ({ id: `ses_${index}`, state: "working" }))
+  const status = refusing(() => sessions)
+  try {
+    // The first pass and the first retry are refused; the renderer accepts from then on.
+    await Bun.sleep(300)
+    expect(status.accepted).toEqual([])
+    status.renderer.refuse = false
+    await Bun.sleep(300)
+    expect(status.accepted).toHaveLength(22)
+    expect(status.accepted[0]).toEqual({ state: "working", app: "opencode", message: "21 sessions working" })
+  } finally {
+    status.dispose()
+  }
+})
+
+test("a renderer that never accepts is retried a bounded number of times; a changed report set starts again", async () => {
+  const [sessions, setSessions] = createSignal<PendingSession[]>([{ id: "ses_a", state: "working" }])
+  const status = refusing(sessions)
+  try {
+    await Bun.sleep(250 * 22)
+    const settled = status.renderer.attempts
+    await Bun.sleep(600)
+    expect(status.renderer.attempts).toBe(settled)
+    // A new state is retried afresh and arrives once the renderer accepts.
+    setSessions([{ id: "ses_a", state: "blocked", kind: "permission", message: "Allow bash?" }])
+    await Bun.sleep(300)
+    expect(status.renderer.attempts).toBeGreaterThan(settled + 2)
+    status.renderer.refuse = false
+    await Bun.sleep(300)
+    expect(status.accepted.map((report) => report.state)).toEqual(["blocked", "blocked"])
+  } finally {
+    status.dispose()
+  }
+})
+
+test("disposing stops a pending retry", async () => {
+  const status = refusing(() => [{ id: "ses_a", state: "working" }])
+  status.dispose()
+  const attempts = status.renderer.attempts
+  await Bun.sleep(400)
+  expect(status.renderer.attempts).toBe(attempts)
+})

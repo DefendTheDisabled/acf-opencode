@@ -4,7 +4,9 @@ import { createAppFixture } from "../../fixture/app"
 import { json } from "../../fixture/tui-client"
 import { tmpdir } from "../../fixture/fixture"
 
-// CP-104 field item 2: the budget limits child-list lookups, not the number of loaded/displayed rows.
+// CP-104 field item 2: the budget limits child-list lookups, not the number of loaded/displayed rows. ACF: leaves do
+// not use the 200 limit, so a family is reported cut off only when 200 sessions with subagents were expanded and more
+// sessions wait.
 const root = "ses_loadnoteROOT0000"
 function info(id: string, parentID?: string) {
   return {
@@ -22,23 +24,41 @@ function info(id: string, parentID?: string) {
 const descendants = (node: Renderable): Renderable[] =>
   node.getChildren().flatMap((child) => [child, ...descendants(child)])
 
+async function wait(fn: () => boolean, timeout = 10_000) {
+  const start = Date.now()
+  while (!fn()) {
+    if (Date.now() - start > timeout) throw new Error("timed out waiting for the family load")
+    await Bun.sleep(10)
+  }
+}
+
 test.each([
-  { limited: false, failed: false },
-  { limited: false, failed: true },
-  { limited: true, failed: false },
-  { limited: true, failed: true },
-])("window load facts: limited=$limited, failed=$failed", async (scenario) => {
-  // At most 100 children in any response. With the large graph all 201 headers are known, but one lookup is queued.
-  const children = Array.from({ length: scenario.limited ? 100 : 1 }, (_, index) => info(`ses_loadchild${index}`, root))
-  const records = [
-    info(root),
-    ...children,
-    ...(scenario.limited
+  { shape: "small", limited: false, failed: false },
+  { shape: "small", limited: false, failed: true },
+  // 201 sessions, two with subagents: more than 200 lookups, which reported it before, but the whole family loads.
+  { shape: "complete", limited: false, failed: false },
+  // 404 sessions, 203 with subagents: the limit stops the load after 200 of them, so the subagent of a grandchild is
+  // never loaded or shown.
+  { shape: "cut", limited: true, failed: false },
+  { shape: "cut", limited: true, failed: true },
+])("window load facts: $shape family, limited=$limited, failed=$failed", async (scenario) => {
+  const children = Array.from(
+    { length: scenario.shape === "small" ? 1 : scenario.shape === "complete" ? 100 : 201 },
+    (_, index) => info(`ses_loadchild${index}`, root),
+  )
+  const grandchildren =
+    scenario.shape === "complete"
       ? Array.from({ length: 100 }, (_, index) => info(`ses_loadgrand${index}`, children[0]!.id))
-      : []),
-  ]
-  const failed = children.at(-1)!.id
-  const looked = new Set<string>()
+      : scenario.shape === "cut"
+        ? children.map((item, index) => info(`ses_loadgrand${index}`, item.id))
+        : []
+  const hidden = scenario.shape === "cut" ? [info("ses_loadhidden", grandchildren[0]!.id)] : []
+  const records = [info(root), ...children, ...grandchildren, ...hidden]
+  const failed = children[scenario.shape === "small" ? 0 : 1]!.id
+  const expanded = new Set<string>()
+  // The route reads the root's list; the window reads the rest, at most 200 at once and stopping at the limit.
+  const lookups = { small: 2, complete: 201, cut: scenario.failed ? 401 : 201 }[scenario.shape]!
+  const gets: string[] = []
   await using state = await tmpdir()
   await using app = await createAppFixture({
     width: 60,
@@ -48,17 +68,23 @@ test.each([
     args: { sessionID: root },
     fetch: (url) => {
       if (url.pathname === "/api/session") {
-        const parent = url.searchParams.get("parentID")
-        if (parent && parent !== "null") looked.add(parent)
+        // Pages of `limit`, as the server sends them; the cursor names the parent and the offset.
+        const cursor = url.searchParams.get("cursor")?.split("@")
+        const parent = cursor ? cursor[0]! : url.searchParams.get("parentID")
+        const offset = cursor ? Number(cursor[1]) : 0
+        const limit = Number(url.searchParams.get("limit") ?? 50)
+        if (!cursor && parent && parent !== "null") expanded.add(parent)
+        if (scenario.failed && parent === failed) return json({ message: "fixture read failed" }, { status: 503 })
+        const rows = records.filter((value) => (value.parentID ?? null) === (parent === "null" ? null : parent))
         return json({
-          data: records.filter((value) => (value.parentID ?? null) === (parent === "null" ? null : parent)),
-          cursor: {},
+          data: rows.slice(offset, offset + limit),
+          cursor: offset + limit < rows.length ? { next: `${parent}@${offset + limit}` } : {},
         })
       }
       if (url.pathname === "/api/session/active") return json({ data: {} })
       const id = url.pathname.match(/^\/api\/session\/([^/]+)$/)?.[1]
       if (id) {
-        if (scenario.failed && id === failed) return json({ message: "fixture read failed" }, { status: 503 })
+        gets.push(id)
         const found = records.find((value) => value.id === id)
         if (found) return json({ data: found })
       }
@@ -76,7 +102,6 @@ test.each([
   await app.ready
   await app.waitForFrame((frame) => frame.includes("Load note root") && frame.includes("ctrl+p commands"))
   app.mockInput.pressKey("F6")
-  await app.waitFor(() => looked.size === (scenario.limited ? 200 : 2))
   const notes = () =>
     descendants(app.renderer.root).filter(
       (node): node is TextRenderable =>
@@ -87,9 +112,14 @@ test.each([
     notes()
       .map((node) => node.plainText)
       .join("\n")
+  // The note's own text, not the frame: at 60 columns it wraps, so the frame never holds "Loading the family…" whole.
+  const loading = () =>
+    descendants(app.renderer.root).some(
+      (node) => node instanceof TextRenderable && node.plainText.includes("Loading the family"),
+    )
   const ready = (frame: string) =>
     frame.includes("Sessions   Shell") &&
-    !frame.includes("Loading the family…") &&
+    !loading() &&
     text().includes("Load limit reached (200)") === scenario.limited &&
     text().includes("1 session could not be loaded") === scenario.failed
   const visible = (frame: string) =>
@@ -108,8 +138,23 @@ test.each([
     expect(visible(frame).includes("Loadlimitreached(200)")).toBe(scenario.limited)
     expect(visible(frame).includes("1sessioncouldnotbeloaded")).toBe(scenario.failed)
   }
+  // The window's own lookups have gone out (the route's read covers the root) and its load has finished.
+  await wait(() => expanded.size >= lookups && !loading())
   const sessions = await app.waitForFrame(ready)
   check(sessions)
+  // One child-list lookup per member read (the route's covers the root); a cut family's grandchildren wait.
+  expect(expanded.size).toBe(lookups)
+  if (scenario.limited) {
+    // The note names the sessions the load did not check, and the subagent below them is not shown.
+    const unchecked = scenario.failed ? 2 : 201
+    expect(text()).toContain(`Load limit reached (200): ${unchecked} sessions not checked for subagents`)
+    if (!scenario.failed) {
+      expect(expanded.has("ses_loadgrand0")).toBe(false)
+      expect(sessions).not.toContain("ses_loadhidden")
+    }
+  }
+  // Members' info comes in their parents' lists; the window reads no member's session again.
+  expect(gets.filter((id) => id !== root)).toEqual([])
   expect(sessions).not.toContain("Stopped after")
   expect(sessions).not.toContain("some are not shown")
   if (scenario.failed && scenario.limited) {

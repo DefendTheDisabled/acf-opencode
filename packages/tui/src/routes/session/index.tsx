@@ -228,11 +228,25 @@ export function Session(props: {
     if (session()?.parentID) return []
     return data.session.family(route.sessionID).filter((id) => id !== route.sessionID)
   })
-  const permissions = createMemo(() => {
-    if (session()?.parentID) return []
-    return [route.sessionID, ...descendantSessionIDs()].flatMap(
-      (sessionID) => data.session.permission.list(sessionID) ?? [],
+  // ACF: the view's requests read only the members that have any, in family order, rather than every member's list on
+  // each store write while a large family loads. The members change only when one of this family's sessions gains its
+  // first request or loses its last, not on requests elsewhere.
+  const familyPending = (sessions: () => string[]) =>
+    createMemo(
+      () => {
+        const pending = new Set(sessions())
+        if (session()?.parentID || pending.size === 0) return []
+        return [route.sessionID, ...descendantSessionIDs()].filter((sessionID) => pending.has(sessionID))
+      },
+      [],
+      { equals: (before, after) => before.length === after.length && before.every((id, index) => id === after[index]) },
     )
+  const permissionMembers = familyPending(() => data.session.permission.sessions())
+  const formMembers = familyPending(() => data.session.form.sessions())
+  const permissions = createMemo(() => {
+    // ACF: as upstream's scan did, a family change re-runs this, which retries an automatic approval whose reply failed.
+    descendantSessionIDs()
+    return permissionMembers().flatMap((sessionID) => data.session.permission.list(sessionID) ?? [])
   })
   // ACF CP-ocp-104 §2.4 (review B-05): the Interlink exchange-limit question is never answered automatically, so in
   // auto-accept mode it is still the one prompted here.
@@ -249,7 +263,8 @@ export function Session(props: {
   )
   const foreignAsks = createMemo(() => {
     if (config.session?.pending_asks !== true) return []
-    const own = new Set(session()?.parentID ? [] : [route.sessionID, ...descendantSessionIDs()])
+    // ACF: the view's own sessions are the ones of those asking that belong to it.
+    const own = new Set(permissionMembers())
     return pendingAsks(
       {
         sessions: () => data.session.permission.sessions(),
@@ -268,13 +283,12 @@ export function Session(props: {
   const [answering, setAnswering] = createSignal<string>()
   // Gone once the question is answered anywhere, or once it becomes this view's own.
   const answeringAsk = createMemo(() => foreignAsks().find((ask) => ask.request.id === answering()))
-  const forms = createMemo(() => {
-    const global = data.session.form.list("global", location()) ?? []
-    if (session()?.parentID) return global
-    return [route.sessionID, ...descendantSessionIDs()]
+  // ACF: as permissions above, then the location's global forms.
+  const forms = createMemo(() =>
+    formMembers()
       .flatMap((sessionID) => data.session.form.list(sessionID) ?? [])
-      .concat(global)
-  })
+      .concat(data.session.form.list("global", location()) ?? []),
+  )
   const pendingUsers = createMemo(() =>
     data.session.pending.list(route.sessionID).flatMap((item) => (item.type === "user" ? [item] : [])),
   )

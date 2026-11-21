@@ -1,6 +1,6 @@
 import type { ProgramStatus, ProgramStatusKind } from "@opentui/core"
 import { createHash } from "node:crypto"
-import { createEffect, onCleanup } from "solid-js"
+import { createEffect, createSignal, onCleanup } from "solid-js"
 
 export type PendingSession = { id: string; title?: string } & (
   | { state: "blocked"; kind: ProgramStatusKind; message?: string }
@@ -8,6 +8,8 @@ export type PendingSession = { id: string; title?: string } & (
 )
 
 const APP = "opencode"
+const RETRY_MS = 250
+const RETRY_LIMIT = 20
 const ROOT = ""
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -19,9 +21,28 @@ export function createProgramStatus(input: {
   sessions: () => PendingSession[]
 }) {
   const sent = new Map<string, string>()
+  // ACF: reports the renderer could not send (output backpressure) are sent again shortly, rather than only when the
+  // sessions next change: the sessions now change only when one starts or stops needing input or working. Each retry
+  // recomputes the current reports. A set of reports gets RETRY_LIMIT retries (a destroyed renderer never accepts
+  // one); a changed set starts again.
+  const [retry, setRetry] = createSignal(0)
+  const retries = {
+    timer: undefined as ReturnType<typeof setTimeout> | undefined,
+    rounds: 0,
+    wanted: "",
+    disposed: false,
+  }
 
   const send = (key: string, status: ProgramStatus) => {
-    if (!input.renderer.setProgramStatus(status)) return
+    if (!input.renderer.setProgramStatus(status)) {
+      if (!retries.disposed && !retries.timer && retries.rounds < RETRY_LIMIT)
+        retries.timer = setTimeout(() => {
+          retries.timer = undefined
+          retries.rounds++
+          setRetry((count) => count + 1)
+        }, RETRY_MS)
+      return
+    }
     if (status.state === "clear") {
       sent.delete(key)
       return
@@ -30,7 +51,13 @@ export function createProgramStatus(input: {
   }
 
   createEffect(() => {
+    retry()
     const reports = programStatusReports(input.sessions())
+    const wanted = JSON.stringify([...reports])
+    if (wanted !== retries.wanted) {
+      retries.wanted = wanted
+      retries.rounds = 0
+    }
     Array.from(sent.keys())
       .filter((key) => key !== ROOT && !reports.has(key))
       .forEach((key) => send(key, { state: "clear", id: key }))
@@ -39,7 +66,11 @@ export function createProgramStatus(input: {
     })
   })
 
-  onCleanup(() => send(ROOT, { state: "clear" }))
+  onCleanup(() => {
+    retries.disposed = true
+    clearTimeout(retries.timer)
+    send(ROOT, { state: "clear" })
+  })
 }
 
 export function programStatusReports(sessions: PendingSession[]) {
