@@ -1701,22 +1701,23 @@ describe("bundled skills", () => {
   )
 
   test(
-    "T-REG-10 OpenCode's {env:...} and {file:...} references: a rewrite that would change them refuses, an intended one passes as written, and with nothing to add the document passes unchanged",
+    "T-REG-10 a document with OpenCode's {env:...} or {file:...} references, written or produced by decoding, refuses before anything changes; with nothing to add, an accepted document passes unchanged",
     async () => {
       const h = await installed("skills-references", "v1.0.0-acf.3")
       ok(await h.run(["prepare", "v1.0.0-acf.4"]))
       const pid = registration(h).pid
-      // A brace written as \u007b keeps the text literal for OpenCode; the rewrite would make it a reference.
+      // A brace written as \u007b keeps the text literal for OpenCode, but the rewrite would make it a reference.
       const escaped = '{"username":"\\u007benv:HOME}"}'
-      for (const verb of [["apply", "--yes"], ["run", "models"]]) {
-        const refused = await h.run(verb, { env: { OPENCODE_CONFIG_CONTENT: escaped } })
-        expect(refused.code, refused.out).toBe(1)
-        expect(refused.out).toContain("would change meaning")
-      }
-      expect(registration(h).pid).toBe(pid)
       const intended = '{"username":"{env:ACF_TEST_NAME}","skills":[]}'
-      ok(await h.run(["apply", "--yes"], { env: { OPENCODE_CONFIG_CONTENT: intended } }))
-      expect(content(live(h, "H"))).toEqual({ username: "{env:ACF_TEST_NAME}", skills: [skillsOf(h, "b")] })
+      const file = '{"instructions":["{file:notes.md}"]}'
+      for (const doc of [escaped, intended, file])
+        for (const verb of [["apply", "--yes"], ["run", "models"]]) {
+          const refused = await h.run(verb, { env: { OPENCODE_CONFIG_CONTENT: doc } })
+          expect(refused.code, refused.out).toBe(1)
+          expect(refused.out).toContain("{env:...} or {file:...} references")
+        }
+      expect(registration(h).pid).toBe(pid)
+      expect(h.state().current.commit).toBe(commits.G)
       // A build without bundled skills: the document passes on exactly as written.
       const spaced = '{ "username" : "me" }'
       ok(await h.run(["prepare", "v1.0.0-acf.2", "--yes"]))
@@ -1733,7 +1734,7 @@ describe("bundled skills", () => {
       const refused = await h.install(c, "v1.0.0-acf.3")
       expect(refused.code, refused.out).toBe(1)
       expect(refused.out).toContain("{env:...} or {file:...} reference")
-      expect(fs.existsSync(path.join(h.home, "launcher"))).toBe(false)
+      expect(fs.existsSync(h.home)).toBe(false)
     },
     T,
   )

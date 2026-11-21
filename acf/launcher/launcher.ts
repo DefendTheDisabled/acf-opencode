@@ -875,17 +875,18 @@ function skillsEnv(L: Layout, slot: Slot, user = true): Record<string, string> {
 
 // OpenCode replaces {env:NAME} and {file:path} anywhere in the variable's text before it parses it
 // (packages/core/src/config/variable.ts), matching from an opener up to the next closing brace, which may be the
-// document's own. The launcher's entry must carry no opener, and adding it must not change the user's references:
-// rewriting the document turns a brace written as \u007b into a literal one, for example.
-const references = (text: string) => JSON.stringify(text.match(/\{env:[^}]+\}|\{file:[^}]+\}/g) ?? [])
+// document's own, and decoding the result with the text around it. The launcher rewrites the document to add its entry,
+// so neither the entry nor the user's document may carry an opener.
+const opener = /\{(?:env|file):/
 // Checked where a build starts (install, prepare's test start, a switch, acf), before the home is created at install.
 function homeReferences(home: string) {
-  if (/\{(?:env|file):/.test(home))
+  if (opener.test(home))
     refuse(`the home folder ${home} contains text OpenCode reads as the start of a {env:...} or {file:...} reference; install the launcher into another folder`)
 }
 
 // The user's own OPENCODE_CONFIG_CONTENT, checked once, before a command changes anything: a JSON object whose skills,
-// if present, is an array of strings, and whose references survive the launcher's rewrite unchanged.
+// if present, is an array of strings, with no {env:...} or {file:...} reference, written or produced by decoding (a
+// brace written as \u007b becomes one when the document is rewritten).
 function userContent(): { doc: Record<string, unknown>; text: string } | undefined {
   const key = Object.keys(baseEnv).find((name) => same(name, "OPENCODE_CONFIG_CONTENT"))
   if (key === undefined) return undefined
@@ -901,8 +902,8 @@ function userContent(): { doc: Record<string, unknown>; text: string } | undefin
   if (!value || typeof value !== "object" || Array.isArray(value) || (skills !== undefined && !(Array.isArray(skills) && skills.every((item) => typeof item === "string"))))
     refuse(`OPENCODE_CONFIG_CONTENT in your environment is not a JSON object the launcher can add its skills entry to; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
   const doc = value as Record<string, unknown>
-  if (references(text) !== references(JSON.stringify({ ...doc, skills: [...((doc.skills as string[] | undefined) ?? []), ""] })))
-    refuse(`OPENCODE_CONFIG_CONTENT in your environment would change meaning when the launcher adds its skills entry: OpenCode reads {env:...} and {file:...} in its text, and the rewritten document changes them; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
+  if (opener.test(JSON.stringify(doc)))
+    refuse(`OPENCODE_CONFIG_CONTENT in your environment uses OpenCode's {env:...} or {file:...} references, which the launcher cannot carry through the document it rewrites; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
   return { doc, text }
 }
 
