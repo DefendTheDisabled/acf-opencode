@@ -366,10 +366,9 @@ valid top-level value replaces its old name. `experimental.acf_role_profiles` is
 
 By default OpenCode looks for configuration in the project's folder and in every folder above it, up to the root of the
 drive the project is on: `opencode.json` and `opencode.jsonc` files, and `.opencode` folders, which can hold plugins.
-`.claude` and `.agents` folders on that path can supply skills. This is upstream behaviour. On many Windows
-installations any signed-in account can create folders (not files) at the drive root, so on a machine that other people
-sign in to, check the project's parent folders, including the drive root, for files or folders of these names that you
-didn't make.
+`.claude` and `.agents` folders on that path can supply skills. This is upstream behaviour. If other accounts can create
+folders or files along that path, check it, including the drive root, for unexpected files or folders of these names
+before opening the project.
 
 OpenCode's own documentation applies to everything ACF does not change:
 [configuration](https://opencode.ai/v2/docs/config), [providers](https://opencode.ai/v2/docs/providers) and the [command
@@ -382,24 +381,27 @@ line](https://opencode.ai/v2/docs/cli).
   `acf service restart`. Restart tries to close the service's persistent terminals and interrupts every session using
   the service, so check with anyone else using it first; it refuses if it cannot confirm which process holds the
   service's address.
-- **"The background service registration … exists but could not be read"**: while that file can't be read, nothing
-  starts or stops the service it names. `acf service status` can't tell you whether one is running: it reads the same
-  file and reports `stopped`. Close every window and command that uses this installation, then look in your system's
-  process list, with command lines shown (on Windows, Task Manager's Details tab), for an OpenCode process with `serve
-  --service` in its command line. If you run more than one OpenCode installation, such a process may belong to another
-  one; if you can't tell, leave the file alone. A service that can't read its own registration shuts itself down; it
-  checks about every five seconds, and stopping can take longer. Once no service for this installation is running,
-  delete only the named file and try again.
+- **"The background service registration … exists but could not be read"**: while that file can't be read, normal
+  startup and stop refuse to act on the service it names. `acf service status` can't tell you whether one is running: it
+  reads the same file and reports `stopped`. Close every window and command that uses this state folder and make sure
+  nothing is starting the service. Then look in your system's process list, with command lines shown (on Windows, Task
+  Manager's Details tab), for an OpenCode or Bun process whose command line has both `serve` and `--service`; they are
+  usually together, but other options can come between them. If you run more than one OpenCode installation, such a
+  process may belong to another one. A service that can't read its own registration shuts itself down; it checks about
+  every five seconds, and stopping can take longer. If you can't confirm that the service for this state folder has
+  exited, leave the file alone; once it has, delete only the named file and try again.
 - **Session tabs:** the TUI saves them in `tabs.json` under `<channel>/tui` in OpenCode's state folder (`acf debug paths
-  state`; the channel is `local` for a source run). If `tabs.json` can't be read at startup, the TUI shows a valid
-  last-good copy instead and doesn't save over the file. Before each save it tries to keep the previous layout as
-  `tabs.last-good.json` beside it; that copy may be missing or older than your latest tabs. To restore it, close every
-  TUI window that uses this state folder, move the current `tabs.json` aside, and copy `tabs.last-good.json` to
-  `tabs.json`. If there is no last-good copy, leave `tabs.json` as it is.
+  state`; the channel is `local` for a source run). If `tabs.json` can't be read at startup, the TUI shows a usable
+  last-good copy if there is one, otherwise an empty layout, and doesn't save over the file. Before each save it tries
+  to keep the previous layout as `tabs.last-good.json` beside it; that copy may be missing, unusable or older than your
+  latest tabs. To restore it, close every TUI window that uses this state folder and check that `tabs.last-good.json`
+  opens as valid JSON and holds the tabs you want. If it doesn't, leave `tabs.json` as it is; if it does, move the
+  current `tabs.json` aside and copy `tabs.last-good.json` to `tabs.json`.
 - **Logs:** `acf debug paths log` prints the log folder. A service started by the CLI or its TUI appends its error
-  output to `service-output.log` there; it can contain plugins' raw error text, so treat it as private. "event loop
-  delayed" warnings are in the main log, `opencode-local.log` for a source run (`opencode.log` for a release build),
-  with labels of the work that was recorded as running. The labels are not redacted, so read the log before sharing it.
+  output to `service-output.log` there, if it can open the file; it can contain plugins' raw error text, so treat it as
+  private. "event loop delayed" warnings are in the main log, `opencode-local.log` for a source run (`opencode.log` for
+  a release build), with labels of the work that was recorded as running. The labels are not redacted, so read the log
+  before sharing it.
 
 ## Tests
 
