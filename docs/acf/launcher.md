@@ -161,9 +161,11 @@ The launcher never writes `isc.jsonc` or your OpenCode configuration.
 - Windows that were not started through the launcher, including the desktop app, are not seen. A service they start is
   not this home's, so a switch holds and says why; close them first.
 - Through `acf.cmd`, folder names containing `%`, `^`, `&`, `!` or `"` are not supported, because `cmd` reads those
-  characters before the launcher sees them. Use the Bun command the launcher's `.cmd` files contain instead. The home
-  and Bun's own folder must have plain names (letters, digits and common punctuation) outside your user folder;
-  inside it, the `.cmd` files reach them through `%USERPROFILE%`.
+  characters before the launcher sees them. Use the Bun command the launcher's `.cmd` files contain instead. Where the
+  home or Bun's folder is outside your user folder, its whole path must use plain characters: printable ASCII (English
+  letters, digits, spaces and punctuation) other than `%`, `^`, `&`, `!` and `"`. Inside your user folder only the part
+  below it must, because the `.cmd` files reach your user folder through `%USERPROFILE%`. `install` refuses a path that
+  does not.
 - A relative path other than `.` is read from the build's own folder, as with the first-run guide's `acf`; give a full
   path.
 - Moving or deleting your clone breaks the slots, which are its worktrees; `git -C <clone> worktree repair` mends them
