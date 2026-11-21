@@ -1,0 +1,861 @@
+// Process-level tests: real Git, real SQLite, real processes; fake builds (test/fixture/cli.ts) stand in for OpenCode.
+// They prove the launcher's logic; qualification on the real build proves Core's contracts (CP-ocp-118 §9.3).
+
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import fs from "node:fs"
+import path from "node:path"
+import { Database } from "bun:sqlite"
+import { clone, home, ids, git, pause, exitAt, registration, startSlotService, WIN, type Clone, type Home } from "./helpers.ts"
+
+const T = 300_000
+const BASE = ids("one", "two")
+const MORE = [...BASE, "20260201000000_three"]
+let c: Clone
+const commits: Record<string, string> = {}
+const homes: Home[] = []
+
+beforeAll(() => {
+  c = clone()
+  commits.A = c.build("A", BASE, "v1.0.0-acf.1")
+  commits.B = c.build("B", BASE, "v1.0.0-acf.2")
+  commits.C = c.build("C", MORE, "v1.1.0-acf.1")
+  commits.D = c.build("D", BASE)
+  git(c.root, "branch", "dev", commits.D)
+  git(c.root, "checkout", "--quiet", commits.A)
+})
+
+afterAll(async () => {
+  for (const h of homes) await h.stopAll()
+})
+
+function track(h: Home) {
+  homes.push(h)
+  return h
+}
+
+async function installed(label: string, ref = "v1.0.0-acf.1", env: Record<string, string> = {}) {
+  const h = track(home(label, env))
+  const result = await h.install(c, ref)
+  if (result.code !== 0) throw new Error(`install failed (${result.code}):\n${result.out}`)
+  return h
+}
+
+async function prepared(label: string, ref = "v1.0.0-acf.2") {
+  const h = await installed(label)
+  const result = await h.run(["prepare", ref])
+  if (result.code !== 0) throw new Error(`prepare failed (${result.code}):\n${result.out}`)
+  return h
+}
+
+const ok = (result: { code: number; out: string }) => expect(result.code, result.out).toBe(0)
+const serves = (h: Home, name?: string) => h.records_("serve").filter((item) => name === undefined || item.name === name)
+const db = (h: Home) => path.join(h.home, "data", "acf.db")
+function writeLedger(h: Home, change: (db: Database) => void) {
+  const handle = new Database(db(h))
+  change(handle)
+  handle.close()
+}
+const settingsFile = (h: Home) => path.join(h.home, "config", "opencode", "service-local.json")
+
+describe("install", () => {
+  test(
+    "T-INSTALL-1 fresh home with the README's command: layout, port, first build current, database created",
+    async () => {
+      const h = track(home("install-fresh"))
+      const result = await h.install(c, "v1.0.0-acf.1")
+      ok(result)
+      const state = h.state()
+      expect(state.current.commit).toBe(commits.A)
+      expect(state.current.slot).toBe("a")
+      expect(state.fresh_db).toBe(false)
+      expect(h.ledger()).toEqual(BASE)
+      expect(JSON.parse(fs.readFileSync(settingsFile(h), "utf8")).port).toBeGreaterThanOrEqual(28911)
+      for (const name of WIN ? ["acf.cmd", "acf-update.cmd", "acf-rollback.cmd"] : ["acf", "acf-update", "acf-rollback"])
+        expect(fs.existsSync(path.join(h.home, name))).toBe(true)
+      expect(fs.existsSync(path.join(h.home, "state", "opencode", "acf-launcher.json"))).toBe(true)
+      expect(fs.readdirSync(path.join(h.home, "tmp"))).toEqual([])
+      expect(registration(h)?.pid).toBeGreaterThan(0)
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-2 a guide-made home is adopted with its database; a running service and a migrating release refuse",
+    async () => {
+      const h = track(home("install-adopt"))
+      const guide = {
+        ...h.env,
+        XDG_CONFIG_HOME: path.join(h.home, "config"),
+        XDG_DATA_HOME: path.join(h.home, "data"),
+        XDG_STATE_HOME: path.join(h.home, "state"),
+        XDG_CACHE_HOME: path.join(h.home, "cache"),
+        OPENCODE_DB: db(h),
+      }
+      fs.mkdirSync(path.join(h.home, "config", "opencode"), { recursive: true })
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ port: 28990 }))
+      const cli = path.join(c.root, "packages", "cli")
+      const guideRun = (...args: string[]) =>
+        Bun.spawnSync({ cmd: [process.execPath, "--cwd", cli, "--no-env-file", "--no-install", path.join(cli, "src", "index.ts"), ...args], env: guide }).exitCode
+      expect(guideRun("service", "start")).toBe(0)
+      const running = await h.install(c, "v1.0.0-acf.1")
+      expect(running.code).toBe(1)
+      expect(running.out).toContain("stop it first")
+      expect(guideRun("service", "stop")).toBe(0)
+      const migrating = await h.install(c, "v1.1.0-acf.1")
+      expect(migrating.code).toBe(1)
+      expect(migrating.out).toContain("would migrate the existing database")
+      ok(await h.install(c, "v1.0.0-acf.1"))
+      expect(h.ledger()).toEqual(BASE)
+      expect(h.sentinel()).toEqual(["kept"])
+      expect(JSON.parse(fs.readFileSync(settingsFile(h), "utf8")).port).toBe(28990)
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-3 data in OpenCode's default folders refuses without --fresh, with no copy instructions; --fresh starts a separate home",
+    async () => {
+      const h = track(home("install-default"))
+      const data = path.join(h.user, ".local", "share", "opencode")
+      fs.mkdirSync(data, { recursive: true })
+      fs.writeFileSync(path.join(data, "opencode-local.db"), "x")
+      const refused = await h.install(c, "v1.0.0-acf.1")
+      expect(refused.code).toBe(1)
+      expect(refused.out).toContain("does not use or move it")
+      expect(refused.out).not.toMatch(/\bcopy\b/i)
+      expect(fs.readFileSync(path.join(data, "opencode-local.db"), "utf8")).toBe("x")
+      ok(await h.install(c, "v1.0.0-acf.1", ["--fresh"]))
+      expect(fs.readFileSync(path.join(data, "opencode-local.db"), "utf8")).toBe("x")
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-4 a first install killed after its service is ready commits on install again; one killed before start resumes",
+    async () => {
+      const h = track(home("install-killed"))
+      const clear = exitAt(h, "switch-ready")
+      expect((await h.install(c, "v1.0.0-acf.1")).code).toBe(137)
+      clear()
+      expect(h.state().pending.operation).toBe("install")
+      expect((await h.run(["run", "--help"])).out).toContain("interrupted")
+      ok(await h.install(c, "v1.0.0-acf.1"))
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.state().pending).toBeUndefined()
+
+      const h2 = track(home("install-killed-early"))
+      const clear2 = exitAt(h2, "switch-starting")
+      expect((await h2.install(c, "v1.0.0-acf.1")).code).toBe(137)
+      clear2()
+      const again = await h2.install(c, "v1.0.0-acf.1")
+      ok(again)
+      expect(again.out).toContain("Resuming")
+      expect(h2.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-5 a database deleted after the first start: acf and apply refuse 'database missing'",
+    async () => {
+      const h = await prepared("install-deleted")
+      ok(await h.run(["run", "service", "stop"]))
+      for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(db(h) + suffix, { force: true })
+      const run = await h.run(["run", "--help"])
+      expect(run.code).toBe(1)
+      expect(run.out).toContain("database missing")
+      const apply = await h.run(["apply", "--yes"])
+      expect(apply.code).toBe(1)
+      expect(apply.out).toContain("database missing")
+    },
+    T,
+  )
+})
+
+describe("prepare, apply and rollback", () => {
+  test(
+    "a release pair switches both ways; the database file and the clone are untouched (T-ROLL-1, T-GIT-1)",
+    async () => {
+      const h = await installed("switch")
+      const head = git(c.root, "rev-parse", "HEAD")
+      const branches = git(c.root, "branch", "--list")
+      const status = git(c.root, "status", "--porcelain")
+      const before = fs.statSync(db(h))
+      const prep = await h.run(["prepare", "v1.0.0-acf.2"])
+      ok(prep)
+      expect(prep.out).not.toContain("not a release pair")
+      expect(h.state().next.slot).toBe("b")
+      const apply = await h.run(["apply", "--yes"])
+      ok(apply)
+      expect(h.state().current.commit).toBe(commits.B)
+      expect(h.state().previous.commit).toBe(commits.A)
+      expect(serves(h, "B").length).toBe(2) // the private test start and the switch
+      ok(await h.run(["rollback", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.state().previous.commit).toBe(commits.B)
+      const after = fs.statSync(db(h))
+      expect(after.ino).toBe(before.ino)
+      expect(after.birthtimeMs).toBe(before.birthtimeMs)
+      expect(git(c.root, "rev-parse", "HEAD")).toBe(head)
+      expect(git(c.root, "branch", "--list")).toBe(branches)
+      expect(git(c.root, "status", "--porcelain")).toBe(status)
+      const worktree = path.join(h.home, "slots", "b")
+      expect(git(c.root, "worktree", "list", "--porcelain")).toContain(WIN ? worktree.replace(/\\/g, "/") : worktree)
+    },
+    T,
+  )
+
+  test(
+    "T-GIT-3 any branch or commit prepares without a flag and prints the release-pair note; bad refs refuse",
+    async () => {
+      const h = await installed("refs")
+      const branch = await h.run(["prepare", "dev", "--yes"])
+      ok(branch)
+      expect(branch.out).toContain("not a release pair")
+      const commit = await h.run(["prepare", commits.B, "--yes"])
+      ok(commit)
+      expect(commit.out).toContain("not a release pair")
+      const missing = await h.run(["prepare", "v9.9.9-acf.1"])
+      expect(missing.code).toBe(1)
+      expect(missing.out).toContain("fetch --tags")
+      const dash = await h.run(["prepare", "--", "-x"])
+      expect(dash.code).toBe(1)
+      fs.writeFileSync(path.join(c.root, "fixture.json"), JSON.stringify({ name: "edited" }))
+      try {
+        const dirty = await h.run(["prepare", "HEAD", "--yes"])
+        ok(dirty)
+        expect(dirty.out).toContain("uncommitted changes")
+      } finally {
+        git(c.root, "checkout", "--", "fixture.json")
+      }
+    },
+    T,
+  )
+
+  test(
+    "T-GIT-2 a tracked change in the idle slot refuses before the previous build is dropped; an untracked file does not",
+    async () => {
+      const h = await prepared("dirty-slot")
+      ok(await h.run(["apply", "--yes"]))
+      const slotA = path.join(h.home, "slots", "a")
+      fs.writeFileSync(path.join(slotA, "fixture.json"), JSON.stringify({ name: "edited" }))
+      const refused = await h.run(["prepare", "dev", "--yes"])
+      expect(refused.code).toBe(1)
+      expect(refused.out).toContain("changes to tracked files")
+      expect(h.state().previous.commit).toBe(commits.A)
+      git(slotA, "checkout", "--", "fixture.json")
+      fs.writeFileSync(path.join(slotA, "untracked.txt"), "x")
+      ok(await h.run(["prepare", "dev", "--yes"]))
+      expect(h.state().previous).toBeUndefined()
+    },
+    T,
+  )
+
+  test(
+    "T-SLOT-1 a slot whose files changed under its record: acf and a switch refuse; the unchanged slot boots",
+    async () => {
+      const h = await prepared("slot-moved")
+      const slotB = path.join(h.home, "slots", "b")
+      const extra = path.join(slotB, "packages", "core", "src", "database", "migration", "20260301000000_added.ts")
+      const gen = path.join(slotB, "packages", "core", "src", "database", "migration.gen.ts")
+      const original = fs.readFileSync(gen, "utf8")
+      fs.writeFileSync(extra, 'const migration = {\n  id: "20260301000000_added",\n}\n')
+      fs.writeFileSync(gen, original.replace("export const migrations = [", 'import mx from "./migration/20260301000000_added.js"\nexport const migrations = [\n  mx,'))
+      const apply = await h.run(["apply", "--yes"])
+      expect(apply.code).toBe(1)
+      expect(apply.out).toMatch(/changes to tracked files|migrat/)
+      expect(h.state().current.commit).toBe(commits.A)
+      fs.writeFileSync(gen, original)
+      fs.rmSync(extra)
+      git(slotB, "checkout", "--quiet", "--detach", commits.D)
+      const moved = await h.run(["apply", "--yes"])
+      expect(moved.code).toBe(1)
+      expect(moved.out).toContain("run acf-update prepare again")
+      git(slotB, "checkout", "--quiet", "--detach", commits.B)
+      ok(await h.run(["apply", "--yes"]))
+      // acf plans from the slot's files: a migration added at the same HEAD refuses; so does a moved HEAD.
+      fs.writeFileSync(extra, 'const migration = {\n  id: "20260301000000_added",\n}\n')
+      fs.writeFileSync(gen, original.replace("export const migrations = [", 'import mx from "./migration/20260301000000_added.js"\nexport const migrations = [\n  mx,'))
+      const added = await h.run(["run", "--help"])
+      expect(added.code).toBe(1)
+      expect(added.out).toContain("20260301000000_added")
+      fs.writeFileSync(gen, original)
+      fs.rmSync(extra)
+      ok(await h.run(["run", "--help"]))
+      git(slotB, "checkout", "--quiet", "--detach", commits.D)
+      const run = await h.run(["run", "--help"])
+      expect(run.code).toBe(1)
+      expect(run.out).toContain("run acf-update prepare again")
+    },
+    T,
+  )
+})
+
+describe("migrations", () => {
+  test(
+    "T-MIG-1 a migrating build: refused without --migrate before anything stops; --migrate migrates; rollback then refuses by name",
+    async () => {
+      const h = await installed("migrate")
+      const prep = await h.run(["prepare", "v1.1.0-acf.1"])
+      ok(prep)
+      expect(prep.out).toContain("apply --migrate is needed")
+      const pid = registration(h).pid
+      const refused = await h.run(["apply", "--yes"])
+      expect(refused.code).toBe(1)
+      expect(refused.out).toContain("run acf-update apply --migrate")
+      expect(registration(h).pid).toBe(pid)
+      expect(h.ledger()).toEqual(BASE)
+      expect(h.state().pending).toBeUndefined()
+      const applied = await h.run(["apply", "--migrate", "--yes"])
+      ok(applied)
+      expect(applied.out).toContain("20260201000000_three")
+      expect(applied.out).toContain(`copy ${path.join(h.home, "data")} yourself`)
+      expect(h.ledger()).toEqual(MORE)
+      expect(h.sentinel()).toEqual(["kept"])
+      expect(h.state().migrated[0]).toMatchObject({ by: commits.C, from: commits.A, ids: ["20260201000000_three"] })
+      const back = await h.run(["rollback", "--yes"])
+      expect(back.code).toBe(1)
+      expect(back.out).toContain(`acf-rollback cannot return to v1.0.0-acf.1 (${commits.A.slice(0, 10)})`)
+      expect(back.out).toContain("v1.1.0-acf.1 migrated this database")
+      expect(back.out).toContain("does not restore databases")
+      expect(registration(h).pid).toBe(registration(h).pid)
+      expect((await h.run(["status"])).out).toContain("acf-rollback cannot return to v1.0.0-acf.1")
+      ok(await h.run(["run", "--help"]))
+      expect(h.records_("client").at(-1).name).toBe("C")
+    },
+    T,
+  )
+
+  test(
+    "T-MIG-2 a --migrate target that fails after migrating: the old build is not started; fix forward retries (T-GUARD-1, T-GUARD-3)",
+    async () => {
+      const h = await installed("migrate-fail")
+      ok(await h.run(["prepare", "v1.1.0-acf.1"]))
+      h.setControl({ C: { serve: "exit-after-migrate", startTimeout: 4000 } })
+      const servesOfA = serves(h, "A").length
+      const failed = await h.run(["apply", "--migrate", "--yes"])
+      expect(failed.code, failed.out).toBe(3)
+      expect(failed.out).toContain("fix forward")
+      expect(serves(h, "A").length).toBe(servesOfA)
+      expect(h.state().pending.phase).toBe("stopped-held")
+      expect(h.ledger()).toEqual(MORE)
+      expect(registration(h)).toBeUndefined()
+      const run = await h.run(["run", "--help"])
+      expect(run.code).toBe(1)
+      const other = await h.run(["rollback", "--yes"])
+      expect(other.code).toBe(3)
+      expect(h.state().pending.phase).toBe("stopped-held")
+      expect(serves(h, "A").length).toBe(servesOfA)
+      h.setControl({})
+      ok(await h.run(["apply", "--migrate", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.C)
+      expect(h.state().migrated.length).toBe(1)
+      expect(h.sentinel()).toEqual(["kept"])
+    },
+    T,
+  )
+
+  test(
+    "T-MIG-3 --migrate never runs against a newer ledger, never on rollback; acf never migrates",
+    async () => {
+      const h = await installed("migrate-never")
+      ok(await h.run(["prepare", "v1.1.0-acf.1"]))
+      expect((await h.run(["rollback", "--migrate"])).out).toContain("does not accept --migrate")
+      ok(await h.run(["run", "service", "stop"]))
+      writeLedger(h, (handle) => handle.query("INSERT INTO migration VALUES ('20260101000009_elsewhere', 1)").run())
+      const refused = await h.run(["apply", "--migrate", "--yes"])
+      expect(refused.code).toBe(1)
+      expect(refused.out).toContain("20260101000009_elsewhere")
+      const run = await h.run(["run", "--help"])
+      expect(run.code).toBe(1)
+      expect(run.out).toContain("20260101000009_elsewhere")
+      expect(h.ledger()).toContain("20260101000009_elsewhere")
+      expect(h.ledger()).not.toContain("20260201000000_three")
+    },
+    T,
+  )
+
+  test(
+    "T-GUARD-2 the ledger changed by another program while the service is stopped: refused before start; the fallback refuses too",
+    async () => {
+      const h = await prepared("guard-stopped")
+      const point = pause(h, "switch-stopped")
+      const child = h.start(["apply", "--yes"])
+      await point.reached()
+      writeLedger(h, (handle) => handle.query("INSERT INTO migration VALUES ('20260101000009_elsewhere', 1)").run())
+      const servesBefore = serves(h).length
+      point.release()
+      expect(await child.exited).toBe(3)
+      expect(serves(h).length).toBe(servesBefore)
+      expect(registration(h)).toBeUndefined()
+      expect(h.state().pending.phase).toBe("stopped-held")
+      writeLedger(h, (handle) => handle.query("DELETE FROM migration WHERE id = '20260101000009_elsewhere'").run())
+      const recovered = await h.run(["apply", "--yes"])
+      ok(recovered)
+      expect(recovered.out).toContain("Recovered")
+      expect(h.state().pending).toBeUndefined()
+    },
+    T,
+  )
+})
+
+describe("start failures and readiness", () => {
+  test(
+    "T-START-1 a candidate that reports failure: stopped; the old build runs and is ready before the record clears",
+    async () => {
+      const h = await prepared("start-500")
+      h.setControl({ B: { serve: "fail", startTimeout: 4000 } })
+      const result = await h.run(["apply", "--yes"])
+      expect(result.code, result.out).toBe(2)
+      expect(result.out).toContain("running the build you had")
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.state().pending).toBeUndefined()
+      const reg = registration(h)
+      expect(serves(h, "A").at(-1).pid).toBe(reg.pid)
+    },
+    T,
+  )
+
+  test(
+    "T-START-2 a candidate whose start times out while it keeps booting is stopped before the old build starts",
+    async () => {
+      const h = await prepared("start-slow")
+      h.setControl({ B: { serve: "never", startTimeout: 3000 } })
+      const result = await h.run(["apply", "--yes"])
+      expect(result.code, result.out).toBe(2)
+      const b = serves(h, "B").at(-1)
+      expect(registration(h).pid).not.toBe(b.pid)
+      expect(serves(h, "A").at(-1).pid).toBe(registration(h).pid)
+    },
+    T,
+  )
+
+  test(
+    "T-START-3 the candidate fails and then the old build's own start fails: held, exit 3, nothing else started",
+    async () => {
+      const h = await prepared("start-both")
+      const point = pause(h, "switch-starting")
+      const child = h.start(["apply", "--yes"])
+      await point.reached()
+      h.setControl({ B: { serve: "fail", startTimeout: 4000 }, A: { serve: "fail", startTimeout: 4000 } })
+      point.release()
+      expect(await child.exited).toBe(3)
+      expect(h.state().pending.phase).toBe("stopped-held")
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(registration(h)).toBeUndefined()
+    },
+    T,
+  )
+
+  test(
+    "T-READY-1 a service that answers 503 before 200 is ready once it settles",
+    async () => {
+      const h = await prepared("ready-pause")
+      h.setControl({ B: { serve: "pause:2500" } })
+      ok(await h.run(["apply", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.B)
+    },
+    T,
+  )
+})
+
+describe("identification and stopping", () => {
+  test(
+    "T-STOP-2/3 a registration naming another live process refuses with no stop; a dead one with unchanged content is removed",
+    async () => {
+      const h = await installed("stop-foreign")
+      ok(await h.run(["run", "service", "stop"]))
+      const file = path.join(h.home, "state", "opencode", "service-local.json")
+      fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: process.pid, password: "p" }))
+      const stops = h.records_("service-stop").length
+      const refused = await h.run(["run", "service", "stop"])
+      expect(refused.code).toBe(1)
+      expect(refused.out).toContain("not this home's ACF service")
+      expect(h.records_("service-stop").length).toBe(stops)
+      ok(await h.run(["prepare", "v1.0.0-acf.2"]))
+      const apply = await h.run(["apply", "--yes"])
+      expect(apply.code).toBe(1)
+      expect(h.state().pending).toBeUndefined()
+      fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: 4_000_000, password: "p" }))
+      const stale = await h.run(["run", "service", "stop"])
+      ok(stale)
+      expect(stale.out).toContain("removed its old registration")
+      expect(fs.existsSync(file)).toBe(false)
+    },
+    T,
+  )
+
+  test(
+    "T-STOP-4 no registration while a service of this home runs: refused",
+    async () => {
+      const h = await installed("stop-unregistered")
+      h.setControl({ "*": { noSelfCheck: true } })
+      const pid = registration(h).pid
+      fs.rmSync(path.join(h.home, "state", "opencode", "service-local.json"))
+      const refused = await h.run(["run", "service", "stop"])
+      expect(refused.code).toBe(1)
+      expect(refused.out).toContain("not registered")
+      process.kill(pid)
+    },
+    T,
+  )
+
+  test(
+    "T-STOP-5 acf service stop during an interrupted switch stops an identified service of this home; an unidentified one is refused",
+    async () => {
+      const h = await prepared("stop-pending")
+      const clear = exitAt(h, "switch-admitted")
+      expect((await h.run(["apply", "--yes"])).code).toBe(137)
+      clear()
+      writeLedger(h, (handle) => handle.query("INSERT INTO migration VALUES ('20260101000009_elsewhere', 1)").run())
+      expect((await h.run(["run", "--help"])).code).toBe(1)
+      const stopped = await h.run(["run", "service", "stop"])
+      ok(stopped)
+      expect(registration(h)).toBeUndefined()
+      const file = path.join(h.home, "state", "opencode", "service-local.json")
+      fs.writeFileSync(file, JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: process.pid, password: "p" }))
+      const stops = h.records_("service-stop").length
+      expect((await h.run(["run", "service", "stop"])).code).toBe(1)
+      expect(h.records_("service-stop").length).toBe(stops)
+      fs.rmSync(file)
+    },
+    T,
+  )
+
+  test(
+    "T-ID-1 the service replaced during the wait: nothing is stopped",
+    async () => {
+      const h = await prepared("id-replaced")
+      const point = pause(h, "switch-admitted")
+      const child = h.start(["apply", "--yes"])
+      await point.reached()
+      await h.stopAll()
+      expect(startSlotService(h, "a")).toBe(0)
+      const replaced = registration(h)
+      const stops = h.records_("service-stop").length
+      point.release()
+      expect(await child.exited).toBe(1)
+      expect(h.records_("service-stop").length).toBe(stops)
+      expect(registration(h).pid).toBe(replaced.pid)
+      expect(h.state().pending).toBeUndefined()
+    },
+    T,
+  )
+
+  test(
+    "T-ID-2 a registration that appears between the stop and the start: held, no service start",
+    async () => {
+      const h = await prepared("id-appears")
+      const point = pause(h, "switch-stopped")
+      const child = h.start(["apply", "--yes"])
+      await point.reached()
+      expect(startSlotService(h, "a")).toBe(0)
+      const appeared = registration(h)
+      const starts = h.records_("service-start").filter((item) => item.name === "B").length
+      point.release()
+      expect(await child.exited).toBe(3)
+      expect(h.records_("service-start").filter((item) => item.name === "B").length).toBe(starts)
+      expect(registration(h).pid).toBe(appeared.pid)
+      expect(h.state().pending.phase).toBe("stopped-held")
+    },
+    T,
+  )
+})
+
+describe("windows at the door, locks and interrupted switches", () => {
+  test(
+    "T-ADMIT-1 a window opening when the switch starts is waited for; one opening during the switch opens on the committed build",
+    async () => {
+      const h = await prepared("admit")
+      const hold = path.join(h.home, "..", "hold")
+      fs.writeFileSync(hold, "")
+      const opening = pause(h, "run-admitted")
+      const early = h.start(["run", "C:\\x"], { env: { ACF_FIXTURE_HOLD: hold } })
+      await opening.reached()
+      fs.rmSync(path.join(h.hooks, "run-admitted.reached"))
+      const switching = pause(h, "switch-admitted")
+      const apply = h.start(["apply", "--yes"])
+      await Bun.sleep(1500)
+      expect(fs.existsSync(path.join(h.hooks, "switch-admitted.reached"))).toBe(false)
+      opening.release()
+      await switching.reached()
+      const late = h.start(["run", "C:\\y"])
+      await Bun.sleep(1500)
+      expect(h.records_("client").filter((item) => item.args?.[0] === "C:\\y").length).toBe(0)
+      switching.release()
+      await Bun.sleep(2000)
+      expect(h.state().current.commit).toBe(commits.A)
+      fs.rmSync(hold)
+      expect(await apply.exited).toBe(0)
+      expect(await late.exited).toBe(0)
+      expect(await early.exited).toBe(0)
+      const clients = h.records_("client")
+      expect(clients.find((item) => item.args?.[0] === "C:\\x").name).toBe("A")
+      expect(clients.find((item) => item.args?.[0] === "C:\\y").name).toBe("B")
+    },
+    T,
+  )
+
+  test(
+    "T-LOCK two switches at once: the second refuses; a killed holder releases; acf runs while prepare does",
+    async () => {
+      const h = await prepared("lock")
+      const point = pause(h, "switch-admitted")
+      const first = h.start(["apply", "--yes"])
+      await point.reached()
+      const second = await h.run(["apply", "--yes"])
+      expect(second.code).toBe(1)
+      expect(second.out).toContain("another launcher command is running")
+      first.kill()
+      await first.exited
+      point.release()
+      const recovered = await h.run(["apply", "--yes"])
+      ok(recovered)
+      expect(recovered.out).toContain("Nothing had been stopped")
+      ok(await h.run(["apply", "--yes"]))
+      const preparing = pause(h, "prepare-installed")
+      const prep = h.start(["prepare", "dev", "--yes"])
+      await preparing.reached()
+      ok(await h.run(["run", "--help"]))
+      preparing.release()
+      expect(await prep.exited).toBe(0)
+    },
+    T,
+  )
+
+  test(
+    "T-PEND a kill after the stop: acf refuses, status changes nothing, apply recovers; a kill after the candidate is ready: recovery stops it",
+    async () => {
+      const h = await prepared("pending")
+      const clear = exitAt(h, "switch-stopped")
+      expect((await h.run(["apply", "--yes"])).code).toBe(137)
+      clear()
+      const run = await h.run(["run", "--help"])
+      expect(run.code).toBe(1)
+      expect(run.out).toContain("interrupted")
+      expect((await h.run(["run", "service", "stop"])).out).toContain("not running")
+      const before = fs.readFileSync(path.join(h.home, "launcher", "state.json"), "utf8")
+      const status = await h.run(["status"])
+      ok(status)
+      expect(status.out).toContain("interrupted apply")
+      expect(fs.readFileSync(path.join(h.home, "launcher", "state.json"), "utf8")).toBe(before)
+      const recovered = await h.run(["apply", "--yes"])
+      ok(recovered)
+      expect(recovered.out).toContain("Recovered")
+      ok(await h.run(["run", "--help"]))
+      ok(await h.run(["run", "service", "stop"]))
+
+      const clear2 = exitAt(h, "switch-ready")
+      expect((await h.run(["apply", "--yes"])).code).toBe(137)
+      clear2()
+      expect(registration(h)).toBeDefined()
+      ok(await h.run(["apply", "--yes"]))
+      expect(registration(h)).toBeUndefined()
+      expect(h.state().pending).toBeUndefined()
+      expect(h.state().current.commit).toBe(commits.A)
+
+      ok(await h.run(["run", "--help"]))
+      startSlotService(h, "a")
+      const clear3 = exitAt(h, "switch-admitted")
+      expect((await h.run(["apply", "--yes"])).code).toBe(137)
+      clear3()
+      await h.stopAll()
+      expect(startSlotService(h, "a")).toBe(0)
+      const held = await h.run(["apply", "--yes"])
+      expect(held.code).toBe(3)
+      expect(h.state().pending).toBeDefined()
+    },
+    T,
+  )
+
+  test(
+    "T-BUSY running or unknown sessions ask; with no terminal and no --yes the switch refuses and nothing changes",
+    async () => {
+      const h = await prepared("busy")
+      const pid = registration(h).pid
+      h.setControl({ A: { active: ["ses_1"] } })
+      const busy = await h.run(["apply"])
+      expect(busy.code).toBe(1)
+      expect(busy.out).toContain("1 session is running")
+      expect(registration(h).pid).toBe(pid)
+      expect(h.state().pending).toBeUndefined()
+      h.setControl({ A: { active: "bad" } })
+      const unknown = await h.run(["apply"])
+      expect(unknown.code).toBe(1)
+      expect(unknown.out).toContain("ACF did not say whether sessions are running")
+      ok(await h.run(["apply", "--yes"]))
+    },
+    T,
+  )
+
+  test(
+    "T-SHELL-1 apply and rollback refuse inside an OpenCode shell; prepare runs",
+    async () => {
+      const h = await installed("shell")
+      const env = { OPENCODE_SESSION_ID: "ses_x" }
+      ok(await h.run(["prepare", "v1.0.0-acf.2"], { env }))
+      expect((await h.run(["apply", "--yes"], { env })).out).toContain("not in a shell inside OpenCode")
+      expect((await h.run(["rollback", "--yes"], { env })).code).toBe(1)
+    },
+    T,
+  )
+})
+
+describe("environment and settings", () => {
+  test(
+    "T-ENV-1 ambient location variables never reach OpenCode; T-SMOKE-1 the private start sees no project, config or provider variables",
+    async () => {
+      const ambient: Record<string, string> = {
+        XDG_DATA_HOME: "C:\\elsewhere",
+        OPENCODE_CONFIG_CONTENT: "{}",
+        OPENCODE_SERVICE_FILE: "C:\\other\\service-local.json",
+        ANTHROPIC_API_KEY: "secret",
+        [WIN ? "opencode_config" : "OPENCODE_CONFIG"]: "C:\\x.json",
+      }
+      const h = track(home("env", ambient))
+      fs.writeFileSync(path.join(h.home, "..", "opencode.json"), "{}")
+      fs.mkdirSync(path.join(h.home, "..", ".opencode"), { recursive: true })
+      ok(await h.install(c, "v1.0.0-acf.1"))
+      const records = serves(h, "A")
+      const smoke = records.find((item) => item.env.OPENCODE_TEST_HOME?.includes("smoke-"))
+      const live = records.find((item) => !item.env.OPENCODE_TEST_HOME)
+      const keys = (env: Record<string, string>) => Object.keys(env).map((key) => key.toUpperCase())
+      expect(live.env.XDG_DATA_HOME).toBe(path.join(h.home, "data"))
+      expect(live.env.OPENCODE_DB).toBe(db(h))
+      for (const name of ["OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_SERVICE_FILE"]) expect(keys(live.env)).not.toContain(name)
+      expect(smoke.env.OPENCODE_DISABLE_PROJECT_CONFIG).toBe("1")
+      expect(smoke.env.OPENCODE_DISABLE_CLAUDE_CODE).toBe("1")
+      expect(keys(smoke.env)).not.toContain("ANTHROPIC_API_KEY")
+      expect(keys(smoke.env)).not.toContain("OPENCODE_CONFIG_CONTENT")
+      expect(smoke.env.OPENCODE_DB.startsWith(path.join(h.home, "tmp"))).toBe(true)
+      expect(fs.readdirSync(path.join(h.home, "tmp"))).toEqual([])
+    },
+    T,
+  )
+
+  test(
+    "T-ENV-2/3 saved settings that move ACF's folders refuse; an unrelated name does not; an edit during the wait refuses before start",
+    async () => {
+      const h = await prepared("settings")
+      const original = fs.readFileSync(settingsFile(h), "utf8")
+      const withEnv = (env: Record<string, string>) => JSON.stringify({ ...JSON.parse(original), env })
+      fs.writeFileSync(settingsFile(h), withEnv({ OPENCODE_DB: "C:\\other.db" }))
+      expect((await h.run(["run", "--help"])).out).toContain("would move ACF's folders")
+      expect((await h.run(["apply", "--yes"])).code).toBe(1)
+      fs.writeFileSync(settingsFile(h), "{ not json")
+      expect((await h.run(["run", "--help"])).code).toBe(1)
+      fs.writeFileSync(settingsFile(h), withEnv({ FOO: "bar" }))
+      ok(await h.run(["run", "--help"]))
+      fs.writeFileSync(settingsFile(h), original)
+      const point = pause(h, "switch-admitted")
+      const child = h.start(["apply", "--yes"])
+      await point.reached()
+      fs.writeFileSync(settingsFile(h), withEnv({ XDG_DATA_HOME: "C:\\elsewhere" }))
+      const starts = h.records_("service-start").filter((item) => item.name === "B").length
+      point.release()
+      expect(await child.exited).toBe(3)
+      expect(h.records_("service-start").filter((item) => item.name === "B").length).toBe(starts)
+    },
+    T,
+  )
+
+  test(
+    "T-ENV-4 a data folder that is a junction or link refuses",
+    async () => {
+      const h = await installed("junction")
+      ok(await h.run(["run", "service", "stop"]))
+      const data = path.join(h.home, "data")
+      fs.renameSync(data, data + "-real")
+      fs.symlinkSync(data + "-real", data, WIN ? "junction" : "dir")
+      const run = await h.run(["run", "--help"])
+      expect(run.code).toBe(1)
+      expect(run.out).toContain("link or junction")
+      if (WIN) fs.rmdirSync(data) // removes the junction, never its target
+      else fs.unlinkSync(data)
+      fs.renameSync(data + "-real", data)
+      ok(await h.run(["run", "--help"]))
+    },
+    T,
+  )
+
+  test(
+    "T-STATUS-1 install and status print the config folder and files, the isc.jsonc path and the console.launcher value; status writes nothing",
+    async () => {
+      const h = await installed("status")
+      const config = path.join(h.home, "config", "opencode")
+      // SQLite's own reader side files (-wal, -shm) may appear beside the database; status changes nothing else.
+      const listing = () =>
+        fs
+          .readdirSync(h.home, { recursive: true })
+          .map(String)
+          .filter((item) => !/acf\.db-(wal|shm)$/.test(item))
+          .sort()
+          .join("|")
+      const check = async (files: string[], expected: string) => {
+        for (const name of ["opencode.json", "opencode.jsonc"]) fs.rmSync(path.join(config, name), { force: true })
+        for (const name of files) fs.writeFileSync(path.join(config, name), "{}")
+        const before = listing()
+        const state = fs.readFileSync(path.join(h.home, "launcher", "state.json"), "utf8")
+        const result = await h.run(["status"])
+        ok(result)
+        expect(result.out).toContain(`Configuration folder: ${config}`)
+        expect(result.out).toContain(expected)
+        expect(result.out).toContain(path.join(config, "isc.jsonc"))
+        const line = result.out.split("\n").find((item) => item.trim().startsWith("["))!
+        const argv = JSON.parse(line.trim())
+        expect(argv[0]).toBe(process.execPath)
+        expect(argv.filter((item: string) => item === "{folder}").length).toBe(1)
+        expect(argv.filter((item: string) => item === "{session}").length).toBe(1)
+        expect(argv).toContain(path.join(h.home, "launcher", "launcher.ts"))
+        expect(listing()).toBe(before)
+        expect(fs.readFileSync(path.join(h.home, "launcher", "state.json"), "utf8")).toBe(state)
+      }
+      await check([], "save acf/config/opencode.example.jsonc")
+      await check(["opencode.jsonc"], "config files there: opencode.jsonc")
+      await check(["opencode.json"], "config files there: opencode.json")
+      await check(["opencode.json", "opencode.jsonc"], "config files there: opencode.json, opencode.jsonc")
+    },
+    T,
+  )
+})
+
+describe("run and wrappers", () => {
+  test(
+    "T-RUN-1/2 no arguments and '.' become the caller's folder; other arguments pass unchanged; exit codes pass through",
+    async () => {
+      const h = await installed("run")
+      const caller = path.join(h.home, "..")
+      const args = async (...list: string[]) => {
+        ok(await h.run(["run", ...list], { env: { ACF_CALLER_CWD: caller } }))
+        return h.records_("client").at(-1).args
+      }
+      expect(await args()).toEqual([caller])
+      expect(await args(".")).toEqual([caller])
+      expect(await args("--help")).toEqual(["--help"])
+      expect(await args("./x")).toEqual(["./x"])
+      h.setControl({ A: { clientExit: 7 } })
+      expect((await h.run(["run", "--help"])).code).toBe(7)
+      h.setControl({})
+      const relative = await h.run(["run", "relative", "--session", "ses_abc"])
+      expect(relative.code).toBe(1)
+    },
+    T,
+  )
+
+  test.if(WIN)(
+    "T-WRAP acf.cmd from a folder with spaces and non-ASCII letters; acf-rollback.cmd keeps its exit code without pausing",
+    async () => {
+      const h = await installed("wrap")
+      const folder = path.join(h.home, "..", "a folder é")
+      fs.mkdirSync(folder)
+      const cmd = (file: string, args: string[] = [], env: Record<string, string> = {}) =>
+        Bun.spawnSync({ cmd: ["cmd.exe", "/d", "/c", file, ...args], cwd: folder, env: { ...h.env, ...env } })
+      expect(cmd(path.join(h.home, "acf.cmd")).exitCode).toBe(0)
+      expect(h.records_("client").at(-1).args).toEqual([folder])
+      const rollback = cmd(path.join(h.home, "acf-rollback.cmd"), [], { ACF_NO_PAUSE: "1" })
+      expect(rollback.exitCode).toBe(1)
+      expect(rollback.stderr.toString()).toContain("no previous build")
+    },
+    T,
+  )
+})

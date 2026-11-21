@@ -1,0 +1,190 @@
+// A fake OpenCode CLI for the launcher's tests, copied into each fixture build as packages/cli/src/index.ts.
+// It keeps the contracts the launcher relies on: `service start` spawns `serve --service` from its own path (as Core's
+// selfCommand does), the service writes a registration and answers /api/info and /api/session/active with its password,
+// `service stop` signals the registered PID, and the service applies the build's migrations to OPENCODE_DB at boot.
+// Behaviour switches come from the JSON file ACF_FIXTURE_CONTROL, keyed by this build's name; every process records
+// its argv, folder and environment under ACF_FIXTURE_RECORDS.
+
+import fs from "node:fs"
+import path from "node:path"
+import os from "node:os"
+import crypto from "node:crypto"
+import { spawn } from "node:child_process"
+import { Database } from "bun:sqlite"
+
+const start = process.cwd()
+const entry = path.resolve(process.argv[1])
+const root = path.resolve(path.dirname(entry), "..", "..", "..")
+const name: string = JSON.parse(fs.readFileSync(path.join(root, "fixture.json"), "utf8")).name
+const control = (): Record<string, any> => {
+  try {
+    const all = JSON.parse(fs.readFileSync(process.env.ACF_FIXTURE_CONTROL!, "utf8"))
+    return { ...(all["*"] ?? {}), ...(all[name] ?? {}) }
+  } catch {
+    return {}
+  }
+}
+// The launcher's private test start passes no ACF_FIXTURE_* variables; its records go beside the build.
+const record = (kind: string, extra: Record<string, unknown> = {}) => {
+  const dir = process.env.ACF_FIXTURE_RECORDS ?? path.join(root, ".fixture-records")
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, `${Date.now()}-${process.pid}-${kind}.json`)
+  fs.writeFileSync(file, JSON.stringify({ name, kind, pid: process.pid, argv: process.argv, cwd: process.cwd(), env: process.env, ...extra }))
+}
+const xdg = (variable: string, fallback: string[]) => path.join(process.env[variable] ?? path.join(os.homedir(), ...fallback), "opencode")
+const registration = path.join(xdg("XDG_STATE_HOME", [".local", "state"]), "service-local.json")
+const settingsFile = path.join(xdg("XDG_CONFIG_HOME", [".config"]), "service-local.json")
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const readJson = (file: string) => {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"))
+  } catch {
+    return undefined
+  }
+}
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+async function probe(reg: any) {
+  try {
+    const response = await fetch(new URL("/api/info", reg.url), {
+      headers: { authorization: "Basic " + Buffer.from("opencode:" + reg.password).toString("base64") },
+      signal: AbortSignal.timeout(1000),
+    })
+    return response.status
+  } catch {
+    return undefined
+  }
+}
+const self = [process.execPath, "--cwd", start, "--no-env-file", "--no-install", entry]
+
+async function ensure() {
+  const limit = control().startTimeout ?? 15_000
+  const until = Date.now() + limit
+  let child: ReturnType<typeof spawn> | undefined
+  let exited = false
+  for (;;) {
+    const reg = readJson(registration)
+    if (reg && alive(reg.pid)) {
+      const status = await probe(reg)
+      if (status === 200) return reg.url as string
+      if (status === 500) throw new Error("Background service failed to start")
+    } else if (!child) {
+      child = spawn(self[0], [...self.slice(1), "serve", "--service"], { detached: true, stdio: "ignore", windowsHide: true })
+      child.once("exit", () => (exited = true))
+      child.unref()
+    } else if (exited) throw new Error("Background service exited before it was ready")
+    if (Date.now() > until) throw new Error("Timed out waiting for the background service to start")
+    await sleep(100)
+  }
+}
+
+async function stop() {
+  const text = fs.existsSync(registration) ? fs.readFileSync(registration, "utf8") : undefined
+  if (!text) return
+  const reg = JSON.parse(text)
+  try {
+    process.kill(reg.pid, "SIGTERM")
+  } catch {}
+  for (let i = 0; i < 100 && alive(reg.pid); i++) await sleep(50)
+  if (fs.existsSync(registration) && fs.readFileSync(registration, "utf8") === text) fs.rmSync(registration, { force: true })
+}
+
+function migrate() {
+  fs.mkdirSync(path.dirname(process.env.OPENCODE_DB!), { recursive: true })
+  const db = new Database(process.env.OPENCODE_DB!, { create: true })
+  db.exec("PRAGMA journal_mode = WAL")
+  const ids: string[] = JSON.parse(fs.readFileSync(path.join(root, "migrations.json"), "utf8"))
+  const tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]
+  if (!tables.some((table) => table.name === "session")) {
+    db.exec("CREATE TABLE session (id TEXT PRIMARY KEY)")
+    db.exec("CREATE TABLE sentinel (value TEXT)")
+    db.exec("CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)")
+    db.query("INSERT INTO sentinel (value) VALUES ('kept')").run()
+  }
+  db.exec("CREATE TABLE IF NOT EXISTS migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)")
+  const have = new Set((db.query("SELECT id FROM migration").all() as { id: string }[]).map((row) => row.id))
+  for (const id of ids) if (!have.has(id)) db.query("INSERT INTO migration (id, time_completed) VALUES (?, ?)").run(id, Date.now())
+  db.close()
+}
+
+async function serve() {
+  const settings = readJson(settingsFile) ?? {}
+  const mode: string = control().serve ?? "ready"
+  record("serve", { mode })
+  if (control().migrate !== false) migrate()
+  if (mode === "exit-after-migrate") process.exit(1)
+  const password = crypto.randomBytes(16).toString("hex")
+  const born = Date.now()
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: settings.port ?? 0,
+    fetch(request) {
+      const auth = request.headers.get("authorization")
+      if (auth !== "Basic " + Buffer.from("opencode:" + password).toString("base64")) return new Response("no", { status: 401 })
+      const url = new URL(request.url)
+      const current: string = control().serve ?? mode
+      if (url.pathname === "/api/info") {
+        const pause = /^pause:(\d+)$/.exec(current)
+        const status = current === "never" ? 503 : current === "fail" ? 500 : pause && Date.now() - born < Number(pause[1]) ? 503 : 200
+        return Response.json({ version: "local", pid: process.pid }, { status })
+      }
+      if (url.pathname === "/api/session/active") {
+        const active = control().active
+        if (active === "bad") return new Response("not json", { status: 200 })
+        return Response.json({ data: Object.fromEntries((active ?? []).map((id: string) => [id, { type: "running" }])) })
+      }
+      return new Response("not found", { status: 404 })
+    },
+  })
+  const info = { id: crypto.randomUUID(), version: "local", url: `http://127.0.0.1:${server.port}`, pid: process.pid, password }
+  fs.mkdirSync(path.dirname(registration), { recursive: true })
+  const temp = `${registration}.${process.pid}.tmp`
+  fs.writeFileSync(temp, JSON.stringify(info))
+  fs.renameSync(temp, registration)
+  const text = JSON.stringify(info)
+  const owned = () => fs.existsSync(registration) && fs.readFileSync(registration, "utf8") === text
+  const leave = () => {
+    if (owned()) fs.rmSync(registration, { force: true })
+    process.exit(0)
+  }
+  process.on("SIGTERM", leave)
+  setInterval(() => {
+    if (!owned() && !control().noSelfCheck) process.exit(0)
+  }, 500)
+}
+
+async function main() {
+  const args = process.argv.slice(2)
+  if (args[0] === "serve" && args[1] === "--service") return serve()
+  if (args[0] === "service") {
+    record(`service-${args[1]}`)
+    if (args[1] === "start") {
+      try {
+        console.log(await ensure())
+        process.exit(0)
+      } catch (error: any) {
+        console.error(error.message)
+        process.exit(1)
+      }
+    }
+    if (args[1] === "stop") return stop().then(() => process.exit(0))
+    if (args[1] === "status") {
+      const reg = readJson(registration)
+      console.log(reg && alive(reg.pid) ? reg.url : "stopped")
+      process.exit(0)
+    }
+  }
+  record("client", { args })
+  if (control().clientEnsure) await ensure().catch(() => undefined)
+  const hold = process.env.ACF_FIXTURE_HOLD
+  if (hold) while (fs.existsSync(hold)) await sleep(100)
+  process.exit(control().clientExit ?? 0)
+}
+
+main()
