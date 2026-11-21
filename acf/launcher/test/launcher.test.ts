@@ -1485,4 +1485,25 @@ describe("second review fixes", () => {
     },
     T,
   )
+
+  test(
+    "T-STOP-7 acf-update stop does not report 'not running' when a service registers while it checks",
+    async () => {
+      const h = await installed("stop-appeared")
+      ok(await h.run(["stop"]))
+      expect(registration(h)).toBeUndefined()
+      const gate = pause(h, "stop-checked")
+      const pending = h.run(["stop"])
+      await gate.reached()
+      expect(startSlotService(h, "a")).toBe(0)
+      expect(registration(h)).toBeDefined()
+      gate.release()
+      const held = await pending
+      expect(held.code, held.out).toBe(3)
+      expect(held.out).toContain("appeared while checking")
+      ok(await h.run(["stop"]))
+      expect(registration(h)).toBeUndefined()
+    },
+    T,
+  )
 })

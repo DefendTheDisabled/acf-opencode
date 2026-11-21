@@ -2018,16 +2018,24 @@ async function stopCommand(args: string[]) {
       return [...listing.procs.map((proc) => summary(L, proc)), ...(listing.unknown.length ? [unreadable(listing.unknown)] : [])]
     }
     if (found.kind !== "ok") {
+      await hook("stop-checked")
       const open = await others()
       if (open.length)
         refuse(`not confirmed: no service is registered now, but ${open.join("; ")} can start one. Close or wait for them, then run acf-update stop again.`, 3)
+      // A command that registered a service and ended between the first check and the listing is seen only here.
+      const again = await identifyClean(L)
+      if (again.kind !== "none")
+        refuse(`not confirmed: a service ${again.kind === "ok" ? `(process ${again.reg.pid}) ` : ""}appeared while checking; run acf-update stop again.`, 3)
       return say("ACF's service is not running."), 0
     }
     const known = [state.current?.slot, state.pending?.to.slot].filter(Boolean)
     if (!known.includes(found.slot)) refuse(`not stopped: the running service is slot ${found.slot}'s, which is not this home's current build`)
     await stopService(L, cfg, found)
     say("ACF's service is stopped.")
-    const open = await others()
+    const open = await others().catch((err) => {
+      say(`Could not check for windows or commands that could start it again: ${err instanceof Error ? err.message : String(err)}`)
+      return []
+    })
     if (open.length) say(`Still open, and able to start it again: ${open.join("; ")}.`)
     return 0
   } finally {

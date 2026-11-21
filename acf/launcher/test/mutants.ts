@@ -55,6 +55,7 @@ const mutants: Mutant[] = [
   { id: "M43 --fresh refuses the interrupted install's own database", test: "T-INSTALL-9", find: "state?.fresh_db !== true && !resuming)", replace: "state?.fresh_db !== true)" },
   { id: "M44 a resumed install drops its record before its checks", test: "T-INSTALL-10", find: "    // The record stays until this attempt's own switch replaces it or commits, so a refusal below leaves the same\n", replace: "    delete state.pending\n    saveState(L, state)\n" },
   { id: "M45 acf-update stop reports not running while a command of the home runs", test: "T-STOP-6", find: "      if (open.length)\n        refuse(`not confirmed:", replace: "      if (false)\n        refuse(`not confirmed:" },
+  { id: "M46 acf-update stop reports not running without checking for a service again", test: "T-STOP-7", find: "      if (again.kind !== \"none\")", replace: "      if (false)" },
 ]
 
 const dirOf = path.resolve(import.meta.dir, "..")
