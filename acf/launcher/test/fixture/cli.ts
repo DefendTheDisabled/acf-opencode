@@ -179,6 +179,13 @@ async function serve() {
 
 async function main() {
   const args = process.argv.slice(2)
+  // As OpenCode's command framework does, help is printed and no command runs.
+  if (args.includes("--help") || args.includes("-h")) {
+    record("help", { args })
+    console.log("usage: fixture")
+    process.exit(0)
+  }
+  if (args[0] === "--print-logs") args.shift()
   if (args[0] === "serve" && args[1] === "--service") return serve()
   if (args[0] === "service") {
     record(`service-${args[1]}`)
@@ -195,6 +202,17 @@ async function main() {
       }
     }
     if (args[1] === "stop") return stop().then(() => process.exit(0))
+    // As OpenCode's restart does: stop whatever is registered, then ensure a service of this build.
+    if (args[1] === "restart") {
+      await stop()
+      try {
+        console.log(await ensure())
+        process.exit(0)
+      } catch (error: any) {
+        console.error(error.message)
+        process.exit(1)
+      }
+    }
     if (args[1] === "status") {
       const reg = readJson(registration)
       console.log(reg && alive(reg.pid) ? reg.url : "stopped")

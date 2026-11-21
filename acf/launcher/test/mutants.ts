@@ -12,16 +12,16 @@ type Mutant = { id: string; test: string; find: string; replace: string }
 
 const mutants: Mutant[] = [
   { id: "M01 fallback start without the boot guard", test: "T-MIG-2", find: "  const guard = bootGuard(L, state, pending.from)\n", replace: "  const guard = () => slotMigrations(L, pending.from!.slot) as MigrationSet | string\n" },
-  { id: "M02 clear pending on a matching ledger without the binding checks", test: "T-ENV-2/3", find: "  const blocked = bootable(L, state, state.current)", replace: "  const blocked = plan(L, state, slotMigrations(L, state.current!.slot)).kind === \"boot\" ? undefined : \"x\"" },
+  { id: "M02 clear pending on a matching ledger without the binding checks", test: "T-ENV-2/3", find: "  const blocked = bootable(L, state, state.current)\n  if (blocked === undefined) {", replace: "  const blocked = plan(L, state, slotMigrations(L, state.current!.slot)).kind === \"boot\" ? undefined : \"x\"\n  if (blocked === undefined) {" },
   { id: "M03 clear pending before the fallback is ready", test: "T-START-3", find: "  pending.fallback = true\n  pending.phase = \"starting\"\n  saveState(L, state)\n", replace: "  delete state.pending\n  saveState(L, state)\n" },
   { id: "M04 read the selection before the admission lock", test: "T-ADMIT-1", find: '  const admission = await lock(L, "admission", "ACF is switching builds; this window opens when it is done (Ctrl+C to leave).")\n  await hook("run-admitted")\n  const cfg = loadConfig(L)\n  const state = loadState(L)', replace: '  const cfg = loadConfig(L)\n  const state = loadState(L)\n  const admission = await lock(L, "admission", "ACF is switching builds; this window opens when it is done (Ctrl+C to leave).")\n  await hook("run-admitted")' },
   { id: "M05 spawn after releasing the admission lock", test: "T-ADMIT-1", find: '  await hook("run-spawning")', replace: '  unlock(admission)\n  await hook("run-spawning")' },
   { id: "M06 stop without identifying again after the wait", test: "T-ID-1", find: "    const now = await identifyClean(L)\n    if (now.kind === \"held\") abandon", replace: "    const now = first\n    if (now.kind === \"held\") abandon" },
   {
-    id: "M07 start without checking for a new registration",
+    id: "M07 start without checking for a registration or a running service",
     test: "T-ID-2",
-    find: "  const before = await identifyClean(L)\n  if (before.kind !== \"none\")\n    return {\n      ok: false,\n      held: true,\n      spawned: false,\n      reason: before.kind === \"held\" ? before.reason : `a service is already registered (process ${before.reg.pid}); nothing was started`,\n    }\n",
-    replace: "",
+    find: "  const before = await identifyClean(L)\n  if (before.kind !== \"none\")\n    return {\n      ok: false,\n      held: true,\n      spawned: false,\n      reason: before.kind === \"held\" ? before.reason : `a service is already registered (process ${before.reg.pid}); nothing was started`,\n    }\n  // The last checks, immediately before the spawn.\n  const expect = guard()\n  if (typeof expect === \"string\") return { ok: false, spawned: false, reason: expect }\n  if (fs.existsSync(L.registration)) return { ok: false, held: true, spawned: false, reason: \"a registration appeared before start; nothing was started\" }\n",
+    replace: "  const expect = guard()\n  if (typeof expect === \"string\") return { ok: false, spawned: false, reason: expect }\n",
   },
   { id: "M08 acf service stop without identification", test: "T-STOP-5", find: "    if (found.kind === \"held\") refuse(`not stopped: ${found.reason}`)", replace: "    if (found.kind === \"held\") return (await command(opencode(L, cfg.bun, state.current!.slot, [\"service\", \"stop\"]), layoutEnv(L), timing.stop)).code" },
   { id: "M09 plan a boot from the recorded list instead of the slot", test: "T-SLOT-1", find: "  return slotMigrations(L, build.slot)\n}", replace: "  return build.migrations\n}" },
@@ -36,12 +36,16 @@ const mutants: Mutant[] = [
   { id: "M18 the private start reads project config", test: "T-ENV-1", find: "    OPENCODE_DISABLE_PROJECT_CONFIG: \"1\",\n", replace: "" },
   { id: "M19 remove a stale registration without reading it again", test: "T-STALE-1", find: "  await hook(\"stale-remove\")\n  if (readRegistration(L) !== found.text || alive(found.reg.pid)) return false\n", replace: "  await hook(\"stale-remove\")\n" },
   { id: "M20 resume an interrupted install without the boot checks", test: "T-INSTALL-6", find: "      const expect = bootGuard(L, state, to)()\n", replace: "      const expect = to.migrations as MigrationSet | string\n" },
-  { id: "M21 recover while a stop or start command may still run", test: "T-HELPER-1", find: "  const helpers = await clients(L)\n  if (helpers.length)\n    return leave(", replace: "  const helpers = [] as Proc[]\n  if (helpers.length)\n    return leave(" },
+  { id: "M21 recover while a stop or start command may still run", test: "T-HELPER-1", find: "  if (helpers.length)\n    return leave(", replace: "  if (false)\n    return leave(" },
   { id: "M22 retry the recorded build, not one prepared since", test: "T-FIX-1", find: "  const target = state.next && state.next.slot === pending.to.slot && state.slots[state.next.slot] === \"ready\" ? state.next : pending.to\n", replace: "  const target = pending.to\n" },
   { id: "M23 no check of the test database's migrations", test: "T-SMOKE-2", find: "      else if (!sameIds(ledger.ids, migrations))", replace: "      else if (false)" },
   { id: "M24 restart, set and unset bypass the identified stop", test: "T-LIFE-1", find: "const LIFECYCLE = [\"stop\", \"restart\", \"set\", \"unset\"]", replace: "const LIFECYCLE = [\"stop\"]" },
-  { id: "M25 no check of the database after the start", test: "T-START-4", find: "  if (ledger.kind !== \"ok\" || !sameIds(ledger.ids, expect))\n", replace: "  if (false)\n" },
+  { id: "M25 no check of the database after the start", test: "T-START-4", find: "const sameIds = (ids: string[], set: MigrationSet) => ", replace: "const sameIds = (ids: string[], set: MigrationSet) => true || " },
   { id: "M26 identify a 200 that names no process", test: "T-READY-4", find: "    if (answer?.status === 200 && answer.pid === found.reg.pid) {", replace: "    if (answer?.status === 200) {" },
+  { id: "M27 clear a fallback record without the boot checks", test: "T-FALLBACK-1", find: "        const problem = readyCheck(L, state, pending.from, found)\n", replace: "        const problem = undefined as string | undefined\n" },
+  { id: "M28 help runs the lifecycle stop", test: "T-LIFE-1", find: "  if (args.some((arg) => arg === \"--help\" || arg === \"-h\")) return undefined\n", replace: "" },
+  { id: "M29 set and unset pass on while ACF runs", test: "T-LIFE-1", find: "      if (found.kind !== \"none\")\n        refuse(`stop ACF first", replace: "      if (false)\n        refuse(`stop ACF first" },
+  { id: "M30 a held rollback gets a replacement build", test: "T-HELD-2", find: "    if (held.verb !== \"apply\") refuse(", replace: "    if (false) refuse(" },
 ]
 
 const dirOf = path.resolve(import.meta.dir, "..")

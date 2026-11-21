@@ -333,7 +333,7 @@ describe("migrations", () => {
       const back = await h.run(["rollback", "--yes"])
       expect(back.code).toBe(1)
       expect(back.out).toContain(`acf-rollback cannot return to v1.0.0-acf.1 (${commits.A.slice(0, 10)})`)
-      expect(back.out).toContain("v1.1.0-acf.1 migrated this database")
+      expect(back.out).toContain("in the update to v1.1.0-acf.1")
       expect(back.out).toContain("does not restore databases")
       expect(registration(h).pid).toBe(registration(h).pid)
       expect((await h.run(["status"])).out).toContain("acf-rollback cannot return to v1.0.0-acf.1")
@@ -924,24 +924,51 @@ describe("review fixes", () => {
   const regFile = (h: Home) => path.join(h.home, "state", "opencode", "service-local.json")
 
   test(
-    "T-LIFE-1 acf service restart, set and unset stop through the identified stop; a foreign registration refuses them with no stop",
+    "T-LIFE-1 lifecycle commands: stop and restart use the identified stop; help, extra arguments, misplaced or unsupported forms stop nothing; set and unset wait for ACF to be stopped",
     async () => {
       const h = await installed("lifecycle")
-      const stops = h.records_("service-stop").length
-      ok(await h.run(["run", "service", "restart"]))
-      expect(h.records_("service-stop").length).toBe(stops + 1)
-      expect(h.records_("client").at(-1).args).toEqual(["service", "restart"])
-      expect(registration(h)).toBeUndefined()
-      const other = bystander()
-      fs.writeFileSync(regFile(h), JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: other.pid, password: "p" }))
-      const clients = h.records_("client").length
-      for (const args of [["service", "set", "port", "1234"], ["service", "unset", "port"], ["service", "restart"]]) {
+      const stops = () => h.records_("service-stop").length
+      const pid = () => registration(h)?.pid
+      const s0 = stops()
+      const p0 = pid()
+      // Help, extra arguments, misplaced commands, uninstall and set/unset while running: zero stops, same service.
+      ok(await h.run(["run", "service", "stop", "--help"]))
+      for (const [args, text] of [
+        [["service", "stop", "now"], "takes no arguments"],
+        [["service", "restart", "now"], "takes no arguments"],
+        [["--session", "ses_x", "service", "stop"], "write the command first"],
+        [["uninstall"], "not supported"],
+        [["service", "set", "port", "not-a-port"], "stop ACF first"],
+        [["service", "unset", "port"], "stop ACF first"],
+      ] as const) {
         const refused = await h.run(["run", ...args])
         expect(refused.code, refused.out).toBe(1)
-        expect(refused.out).toContain("not stopped")
+        expect(refused.out).toContain(text)
       }
-      expect(h.records_("service-stop").length).toBe(stops + 1)
-      expect(h.records_("client").length).toBe(clients)
+      expect(stops()).toBe(s0)
+      expect(pid()).toBe(p0)
+      expect(h.records_("service-set").length).toBe(0)
+      // restart: the launcher's stop, then OpenCode's restart starts the current build again.
+      ok(await h.run(["run", "service", "restart"]))
+      expect(stops()).toBe(s0 + 1)
+      expect(h.records_("service-restart").length).toBe(1)
+      expect(pid()).toBeDefined()
+      expect(pid()).not.toBe(p0)
+      // --print-logs may come first.
+      ok(await h.run(["run", "--print-logs", "service", "stop"]))
+      expect(registration(h)).toBeUndefined()
+      // With ACF stopped, set passes on to OpenCode.
+      ok(await h.run(["run", "service", "set", "port", "28999"]))
+      expect(h.records_("service-set").length).toBe(1)
+      // A foreign registration: restart and stop refuse with no stop, set refuses.
+      const other = bystander()
+      fs.writeFileSync(regFile(h), JSON.stringify({ id: "x", version: "local", url: "http://127.0.0.1:9", pid: other.pid, password: "p" }))
+      const s1 = stops()
+      for (const args of [["service", "restart"], ["service", "stop"], ["service", "set", "port", "1234"]]) {
+        const refused = await h.run(["run", ...args])
+        expect(refused.code, refused.out).toBe(1)
+      }
+      expect(stops()).toBe(s1)
       expect(other.alive()).toBe(true)
       other.end()
       fs.rmSync(regFile(h))
@@ -949,6 +976,80 @@ describe("review fixes", () => {
     T,
   )
 
+  test(
+    "T-STATE-1 a stale registration reached through a redirected state folder is left as it is",
+    async () => {
+      const h = await installed("state-link")
+      ok(await h.run(["run", "service", "stop"]))
+      const state = path.join(h.home, "state", "opencode")
+      const elsewhere = path.join(h.home, "..", "elsewhere-state")
+      fs.renameSync(state, elsewhere)
+      fs.symlinkSync(elsewhere, state, WIN ? "junction" : "dir")
+      const stale = JSON.stringify({ id: "old", version: "local", url: "http://127.0.0.1:9", pid: 4_000_000, password: "p" })
+      fs.writeFileSync(path.join(elsewhere, "service-local.json"), stale)
+      try {
+        const refused = await h.run(["run", "service", "stop"])
+        expect(refused.code, refused.out).toBe(1)
+        expect(refused.out).toContain("link or junction")
+        expect(fs.readFileSync(path.join(elsewhere, "service-local.json"), "utf8")).toBe(stale)
+      } finally {
+        if (WIN) fs.rmdirSync(state)
+        else fs.unlinkSync(state)
+        fs.renameSync(elsewhere, state)
+        fs.rmSync(path.join(state, "service-local.json"), { force: true })
+      }
+    },
+    T,
+  )
+
+  test(
+    "T-FALLBACK-1 a launcher killed once the build you had is ready again: recovery clears only if its slot still holds",
+    async () => {
+      const h = await prepared("fallback-ready")
+      h.setControl({ B: { serve: "fail", startTimeout: 4000 } })
+      const clear = exitAt(h, "fallback-ready")
+      expect((await h.run(["apply", "--yes"])).code).toBe(137)
+      clear()
+      expect(h.state().pending.fallback).toBe(true)
+      const slotA = path.join(h.home, "slots", "a")
+      git(slotA, "checkout", "--quiet", "--detach", commits.D)
+      const held = await h.run(["apply", "--yes"])
+      expect(held.code, held.out).toBe(3)
+      expect(held.out).toContain("the build you had runs")
+      expect(h.state().pending).toBeDefined()
+      git(slotA, "checkout", "--quiet", "--detach", commits.A)
+      const recovered = await h.run(["apply", "--yes"])
+      ok(recovered)
+      expect(recovered.out).toContain("the build you had")
+      expect(h.state().pending).toBeUndefined()
+      expect(h.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
+
+  test(
+    "T-HELD-2 a held rollback whose current build can start is not given a replacement; running it again recovers",
+    async () => {
+      const h = await prepared("held-rollback")
+      ok(await h.run(["apply", "--yes"]))
+      const original = fs.readFileSync(settingsFile(h), "utf8")
+      const point = pause(h, "switch-admitted")
+      const child = h.start(["rollback", "--yes"])
+      await point.reached()
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ ...JSON.parse(original), env: { XDG_DATA_HOME: "C:\\elsewhere" } }))
+      point.release()
+      expect(await child.exited).toBe(3)
+      expect(h.state().pending.phase).toBe("stopped-held")
+      fs.writeFileSync(settingsFile(h), original)
+      const prep = await h.run(["prepare", "dev", "--yes"])
+      expect(prep.code, prep.out).toBe(1)
+      expect(prep.out).toContain("resolved by running it again")
+      expect(h.state().previous.commit).toBe(commits.A)
+      ok(await h.run(["rollback", "--yes"]))
+      expect(h.state().pending).toBeUndefined()
+    },
+    T,
+  )
   test(
     "T-STALE-1 a registration rewritten while an old one is being removed is kept",
     async () => {
@@ -1077,7 +1178,7 @@ describe("review fixes", () => {
       expect(h.state().migrated).toEqual([expect.objectContaining({ by: commits.C2, from: commits.A, ids: ["20260201000000_three"] })])
       const back = await h.run(["rollback", "--yes"])
       expect(back.code).toBe(1)
-      expect(back.out).toContain("v1.1.0-acf.2 migrated this database")
+      expect(back.out).toContain("in the update to v1.1.0-acf.2")
       expect(h.sentinel()).toEqual(["kept"])
     },
     T,

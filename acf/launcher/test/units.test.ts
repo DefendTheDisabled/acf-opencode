@@ -166,6 +166,15 @@ describe("Windows command lines", () => {
     ])
     expect(internal.splitWindows('bun a\\\\"b c" d\\e "f\\"g" h""i')).toEqual(["bun", "a\\b c", "d\\e", 'f"g', "hi"])
   })
+  test("a process uses a slot when an argument is the slot's folder itself or inside it (a package install names the folder)", () => {
+    const L = internal.layout(WIN ? "C:\\h" : "/h")
+    const slot = path.join(L.slots, "b")
+    expect(internal.uses(L, { pid: 1, argv: ["bun", "install", "--cwd", slot, "--frozen-lockfile"] }, slot)).toBe(true)
+    expect(internal.uses(L, { pid: 1, argv: ["bun", "install", "--cwd", slot + path.sep] }, slot)).toBe(true)
+    expect(internal.uses(L, { pid: 1, argv: ["bun", path.join(slot, "x.ts")] }, slot)).toBe(true)
+    expect(internal.uses(L, { pid: 1, argv: ["bun", "install", "--cwd", slot + "x"] }, slot)).toBe(false)
+    expect(internal.uses(L, { pid: 1, argv: ["bun", "install"] }, slot)).toBe(false)
+  })
   test("a slot's entry is matched as a whole argument, never as text inside one", () => {
     const L = internal.layout(WIN ? "C:\\h" : "/h")
     const entry = path.join(L.slots, "a", "packages", "cli", "src", "index.ts")
