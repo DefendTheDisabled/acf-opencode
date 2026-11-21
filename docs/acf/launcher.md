@@ -152,6 +152,15 @@ applied. A rollback does not undo files changed on disk or actions taken through
 
 The launcher never writes `isc.jsonc` or your OpenCode configuration.
 
+Each OpenCode process the launcher starts also gets the skills bundled with the build it runs, the `acf/skills` folder
+of that build's slot, as one inline configuration document in `OPENCODE_CONFIG_CONTENT`; `status` prints the folder.
+OpenCode adds them to the skills your configuration lists, and after a switch the service starts with the new build's
+copy. An `OPENCODE_CONFIG_CONTENT` you set yourself is kept, with the launcher's entry added to its `skills`; one that
+is not a JSON object refuses before anything changes. Saved service settings may not set it. Programs started from a
+shell inside ACF, an agent's included, inherit the variable, so an OpenCode run from there sees the same skills;
+Interlink's test homes start without it. To turn the bundled Interlink skill off, deny it in your configuration:
+`"permission": { "skill": { "sub-instance-interlink": "deny" } }` hides it from agents and refuses loading it.
+
 ## Limits
 
 - One layout: the launcher home. ACF data in OpenCode's default folders is not used or moved. Setting `OPENCODE_CONFIG`

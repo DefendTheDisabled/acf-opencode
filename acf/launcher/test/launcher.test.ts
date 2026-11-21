@@ -29,6 +29,12 @@ beforeAll(() => {
   // fixture variables).
   commits.F = c.build("F", BASE, undefined, (root) => fs.writeFileSync(path.join(root, ".fixture-control.json"), JSON.stringify({ F: { serve: "nopid:0" } })))
   git(c.root, "branch", "smokebad", commits.F)
+  // G and H: releases that bundle skills (acf/skills), as builds from aed29f045b on do.
+  commits.G = c.build("G", BASE, "v1.0.0-acf.3", (root) => {
+    fs.mkdirSync(path.join(root, "acf", "skills", "sub-instance-interlink"), { recursive: true })
+    fs.writeFileSync(path.join(root, "acf", "skills", "sub-instance-interlink", "SKILL.md"), "---\nname: sub-instance-interlink\ndescription: fixture\n---\n")
+  })
+  commits.H = c.build("H", BASE, "v1.0.0-acf.4")
   git(c.root, "checkout", "--quiet", commits.A)
 })
 
@@ -786,7 +792,9 @@ describe("environment and settings", () => {
       expect(live.env.XDG_DATA_HOME).toBe(path.join(h.home, "data"))
       expect(live.env.OPENCODE_DB).toBe(db(h))
       expect(keys(live)).toContain("ANTHROPIC_API_KEY")
-      for (const name of ["OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_SERVICE_FILE"]) expect(keys(live)).not.toContain(name)
+      for (const name of ["OPENCODE_CONFIG", "OPENCODE_SERVICE_FILE"]) expect(keys(live)).not.toContain(name)
+      // The user's own inline document is not a location variable: it is kept (T-REG-5), here unchanged.
+      expect(live.env.OPENCODE_CONFIG_CONTENT).toBe("{}")
       expect(smoke.env.OPENCODE_DISABLE_PROJECT_CONFIG).toBe("1")
       expect(smoke.env.OPENCODE_DISABLE_CLAUDE_CODE).toBe("1")
       expect(keys(smoke)).not.toContain("ANTHROPIC_API_KEY")
@@ -1505,6 +1513,130 @@ describe("second review fixes", () => {
       expect(held.out).toContain("appeared while checking")
       ok(await h.run(["stop"]))
       expect(registration(h)).toBeUndefined()
+    },
+    T,
+  )
+})
+
+describe("bundled skills", () => {
+  const skillsOf = (h: Home, slot: string) => path.join(h.home, "slots", slot, "acf", "skills")
+  const content = (item: { env: Record<string, string> }) =>
+    item.env.OPENCODE_CONFIG_CONTENT === undefined ? undefined : JSON.parse(item.env.OPENCODE_CONFIG_CONTENT)
+  const live = (h: Home, name: string) => serves(h, name).filter((item) => !item.env.OPENCODE_TEST_HOME).at(-1)
+  const smokeOf = (h: Home, name: string) => serves(h, name).filter((item) => item.env.OPENCODE_TEST_HOME?.includes("smoke-")).at(-1)
+  const client = (h: Home) => h.records_("client").at(-1)
+  const userFiles = (h: Home) =>
+    ["opencode.json", "opencode.jsonc", "isc.jsonc"]
+      .map((name) => path.join(h.home, "config", "opencode", name))
+      .filter((file) => fs.existsSync(file))
+      .map((file) => [path.basename(file), fs.readFileSync(file, "utf8")])
+
+  test(
+    "T-REG-1 each process that runs a build gets that build's skills: install, its test start, acf, prepare, apply and rollback",
+    async () => {
+      const h = track(home("skills"))
+      ok(await h.install(c, "v1.0.0-acf.3"))
+      expect(content(live(h, "G")).skills).toEqual([skillsOf(h, "a")])
+      expect(content(smokeOf(h, "G")).skills).toEqual([skillsOf(h, "a")])
+      ok(await h.run(["run", "models"]))
+      expect(content(client(h)).skills).toEqual([skillsOf(h, "a")])
+      ok(await h.run(["prepare", "v1.0.0-acf.4"]))
+      expect(content(smokeOf(h, "H")).skills).toEqual([skillsOf(h, "b")])
+      ok(await h.run(["apply", "--yes"]))
+      expect(content(live(h, "H")).skills).toEqual([skillsOf(h, "b")])
+      ok(await h.run(["run", "models"]))
+      expect(content(client(h)).skills).toEqual([skillsOf(h, "b")])
+      ok(await h.run(["rollback", "--yes"]))
+      expect(serves(h).filter((item) => !item.env.OPENCODE_TEST_HOME).at(-1).name).toBe("G")
+      expect(content(live(h, "G")).skills).toEqual([skillsOf(h, "a")])
+      const status = await h.run(["status"])
+      expect(status.out).toContain(`Skills: ${skillsOf(h, "a")}`)
+      // A build without acf/skills gets no document at all.
+      ok(await h.run(["prepare", "v1.0.0-acf.2", "--yes"]))
+      ok(await h.run(["apply", "--yes"]))
+      expect(content(live(h, "B"))).toBeUndefined()
+      expect((await h.run(["status"])).out).toContain("bundles none")
+    },
+    T,
+  )
+
+  test(
+    "T-REG-2 the user's config files are never written: an existing home's files stay byte-identical, a fresh home gets none",
+    async () => {
+      const fresh = track(home("skills-fresh"))
+      ok(await fresh.install(c, "v1.0.0-acf.3"))
+      expect(userFiles(fresh)).toEqual([])
+      const h = track(home("skills-existing"))
+      ok(await h.install(c, "v1.0.0-acf.3"))
+      const folder = path.join(h.home, "config", "opencode")
+      fs.writeFileSync(path.join(folder, "opencode.jsonc"), `// mine\n{\n  "skills": ["${path.join(h.home, "..", "mine").replace(/\\/g, "\\\\")}"],\n}\n`)
+      fs.writeFileSync(path.join(folder, "isc.jsonc"), `{ "console": { } }\n`)
+      const before = userFiles(h)
+      ok(await h.run(["run", "models"]))
+      ok(await h.run(["prepare", "v1.0.0-acf.4"]))
+      ok(await h.run(["apply", "--yes"]))
+      ok(await h.run(["rollback", "--yes"]))
+      ok(await h.run(["stop"]))
+      ok(await h.run(["status"]))
+      expect(userFiles(h)).toEqual(before)
+      // A home set up by the manual guide lists the clone's copy: status names it as a duplicate.
+      fs.writeFileSync(path.join(folder, "opencode.json"), JSON.stringify({ skills: [path.join(c.root, "acf", "skills")] }))
+      expect((await h.run(["status"])).out).toContain("also lists")
+    },
+    T,
+  )
+
+  test(
+    "T-REG-3 saved service settings that set OPENCODE_CONFIG_CONTENT refuse before anything stops",
+    async () => {
+      const h = await installed("skills-saved", "v1.0.0-acf.3")
+      const before = registration(h)
+      const original = fs.readFileSync(settingsFile(h), "utf8")
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ ...JSON.parse(original), env: { OPENCODE_CONFIG_CONTENT: "{}" } }))
+      const stops = h.records_("service-stop").length
+      const refused = await h.run(["run", "models"])
+      expect(refused.code).toBe(1)
+      expect(refused.out).toContain("OPENCODE_CONFIG_CONTENT")
+      expect(h.records_("service-stop").length).toBe(stops)
+      expect(registration(h).pid).toBe(before.pid)
+      fs.writeFileSync(settingsFile(h), original)
+    },
+    T,
+  )
+
+  test(
+    "T-REG-5 a document the user passes in OPENCODE_CONFIG_CONTENT is kept with the skills entry added; one that is not an object refuses before anything changes",
+    async () => {
+      const mine = path.join(c.root, "..", "user-skills")
+      const h = await installed("skills-user", "v1.0.0-acf.3", { OPENCODE_CONFIG_CONTENT: JSON.stringify({ username: "me", skills: [mine] }) })
+      const doc = content(live(h, "G"))
+      expect(doc.username).toBe("me")
+      expect(doc.skills).toEqual([mine, skillsOf(h, "a")])
+      ok(await h.run(["prepare", "v1.0.0-acf.4"]))
+      // The test start keeps to the launcher's own document.
+      expect(content(smokeOf(h, "H"))).toEqual({ skills: [skillsOf(h, "b")] })
+      const pid = registration(h).pid
+      for (const bad of ["not json", "[1]", JSON.stringify({ skills: "x" })]) {
+        const refusedApply = await h.run(["apply", "--yes"], { env: { OPENCODE_CONFIG_CONTENT: bad } })
+        expect(refusedApply.code, refusedApply.out).toBe(1)
+        expect(refusedApply.out).toContain("OPENCODE_CONFIG_CONTENT in your environment")
+        expect((await h.run(["run", "models"], { env: { OPENCODE_CONFIG_CONTENT: bad } })).code).toBe(1)
+      }
+      expect(registration(h).pid).toBe(pid)
+      expect(h.state().pending).toBeUndefined()
+      expect(h.state().current.commit).toBe(commits.G)
+    },
+    T,
+  )
+
+  test(
+    "T-REG-6 the skills path is JSON-encoded: a home whose path has spaces" + (WIN ? "" : " and non-ASCII letters"),
+    async () => {
+      const h = track(home(WIN ? "skills with spaces" : "skills with spaces äö"))
+      ok(await h.install(c, "v1.0.0-acf.3"))
+      const doc = content(live(h, "G"))
+      expect(doc.skills).toEqual([skillsOf(h, "a")])
+      expect(fs.existsSync(path.join(doc.skills[0], "sub-instance-interlink", "SKILL.md"))).toBe(true)
     },
     T,
   )

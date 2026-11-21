@@ -470,7 +470,7 @@ function bindingCheck(L: Layout, input: { settingsMayBeAbsent?: boolean; dbMayBe
       LAYOUT_NAMES.some((name) => (WIN ? name.toUpperCase() === key.toUpperCase() : name === key)),
     )
     if (moved.length)
-      refuse(`the service settings set ${moved.join(", ")}, which would move ACF's folders; with ACF stopped, remove ${moved.length === 1 ? "that name" : "those names"} from "env" in ${L.settings}`)
+      refuse(`the service settings set ${moved.join(", ")}, which would move ACF's folders or replace the configuration the launcher supplies; with ACF stopped, remove ${moved.length === 1 ? "that name" : "those names"} from "env" in ${L.settings}`)
   }
   // The database leaf: a regular file, or no entry at all (the plan decides whether a missing one may boot).
   try {
@@ -845,7 +845,8 @@ async function identifyClean(L: Layout): Promise<Found> {
   return again.kind === "stale" ? { kind: "held", reason: "another old service registration appeared; run the command again" } : again
 }
 
-function layoutEnv(L: Layout) {
+// A process that runs a build (slot given) gets that build's bundled skills; a stop gets none.
+function layoutEnv(L: Layout, slot?: Slot) {
   return {
     // OPENCODE_SERVICE_FILE names the service of the shell the launcher was started from, which may be another home's.
     ...without(baseEnv, [...LAYOUT_NAMES, "OPENCODE_SERVICE_FILE"]),
@@ -854,7 +855,38 @@ function layoutEnv(L: Layout) {
     XDG_STATE_HOME: path.join(L.home, "state"),
     XDG_CACHE_HOME: L.cache,
     OPENCODE_DB: L.db,
+    ...(slot ? skillsEnv(L, slot) : {}),
   }
+}
+
+// The bundled skills of the build a process runs, added to the config's own skills lists through one inline config
+// document (OPENCODE_CONFIG_CONTENT); the launcher writes no config file. A build without acf/skills gets none. A
+// document the user already passes in that variable is kept, with the launcher's entry added to its skills.
+const slotSkills = (L: Layout, slot: Slot) => path.join(slotDir(L, slot), "acf", "skills")
+function skillsEnv(L: Layout, slot: Slot, user = true): Record<string, string> {
+  const base = user ? userContent() : undefined
+  const dir = slotSkills(L, slot)
+  const bundled = fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true
+  if (!bundled && !base) return {}
+  const doc = bundled ? { ...base, skills: [...((base?.skills as string[] | undefined) ?? []), dir] } : base
+  return { OPENCODE_CONFIG_CONTENT: JSON.stringify(doc) }
+}
+
+// The user's own OPENCODE_CONFIG_CONTENT, checked once, before a command changes anything.
+function userContent(): Record<string, unknown> | undefined {
+  const key = Object.keys(baseEnv).find((name) => same(name, "OPENCODE_CONFIG_CONTENT"))
+  if (key === undefined) return undefined
+  const value = (() => {
+    try {
+      return JSON.parse(baseEnv[key]) as unknown
+    } catch {
+      return undefined
+    }
+  })()
+  const skills = value && typeof value === "object" ? (value as Record<string, unknown>).skills : undefined
+  if (!value || typeof value !== "object" || Array.isArray(value) || (skills !== undefined && !(Array.isArray(skills) && skills.every((item) => typeof item === "string"))))
+    refuse(`OPENCODE_CONFIG_CONTENT in your environment is not a JSON object the launcher can add its skills entry to; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
+  return value as Record<string, unknown>
 }
 
 function opencode(L: Layout, bun: string, slot: Slot, args: string[]) {
@@ -953,7 +985,7 @@ async function startService(L: Layout, cfg: Config, slot: Slot, guard: () => Mig
   const expect = guard()
   if (typeof expect === "string") return { ok: false, spawned: false, reason: expect }
   if (fs.existsSync(L.registration)) return { ok: false, held: true, spawned: false, reason: "a registration appeared before start; nothing was started" }
-  const result = await command(opencode(L, cfg.bun, slot, ["service", "start"]), layoutEnv(L), timing.start)
+  const result = await command(opencode(L, cfg.bun, slot, ["service", "start"]), layoutEnv(L, slot), timing.start)
   const failure = `service start failed${result.err ? `: ${result.err}` : ""}`
   const found = await identify(L)
   if (found.kind !== "ok") return { ok: false, spawned: true, reason: result.code === 0 ? (found.kind === "held" ? found.reason : "no service registered") : failure }
@@ -1630,6 +1662,7 @@ async function smoke(L: Layout, cfg: Config, slot: Slot, migrations: MigrationSe
     OPENCODE_DISABLE_PROJECT_CONFIG: "1",
     OPENCODE_DISABLE_CLAUDE_CODE: "1",
     OPENCODE_DISABLE_MODELS_FETCH: "1",
+    ...skillsEnv(L, slot, false),
   })
   if (WIN) Object.assign(env, { USERPROFILE: env.HOME, APPDATA: sub("appdata"), LOCALAPPDATA: sub("localappdata") })
   const port = await new Promise<number>((resolve, reject) => {
@@ -1716,6 +1749,24 @@ function consoleLines(L: Layout, cfg: Config) {
       ? `  config files there: ${files.join(", ")}`
       : `  no config file yet; save acf/config/opencode.example.jsonc from the clone as ${path.join(L.config, "opencode.jsonc")}`,
   )
+  const current = loadState(L).current
+  if (current) {
+    const skills = fs.statSync(slotSkills(L, current.slot), { throwIfNoEntry: false })?.isDirectory() ? slotSkills(L, current.slot) : undefined
+    say(
+      skills
+        ? `Skills: ${skills} (the running build's bundled skills; the launcher adds them when it starts ACF and writes no config file)`
+        : `Skills: ${describe(current)} bundles none`,
+    )
+    // A home first set up by the manual first-run guide lists the clone's copy; the running build's copy wins, so the
+    // entry only duplicates it.
+    const clone = path.join(cfg.clone, "acf", "skills")
+    const forms = [clone, JSON.stringify(clone).slice(1, -1), clone.replace(/\\/g, "/")]
+    for (const name of files) {
+      const text = (() => { try { return fs.readFileSync(path.join(L.config, name), "utf8") } catch { return "" } })()
+      if (skills && forms.some((form) => text.includes(form)))
+        say(`  ${name} also lists ${clone}; the running build's copy is used, so you can remove that entry`)
+    }
+  }
   say(`ISC's settings file: ${path.join(L.config, "isc.jsonc")} (ISC's own file, not your OpenCode config)`)
   say("  in that file, under the console key, set launcher to:")
   say("  " + JSON.stringify([cfg.bun, "--cwd", L.launcher, "--no-env-file", "--no-install", path.join(L.launcher, "launcher.ts"), "run", "{folder}", "--session", "{session}"]))
@@ -1782,6 +1833,7 @@ const INSTALL_USAGE = "usage: launcher.ts install <release> [--home <folder>] [-
 async function install(args: string[]) {
   if (inShell()) refuse("run acf-update install in a terminal of your own, not in a shell inside OpenCode")
   const parsed = parseArgs(args, { flags: ["--fresh", "--yes"], values: ["--home"], positional: 1, usage: INSTALL_USAGE })
+  userContent()
   const ref = parsed.positional[0]
   const fresh = parsed.flags.has("--fresh")
   const yes = parsed.flags.has("--yes")
@@ -1966,6 +2018,7 @@ async function switchCommand(verb: "apply" | "rollback", args: string[]) {
   platformCheck()
   if (inShell()) refuse(`run ${verb === "apply" ? "acf-update apply" : "acf-rollback"} in a terminal of your own, not in a shell inside OpenCode`)
   if (verb === "rollback" && args.includes("--migrate")) refuse("acf-rollback does not accept --migrate")
+  userContent()
   const parsed = parseArgs(
     args,
     verb === "apply"
@@ -2050,6 +2103,7 @@ async function stopCommand(args: string[]) {
 async function run(args: string[]) {
   platformCheck()
   const L = requireHome()
+  userContent()
   const admission = await lock(L, "admission", "ACF is switching builds; this window opens when it is done (Ctrl+C to leave).")
   await hook("run-admitted")
   const cfg = loadConfig(L)
@@ -2079,7 +2133,7 @@ async function run(args: string[]) {
   const child = Bun.spawn({
     cmd: opencode(L, cfg.bun, current.slot, passed),
     cwd: fs.existsSync(caller) ? caller : os.homedir(),
-    env: layoutEnv(L),
+    env: layoutEnv(L, current.slot),
     stdin: "inherit",
     stdout: "inherit",
     stderr: "inherit",

@@ -56,7 +56,10 @@ const mutants: Mutant[] = [
   { id: "M44 a resumed install drops its record before its checks", test: "T-INSTALL-10", find: "    // The record stays until this attempt's own switch replaces it or commits, so a refusal below leaves the same\n", replace: "    delete state.pending\n    saveState(L, state)\n" },
   { id: "M45 acf-update stop reports not running while a command of the home runs", test: "T-STOP-6", find: "      if (open.length)\n        refuse(`not confirmed:", replace: "      if (false)\n        refuse(`not confirmed:" },
   { id: "M46 acf-update stop reports not running without checking for a service again", test: "T-STOP-7", find: "      if (again.kind !== \"none\")", replace: "      if (false)" },
-]
+  { id: "M47 every process gets slot a's skills, whatever build it runs", test: "T-REG-1", find: "  const dir = slotSkills(L, slot)\n", replace: "  const dir = slotSkills(L, \"a\")\n" },
+  { id: "M48 acf runs the build without its skills", test: "T-REG-1", find: "    env: layoutEnv(L, current.slot),", replace: "    env: layoutEnv(L)," },
+  { id: "M49 the skills entry is written into the user's config file", test: "T-REG-2", find: "  return { OPENCODE_CONFIG_CONTENT: JSON.stringify(doc) }", replace: "  fs.mkdirSync(L.config, { recursive: true })\n  fs.writeFileSync(path.join(L.config, \"opencode.jsonc\"), JSON.stringify(doc))\n  return { OPENCODE_CONFIG_CONTENT: JSON.stringify(doc) }" },
+  { id: "M50 the user's own inline document is dropped", test: "T-REG-5", find: "  const base = user ? userContent() : undefined", replace: "  const base = undefined as Record<string, unknown> | undefined" },]
 
 const dirOf = path.resolve(import.meta.dir, "..")
 const source = path.resolve(dirOf, "launcher.ts")
