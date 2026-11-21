@@ -347,6 +347,12 @@ from `experimental.*` to the top level: `interlink`, `permission_timeout`, `cont
 `content_filter_fallback` and `cache_hold`. Their old names still work and log a deprecation warning; within one file, a
 valid top-level value replaces its old name. `experimental.acf_role_profiles` is ignored with a warning.
 
+OpenCode reads configuration from every folder between the project and the root of its drive: `.opencode`,
+`.claude` and `.agents` folders and `opencode.json` or `opencode.jsonc` files. This is upstream behaviour, and a
+`.opencode` folder can hold plugins. By default on Windows any local account can create folders at the root of the
+system drive, so on a machine with more than one account, check that `C:\.opencode`, `C:\.claude` and
+`C:\.agents` don't exist unless you made them.
+
 OpenCode's own documentation applies to everything ACF does not change:
 [configuration](https://opencode.ai/v2/docs/config), [providers](https://opencode.ai/v2/docs/providers) and the [command
 line](https://opencode.ai/v2/docs/cli).
