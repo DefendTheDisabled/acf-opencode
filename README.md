@@ -52,6 +52,7 @@ Each feature below has one of four statuses:
 | [Tools wait for a finished response](#tools-wait-for-a-finished-response) | OpenCode waits for a response to finish normally before starting the tools it controls | On by default |
 | [Safer undo](#safer-undo) | Undo deletes only individual files, never directories, and won't restore files across a failed snapshot | On by default |
 | [Permission prompts that show the request](#permission-prompts-that-show-the-request) | The fallback permission prompt shows the details supplied with plugin and MCP requests; the full TUI lists saved approvals | On by default |
+| [A busy service is waited for](#a-busy-service-is-waited-for) | A window or command waits for a busy background service instead of ending it, and a failed reload keeps its session tab open | On by default |
 | [Permission request timeouts](#permission-request-timeouts) | Unanswered tool permission requests can expire, so work can continue | On in ACF's configuration |
 | [Persistent retries](#persistent-retries) | Longer retry waits give a provider outage more time to clear | On by default |
 | [Content-filter recovery](#content-filter-recovery) | OpenCode can retry the request after a `content-filter` finish and switch to a configured fallback after repeated blocks | Off unless you turn it on |
@@ -167,6 +168,22 @@ SQL. This fork's fallback prompt also shows the details supplied with the reques
 restart_ (until OpenCode's background service restarts) for requests whose scope can be saved, asks you to confirm
 _Always allow_, and has a Saved approvals view to review and remove what _Always allow_ saved for a project; upstream's
 TUI has no such view.
+
+#### A busy service is waited for
+
+_On by default; departs from upstream._ Every window, agent and command shares one background service, and while one
+piece of work holds its thread, the service answers no one. Stock OpenCode treats about six seconds of that silence as
+a dead service: a window or command that connects then, including a window reconnecting after 45 seconds without
+events, stops the service and starts another, which interrupts every running session and drops its persistent
+terminals. Upstream issue [#64274](https://github.com/anomalyco/opencode/issues/64274) reports this under heavy load,
+and in November 2026 a window opened during an update ended ACF's newly started service this way while it was still
+busy starting up. In this fork no window or command ends a service for being silent. A window keeps reconnecting until
+the service answers; a command waits up to three minutes, then reports that the service may be busy and was left
+running, and names `service restart`, which replaces it when you choose to. A new service starts only when the old one
+is shown to be gone. When a session fails to reload, its tab stays open with a notice instead of closing, and a failed
+page of older history says so. Two local diagnostics come with this: the service's error output is kept in
+`service-output.log`, and the service logs when its thread was held for a second or more, with the work that was
+running. _Troubleshooting_ covers the messages you may see.
 
 ### Unattended work
 
@@ -356,6 +373,24 @@ system drive, so on a machine with more than one account, check that `C:\.openco
 OpenCode's own documentation applies to everything ACF does not change:
 [configuration](https://opencode.ai/v2/docs/config), [providers](https://opencode.ai/v2/docs/providers) and the [command
 line](https://opencode.ai/v2/docs/cli).
+
+## Troubleshooting
+
+- **"The background service (PID n) has not answered for 180 s and was left running"**: the service is busy, often with
+  plugin work. Wait and try again, or run `acf service restart`, which replaces it and interrupts the current step of
+  every session.
+- **"The background service registration … exists but could not be read"**: nothing is started or stopped until that
+  file is gone. Delete the named file only when no service is running. `acf service status` can't tell you, because it
+  reads the same file and reports `stopped`; check instead that no process with `serve --service` in its command line
+  is running for this installation. A running service shuts itself down within about five seconds once it can't read
+  its own registration, so if one is running, wait and check again.
+- **Session tabs:** the TUI saves them in `tabs.json` under `<channel>/tui` in OpenCode's state folder
+  (`acf debug paths state`; the channel is `local` for a source run) and keeps `tabs.last-good.json` beside it, a copy
+  of the fullest recent layout. If a layout is lost or `tabs.json` can't be read, copy `tabs.last-good.json` over
+  `tabs.json` while no TUI window is open.
+- **Logs:** `acf debug paths log` prints the log folder. `service-output.log` there holds the service's error output
+  and can contain plugins' raw error text; the service log records "event loop delayed" warnings with the work that was
+  running.
 
 ## Tests
 
