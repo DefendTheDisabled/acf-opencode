@@ -116,8 +116,17 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
       touch()
       options.log?.info?.("event stream connected")
       publish(first.value)
-      setConnection("subscription", subscriptionID(first.value.data.experimental?.subscription))
-      setConnection({ status: "connected", attempt: 0, error: undefined })
+      // ACF: CP-int-017. Set with the status, so a reader never sees the ID without "connected". The promise client
+      // does not validate frames, so a missing or null `data` must not fail the connection: the ID is then absent.
+      setConnection({
+        status: "connected",
+        attempt: 0,
+        error: undefined,
+        subscription: subscriptionID(
+          (first.value as { data?: { experimental?: { subscription?: unknown } } | null }).data?.experimental
+            ?.subscription,
+        ),
+      })
 
       while (!signal.aborted) {
         const event = await iterator.next()
@@ -212,8 +221,7 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
     generation += 1
     stream?.abort()
     // Nothing is listening once stopped, so consumers must treat their data as stale until start() reconnects.
-    setConnection({ status: "connecting", attempt: 0, error: undefined })
-    setConnection("subscription", undefined) // ACF: CP-int-017
+    setConnection({ status: "connecting", attempt: 0, error: undefined, subscription: undefined }) // ACF: CP-int-017
   }
 
   // Drop the live request so the reconnect loop replaces it now instead of waiting for the idle watchdog.

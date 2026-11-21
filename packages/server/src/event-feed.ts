@@ -33,7 +33,8 @@ export interface Interface {
   readonly open: (types?: ReadonlyArray<string>) => Effect.Effect<Subscription, never, Scope.Scope>
   /**
    * ACF: CP-int-017. The IDs of the subscriptions live at this instant, in one snapshot, so its length is their count.
-   * A subscription is added when it is opened and removed on release, overflow or failure. Nothing here takes an ID.
+   * A subscription is listed from when it is opened until its scope is released: after overflow or an encoding failure
+   * it gets no further events, but stays listed while its stream drains. Nothing here takes an ID.
    */
   readonly live: Effect.Effect<ReadonlyArray<ServerEvent.SubscriptionID>>
 }
@@ -56,6 +57,9 @@ export const make = Effect.fn("EventFeed.make")(function* (
   const capacity = options?.capacity ?? SubscriberCapacity
   const render = options?.encode ?? frame
   const subscribers = new Map<Queue.Queue<string, Error>, Subscriber>()
+  // ACF: CP-int-017. Membership follows the subscription's scope, not delivery: overflow or an encoding failure stops
+  // delivery at once, but the stream stays listed until its output has drained or been cancelled.
+  const held = new Map<Queue.Queue<string, Error>, ServerEvent.SubscriptionID>()
 
   const fail = (error: Error) =>
     Effect.sync(() => {
@@ -97,16 +101,20 @@ export const make = Effect.fn("EventFeed.make")(function* (
         const queue = yield* Queue.dropping<string, Error>(capacity)
         const id = ServerEvent.SubscriptionID.create()
         subscribers.set(queue, { id, types: types?.length ? new Set(types) : undefined })
+        held.set(queue, id)
         return { queue, id }
       }),
       ({ queue }) =>
-        Effect.sync(() => subscribers.delete(queue)).pipe(Effect.andThen(Queue.shutdown(queue)), Effect.asVoid),
+        Effect.sync(() => {
+          subscribers.delete(queue)
+          held.delete(queue)
+        }).pipe(Effect.andThen(Queue.shutdown(queue)), Effect.asVoid),
     ).pipe(Effect.map(({ queue, id }): Subscription => ({ id, stream: Stream.fromQueue(queue) })))
 
   return Service.of({
     subscribe: (types) => open(types).pipe(Effect.map((subscription) => subscription.stream)),
     open,
-    live: Effect.sync(() => Array.from(subscribers.values(), (subscriber) => subscriber.id)),
+    live: Effect.sync(() => Array.from(held.values())),
   })
 })
 

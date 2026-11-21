@@ -98,8 +98,8 @@ const boot = Effect.gen(function* () {
       (stream) => Effect.sync(() => stream.close()),
     )
 
-  // The count is advisory: a disconnect is seen when the server next touches the connection. Poll within a bound
-  // that covers the 15-second heartbeat write, and return how long it took.
+  // The count is advisory: a disconnect is seen once the server observes the close or a failed write. A request abort
+  // on loopback is seen at once; poll within a generous bound, and return how long it took.
   const settle = (until: (state: { readonly count?: number; readonly ids?: ReadonlyArray<string> }) => boolean) =>
     Effect.gen(function* () {
       const started = Date.now()
@@ -151,7 +151,7 @@ it.live(
 )
 
 it.live(
-  "closing a stream removes its ID and drops the count within the heartbeat bound; closing all leaves none",
+  "closing a stream removes its ID and drops the count within a bounded wait; closing all leaves none",
   () =>
     Effect.gen(function* () {
       const { info, open, settle } = yield* boot

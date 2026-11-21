@@ -103,8 +103,12 @@ it.live(
       const { info, window } = yield* boot
       const a = window()
       try {
-        yield* Effect.promise(() => until(() => a.connection.status() === "connected"))
-        // The plugin loads after the stream connected: its server.connected listener never fires.
+        // The plugin loads after the first frame has been delivered: its server.connected listener never fires.
+        yield* Effect.promise(() =>
+          until(
+            () => a.connection.status() === "connected" && a.seen.some((event) => event.type === "server.connected"),
+          ),
+        )
         let late = 0
         const off = a.data.on("server.connected", () => late++)
         yield* Effect.promise(() => Bun.sleep(100))
@@ -143,6 +147,8 @@ it.live(
         expect(sampleA).not.toBe(idB)
 
         a.dispose()
+        // Stopping clears the read at once, not only once the aborted reader has finished.
+        expect(a.data.experimental.eventStream.id()).toBeUndefined()
         const state = yield* Effect.promise(() => settled((value) => value.count === 1))
         // A count-only rule would offer Stop here; the ID shows the stream left is B's.
         expect(state).toEqual({ count: 1, ids: [idB!] })
@@ -161,17 +167,19 @@ it.live(
   () =>
     Effect.gen(function* () {
       const { window } = yield* boot
-      for (const subscription of ["ses_looks_like_a_session", `evs_${"G".repeat(32)}`, undefined]) {
+      const frames: Record<string, unknown>[] = [
+        { data: { experimental: { subscription: "ses_looks_like_a_session" } } },
+        { data: { experimental: { subscription: `evs_${"G".repeat(32)}` } } },
+        { data: {} }, // an older server's frame
+        {}, // no data at all: the promise client does not validate frames, and this must not end the stream
+        { data: null },
+      ]
+      for (const shape of frames) {
         // Only the event stream is replaced: a frame the server would never send, on an otherwise live connection.
         const a = window(async (input, init) => {
           const url = new URL(input instanceof Request ? input.url : String(input))
           if (url.pathname !== "/api/event") return fetch(input, init)
-          const frame = {
-            id: "evt_test",
-            created: 0,
-            type: "server.connected",
-            data: subscription === undefined ? {} : { experimental: { subscription } },
-          }
+          const frame = { id: "evt_test", created: 0, type: "server.connected", ...shape }
           // Held open after the frame, so the connection stays connected and nothing clears the read but validation.
           const body = new ReadableStream<Uint8Array>({
             start: (controller) => controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`)),
@@ -186,7 +194,10 @@ it.live(
             ),
           )
           expect(a.data.experimental.eventStream.id()).toBeUndefined()
+          // Still connected a moment later: the frame did not send the connection into reconnecting.
+          yield* Effect.promise(() => Bun.sleep(50))
           expect(a.connection.status()).toBe("connected")
+          expect(a.connection.attempt()).toBe(0)
         } finally {
           a.dispose()
         }
