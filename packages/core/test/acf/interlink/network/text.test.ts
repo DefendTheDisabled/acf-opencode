@@ -1,0 +1,55 @@
+// ACF: CP-ocp-114 §2.10 (N-T-TEXT). N's single renderer: the approved templates byte for byte, observed details
+// escaped and capped at the 4 KiB explanation, and the marker's own time rendered with its numeric UTC offset.
+import { describe, expect, test } from "bun:test"
+import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/network/text.js"
+
+describe("N's text", () => {
+  test("each cause renders its §2.10 template exactly", () => {
+    expect(text.off).toEqual({
+      reference:
+        "Links to other homes are off: this home's enrollment reference could not be read. Use the commissioned helper's inspect action.",
+      "home-mismatch":
+        "Links to other homes are off: these folders do not match this enrollment. If this is a copy, stop and enroll the copy under its commission.",
+      vault:
+        "Links to other homes are off: this home's key folder or identity could not be verified. Inspect the named component before repairing it.",
+      identity:
+        "Links to other homes are off: this home's key folder or identity could not be verified. Inspect the named component before repairing it.",
+      "store-busy":
+        "Links to other homes are off: the shared record of homes stayed busy for the two-second setup wait. Native OpenCode is running; restart this home when ready.",
+      runtime:
+        "Links to other homes are off: this runtime is not qualified for the peer store. Native OpenCode is running.",
+      attach:
+        "Links to other homes are off: startup's resolved folders do not match the attached provider. Native OpenCode is running.",
+      listener:
+        "Links to other homes are off: the peer listener, its address or the post-open publication failed. Native OpenCode is running.",
+      address:
+        "Links to other homes are off: the peer listener, its address or the post-open publication failed. Native OpenCode is running.",
+      publication:
+        "Links to other homes are off: the peer listener, its address or the post-open publication failed. Native OpenCode is running.",
+      "not-active": "This home's peer connection is not active.",
+      shutdown: "This home's peer connection is not active.",
+    })
+    expect(text.leaseDeadline).toBe(
+      "INTERLINK_ENROLLED_START_BUSY: another start or an Interlink enrollment helper holds this home's identity and no usable registration appeared within 15 seconds. The holder must exit, or an authorized owner must deliberately stop that exact process, before retrying.",
+    )
+  })
+
+  test("an observed detail is escaped and the whole explanation capped; a template alone is unchanged", () => {
+    expect(text.failure("vault")).toBe(text.off.vault)
+    const shown = text.failure("vault", "C:\\vault\u202e\u0007 name")
+    expect(shown).toBe(`${text.off.vault} Observed: C:\\vault\\u202e\\u0007 name`)
+    const long = text.failure("vault", "x".repeat(10_000))
+    expect(long.length).toBe(4096)
+    expect(long.endsWith("…")).toBe(true)
+  })
+
+  test("the marker's diagnostic uses its own time with a numeric UTC offset and its escaped target", () => {
+    const at = Date.UTC(2026, 0, 2, 3, 4)
+    expect(text.localTime(at)).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}$/)
+    const local = new Date(at)
+    expect(text.localTime(at).startsWith(`${local.getFullYear()}-`)).toBe(true)
+    expect(text.disabled(at, "C:\\Fixture\u2066home")).toBe(
+      `cross-home links disabled at startup by the enrolment helper at ${text.localTime(at)} (target C:\\Fixture\\u2066home); run the helper's enable-startup to restore, or retire`,
+    )
+  })
+})
