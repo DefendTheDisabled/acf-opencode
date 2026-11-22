@@ -39,7 +39,7 @@ type QuietWindow = {
   readonly begin: ClockBeacon
   mark?: { readonly as: string; readonly clock: ClockStamp; readonly child: ClockBeacon }
   sleep?: { readonly requested: number; readonly before: ClockStamp; readonly firstWake: ClockStamp; readonly after: ClockStamp }
-  finish?: { readonly end: ClockStamp; readonly events: readonly CutEvent[] }
+  finish?: { readonly end: ClockStamp; readonly child: ClockBeacon; readonly events: readonly CutEvent[] }
 }
 type RetirementNotice = { side: Side; label: string; recipient: string; cue: Extract<Intent["cue"], { role: "notice" }>; reply: string }
 type ReconcileProof = { label: string; spans: Extract<Intent["cue"], { role: "reconcile-return" }>["spans"]; reply: string }
@@ -531,30 +531,32 @@ export class TrancheDriver {
     requireFact(window && mark && sleep && !window.finish && window.boot === this.running("a") && as === `${mark.as}.end`,
       "Expected the end of the exact A quiet window")
     const end = fixtureClock()
-    // A round-trip on the same IPC stream fences in-flight observations without moving the controller's end.
+    // Fence in-flight observations on the same child stream. Its elapsed may not be computed from the controller's origin.
     const childEnd = await window.boot.carrier.clockBeacon()
     const carrierEvents = window.boot.carrier.events
-    const bracketed = windowCuts(carrierEvents, window.begin, childEnd)
-    const events = bracketed.filter((event) => event.mono <= end.mono)
-    requireFact(window.begin.cursor < mark.child.cursor && mark.child.cursor < childEnd.cursor &&
-      mark.child.mono <= mark.clock.mono && mark.clock.mono <= sleep.before.mono && sleep.after.mono <= end.mono &&
-      end.mono <= childEnd.mono, "Quiet window crosses an unordered child or controller clock")
+    const beforeMark = windowCuts(carrierEvents, window.begin, mark.child)
+    const events = windowCuts(carrierEvents, mark.child, childEnd)
+    requireFact(mark.clock.mono <= sleep.before.mono && sleep.after.mono <= end.mono,
+      "Quiet window crosses an unordered controller clock")
     const elapsed = (before: ClockStamp, after: ClockStamp) => ({ wall: after.at - before.at, mono: after.mono - before.mono })
     const storeCutsBeforeClose = [...new Set(carrierEvents.slice(0, window.begin.cursor).flatMap((event) =>
       event.type === "cut" && typeof event.name === "string" && event.name.startsWith("n.store.") ? [event.name] : []))].sort()
     await writeNew(path.join(this.homes.run.privateDir, "h2d-clock-window.json"), {
-      case: this.caseID, mark: mark.as, source: "Date.now() and Number(process.hrtime.bigint() / 1_000_000n), milliseconds",
+      case: this.caseID, mark: mark.as,
+      source: "Date.now() epoch ms and Bun process-local Number(process.hrtime.bigint() / 1_000_000n) ms; child cutSequence bounds membership",
       birth: window.boot.child.birth,
       controller: { mark: mark.clock, end, elapsed: elapsed(mark.clock, end) },
       child: { begin: window.begin, mark: mark.child, end: childEnd, elapsed: elapsed(mark.child, childEnd) },
       sleep: { ...sleep, firstElapsed: elapsed(sleep.before, sleep.firstWake), elapsed: elapsed(sleep.before, sleep.after) },
-      storeCutsBeforeClose, cuts: events, afterEnd: bracketed.slice(events.length),
+      storeCutsBeforeClose, cuts: [...beforeMark, ...events],
     })
     if (sleep.after.mono - sleep.before.mono < sleep.requested)
       throw new CaseInconclusive("Monotonic wait instrument did not observe the complete H2d window: inconclusive, rerun")
     this.facts[as] = end.at
     this.facts[`${as}.mono`] = end.mono
-    window.finish = { end, events }
+    this.facts[`${mark.as}.child.end`] = childEnd.at
+    this.facts[`${mark.as}.child.end.mono`] = childEnd.mono
+    window.finish = { end, child: childEnd, events }
   }
 
   async execute(step: Step) {
@@ -832,6 +834,8 @@ export class TrancheDriver {
         window.mark = { as: step.as, child, clock }
         this.facts[`${step.as}.at`] = clock.at
         this.facts[`${step.as}.mono`] = clock.mono
+        this.facts[`${step.as}.child.at`] = child.at
+        this.facts[`${step.as}.child.mono`] = child.mono
         return
       }
       case "count": {
@@ -840,10 +844,11 @@ export class TrancheDriver {
         const finish = window?.finish
         requireFact(window && mark && finish && step.since === mark.as && window.boot === this.running(side) &&
           !Object.hasOwn(this.facts, step.as), "Counter must name this exact fenced quiet window")
-        const { hits, last, lastMono } = countedCuts(finish.events, step.cut, mark.clock, finish.end)
+        const { hits, last, lastMono } = countedCuts(finish.events, step.cut)
         await writeNew(path.join(this.homes.run.privateDir, `cuts-${step.as}.json`), {
           cut: step.cut, from: mark.clock.at, fromMono: mark.clock.mono, until: finish.end.at, untilMono: finish.end.mono,
-          cursor: mark.child.cursor, events: hits, birth: window.boot.child.birth,
+          fromChildSequence: mark.child.cutSequence, throughChildSequence: finish.child.cutSequence,
+          events: hits, birth: window.boot.child.birth,
         })
         this.facts[step.as] = hits.length
         this.facts[`${step.as}.last`] = last

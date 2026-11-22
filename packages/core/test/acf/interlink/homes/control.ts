@@ -1,6 +1,6 @@
 import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
-import { fixtureClock, type ClockStamp, type ControlPlan, type CutEvent, type CutInstruction } from "../../../../../cli/script/interlink-homes-controls"
+import type { ClockStamp, ControlPlan, CutEvent, CutInstruction } from "../../../../../cli/script/interlink-homes-controls"
 import type { AddressPlan, AddressReceipt } from "../../../../../server/test/fixture/interlink-homes-address"
 import { readBirth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
 import { isServiceID } from "../../../../src/acf/interlink/network/format"
@@ -145,7 +145,6 @@ export function controlled(homes: Homes, plan: ControlPlan) {
       if (!child || plan.type !== "boot") throw new Error("Clock beacon requires this owned boot")
       await liveIncarnation(homes, child)
       const sequence = ++clockRequest
-      const sent = fixtureClock()
       const cursor = events.length
       child.process.send({ type: "clock-beacon", sequence })
       return wait(() => {
@@ -154,8 +153,6 @@ export function controlled(homes: Homes, plan: ControlPlan) {
         const event = events[index]!
         const sample = readClock(event)
         const cutSequence = sequenceNumber(event.cutSequence)
-        if (sample.mono < sent.mono || sample.mono > fixtureClock().mono)
-          throw new Error("Fixture child monotonic clock is not in the controller's send/receive interval")
         return { ...sample, cursor: index, cutSequence }
       }, "owned fixture child clock beacon")
     },
@@ -247,9 +244,9 @@ export function windowCuts(events: readonly Record<string, unknown>[], first: Cl
   })
 }
 
-/** Count only inside the controller's monotonic window, using the last emission even if wall time stepped. */
-export function countedCuts(events: readonly CutEvent[], cut: string, mark: ClockStamp, end: ClockStamp) {
-  const hits = events.filter((event) => event.name === cut && event.mono >= mark.mono && event.mono <= end.mono)
+/** The supplied window is already fenced by this child's own sequence; wall time cannot move a hit in or out. */
+export function countedCuts(events: readonly CutEvent[], cut: string) {
+  const hits = events.filter((event) => event.name === cut)
   const recent = hits.at(-1)
   return { hits, last: recent?.at ?? null, lastMono: recent?.mono ?? null }
 }

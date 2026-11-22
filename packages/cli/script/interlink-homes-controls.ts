@@ -12,7 +12,7 @@ export type CutInstruction = {
 export type ClockStamp = {
   /** Epoch milliseconds on the fixture host's wall clock. */
   readonly at: number
-  /** Host monotonic milliseconds: process.hrtime, not process-relative performance.now(). */
+  /** Process-local monotonic milliseconds. Bun's process.hrtime origins differ across processes. */
   readonly mono: number
 }
 

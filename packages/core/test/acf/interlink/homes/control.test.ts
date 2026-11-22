@@ -110,22 +110,24 @@ test("the full child window cannot silently lose a cut, including store and tran
     type: "cut", name: cut, action: "observe", at, mono, sequence,
   })
   const first = { type: "clock-beacon", cursor: 1, cutSequence: 10, at: 4_000, mono: 2_000 }
-  const end = { type: "clock-beacon", cursor: 7, cutSequence: 15, at: 5_001, mono: 6_000 }
-  const firstScan = hit(12, 5_000, 3_000)
+  const mark = { type: "clock-beacon", cursor: 3, cutSequence: 11, at: 4_100, mono: 2_100 }
+  const end = { type: "clock-beacon", cursor: 8, cutSequence: 15, at: 5_001, mono: 6_000 }
+  const firstScan = hit(12, 5_000, 2_100)
   // The latest emission's wall clock is now earlier; do not substitute max(wall) or count a later arrival.
   const laterScan = hit(14, 4_000, 5_000)
-  const between = [hit(11, 4_010, 2_010), firstScan, hit(13, 5_005, 3_005, "n.transport.after-hello"), laterScan,
+  const between = [hit(11, 4_100, 2_100), firstScan, hit(13, 5_005, 3_005, "n.transport.after-hello"), laterScan,
     hit(15, 4_999, 5_999, "n.store.after-read")]
-  const stream: Record<string, unknown>[] = [hit(10, 3_999, 1_999), first, ...between, end, hit(16, 5_010, 6_010)]
-  const captured = windowCuts(stream, first, end)
-  expect(captured).toEqual(between)
-  expect(countedCuts(captured, name, { at: 4_100, mono: 2_100 }, { at: 4_500, mono: 5_500 }))
+  const stream: Record<string, unknown>[] = [hit(10, 3_999, 1_999), first, between[0]!, mark, ...between.slice(1), end,
+    hit(16, 5_001, 6_000)]
+  const captured = windowCuts(stream, mark, end)
+  expect([...windowCuts(stream, first, mark), ...captured]).toEqual(between)
+  expect(countedCuts(captured, name))
     .toEqual({ hits: [firstScan, laterScan], last: 4_000, lastMono: 5_000 })
-  expect(countedCuts(captured, "n.store.validity-return", first, end)).toEqual({ hits: [], last: null, lastMono: null })
-  expect(() => windowCuts(stream.with(4, { type: "other" }), first, end)).toThrow("incomplete")
-  expect(() => windowCuts(stream.with(4, { ...between[2], sequence: 12 }), first, end)).toThrow("emission order")
-  expect(() => windowCuts(stream.with(4, { ...between[2], mono: undefined }), first, end)).toThrow("Missing fixture receipt time")
-  expect(() => windowCuts(stream.with(4, { ...between[2], mono: 6_001 }), first, end)).toThrow("emission order")
+  expect(countedCuts(captured, "n.store.validity-return")).toEqual({ hits: [], last: null, lastMono: null })
+  expect(() => windowCuts(stream.with(5, { type: "other" }), mark, end)).toThrow("incomplete")
+  expect(() => windowCuts(stream.with(5, { ...between[2], sequence: 12 }), mark, end)).toThrow("emission order")
+  expect(() => windowCuts(stream.with(5, { ...between[2], mono: undefined }), mark, end)).toThrow("Missing fixture receipt time")
+  expect(() => windowCuts(stream.with(5, { ...between[2], mono: 6_001 }), mark, end)).toThrow("emission order")
 })
 
 test("the issued-listener observation records wall time and its TCP port, never a closed or other interface", () => {
