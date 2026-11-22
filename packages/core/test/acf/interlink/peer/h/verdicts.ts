@@ -10,6 +10,7 @@ import { defaults, peerDefaults } from "@opencode/core/acf/interlink/contract"
 import { InterlinkNetworkSettings } from "@opencode/core/acf/interlink/network/settings"
 import { InterlinkPeerScope } from "@opencode/core/acf/interlink/peer/scope"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
+import { H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS } from "./plans"
 import type { KRows, Outbox, PeerRow, Receipt, Scope } from "./read"
 
 const words = InterlinkText.peer.status
@@ -1112,12 +1113,31 @@ export const h2c = verdict("K-FI-H2c", (judge) => {
   )
 })
 
-const quietAfter = (judge: Judge, mark: string, reads: boolean) => {
+/**
+ * Stops when empty, proved by time: after A's last open relationship closed (T's `time_closed` at A, A's own clock for
+ * an end, B's decision for a return), at most one `k.worker.after-scan`, the final scan, by the close plus one check
+ * period and the margin; after that bound, no scan and no validity read for the rest of the window. A worker that
+ * re-arms its check scans again by the close plus two periods. Hit times are the child's `at`, taken at the cut.
+ */
+const quietAfter = (judge: Judge, mark: string, noRead: boolean) => {
+  const closed = judge.out(judge.rows("a"), judge.id("t"))?.time_closed ?? null
+  judge.that(closed !== null, "A: T's close time recorded")
+  const bound = closed! + H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS
+  const last = (name: string) => {
+    const hits = judge.fact(name)
+    judge.that(typeof hits === "number", `"${name}" counted`)
+    return hits === 0 ? undefined : judge.fact(`${name}.last`)
+  }
+  const wakes = judge.fact(`${mark}.wakes`)
+  const wake = last(`${mark}.wakes`)
+  judge.that(typeof wakes === "number" && wakes <= 1, "A: at most one worker scan after the close, the final one")
   judge.that(
-    judge.fact(`${mark}.wakes`) === 0,
-    "A: no worker wake-up over three check periods with no open relationship",
+    wake === undefined || (typeof wake === "number" && wake >= closed! && wake <= bound),
+    "A: the final scan by the close plus one check period; no scan after that bound",
   )
-  if (reads) judge.that(judge.fact(`${mark}.reads`) === 0, "A: no validity read in that window")
+  const read = last(`${mark}.reads`)
+  judge.that(read === undefined || (typeof read === "number" && read <= bound), "A: no validity read after that bound")
+  if (noRead) judge.that(judge.fact(`${mark}.reads`) === 0, "A: no validity read in that window")
 }
 /** H2d at A: T closed by A's own reading of the store, the scope ended and swept, and nothing else to B. */
 const closedByCheck = (judge: Judge) => {

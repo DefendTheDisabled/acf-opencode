@@ -118,7 +118,11 @@ export type Step =
   | { readonly step: "release"; readonly home: Home; readonly cut: KCut | NCut }
   /** Remember where the home's reported cuts stand now, for a later `count`. */
   | { readonly step: "mark"; readonly home: Home; readonly as: string }
-  /** How many times the running home's child passed the cut (any action) since the mark (or its start): `facts[as]`. */
+  /**
+   * How many times the running home's child passed the cut (any action) since the mark (or its start): `facts[as]`;
+   * with at least one hit, `facts[<as>.last]` is the latest counted hit's time, the child's `at` (epoch ms, taken at
+   * the cut itself; null when there is none).
+   */
   | {
       readonly step: "count"
       readonly home: Home
@@ -1304,11 +1308,23 @@ const h2c: Plan = {
 }
 
 /** H2d: no end hint produced, by construction; A's open-relationship check ends the scope from the store. */
-const CHECK_5S = { settings: { peer: { openCheckMs: 5_000 } } } as const
+export const H2D_CHECK_MS = 5_000
+/**
+ * The worker keeps the deadline its last open check armed, so after A's last open relationship closes it makes one
+ * final scan, which finds nothing open and arms nothing (`worker.ts:288-293, 386-396`). That scan comes by the close
+ * plus one check period; this margin covers the timer's lateness and the final pass's own work. It stays below a
+ * period, so a worker that re-arms its check, scanning again by the close plus two periods, falls after the bound.
+ */
+export const H2D_FINAL_SCAN_MARGIN_MS = 2_000
+const CHECK_5S = { settings: { peer: { openCheckMs: H2D_CHECK_MS } } } as const
 const quiet = (as: string): readonly Step[] => [
   { step: "settle", home: "a", session: "a.caller" },
   { step: "mark", home: "a", as },
-  { step: "elapse", ms: 15_000, why: "three check periods with no open relationship" },
+  {
+    step: "elapse",
+    ms: 3 * H2D_CHECK_MS,
+    why: "three check periods: a worker that re-arms its check scans again by the close plus two periods, after the final-scan bound (close + one period + 2 s) and inside the window",
+  },
   { step: "count", home: "a", cut: "k.worker.after-scan", since: as, as: `${as}.wakes` },
   { step: "count", home: "a", cut: "n.store.validity-return", since: as, as: `${as}.reads` },
 ]
@@ -1347,7 +1363,7 @@ const h2dLinked: Plan = {
     { step: "call", home: "a", session: "a.caller", tool: "session_status", args: {}, as: "linked.own" },
     ...h2dEnd,
   ],
-  notes: `${H2D_NOTE} A stays linked; the stop-when-empty mutant is caught on A's worker wake-ups here.`,
+  notes: `${H2D_NOTE} A stays linked; the stop-when-empty mutant is caught here by a second scan after the final-scan bound.`,
 }
 const h2dKept: Plan = {
   case: "K-FI-H2d control",
@@ -1366,7 +1382,7 @@ const h2dKept: Plan = {
     { step: "stop", home: "b" },
   ],
   notes:
-    "The confusable side (B only restarted; the store says valid with the stored pair) and the idle-valid control: once T returns, no open relationship, so no wake-up and no validity read at A.",
+    "The confusable side (B only restarted; the store says valid with the stored pair) and the idle-valid control: once T returns, no open relationship, so at most the worker's one final scan by the bound, nothing after it, and no validity read at A.",
 }
 const h2dHeld: Plan = {
   case: "K-FI-H2d held",
