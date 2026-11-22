@@ -13,7 +13,7 @@ import { Database } from "@opencode/core/database/database"
 import { InterlinkPeerGuard } from "@opencode/core/acf/interlink/peer/guard"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { allow, call, configuration, enabled, location, party, text, withDir } from "../harness"
-import { valid, validityDouble } from "./harness"
+import { partial, valid, validityDouble } from "./harness"
 import { A, B, CONTEXT, HOST, fact } from "./receive.fixtures"
 import {
   OTHER,
@@ -53,7 +53,7 @@ describe("K's input guard reads route-bearing fields only (V5-M1)", () => {
   })
 })
 
-const present = (value: EnrollmentFact) => home({ fact: value })
+const present = (value: EnrollmentFact) => home(partial({ fact: value }))
 const unavailable: EnrollmentFact = {
   type: "unavailable",
   failure: { cause: "vault", observation: "the host store could not be read (fixture)", since: 0 },
@@ -141,7 +141,7 @@ enabled.live(
     ),
 )
 
-const starting = home({ fact, validity: validityDouble(() => valid).read })
+const starting = home(partial({ fact, validity: validityDouble(() => valid).read }))
 starting.live(
   "C-1 executor pair (refused side): links still starting, a call with `service` is refused before `counted`; nothing is written",
   () =>
@@ -178,7 +178,7 @@ present(unavailable).live("C-1 executor: an unavailable fact refuses with N's ca
   ),
 )
 
-home({ fact: retired, validity: validityDouble(() => valid).read }).live(
+home(partial({ fact: retired, validity: validityDouble(() => valid).read })).live(
   "C-1 executor: a retired home refuses with its retirement",
   () =>
     withDir((dir) =>

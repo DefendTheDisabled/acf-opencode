@@ -31,6 +31,7 @@ import {
   PEER,
   id,
   outbox,
+  partial,
   parts,
   peerRow,
   receipt,
@@ -429,13 +430,17 @@ const composed = (network: NetworkInput) =>
       ...replacements({ enabled: true, network }),
     ]),
   )
-const linkedHome = composed({ fact: active, validity: validityDouble(() => valid).read, ...gate("open").surface })
-const failingHome = composed({
-  fact: active,
-  validity: validityDouble(() => valid).read,
-  ...gate("open").surface,
-  openDispatch: () => Effect.die(new Error("the peer half failed (fixture)")),
-})
+const linkedHome = composed(
+  partial({ fact: active, validity: validityDouble(() => valid).read, ...gate("open").surface }),
+)
+const failingHome = composed(
+  partial({
+    fact: active,
+    validity: validityDouble(() => valid).read,
+    ...gate("open").surface,
+    openDispatch: () => Effect.die(new Error("the peer half failed (fixture)")),
+  }),
+)
 
 linkedHome.live(
   "C12 pair (positive): Interlink's `afterRecovery` runs native recovery and peer resume; peer resume links an enrolled home",
@@ -449,17 +454,19 @@ linkedHome.live(
 )
 
 /** N's opening joins a fiber a third party interrupted: peer resume ends with an interrupt-only cause of its own. */
-const interruptedHome = composed({
-  fact: active,
-  validity: validityDouble(() => valid).read,
-  ...gate("open").surface,
-  openDispatch: () =>
-    Effect.gen(function* () {
-      const inner = yield* Effect.never.pipe(Effect.forkChild({ startImmediately: true }))
-      yield* Fiber.interrupt(inner)
-      return yield* Fiber.join(inner)
-    }),
-})
+const interruptedHome = composed(
+  partial({
+    fact: active,
+    validity: validityDouble(() => valid).read,
+    ...gate("open").surface,
+    openDispatch: () =>
+      Effect.gen(function* () {
+        const inner = yield* Effect.never.pipe(Effect.forkChild({ startImmediately: true }))
+        yield* Fiber.interrupt(inner)
+        return yield* Fiber.join(inner)
+      }),
+  }),
+)
 
 interruptedHome.live(
   "C12 amendment: a peer resume ending with an interrupt-only cause from a joined fiber never cuts native recovery; its wakes run and its exit is returned",

@@ -15,7 +15,7 @@ import type {
   SessionDescriptor,
   ValidatedSnapshot,
 } from "../network/contract.js"
-import type { KCut, KTestControls, NetworkInput } from "../contract.js"
+import type { ActiveNetwork, KCut, KTestControls, NetworkInput } from "../contract.js"
 import type { Port } from "./items.js"
 import { InterlinkPeerTables } from "./tables.js"
 
@@ -157,12 +157,12 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
   failed: undefined as { step: string; cause: string; since: number } | undefined,
   /** K's boot branch, while it runs: peer resume waits for it (slice 6). */
   branch: undefined as Fiber.Fiber<void> | undefined,
-  /** N's validity read, when N supplies one (contract.ts `NetworkInput`). */
+  /**
+   * N's validity read and label snapshot (revision 8.2): present exactly when the fact is `active` (contract.ts
+   * `NetworkInput`). A retired, unavailable or absent home has neither, and the paths that read them say so.
+   */
   validity: input?.network?.validity,
-  /** N's label snapshot (revision 8.2), when N supplies one (contract.ts `NetworkInput`). */
   labels: input?.network?.labels,
-  /** N's label resolution (revision 8.5), when N supplies one (contract.ts `NetworkInput`). */
-  resolve: input?.network?.resolve,
   /**
    * A's peer-session cache (K 3.1 step 4), by remote pair (`remoteParty`): the descriptors B's lookups and accepted
    * answers named, in memory for the boot. A send whose target is cached can be authorized while its service is away.
@@ -178,7 +178,7 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
   rereads: new Set<string>(),
   /** What K's item writers need from N's codec and slice 4 (`items.ts` `Port`); unset, they leave duties in place. */
   items: undefined as Port | undefined,
-  /** N's attempt and query, when N supplies them (contract.ts `NetworkInput`). */
+  /** N's attempt and query: present exactly when the fact is `active` (contract.ts `NetworkInput`). */
   deliver: input?.network?.deliver,
   query: input?.network?.query,
   attemptDeadline: input?.network?.attemptDeadline ?? 10_000,
@@ -266,6 +266,10 @@ export const remoteParty = (service: string, session: string) => `${service}/${s
 /** This home's own party when its fact is `active` (and, with `retired`, a retired home's too); else undefined. */
 export const own = (peer: Peer, retired = false) =>
   peer.fact.type === "active" || (retired && peer.fact.type === "retired") ? peer.fact.own : undefined
+
+/** N's whole surface with this boot's `active` fact (E2 S3); undefined with any other fact or no input. */
+export const surface = (peer: Peer) => (peer.network !== undefined && isActive(peer.network) ? peer.network : undefined)
+const isActive = (network: NetworkInput): network is ActiveNetwork => network.fact.type === "active"
 
 /** The link cut (V5-H2, V6-G2): K is `linked`. */
 export const linked = (peer: Peer) => peer.readiness === "linked"

@@ -20,7 +20,7 @@ import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionStore } from "@opencode/core/session/store"
 import { testEffect } from "../../../lib/effect"
 import { call, eventually, location, nodeList, party, replacements, text, withDir } from "../harness"
-import { CONTEXT, OWN, id, parts, peerRow, routes, session } from "./harness"
+import { CONTEXT, OWN, id, partial, parts, peerRow, routes, session } from "./harness"
 
 const Table = InterlinkSql.InterlinkTable
 const TASK = "msg_fixture_peer_task_open"
@@ -41,7 +41,7 @@ const active = {
 /** The native enabled graph, with N's fact `active`: its boot forks K's branch. */
 const enrolled = testEffect(
   AppNodeBuilder.build(LayerNode.group([...nodeList, SessionStore.node, SessionInbox.node, Instance.node]), [
-    ...replacements({ enabled: true, network: { fact: active } }),
+    ...replacements({ enabled: true, network: partial({ fact: active }) }),
   ]),
 )
 /**
