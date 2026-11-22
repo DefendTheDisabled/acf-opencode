@@ -6,7 +6,7 @@
 import { expect } from "bun:test"
 import path from "node:path"
 import { eq, sql } from "drizzle-orm"
-import { Effect } from "effect"
+import { Effect, Exit } from "effect"
 import { peerDefaults } from "@opencode/core/acf/interlink/contract"
 import type { EndEvidence, Validity } from "@opencode/core/acf/interlink/network/contract"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
@@ -29,7 +29,7 @@ import {
   valid,
   validityDouble,
 } from "./harness"
-import { H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Step } from "./h/plans"
+import { H2D_CHECK_MS, H2D_CLOCK_STEP_TOLERANCE_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Step } from "./h/plans"
 import { offline, type KRows } from "./h/read"
 import { closeReservedStart } from "./h/seeds"
 import { downgradeAllowed, meets, verdicts, type CaseName, type Observation } from "./h/verdicts"
@@ -70,7 +70,14 @@ const expectPass = (name: CaseName, observation: Observation) => {
 const expectFail = (name: CaseName, observation: Observation, at: string) => {
   const verdict = verdicts[name](observation)
   expect(verdict.pass).toBe(false)
+  expect(verdict.inconclusive).toBeUndefined()
   expect(verdict.reason).toContain(at)
+}
+const expectInconclusive = (name: CaseName, observation: Observation, why: string) => {
+  const verdict = verdicts[name](observation)
+  expect(verdict.pass).toBe(false)
+  expect(verdict.reason).toBeUndefined()
+  expect(verdict.inconclusive).toContain(why)
 }
 const swap = (o: Observation, part: Partial<Observation>) => observe({ ...o, ...part })
 const withFacts = (o: Observation, facts: Observation["facts"]) => swap(o, { facts: { ...o.facts, ...facts } })
@@ -332,14 +339,6 @@ routes.live("K-FI-S72 over K's real end and sweep; its fenced variant and its co
     // The state before the end, read again: nothing withdrawn, nothing settled.
     expectFail("K-FI-S72", withRows(run, { b: before }), '"relationship ended"')
     expectFail("K-FI-S72", withRows(run, { "b.before": createdBefore }), "no session, its input pending")
-    // Fenced: ended, not swept, the message still pending; then swept.
-    yield* setRow(made, M, { admitted: "pending", admitted_reason: null })
-    yield* setScope(made, { swept: false })
-    const fenced = yield* rowsNow(made)
-    const fencedRun = observe({ rows: { "b.fenced": fenced, b: after }, metadata: meta, facts: { "a.service": PEER } })
-    expectPass("K-FI-S72 fenced", fencedRun)
-    expectFail("K-FI-S72 fenced", withRows(fencedRun, { "b.fenced": after }), "the message waits, pending")
-    expectFail("K-FI-S72 fenced", withRows(fencedRun, { b: fenced }), '"relationship ended"')
     // The control: no end; the message admitted and the start prepared (declaration rows for the later boot).
     yield* reset(made)
     yield* waitingAndReserved(made)
@@ -350,6 +349,64 @@ routes.live("K-FI-S72 over K's real end and sweep; its fenced variant and its co
     expectPass("K-FI-S72 control", kept)
     expectFail("K-FI-S72 control", run, "the message admitted")
     expectFail("K-FI-S72", kept, '"relationship ended"')
+  }),
+)
+
+routes.live("K-FI-S72 fenced over K's real fence, a crash after it, then the sweep; each other state fails", () =>
+  Effect.gen(function* () {
+    // B dies once at `k.end.after-fence`, as the plan's kill: the fence has committed, the sweep has not run.
+    let crash = true
+    const made = yield* parts("classified", {
+      validity: validityDouble(() => valid).read,
+      cut: (name) =>
+        name === "k.end.after-fence" && crash
+          ? Effect.sync(() => {
+              crash = false
+            }).pipe(Effect.andThen(Effect.die(new Error("Fixture: B dies after the fence"))))
+          : Effect.void,
+    })
+    yield* scope(made.base)
+    const holder = yield* session
+    yield* peerRow(made.base, { id: M, kind: "message", recipient: LOCAL2, admitted: "pending" })
+    yield* receipt(made.base, { id: M, kind: "message", decision: "accepted" })
+    yield* peerRow(made.base, { id: T, kind: "task", recipient: holder, admitted: "pending" })
+    yield* receipt(made.base, { id: T, kind: "task", decision: "accepted", sessionID: holder })
+    const live = yield* rowsNow(made)
+    expect(Exit.isFailure(yield* Effect.exit(endNow(made)))).toBe(true)
+    const fenced = yield* rowsNow(made)
+    // The next boot's sweep of the ended scope (`classify`'s `sweepEnded`): the same end, resumed.
+    yield* endNow(made)
+    const after = yield* rowsNow(made)
+    const meta = {
+      m: { id: M, kind: "message", service: PEER, delivery: "accepted" },
+      t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" },
+    }
+    const run = observe({ rows: { "b.fenced": fenced, b: after }, metadata: meta, facts: { "a.service": PEER } })
+    expectPass("K-FI-S72 fenced", run)
+    expectFail("K-FI-S72 fenced", withRows(run, { "b.fenced": after }), "the message waits, pending")
+    expectFail("K-FI-S72 fenced", withRows(run, { "b.fenced": live }), "its scope ended, not swept")
+    expectFail("K-FI-S72 fenced", withRows(run, { b: fenced }), '"relationship ended"')
+    // T itself: open and waiting at the kill, then withdrawn and cancelled by the sweep.
+    const taskAs = (rows: KRows, state: string) => ({
+      ...rows,
+      peerRows: rows.peerRows.map((row) => (row.id === T ? { ...row, state } : row)),
+    })
+    expectFail(
+      "K-FI-S72 fenced",
+      withRows(run, { "b.fenced": taskAs(fenced, "cancelled") }),
+      "T open, its input pending",
+    )
+    expectFail("K-FI-S72 fenced", withRows(run, { b: taskAs(after, "open") }), "is cancelled")
+    // A run with only the message (no open task in the scope) has nothing that arms B's check.
+    expectFail("K-FI-S72 fenced", swap(run, { metadata: { m: meta.m } }), 'metadata "t"')
+    // The plan: an open task to B in the same scope before the kill is armed, and B's check at a short period.
+    const plan = plans["K-FI-S72 fenced"]
+    expect(plan.setup.b?.boot?.settings?.peer?.openCheckMs).toBeLessThanOrEqual(5_000)
+    const sent = plan.steps.findIndex(
+      (step) => step.step === "call" && step.as === "t" && (step.args as { kind?: string }).kind === "task",
+    )
+    const armed = plan.steps.findIndex((step) => step.step === "arm")
+    expect(sent >= 0 && sent < armed).toBe(true)
   }),
 )
 
@@ -715,6 +772,13 @@ routes.live(
       // A's real close time; the run's one final scan lands just inside the check period after it, as observed.
       const closed = atA.outbox.find((row) => row.id === T)!.time_closed!
       const bound = closed + H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS
+      // The window on both clocks: no step (wall and monotonic both 15 s).
+      const clocks = (mark: string, at: number, wall = 15_000, mono = 15_000) => ({
+        [`${mark}.at`]: at,
+        [`${mark}.mono`]: 1_000_000,
+        [`${mark}.end`]: at + wall,
+        [`${mark}.end.mono`]: 1_000_000 + mono,
+      })
       const base = {
         rows: { a: atA, b: atB },
         metadata: { t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" } },
@@ -723,12 +787,12 @@ routes.live(
           "after.wakes": 1,
           "after.wakes.last": closed + H2D_CHECK_MS - 40,
           "after.reads": 0,
+          ...clocks("after", closed + 126),
         },
       }
-      const off = observe({
-        ...base,
-        status: { "off.own": words.links({ type: "links-off", since: NOW, cause: "x" }) },
-      })
+      const on = words.links(undefined)
+      const offLine = words.links({ type: "links-off", since: NOW, cause: "x" })
+      const off = observe({ ...base, status: { "off.own": offLine, "after.own": offLine } })
       expectPass("K-FI-H2d off", off)
       expectPass("K-FI-H2d off", withFacts(off, { "after.wakes": 0, "after.wakes.last": null }))
       // A worker that never stops: a second scan inside the window, or its one counted scan after the bound.
@@ -751,22 +815,70 @@ routes.live(
         const mark = steps.findIndex((step) => step.step === "mark")
         const window = steps[mark + 1]
         expect(window?.step === "elapse" && window.ms >= 2 * H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS).toBe(true)
+        // The window's end is read on both clocks right after it, for the step guard.
+        const marked = steps[mark]
+        const end = steps[mark + 2]
+        expect(marked?.step === "mark" && end?.step === "clock" && end.as === `${marked.as}.end`).toBe(true)
         const boots = [
           plans[name].setup.a?.boot,
           ...steps.flatMap((step) => (step.step === "start" && step.home === "a" ? [step.boot] : [])),
         ]
         expect(boots.at(-1)?.settings?.peer?.openCheckMs).toBe(H2D_CHECK_MS)
+        // A's own links line is read at the window's end, after its counts and before A stops.
+        const own = steps.findIndex(
+          (step) => step.step === "call" && step.as.endsWith(".own") && step.as !== "linked.own",
+        )
+        const counts = steps.findLastIndex((step) => step.step === "count")
+        const stop = steps.findIndex((step, at) => at > mark && step.step === "stop" && step.home === "a")
+        expect(counts < own && own < stop).toBe(true)
       }
       expectFail("K-FI-H2d off", withRows(off, { a: open }), "T closed")
-      const linked = observe({ ...base, status: { "linked.own": words.links(undefined) } })
+      // The off variant's links stay off for the cause they started with.
+      expectFail("K-FI-H2d off", withStatus(off, { "after.own": on }), "still off at the window's end")
+      expectFail(
+        "K-FI-H2d off",
+        withStatus(off, { "after.own": words.links({ type: "links-off", since: NOW, cause: "y" }) }),
+        "for the same cause",
+      )
+      const linked = observe({ ...base, status: { "linked.own": on, "after.own": on } })
       expectPass("K-FI-H2d linked", linked)
       expectFail("K-FI-H2d linked", withRows(linked, { b: open }), "is cancelled")
+      expectFail("K-FI-H2d linked", withStatus(linked, { "after.own": offLine }), "links went off during the window")
       const held = observe({
         ...base,
-        status: { "a.held": `- ${"laptop:daily"} (${CONTEXT}): held` },
+        status: { "a.held": `- ${"laptop:daily"} (${CONTEXT}): held`, "after.own": on },
       })
       expectPass("K-FI-H2d held", held)
       expectFail("K-FI-H2d held", withStatus(held, { "a.held": `- laptop:daily (${CONTEXT}): valid` }), "read held")
+      // The discriminator for the held run's extra scan: N's dispatch went off during the window.
+      expectFail("K-FI-H2d held", withStatus(held, { "after.own": offLine }), "A's links went off during the window")
+      expectFail("K-FI-H2d held", withStatus(held, { "after.own": undefined as never }), 'status "after.own"')
+      // The ELF held run's shape: two scans, at the close plus 3,519 and 4,998 ms. With the wall clock stepped back
+      // about 1.47 s in the window it cannot be judged; the same counts with no step fail the one-scan rule, and so
+      // does a disagreement inside the tolerance.
+      const twoScans = { "after.wakes": 2, "after.wakes.last": closed + 4_998 }
+      expectInconclusive(
+        "K-FI-H2d held",
+        withFacts(held, { ...twoScans, ...clocks("after", closed + 126, 13_531) }),
+        "wall clock stepped in the window",
+      )
+      expectFail("K-FI-H2d held", withFacts(held, twoScans), "at most one worker scan")
+      expectFail(
+        "K-FI-H2d held",
+        withFacts(held, { ...twoScans, ...clocks("after", closed + 126, 15_000 - H2D_CLOCK_STEP_TOLERANCE_MS) }),
+        "at most one worker scan",
+      )
+      // A forward step is caught the same way, and the clocks must be recorded at all.
+      expectInconclusive(
+        "K-FI-H2d linked",
+        withFacts(linked, clocks("after", closed + 126, 16_500)),
+        "wall clock stepped in the window",
+      )
+      expectFail(
+        "K-FI-H2d linked",
+        withFacts(linked, { "after.end.mono": undefined as never }),
+        'fact "after.end.mono"',
+      )
       // The confusable side and the idle-valid control: valid, T returned, then quiet.
       yield* reset(made)
       yield* scope(made.base)
@@ -775,9 +887,17 @@ routes.live(
       const kept = observe({
         ...base,
         rows: { a: returned },
-        facts: { "b.service": PEER, "idle.wakes": 1, "idle.wakes.last": NOW + H2D_CHECK_MS - 40, "idle.reads": 0 },
+        status: { "idle.own": on },
+        facts: {
+          "b.service": PEER,
+          "idle.wakes": 1,
+          "idle.wakes.last": NOW + H2D_CHECK_MS - 40,
+          "idle.reads": 0,
+          ...clocks("idle", NOW + 194),
+        },
       })
       expectPass("K-FI-H2d control", kept)
+      expectFail("K-FI-H2d control", withStatus(kept, { "idle.own": offLine }), "links went off during the window")
       expectFail(
         "K-FI-H2d control",
         withFacts(kept, { "idle.wakes": 2, "idle.wakes.last": NOW + 2 * H2D_CHECK_MS }),

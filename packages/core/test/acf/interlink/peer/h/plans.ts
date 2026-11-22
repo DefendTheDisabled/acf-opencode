@@ -116,12 +116,17 @@ export type Step =
   /** Wait until the home reports the cut reached; `release` lets a held cut go on. */
   | { readonly step: "reached"; readonly home: Home; readonly cut: KCut | NCut }
   | { readonly step: "release"; readonly home: Home; readonly cut: KCut | NCut }
-  /** Remember where the home's reported cuts stand now, for a later `count`. */
+  /**
+   * Remember where the home's reported cuts stand now, for a later `count`. Records `<as>.at` (wall, epoch ms) and
+   * `<as>.mono`, both read at the same instant. `mono` (here, on `clock` and on every cut event) is milliseconds on
+   * the host's monotonic clock, comparable across the controller and its children (`process.hrtime`), never the wall
+   * clock.
+   */
   | { readonly step: "mark"; readonly home: Home; readonly as: string }
   /**
    * How many times the running home's child passed the cut (any action) since the mark (or its start): `facts[as]`;
    * with at least one hit, `facts[<as>.last]` is the latest counted hit's time, the child's `at` (epoch ms, taken at
-   * the cut itself; null when there is none).
+   * the cut itself), and `facts[<as>.last.mono]` its `mono` (both null when there is none).
    */
   | {
       readonly step: "count"
@@ -130,7 +135,7 @@ export type Step =
       readonly since?: string
       readonly as: string
     }
-  /** The harness's own clock now, in epoch milliseconds: `facts[as]`. */
+  /** The harness's own clock now, in epoch milliseconds: `facts[as]`; and `facts[<as>.mono]`, read at the same instant. */
   | { readonly step: "clock"; readonly as: string }
   /**
    * The running home's own peer endpoint for its current boot, as its child witnessed the issued listener at
@@ -856,11 +861,22 @@ const s72: Plan = {
   notes: `${S72_NOTE} B restarts with defaults: its worker's reread applies the end before anything waiting is admitted or prepared (F3).`,
 }
 
+/**
+ * S72 fenced needs B, live, to read A's end. A waiting input's guard asks for one reread and the worker's reread then
+ * clears its key (`peer/inputs.ts:148-149`, `worker.ts:194-209, 317-324`), and a message arms no open-relationship
+ * check (`worker.ts:69-93`). So an open inbound task in the same scope (it waits too) arms B's check, every 5 s here.
+ */
+const S72_FENCED_B = {
+  state: "linked",
+  boot: { settings: { peer: { sampleAgeMs: -1, openCheckMs: 5_000 } } },
+} as const
 const s72Fenced: Plan = {
   case: "K-FI-S72 fenced",
-  setup: { a: linked, b: S72_B },
+  setup: { a: linked, b: S72_FENCED_B },
   steps: [
     ...waitingAtB,
+    { step: "session", home: "b", as: "b.h" },
+    send("a", "a.caller", task("b", "b.h", "Fixture S72 task"), "t"),
     { step: "arm", home: "b", cut: { cut: "k.end.after-fence", action: "kill", fire: "once" } },
     { step: "stop", home: "a" },
     { step: "helper", home: "a", action: "retire", as: "retirement" },
@@ -872,7 +888,7 @@ const s72Fenced: Plan = {
     { step: "stop", home: "b" },
     { step: "read", home: "b", as: "b" },
   ],
-  notes: `${S72_NOTE} B's reread of the waiting message's scope reads the end and commits the fence, and B dies there, before the sweep; its next boot sweeps the ended scope before \`classified\` (\`classify\`'s \`sweepEnded\`).`,
+  notes: `${S72_NOTE} The open inbound task T, waiting like the message, arms B's open-relationship check (5 s); after A's retirement the check's reread reads the end and commits the fence, and B dies there, before the sweep; its next boot sweeps the ended scope before \`classified\` (\`classify\`'s \`sweepEnded\`): the message withdrawn, T withdrawn and cancelled. No reply is armed for T either.`,
 }
 
 const s72Kept: Plan = {
@@ -1316,6 +1332,12 @@ export const H2D_CHECK_MS = 5_000
  * period, so a worker that re-arms its check, scanning again by the close plus two periods, falls after the bound.
  */
 export const H2D_FINAL_SCAN_MARGIN_MS = 2_000
+/**
+ * Wall and monotonic elapsed time over an H2d window agree to well within this unless the wall clock stepped: NTP
+ * slewing moves at most about 8 ms over 15 s, and each pair is read at one instant. It stays far below the margin, so
+ * a judged run's scan times cannot have moved past the bound.
+ */
+export const H2D_CLOCK_STEP_TOLERANCE_MS = 200
 const CHECK_5S = { settings: { peer: { openCheckMs: H2D_CHECK_MS } } } as const
 const quiet = (as: string): readonly Step[] => [
   { step: "settle", home: "a", session: "a.caller" },
@@ -1325,8 +1347,14 @@ const quiet = (as: string): readonly Step[] => [
     ms: 3 * H2D_CHECK_MS,
     why: "three check periods: a worker that re-arms its check scans again by the close plus two periods, after the final-scan bound (close + one period + 2 s) and inside the window",
   },
+  // The window's end on both clocks: a wall step inside the window makes its scan times unreadable (the worker
+  // compares wall deadlines but sleeps relative times), so the verdict is inconclusive rather than pass or fail.
+  { step: "clock", as: `${as}.end` },
   { step: "count", home: "a", cut: "k.worker.after-scan", since: as, as: `${as}.wakes` },
   { step: "count", home: "a", cut: "n.store.validity-return", since: as, as: `${as}.reads` },
+  // A's own links line at the window's end: N's fatal listener path (`dispatch-off`) has no cut, so links that went
+  // off during the window show only here.
+  { step: "call", home: "a", session: "a.caller", tool: "session_status", args: {}, as: `${as}.own` },
 ]
 const h2dEnd: readonly Step[] = [
   { step: "stop", home: "b" },
