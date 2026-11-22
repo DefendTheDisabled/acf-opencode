@@ -1,3 +1,4 @@
+import path from "node:path"
 import { peerDefaults } from "../../../../src/acf/interlink/contract"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import {
@@ -19,8 +20,9 @@ import {
   tool,
 } from "./assert"
 import type { Attempt, Pair } from "./cases"
-import { controlled } from "./control"
+import { controlled, liveIncarnation } from "./control"
 import type { Home, Homes } from "./home"
+import { writeNew } from "./manifest"
 import { matchesNotice, type scriptedModel } from "./model"
 import { digest, type Case } from "./report"
 
@@ -376,15 +378,25 @@ export async function canonicalSmoke(
     // Arm before that end can happen, and do not prompt A again until it handles this exact notice on its own.
     model.enqueue("a", { label: "FixtureRetiredSender", cue, reply: { text: reply } })
     await homes.stop(b.child)
+    const original = a.child
+    const preEnd = await liveIncarnation(homes, original)
+    const beforeCuts = plan.workerCounts(original)
+    const retirement = (phase: string, fact: unknown) =>
+      writeNew(path.join(homes.run.privateDir, `retirement-${phase}.json`), fact)
+    await retirement("before", { ...preEnd, cuts: beforeCuts })
     const retired = await plan.retire(b.home, b.grant)
     requireFact(
       retired.code === 0 &&
         retired.result?.type === "retired" &&
         retired.result.homeGrantID === b.grant &&
         retired.result.serviceID === b.service &&
-        typeof retired.result.endRecordID === "string",
+        typeof retired.result.endRecordID === "string" &&
+        typeof retired.result.revokedAt === "number" &&
+        Number.isSafeInteger(retired.result.revokedAt) &&
+        retired.result.revokedAt >= preEnd.at,
       "Stopped helper did not return the actual matching retirement",
     )
+    await retirement("helper", { at: Date.now(), revokedAt: retired.result.revokedAt, cuts: plan.workerCounts(original) })
     const endCue = InterlinkText.notice
       .endedBy(pendingStart.id, a.service, 0, "other")
       .split(InterlinkText.localTime(0))[0]
@@ -408,12 +420,30 @@ export async function canonicalSmoke(
     // Allow the normal minute read plus turn headroom. No polling tool/prompt at A and no shortened K clock.
     await seen(model, "FixtureRetiredSender", peerDefaults.openCheckMs + 25_000)
     await idle(a.home, caller)
-    await nativeNotice(a.home, caller, pendingStart.id, (text) => matchesNotice(text, cue), reply)
+    const notice = await nativeNotice(a.home, caller, pendingStart.id, (text) => matchesNotice(text, cue), reply)
+    const postNotice = await liveIncarnation(homes, original)
+    const afterCuts = plan.workerCounts(original)
+    await retirement("sender", { ...postNotice, notice, cuts: afterCuts })
+    requireFact(
+      a.child === original &&
+        preEnd.pid === postNotice.pid &&
+        preEnd.born === postNotice.born &&
+        notice.time >= retired.result.revokedAt &&
+        notice.time <= postNotice.at,
+      "Sender notice must be witnessed in the same live fixture incarnation, after the end",
+    )
+    const scanWaits = beforeCuts && afterCuts ? afterCuts.scanWaits - beforeCuts.scanWaits : null
+    const validityReturns = beforeCuts && afterCuts ? afterCuts.validityReturns - beforeCuts.validityReturns : null
+    if (process.platform === "win32")
+      requireFact(
+        scanWaits !== null && scanWaits > 0 && validityReturns !== null && validityReturns > 0,
+        "The instrumented sender must show worker scans and successful validity returns around the end",
+      )
     return finished(
       undefined,
       "Exact stopped-helper retirement and new K-aware B boot completed its sweep; B's holder saw its cancellation wake, and the still-running A caller answered its exact sender notice",
       "Helper retirement is not completion; A's sender reply persisted before its next comparison prompt, without stopping A or co-promoting that prompt",
-      { end: digest(retired.result.endRecordID), swept: Number(swept[1]) },
+      { end: digest(retired.result.endRecordID), swept: Number(swept[1]), sameIncarnation: true, scanWaits, validityReturns },
     )
   })
 

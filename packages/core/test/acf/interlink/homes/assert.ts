@@ -118,9 +118,9 @@ export async function nativeNotice(
   cue: string | ((text: string) => boolean),
   reply?: string,
 ) {
-  const records = await rows<{ seq: number; text: string | null }>(
+  const records = await rows<{ seq: number; time: number; text: string | null }>(
     home,
-    `SELECT seq, json_extract(data, '$.text') AS text FROM session_message
+    `SELECT seq, time_created AS time, json_extract(data, '$.text') AS text FROM session_message
      WHERE session_id = ? AND type = 'synthetic'
        AND json_extract(data, '$.metadata.acf.interlink.kind') = 'notice'
        AND json_extract(data, '$.metadata.acf.interlink.task') = ?`,
@@ -129,14 +129,17 @@ export async function nativeNotice(
   )
   const exact = records.filter(({ text }) => text !== null && (typeof cue === "string" ? text.includes(cue) : cue(text)))
   requireFact(exact.length === 1, "The sweep's active notice does not tie to the exact session and task")
-  if (reply === undefined) return
-  const [assistant] = await rows<{ data: string }>(
-    home,
-    `SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' AND seq > ? ORDER BY seq LIMIT 1`,
-    recipient,
-    exact[0].seq,
-  )
-  requireFact(successfulReply(assistant, reply), "The sender did not persist its successful notice reply")
+  const { seq, time } = exact[0]
+  if (reply !== undefined) {
+    const [assistant] = await rows<{ data: string }>(
+      home,
+      `SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' AND seq > ? ORDER BY seq LIMIT 1`,
+      recipient,
+      seq,
+    )
+    requireFact(successfulReply(assistant, reply), "The sender did not persist its successful notice reply")
+  }
+  return { seq, time }
 }
 
 export async function session(home: Home, label: string, mode: "normal" | "project-off" = "normal") {

@@ -1,6 +1,22 @@
 import { expect, test } from "bun:test"
 import { Cause, Effect, Exit, Fiber } from "effect"
 import { type CutEvent, fixtureCuts } from "../../../../../cli/script/interlink-homes-controls"
+import { workerObservations } from "./control"
+
+test("retirement counters keep only observed wait-boundary cuts and successful validity returns", () => {
+  const observed = (name: string) => ({ type: "cut", action: "observe", name })
+  const before = [observed("n.store.validity-return"), observed("k.worker.after-scan")]
+  expect(workerObservations(before)).toEqual({ scanWaits: 1, validityReturns: 1 })
+  expect(
+    workerObservations([
+      ...before,
+      observed("n.store.snapshot-ready"),
+      { ...observed("k.worker.after-scan"), action: "hold" },
+      { ...observed("n.store.validity-return"), type: "report" },
+      observed("n.store.validity-return"),
+    ]),
+  ).toEqual({ scanWaits: 1, validityReturns: 2 })
+})
 
 test("an armed cut distinguishes a defect, interruption, an adjacent observer and an exhausted once", async () => {
   const events: CutEvent[] = []
