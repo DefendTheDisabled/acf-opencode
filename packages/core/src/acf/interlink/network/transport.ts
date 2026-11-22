@@ -703,7 +703,12 @@ export function make(config: Config) {
       if (handlers === undefined) return yield* abandon(failure("listener", text.off))
       if (applicationClosed()) return yield* abandon(failure("shutdown", text.inactive))
       const ready = provider.credentials()
-      if (ready.type !== "ready") return yield* abandon(ready.failure)
+      // N's renderer: the typed cause's template, with the store's own observation as its escaped detail.
+      if (ready.type !== "ready")
+        return yield* abandon({
+          ...ready.failure,
+          observation: InterlinkNetworkText.failure(ready.failure.cause, ready.failure.observation),
+        })
       const trust = parse(
         (): Trust => ({
           enroll: ready.chain[1],

@@ -90,21 +90,6 @@ const processEffect = Effect.fnUntraced(function* (options: Options, test?: Inte
       // ACF: CP-ocp-114 2.2a. A start's one contender window, from its first lease or bind contention, never reset.
       let contended: number | undefined
       const window = () => (contended ??= performance.now() + 15_000)
-      // ACF: CP-ocp-114 2.2 steps 3-4. Only a managed service visits N, and only for a reference does N's runtime load.
-      const peer =
-        findIncumbent === undefined
-          ? undefined
-          : yield* enrolledStart(global, {
-              incumbent: findIncumbent.pipe(Effect.map((found) => found !== undefined)),
-              window,
-              controls: test?.network,
-            })
-      if (peer?.type === "incumbent") return
-      if (peer?.type === "busy") {
-        process.stderr.write(`${peer.message}\n`)
-        process.exitCode = 75
-        return
-      }
       const environmentPassword = yield* Env.password
       // Keep the lease credential out of the environment inherited by tools.
       if (options.mode === "stdio") {
@@ -121,6 +106,23 @@ const processEffect = Effect.fnUntraced(function* (options: Options, test?: Inte
       const instanceID = randomUUID()
       const transform = yield* WebUi.handler()
       const remote = { urls: [] as ReadonlyArray<string> }
+      // ACF: CP-ocp-114 2.2 steps 3-4, immediately before `start`. Only a managed service visits N, only for a
+      // reference does N's runtime load, and the lease it takes is released after every later cleanup.
+      const peer =
+        findIncumbent === undefined
+          ? undefined
+          : yield* enrolledStart(global, {
+              database,
+              incumbent: findIncumbent.pipe(Effect.map((found) => found !== undefined)),
+              window,
+              controls: test?.network,
+            })
+      if (peer?.type === "incumbent") return
+      if (peer?.type === "busy") {
+        process.stderr.write(`${peer.message}\n`)
+        process.exitCode = 75
+        return
+      }
       const launch = start(
         {
           app: {

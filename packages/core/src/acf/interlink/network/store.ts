@@ -750,6 +750,10 @@ export async function custody(path: string): Promise<Custody> {
   }
 }
 
+/** Whether this process can run a private-store adapter at all: Bun on x64 Windows or Linux. */
+export const runtimeSupported = () =>
+  typeof Bun !== "undefined" && process.arch === "x64" && (process.platform === "win32" || process.platform === "linux")
+
 async function platformBackend(path: string, controls?: BackendControls): Promise<Backend> {
   if (typeof Bun === "undefined" || process.arch !== "x64" || !isAbsolute(path))
     throw new StoreError("vault", "Unsupported runtime or vault path")
@@ -848,13 +852,29 @@ export class Vault {
       .digest("hex")
     return { home, base: join(this.path, "leases", name) }
   }
-  /** The holder diagnostic a lease's owner wrote, for a refused start's message: never ownership or stop authority. */
-  holder(homeRoot: string): (LeaseHolder & { home: string }) | undefined {
+  /** Whether a file's real parent folder lies inside this home's folder (CP-ocp-114 2.2 step 2's path sanity). */
+  holds(homeRoot: string, file: string): boolean {
+    if (!isAbsolute(file)) return false
+    return !outside(this.backend.canonical(dirname(file)).canonicalPath, this.backend.canonical(homeRoot).canonicalPath)
+  }
+  /**
+   * The holder diagnostic a lease's owner wrote, for a refused start's message: never ownership or stop authority.
+   * Any field in doubt makes the whole diagnostic unreadable.
+   */
+  holder(homeRoot: string): LeaseHolder | undefined {
+    const text = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 1024
     try {
-      const value = JSON.parse(
-        new TextDecoder().decode(this.backend.read(`${this.leaseName(homeRoot).base}.json`, 4096)),
+      const value: unknown = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(
+          this.backend.read(`${this.leaseName(homeRoot).base}.json`, 4096),
+        ),
       )
-      return typeof value?.kind === "string" && Number.isSafeInteger(value.pid) ? value : undefined
+      if (typeof value !== "object" || value === null) return undefined
+      const { kind, pid, birth, executable } = value as Record<string, unknown>
+      if ((kind !== "helper" && kind !== "service") || !Number.isSafeInteger(pid) || (pid as number) <= 0)
+        return undefined
+      if (!text(birth) || !text(executable)) return undefined
+      return { kind, pid: pid as number, birth: birth as string, executable: executable as string }
     } catch {
       return undefined
     }
@@ -1483,12 +1503,13 @@ export class Vault {
           const key = this.keyHeld(taken.registry, id, ownGrant.grant.homePublicKey)
           return { material: { key, chain: checked.chain }, failure: null, verify: checked.verify }
         } catch (cause) {
-          // Positive grant/binding proof survives a credential fault; N-07 must not map it to unavailable.
+          // Positive grant/binding proof survives a credential fault; N-07 must not map it to unavailable. Only the
+          // store's own wording is kept: a maintained crypto stack's error can quote the input it rejected.
           return {
             material: null,
             failure: {
               cause: "identity",
-              observation: cause instanceof Error ? cause.message : "The local TLS credential could not be loaded",
+              observation: cause instanceof StoreError ? cause.message : "The local TLS credential could not be loaded",
               since: clock(),
             } satisfies PeerSetupFailure,
             verify: null,

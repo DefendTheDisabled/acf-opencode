@@ -49,7 +49,14 @@ mock.module("@opencode/core/acf/interlink/network/store", () => ({
       realOpen(vault, {
         ...options,
         ancestors: windows && peerStore.stubWalk ? false : options.ancestors,
-        controls: { cut: (name) => peerStore.cut?.(name) },
+        // The caller's own store controls are kept; the fixture's fault point runs beside them.
+        controls: {
+          ...options.controls,
+          cut: (name) => {
+            options.controls?.cut?.(name)
+            peerStore.cut?.(name)
+          },
+        },
       }),
   },
 }))

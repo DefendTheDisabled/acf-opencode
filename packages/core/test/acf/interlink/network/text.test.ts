@@ -34,13 +34,24 @@ describe("N's text", () => {
     )
   })
 
-  test("an observed detail is escaped and the whole explanation capped; a template alone is unchanged", () => {
+  test("an observed detail is escaped and alone shortened to keep the whole within 4 KiB of UTF-8", () => {
+    const bytes = (value: string) => new TextEncoder().encode(value).length
     expect(text.failure("vault")).toBe(text.off.vault)
     const shown = text.failure("vault", "C:\\vault\u202e\u0007 name")
     expect(shown).toBe(`${text.off.vault} Observed: C:\\vault\\u202e\\u0007 name`)
-    const long = text.failure("vault", "x".repeat(10_000))
-    expect(long.length).toBe(4096)
-    expect(long.endsWith("…")).toBe(true)
+    for (const unit of ["x", "é", "家", "😀"]) {
+      const long = text.failure("vault", unit.repeat(5_000))
+      expect([unit, bytes(long) <= text.LIMIT, bytes(long) > text.LIMIT - 8]).toEqual([unit, true, true])
+      expect(long.startsWith(`${text.off.vault} Observed: ${unit}`)).toBe(true)
+      expect(long.endsWith("…")).toBe(true)
+    }
+    // The marker's remedy and the lease deadline's tag survive a long target: only the target is shortened.
+    const marker = text.disabled(0, "家".repeat(5_000))
+    expect(bytes(marker)).toBeLessThanOrEqual(text.LIMIT)
+    expect(marker.endsWith("…); run the helper's enable-startup to restore, or retire")).toBe(true)
+    const busy = text.busy("家".repeat(5_000), "unreadable")
+    expect(bytes(busy)).toBeLessThanOrEqual(text.LIMIT)
+    expect(busy.startsWith(`${text.leaseDeadline} Home "`)).toBe(true)
   })
 
   test("the marker's diagnostic uses its own time with a numeric UTC offset and its escaped target", () => {

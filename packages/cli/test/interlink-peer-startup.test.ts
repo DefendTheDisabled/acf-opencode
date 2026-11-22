@@ -1,8 +1,9 @@
 // ACF: CP-ocp-114 §2.2-2.2a (N-07). The real managed start, `serve --service` in a child process, on a home the
 // stopped-home helper enrolled. A held helper lease with no usable registration ends the start's one window with
-// exit 75 and the stable tag, never a native start across it; free, the start takes and holds the lease while it
-// runs. On Windows, where no folder these tests may use has a safe parent chain, the start's own vault walk refuses:
-// native start, links off, no lease taken. Synthetic IDs only.
+// exit 75 and the stable tag, never registering natively across it; free, the start takes and holds the lease while it
+// runs. Lease contention and a later bind conflict share that one window. On Windows, where no folder these tests may
+// use has a safe parent chain, the start's own vault walk refuses: native start, links off, no lease taken.
+// Synthetic IDs only.
 import { NodeFileSystem } from "@effect/platform-node"
 import { Service } from "@opencode/client/effect/service"
 import { expect, test } from "bun:test"
@@ -17,9 +18,9 @@ import { transpilerCache } from "./fixture/environment"
 
 const windows = process.platform === "win32"
 const { run } = await import("../script/interlink-peer")
-const command = [process.execPath, path.join(import.meta.dir, "../src/index.ts"), "serve", "--service"]
+const command = [process.execPath, "--no-env-file", path.join(import.meta.dir, "../src/index.ts"), "serve", "--service"]
 
-async function enrolledHome() {
+async function home(enroll = true) {
   const base = await mkdtemp(path.join(await realpath(os.tmpdir()), "Fixture-peer-start-"))
   const home = path.join(base, "home")
   const data = path.join(home, "data", "opencode")
@@ -32,11 +33,12 @@ async function enrolledHome() {
   // TEST-ONLY STUB on Windows, for this in-process enrollment alone; the child's start walks for real.
   peerStore.stubWalk = true
   try {
-    await run([
-      "enroll",
-      ...["--home-root", home, "--data-root", data, "--state-root", state, "--config-root", config],
-      ...["--database", path.join(home, "opencode.db"), "--vault", vault, "--channel", "local"],
-    ])
+    if (enroll)
+      await run([
+        "enroll",
+        ...["--home-root", home, "--data-root", data, "--state-root", state, "--config-root", config],
+        ...["--database", path.join(home, "opencode.db"), "--vault", vault, "--channel", "local"],
+      ])
   } finally {
     peerStore.stubWalk = false
   }
@@ -52,54 +54,116 @@ async function enrolledHome() {
     XDG_DATA_HOME: path.join(home, "data"),
     XDG_STATE_HOME: path.join(home, "state"),
   }
-  return { base, home, vault, env, registration: path.join(state, "service-local.json") }
+  return { base, home, vault, port, env, registration: path.join(state, "service-local.json") }
+}
+
+/** An owned child: its exit within a real bound, its stderr read concurrently, and always ended in `finally`. */
+function child(env: Record<string, string | undefined>) {
+  const started = performance.now()
+  const process = Bun.spawn(command, { env, stdout: "ignore", stderr: "pipe" })
+  const stderr = new Response(process.stderr).text()
+  return {
+    process,
+    exited: (ms: number) =>
+      Promise.race([process.exited.then(() => performance.now() - started), Bun.sleep(ms).then(() => undefined)]),
+    stderr,
+    end: async () => {
+      process.kill("SIGTERM")
+      await process.exited
+    },
+  }
 }
 
 test.if(!windows)(
-  "Linux: a held helper lease with no registration ends the window with 75 and the tag; free, the start holds it",
+  "Linux: a held helper lease with no registration ends the window with 75 and the tag, never registering; free, the start holds it",
   async () => {
-    const h = await enrolledHome()
+    const h = await home()
+    const release = await holdHomeLease(h.vault, h.home)
+    if (release === "busy") throw new Error("Fixture lease unexpectedly busy")
+    const refused = child(h.env)
+    let released = false
     try {
-      const release = await holdHomeLease(h.vault, h.home)
-      if (release === "busy") throw new Error("Fixture lease unexpectedly busy")
-      const started = performance.now()
-      const refused = Bun.spawn(command, { env: h.env, stdout: "ignore", stderr: "pipe" })
-      const exited = await Promise.race([refused.exited.then(() => true), Bun.sleep(45_000).then(() => false)])
-      const stderr = await new Response(refused.stderr).text()
-      release()
-      expect(exited).toBe(true)
-      expect([refused.exitCode, stderr]).toEqual([75, expect.stringContaining("INTERLINK_ENROLLED_START_BUSY: ")])
+      // Observed while the helper still holds the lease, not after the child's own cleanup.
+      for (const at of [3_000, 9_000]) {
+        await Bun.sleep(at === 3_000 ? 3_000 : 6_000)
+        expect([at, await Bun.file(h.registration).exists()]).toEqual([at, false])
+      }
+      const elapsed = await refused.exited(45_000)
+      expect(elapsed).toBeGreaterThanOrEqual(15_000)
+      const stderr = await refused.stderr
+      expect([refused.process.exitCode, stderr]).toEqual([
+        75,
+        expect.stringContaining("INTERLINK_ENROLLED_START_BUSY: "),
+      ])
       expect(stderr).toContain(`an enrollment helper, PID ${process.pid}, started fixture-process`)
-      expect(performance.now() - started).toBeGreaterThanOrEqual(15_000)
-      // Never registered natively across the held lease.
-      expect(await Bun.file(h.registration).exists()).toBe(false)
+      release()
+      released = true
 
-      const owner = Bun.spawn(command, { env: h.env, stdout: "ignore", stderr: "pipe" })
+      const owner = child(h.env)
       try {
         await waitForRegistration(h.registration)
         // The running start holds the exact home lease.
         expect(await holdHomeLease(h.vault, h.home)).toBe("busy")
         await stop(h.registration)
-        await owner.exited
-        const after = await holdHomeLease(h.vault, h.home)
-        expect(after).not.toBe("busy")
-        if (after !== "busy") after()
+        expect(await owner.exited(30_000)).toBeDefined()
       } finally {
-        owner.kill("SIGTERM")
-        await owner.exited
+        await owner.end()
       }
+      const after = await holdHomeLease(h.vault, h.home)
+      expect(after).not.toBe("busy")
+      if (after !== "busy") after()
     } finally {
+      if (!released) release()
+      await refused.end()
       await rm(h.base, { recursive: true, force: true })
     }
   },
-  90_000,
+  120_000,
+)
+
+test.if(!windows)(
+  "Linux: lease contention and a later bind conflict share one window; native-only, the bind conflict has its own",
+  async () => {
+    const enrolled = await home()
+    const native = await home(false)
+    const listeners = [enrolled, native].map((h) =>
+      Bun.serve({ hostname: "127.0.0.1", port: h.port, fetch: () => new Response("not opencode", { status: 404 }) }),
+    )
+    const release = await holdHomeLease(enrolled.vault, enrolled.home)
+    if (release === "busy") throw new Error("Fixture lease unexpectedly busy")
+    let released = false
+    const mixed = child(enrolled.env)
+    const plain = child(native.env)
+    try {
+      // Six seconds of lease contention, then the lease is free and the bind meets the foreign listener.
+      await Bun.sleep(6_000)
+      release()
+      released = true
+      const [shared, own] = await Promise.all([mixed.exited(60_000), plain.exited(60_000)])
+      // One window from the first contention: about 15 s in all, not 6 s plus a fresh 15 s.
+      expect(shared).toBeGreaterThanOrEqual(14_500)
+      expect(shared).toBeLessThan(19_500)
+      expect(own).toBeGreaterThanOrEqual(14_500)
+      for (const value of [mixed, plain]) {
+        expect(value.process.exitCode).not.toBe(75)
+        expect(value.process.exitCode).not.toBe(0)
+        expect(await value.stderr).toContain("is already in use")
+      }
+    } finally {
+      if (!released) release()
+      await Promise.all([mixed.end(), plain.end()])
+      for (const listener of listeners) await listener.stop(true)
+      for (const h of [enrolled, native]) await rm(h.base, { recursive: true, force: true })
+    }
+  },
+  120_000,
 )
 
 test.if(windows)(
   "Windows: the start's real vault walk refuses before the lease: native start, links off, the lease untouched",
   async () => {
-    const h = await enrolledHome()
-    const owner = Bun.spawn(command, { env: h.env, stdout: "ignore", stderr: "pipe" })
+    const h = await home()
+    const owner = child(h.env)
     try {
       await waitForRegistration(h.registration)
       // The start refused before its lease: a helper can take it while the native service runs.
@@ -107,11 +171,10 @@ test.if(windows)(
       expect(lease).not.toBe("busy")
       if (lease !== "busy") lease()
       await stop(h.registration)
-      await owner.exited
+      expect(await owner.exited(30_000)).toBeDefined()
       expect(await Bun.file(h.registration).exists()).toBe(false)
     } finally {
-      owner.kill("SIGTERM")
-      await owner.exited
+      await owner.end()
       await rm(h.base, { recursive: true, force: true })
     }
   },

@@ -5,10 +5,15 @@
 // nothing is constructed; released, construction begins on the proved fact (active, which then attempts to open, or a
 // caught pre-proof fault's unavailable), never on a placeholder. Synthetic IDs only.
 import { describe, expect, mock, test } from "bun:test"
+import { Effect as E, Layer } from "effect"
 import * as serviceModule from "@opencode/core/acf/interlink/service"
 import * as routesModule from "../src/routes"
 
-type Seen = { readonly entry: "configured" | "routes"; readonly input?: serviceModule.AcfInterlink.Input }
+type Seen =
+  | { readonly entry: "configured"; readonly input?: serviceModule.AcfInterlink.Input }
+  | { readonly entry: "routes" }
+  /** K's service actually built by the Layer, with the schema decision every Location's tools then read. */
+  | { readonly entry: "constructed"; readonly remoteSchema: boolean }
 const seen: Seen[] = []
 const realInterlink = { ...serviceModule.AcfInterlink }
 const realRoutes = { ...routesModule }
@@ -18,7 +23,16 @@ mock.module("@opencode/core/acf/interlink/service", () => ({
     ...realInterlink,
     configured: (input?: serviceModule.AcfInterlink.Input) => {
       seen.push({ entry: "configured", input })
-      return realInterlink.configured(input)
+      return realInterlink.configured(input).mapLayer((layer) =>
+        Layer.effect(
+          realInterlink.Service,
+          E.gen(function* () {
+            const service = yield* realInterlink.Service
+            seen.push({ entry: "constructed", remoteSchema: service.remoteSchema })
+            return service
+          }),
+        ).pipe(Layer.provide(layer)),
+      )
     },
   },
 }))
@@ -111,17 +125,41 @@ async function enrolled(controls: NTestControls) {
   }
 }
 
-const configured = () => seen.filter((item) => item.entry === "configured")
+const configured = () => seen.flatMap((item) => (item.entry === "configured" ? [item.input] : []))
+const constructed = () => seen.flatMap((item) => (item.entry === "constructed" ? [item.remoteSchema] : []))
+
+/** A pause at the async pre-registry cut that says when it is entered; `fail` turns its release into a fault. */
+async function pause(fail = false) {
+  const entered = await run(Deferred.make<void>())
+  const gate = await run(Deferred.make<void>())
+  const cut: NonNullable<NTestControls["cut"]> = (name) =>
+    name !== "n.bootstrap.before-registry"
+      ? Effect.void
+      : Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(gate)),
+          Effect.andThen(fail ? Effect.die(new Error("fixture: before proof")) : Effect.void),
+        )
+  return {
+    cut,
+    // Entered, then held past the shortened guard wait: a whole-bootstrap deadline would have ended it by now.
+    held: async () => {
+      await run(Deferred.await(entered))
+      await Bun.sleep(400)
+    },
+    release: () => run(Deferred.succeed(gate, undefined)),
+  }
+}
 
 describe("C-1: N's fact is fixed after registration and before any construction", () => {
   test("paused past the guard wait: starting, nothing constructed; released: active is constructed and opens", async () => {
     seen.length = 0
-    const gate = await run(Deferred.make<void>())
+    const paused = await pause()
     const binds: number[] = []
-    const kernel = { cut: () => Effect.void }
+    const kernelCuts: string[] = []
+    const kernel = { cut: (name: string) => Effect.sync(() => void kernelCuts.push(name)) }
     const home = await enrolled({
       settings: { registrySetupWaitMs: 100 },
-      cut: (name) => (name === "n.bootstrap.before-registry" ? Deferred.await(gate) : Effect.void),
+      cut: paused.cut,
       transport: {
         beforeBind: () =>
           Effect.suspend(() => {
@@ -132,20 +170,22 @@ describe("C-1: N's fact is fixed after registration and before any construction"
     })
     const server = await managed({ peer: home.peer, test: { kernel } })
     try {
-      await Bun.sleep(400)
-      // Registered (listening) but not ready, with no construction yet: not merely a 503.
+      await paused.held()
+      // Registered (listening) but not ready, and nothing constructed: no factory entered, no K service built.
       const early = await server.location()
       expect(early.status).toBe(503)
       expect(((await early.json()) as { code?: string }).code).toBe("service_starting")
       expect(seen).toEqual([])
-      await run(Deferred.succeed(gate, undefined))
+      await paused.release()
       await run(Fiber.join(server.fiber))
-      // Exactly one construction, on the proved fact, K's carrier part passed once.
-      expect(seen.map((item) => item.entry)).toEqual(["configured", "routes"])
-      const input = configured()[0]!.input!
+      // Exactly one construction, on the proved fact; the schema every Location's tools read is the present one.
+      expect(seen.map((item) => item.entry)).toEqual(["configured", "routes", "constructed"])
+      expect(constructed()).toEqual([true])
+      const input = configured()[0]!
       expect(input.network?.fact).toMatchObject({ type: "active", own: { serviceID: home.f.a.serviceID } })
+      // K's carrier part, passed once, reaches K's own cuts.
       expect(input.test).toBe(kernel)
-      expect(typeof input.network?.openDispatch).toBe("function")
+      await until(() => kernelCuts.length > 0)
       // The active fact actually attempts to open (and its listener fault is links off, native on).
       await until(() => binds.length > 0)
       expect((await server.location()).status).toBe(200)
@@ -157,21 +197,18 @@ describe("C-1: N's fact is fixed after registration and before any construction"
 
   test("a caught fault before proof is constructed as unavailable, never a placeholder; no open is offered", async () => {
     seen.length = 0
-    const gate = await run(Deferred.make<void>())
-    const home = await enrolled({
-      cut: (name) =>
-        name === "n.bootstrap.before-registry"
-          ? Deferred.await(gate).pipe(Effect.andThen(Effect.die(new Error("fixture: before proof"))))
-          : Effect.void,
-    })
+    const paused = await pause(true)
+    const home = await enrolled({ cut: paused.cut })
     const server = await managed({ peer: home.peer })
     try {
-      await Bun.sleep(200)
+      await paused.held()
       expect(seen).toEqual([])
       expect((await server.location()).status).toBe(503)
-      await run(Deferred.succeed(gate, undefined))
+      await paused.release()
       await run(Fiber.join(server.fiber))
-      const input = configured()[0]!.input!
+      expect(seen.map((item) => item.entry)).toEqual(["configured", "routes", "constructed"])
+      expect(constructed()).toEqual([true])
+      const input = configured()[0]!
       expect(input.network?.fact).toMatchObject({ type: "unavailable", failure: { cause: "vault" } })
       expect(Object.keys(input.network!)).toEqual(["fact"])
       expect(input.test).toBeUndefined()
@@ -182,13 +219,14 @@ describe("C-1: N's fact is fixed after registration and before any construction"
     }
   }, 60_000)
 
-  test("a managed start with no N handle passes K no N input or carrier: the never-enrolled path unchanged", async () => {
+  test("a managed start with no N handle passes K no N input or carrier: the never-enrolled schema unchanged", async () => {
     seen.length = 0
     const server = await managed({})
     try {
       await run(Fiber.join(server.fiber))
-      expect(seen.map((item) => item.entry)).toEqual(["configured", "routes"])
-      expect(configured()[0]!.input).toEqual({ enabled: true, network: undefined, test: undefined })
+      expect(seen.map((item) => item.entry)).toEqual(["configured", "routes", "constructed"])
+      expect(configured()[0]).toEqual({ enabled: true, network: undefined, test: undefined })
+      expect(constructed()).toEqual([false])
     } finally {
       await server.close()
     }

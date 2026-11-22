@@ -5,7 +5,7 @@
 // fault becomes a typed fact; an interruption propagates. No issuer, renewal or K storage rule is reached here.
 export * as InterlinkNetworkBootstrap from "./bootstrap.js"
 
-import { Cause, Effect, type Scope } from "effect"
+import { Cause, Effect, Exit, type Scope } from "effect"
 import type { NetworkInput } from "../contract.js"
 import type { EnrollmentFact, PeerSetupCause, PeerSetupFailure } from "./contract.js"
 import { InterlinkNetworkSettings } from "./settings.js"
@@ -29,7 +29,11 @@ export type Fixed =
       readonly fact: { readonly type: "absent" }
       readonly dispatchState: () => { readonly type: "off"; readonly failure: MarkerFailure }
     }
-  | (NetworkInput & { readonly fact: Exclude<EnrollmentFact, { type: "absent" }> })
+  /** A fault before proof, or a proved end: the fact alone, with no local surface and no own-ID seam. */
+  | ({ readonly fact: Extract<EnrollmentFact, { type: "unavailable" | "retired" }> } & { readonly [K in Seam]?: never })
+  /** A proved active grant: N's whole local surface, its own ID from that proof. */
+  | ({ readonly fact: Extract<EnrollmentFact, { type: "active" }> } & Required<Pick<NetworkInput, Seam>>)
+type Seam = Exclude<keyof NetworkInput, "fact">
 
 /** The opaque handle `Lifecycle.peer` carries (step 5): N's half of boot, given the application scope it owns. */
 export interface NetworkBootstrap {
@@ -54,17 +58,24 @@ export function unavailable(cause: PeerSetupCause, error?: unknown, clock: () =>
   return { fact: { type: "unavailable", failure } }
 }
 
-/** Step 3, before the lease: FFI preparation, the vault's one parent-folder walk, and the folders compared. */
+/**
+ * Step 3, before the lease: the runtime, FFI preparation and the vault's one parent-folder walk, then the folders and
+ * the start's one database path compared with the enrollment. The key folder is the credential's, checked when the
+ * key is loaded after the grant is proved, so its fault cannot hide a proved grant. The caller closes the vault.
+ */
 export async function prepare(
   reference: Store.Reference,
   paths: Store.FolderPaths,
+  database: string,
   controls: NTestControls = {},
 ): Promise<Prepared | Fixed> {
+  if (!Store.runtimeSupported()) return unavailable("runtime", undefined, controls.clock)
   let vault: Store.Vault
   try {
     // The vault's parent folders, walked once per boot (lead decision A); a vault inside these folders is refused.
     vault = await Store.open(reference.vault, {
       ancestors: true,
+      leaseOnly: true,
       outside: [paths.home, paths.data, paths.state],
       controls: controls.store,
     })
@@ -75,6 +86,8 @@ export async function prepare(
     // A copy or a move is links off here, before any lease, not false contention.
     if (!vault.matches(reference, paths))
       throw new Store.StoreError("home-mismatch", "The enrollment reference does not name these folders and this vault")
+    if (!vault.holds(paths.home, database))
+      throw new Store.StoreError("home-mismatch", "The service database is not inside this home's folder")
     return { vault, reference, paths, controls }
   } catch (error) {
     close(vault)
@@ -82,14 +95,16 @@ export async function prepare(
   }
 }
 
-/** Step 4, immediately before `start`: the exact home lease alone. Busy is contention; a fault is links off. */
-export function lease(prepared: Prepared, holder: Store.LeaseHolder): Store.HomeLease | { type: "busy" } | Fixed {
+/** Step 4, immediately before `start`: the exact home lease alone. Busy is contention; a fault is reported. */
+export function lease(
+  prepared: Prepared,
+  holder: Store.LeaseHolder,
+): Store.HomeLease | { type: "busy" } | { type: "fault"; fixed: Fixed } {
   try {
     const taken = prepared.vault.lease(prepared.paths.home, holder)
     return "type" in taken ? { type: "busy" } : taken
   } catch (error) {
-    close(prepared.vault)
-    return unavailable("vault", error, prepared.controls.clock)
+    return { type: "fault", fixed: unavailable("vault", error, prepared.controls.clock) }
   }
 }
 
@@ -129,13 +144,28 @@ const bootstrap = (prepared: Prepared, held: Store.HomeLease, scope: Scope.Scope
   return Effect.gen(function* () {
     const settings = InterlinkNetworkSettings.make(controls.settings)
     yield* controls.cut?.("n.bootstrap.before-registry") ?? Effect.void
+    // A test's fault at the attach, before its guarded proof: an attach fault. Interruption propagates.
+    const cut = yield* Effect.exit(controls.cut?.("n.bootstrap.before-attach") ?? Effect.void)
+    if (Exit.isFailure(cut))
+      return Cause.hasInterruptsOnly(cut.cause)
+        ? yield* Effect.failCause(cut.cause)
+        : unavailable("attach", undefined, clock)
     // The guard's one bounded retry (§2.3's two seconds), not a whole-bootstrap deadline.
     const attached = yield* InterlinkNetworkSetup.acquire(
-      () => prepared.vault.attach(prepared.reference, prepared.paths, held, clock),
+      () => {
+        try {
+          return prepared.vault.attach(prepared.reference, prepared.paths, held, clock)
+        } catch (error) {
+          // Startup's folders, already compared with the reference before the lease, now differ from the
+          // registry's binding or the held lease: the late tuple mismatch (2.2a), not an early copy refusal.
+          if (error instanceof Store.StoreError && error.cause === "home-mismatch")
+            throw new Store.StoreError("attach", error.message, error.wrapped)
+          throw error
+        }
+      },
       { budgetMs: settings.registrySetupWaitMs, stopped: () => scope.state._tag === "Closed" },
     )
     if (!(attached instanceof Store.Provider)) return unavailable("store-busy", undefined, clock)
-    yield* controls.cut?.("n.bootstrap.before-attach") ?? Effect.void
     if (attached.fact.type === "retired") return { fact: attached.fact } satisfies Fixed
     const services = yield* Effect.context<never>()
     const transport = InterlinkNetworkTransport.make({

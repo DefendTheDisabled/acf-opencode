@@ -37,27 +37,52 @@ export const changed = "The admission pair changed before any item bytes were se
 export const leaseDeadline =
   "INTERLINK_ENROLLED_START_BUSY: another start or an Interlink enrollment helper holds this home's identity and no usable registration appeared within 15 seconds. The holder must exit, or an authorized owner must deliberately stop that exact process, before retrying."
 
-const LIMIT = 4096
+/** The explanation's limit, in UTF-8 bytes. */
+export const LIMIT = 4096
+const utf8 = new TextEncoder()
+const size = (value: string) => utf8.encode(value).length
 
-/** Control and bidirectional formatting characters escaped, so a quoted path or error reads as it is; capped. */
+/** Control and bidirectional formatting characters escaped, so a quoted path or error reads as it is. */
 export function escape(value: string): string {
-  const shown = value.replace(
+  return value.replace(
     /[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
   )
-  return shown.length <= LIMIT ? shown : `${shown.slice(0, LIMIT - 1)}…`
 }
 
-/** A cause's template, with an observed detail when there is one, within the 4 KiB explanation. */
+/** The fixed template around one escaped observed detail, which alone is shortened to keep the whole within LIMIT. */
+function within(head: string, detail: string, tail = ""): string {
+  const shown = escape(detail)
+  const room = LIMIT - size(head) - size(tail)
+  if (size(shown) <= room) return head + shown + tail
+  let kept = ""
+  let used = size("…")
+  for (const char of shown) {
+    const next = size(char)
+    if (used + next > room) break
+    kept += char
+    used += next
+  }
+  return `${head}${kept}…${tail}`
+}
+
+/** A cause's template, with an observed detail when there is one. */
 export function failure(cause: PeerSetupCause, detail?: string): string {
-  return escape(detail === undefined ? off[cause] : `${off[cause]} Observed: ${detail}`)
+  return detail === undefined ? off[cause] : within(`${off[cause]} Observed: `, detail)
 }
 
 /** The disable-startup marker's diagnostic: its own recorded time and explicit target, never a boot clock. */
 export function disabled(disabledAt: number, home: string): string {
-  return escape(
-    `cross-home links disabled at startup by the enrolment helper at ${localTime(disabledAt)} (target ${home}); run the helper's enable-startup to restore, or retire`,
+  return within(
+    `cross-home links disabled at startup by the enrolment helper at ${localTime(disabledAt)} (target `,
+    home,
+    "); run the helper's enable-startup to restore, or retire",
   )
+}
+
+/** The lease deadline's message: the stable tag first, then the home and its holder diagnostic, never authority. */
+export function busy(home: string, holder: string): string {
+  return within(`${leaseDeadline} Home `, `${JSON.stringify(home)}; its holder diagnostic: ${holder}`, ".")
 }
 
 /** Local date and time with the numeric UTC offset, as `2026-01-02 03:04 -06:00`. */
