@@ -165,6 +165,70 @@ describe("native Interlink input boundaries", () => {
       expect(result.assistant).toBeUndefined()
     }
   })
+  describe("CP-121 User Task receipts", () => {
+    const earlierID = "msg_earlier_peer_task", userTaskID = "msg_user_review"
+    const earlier = () => assistant("msg_earlier_peer_call", { stamp: 30, completed: 60, finish: "tool-calls",
+      content: [nativeTask(earlierID, { stamp: 40 })] })
+    const peerReturn = () => nativeInput("msg_earlier_peer_return", "return", { task: earlierID, stamp: 260 })
+    const userTaskPart = (action: "sent" | "closed"): Tool => ({
+      type: "tool", id: "call_user_task", name: "interlink", executed: false, time: { created: 130, completed: 140 },
+      state: { status: "completed", input: action === "sent" ? { kind: "task", user: true, prompt: "Review this" } : { cancel: userTaskID },
+        content: [{ type: "text", text: "User Task receipt" }], metadata: { title: "User Task", user_task: { id: userTaskID, action } } },
+    })
+    const withEarlierReturn = (part: Tool) => [earlier(), user(), launched(part), peerReturn(), other(), idle()]
+    test("completed send does not make a prior-turn peer return UNKNOWN", () => {
+      const result = scenario(withEarlierReturn(userTaskPart("sent")), facts(), true)
+      expect(result.state).toBe("terminal-merged")
+      expect(result.proof?.absorbedBy).toBe(peerReturn().id)
+      expect(result.assistant).toBeUndefined()
+    })
+    test("completed cancel closes only the User Task; an own peer launch still has its tie", () => {
+      const close = assistant("msg_user_task_closed", { stamp: 165, completed: 190, finish: "tool-calls", content: [userTaskPart("closed")] })
+      const returned = peerReturn()
+      const result = scenario([user(), launched(nativeTask(earlierID)), close, returned, other(), idle()])
+      expect(result.state).toBe("terminal")
+      expect(result.assistant?.id).toBe("msg_foreign_reply")
+      expect(result.proof?.messageIDs).toContain(returned.id)
+    })
+    test("an errored User Task-shaped refusal cannot exclude a peer launch from raw input", () => {
+      const part = nativeTask("msg_refused_task", { error: true })
+      // The User Tasks schema refuses this target field; the peer-only schema drops user and accepts the same target.
+      part.state.input = { kind: "task", user: true, sessionID: "ses_peer1", prompt: "Review this" }
+      const result = scenario(withEarlierReturn(part), facts(), true)
+      expect(result.state).toBe("unknown")
+      expect(result.proof).toBeUndefined()
+      expect(result.diagnostic).toContain("own native launch has no usable recorded task ID")
+    })
+    test("a replay of the stored sent receipt produces the same foreign boundary", async () => {
+      const rows = withEarlierReturn(userTaskPart("sent"))
+      const { memory, information, result } = await published(rows)
+      expect(result.proof?.absorbedBy).toBe(peerReturn().id)
+      // byCall returns the same receipt for the same assistant tool part, not a second message with the same ID.
+      memory.state.rows = structuredClone(rows)
+      const snap = await readSnapshot(memory.transport, ROOT, "msg_U1")
+      expect(collectInterval(snap, information)).toEqual(result)
+      expect(await refreshProof(memory.transport, snap, information, result.proof!)).toBe(true)
+    })
+    test("missing or malformed User Task metadata cannot clear an uncertain launch", () => {
+      for (const metadata of [{ title: "User Task" }, { user_task: { action: "sent" } },
+        { user_task: { id: userTaskID, action: "unexpected" } },
+        { user_task: { id: userTaskID, action: "sent" }, recipient: "ses_peer1" }]) {
+        const part = userTaskPart("sent")
+        part.state.metadata = metadata
+        const result = scenario(withEarlierReturn(part), facts(), true)
+        expect(result.state).toBe("unknown")
+        expect(result.proof).toBeUndefined()
+      }
+    })
+    test("a native task receipt keeps its tie despite raw user intent or contradictory metadata", () => {
+      const native = nativeTask(earlierID, { metadata: { user_task: { id: userTaskID, action: "sent" } } })
+      native.state.input = { ...record(native.state.input), user: true }
+      const result = scenario([user(), launched(native), peerReturn(), other(), idle()])
+      expect(result.state).toBe("terminal")
+      expect(result.assistant?.id).toBe("msg_foreign_reply")
+      expect(result.proof?.absorbedBy).toBeUndefined()
+    })
+  })
   test("only launches in U's still-unabsorbed interval establish a tie", () => {
     const later = nativeInput("msg_absorber_task_return", "return", { task: "msg_native_owned_task" })
     const result = scenario([user(), unfinished(), user("msg_U2", 160), launched(), later, other(), idle()])
