@@ -7,6 +7,7 @@ import type { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { TokenUsage } from "@opencode/schema/token-usage"
 import type { Database } from "../../database/database.js"
+import { SessionRecentText } from "../../session/recent-text.js"
 import { ContextReadingTable } from "./tables.js"
 
 type Row = {
@@ -23,23 +24,47 @@ const reading = (row: Row): Reading => ({
   ...(row.revision === null ? {} : { revision: row.revision, attempt: row.attempt! }),
 })
 
-/** Indexed newest-first assistant read; ordinary preparation never reads the whole readings history. */
+type Candidate = Row & { readonly finish: string | null; readonly error: string | null }
+const PAGE = 16
+const refused = (row: Candidate) =>
+  SessionRecentText.refused({
+    type: "assistant",
+    finish: row.finish ?? undefined,
+    error: row.error === null ? undefined : { type: row.error },
+  })
+
+/**
+ * Indexed newest-first assistant read; ordinary preparation never reads the whole readings history.
+ * A refused assistant is skipped: request conversion never sends it again, so its usage measures no row the next
+ * request contains. The reading is then the newest row that request still presents.
+ */
 export const latest = Effect.fn("ContextReadings.latest")(function* (
   db: Database.Interface["db"],
   sessionID: Session.ID,
 ) {
-  const rows = yield* db
-    .all<Row>(
-      sql`
-    SELECT m.id, m.seq, json_extract(m.data, '$.tokens') AS tokens, r.revision, r.attempt
+  const page = (before: number | undefined): Effect.Effect<Reading | undefined> =>
+    db
+      .all<Candidate>(
+        sql`
+    SELECT m.id, m.seq, json_extract(m.data, '$.tokens') AS tokens, r.revision, r.attempt,
+      json_extract(m.data, '$.finish') AS finish, json_extract(m.data, '$.error.type') AS error
     FROM session_message AS m LEFT JOIN _acf_context_reading AS r
       ON r.session_id = m.session_id AND r.assistant_message_id = m.id
     WHERE m.session_id = ${sessionID} AND m.type = 'assistant' AND json_type(m.data, '$.tokens') = 'object'
-    ORDER BY m.seq DESC LIMIT 1
+      ${before === undefined ? sql`` : sql`AND m.seq < ${before}`}
+    ORDER BY m.seq DESC LIMIT ${PAGE}
   `,
-    )
-    .pipe(Effect.orDie)
-  return rows[0] && reading(rows[0])
+      )
+      .pipe(
+        Effect.orDie,
+        Effect.flatMap((rows) => {
+          const kept = rows.find((row) => !refused(row))
+          if (kept) return Effect.succeed(reading(kept))
+          if (rows.length < PAGE) return Effect.succeed(undefined)
+          return page(rows[rows.length - 1]!.seq)
+        }),
+      )
+  return yield* page(undefined)
 })
 
 /** Written only for the final prepared request, before Step.Started may have created its assistant row. */

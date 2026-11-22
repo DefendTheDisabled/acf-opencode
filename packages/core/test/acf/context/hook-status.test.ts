@@ -1,6 +1,6 @@
 // CP-ocp-097 17.40 Q-AW. Owner status is per session and per hook: a hook stands failed after two consecutive
 // failures of that hook with no success of that same hook between, and the owner is failing while any hook stands
-// failed. A throw of any hook and a timeout of project, floor or lifecycle each count once; a preRender or prepared
+// failed. A throw of any hook and a timeout of project or lifecycle each count once; a preRender, prepared or floor
 // timeout is neutral; a completed over-budget run is a success. owns keeps its immediate gate.
 // These drive the real ContextHooks.call -> ContextInvoke -> ContextOwners path. runner.test.ts holds the cases that
 // observe the stored notice through real prompts.
@@ -102,7 +102,7 @@ for (const hook of all)
     }),
   )
 
-for (const hook of ["project", "floor", "lifecycle"] as const)
+for (const hook of ["project", "lifecycle"] as const)
   it.effect(`Q-AW a ${hook} timeout counts once, together with a throw of the same hook`, () =>
     Effect.gen(function* () {
       const f = yield* setup()
@@ -149,11 +149,11 @@ it.effect("Q-AW late project results cannot reset a transient count or clear a s
   }),
 )
 
-for (const hook of ["preRender", "prepared"] as const)
+for (const hook of ["preRender", "prepared", "floor"] as const)
   it.effect(`Q-AW a ${hook} timeout is neutral: it never fails the owner and neither counts nor resets`, () =>
     Effect.gen(function* () {
       const f = yield* setup()
-      // The first four assertions hold on the unchanged tree as well: an overrun of these hooks only warns.
+      // An overrun of these hooks only warns. A tree that counts floor timeouts is failing at the first status check.
       expect(Option.isNone(yield* timesOut(f, hook))).toBe(true)
       expect(Option.isNone(yield* timesOut(f, hook))).toBe(true)
       expect(Option.isNone(yield* timesOut(f, hook))).toBe(true)
