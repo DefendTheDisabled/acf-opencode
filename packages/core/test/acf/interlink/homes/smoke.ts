@@ -5,6 +5,7 @@ import {
   idle,
   item,
   launchMetadata,
+  nativeNotice,
   prompt,
   received,
   requireFact,
@@ -371,12 +372,22 @@ export async function canonicalSmoke(
         typeof retired.result.endRecordID === "string",
       "Stopped helper did not return the actual matching retirement",
     )
+    const pendingStart = startEvidence.task
+    requireFact(pendingStart.peer_session, "Missing started B session for the retirement control")
+    const endCue = InterlinkText.notice
+      .endedBy(pendingStart.id, a.service, 0, "other")
+      .split(InterlinkText.localTime(0))[0]
+    // The real K sweep cancels the still-open start and wakes its holder, independently of the named status turn.
+    response(model, "b", "FixtureRetiredStartHolder", endCue)
     const after = await plan.boot(b.home)
     requireFact(
       after.binding?.id && after.binding.id !== b.child.binding?.id,
       "K-aware boot after retirement must be a new incarnation",
     )
     b.child = after
+    await seen(model, "FixtureRetiredStartHolder")
+    await idle(b.home, pendingStart.peer_session)
+    await nativeNotice(b.home, pendingStart.peer_session, pendingStart.id, endCue)
     const checked = await tool(b.home, "b", holder, model, "FixtureRetiredStatus", "session_status", { mode: "peers" })
     const swept = checked.output.match(/local completion done \(([1-9]\d*) scopes? ended and swept;/)
     requireFact(
@@ -385,7 +396,7 @@ export async function canonicalSmoke(
     )
     return finished(
       undefined,
-      "Exact stopped-helper retirement then new K-aware boot reached K's local completion proof",
+      "Exact stopped-helper retirement then new K-aware boot reached K's local completion proof and the started holder's cancellation wake",
       "The helper returned only retirement, not completion; pre-retirement status was linked in both homes",
       { end: digest(retired.result.endRecordID), swept: Number(swept[1]) },
     )

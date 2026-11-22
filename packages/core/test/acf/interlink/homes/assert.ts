@@ -85,8 +85,14 @@ export async function startedInProject(home: Home, existing: string, started: st
 }
 
 export async function firstTurn(home: Home, started: string, title: string, reply: string) {
-  const observedTitle = (await rows<{ title: string }>(home, "SELECT title FROM session_v2 WHERE id = ?", started))[0]
-    ?.title
+  await until(
+    async () => {
+      const row = (await rows<{ title: string }>(home, "SELECT title FROM session_v2 WHERE id = ?", started))[0]
+      return row?.title === title ? row : undefined
+    },
+    4_000,
+    "persisted title of the started fixture session",
+  )
   const assistants = await rows<{ data: string }>(
     home,
     "SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq",
@@ -94,12 +100,27 @@ export async function firstTurn(home: Home, started: string, title: string, repl
   )
   const first = assistants[0] && object(JSON.parse(assistants[0].data))
   requireFact(
-    observedTitle === title &&
-      first &&
+    first &&
       first.error === undefined &&
       Array.isArray(first.content) &&
       first.content.map(object).some((part) => part.type === "text" && part.text === reply),
     "The new session did not persist both its generated title and successful first native reply",
+  )
+}
+
+export async function nativeNotice(home: Home, recipient: string, task: string, cue: string) {
+  const records = await rows<{ text: string }>(
+    home,
+    `SELECT json_extract(data, '$.text') AS text FROM session_message
+     WHERE session_id = ? AND type = 'synthetic'
+       AND json_extract(data, '$.metadata.acf.interlink.kind') = 'notice'
+       AND json_extract(data, '$.metadata.acf.interlink.task') = ?`,
+    recipient,
+    task,
+  )
+  requireFact(
+    records.filter((row) => row.text?.includes(cue)).length === 1,
+    "The sweep's active notice does not tie to the started session and its exact task",
   )
 }
 
