@@ -1,3 +1,4 @@
+import { peerDefaults } from "../../../../src/acf/interlink/contract"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import {
   cancellation,
@@ -20,7 +21,7 @@ import {
 import type { Attempt, Pair } from "./cases"
 import { controlled } from "./control"
 import type { Home, Homes } from "./home"
-import type { scriptedModel } from "./model"
+import { matchesNotice, type scriptedModel } from "./model"
 import { digest, type Case } from "./report"
 
 type Model = ReturnType<typeof scriptedModel>
@@ -362,6 +363,18 @@ export async function canonicalSmoke(
   })
 
   await attempt(rows.retired, async () => {
+    const pendingStart = startEvidence.task
+    requireFact(pendingStart.peer_session, "Missing started B session for the retirement control")
+    const at = 0 // The producer supplies A's own end time; only this field and the header timestamp are variable.
+    const [before, afterTime, ...extra] = InterlinkText.peer.outcome
+      .ended({ id: pendingStart.id, kind: "start", task: null }, b.service, at, true, "other")
+      .split(InterlinkText.localTime(at))
+    requireFact(before && afterTime && extra.length === 0, "Unexpected format for the sender's native notice")
+    const cue = { role: "notice" as const, task: pendingStart.id, before, after: afterTime }
+    const reply = "Fixture sender closure read"
+    // A stays live. K tells and admits the active sender notice when the relationship ends (dispatch.endItems).
+    // Arm before that end can happen, and do not prompt A again until it handles this exact notice on its own.
+    model.enqueue("a", { label: "FixtureRetiredSender", cue, reply: { text: reply } })
     await homes.stop(b.child)
     const retired = await plan.retire(b.home, b.grant)
     requireFact(
@@ -372,8 +385,6 @@ export async function canonicalSmoke(
         typeof retired.result.endRecordID === "string",
       "Stopped helper did not return the actual matching retirement",
     )
-    const pendingStart = startEvidence.task
-    requireFact(pendingStart.peer_session, "Missing started B session for the retirement control")
     const endCue = InterlinkText.notice
       .endedBy(pendingStart.id, a.service, 0, "other")
       .split(InterlinkText.localTime(0))[0]
@@ -394,10 +405,14 @@ export async function canonicalSmoke(
       swept && !checked.output.includes("local completion NOT done"),
       "K's own completion status did not establish retirement completion",
     )
+    // Allow the normal minute read plus turn headroom. No polling tool/prompt at A and no shortened K clock.
+    await seen(model, "FixtureRetiredSender", peerDefaults.openCheckMs + 25_000)
+    await idle(a.home, caller)
+    await nativeNotice(a.home, caller, pendingStart.id, (text) => matchesNotice(text, cue), reply)
     return finished(
       undefined,
-      "Exact stopped-helper retirement then new K-aware boot reached K's local completion proof and the started holder's cancellation wake",
-      "The helper returned only retirement, not completion; pre-retirement status was linked in both homes",
+      "Exact stopped-helper retirement and new K-aware B boot completed its sweep; B's holder saw its cancellation wake, and the still-running A caller answered its exact sender notice",
+      "Helper retirement is not completion; A's sender reply persisted before its next comparison prompt, without stopping A or co-promoting that prompt",
       { end: digest(retired.result.endRecordID), swept: Number(swept[1]) },
     )
   })

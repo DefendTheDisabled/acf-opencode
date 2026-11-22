@@ -7,12 +7,15 @@ export type Tool = "interlink" | "session_status"
 export const fixtureModel = { providerID: "fixture", id: "scripted" } as const
 export const fixtureAgent = "fixture"
 
+type NoticeCue = { readonly role: "notice"; readonly task: string; readonly before: string; readonly after: string }
+
 export type Intent = {
   readonly label: string
   readonly cue:
     | { readonly role: "user" | "title"; readonly text: string }
     | { readonly role: "tool"; readonly after: string }
     | { readonly role: "cancel-outcome"; readonly after: string; readonly task: string; readonly text: string }
+    | NoticeCue
   readonly reply: { readonly text: string } | { readonly tool: Tool; readonly args: unknown }
   readonly expectRemoteField?: boolean
   readonly expectInterlink?: boolean
@@ -57,11 +60,11 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
         ? !title && text.includes(cue.text)
         : cue.role === "tool"
           ? matchedCall(tail)
-          : // The accepted inline cancel admits its own active notice before the tool returns. Bind both the latest
-            // exact outcome and the latest actual tool result. No other notice can stand in for a tool continuation.
-            cue.role === "cancel-outcome" &&
-            matchedCall(messages.findLast((message) => message.role === "tool")) &&
-            noticeItem !== undefined
+          : cue.role === "notice"
+            ? matchesNotice(text, cue)
+            : // The accepted inline cancel admits its own active notice before the tool returns. Bind both the latest
+              // exact outcome and the latest actual tool result. No other notice can stand in for a tool continuation.
+              matchedCall(messages.findLast((message) => message.role === "tool")) && noticeItem !== undefined
   if (!matches) throw new Error("Latest native input does not match the scripted case cue")
   const offered = (name: Tool) =>
     tools.map(object).find((tool) => {
@@ -80,15 +83,29 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
   return { remoteField, ...(noticeItem === undefined ? {} : { noticeItem }) }
 }
 
+const noticeHeader =
+  /^\[Interlink notice · task (msg_[A-Za-z0-9_-]+) · \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}\]$/
+const timeText = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}$/
+
+export function matchesNotice(input: string, cue: NoticeCue) {
+  const [header, body, ...extra] = input.split("\n")
+  // Except for the two native timestamps, require the entire input: header item, producer's body, nothing appended.
+  return (
+    extra.length === 0 &&
+    noticeHeader.exec(header)?.[1] === cue.task &&
+    body !== undefined &&
+    body.startsWith(cue.before) &&
+    body.endsWith(cue.after) &&
+    timeText.test(body.slice(cue.before.length, body.length - cue.after.length))
+  )
+}
+
 function cancelOutcomeItem(text: string, task: string, outcome: string) {
   const [header, body, ...extra] = text.split("\n")
   if (extra.length || body !== outcome) return
   // Natively the header names the newly minted cancel item, not its target. Preserve and compare that ID to the
   // actual accepted cancel row after the response; the exact body names the target and the tool ordinal ties this turn.
-  const item =
-    /^\[Interlink notice · task (msg_[A-Za-z0-9_-]+) · \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}\]$/.exec(
-      header,
-    )?.[1]
+  const item = noticeHeader.exec(header)?.[1]
   return item !== task ? item : undefined
 }
 

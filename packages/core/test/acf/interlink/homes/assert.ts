@@ -98,30 +98,45 @@ export async function firstTurn(home: Home, started: string, title: string, repl
     "SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq",
     started,
   )
-  const first = assistants[0] && object(JSON.parse(assistants[0].data))
-  requireFact(
-    first &&
-      first.error === undefined &&
-      Array.isArray(first.content) &&
-      first.content.map(object).some((part) => part.type === "text" && part.text === reply),
-    "The new session did not persist both its generated title and successful first native reply",
+  requireFact(successfulReply(assistants[0], reply), "The new session did not persist its successful first native reply")
+}
+
+function successfulReply(row: { data: string } | undefined, reply: string) {
+  const message = row && object(JSON.parse(row.data))
+  return (
+    message &&
+    message.error === undefined &&
+    Array.isArray(message.content) &&
+    message.content.map(object).some((part) => part.type === "text" && part.text === reply)
   )
 }
 
-export async function nativeNotice(home: Home, recipient: string, task: string, cue: string) {
-  const records = await rows<{ text: string }>(
+export async function nativeNotice(
+  home: Home,
+  recipient: string,
+  task: string,
+  cue: string | ((text: string) => boolean),
+  reply?: string,
+) {
+  const records = await rows<{ seq: number; text: string | null }>(
     home,
-    `SELECT json_extract(data, '$.text') AS text FROM session_message
+    `SELECT seq, json_extract(data, '$.text') AS text FROM session_message
      WHERE session_id = ? AND type = 'synthetic'
        AND json_extract(data, '$.metadata.acf.interlink.kind') = 'notice'
        AND json_extract(data, '$.metadata.acf.interlink.task') = ?`,
     recipient,
     task,
   )
-  requireFact(
-    records.filter((row) => row.text?.includes(cue)).length === 1,
-    "The sweep's active notice does not tie to the started session and its exact task",
+  const exact = records.filter(({ text }) => text !== null && (typeof cue === "string" ? text.includes(cue) : cue(text)))
+  requireFact(exact.length === 1, "The sweep's active notice does not tie to the exact session and task")
+  if (reply === undefined) return
+  const [assistant] = await rows<{ data: string }>(
+    home,
+    `SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' AND seq > ? ORDER BY seq LIMIT 1`,
+    recipient,
+    exact[0].seq,
   )
+  requireFact(successfulReply(assistant, reply), "The sender did not persist its successful notice reply")
 }
 
 export async function session(home: Home, label: string, mode: "normal" | "project-off" = "normal") {
@@ -156,8 +171,8 @@ export function idle(home: Home, session: string, directory?: string) {
   return post(home, `/api/experimental/session/${session}/wait`, undefined, directory).then(() => undefined)
 }
 
-export function seen(model: Model, label: string) {
-  return until(async () => model.observations().find((encoded) => encoded.label === label), 20_000, label)
+export function seen(model: Model, label: string, within = 20_000) {
+  return until(async () => model.observations().find((encoded) => encoded.label === label), within, label)
 }
 
 export function response(

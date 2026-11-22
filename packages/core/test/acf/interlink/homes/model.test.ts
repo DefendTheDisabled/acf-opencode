@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { type Intent, matchIntent, modelConfig, streamResponse } from "./model"
+import { type Intent, matchesNotice, matchIntent, modelConfig, streamResponse } from "./model"
 
 const body = {
   model: "scripted",
@@ -88,6 +88,30 @@ test("the cancel continuation requires its actual tool ID and its exact native o
   expect(() => matchIntent(input(cancel, outcome), intent, 8)).toThrow("Latest native input")
   expect(() => matchIntent(input(task, outcome), intent, 7)).toThrow("Latest native input")
   expect(() => matchIntent(input(cancel, "Fixture failure notice"), intent, 7)).toThrow("Latest native input")
+})
+
+test("the live sender's sweep wake matches only its exact standalone notice, modulo native timestamps", () => {
+  const cue = {
+    role: "notice" as const,
+    task: "msg_000000FixtureStart",
+    before: "Interlink start msg_000000FixtureStart is closed here: the relationship with FixtureB ended at ",
+    after: ". It is not sent again, and its return cannot reach you. It may still have run there.",
+  }
+  const intent: Intent = { label: "FixtureSenderEnd", cue, reply: { text: "Fixture wake read" } }
+  const notice = (task: string, time: string) =>
+    `[Interlink notice · task ${task} · 2000-01-01 00:01 +00:00]\n${cue.before}${time}${cue.after}`
+  const exact = notice(cue.task, "2000-01-01 00:00 -06:00")
+  const request = (...latest: string[]) => ({
+    ...body,
+    messages: [...body.messages, ...latest.map((text) => ({ role: "user", content: text }))],
+  })
+  expect(matchIntent(request(exact), intent).remoteField).toBe(true)
+  expect(matchesNotice(exact, cue)).toBe(true)
+  expect(() => matchIntent(request(notice("msg_000000Wrong", "2000-01-01 00:00 +00:00")), intent)).toThrow()
+  expect(matchesNotice(notice(cue.task, "unknown"), cue)).toBe(false)
+  expect(matchesNotice(exact.replace("FixtureB", "FixtureOther"), cue)).toBe(false)
+  expect(() => matchIntent(request(exact, "FixtureComparison"), intent)).toThrow()
+  expect(matchesNotice(`${exact}\nFixtureComparison`, cue)).toBe(false)
 })
 
 test("stream has arguments before finish and usage before DONE, with a separate text path", async () => {
