@@ -1290,6 +1290,7 @@ export async function runControls() {
       readonly owner: Parameters<typeof scripted>[0]
       readonly steps: readonly (readonly [keyof promise.OwnerHooks | "owns", "active" | "failing"])[]
       readonly reconcile?: true
+      readonly floorCalls?: number
     }[] = [
       {
         name: "Q-AW single project timeout stays active",
@@ -1340,14 +1341,22 @@ export async function runControls() {
         ],
       },
       {
-        name: "Q-AW persistent floor throws survive project successes",
-        owner: { floor: [{ kind: "throw" }, { kind: "throw" }] },
+        name: "C2 a floor timeout between throws neither counts nor clears a failure",
+        owner: {
+          floor: [{ kind: "throw" }, { kind: "timeout" }, { kind: "throw" }],
+          project: [
+            { kind: "return", value: { figure: 1, overTrigger: true } },
+            { kind: "return", value: { figure: 1, overTrigger: true } },
+          ],
+        },
         steps: [
           ["floor", "active"],
           ["project", "active"],
+          ["floor", "active"],
           ["floor", "failing"],
           ["project", "failing"],
         ],
+        floorCalls: 3,
       },
       {
         name: "Q-AW preRender throw then preRender success never shows failing",
@@ -1380,6 +1389,93 @@ export async function runControls() {
         ],
         reconcile: true,
       },
+      {
+        name: "F1 under-trigger project resets a standing floor count without invoking floor",
+        owner: {
+          floor: [{ kind: "throw" }, { kind: "throw" }],
+          project: [{ kind: "return", value: { figure: 1, overTrigger: false } }],
+        },
+        steps: [
+          ["floor", "active"],
+          ["floor", "failing"],
+          ["project", "active"],
+        ],
+        floorCalls: 2,
+      },
+      {
+        name: "F1 over-trigger project preserves two consecutive floor throws",
+        owner: {
+          floor: [{ kind: "throw" }, { kind: "throw" }],
+          project: [
+            { kind: "return", value: { figure: 1, overTrigger: true } },
+            { kind: "return", value: { figure: 1, overTrigger: true } },
+          ],
+        },
+        steps: [
+          ["floor", "active"],
+          ["project", "active"],
+          ["floor", "failing"],
+          ["project", "failing"],
+        ],
+        floorCalls: 2,
+      },
+      {
+        name: "F1 one floor throw per over-trigger stretch never stands failed",
+        owner: { floor: [{ kind: "throw" }, { kind: "throw" }, { kind: "throw" }] },
+        steps: [
+          ["floor", "active"],
+          ["project", "active"],
+          ["floor", "active"],
+          ["project", "active"],
+          ["floor", "active"],
+        ],
+        floorCalls: 3,
+      },
+      ...(["throw", "timeout"] as const).map((kind) => ({
+        name: `F1 project ${kind} gives no answer and cannot reset floor`,
+        owner: {
+          floor: [{ kind: "throw" as const }, { kind: "throw" as const }],
+          project: [{ kind }, { kind: "return" as const, value: { figure: 1, overTrigger: true } }],
+        },
+        steps: [
+          ["floor", "active"],
+          ["floor", "failing"],
+          ["project", "failing"],
+          ["project", "failing"],
+        ] as const,
+        floorCalls: 2,
+      })),
+      {
+        name: "F1 over-trigger answer without another floor call leaves the floor count",
+        owner: {
+          floor: [{ kind: "throw" }, { kind: "throw" }],
+          project: [{ kind: "return", value: { figure: 1, overTrigger: true } }],
+        },
+        // The result condition used by a floor-disabled re-render; the fake has no render-loop/enable flag.
+        // Native Core must additionally test the actual re-render with floor disabled.
+        steps: [
+          ["floor", "active"],
+          ["floor", "failing"],
+          ["project", "failing"],
+        ],
+        floorCalls: 2,
+      },
+      {
+        name: "F1 under-trigger clears floor alone while lifecycle stays failed",
+        owner: {
+          lifecycle: [{ kind: "throw" }, { kind: "throw" }, { kind: "return", value: undefined }],
+          floor: [{ kind: "throw" }, { kind: "throw" }],
+        },
+        steps: [
+          ["lifecycle", "active"],
+          ["lifecycle", "failing"],
+          ["floor", "failing"],
+          ["floor", "failing"],
+          ["project", "failing"],
+          ["lifecycle", "active"],
+        ],
+        floorCalls: 2,
+      },
     ]
     for (const fixture of cases) {
       const host = createFake(rows, { sessionID: SESSION, budgets: { project: 2, floor: 2, lifecycle: 2 } })
@@ -1406,6 +1502,12 @@ export async function runControls() {
             .map((entry) => (entry.input as promise.LifecycleEvent).type),
           ["import", "import", "reconcile", "import"],
           "the recovery really used a reconcile delivery",
+        )
+      if (fixture.floorCalls !== undefined)
+        equal(
+          owner.calls.filter((entry) => entry.hook === "floor").length,
+          fixture.floorCalls,
+          `${fixture.name}: no invented floor success`,
         )
       equal(
         observed.owns,
