@@ -22,6 +22,7 @@ export type Home = {
   readonly serviceConfig: string
   readonly configuration: string
   readonly reference: string
+  readonly offProject?: string
 }
 
 export function matchesRegistration(
@@ -41,22 +42,34 @@ export function matchesRegistration(
   )
 }
 
-async function newHome(run: Run, name: string, port: number, config: unknown): Promise<Home> {
+async function newHome(
+  run: Run,
+  name: string,
+  port: number,
+  password: string,
+  config: unknown,
+  projectControl: boolean,
+): Promise<Home> {
   const roots = homeRoots(run.root, name)
   await mkdir(roots.home, { mode: 0o700 })
   for (const folder of [roots.data, roots.state, roots.config, roots.cache, roots.project, roots.tmp, roots.work])
     await mkdir(folder, { recursive: true, mode: 0o700 })
   const { ServiceConfig } = await import("../../../../../cli/src/services/service-config")
   const filename = ServiceConfig.filename(run.channel)
-  const password = randomBytes(32).toString("base64url")
   const serviceConfig = path.join(roots.config, filename)
   const configuration = path.join(roots.config, "opencode.json")
   await writeNew(serviceConfig, { hostname: "127.0.0.1", port, password, env: { OPENCODE_DB: roots.database } })
   await writeNew(configuration, config)
+  const offProject = projectControl ? path.join(roots.project, "FixtureInterlinkOff") : undefined
+  if (offProject) {
+    await noAncestorConfig(roots.project)
+    await mkdir(offProject, { mode: 0o700 })
+    await writeNew(path.join(offProject, "opencode.json"), { interlink: { enabled: false } })
+  }
   return Object.freeze({
     name,
     roots: Object.freeze(roots),
-    env: Object.freeze(homeEnv(run, roots)),
+    env: Object.freeze({ ...homeEnv(run, roots), ...(offProject ? { OPENCODE_CONFIG_PROJECT_DISABLE: "0" } : {}) }),
     origin: `http://127.0.0.1:${port}`,
     port,
     password,
@@ -64,7 +77,18 @@ async function newHome(run: Run, name: string, port: number, config: unknown): P
     serviceConfig,
     configuration,
     reference: path.join(roots.state, "interlink-peer.json"),
+    offProject,
   })
+}
+
+async function noAncestorConfig(project: string) {
+  const names = ["opencode.json", "opencode.jsonc", ".opencode", ".claude", ".agents", "AGENTS.md", "CLAUDE.md"]
+  for (let folder = project; ; folder = path.dirname(folder)) {
+    for (const name of names)
+      if (await entry(path.join(folder, name)))
+        throw new Error("Project-config control refused: an ancestor source is present")
+    if (path.dirname(folder) === folder) return
+  }
 }
 
 export async function verifyHome(run: Run, home: Home) {
@@ -76,6 +100,11 @@ export async function verifyHome(run: Run, home: Home) {
   const db = await entry(home.roots.database)
   if (db) await canonical(home.roots.database, "file")
   for (const file of [home.serviceConfig, home.configuration]) await canonical(file, "file")
+  if (home.offProject) {
+    await noAncestorConfig(home.roots.project)
+    await canonical(home.offProject, "folder")
+    await canonical(path.join(home.offProject, "opencode.json"), "file")
+  }
   const saved = object(JSON.parse(await readFile(home.serviceConfig, "utf8")))
   const env = object(saved.env)
   if (
@@ -172,32 +201,39 @@ export type Owned = {
   birth?: Birth
   birthFailure?: "unavailable" | "mismatch"
   binding?: Registration
+  intendedCrash?: boolean
+}
+
+export type Launch = {
+  readonly argv: string[]
+  readonly entry: string
+  readonly ipc?: (message: unknown, subprocess: Bun.Subprocess) => void
+  readonly begin?: (child: Owned) => Promise<void>
 }
 
 export class Homes {
   #homes = new Set<Home>()
+  #passwords = new Set<string>()
   #children: Owned[] = []
   constructor(readonly run: Run) {}
 
-  async create(name: string, port: number, config: unknown) {
+  async create(name: string, port: number, config: unknown, options?: { readonly projectControl?: boolean }) {
     if (![this.run.ports.a, this.run.ports.b].includes(port) || [...this.#homes].some((home) => home.port === port))
       throw new Error("Home port must be an unassigned port from the manifest")
-    const home = await newHome(this.run, name, port, config)
+    const password = randomBytes(32).toString("base64url")
+    this.#passwords.add(password)
+    const home = await newHome(this.run, name, port, password, config, options?.projectControl ?? false)
     this.#homes.add(home)
     return home
   }
 
   // The caller needn't collect passwords piecemeal or guess which homes ever started.
   passwords() {
-    return [...this.#homes].map((home) => ({ kind: "text" as const, bytes: home.password }))
+    return [...this.#passwords].map((bytes) => ({ kind: "text" as const, bytes }))
   }
 
-  async #spawn(
-    home: Home,
-    argv: string[],
-    expectedEntry: string,
-    options: { readonly ipc?: (message: unknown, process: Bun.Subprocess) => void } = {},
-  ) {
+  async #spawn(home: Home, launch: Launch) {
+    const { argv, entry: expectedEntry, ipc, begin } = launch
     if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
     await verifyHome(this.run, home)
     if (argv[0] !== this.run.bun || !argv.includes(expectedEntry) || !beneath(this.run.build, expectedEntry))
@@ -215,7 +251,7 @@ export class Homes {
           stdin: "ignore",
           stdout: stdout.fd,
           stderr: stderr.fd,
-          ...(options.ipc ? { ipc: options.ipc } : {}),
+          ...(ipc ? { ipc } : {}),
         })
         const owned: Owned = { process: child, home, log }
         this.#children.push(owned)
@@ -237,6 +273,10 @@ export class Homes {
           roots: home.roots,
           origin: home.origin,
         })
+        if (begin) {
+          if (!owned.birth) throw new Error(`Pre-effect child witness ${owned.birthFailure ?? "unavailable"}`)
+          await begin(owned)
+        }
         return owned
       } finally {
         await stderr.close()
@@ -246,14 +286,7 @@ export class Homes {
     }
   }
 
-  async start(
-    home: Home,
-    launch?: {
-      readonly argv: string[]
-      readonly entry: string
-      readonly ipc?: (message: unknown, process: Bun.Subprocess) => void
-    },
-  ) {
+  async start(home: Home, launch?: Launch) {
     // This does not adopt a registration, even when it is in a fixture. A case must establish its own stopped/restart state.
     if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
     if (this.#children.some((child) => child.home === home && alive(child)) || (await entry(home.registration)))
@@ -262,9 +295,10 @@ export class Homes {
     const script = "src/index.ts"
     const child = await this.#spawn(
       home,
-      launch?.argv ?? cliArgv(this.run, script, ["serve", "--service"]),
-      launch?.entry ?? path.join(this.run.build, "packages", "cli", script),
-      launch,
+      launch ?? {
+        argv: cliArgv(this.run, script, ["serve", "--service"]),
+        entry: path.join(this.run.build, "packages", "cli", script),
+      },
     )
     child.binding = await until(
       async () => {
@@ -296,16 +330,11 @@ export class Homes {
     return child
   }
 
-  async helper(
-    home: Home,
-    argv: string[],
-    expected: string,
-    ipc?: (message: unknown, process: Bun.Subprocess) => void,
-  ) {
+  async helper(home: Home, launch: Launch) {
     if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
     if (this.#children.some((child) => child.home === home && alive(child)) || (await entry(home.registration)))
       throw new Error("Stopped-home action refused: target not proved stopped")
-    const child = await this.#spawn(home, argv, expected, { ipc })
+    const child = await this.#spawn(home, launch)
     const code = await deadline(child.process.exited, 40_000)
     if (code === undefined) throw new Error("Stopped-home helper did not exit within its bound")
     return { code, stdout: await Bun.file(child.log.stdout).text(), stderr: await Bun.file(child.log.stderr).text() }
@@ -313,7 +342,14 @@ export class Homes {
 
   async stop(child: Owned, mode: "graceful" | "crash" = "graceful") {
     if (!this.#children.includes(child)) throw new Error("Refused: child is not a creation of this controller")
-    if (!alive(child)) return
+    const requireZeroExit = (code: number | undefined) => {
+      if (code !== 0 || child.process.signalCode !== null)
+        throw new Error(`Managed service exited ungracefully (code ${code}, signal ${child.process.signalCode})`)
+    }
+    if (!alive(child)) {
+      if (mode === "graceful" && child.binding && !child.intendedCrash) requireZeroExit(await child.process.exited)
+      return
+    }
     const confirm = async () => {
       if (!child.birth) throw new Error(`Refused: creation witness ${child.birthFailure ?? "unavailable"}`)
       const current = await readBirth(child.process.pid, this.run.systemRoot)
@@ -327,14 +363,19 @@ export class Homes {
     if (binding && matchesRegistration(seen, binding.pid, binding.url, child.home.password) && seen.id === binding.id) {
       // The native registration watcher initiates shutdown. Do not use CLIENT's fallback PID signal path.
       await unlink(child.home.registration)
-      if ((await deadline(child.process.exited, 12_000)) !== undefined) return
+      const exit = await deadline(child.process.exited, 12_000)
+      if (exit !== undefined) return requireZeroExit(exit)
     }
     if (mode === "graceful" && process.platform !== "win32") {
       await confirm()
       child.process.kill("SIGTERM")
-      if ((await deadline(child.process.exited, 8_000)) !== undefined) return
+      const exit = await deadline(child.process.exited, 8_000)
+      if (exit !== undefined) return requireZeroExit(exit)
     }
-    if (!alive(child)) return
+    if (!alive(child)) {
+      if (mode === "graceful") requireZeroExit(await child.process.exited)
+      return
+    }
     await confirm()
     child.process.kill("SIGKILL") // creation-bound Bun subprocess handle, never process.kill(pid)
     await appendFile(
@@ -343,14 +384,15 @@ export class Homes {
     )
     if ((await deadline(child.process.exited, 8_000)) === undefined) throw new Error("Owned child exit not established")
     if (mode === "graceful") throw new Error("Graceful teardown failed; child exited after forced termination")
+    child.intendedCrash = true
   }
 
   async close() {
-    const unresolved: { pid: number; reason: string }[] = []
+    const unresolved: { pid: number; reason: string; exited?: boolean }[] = []
     for (const child of this.#children.toReversed()) {
       await this.stop(child).catch((error: Error) => {
         child.process.unref()
-        unresolved.push({ pid: child.process.pid, reason: error.message })
+        unresolved.push({ pid: child.process.pid, reason: error.message, exited: !alive(child) })
       })
     }
     for (const home of new Set(this.#children.map((child) => child.home))) {
@@ -384,10 +426,16 @@ async function readRegistration(file: string): Promise<unknown> {
   return JSON.parse(await readFile(file, "utf8"))
 }
 
-export function request(home: Home, endpoint: `/${string}`, init: RequestInit = {}) {
+export function request(home: Home, endpoint: `/${string}`, init: RequestInit = {}, directory = home.roots.project) {
   const url = new URL(endpoint, home.origin)
-  if (url.origin !== home.origin) throw new Error("Request escaped the exact fixture origin")
+  if (
+    url.origin !== home.origin ||
+    url.searchParams.has("location[directory]") ||
+    (directory !== home.roots.project && directory !== home.offProject)
+  )
+    throw new Error("Request escaped the exact fixture origin or project")
   const headers = new Headers(init.headers)
   headers.set("authorization", `Basic ${Buffer.from(`opencode:${home.password}`).toString("base64")}`)
+  headers.set("x-opencode-directory", encodeURIComponent(directory))
   return fetch(url, { ...init, headers, redirect: "error", signal: init.signal ?? AbortSignal.timeout(3_000) })
 }

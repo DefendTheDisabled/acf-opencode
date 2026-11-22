@@ -1,0 +1,369 @@
+import {
+  cancellation,
+  idle,
+  item,
+  prompt,
+  received,
+  requireFact,
+  response,
+  sameService,
+  seen,
+  session,
+  terminalTask,
+  tool,
+} from "./assert"
+import type { Attempt, Pair } from "./cases"
+import { controlled } from "./control"
+import type { Home, Homes } from "./home"
+import type { scriptedModel } from "./model"
+import { digest, type Case } from "./report"
+
+type Model = ReturnType<typeof scriptedModel>
+
+function smokeRows(windows: boolean) {
+  const lane = windows ? "instrumented" : "ordinary"
+  return {
+    same: { id: "Fixture-Same-Service-Plain", lane: "ordinary" },
+    links: { id: "Fixture-K-Linked-Status", lane },
+    task: { id: "Fixture-Remote-Task-Return", lane },
+    message: { id: "Fixture-Remote-Plain-Message", lane },
+    start: { id: "Fixture-Remote-New-Session-Start", lane },
+    cancel: { id: "Fixture-Remote-Cancel-Unread", lane },
+    query: { id: "Fixture-Remote-Session-Status", lane },
+    retired: { id: "Fixture-Stopped-Retirement-Completion", lane },
+    off: { id: "Fixture-Enrolled-N-Off-Control", lane: "instrumented" },
+    projectOff: { id: "Fixture-Project-Interlink-Off-Control", lane },
+    launchMetadata: {
+      id: "Fixture-Remote-Launch-Metadata",
+      lane,
+      missing: "Blocked on K's CP-ocp-113 tool-success metadata fix; SQL tie is separate evidence",
+    },
+    corpus: {
+      id: "Fixture-Collector-Corpus",
+      lane,
+      missing: "Blocked on K's CP-ocp-113 tool-success metadata fix and the later caller-input export",
+    },
+  } as const satisfies Record<string, Case>
+}
+
+export function smokeCases(windows: boolean) {
+  return Object.values(smokeRows(windows))
+}
+
+const finished = <T>(
+  value: T,
+  observation: string,
+  control: string,
+  facts?: Record<string, string | number | boolean | null>,
+) => ({ value, proof: { observation, control, facts } })
+
+export async function canonicalSmoke(
+  homes: Homes,
+  model: Model,
+  attempt: Attempt,
+  provision: (plain: (a: Home, b: Home) => Promise<void>) => Promise<Pair>,
+) {
+  const rows = smokeRows(process.platform === "win32")
+  const { a, b, plan } = await provision(async (home) => {
+    await attempt(rows.same, async () => {
+      const caller = await session(home, "Fixture Local Caller")
+      const holder = await session(home, "Fixture Local Holder")
+      // Both sessions are on A. Either sender follow-up or receiver may reach the model first.
+      response(model, "a", "FixtureLocalReceive", "FixtureLocalPayload")
+      const sent = await tool(
+        home,
+        "a",
+        caller,
+        model,
+        "FixtureLocalSend",
+        "interlink",
+        { kind: "message", sessionID: holder, prompt: "FixtureLocalPayload" },
+        false,
+      )
+      await seen(model, "FixtureLocalReceive")
+      await idle(home, holder)
+      const entry = await sameService(home, sent, holder)
+      return finished(
+        undefined,
+        "Same-service native tool produced a real read inbox row",
+        "Remote service field and peer outbox both absent",
+        { item: digest(entry) },
+      )
+    })
+  })
+  const caller = await session(a.home, "Fixture Caller")
+  const holder = await session(b.home, "Fixture Holder")
+  const source = { service: a.service, session: caller }
+  const destination = { service: b.service, session: holder }
+
+  await attempt(rows.links, async () => {
+    const left = await tool(a.home, "a", caller, model, "FixtureLeftStatus", "session_status", { mode: "peers" }, true)
+    const right = await tool(
+      b.home,
+      "b",
+      holder,
+      model,
+      "FixtureRightStatus",
+      "session_status",
+      { mode: "peers" },
+      true,
+    )
+    requireFact(
+      [left, right].every(({ output }) => output.includes("Links to other services: on.")),
+      "K did not report both homes linked",
+    )
+    return finished(
+      undefined,
+      "Both native status tools reported K linked and the model was offered the remote service field",
+      "Plain case omitted the remote field; later receipt checks qualify exchange, not this status text alone",
+    )
+  })
+
+  await attempt(rows.projectOff, async () => {
+    const off = await session(a.home, "Fixture Project Off", "project-off")
+    response(model, "a", "FixtureProjectOffTurn", "FixtureProjectOffTurn", {
+      expectInterlink: false,
+      expectRemoteField: false,
+    })
+    await prompt(a.home, off, "FixtureProjectOffTurn", a.home.offProject)
+    await seen(model, "FixtureProjectOffTurn")
+    await idle(a.home, off, a.home.offProject)
+    return finished(
+      undefined,
+      "Private project Interlink policy hid the tool from a real turn on enrolled A",
+      "Normal project on that same boot had the tool, the remote field and linked status; this is not links-off",
+    )
+  })
+
+  await attempt(rows.task, async () => {
+    const payload = "FixturePeerTaskPayload"
+    response(model, "b", "FixturePeerTaskInput", payload)
+    const call = await tool(
+      a.home,
+      "a",
+      caller,
+      model,
+      "FixturePeerTask",
+      "interlink",
+      { kind: "task", service: b.service, sessionID: holder, prompt: payload },
+      true,
+    )
+    const task = await item(a.home, call, "task")
+    await seen(model, "FixturePeerTaskInput")
+    await idle(b.home, holder)
+    await received(b.home, task.id, source, { expected: holder })
+
+    const resultText = "FixturePeerReturnPayload"
+    response(model, "a", "FixturePeerReturnInput", resultText)
+    await tool(
+      b.home,
+      "b",
+      holder,
+      model,
+      "FixturePeerReturn",
+      "interlink",
+      { kind: "return", task: task.id, prompt: resultText },
+      true,
+    )
+    const returned = await terminalTask(a.home, task, "returned")
+    requireFact(returned.return_id, "A has no durable return ID")
+    await seen(model, "FixturePeerReturnInput")
+    await idle(a.home, caller)
+    await received(a.home, returned.return_id, destination, { expected: caller })
+    return finished(
+      undefined,
+      "Actual task accepted/read on B and actual return accepted/read on A",
+      "Both native inputs tie exact peer identity and NULL native sender to durable receipts, not tool prose",
+      { task: digest(task.id), return: digest(returned.return_id) },
+    )
+  })
+
+  await attempt(rows.message, async () => {
+    const payload = "FixturePeerPlainPayload"
+    response(model, "b", "FixturePeerPlainInput", payload)
+    const sent = await tool(
+      a.home,
+      "a",
+      caller,
+      model,
+      "FixturePeerPlain",
+      "interlink",
+      { kind: "message", service: b.service, sessionID: holder, prompt: payload },
+      true,
+    )
+    const accepted = await item(a.home, sent, "message")
+    await seen(model, "FixturePeerPlainInput")
+    await idle(b.home, holder)
+    await received(b.home, accepted.id, source, { expected: holder })
+    requireFact(accepted.task_state === null, "Plain message unexpectedly opened a task")
+    return finished(
+      undefined,
+      "Remote plain message accepted and read without opening a task",
+      "Unlike the same-service control it has the peer receipt, NULL local sender and actual peer input",
+      { message: digest(accepted.id) },
+    )
+  })
+
+  await attempt(rows.start, async () => {
+    const payload = "FixturePeerStartPayload"
+    response(model, "b", "FixturePeerStartedInput", payload)
+    const sent = await tool(
+      a.home,
+      "a",
+      caller,
+      model,
+      "FixturePeerStart",
+      "interlink",
+      { kind: "task", service: b.service, target_project: b.home.roots.project, agent: "fixture", prompt: payload },
+      true,
+    )
+    const started = await item(a.home, sent, "start")
+    await seen(model, "FixturePeerStartedInput")
+    const inbound = await received(b.home, started.id, source, { created: true })
+    requireFact(
+      inbound.recipient_session !== holder && inbound.recipient_session === started.peer_session,
+      "Remote start did not return the new native recipient session",
+    )
+    await idle(b.home, inbound.recipient_session)
+    return finished(
+      undefined,
+      "Remote start produced and reached a different real session in B's prepared project",
+      "Recipient matches B's created/input row and A's receipt; the earlier send reused the holder",
+      { created: digest(inbound.recipient_session), task: digest(started.id) },
+    )
+  })
+
+  await attempt(rows.cancel, async () => {
+    const held = Promise.withResolvers<void>()
+    response(model, "b", "FixtureHoldHolder", "FixtureHoldHolder", { hold: held.promise })
+    await prompt(b.home, holder, "FixtureHoldHolder")
+    await seen(model, "FixtureHoldHolder")
+    try {
+      const sent = await tool(
+        a.home,
+        "a",
+        caller,
+        model,
+        "FixturePeerQueued",
+        "interlink",
+        { kind: "task", service: b.service, sessionID: holder, prompt: "FixtureUnseenInput" },
+        true,
+      )
+      const waiting = await item(a.home, sent, "task")
+      await received(b.home, waiting.id, source, { expected: holder, unread: true })
+      const call = await tool(
+        a.home,
+        "a",
+        caller,
+        model,
+        "FixturePeerCancel",
+        "interlink",
+        { cancel: waiting.id },
+        true,
+      )
+      const cancel = await cancellation(a.home, b.home, call, waiting, source.service)
+      await terminalTask(a.home, waiting, "cancelled")
+      return finished(
+        undefined,
+        "A's real cancel reached accepted and the related task closed cancelled; B had not read the input",
+        "B's live model turn was held, and the receiver's unread proof precedes and follows cancellation",
+        { task: digest(waiting.id), cancel: digest(cancel.id) },
+      )
+    } finally {
+      held.resolve()
+      await idle(b.home, holder)
+    }
+  })
+
+  await attempt(rows.query, async () => {
+    const queried = await tool(
+      a.home,
+      "a",
+      caller,
+      model,
+      "FixtureRemoteStatus",
+      "session_status",
+      { mode: "session", service: b.service, sessionIDs: [holder] },
+      true,
+    )
+    const local = await tool(
+      a.home,
+      "a",
+      caller,
+      model,
+      "FixtureLocalStatus",
+      "session_status",
+      { mode: "session", sessionIDs: [holder] },
+      true,
+    )
+    requireFact(
+      queried.output.includes(holder) &&
+        /as .+ reports it/.test(queried.output) &&
+        !/as .+ reports it/.test(local.output),
+      "Remote status answer was not distinguished from the same ID queried locally",
+    )
+    return finished(
+      undefined,
+      "B answered a real native remote status query",
+      "A's non-routed query for the same ID did not return an attested remote report",
+    )
+  })
+
+  await attempt(rows.retired, async () => {
+    await homes.stop(b.child)
+    const retired = await plan.retire(b.home, b.grant)
+    requireFact(
+      retired.code === 0 &&
+        retired.result?.type === "retired" &&
+        retired.result.homeGrantID === b.grant &&
+        retired.result.serviceID === b.service &&
+        typeof retired.result.endRecordID === "string",
+      "Stopped helper did not return the actual matching retirement",
+    )
+    const after = await plan.boot(b.home)
+    requireFact(
+      after.binding?.id && after.binding.id !== b.child.binding?.id,
+      "K-aware boot after retirement must be a new incarnation",
+    )
+    b.child = after
+    const checked = await tool(b.home, "b", holder, model, "FixtureRetiredStatus", "session_status", { mode: "peers" })
+    requireFact(
+      checked.output.includes("local completion done") && !checked.output.includes("local completion NOT done"),
+      "K's own completion status did not establish retirement completion",
+    )
+    return finished(
+      undefined,
+      "Exact stopped-helper retirement then new K-aware boot reached K's local completion proof",
+      "The helper returned only retirement, not completion; pre-retirement status was linked in both homes",
+      { end: digest(retired.result.endRecordID) },
+    )
+  })
+
+  await attempt(rows.off, async () => {
+    // One smoke comparison, not H-PUBLISH or boot-fault matrix credit. Use the already-commissioned test carrier only.
+    await homes.stop(a.child)
+    const prepared = controlled(homes.run, {
+      type: "boot",
+      fixtureAncestry: process.platform === "win32",
+      pause: [],
+      listenerOff: true,
+    })
+    a.child = await homes.start(a.home, prepared)
+    await prepared.cut("n.listener.before-bind")
+    const off = await tool(a.home, "a", caller, model, "FixtureNetworkOffStatus", "session_status", { mode: "peers" })
+    requireFact(
+      /Links to other services: (off|did not start)/.test(off.output) &&
+        !off.output.includes("Links to other services: on."),
+      "Listener setup comparison did not report links off",
+    )
+    response(model, "a", "FixtureNativeStillOn", "FixtureNativeStillOn", { expectInterlink: true })
+    await prompt(a.home, caller, "FixtureNativeStillOn")
+    await seen(model, "FixtureNativeStillOn")
+    await idle(a.home, caller)
+    return finished(
+      undefined,
+      "Existing test-only listener-setup cut left native model and local Interlink available, but links off",
+      "Healthy same enrolled home linked before the cut; a project policy denial hid the tool instead",
+    )
+  })
+}

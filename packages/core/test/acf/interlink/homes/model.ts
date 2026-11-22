@@ -1,0 +1,228 @@
+// CP-ocp-115: scripted local model, not a replacement for the agent loop, permissions, or Interlink.
+import { randomBytes } from "node:crypto"
+import { object, port } from "./manifest"
+
+export type Side = "a" | "b"
+export type Tool = "interlink" | "session_status"
+export const fixtureModel = { providerID: "fixture", id: "scripted" } as const
+export const fixtureAgent = "fixture"
+
+export type Intent = {
+  readonly label: string
+  readonly cue: { readonly role: "user"; readonly text: string } | { readonly role: "tool"; readonly after: string }
+  readonly reply: { readonly text: string } | { readonly tool: Tool; readonly args: unknown }
+  readonly expectRemoteField?: boolean
+  readonly expectInterlink?: boolean
+  readonly hold?: Promise<void>
+}
+
+function content(value: unknown): string {
+  if (typeof value === "string") return value
+  if (!Array.isArray(value)) return ""
+  return value
+    .flatMap((part: unknown) => {
+      if (typeof part !== "object" || part === null) return []
+      const item = object(part)
+      return item.type === "text" && typeof item.text === "string" ? [item.text] : []
+    })
+    .join("\n")
+}
+
+/** Inspect actual product requests. A marker in earlier history, or a named but unavailable tool, is not evidence. */
+export function matchIntent(input: unknown, step: Intent, previousCall?: number) {
+  const body = object(input)
+  if (body.model !== fixtureModel.id || body.stream !== true || !Array.isArray(body.messages))
+    throw new Error("Expected the scripted model and streamed chat messages")
+  const tail = body.messages.map(object).findLast((message) => message.role === "user" || message.role === "tool")
+  if (
+    !tail ||
+    tail.role !== step.cue.role ||
+    (step.cue.role === "user"
+      ? !content(tail.content).includes(step.cue.text)
+      : previousCall === undefined || tail.tool_call_id !== `FixtureCall${previousCall}`)
+  )
+    throw new Error("Latest native input does not match the scripted case cue")
+  const tools: unknown[] = Array.isArray(body.tools) ? body.tools : []
+  const offered = (name: Tool) =>
+    tools.map(object).find((tool) => {
+      if (tool.type !== "function") return false
+      return object(tool.function).name === name
+    })
+  if ("tool" in step.reply && !offered(step.reply.tool)) throw new Error("The model was not offered the scripted tool")
+  const interlink = offered("interlink")
+  if (step.expectInterlink !== undefined && Boolean(interlink) !== step.expectInterlink)
+    throw new Error("Native Interlink tool visibility differs from the project-policy control")
+  const parameters = interlink ? object(object(interlink.function).parameters) : undefined
+  const properties = parameters?.properties ? object(parameters.properties) : undefined
+  const remoteField = Boolean(properties && Object.hasOwn(properties, "service"))
+  if (step.expectRemoteField !== undefined && remoteField !== step.expectRemoteField)
+    throw new Error("Unexpected remote service field on the model's tool schema")
+  return { remoteField }
+}
+
+export function streamResponse(reply: Intent["reply"], call: number) {
+  // Ordered exactly as a chat-completions streaming provider: arguments before tool finish, usage after finish.
+  const choices = (delta: object, finish_reason: string | null = null) => ({
+    choices: [{ index: 0, delta, finish_reason }],
+  })
+  const chunks =
+    "tool" in reply
+      ? [
+          choices({
+            role: "assistant",
+            tool_calls: [
+              { index: 0, id: `FixtureCall${call}`, type: "function", function: { name: reply.tool, arguments: "" } },
+            ],
+          }),
+          choices({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(reply.args) } }] }),
+          choices({}, "tool_calls"),
+        ]
+      : [choices({ role: "assistant", content: reply.text }), choices({}, "stop")]
+  return new Response(
+    [...chunks, { choices: [], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } }]
+      .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+      .join("") + "data: [DONE]\n\n",
+    {
+      headers: { "content-type": "text/event-stream" },
+    },
+  )
+}
+
+export function modelConfig(origin: string, side: Side, password: string, enabled: boolean) {
+  const url = new URL(origin)
+  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !port(Number(url.port)) || url.origin !== origin)
+    throw new Error("Scripted model must use its explicit loopback origin")
+  return {
+    update: "disable",
+    model: `${fixtureModel.providerID}/${fixtureModel.id}`,
+    default_agent: fixtureAgent,
+    interlink: { enabled },
+    providers: {
+      [fixtureModel.providerID]: {
+        name: "Fixture",
+        // Native built-in provider: unlike an aisdk: package this never asks the child to install an SDK.
+        package: "@opencode/ai/providers/openai-compatible",
+        settings: { baseURL: `${origin}/${side}/v1`, apiKey: password },
+        models: {
+          [fixtureModel.id]: {
+            name: "Scripted",
+            capabilities: { tools: true, input: ["text"], output: ["text"] },
+            cost: { input: 0, output: 0 },
+            limit: { context: 100_000, output: 10_000 },
+          },
+        },
+      },
+    },
+    agents: {
+      [fixtureAgent]: {
+        mode: "primary",
+        permissions: [
+          { action: "*", resource: "*", effect: "deny" },
+          { action: "interlink", resource: "*", effect: "allow" },
+          { action: "session_status", resource: "*", effect: "allow" },
+        ],
+      },
+    },
+  }
+}
+
+/** Created explicitly by the run controller. No socket starts at import. */
+export function scriptedModel(modelPort: number) {
+  if (!port(modelPort)) throw new Error("Expected the manifest's model port")
+  const password = randomBytes(32).toString("base64url")
+  const queue: Record<Side, Intent[]> = { a: [], b: [] }
+  const observations: { side: Side; label: string; remoteField: boolean; call: number }[] = []
+  const failures: { side: Side; expected?: string; reason: string }[] = []
+  const labels = new Set<string>()
+  const closing = new AbortController()
+  let next = 1
+  const host = Bun.serve({
+    hostname: "127.0.0.1",
+    port: modelPort,
+    reusePort: false,
+    async fetch(request) {
+      const url = new URL(request.url)
+      const side = /^\/(a|b)\/v1\/chat\/completions$/.exec(url.pathname)?.[1] as Side | undefined
+      if (request.method !== "POST" || side === undefined || url.search) return new Response(null, { status: 404 })
+      if (request.headers.get("authorization") !== `Bearer ${password}`) return new Response(null, { status: 401 })
+      try {
+        const body = await request.text()
+        if (body.length > 2_000_000) throw new Error("Fixture request exceeds its bound")
+        const decoded: unknown = JSON.parse(body)
+        // Independent sessions in one home can make concurrent model requests. The request itself must select one
+        // distinct armed cue, not win a test-defined order that OpenCode does not promise.
+        const matches = queue[side].flatMap((step, index) => {
+          const cue = step.cue
+          const previous =
+            cue.role === "tool"
+              ? observations.find((prior) => prior.side === side && prior.label === cue.after)
+              : undefined
+          try {
+            return [{ step, index, ...matchIntent(decoded, step, previous?.call) }]
+          } catch {
+            return []
+          }
+        })
+        if (matches.length !== 1) throw new Error("Model request did not match exactly one armed native case step")
+        const { step, index, remoteField } = matches[0]
+        queue[side].splice(index, 1)
+        const call = next++
+        observations.push({ side, label: step.label, remoteField, call })
+        if (step.hold) await releaseOrClose(step.hold, closing.signal)
+        if (closing.signal.aborted) return new Response(null, { status: 503 })
+        return streamResponse(step.reply, call)
+      } catch (error) {
+        // Never copy request bodies or provider headers into errors. Parse errors may quote the actual input.
+        failures.push({
+          side,
+          expected: queue[side].map((step) => step.label).join(", "),
+          reason: error instanceof SyntaxError ? "Invalid fixture JSON" : "Scripted request rejected",
+        })
+        return new Response(null, { status: 400 })
+      }
+    },
+  })
+  const origin = `http://127.0.0.1:${modelPort}`
+  return {
+    password,
+    config: (side: Side, enabled = true) => modelConfig(origin, side, password, enabled),
+    enqueue(side: Side, ...steps: Intent[]) {
+      for (const step of steps) {
+        if (
+          (step.cue.role === "user" && !step.cue.text.trim()) ||
+          !/^Fixture[A-Za-z0-9-]+$/.test(step.label) ||
+          labels.has(step.label)
+        )
+          throw new Error("Fixture model needs a distinct label and exact native input cue")
+        labels.add(step.label)
+        queue[side].push(step)
+      }
+    },
+    observations: () => observations.slice(),
+    assertConsumed() {
+      if (failures.length || queue.a.length || queue.b.length)
+        throw new Error("Scripted model mismatch or unconsumed step")
+    },
+    async close() {
+      closing.abort()
+      await host.stop(true)
+      return { observations, failures, unconsumed: [...queue.a, ...queue.b].map((step) => step.label) }
+    },
+  }
+}
+
+async function releaseOrClose(release: Promise<void>, signal: AbortSignal) {
+  if (signal.aborted) return
+  let end: () => void = () => {}
+  try {
+    await Promise.race([
+      release,
+      new Promise<void>((resolve) => {
+        end = resolve
+        signal.addEventListener("abort", end, { once: true })
+      }),
+    ])
+  } finally {
+    signal.removeEventListener("abort", end)
+  }
+}

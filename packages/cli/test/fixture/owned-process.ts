@@ -8,6 +8,7 @@ export type Birth = {
   readonly born: string
   readonly command: readonly string[]
   readonly privateBytes?: number
+  readonly privatePeakBytes?: number
 }
 
 export function sameBirth(original: Birth, current: Birth | undefined) {
@@ -74,7 +75,8 @@ export async function readBirth(pid: number, systemRoot?: string): Promise<Birth
     if ([Math]::Abs(($born - $r.CreationDate.ToUniversalTime()).TotalMilliseconds) -gt 1) { throw 'Birth changed during probe' }
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
     [ordered]@{pid = ${pid}; parent = [int]$r.ParentProcessId; born = [string]$born.Ticks;
-      command = @($r.CommandLine); privateBytes = $p.PrivateMemorySize64} | ConvertTo-Json -Compress
+      command = @($r.CommandLine); privateBytes = $p.PrivateMemorySize64;
+      privatePeakBytes = [long]$r.PeakPageFileUsage * 1KB} | ConvertTo-Json -Compress
   `
   const probe = Bun.spawn(
     [exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
