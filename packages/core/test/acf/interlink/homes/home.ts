@@ -435,7 +435,7 @@ export class Homes {
     }
     if (!alive(child)) {
       if (mode === "graceful" && child.binding && !child.intendedCrash) requireZeroExit(await child.process.exited)
-      return
+      return "already-exited" as const
     }
     const confirm = async () => {
       if (!child.birth) throw new Error(`Refused: creation witness ${child.birthFailure ?? "unavailable"}`)
@@ -459,16 +459,22 @@ export class Homes {
       // The native registration watcher initiates shutdown. Do not use CLIENT's fallback PID signal path.
       await unlink(child.home.registration)
       const exit = await deadline(child.process.exited, 12_000)
-      if (exit !== undefined) return requireZeroExit(exit)
+      if (exit !== undefined) {
+        requireZeroExit(exit)
+        return "registration" as const
+      }
     }
     if (mode === "graceful" && process.platform === "linux") {
       await signal("SIGTERM")
       const exit = await deadline(child.process.exited, 8_000)
-      if (exit !== undefined) return requireZeroExit(exit)
+      if (exit !== undefined) {
+        requireZeroExit(exit)
+        return "sigterm" as const
+      }
     }
     if (!alive(child)) {
       if (mode === "graceful") requireZeroExit(await child.process.exited)
-      return
+      return "already-exited" as const
     }
     await signal("SIGKILL")
     await appendFile(
@@ -479,6 +485,7 @@ export class Homes {
     if (mode === "graceful") throw new ForcedFixtureStop("Graceful teardown failed; child exited after forced termination")
     child.intendedCrash = true
     this.#unretiredCrashes.add(child)
+    return "crash" as const
   }
 
   async close() {

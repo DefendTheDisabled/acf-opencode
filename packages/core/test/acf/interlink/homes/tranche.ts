@@ -192,14 +192,20 @@ export class TrancheDriver {
     }
     if (whileHeld) {
       const birth = await liveIncarnation(this.homes, boot.child)
-      let result = "graceful"
-      try { await this.homes.stop(boot.child) } catch (error) {
+      const started = fixtureClock()
+      let stopPath: string
+      try { stopPath = await this.homes.stop(boot.child) } catch (error) {
         if (!(error instanceof ForcedFixtureStop)) throw error
-        result = "forced"
+        stopPath = "forced"
       }
+      // A fallback SIGTERM can exit cleanly on Linux but doesn't establish the ordinary stop while K is held.
+      const result = stopPath === "registration" ? "graceful" : stopPath
       this.facts[`${side}.stop`] = result
       this.#held.delete(side) // There is no live hold to release after the owned exit.
-      await writeNew(path.join(this.homes.run.privateDir, "rk2c-stop-held.json"), { birth, held, result, exitedAt: Date.now() })
+      const ended = fixtureClock()
+      await writeNew(path.join(this.homes.run.privateDir, "rk2c-stop-held.json"), {
+        birth, held, result, stopPath, exitedAt: ended.at, elapsedMs: ended.mono - started.mono,
+      })
     } else await this.homes.stop(boot.child)
     this.#forgetBoot(side, boot)
   }
