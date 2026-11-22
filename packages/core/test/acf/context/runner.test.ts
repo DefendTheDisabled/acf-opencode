@@ -455,7 +455,7 @@ it.effect("Q-AN a prepared timeout followed by a late preRender stores no inacti
     expect(f.before).toHaveLength(2)
     expect(f.prepared).toHaveLength(2)
     expect(f.run.requests).toHaveLength(2)
-    expect(JSON.stringify(f.run.requests[1])).not.toContain("Context management is inactive")
+    expect(JSON.stringify(f.run.requests[1])).not.toMatch(/Context management is (inactive|degraded)/)
   }),
 )
 
@@ -509,10 +509,11 @@ for (const failure of ["throw", "timeout"] as const)
           before: 0,
           notices: failure === "throw" ? 1 : 0,
         })
-        const notices = (yield* SessionHistory.load(f.db, f.session.id, f.run.model.ref)).filter(
-          (row) => row.type === "synthetic" && SessionNotice.marker(row.metadata)?.producer === "acf.context",
-        )
-        expect(notices).toHaveLength(failure === "throw" ? 1 : 0)
+        const notices = yield* contextNotices(f)
+        const expected = `Context management is inactive (icm owns failed; it will be retried on the next load). The owner has not enrolled this session; native compaction remains disabled. ${compactionAdvice}`
+        expect(notices.map((row) => row.text)).toEqual(failure === "throw" ? [expected] : [])
+        expect([f.before.length, f.projects.length, f.floors.length, f.prepared.length]).toEqual([0, 0, 0, 0])
+        if (failure === "throw") expect(JSON.stringify(f.run.requests[0])).toContain(expected)
         yield* f.prompt()
         expect(calls.count).toBe(2)
         expect((yield* f.store.session(f.session.id))?.owner).toBe("icm")
@@ -1821,14 +1822,14 @@ seamIt.effect("M1 a retry's floor re-render stays resumed; a mid-attempt decline
 
 // Q-AW (CP-ocp-097 17.40): owner status is per session and per hook, and a hook stands failed after two consecutive
 // failures of that hook with no success of it between. These drive real prompts with live management records, so the
-// inactive notice is observed where the runner stores it (the start of the next load, before project), not by calling
+// status notice is observed where the runner stores it (the start of the next load, before project), not by calling
 // ContextNotice.store. hook-status.test.ts holds the per-hook rule cases.
 type Step = "ok" | "throw" | "timeout"
 type Rig = Effect.Success<ReturnType<typeof setup>>
 const hang = (started: Deferred.Deferred<void>) =>
   Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
 const managed = Effect.fn(function* (f: Rig) {
-  yield* f.register()
+  const registration = yield* f.register()
   const state = yield* f.owners.enroll({
     sessionID: f.session.id,
     parentID: f.session.parentID,
@@ -1836,7 +1837,7 @@ const managed = Effect.fn(function* (f: Rig) {
     model: f.run.model.ref,
   })
   if (!state) throw new Error("Q-AW enrollment failed")
-  // Live management records make the stored inactive notice meaningful.
+  // A status notice for an enrolled owner requires a live management record.
   expect(
     yield* f.commits.commit("icm", f.session.id, {
       base: state.revision,
@@ -1851,13 +1852,21 @@ const managed = Effect.fn(function* (f: Rig) {
       ],
     }),
   ).toMatchObject({ ok: true })
+  return registration
 })
-const inactive = (f: Rig) =>
+const contextNotices = (f: Rig) =>
   SessionHistory.load(f.db, f.session.id, f.run.model.ref).pipe(
     Effect.map((rows) =>
-      rows.filter((row) => row.type === "synthetic" && SessionNotice.marker(row.metadata)?.producer === "acf.context"),
+      rows.filter(
+        (row): row is SessionMessage.Synthetic =>
+          row.type === "synthetic" && SessionNotice.marker(row.metadata)?.producer === "acf.context",
+      ),
     ),
   )
+const degraded =
+  "Context management is degraded (icm hook failed or timed out): Core still runs its steps where they apply, but a request whose step fails is sent without that step's result, which can mean no overflow protection for that request. Tell the user about each new notice like this."
+const compactionAdvice =
+  "To use compaction instead, remove the context-management plugin from your configuration; each session is handed over at its next use."
 // One real prompt per step. A hook that never answers signals once it has started; only then does the virtual clock
 // pass its budget, so the timeout is real and nothing sleeps. Each result is read after its prompt has finished.
 const loads = Effect.fn(function* (
@@ -1879,7 +1888,7 @@ const loads = Effect.fn(function* (
     yield* Fiber.join(prompt)
     seen.push({
       status: f.owners.status(yield* f.store.session(f.session.id)),
-      notices: (yield* inactive(f)).length,
+      notices: (yield* contextNotices(f)).length,
     })
   }
   return seen
@@ -1894,17 +1903,19 @@ it.effect(
       const seen = yield* loads(f, HOOK_BUDGETS.project, ["timeout", "timeout", "timeout"], (started) => {
         f.overrides.project = () => hang(started)
       })
-      // Durable output first, so calibration on the old tree fails on the real defect: no notice is ever stored.
       expect(seen.map((item) => item.notices)).toEqual([0, 0, 1])
-      expect(JSON.stringify(f.run.requests[1])).not.toContain("Context management is inactive")
-      expect(JSON.stringify(f.run.requests[2])).toContain(
-        "Context management is inactive (icm hook failed or timed out)",
-      )
       expect(seen.map((item) => item.status)).toEqual(["active", "failing", "failing"])
-      // Project really ran and timed out on every request, and a successful prepared ran between the requests.
+      // The degraded owner still participates on request three. The missing projection skips prepare-mode floor.
+      expect(f.before).toHaveLength(3)
       expect(f.projects).toHaveLength(3)
+      expect(f.floors).toHaveLength(0)
       expect(f.prepared).toHaveLength(3)
       expect(f.run.requests).toHaveLength(3)
+      expect(JSON.stringify(f.run.requests[1])).not.toMatch(/Context management is (inactive|degraded)/)
+      const notices = yield* contextNotices(f)
+      expect(notices.map((row) => row.text)).toEqual([degraded])
+      expect(notices[0]!.text).not.toContain(compactionAdvice)
+      expect(JSON.stringify(f.run.requests[2])).toContain(degraded)
     }),
 )
 
@@ -1919,7 +1930,7 @@ it.effect("Q-AW a project timeout then a project success never surfaces: the suc
     // Holds on the unchanged tree as well. A count that the success does not reset stands failed after request three,
     // and request four's load would then store the notice.
     expect(seen).toEqual(Array.from({ length: 4 }, () => ({ status: "active", notices: 0 })))
-    expect(JSON.stringify(f.run.requests)).not.toContain("Context management is inactive")
+    expect(JSON.stringify(f.run.requests)).not.toMatch(/Context management is (inactive|degraded)/)
     expect(f.projects).toHaveLength(4)
     expect(f.prepared).toHaveLength(4)
   }),
@@ -1941,7 +1952,7 @@ it.effect("Q-AW a project throw on every request fails the owner at the second r
   }),
 )
 
-it.effect("a floor timeout on every request never fails the owner or stores the inactive notice", () =>
+it.effect("a floor timeout on every request never fails the owner or stores a status notice", () =>
   Effect.gen(function* () {
     const f = yield* setup()
     yield* managed(f)
@@ -1949,9 +1960,9 @@ it.effect("a floor timeout on every request never fails the owner or stores the 
     const seen = yield* loads(f, HOOK_BUDGETS.floor, ["timeout", "timeout", "timeout"], (started) => {
       f.overrides.floor = () => hang(started)
     })
-    // A missed floor wait is not an owner failure: counting it stored a false "inactive" notice at the third load.
+    // A missed floor wait is not an owner failure: counting it would store a false failure notice at the third load.
     expect(seen).toEqual(Array.from({ length: 3 }, () => ({ status: "active", notices: 0 })))
-    expect(JSON.stringify(f.run.requests)).not.toContain("Context management is inactive")
+    expect(JSON.stringify(f.run.requests)).not.toMatch(/Context management is (inactive|degraded)/)
     // The stimulus took effect: every request ran project, really timed out in floor, then ran prepared.
     expect(f.projects).toHaveLength(3)
     expect(f.floors).toHaveLength(3)
@@ -1959,7 +1970,7 @@ it.effect("a floor timeout on every request never fails the owner or stores the 
   }),
 )
 
-it.effect("a floor throw on every request still fails the owner at the second request despite a project success", () =>
+it.effect("two floor throws despite successful projection store a degraded notice on the third request", () =>
   Effect.gen(function* () {
     const f = yield* setup()
     yield* managed(f)
@@ -1969,7 +1980,36 @@ it.effect("a floor throw on every request still fails the owner at the second re
     })
     expect(seen.map((item) => item.notices)).toEqual([0, 0, 1])
     expect(seen.map((item) => item.status)).toEqual(["active", "failing", "failing"])
+    expect(f.projects).toHaveLength(3)
     expect(f.floors).toHaveLength(3)
     expect(f.prepared).toHaveLength(3)
+    expect(f.run.requests).toHaveLength(3)
+    const notices = yield* contextNotices(f)
+    expect(notices.map((row) => row.text)).toEqual([degraded])
+    expect(notices[0]!.text).not.toContain(compactionAdvice)
+    expect(JSON.stringify(f.run.requests[2])).toContain(degraded)
+  }),
+)
+
+it.effect("an absent owner keeps the inactive notice and compaction advice without calling owner hooks", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const registration = yield* managed(f)
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+    yield* f.prompt()
+    const calls = () => [f.before.length, f.projects.length, f.floors.length, f.prepared.length]
+    expect(calls()).toEqual([1, 1, 1, 1])
+    expect(yield* contextNotices(f)).toEqual([])
+    yield* registration.dispose()
+    expect(f.owners.status(yield* f.store.session(f.session.id))).toBe("absent")
+    yield* f.prompt()
+    yield* f.prompt()
+    expect(calls()).toEqual([1, 1, 1, 1])
+    expect(f.run.requests).toHaveLength(3)
+    const expected = `Context management is inactive (icm not loaded; its installation source is not recorded). Earlier management stays in force; no new decisions or overflow protection. ${compactionAdvice}`
+    const notices = yield* contextNotices(f)
+    expect(notices.map((row) => row.text)).toEqual([expected])
+    expect(notices[0]!.text).toContain(compactionAdvice)
+    for (const request of f.run.requests.slice(1)) expect(JSON.stringify(request)).toContain(expected)
   }),
 )

@@ -8,7 +8,14 @@ import path from "node:path"
 import { OPENCODE_VERSION } from "../src/version"
 import { managedFixtureEnv } from "./fixture/environment"
 // ACF: CP-ocp-115. Enable the identical native lane on Windows without a process-name census or PID-only signals.
-import { type Birth, crashIncarnation, namesEntry, readBirth, sameIncarnation } from "./fixture/owned-process"
+import {
+  type Birth,
+  crashIncarnation,
+  namesEntry,
+  readBirth,
+  sameBirth,
+  sameIncarnation,
+} from "./fixture/owned-process"
 
 // Real `serve --service` processes driven by the real CLI commands and client. Only behavior that
 // needs real processes lives here; the client's lifecycle decisions are covered by fixture tests in
@@ -96,7 +103,7 @@ serviceTest(
   "an old-protocol server survives version-agnostic clients and yields to a required version",
   async () => {
     await using home = await serviceHome()
-    await using old = Bun.spawn(
+    const old = Bun.spawn(
       [process.execPath, "--no-env-file", "--no-install", home.oldEntry, home.registration, String(home.port)],
       { env: home.env, stdout: "ignore", stderr: "inherit" },
     )
@@ -141,25 +148,66 @@ serviceTest(
   120_000,
 )
 
+// ACF: a registration that exists but cannot be read is not absence. Its server may still be running, so no client
+// starts or stops one; the server shuts itself down when its own registration stays unreadable and leaves the file,
+// because it cannot prove the record is its own. Recovery is the operator's: once no server runs for the home, delete
+// the file (README, Troubleshooting). Upstream treats the damaged file as absent and starts a replacement.
 serviceTest(
-  "a damaged registration and then a crash each end with one replacement server",
+  "a damaged registration starts nothing until the operator removes it, and a crash then gets one replacement",
   async () => {
     await using home = await serviceHome()
     await ensure(home)
     const original = await settled(home)
 
-    // The original server keeps the port until its registration self-check notices the damage.
+    // The original server rereads its registration every 5 s and shuts down at the first read that fails.
     await fs.writeFile(home.registration, "{")
-    await cli(home, "service", "start")
-    const replacement = await settled(home)
-    expect(replacement.pid).not.toBe(original.pid)
-    await exited(home, original.pid)
+    await exited(home, original.pid, 30_000)
+    expect(await servers(home)).toEqual([])
+    expect(await fs.readFile(home.registration, "utf8")).toBe("{")
 
-    expect(await crash(home, replacement.pid)).toBe(true)
-    await exited(home, replacement.pid)
+    // A start waits for the registration to become readable instead of starting a competitor. Upstream's client
+    // recruits at once, so a bounded window of samples catches it; the command is still waiting at the end.
+    const start = Bun.spawn([process.execPath, "--no-env-file", "--no-install", home.entry, "service", "start"], {
+      env: home.env,
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    // ACF: CP-ocp-115. Bind the waiting CLI to its creation and its durable fixture witness before stopping it.
+    const birth = await readBirth(start.pid, home.env.SystemRoot)
+    if (!birth || birth.parent !== process.pid || !namesEntry(birth, home.entry))
+      throw new Error("Waiting CLI creation witness unavailable")
+    await until(async () => (await witnesses(home)).find(({ record, server }) => !server && sameBirth(birth, record)))
+    expect(await sampled(home, 8_000)).toEqual([])
+    expect({ exitCode: start.exitCode, signalCode: start.signalCode }).toEqual({ exitCode: null, signalCode: null })
+    if (!(await force(home, birth, "waiting-start"))) throw new Error("Exact waiting CLI could not be stopped")
+    await start.exited
+    expect(await fs.readFile(home.registration, "utf8")).toBe("{")
+
+    // A stop refuses at once and names the file.
+    const refused = await cli(home, "service", "stop").then(
+      () => undefined,
+      (error: Error) => error.message,
+    )
+    expect(refused).toContain(home.registration)
+    expect(refused).toContain("could not be read")
+    expect(await fs.readFile(home.registration, "utf8")).toBe("{")
+
+    // The documented recovery: no server runs for this home, so the file is deleted and a start begins one.
+    expect(await servers(home)).toEqual([])
+    await fs.rm(home.registration)
     await cli(home, "service", "start")
     const recovered = await steady(home)
-    expect(recovered.pid).not.toBe(replacement.pid)
+    expect(recovered.id).not.toBe(original.id)
+
+    // Control: a readable registration whose server crashed gets exactly one replacement.
+    const left = await fs.readFile(home.registration, "utf8")
+    if (!(await crash(home, recovered.pid))) throw new Error("Exact recovered server could not be crashed")
+    await exited(home, recovered.pid)
+    expect(await fs.readFile(home.registration, "utf8")).toBe(left)
+    await cli(home, "service", "start")
+    const replacement = await steady(home)
+    expect(replacement.id).not.toBe(recovered.id)
+    expect(replacement.pid).not.toBe(recovered.pid)
     await stopped(home)
   },
   120_000,
@@ -232,10 +280,11 @@ serviceTest(
       expect(actual?.record.parent).toBe(client?.record.pid)
       expect(actual?.sentinel).toBe(false)
 
-      const control = Bun.spawn(
-        [process.execPath, "--no-env-file", "--no-install", home.entry, "fixture-sentinel"],
-        { env: { ...home.env, [fixtureSentinel]: fixtureValue }, stdout: "ignore", stderr: "inherit" },
-      )
+      const control = Bun.spawn([process.execPath, "--no-env-file", "--no-install", home.entry, "fixture-sentinel"], {
+        env: { ...home.env, [fixtureSentinel]: fixtureValue },
+        stdout: "ignore",
+        stderr: "inherit",
+      })
       expect(await control.exited).toBe(0)
       expect((await witnesses(home)).find((item) => item.record.pid === control.pid)?.sentinel).toBe(true)
       await stopped(home)
@@ -305,10 +354,9 @@ async function serviceHome(options: { readonly failBoot?: boolean } = {}) {
       const state = await snapshot(home)
       if (state.info && state.servers.includes(state.info.pid)) await fs.unlink(home.registration)
       await until(async () => ((await processes(home)).length === 0 ? true : undefined), 6_000).catch(() => undefined)
-      for (const process of await processes(home)) {
-        if (!(await crashIncarnation(process.record, [homeEntry, oldEntry], env.SystemRoot)))
-          throw new Error("Fixture process exit not established")
-        await exited(home, process.record.pid)
+      for (const { record } of await processes(home)) {
+        if (!(await force(home, record, "cleanup"))) throw new Error("Fixture process exit not established")
+        await exited(home, record.pid)
       }
       if (process.env.OPENCODE_CP115_RETAIN !== "1") await fs.rm(root, { recursive: true, force: true })
     },
@@ -385,7 +433,7 @@ async function until<A>(read: () => Promise<A | undefined>, timeout = 30_000) {
   }
 }
 
-/** Stopping leaves no server, no state files, and a free port. */
+/** Stopping leaves no server, no state files, and nothing accepting connections on the port. */
 async function stopped(home: Home) {
   const current = await snapshot(home)
   if (!current.info || !current.servers.includes(current.info.pid))
@@ -395,8 +443,14 @@ async function stopped(home: Home) {
   await until(async () => ((await servers(home)).length === 0 ? true : undefined), 2_000).catch(() => undefined)
   expect(await servers(home)).toEqual([])
   expect(await fs.readdir(path.dirname(home.registration)).catch(() => [])).toEqual([])
-  const server = Bun.serve({ hostname: "127.0.0.1", port: home.port, fetch: () => new Response() })
-  await server.stop(true)
+  // ACF: binding the port again proves nothing on Windows, where any process may take a freed ephemeral port for an
+  // outgoing connection (.opencode/skills/unit-tests, "Windows-only failures"); the connection must be refused. Bun
+  // 1.4.2 names a refused fetch `ConnectionRefused`, 1.4.4 `ECONNREFUSED`.
+  const outcome = await fetch(`http://127.0.0.1:${home.port}/api/info`, { signal: AbortSignal.timeout(2_000) }).then(
+    (response) => `listening (${response.status})`,
+    (error: { readonly code?: string }) => error.code,
+  )
+  expect(["ConnectionRefused", "ECONNREFUSED"]).toContain(outcome)
 }
 
 async function snapshot(home: Home) {
@@ -430,6 +484,20 @@ async function servers(home: Home) {
   return (await processes(home)).filter((item) => item.server).map((item) => item.record.pid)
 }
 
+/**
+ * The `serve --service` processes of this home seen in samples taken over the window, from the first sample that
+ * finds one; empty when none does. A process that starts and exits between two samples is not seen.
+ */
+async function sampled(home: Home, window: number) {
+  const deadline = Date.now() + window
+  while (Date.now() < deadline) {
+    const found = await servers(home)
+    if (found.length > 0) return found
+    await Bun.sleep(100)
+  }
+  return []
+}
+
 async function witnesses(home: Home) {
   const names = (await fs.readdir(home.witnesses)).filter((name) => !/^\d+-\d+\.pending$/.test(name))
   return Promise.all(
@@ -448,6 +516,7 @@ async function witnesses(home: Home) {
   )
 }
 
+/** Read only this home's launcher-written birth records; a failed listing/check throws, never masquerades as empty. */
 async function processes(home: Home) {
   const live = await Promise.all(
     (await witnesses(home)).map(async (item) =>
@@ -457,13 +526,23 @@ async function processes(home: Home) {
   return live.filter((item) => item !== undefined)
 }
 
-async function exited(home: Home, pid: number) {
-  await until(async () => ((await processes(home)).some((item) => item.record.pid === pid) ? undefined : true), 10_000)
+async function exited(home: Home, pid: number, timeout = 10_000) {
+  await until(async () => ((await processes(home)).some((item) => item.record.pid === pid) ? undefined : true), timeout)
+}
+
+async function force(home: Home, record: Birth, reason: "waiting-start" | "readable-crash" | "cleanup") {
+  const sent = await crashIncarnation(record, [home.entry, home.oldEntry], home.env.SystemRoot)
+  if (sent && process.env.OPENCODE_CP115_RETAIN === "1")
+    await fs.appendFile(
+      path.join(home.root, "forced.jsonl"),
+      `${JSON.stringify({ reason, pid: record.pid, born: record.born })}\n`,
+    )
+  return sent
 }
 
 async function crash(home: Home, pid: number) {
   const child = (await processes(home)).find((item) => item.server && item.record.pid === pid)
-  return child ? crashIncarnation(child.record, [home.entry, home.oldEntry], home.env.SystemRoot) : false
+  return child ? force(home, child.record, "readable-crash") : false
 }
 
 async function availablePort() {
