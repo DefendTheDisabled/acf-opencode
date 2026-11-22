@@ -188,6 +188,15 @@ function rowTimes(query: Query, ids: readonly string[]) {
   })
 }
 
+/** The data's Interlink metadata and origin, as stored, for a local notice: a system origin carries no attested sender. */
+function localFacts(row: NativeRow) {
+  const data = object(JSON.parse(row.data))
+  const acf = object(object(data.metadata).acf)
+  const origin = object(acf.origin)
+  requireFact(!("attested" in origin), "A local notice's origin must carry no attested sender")
+  return { data, interlink: object(acf.interlink), channel: origin.channel, kind: origin.kind, relation: object(origin.relation) }
+}
+
 /** The data's Interlink metadata, origin and attested sender, as stored. */
 function peerFacts(row: NativeRow) {
   const data = object(JSON.parse(row.data))
@@ -788,9 +797,10 @@ export async function unrecordedLaunch(homes: Homes, model: Model, attempt: Atte
     const body = InterlinkText.peer.outcome.delivered(driven.owed, b.name, outRow.decided_at, outRow.time_created)
     const expected = `${InterlinkText.notice.label(driven.owed, tellRow.time_created)}\n${body}`
     const notice = await stopped(homes, a, (query) => nativeRow(query, outRow.told))
-    const facts = peerFacts(notice)
+    const facts = localFacts(notice)
     requireFact(notice.session === caller && notice.type === "synthetic" && textOf(notice) === expected && facts.kind === "system" &&
-      facts.channel === "interlink" && facts.relation.kind === "notice" && facts.relation.task === driven.owed,
+      facts.channel === "interlink" && facts.relation.kind === "notice" && facts.relation.task === driven.owed &&
+      facts.interlink.kind === "notice" && facts.interlink.task === driven.owed,
       "The passive notice is not native's exact local delivery notice for the launch")
     const marked = await nativeStoredNotices(a, caller, driven.owed, (value) => value === expected)
     requireFact(marked.length === 1 && marked[0]!.id === outRow.told, "The passive notice is not one marked native stored notice")
