@@ -141,9 +141,17 @@ export async function tool(
   await seen(model, `${label}-Complete`)
   await idle(home, session)
   const call = `FixtureCall${started.call}`
+  // Fresh messages store their content inline. Native history prefers split parts on a migrated message.
   const matches = await rows<{ message_id: string; data: string }>(
     home,
-    "SELECT message_id, data FROM session_part WHERE session_id = ? AND type = 'tool' AND call_id = ?",
+    `SELECT message_id, data FROM session_part WHERE session_id = ? AND type = 'tool' AND call_id = ?
+     UNION ALL
+     SELECT m.id, p.value FROM session_message m JOIN json_each(m.data, '$.content') p
+     WHERE m.session_id = ? AND m.type = 'assistant' AND json_extract(p.value, '$.type') = 'tool'
+       AND json_extract(p.value, '$.id') = ?
+       AND NOT EXISTS (SELECT 1 FROM session_part s WHERE s.message_id = m.id)`,
+    session,
+    call,
     session,
     call,
   )
