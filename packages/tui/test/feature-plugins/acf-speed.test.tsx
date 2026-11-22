@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { OpenCode, type SessionInfo, type SessionMessageInfo } from "@opencode/client"
 import { InputRenderable } from "@opentui/core"
-import { setSpeed, speedLabel } from "../../src/feature-plugins/acf/speed"
+import { defaults, setSpeed, speedLabel } from "../../src/feature-plugins/acf/speed"
 import { createAppFixture } from "../fixture/app"
 import { directory, json, type FetchHandler } from "../fixture/tui-client"
 
@@ -141,9 +141,9 @@ test("labels use stored served tier, not the requested one, and current provider
   expect(speedLabel({ ...input, messages: [{ ...row, native: undefined }] })).toBe("FAST")
   expect(speedLabel({ ...input, model: { ...selected, providerID: "anthropic" } })).toBe("FAST (not for this model)")
   expect(speedLabel({ ...input, models: [] })).toBe("FAST (not for this model)")
-  // The built-in list, used when the configuration sets no fast_models.
-  for (const id of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra"])
-    expect(speedLabel({ fast: true, model: { ...selected, id }, messages: [] })).toBe("FAST")
+  // The built-in list, used when the configuration sets no fast_models; Core's acf/speed keeps the same four.
+  expect([...defaults].sort()).toEqual(["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"])
+  for (const id of defaults) expect(speedLabel({ fast: true, model: { ...selected, id }, messages: [] })).toBe("FAST")
   expect(speedLabel({ ...input, fast: false })).toBeUndefined()
   const pending = { ...row, id: "msg_pending", time: { created: 3 }, finish: undefined, native: undefined }
   expect(speedLabel({ ...input, messages: [row, pending] })).toBe("FAST (last served: default)")
