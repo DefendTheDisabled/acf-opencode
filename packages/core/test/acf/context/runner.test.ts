@@ -509,10 +509,11 @@ for (const failure of ["throw", "timeout"] as const)
           before: 0,
           notices: failure === "throw" ? 1 : 0,
         })
-        const notices = (yield* SessionHistory.load(f.db, f.session.id, f.run.model.ref)).filter(
-          (row) => row.type === "synthetic" && SessionNotice.marker(row.metadata)?.producer === "acf.context",
-        )
-        expect(notices).toHaveLength(failure === "throw" ? 1 : 0)
+        const notices = yield* contextNotices(f)
+        const expected = `Context management is inactive (icm owns failed; it will be retried on the next load). The owner has not enrolled this session; native compaction remains disabled. ${compactionAdvice}`
+        expect(notices.map((row) => row.text)).toEqual(failure === "throw" ? [expected] : [])
+        expect([f.before.length, f.projects.length, f.floors.length, f.prepared.length]).toEqual([0, 0, 0, 0])
+        if (failure === "throw") expect(JSON.stringify(f.run.requests[0])).toContain(expected)
         yield* f.prompt()
         expect(calls.count).toBe(2)
         expect((yield* f.store.session(f.session.id))?.owner).toBe("icm")
@@ -1863,8 +1864,9 @@ const contextNotices = (f: Rig) =>
     ),
   )
 const degraded =
-  "Context management is degraded (icm hook failed or timed out): Core still runs the owner's steps where they apply, but a request whose step fails is sent without that step's result, which can mean no overflow protection for that request. If new notices like this appear, tell the user."
-const compactionAdvice = "remove the context-management plugin from your configuration"
+  "Context management is degraded (icm hook failed or timed out): Core still runs its steps where they apply, but a request whose step fails is sent without that step's result, which can mean no overflow protection for that request. Tell the user about each new notice like this."
+const compactionAdvice =
+  "To use compaction instead, remove the context-management plugin from your configuration; each session is handed over at its next use."
 // One real prompt per step. A hook that never answers signals once it has started; only then does the virtual clock
 // pass its budget, so the timeout is real and nothing sleeps. Each result is read after its prompt has finished.
 const loads = Effect.fn(function* (
@@ -2004,7 +2006,7 @@ it.effect("an absent owner keeps the inactive notice and compaction advice witho
     yield* f.prompt()
     expect(calls()).toEqual([1, 1, 1, 1])
     expect(f.run.requests).toHaveLength(3)
-    const expected = `Context management is inactive (icm not loaded; its installation source is not recorded). Earlier management stays in force; no new decisions or overflow protection. ${ContextRelease.WARNING}`
+    const expected = `Context management is inactive (icm not loaded; its installation source is not recorded). Earlier management stays in force; no new decisions or overflow protection. ${compactionAdvice}`
     const notices = yield* contextNotices(f)
     expect(notices.map((row) => row.text)).toEqual([expected])
     expect(notices[0]!.text).toContain(compactionAdvice)
