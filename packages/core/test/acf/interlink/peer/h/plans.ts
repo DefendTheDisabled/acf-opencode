@@ -117,10 +117,12 @@ export type Step =
   | { readonly step: "reached"; readonly home: Home; readonly cut: KCut | NCut }
   | { readonly step: "release"; readonly home: Home; readonly cut: KCut | NCut }
   /**
-   * Remember where the home's reported cuts stand now, for a later `count`. Records `<as>.at` (wall, epoch ms) and
-   * `<as>.mono`, both read at the same instant. `mono` (here, on `clock` and on every cut event) is milliseconds on
-   * the host's monotonic clock, comparable across the controller and its children (`process.hrtime`), never the wall
-   * clock.
+   * Remember where the home's reported cuts stand now, for a later `count`. Records the controller's pair, `<as>.at`
+   * (wall, epoch ms) and `<as>.mono`, read at one instant, and the child's own pair at its mark beacon, `<as>.child.at`
+   * and `<as>.child.mono`. `mono` (here, on `clock` and on every cut event) is milliseconds on that process's own
+   * monotonic clock: Bun's `process.hrtime` is process-relative on Windows (Bun 1.4.2), so a `mono` is compared only
+   * with the same process's, never across processes. Cuts belong to the window by the child's `cutSequence` between
+   * its mark and end beacons.
    */
   | { readonly step: "mark"; readonly home: Home; readonly as: string }
   /**
@@ -135,7 +137,11 @@ export type Step =
       readonly since?: string
       readonly as: string
     }
-  /** The harness's own clock now, in epoch milliseconds: `facts[as]`; and `facts[<as>.mono]`, read at the same instant. */
+  /**
+   * The harness's own clock now, in epoch milliseconds: `facts[as]`; and `facts[<as>.mono]`, read at the same instant.
+   * At a window's end (`as` = `<mark>.end`) the child's own pair at its end beacon too: `<mark>.child.end` and
+   * `<mark>.child.end.mono`.
+   */
   | { readonly step: "clock"; readonly as: string }
   /**
    * The running home's own peer endpoint for its current boot, as its child witnessed the issued listener at
@@ -1334,9 +1340,10 @@ export const H2D_CHECK_MS = 5_000
  */
 export const H2D_FINAL_SCAN_MARGIN_MS = 2_000
 /**
- * Wall and monotonic elapsed time over an H2d window agree to well within this unless the wall clock stepped: NTP
- * slewing moves at most about 8 ms over 15 s, and each pair is read at one instant. It stays far below the margin, so
- * a judged run's scan times cannot have moved past the bound.
+ * Wall and monotonic elapsed time over an H2d window, in one process, agree to well within this unless the wall clock
+ * stepped: NTP slewing moves at most about 8 ms over 15 s, and each pair is read at one instant. It stays far below the
+ * margin, so a judged run's scan times cannot have moved past the bound. The controller and the child are each held to
+ * it over their own pairs.
  */
 export const H2D_CLOCK_STEP_TOLERANCE_MS = 200
 const CHECK_5S = { settings: { peer: { openCheckMs: H2D_CHECK_MS } } } as const

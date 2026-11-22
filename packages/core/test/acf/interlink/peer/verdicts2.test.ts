@@ -772,12 +772,18 @@ routes.live(
       // A's real close time; the run's one final scan lands just inside the check period after it, as observed.
       const closed = atA.outbox.find((row) => row.id === T)!.time_closed!
       const bound = closed + H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS
-      // The window on both clocks: no step (wall and monotonic both 15 s).
-      const clocks = (mark: string, at: number, wall = 15_000, mono = 15_000) => ({
+      // The window on each process's two clocks: no step by default (wall and monotonic both 15 s). The child's beacons
+      // come a few ms after the controller's, and its monotonic clock counts from its own origin (process-relative).
+      type Pair = { readonly wall?: number; readonly mono?: number }
+      const clocks = (mark: string, at: number, controller: Pair = {}, child: Pair = {}, childOrigin = 10_680) => ({
         [`${mark}.at`]: at,
         [`${mark}.mono`]: 1_000_000,
-        [`${mark}.end`]: at + wall,
-        [`${mark}.end.mono`]: 1_000_000 + mono,
+        [`${mark}.end`]: at + (controller.wall ?? 15_000),
+        [`${mark}.end.mono`]: 1_000_000 + (controller.mono ?? 15_000),
+        [`${mark}.child.at`]: at + 3,
+        [`${mark}.child.mono`]: childOrigin,
+        [`${mark}.child.end`]: at + 3 + (child.wall ?? 15_000),
+        [`${mark}.child.end.mono`]: childOrigin + (child.mono ?? 15_000),
       })
       const base = {
         rows: { a: atA, b: atB },
@@ -859,25 +865,47 @@ routes.live(
       const twoScans = { "after.wakes": 2, "after.wakes.last": closed + 4_998 }
       expectInconclusive(
         "K-FI-H2d held",
-        withFacts(held, { ...twoScans, ...clocks("after", closed + 126, 13_531) }),
-        "wall clock stepped in the window",
+        withFacts(held, { ...twoScans, ...clocks("after", closed + 126, { wall: 13_531 }) }),
+        "wall clock stepped in the window, in the controller",
+      )
+      // The same step in the child alone (the child stamps the scans) is inconclusive too.
+      expectInconclusive(
+        "K-FI-H2d held",
+        withFacts(held, { ...twoScans, ...clocks("after", closed + 126, {}, { wall: 13_531 }) }),
+        "wall clock stepped in the window, in the child",
       )
       expectFail("K-FI-H2d held", withFacts(held, twoScans), "at most one worker scan")
       expectFail(
         "K-FI-H2d held",
-        withFacts(held, { ...twoScans, ...clocks("after", closed + 126, 15_000 - H2D_CLOCK_STEP_TOLERANCE_MS) }),
+        withFacts(held, {
+          ...twoScans,
+          ...clocks("after", closed + 126, { wall: 15_000 - H2D_CLOCK_STEP_TOLERANCE_MS }),
+        }),
         "at most one worker scan",
       )
-      // A forward step is caught the same way, and the clocks must be recorded at all.
+      // A forward step is caught the same way, in either process, and both pairs must be recorded at all.
       expectInconclusive(
         "K-FI-H2d linked",
-        withFacts(linked, clocks("after", closed + 126, 16_500)),
-        "wall clock stepped in the window",
+        withFacts(linked, clocks("after", closed + 126, { wall: 16_500 })),
+        "wall clock stepped in the window, in the controller",
       )
+      expectInconclusive(
+        "K-FI-H2d linked",
+        withFacts(linked, clocks("after", closed + 126, {}, { wall: 16_500 })),
+        "wall clock stepped in the window, in the child",
+      )
+      // Monotonic clocks of the two processes from unrelated origins, with no step, are never compared: still judged.
+      for (const origin of [0, 10_680, 5_000_000])
+        expectPass("K-FI-H2d linked", withFacts(linked, clocks("after", closed + 126, {}, {}, origin)))
       expectFail(
         "K-FI-H2d linked",
         withFacts(linked, { "after.end.mono": undefined as never }),
         'fact "after.end.mono"',
+      )
+      expectFail(
+        "K-FI-H2d linked",
+        withFacts(linked, { "after.child.end.mono": undefined as never }),
+        'fact "after.child.end.mono"',
       )
       // The confusable side and the idle-valid control: valid, T returned, then quiet.
       yield* reset(made)

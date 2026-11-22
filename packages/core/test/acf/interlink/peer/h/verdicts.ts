@@ -1140,24 +1140,31 @@ export const h2c = verdict("K-FI-H2c", (judge) => {
  * Stops when empty, proved by time: after A's last open relationship closed (T's `time_closed` at A, A's own clock for
  * an end, B's decision for a return), at most one `k.worker.after-scan`, the final scan, by the close plus one check
  * period and the margin; after that bound, no scan and no validity read for the rest of the window. A worker that
- * re-arms its check scans again by the close plus two periods. Hit times are the child's `at`, taken at the cut.
+ * re-arms its check scans again by the close plus two periods. Hit times are the child's `at`, taken at the cut; a hit
+ * belongs to the window by the child's `cutSequence` between its mark and end beacons, never by comparing clocks.
  */
 const quietAfter = (judge: Judge, mark: string, noRead: boolean) => {
   // The scan rule reads wall times, and the worker sleeps relative times against wall deadlines: a wall step inside
-  // the window moves its scans without any change in K. Such a run is inconclusive, and is rerun.
-  const [wallFrom, monoFrom, wallTo, monoTo] = [`${mark}.at`, `${mark}.mono`, `${mark}.end`, `${mark}.end.mono`].map(
-    (name) => judge.fact(name),
-  )
-  judge.that(
-    [wallFrom, monoFrom, wallTo, monoTo].every((value) => typeof value === "number"),
-    "the window's wall and monotonic clocks recorded at the mark and at its end",
-  )
-  const wall = (wallTo as number) - (wallFrom as number)
-  const mono = (monoTo as number) - (monoFrom as number)
-  judge.unless(
-    Math.abs(wall - mono) > H2D_CLOCK_STEP_TOLERANCE_MS,
-    `wall clock stepped in the window (wall ${wall} ms, monotonic ${mono} ms): inconclusive, rerun`,
-  )
+  // the window, in either process, moves its scans or the window's ends without any change in K. Such a run is
+  // inconclusive, and is rerun. Each process is held to its own pair: a monotonic clock is process-relative (Bun's
+  // `process.hrtime` on Windows), so `mono` is never compared across processes.
+  const pairs = [
+    ["the controller", `${mark}.at`, `${mark}.mono`, `${mark}.end`, `${mark}.end.mono`],
+    ["the child", `${mark}.child.at`, `${mark}.child.mono`, `${mark}.child.end`, `${mark}.child.end.mono`],
+  ] as const
+  for (const [who, ...names] of pairs) {
+    const [wallFrom, monoFrom, wallTo, monoTo] = names.map((name) => judge.fact(name))
+    judge.that(
+      [wallFrom, monoFrom, wallTo, monoTo].every((value) => typeof value === "number"),
+      `${who}'s wall and monotonic clocks recorded at the mark and at the window's end`,
+    )
+    const wall = (wallTo as number) - (wallFrom as number)
+    const mono = (monoTo as number) - (monoFrom as number)
+    judge.unless(
+      Math.abs(wall - mono) > H2D_CLOCK_STEP_TOLERANCE_MS,
+      `wall clock stepped in the window, in ${who} (wall ${wall} ms, monotonic ${mono} ms): inconclusive, rerun`,
+    )
+  }
   const closed = judge.out(judge.rows("a"), judge.id("t"))?.time_closed ?? null
   judge.that(closed !== null, "A: T's close time recorded")
   const bound = closed! + H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS
