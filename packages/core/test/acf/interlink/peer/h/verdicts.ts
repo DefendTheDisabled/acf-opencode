@@ -828,7 +828,9 @@ export const s72Kept = verdict("K-FI-S72 control", (judge) => {
 
 /**
  * K-FI-S74: A links while a native first preparation is still held past the shortened stage bound; the peer start
- * pending at the same boot is prepared from `classified`, its session made before the native prompt lands.
+ * pending at the same boot is prepared from `classified`, beside it, its session made before the native prompt lands.
+ * Below `classified` (K's branch held at its prepass's cut) the stage passes the peer start without preparing it and
+ * holds the native start's first prompt in the hook; a run where the stage holds the peer start instead fails.
  */
 export const s74 = verdict("K-FI-S74", (judge) => {
   const peer = judge.id("peer")
@@ -838,8 +840,21 @@ export const s74 = verdict("K-FI-S74", (judge) => {
     (row) => row.kind === "task" && row.created && row.admitted === "pending" && row.state === "open",
   )
   judge.that(local.length === 1, "A, before: the native local start reserved, its first prompt not admitted")
+  const release = Number(judge.fact("release"))
+  const entered = judge.fact("local.held.entered")
+  judge.that(
+    judge.fact("local.held.hooked") === true &&
+      judge.fact("local.held.prompted") === false &&
+      typeof entered === "number" &&
+      entered < release,
+    "below classified, the native start's first prompt held in the hook before K's branch went on",
+  )
+  judge.that(judge.fact("peer.held.exists") === false, "below classified, the peer start not prepared")
   judge.that(links(judge.status("linked.own"))?.type === "on", "A linked")
-  judge.that(judge.fact("local.linked.prompted") === false, "when A linked, the native start's prompt was still held")
+  judge.that(
+    judge.fact("local.linked.hooked") === true && judge.fact("local.linked.prompted") === false,
+    "when A linked, the native start's prompt was still held in the hook",
+  )
   judge.that(
     judge.fact("local.after.prompted") === true &&
       judge.fact("peer.after.exists") === true &&
@@ -850,6 +865,7 @@ export const s74 = verdict("K-FI-S74", (judge) => {
   judge.that(judge.receipt(atA, peer)?.decision === "accepted", "A: the peer start's receipt accepted")
   const created = judge.peerRow(atA, peer)?.created_at ?? null
   const admitted = atA.localRows.find((row) => row.id === local[0]!.id)?.time_admitted ?? null
+  judge.that(created !== null && created >= release, "A: the peer start prepared after K's branch went on")
   judge.that(
     created !== null && admitted !== null && created < admitted,
     "A: the peer start's session made before the native start's first prompt landed",

@@ -74,6 +74,10 @@ const facts = {
 
 type DB = Database.Interface["db"]
 const run = (db: DB, statement: string) => db.run(sql.raw(statement)).pipe(Effect.orDie)
+/** K's scope table alone, found by name, so the order of K's DDL statements is free. */
+const scopeTable = InterlinkPeerTables.peerTableStatements.find((statement) =>
+  statement.startsWith("CREATE TABLE IF NOT EXISTS _acf_interlink_scope "),
+)!
 const names = (db: DB) =>
   db
     .all<{
@@ -270,7 +274,7 @@ describe("K's detection and storage at boot (K 2.8.1; K-FI-NH1's D parts)", () =
         prepare: (db) =>
           Effect.gen(function* () {
             yield* InterlinkSql.ensure(db)
-            yield* run(db, InterlinkPeerTables.peerTableStatements.at(-1)!)
+            yield* run(db, scopeTable)
           }),
       })
       expect(base.peer.readiness).toBe("stored")
@@ -285,7 +289,7 @@ describe("K's detection and storage at boot (K 2.8.1; K-FI-NH1's D parts)", () =
         prepare: (db) =>
           Effect.gen(function* () {
             yield* InterlinkSql.ensure(db)
-            yield* run(db, InterlinkPeerTables.peerTableStatements.at(-1)!)
+            yield* run(db, scopeTable)
           }),
       })
       expect(copy.base.peer.readiness).toBe("stored")
