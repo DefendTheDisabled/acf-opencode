@@ -2,9 +2,11 @@
 // wakes the worker, so the retry is made at its due time even when it was set after the worker's last scan: N's
 // `notSent`, `unknown` (uncertain) and `deferred` on a message, and a cancel's `notSent` while the worker sleeps
 // toward the minute check (K-H-SMOKE's case). A busy claim of a named row, which commits nothing, bumps the latch
-// directly. Each has a control whose due time existed before the worker's first scan. Retries every 300 ms here.
-// Synthetic IDs only.
+// directly. Each has a control whose due time existed before the worker's first scan. The worker's own claim that
+// reads busy leaves a short backoff deadline; its control has a later due time already present. Retries every 300 ms
+// here. Synthetic IDs only.
 import { expect } from "bun:test"
+import { eq } from "drizzle-orm"
 import { Effect } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import type { SessionID } from "@opencode/core/acf/interlink/contract"
@@ -12,7 +14,7 @@ import type { TransportObservation, Validity } from "@opencode/core/acf/interlin
 import { InterlinkNetworkText } from "@opencode/core/acf/interlink/network/text"
 import type { InterlinkPeerDispatch } from "@opencode/core/acf/interlink/peer/dispatch"
 import { SessionMessage } from "@opencode/core/session/message"
-import { CONTEXT, HOST, PEER, parts, routes, session, valid, validityDouble } from "./harness"
+import { CONTEXT, HOST, InterlinkPeerTables, PEER, parts, routes, session, valid, validityDouble } from "./harness"
 
 const HOLDER = "ses_000000000000FixtureHold001" as SessionID
 const identity = { agentID: "principal" } as unknown as AcfAgentIdentity.Info
@@ -183,4 +185,59 @@ const busyClaim = (before: boolean) =>
 routes.live("K-T-RETRYWAKE: a named row whose inline claim read busy is claimed by the worker", () => busyClaim(false))
 routes.live("K-T-RETRYWAKE, the busy claim's control: the row is due before the worker's first scan", () =>
   busyClaim(true),
+)
+
+/**
+ * The worker's own claim reads busy once, on an idle home with no open relationship: a message's inline attempt
+ * gets `notSent`, and the worker's claim at its due time is the one busy read. `later`: a task already owed and due
+ * after that read, so a later deadline is present without the backoff.
+ */
+const workerBusy = (later: boolean) =>
+  Effect.gen(function* () {
+    const busy = { armed: false, at: 0 }
+    const a = yield* home(
+      (kind, n) => (kind === "message" && n === 1 ? notSent : kind === "task" ? taskAccepted : messageAccepted),
+      () => {
+        if (!busy.armed) return valid
+        busy.armed = false
+        busy.at = Date.now()
+        return "busy"
+      },
+    )
+    yield* a.idle
+    const due = Date.now() + 800
+    if (later) {
+      const task = yield* a.write("task")
+      yield* a.made.base.db
+        .update(InterlinkPeerTables.OutboxTable)
+        .set({ next_attempt_at: due })
+        .where(eq(InterlinkPeerTables.OutboxTable.id, task as never))
+        .run()
+        .pipe(Effect.orDie)
+    }
+    const id = yield* a.write("message")
+    yield* a.made.dispatch.attempt(PEER, CONTEXT, [id])
+    expect([(yield* a.row(id)).delivery, (yield* a.row(id)).attempts]).toEqual(["owed", 1])
+    // The next read of N is the worker's claim at the row's due time, 300 ms on.
+    busy.armed = true
+    yield* accepting(a.row(id))
+    const row = yield* a.row(id)
+    expect([busy.armed, busy.at > 0, row.delivery, row.attempts, a.sent.get(id)]).toEqual([
+      false,
+      true,
+      "accepted",
+      2,
+      2,
+    ])
+    // Claimed at the later due time already present, else within the backoff and not at once.
+    if (later) expect(row.last_attempt_at!).toBeGreaterThanOrEqual(due)
+    else expect(row.last_attempt_at! - busy.at).toBeGreaterThanOrEqual(900)
+    if (!later) expect(row.last_attempt_at! - busy.at).toBeLessThan(2_000)
+  })
+
+routes.live("K-T-RETRYWAKE: the worker's own claim that reads busy on an idle home retries after the backoff", () =>
+  workerBusy(false),
+)
+routes.live("K-T-RETRYWAKE, the worker's busy claim's control: a later due time is already present", () =>
+  workerBusy(true),
 )

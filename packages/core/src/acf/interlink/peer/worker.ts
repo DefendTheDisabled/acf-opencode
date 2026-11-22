@@ -27,6 +27,12 @@ const Receipts = InterlinkPeerTables.ReceiptTable
 
 /** A scheduler gap: woken this long after its own deadline, the worker counts the time between as not running. */
 const GAP_MS = 60_000
+/**
+ * A due group whose claim read N busy (K 2.8.8): nothing was attempted, so the item's delivery schedule does not
+ * apply and its next attempt stays due; the worker comes back after this short backoff. One second, K's first
+ * reread step after a busy sample (`rereadSteps`): a busy read is N's guard held for a transaction.
+ */
+const BUSY_CLAIM_BACKOFF_MS = 1_000
 
 /** One retry set's tries: per key, the failed tries and the next time (K 2.8.8). */
 type Tries = Map<string, { tries: number; next: number }>
@@ -344,8 +350,11 @@ export const make = (
 
       if (peer.readiness === "linked") {
         const claims = yield* claimable(at)
-        for (const group of claims.groups)
-          if ((yield* dispatch.attempt(group.service, group.context)).length > 0) found = true
+        for (const group of claims.groups) {
+          const observed = yield* dispatch.attemptDue(group.service, group.context)
+          if (observed === "busy") deadlines.push(at + BUSY_CLAIM_BACKOFF_MS)
+          else if (observed.length > 0) found = true
+        }
         if (claims.next !== undefined) deadlines.push(claims.next)
         for (const scope of yield* reconcile.due) {
           const page = yield* reconcile.page(scope.service, scope.context)
