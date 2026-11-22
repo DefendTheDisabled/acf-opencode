@@ -1,7 +1,8 @@
-// ACF: CP-ocp-113 slice 8 (K-FI-NH1 (d); CP-ocp-115's H run). The failed plan's boot cut, run at the D level through
-// the real service's `boot` and `afterRecovery`: it is reached on both attempts, the branch's and peer resume's one
-// rerun, and leaves K failed, never linked. The confusable: the same `fail every` at `k.branch.after-storage` is
-// reached once and K links, because K is already `stored` there and the rerun starts past it. Synthetic IDs only.
+// ACF: CP-ocp-113 slice 8 (K-FI-NH1 (d); CP-ocp-115's H run). Row (d)'s two failing plans' boot cuts, run at the D
+// level through the real service's `boot` and `afterRecovery`. The failed plan's cut is reached on both attempts, the
+// branch's and peer resume's one rerun, and leaves K failed, never linked. The recovered plan's, the same `fail every`
+// at `k.branch.after-storage`, is reached once and K links, because K is already `stored` there and the rerun starts
+// past it; each is the other's confusable. Synthetic IDs only.
 import { expect } from "bun:test"
 import { Effect } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -83,12 +84,18 @@ planned.effect.live("K-FI-NH1 (d) failed's plan: its cut fails both attempts, an
   }),
 )
 
-const storage = home([{ cut: "k.branch.after-storage", action: "fail", fire: "every" }])
-storage.effect.live("the confusable: `fail every` at `k.branch.after-storage` is reached once, and K links", () =>
-  Effect.gen(function* () {
-    const state = yield* started
-    expect(storage.fired.count).toBe(1)
-    expect(state.readiness).toBe("linked")
-    expect(state.failed).toBeUndefined()
-  }),
+const recovered = bootCuts("K-FI-NH1 (d) recovered")
+const storage = home(recovered)
+storage.effect.live(
+  "K-FI-NH1 (d) recovered's plan, the failed plan's confusable: `fail every` after storage is reached once, and K links",
+  () =>
+    Effect.gen(function* () {
+      expect(recovered.map((item) => [item.cut, item.action, item.fire])).toEqual([
+        ["k.branch.after-storage", "fail", "every"],
+      ])
+      const state = yield* started
+      expect(storage.fired.count).toBe(1)
+      expect(state.readiness).toBe("linked")
+      expect(state.failed).toBeUndefined()
+    }),
 )

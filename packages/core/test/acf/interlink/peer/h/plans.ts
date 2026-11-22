@@ -246,6 +246,33 @@ const held: Plan = {
 }
 
 /**
+ * NH1 (d), recovered: A's first K-aware boot with K's branch failing at `k.branch.after-storage`, set to fail every
+ * time. K is already `stored` there, so peer resume's one rerun starts past it: one failure, then K links.
+ */
+const recovered: Plan = {
+  case: "K-FI-NH1 (d) recovered",
+  setup: { a: { state: "enrolled-stopped" }, b: linked },
+  steps: [
+    { step: "session", home: "b", as: "b.holder" },
+    { step: "start", home: "a", boot: { cuts: [{ cut: "k.branch.after-storage", action: "fail", fire: "every" }] } },
+    {
+      step: "fact",
+      name: "a.storage.failed",
+      what: "how many times A's child carried out the fail action at k.branch.after-storage, counted once peer resume's rerun has run: 1",
+    },
+    { step: "session", home: "a", as: "a.caller" },
+    status("a", "a.caller", { links: "on" }, "recovered.own"),
+    { step: "reply", home: "b", to: "Fixture recovered", with: { text: "Fixture recovered read" } },
+    send("a", "a.caller", task("b", "b.holder", "Fixture recovered"), "recovered"),
+    { step: "settle", home: "b", session: "b.holder" },
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+  ],
+  notes:
+    "K reruns the failed step once (K-FI-NH1 (d)); the rerun skips the storage block, so `every` at this cut fails only the first attempt (`plan-cuts.test.ts`).",
+}
+
+/**
  * NH1 (d), failing: A's first K-aware boot with K's branch failing at `k.branch.after-prepass` on every attempt. Not
  * `k.branch.after-storage`: K is already `stored` there, so peer resume's one rerun starts past it and links.
  */
@@ -512,6 +539,7 @@ export const plans: Readonly<Record<CaseName, Plan>> = {
   "K-H-SMOKE": smoke,
   "K-T-COLLECTOR": collector,
   "K-FI-NH1 (d) held": held,
+  "K-FI-NH1 (d) recovered": recovered,
   "K-FI-NH1 (d) failed": failed,
   "K-FI-NH12 (c)": ended,
   "K-FI-NH12 (c) control": kept,
