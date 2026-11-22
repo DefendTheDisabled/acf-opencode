@@ -74,6 +74,12 @@ export const peerColumns = [
   ["peer_epoch", "INTEGER"],
 ] as const
 
+/**
+ * An outbox row whose relationship is open: the open-outbox partial index's own predicate. The worker's idle scan
+ * carries it verbatim, so SQLite reads that index's open rows, never the outbox's history (slice 8).
+ */
+export const OPEN_OUT = "task_state = 'open'"
+
 /** The outbox: one row per item this service originates for a peer (K 2.3). */
 export const OutboxTable = sqliteTable(
   "_acf_interlink_out",
@@ -143,6 +149,7 @@ export const OutboxTable = sqliteTable(
     index("_acf_interlink_out_in_flight_idx")
       .on(table.id)
       .where(sql`in_flight IS NOT NULL`),
+    index("_acf_interlink_out_open_idx").on(table.peer_service, table.context).where(sql.raw(OPEN_OUT)),
   ],
 )
 
@@ -209,6 +216,9 @@ export const peerTableStatements = [
   "CREATE INDEX IF NOT EXISTS _acf_interlink_out_task_idx ON _acf_interlink_out(task)",
   "CREATE UNIQUE INDEX IF NOT EXISTS _acf_interlink_out_call_idx ON _acf_interlink_out(local_session, local_message, local_call)",
   "CREATE INDEX IF NOT EXISTS _acf_interlink_out_in_flight_idx ON _acf_interlink_out(id) WHERE in_flight IS NOT NULL",
+  // ACF: CP-ocp-113 (slice 8): every K boot runs these, so a home whose outbox an earlier build created gains the
+  // open-outbox index at its next boot, in this transaction.
+  `CREATE INDEX IF NOT EXISTS _acf_interlink_out_open_idx ON _acf_interlink_out(peer_service, context) WHERE ${OPEN_OUT}`,
   "CREATE TABLE IF NOT EXISTS _acf_interlink_in (peer_service TEXT NOT NULL, id TEXT NOT NULL, context TEXT NOT NULL, kind TEXT NOT NULL, digest TEXT, decision TEXT NOT NULL, result TEXT, result_sealed_at INTEGER, row_id TEXT, target TEXT, epoch INTEGER, pending_input TEXT, reason TEXT, time_created INTEGER NOT NULL, time_decided INTEGER, PRIMARY KEY (peer_service, id))",
   "CREATE TABLE IF NOT EXISTS _acf_interlink_scope (peer_service TEXT NOT NULL, context TEXT NOT NULL, admission TEXT, own_admission TEXT, own_service TEXT, epoch INTEGER NOT NULL, state TEXT NOT NULL, since INTEGER, reason TEXT, swept INTEGER, end_cause TEXT, last_contact INTEGER, reconcile_due INTEGER, PRIMARY KEY (peer_service, context))",
 ]

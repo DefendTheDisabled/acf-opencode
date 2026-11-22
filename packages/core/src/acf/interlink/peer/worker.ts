@@ -2,9 +2,11 @@ export * as InterlinkPeerWorker from "./worker.js"
 
 import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm"
 import { Cause, Deferred, Effect, Fiber, Option } from "effect"
+import type { Database } from "../../../database/database.js"
 import type { ContextID, ServiceID } from "../network/contract.js"
 import type { SessionID } from "../contract.js"
 import type { InterlinkBase } from "../base.js"
+import { InterlinkSql } from "../tables.js"
 import type { InterlinkRows } from "../rows.js"
 import type { InterlinkPeerDispatch } from "./dispatch.js"
 import { InterlinkPeerInputs } from "./inputs.js"
@@ -25,6 +27,44 @@ const Out = InterlinkPeerTables.OutboxTable
 const Rows = InterlinkPeerTables.PeerInterlinkTable
 const Scopes = InterlinkPeerTables.ScopeTable
 const Receipts = InterlinkPeerTables.ReceiptTable
+
+type DB = Database.Interface["db"]
+
+/**
+ * The scopes with a relationship this home sent and the peer accepted or may have (K 3.8). It carries the open-outbox
+ * index's predicate verbatim (`InterlinkPeerTables.OPEN_OUT`), so SQLite reads that index's open rows. The unary `+`
+ * keeps the delivery term from steering the planner to the schedule index, whose accepted rows are every item this
+ * home ever had accepted.
+ */
+export const sentScopes = (db: DB) =>
+  db
+    .selectDistinct({ service: Out.peer_service, context: Out.context })
+    .from(Out)
+    .where(
+      and(
+        sql.raw(InterlinkPeerTables.OPEN_OUT),
+        inArray(Out.kind, ["task", "start"]),
+        sql`+${Out.delivery} IN (${"uncertain"}, ${"accepted"})`,
+      ),
+    )
+
+/**
+ * The scopes with an open task this home holds for a peer (K 3.8). Native's live predicate covers an open task, so
+ * SQLite reads native's live partial index; the unary `+` keeps the sender term from steering it to the sender index,
+ * which the planner, once the table is analysed, may pass over for a full scan.
+ */
+export const heldScopes = (db: DB) =>
+  db
+    .selectDistinct({ service: Rows.peer_service, context: Rows.peer_context })
+    .from(Rows)
+    .where(
+      and(
+        sql.raw(InterlinkSql.LIVE),
+        sql`+${Rows.sender_session} IS NULL`,
+        eq(Rows.kind, "task"),
+        eq(Rows.state, "open"),
+      ),
+    )
 
 /** A scheduler gap: woken this long after its own deadline, the worker counts the time between as not running. */
 const GAP_MS = 60_000
@@ -69,26 +109,11 @@ export const make = (
      * or a peer input a guard left waiting there (slice 8), so a hold that resolves, or the peer's end, is read.
      */
     const openScopes = Effect.gen(function* () {
-      const sent = yield* db
-        .selectDistinct({ service: Out.peer_service, context: Out.context })
-        .from(Out)
-        .where(
-          and(
-            inArray(Out.kind, ["task", "start"]),
-            eq(Out.task_state, "open"),
-            inArray(Out.delivery, ["uncertain", "accepted"]),
-          ),
-        )
-        .all()
-        .pipe(Effect.orDie)
-      const held = yield* db
-        .selectDistinct({ service: Rows.peer_service, context: Rows.peer_context })
-        .from(Rows)
-        .where(and(sql`${Rows.sender_session} IS NULL`, eq(Rows.kind, "task"), eq(Rows.state, "open")))
-        .all()
-        .pipe(Effect.orDie)
-      // ACF: CP-ocp-113 (slice 8, the co-owner's held message-only finding): run on every scan with no check armed,
-      // it reads native's live partial index (`InterlinkPeerInputs.waiting`), never the table's history.
+      // ACF: CP-ocp-113 (slice 8, the co-owner's notes): these reads run on every scan with no check armed, so each
+      // reads a partial index's live rows, never a table's history (`sentScopes`, `heldScopes`,
+      // `InterlinkPeerInputs.waitingScopes`).
+      const sent = yield* sentScopes(db).all().pipe(Effect.orDie)
+      const held = yield* heldScopes(db).all().pipe(Effect.orDie)
       const waiting = yield* InterlinkPeerInputs.waitingScopes(db).all().pipe(Effect.orDie)
       const keys = new Set<string>()
       for (const row of [...sent, ...held, ...waiting])
