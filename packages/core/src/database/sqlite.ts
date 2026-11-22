@@ -59,19 +59,24 @@ export function settle<A extends ReadonlyArray<unknown>>(
   const result = outcome instanceof SqlError ? Effect.fail(outcome) : Effect.succeed(outcome)
   const elapsed = clock.monotonicTimeNanosUnsafe() - started
   if (elapsed < SLOW_STATEMENT_NANOS) return result
-  const sql = query.replace(/\s+/g, " ").trim()
   return Effect.andThen(
     Effect.catchDefect(
       Effect.logWarning("slow sqlite statement", {
         database: basename(filename),
         durationMs: Number(elapsed / 1_000_000n),
         ...(outcome instanceof SqlError ? { failed: true } : { rows: outcome.length }),
-        sql: sql.length > SLOW_STATEMENT_SQL_LENGTH ? `${sql.slice(0, SLOW_STATEMENT_SQL_LENGTH)}…` : sql,
+        sql: excerpt(query),
       }),
       () => Effect.void,
     ),
     result,
   )
+}
+
+/** The start of a statement for a warning: whitespace collapsed, at most `SLOW_STATEMENT_SQL_LENGTH` characters. */
+export function excerpt(query: string) {
+  const sql = query.replace(/\s+/g, " ").trim()
+  return sql.length > SLOW_STATEMENT_SQL_LENGTH ? `${sql.slice(0, SLOW_STATEMENT_SQL_LENGTH)}…` : sql
 }
 
 type Run = (
