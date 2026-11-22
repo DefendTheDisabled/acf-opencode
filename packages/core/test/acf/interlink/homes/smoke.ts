@@ -368,8 +368,10 @@ export async function canonicalSmoke(
     const pendingStart = startEvidence.task
     requireFact(pendingStart.peer_session, "Missing started B session for the retirement control")
     const at = 0 // The producer supplies A's own end time; only this field and the header timestamp are variable.
+    // A has linked with B and retains its verified server label (dispatch.serverOf, scope.serverLabel).
+    // N's local grant names the fixture from its home basename. The retired B boot below has no peer label view.
     const [before, afterTime, ...extra] = InterlinkText.peer.outcome
-      .ended({ id: pendingStart.id, kind: "start", task: null }, b.service, at, true, "other")
+      .ended({ id: pendingStart.id, kind: "start", task: null }, b.home.name, at, true, "other")
       .split(InterlinkText.localTime(at))
     requireFact(before && afterTime && extra.length === 0, "Unexpected format for the sender's native notice")
     const cue = { role: "notice" as const, task: pendingStart.id, before, after: afterTime }
