@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097, content-filter retry fixes C1/C2 (from ICM's 2026-11-21 retry trace): a floor timeout is a missed wait, not an owner failure, so it warns and leaves floor's count and status unchanged; floor throws still count and stand failed after two. PreRenderFacts.reading is documented as the newest reading on a stored row that is not refused, which can still be absent from the request: Core's selection skips refused responses and reads one row unless the newest is refused (Core-only; readings() is unchanged). Both SDK comment forms, the fake's timeout classification, the Q-AW controls and their hashes change. Census 191 JSON cases/944 steps/84 stored rows/17 codes/54 private control groups. API version, signatures and export paths are unchanged. Earlier pin: 17.44 errored-tool row labels.",
+  "contract": "CP-ocp-097 C1/C2 and F1: PreRenderFacts.reading is the newest reading on a stored row that is not refused and may still be absent from the request. Core skips refused responses when selecting that reading; readings() is unchanged. A floor timeout only warns and leaves the count and status unchanged; throws count. An explicit under-trigger project answer resets only the floor count without settling floor or owns. Census: 191 JSON cases, 944 steps, 84 stored rows, 17 rejection codes, 63 private control groups. API 1, features [], signatures and 21 export paths are unchanged.",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -18,7 +18,9 @@
   "notice_policy_fidelity": "ContextNoticePolicy is restated structurally. Core's notice-policy.types.ts outside this export pins it equal to the host's NoticePolicy with a negative control; no effect/session import is needed by the exported declaration.",
   "capacity_auto": "The historical1b7a9c3faa pin defines PreRenderFacts.capacity.auto as whether native automatic or overflow compaction can run for the session, not host compaction.auto. It remains false while managed, including deferred handover. The fake's supplied facts and managed-owner assertion remain unchanged; this pin adds no capacity calculation or normalization.",
   "hook_contract": {
-    "status": "Five bounded runtime counts per fake session, with the registration lifetime of native3e0e's old failed set: replacement/current disposal clears, stale disposal cannot. Two throws of any OwnerHook, or two project/lifecycle timeouts, stand failed until same-hook success; every other standing failed hook continues to make status failing. Reconcile uses lifecycle, scheduled after even the first lifecycle failure. Warn-only preRender/prepared/floor timeouts neither increment nor reset; a returned over-budget success resets. Owns retains its old base-status/gate/late-answer/cache policy outside the five counts and cannot clear them. No Snapshot, database read, public API field or fixture-driver/DSL change. Seven required scripted fixtures plus all-five throw/over-budget, warn-neutrality and runtime/session/registration boundary controls run under Bun and Node; these are fake controls, not new JSON/native-adapter cases or native notice-storage proof.",
+    "floor_count_isolation": "Two private controls give preRender and prepared two throws each in separate fixtures. Each stands failed through an explicit under-trigger project answer, without invoking floor, and recovers only on success of the failed hook. The existing lifecycle control remains. These controls add no runtime or declaration changes.",
+    "floor_under_trigger": "F1 resets only the floor failure count when drive.project receives an answer with overTrigger === false. It does not invoke floor or record a floor success, touch durable state, or independently settle owns status. Project's existing success settlement is unchanged. No answer, including throw/timeout, and over-trigger without a floor rerun leave the count unchanged. Seven private fixtures cover explicit over/under floor throws, transient reset, both no-answer paths, the disabled-floor condition and lifecycle isolation; the two floor_count_isolation fixtures cover preRender and prepared. The fake has no re-render loop or enable flag; the native runner covers the actual disabled-floor pass. Under-trigger claims followed by provider overflow and one late-floor throw per turn reset that failure each time, so no two-strike degraded notice appears; provider errors and hook warnings or throws remain visible.",
+    "status": "Five bounded runtime counts per fake session, cleared on replacement/current disposal, not stale disposal. Two consecutive failures of any OwnerHook stand failed until same-hook success, except that an explicit under-trigger project answer resets floor alone. Throws count for all five hooks; only project and lifecycle timeouts count. Warn-only preRender, prepared and floor timeouts neither increment nor reset; a returned over-budget success resets its hook's count. Reconcile uses lifecycle and is scheduled after even the first lifecycle failure. Owns keeps its separate base-status, gate, late-answer and cache policy; success of owns cannot clear a hook count. Scripted fake controls are separate from the JSON scenarios and native notice-storage proof. No Snapshot, database read, public API field or fixture-driver/DSL change.",
     "preRender": "Call-order documentation only: before every owned primary-request load, including first/later attempts and floor re-renders; never native/handed-over/owns-declined. Called before need not mean finished, the converse need not hold, handover may apply at any load, an unenrolled gate-managed session gets none, the context hook runs for every primary session and preRender has no attempt identity. No host attempt simulator or new field is added.",
     "prepared": "The unchanged budget is25ms. A timeout only warns and leaves its count/status unchanged; two throws without a prepared success stand failed, and prepared success resets only its own count. Other standing hook failures still determine aggregate status. Core waits up to the budget before transport on the final request. Nothing prepared returns can change it, so lateness costs only the wait. Scripted fixtures check active/failing timeout neutrality and the two-strike/reset boundaries at the real budget; prepared finally cleanup remains.",
     "import_enrollment": "A successful import enrollment clears this fake session's cached owns answers; it schedules NO lifecycle callback (R2). Same-registration false-to-true runs preRender and retries reconcile only when a prior lifecycle delivery failed; the confusable import without that failure runs preRender alone. False-stays-false re-asks owns, hands over and runs neither hook. Two input keys, dry-run/refusal no-effects, no second enrollment, ordinary-commit cache retention and an already-enrolled owner's valid first import retaining cache/stamp are controlled. One fake represents one session/Location. The XR-1 delta added no SDK or driver shape; the later Q-AR/Q-AS unions and parent facts are explicitly commissioned."
@@ -38,11 +40,11 @@
     "driver": "No drive.note or fake session.note is needed: existing append accepts real decoded described synthetics. Harness.drive.complete(id) and one complete DSL step project an assistant terminal update without a new row, refusing unfinished tools; native adapters must implement that test driver. It is not full event/usage replay.",
     "harness_correction": "The old C0 floor dispatcher used raw max(seq), even for an unfinished assistant without notes. It now mirrors the eligible native load tail required by U/A/N. The fake also checks eligibility of an explicit pinned binding instead of accepting an unfinished assistant or note. This corrects the harness outside note-bearing populations too; it is disclosed, not a no-note byte-equivalence proof. Invalid saved tails refuse unknown-author (batch and per-record) without selecting another row or mutating durable state.",
     "census": {
-      "cases": 185,
-      "steps": 927,
-      "stored_rows": 75,
+      "cases": 191,
+      "steps": 944,
+      "stored_rows": 84,
       "codes": 17,
-      "controls": 54,
+      "controls": 63,
       "qat_cases": 15,
       "qat_steps": 61,
       "m1c": 35,
@@ -107,7 +109,7 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "662bd8ee46558eb55e286428f2608b82fa97e959f206baff307c0e3312a4b98e"
+      "sha256": "61c8bdadc913d6ede3afe74cb8124d7057e203a4959133019e7a1b08dce00dbe"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
@@ -115,7 +117,7 @@
     },
     {
       "path": "packages/plugin/src/promise/acf-context.ts",
-      "sha256": "28ba9e473c5f4d803b0eddc00a2a4a1874e02ebe9672fa32db47442d5abafbe7"
+      "sha256": "985857c90b015703cb676603029df494456b3c1d194720237a1501c91d4b6f48"
     },
     {
       "path": "packages/core/src/acf/context/intervals.ts",
@@ -135,7 +137,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
-      "sha256": "be4225baab49d6cd0b4b728f970e62fe055ffb9d7966bbed42465330eaa26ab2"
+      "sha256": "693aa9a31cdd1431d1aaf66c9d96769c2014b921bcefbee367a44047c3b35c81"
     },
     {
       "path": "packages/core/test/acf/context/fake-owner.ts",
@@ -163,7 +165,7 @@
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "8749103bef660da8f25b200e37343ed8059d9c188db039d134a1bee9beed5ca3"
+      "sha256": "0ed019cfd620ddba6d99a0148327fba911656f94adb363664dc6ed45131ec6e7"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",

@@ -26,6 +26,7 @@ export interface EnrollmentInput {
 export type EnrollmentResult = ContextStore.SessionState | undefined
 export type Status = "active" | "absent" | "incompatible" | "failing"
 export type Mode = "managed" | "native"
+type NoticeEpisode = { readonly status: Exclude<Status, "active">; readonly reason: string; readonly mark: number }
 export interface Owner {
   readonly caller: string
   readonly input: RegisterInput
@@ -67,6 +68,8 @@ export interface Interface {
   readonly mode: (state: EnrollmentResult, sessionID: Session.ID) => Mode
   readonly reason: (sessionID: Session.ID) => string | undefined
   readonly unavailable: (sessionID: Session.ID, reason?: string) => void
+  readonly clearNotice: (sessionID: Session.ID) => void
+  readonly noticeMark: (sessionID: Session.ID, observed: NoticeEpisode) => number
   readonly allowed: (state: ContextStore.SessionState) => boolean
   /** An external enrollment changes policy inputs even when the session, agent and model stay the same. */
   readonly refresh: (state: EnrollmentResult, sessionID: Session.ID) => void
@@ -77,6 +80,8 @@ export interface Interface {
   ) => Effect.Effect<Decision | undefined>
   readonly failed: (sessionID: Session.ID, hook: keyof OwnerHooks) => void
   readonly succeeded: (sessionID: Session.ID, hook: keyof OwnerHooks) => void
+  /** Clear a hook's consecutive count without settling the hook or the owns predicate. */
+  readonly reset: (sessionID: Session.ID, hook: keyof OwnerHooks) => void
   /** At M1b's pre-render load point, before choosing raw versus presented history. */
   readonly enroll: (input: EnrollmentInput) => Effect.Effect<EnrollmentResult>
 }
@@ -93,6 +98,7 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
   const last = new Map<Session.ID, boolean>()
   const gated = new Set<Session.ID>()
   const reasons = new Map<Session.ID, string>()
+  const episodes = new Map<Session.ID, NoticeEpisode>()
   // owns keeps its immediate failure bit; the five owner hooks have independent consecutive counts.
   const predicates = new Set<Session.ID>()
   const failures = new Map<Session.ID, Map<keyof OwnerHooks, number>>()
@@ -114,6 +120,12 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     predicates.clear()
     failures.clear()
     reasons.clear()
+    episodes.clear()
+  }
+  const reset: Interface["reset"] = (id, hook) => {
+    const session = failures.get(id)
+    session?.delete(hook)
+    if (session?.size === 0) failures.delete(id)
   }
   const decide: Interface["decide"] = Effect.fn("ContextOwners.decide")(function* (input, expected, enrolling = false) {
     const owner = slot.owner
@@ -241,6 +253,13 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     reason: (sessionID) => reasons.get(sessionID),
     unavailable: (sessionID, reason) =>
       reason === undefined ? void reasons.delete(sessionID) : void reasons.set(sessionID, reason),
+    clearNotice: (id) => void episodes.delete(id),
+    noticeMark: (id, observed) => {
+      const episode = episodes.get(id)
+      if (episode?.status === observed.status && episode.reason === observed.reason) return episode.mark
+      episodes.set(id, observed)
+      return observed.mark
+    },
     allowed: (state) => {
       // Post-import lifecycle facts may arrive before the next runner load. The old decline no longer applies.
       refresh(state, state.sessionID)
@@ -253,11 +272,10 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
       session.set(hook, (session.get(hook) ?? 0) + 1)
       failures.set(id, session)
     },
+    reset,
     succeeded: (id, hook) => {
       predicates.delete(id)
-      const session = failures.get(id)
-      session?.delete(hook)
-      if (session?.size === 0) failures.delete(id)
+      reset(id, hook)
     },
     enroll: Effect.fn("ContextOwners.enroll")(function* (input) {
       if (!slot.owner) return

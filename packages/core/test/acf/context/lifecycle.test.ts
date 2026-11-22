@@ -595,7 +595,7 @@ it.effect("two bounded lifecycle timeouts set failing, and only same-hook recove
   }),
 )
 
-it.effect("notice is stored once per non-active status, only with live records, and reused responses defer", () =>
+it.effect("F3 notice is stored once per episode, only with live records, and reused responses defer", () =>
   Effect.gen(function* () {
     const f = yield* setup()
     yield* f.commit({
@@ -624,7 +624,7 @@ it.effect("notice is stored once per non-active status, only with live records, 
     yield* f.commit({ records: [], state: { version: 1, blob: "later management" } })
     const revised = (yield* f.store.session(f.id))!
     expect(revised.revision).toBeGreaterThan(state.revision)
-    expect((yield* ContextNotice.store(f.db, f.bus, f.owners, revised, { reused: false })).status).toBe("stored")
+    expect((yield* ContextNotice.store(f.db, f.bus, f.owners, revised, { reused: false })).status).toBe("existing")
     if (first.status !== "stored") throw new Error("Expected the first stored notice")
     yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: f.id, to: first.row.id })
     yield* drain
