@@ -3,7 +3,7 @@ import type { InterlinkTestComposition } from "@opencode/server/interlink-test"
 import { Effect } from "effect"
 import { lstat, readFile, realpath } from "node:fs/promises"
 import path from "node:path"
-import { type ControlPlan, fixtureClock, fixtureCuts, issuedLoopbackPort, listenerLoss } from "./interlink-homes-controls"
+import { type ControlPlan, fixtureClock, fixtureCuts, issuedLoopbackPort, lagSampler, listenerLoss } from "./interlink-homes-controls"
 
 async function ownedFixture() {
   const home = process.env.OPENCODE_TEST_HOME
@@ -233,6 +233,19 @@ export async function driveFixtureChild() {
     : (await import("./interlink-homes-first-prompt")).installS74Prompt(plan.slowPromptMs, (event) => process.send?.(event))
   try {
     const { ServerProcess } = await import("../src/server-process")
+    // H2c: the window opens after the module graph loaded and before the native service runs, so a slow import on
+    // either boot is not counted as boot work; it closes when the controller asks, once, after authenticated ready.
+    if (plan.lagWindow === true) {
+      const window = lagSampler()
+      let read = false
+      const report = (reply: { readonly type?: string; readonly sequence?: number }) => {
+        if (reply?.type !== "lag-window" || reply.sequence !== 1 || read) return
+        read = true
+        process.off("message", report)
+        process.send?.({ type: "lag-window", sequence: 1, window: window.read(), ...fixtureClock() })
+      }
+      process.on("message", report)
+    }
     await Effect.runPromise(ServerProcess.run({ mode: "service" }, carrier))
   } finally {
     removePrompt?.()

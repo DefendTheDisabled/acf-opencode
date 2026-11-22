@@ -327,6 +327,14 @@ export class Homes {
   }
 
   async start(home: Home, launch?: Launch) {
+    return this.ready(home, await this.launch(home, launch))
+  }
+
+  /**
+   * The managed launch alone, for a boot whose plan holds a cut before the service can answer (`n.lease.acquired`):
+   * the caller releases that cut, then proves the same exact child ready with `ready`.
+   */
+  async launch(home: Home, launch?: Launch) {
     // This does not adopt a registration, even when it is in a fixture. A case must establish its own stopped/restart state.
     if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
     if (this.#children.some((child) => child.home === home && alive(child)) || (await entry(home.registration)))
@@ -342,6 +350,13 @@ export class Homes {
       },
     )
     this.#recentBoot.set(home, child)
+    return child
+  }
+
+  /** The exact launched child's registration and authenticated readiness; once per launch. */
+  async ready(home: Home, child: Owned) {
+    if (child.home !== home || this.#recentBoot.get(home) !== child || child.binding !== undefined)
+      throw new Error("Readiness must name this home's latest unbound launch")
     child.binding = await until(
       async () => {
         if (!alive(child)) throw new Error("Managed child exited before readiness; see private logs")

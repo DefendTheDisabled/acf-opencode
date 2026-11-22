@@ -6,7 +6,7 @@ import { peerDefaults } from "../../../../src/acf/interlink/contract"
 import { defaults as networkDefaults } from "../../../../src/acf/interlink/network/settings"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { offline, type KRows } from "../peer/h/read"
-import { H2D_CLOCK_STEP_TOLERANCE_MS, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
+import { H2C_STAGE_MS, H2D_CLOCK_STEP_TOLERANCE_MS, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
 import { seeds } from "../peer/h/seeds"
 import { meets, verdicts, type Observation } from "../peer/h/verdicts"
 import {
@@ -34,8 +34,11 @@ const r1m1Restart = "K-FI-R1M1 restart"
 const s72Control = "K-FI-S72 control"
 const s74 = "K-FI-S74"
 const s75 = "K-FI-S75"
+const h2cCase = "K-FI-H2c"
+const check2Case = "K-H-CHECK-2"
+const h2cClocks = ["free.start", "free.end", "held.start", "held.end"] as const
 const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossSide(name) !== undefined || isH2d(name) ||
-  isR1m1(name) || waitingCase(name) !== undefined || plannedCrash(name) !== undefined || name === knownEnd
+  isR1m1(name) || waitingCase(name) !== undefined || plannedCrash(name) !== undefined || name === knownEnd || name === h2cCase
 type Session = { readonly side: Side; readonly id: string }
 type Booted = { readonly child: Owned; readonly carrier: Carrier; readonly cuts: readonly Cut[] }
 type QuietWindow = {
@@ -45,6 +48,14 @@ type QuietWindow = {
   mark?: { readonly as: string; readonly clock: ClockStamp; readonly child: ClockBeacon }
   sleep?: { readonly requested: number; readonly before: ClockStamp; readonly firstWake: ClockStamp; readonly after: ClockStamp }
   finish?: { readonly end: ClockStamp; readonly child: ClockBeacon; readonly events: readonly CutEvent[] }
+}
+
+/** H2c's three B replies, by their exact planned text: the task at y, the return at x, the message at y. */
+function h2cInput(text: string) {
+  const match = /^Fixture H2c (free|held) (task|back|note)$/.exec(text)
+  if (!match) return
+  const kind = match[2] === "task" ? "task" as const : match[2] === "back" ? "return" as const : "message" as const
+  return { phase: match[1] as "free" | "held", kind }
 }
 
 const elapsed = (from: ClockStamp, to: ClockStamp) => ({ wall: to.at - from.at, mono: to.mono - from.mono })
@@ -103,6 +114,8 @@ export class TrancheDriver {
   readonly #replies: Response[] = []
   readonly #held = new Map<Side, Awaited<ReturnType<Carrier["cut"]>>>()
   readonly #guards = new Map<string, Awaited<ReturnType<typeof holdRegistry>>>()
+  /** A launched child not yet proved ready because its plan holds a pre-service cut (CHECK-2's lease). */
+  readonly #unready = new Map<Side, Owned>()
   readonly #armCursors = new Map<string, number>()
   readonly #stopped = new Map<Side, Owned>()
   readonly #crashDatabase = new Map<Side, string>()
@@ -157,8 +170,13 @@ export class TrancheDriver {
     return boot
   }
 
-  async start(side: Side, boot?: Boot) {
+  async start(side: Side, boot?: Boot, as?: string) {
     requireFact(!this.boots.has(side), "The planned start would reuse a running child")
+    // H2c alone names its boots: `<as>.ready.ms` and `<as>.lag.ms`, by the same instrument on both boots.
+    const timed = as !== undefined
+    requireFact(!timed || (this.caseID === h2cCase && side === "b" && (as === "free" || as === "held") &&
+      boot?.settings?.bootStageMs === H2C_STAGE_MS && !boot.cuts?.length && !Object.hasOwn(this.facts, `${as}.ready.ms`) &&
+      (as === "held") === this.#guards.has("guard")), "Only H2c's two commissioned B boots are timed")
     const database = this.#crashDatabase.get(side)
     if (database !== undefined) requireFact(await this.homes.offlineDatabase(this.home(side)) === database,
       "The restart must keep the exact stopped fixture database")
@@ -178,8 +196,36 @@ export class TrancheDriver {
       listenerFault: listenerLossSide(this.caseID) === side &&
         (this.caseID !== "K-FI-NH11 (h)" || cuts.some((rule) => rule.cut === "k.open.before-cut" && rule.action === "hold"))
         ? true : undefined,
+      lagWindow: timed ? true : undefined,
     })
+    // CHECK-2 holds N's home lease, which precedes the service: launch only, and prove ready after the plan's release.
+    const leaseHeld = cuts.some((rule) => rule.cut === "n.lease.acquired")
+    requireFact(!leaseHeld || (this.caseID === check2Case && side === "a" && cuts.length === 1 && cuts[0]!.action === "hold" &&
+      cuts[0]!.fire === "once" && !timed), "Only CHECK-2's A boot holds N's home lease")
+    if (leaseHeld) {
+      const child = await this.homes.launch(this.home(side), carrier)
+      await carrier.cut("n.lease.acquired", 0, "hold")
+      if (fixtureAncestry)
+        requireFact(carrier.events.some((event) => event.type === "fixture-ancestry"), "Missing fixture ancestry receipt")
+      this.boots.set(side, { child, carrier, cuts })
+      this.#unready.set(side, child)
+      this.#stopped.delete(side)
+      this.#crashDatabase.delete(side)
+      return
+    }
+    const launched = fixtureClock()
     const child = await this.homes.start(this.home(side), carrier)
+    // `homes.start` returns at the authenticated `/api/info` check of the exact created child (`home.ts` start).
+    const ready = fixtureClock()
+    if (timed) {
+      const window = await carrier.lagWindow()
+      this.facts[`${as}.ready.ms`] = ready.mono - launched.mono
+      this.facts[`${as}.lag.ms`] = window.maxGapMs
+      await writeNew(path.join(this.homes.run.privateDir, `boot-${as}.json`), {
+        scope: "Controller launch-to-authenticated-ready and the child's own lag window; same instrument on both H2c boots",
+        launched, ready, readyMs: ready.mono - launched.mono, window, birth: child.birth,
+      })
+    }
     if (fixtureAncestry)
       requireFact(carrier.events.some((event) => event.type === "fixture-ancestry"), "Missing fixture ancestry receipt")
     await carrier.cut("n.lease.acquired")
@@ -252,6 +298,19 @@ export class TrancheDriver {
 
   #label() {
     return `FixtureH${++this.#serial}`
+  }
+
+  /**
+   * H2c's exact local cue. A return names its task, which exists only once x's call succeeded; y's return tool call
+   * resolves only after that recorded metadata (`reply`'s resolve), so x cannot receive the return before the task is
+   * known. The getter reads it at match time and fails closed if it is still absent.
+   */
+  private h2cPeer(input: NonNullable<ReturnType<typeof h2cInput>>) {
+    const from = this.fixtureSender(`b.${input.phase}.${input.kind === "return" ? "y" : "x"}`, "b", false)
+    if (input.kind !== "return") return { kind: input.kind, from }
+    const metadata = this.metadata
+    const name = `${input.phase}.task`
+    return { kind: input.kind, from, get task() { return outcomeItem(metadata, name) } }
   }
 
   private fixtureSender(session: string, side: Side, remote = true, project = "FixtureProject") {
@@ -422,7 +481,10 @@ export class TrancheDriver {
     const returned = side === "a" && this.caseID === "K-FI-H2d control"
     const closeMessage = this.caseID === s75 && side === "a" && step.to === "Fixture S75 note"
     const localWake = side === "a" && wakeBoot(this.caseID) && step.to === "Fixture RK2c wake"
-    const peer = strict && (side === "b" || returned) && this.caseID !== s74 ? {
+    // H2c's exchange is local to B: x tasks and messages y, y returns to x. Each cue names its exact local sender.
+    const h2c = this.caseID === h2cCase ? h2cInput(step.to) : undefined
+    requireFact(this.caseID !== h2cCase || (h2c && side === "b" && !step.hold), "Unexpected H2c reply operand")
+    const peer = h2c ? this.h2cPeer(h2c) : strict && (side === "b" || returned) && this.caseID !== s74 ? {
       kind: returned ? "return" as const : message ? "message" as const : "task" as const,
       ...(returned ? { task: outcomeItem(this.metadata, "t") } : start ? { task: outcomeItem(this.metadata, "s") } : {}),
       from: this.fixtureSender(returned ? "b.h" : "a.caller", returned ? "b" : "a"),
@@ -937,7 +999,13 @@ export class TrancheDriver {
       // S74's release clock: K's branch still held on A's second boot, both held-state probes recorded.
       const branch = this.caseID === s74 && step.as === "release" && this.#held.get("a")?.name === "k.branch.after-prepass" &&
         Object.hasOwn(this.facts, "local.held.exists") && Object.hasOwn(this.facts, "peer.held.exists")
-      requireFact((grace || release || waiting || slow || branch) && !Object.hasOwn(this.facts, step.as), "Expected only the named fixture clock")
+      // H2c's exchange bounds: B running on the named boot, the guard exactly as that boot had it, start before end.
+      const phase = this.caseID === h2cCase && h2cClocks.includes(step.as as never) ? step.as.split(".") as [string, string] : undefined
+      const exchange = phase !== undefined && this.boots.has("b") && Object.hasOwn(this.facts, `${phase[0]}.ready.ms`) &&
+        (phase[0] === "held") === this.#guards.has("guard") &&
+        (phase[1] === "start" || Object.hasOwn(this.facts, `${phase[0]}.start`))
+      requireFact((grace || release || waiting || slow || branch || exchange) && !Object.hasOwn(this.facts, step.as),
+        "Expected only the named fixture clock")
       const stamp = fixtureClock()
       this.facts[step.as] = stamp.at
       this.facts[`${step.as}.mono`] = stamp.mono
@@ -949,7 +1017,7 @@ export class TrancheDriver {
     const prepared = (name: string) => foundSession(this.sessions, name, side).id
     switch (step.step) {
       case "start":
-        await this.start(side, step.boot)
+        await this.start(side, step.boot, step.as)
         await this.settleRetirementNotices(side)
         return
       case "stop": {
@@ -1214,6 +1282,7 @@ export class TrancheDriver {
         return
       }
       case "count": {
+        if (this.caseID === check2Case) return this.countBootCuts(side, step)
         const window = this.#quietWindow
         const mark = window?.mark
         const planned = mark && windowPlan(this.caseID, mark.as)
@@ -1272,6 +1341,12 @@ export class TrancheDriver {
         this.running(side).carrier.resume(cut)
         this.#held.delete(side)
         if (this.caseID === s75 && cut.name === "k.resume.before-gate") await this.settleTaskClose()
+        const unready = this.#unready.get(side)
+        if (unready) {
+          requireFact(cut.name === "n.lease.acquired" && this.running(side).child === unready, "Only the lease-held launch awaits ready")
+          await this.homes.ready(home, unready)
+          this.#unready.delete(side)
+        }
         return
       }
       case "helper": {
@@ -1285,6 +1360,28 @@ export class TrancheDriver {
       }
       default: throw new Error(`Uncommissioned plan operation ${step.step}`)
     }
+  }
+
+  /**
+   * CHECK-2: every hit of the named cut this boot's child has emitted so far, fenced by the child's own clock beacon
+   * (its reply follows every earlier cut event on the same IPC stream). The whole boot is the window: K's branch stores
+   * once per boot, and the plan reads the count while the lease is held and again once A is linked.
+   */
+  private async countBootCuts(side: Side, step: Extract<Step, { step: "count" }>) {
+    const held = this.#held.get(side)?.name === "n.lease.acquired"
+    requireFact(side === "a" && step.since === undefined && step.cut === "k.branch.after-storage" &&
+      ((step.as === "held.storage" && held && this.#unready.has(side)) ||
+        (step.as === "after.storage" && !held && !this.#unready.has(side) && typeof this.status["linked.own"] === "string")) &&
+      !Object.hasOwn(this.facts, step.as), "Uncommissioned CHECK-2 cut count")
+    const boot = this.running(side)
+    const beacon = await boot.carrier.clockBeacon()
+    const hits = boot.carrier.events.slice(0, beacon.cursor)
+      .filter((event) => event.type === "cut" && event.name === step.cut)
+    await writeNew(path.join(this.homes.run.privateDir, `cuts-${step.as}.json`), {
+      cut: step.cut, scope: "every hit of this exact boot's child before its own clock beacon", beacon, events: hits,
+      birth: boot.child.birth,
+    })
+    this.facts[step.as] = hits.length
   }
 
   async releaseInFlight() {

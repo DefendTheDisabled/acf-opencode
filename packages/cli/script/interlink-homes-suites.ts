@@ -33,6 +33,8 @@ export const initialCases = {
   "h-waiting": "K-H-WAITING",
   "h-waiting-control": "K-H-WAITING control",
   "h-waiting-restored": "K-H-WAITING restored",
+  "h-h2c": "K-FI-H2c",
+  "h-check-2": "K-H-CHECK-2",
 } as const
 
 export type InitialSuite = keyof typeof initialCases

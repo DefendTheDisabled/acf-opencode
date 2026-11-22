@@ -1,7 +1,7 @@
 // CP-ocp-115: bounded operands for the commissioned K plan runs. No I/O or launch on import.
 import { initialCases, type InitialSuite } from "../../../../../cli/script/interlink-homes-suites"
 import { s74PromptDelay } from "../../../../../cli/script/interlink-homes-first-prompt"
-import { H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Arg, type Args, type Cut, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
+import { H2C_STAGE_MS, H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Arg, type Args, type Cut, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
 import type { Observation } from "../peer/h/verdicts"
 import type { Side } from "./model"
 
@@ -172,6 +172,35 @@ export function selectedPlan(suite: InitialSuite): Plan {
   if (isH2d(plan.case) || waiting) for (const step of ["mark", "clock", "count", "elapse"] as const) allowed.add(step)
   if (suite === "h-h2d-held" || waiting === "restored") allowed.add("conflict")
   if (suite === "h-end-restart-grace") for (const step of ["clock", "elapse"] as const) allowed.add(step)
+  if (suite === "h-h2c") {
+    for (const step of ["clock", "store-hold", "store-release"] as const) allowed.add(step)
+    // Two timed B boots, free then held, with the raised stage bound and nothing else; four exchange clocks.
+    const boots = plan.steps.flatMap((step) => step.step === "start" ? [step] : [])
+    const clocks = plan.steps.flatMap((step) => step.step === "clock" ? [step.as] : [])
+    if (boots.length !== 2 || boots.some((boot, index) => boot.home !== "b" || boot.as !== ["free", "held"][index] ||
+      boot.boot?.settings?.bootStageMs !== H2C_STAGE_MS || Object.keys(boot.boot).length !== 1 ||
+      Object.keys(boot.boot.settings).length !== 1) ||
+      clocks.join() !== "free.start,free.end,held.start,held.end")
+      throw new Error("Expected H2c's two timed B boots and four exchange clocks")
+  } else if (plan.steps.some((step) => step.step === "start" && step.as !== undefined))
+    throw new Error("Only H2c names a timed boot")
+  const check2 = suite === "h-check-2"
+  if (check2) {
+    for (const step of ["elapse", "count"] as const) allowed.add(step)
+    // One A boot holding N's home lease once; the two whole-boot storage counts, held then after; one 3 s window.
+    const boots = plan.steps.flatMap((step) => step.step === "start" ? [step] : [])
+    const rule = boots[0]?.boot?.cuts?.[0]
+    const counts = plan.steps.flatMap((step) => step.step === "count" ? [`${step.home}:${step.cut}:${step.as}:${step.since ?? ""}`] : [])
+    const holds = plan.steps.flatMap((step) => step.step === "reached" || step.step === "release" ? [`${step.step}:${step.home}:${step.cut}`] : [])
+    if (plan.setup.a?.state !== "enrolled-stopped" || boots.length !== 1 || boots[0]?.home !== "a" ||
+      boots[0].boot?.cuts?.length !== 1 || rule?.cut !== "n.lease.acquired" || rule.action !== "hold" || rule.fire !== "once" ||
+      Object.keys(boots[0].boot).length !== 1 ||
+      counts.join() !== "a:k.branch.after-storage:held.storage:,a:k.branch.after-storage:after.storage:" ||
+      holds.join() !== "reached:a:n.lease.acquired,release:a:n.lease.acquired" ||
+      plan.steps.filter((step) => step.step === "elapse").map((step) => step.ms).join() !== "3000")
+      throw new Error("Expected CHECK-2's one lease-held A boot, its two storage counts and one window")
+  } else if (plan.steps.some((step) => step.step === "start" && step.boot?.cuts?.some((rule) => rule.cut === "n.lease.acquired")))
+    throw new Error("Only CHECK-2 holds N's home lease")
   if (isR1m1(plan.case)) {
     for (const step of ["endpoint", "elapse", "notices"] as const) allowed.add(step)
     if (suite === "h-r1m1-restart") allowed.add("notice")
@@ -234,7 +263,7 @@ export function selectedPlan(suite: InitialSuite): Plan {
       if (step.home !== "a" || step.session !== "a.caller" || !(isR1m1(plan.case) ? r1 : item))
         throw new Error("No exact native notice proof for this plan operand")
     }
-    if (step.step === "count") {
+    if (step.step === "count" && !check2) {
       const planned = step.since && windowPlan(plan.case, step.since)
       if (!planned || step.home !== planned.side || !Object.hasOwn(planned.counts, step.as) || planned.counts[step.as] !== step.cut)
         throw new Error("Expected the exact named cut, mark and fixture side")
