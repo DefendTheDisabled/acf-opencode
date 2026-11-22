@@ -595,7 +595,7 @@ it.effect("two bounded lifecycle timeouts set failing, and only same-hook recove
   }),
 )
 
-it.effect("notice is stored once per inactive status, only with live records, and reused responses defer", () =>
+it.effect("notice is stored once per non-active status, only with live records, and reused responses defer", () =>
   Effect.gen(function* () {
     const f = yield* setup()
     yield* f.commit({
@@ -609,9 +609,8 @@ it.effect("notice is stored once per inactive status, only with live records, an
     const first = yield* ContextNotice.store(f.db, f.bus, f.owners, state, { reused: false })
     expect(first.status).toBe("stored")
     if (first.status === "stored") {
-      expect(first.row.type === "synthetic" && first.row.text).toContain("Earlier management stays in force")
-      // The advice no longer offers re-enabling, automatic compaction or /compact: only removing the plugin hands over.
-      expect(first.row.type === "synthetic" && first.row.text).toContain(
+      expect(first.row.type === "synthetic" && first.row.text).toStartWith("Context management is degraded")
+      expect(first.row.type === "synthetic" && first.row.text).not.toContain(
         "To use compaction instead, remove the context-management plugin from your configuration",
       )
       expect(first.row.type === "synthetic" && first.row.text).not.toContain("/compact")
