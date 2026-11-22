@@ -199,6 +199,8 @@ const EXPLANATION = ["EXPLANATION START", ...Array.from({ length: 18 }, (_, i) =
   "\n\n",
 )
 const TARGET = id("far", 400)
+/** The far project's directory, with the `apart` option. */
+const FAR = "/tmp/far-project"
 
 type Options = {
   tasks?: readonly AcfUserTasks.Task[]
@@ -211,11 +213,22 @@ type Options = {
   view?: unknown[]
   asks?: boolean | number
   own?: "permission" | "form"
+  /** The far session in its own project and directory, so going to it crosses a Location (audit S3). */
+  apart?: boolean
 }
 
 function server(options: Options = {}) {
-  const state = { requests: [] as string[], follows: [] as string[], prompts: [] as string[] }
-  const location = { directory, project: { id: "proj_test", directory: worktree, canonical: worktree } }
+  const state = {
+    requests: [] as string[],
+    follows: [] as string[],
+    prompts: [] as string[],
+    /** Each request's Location: the client names it in the location[directory] query parameter. */
+    directories: [] as { path: string; directory?: string }[],
+  }
+  const located = (where: string) =>
+    where === FAR
+      ? { directory: FAR, project: { id: "proj_far", directory: FAR, canonical: FAR } }
+      : { directory, project: { id: "proj_test", directory: worktree, canonical: worktree } }
   const info = (sessionID: string, title: string, projectID: string, extra: Record<string, unknown> = {}) =>
     ({
       id: sessionID,
@@ -231,7 +244,10 @@ function server(options: Options = {}) {
     }) as SessionInfo
   const sessions: Record<string, SessionInfo> = {
     ses_view: info("ses_view", "Home work", "proj_test"),
-    ses_far: info("ses_far", "Far work", "proj_far", options.revert ? { revert: { messageID: options.revert } } : {}),
+    ses_far: info("ses_far", "Far work", "proj_far", {
+      ...(options.apart ? { location: { directory: FAR } } : {}),
+      ...(options.revert ? { revert: { messageID: options.revert } } : {}),
+    }),
   }
   const older = [
     user("far", "Older question", 100),
@@ -269,6 +285,9 @@ function server(options: Options = {}) {
   }
   const handler = async (url: URL, request: Request) => {
     state.requests.push(`${request.method} ${url.pathname}${url.search}`)
+    const where = url.searchParams.get("location[directory]") ?? undefined
+    state.directories.push({ path: url.pathname, directory: where })
+    const location = located(where ?? directory)
     if (url.pathname === "/api/config")
       return json([{ type: "document", info: { interlink: { enabled: options.interlink ?? true } } }])
     if (url.pathname === "/api/experimental/interlink/user-tasks")
@@ -338,6 +357,7 @@ const olderPage = (request: string) =>
 for (const tabs of [false, true])
   test(`22: go to message (tabs ${tabs ? "on" : "off"}) follows first, pages older and lands on the explanation`, async () => {
     const fake = server({
+      apart: true,
       tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
     })
     await using app = await createAppFixture({
@@ -350,7 +370,16 @@ for (const tabs of [false, true])
     await app.ready
     await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
     await openList(app)
+    // Audit S3: the far session lives in another project and directory. Listing it reads no Location there.
+    const far = () => fake.state.directories.filter((request) => request.directory === FAR)
+    expect(far()).toEqual([])
+    expect(fake.state.directories.some((request) => request.path === "/api/experimental/interlink/user-tasks")).toBe(
+      true,
+    )
     app.mockInput.pressEnter()
+    // The destination first: the view reads the far session's own Location, and its history.
+    await app.waitFor(() => far().some((request) => request.path === "/api/config"))
+    await app.waitFor(() => fake.state.requests.some(olderPage))
     const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
       maxPasses: 300,
     })
