@@ -6,6 +6,7 @@ export type Side = "a" | "b"
 export type Tool = "interlink" | "session_status"
 export const fixtureModel = { providerID: "fixture", id: "scripted" } as const
 export const fixtureAgent = "fixture"
+export const nativeRestartText = "The server restarted while you were working. Continue from where you left off without repeating completed work."
 
 type ResolvedReply = { readonly text: string } | { readonly tool: Tool; readonly args: unknown }
 type Reply = ResolvedReply | { readonly tool: Tool; readonly resolve: () => Promise<unknown> }
@@ -29,6 +30,7 @@ export type Intent = {
     | { readonly role: "user"; readonly text: string }
     | { readonly role: "title"; readonly text: string; readonly peer?: FixtureInputCue["peer"] }
     | { readonly role: "tool"; readonly after: string }
+    | { readonly role: "native-restart"; readonly after: string }
     | { readonly role: "cancel-outcome"; readonly after: string; readonly task: string; readonly text: string }
     | CancelContinuation
     | AcceptedCancelNotice
@@ -101,6 +103,8 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
       case "user": return !title && text.includes(cue.text)
       case "fixture-input": return !title && matchesFixtureInput(exactToolText(tail?.content) ?? "", cue) && tail?.role === "user"
       case "tool": return matchedCall(tail)
+      case "native-restart": return tail?.role === "user" && exactToolText(tail.content) === nativeRestartText &&
+        matchedCall(messages.findLast((message) => message.role === "tool"))
       case "reconcile-return": return tail?.role === "user" && matchesReconcileReturn(exactToolText(tail.content) ?? "", cue.spans)
       case "notice": {
         if (!cue.paired) return matchesNotice(text, cue)

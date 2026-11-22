@@ -11,7 +11,7 @@ import { meets, verdicts, type Observation } from "../peer/h/verdicts"
 import {
   armTool, firstTurn, fixtureProjectID, idle, nativeNotice, nativeNoticeCandidates, nativeNoticeReceipt, nativePeerRecipient, nativeReplyBetween,
   nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool, startedInProject, stopFixtureTurn,
-  waitForFirstNoSend,
+  stoppedRestartReceipt, waitForFirstNoSend,
 } from "./assert"
 import { type ClockBeacon, controlled, countedCuts, type enrolledReference, holdRegistry, liveIncarnation, peerHelper,
   signedFixtureAddress, windowCuts } from "./control"
@@ -109,6 +109,7 @@ export class TrancheDriver {
   #resumedStart?: { reply: Response; title: string }
   #fixtureStop?: { boot: Booted; held: Response; requestedAt: number; answer: Promise<{ value: StopOutcome } | { error: unknown }> }
   #taskClose?: TaskCloseProof
+  #wakeRestart?: { readonly label: string; readonly session: string; readonly call: string; readonly reply: string }
   #serial = 0
 
   constructor(homes: Homes, model: Model, installed: Readonly<Record<Side, Installed>>, caseID: Plan["case"]) {
@@ -761,7 +762,15 @@ export class TrancheDriver {
         responder.unhold()
         return
       }
-      case "settle": return this.settle(side, prepared(step.session))
+      case "settle": {
+        await this.settle(side, prepared(step.session))
+        if (side === "a" && step.session === "a.y" && wakeBoot(this.caseID)) {
+          requireFact(this.#wakeRestart, "The killed source turn must have a separately armed native restart reply")
+          await seen(this.model, this.#wakeRestart.label)
+          await idle(home, this.#wakeRestart.session)
+        }
+        return
+      }
       case "call": {
         const args = resolvePlanArgs(step.args, this.observation, this.sessions)
         if (this.caseID === "K-FI-H2d control" && step.as === "back") {
@@ -860,8 +869,14 @@ export class TrancheDriver {
         if (this.caseID === s75 || wake)
           requireFact(retired.registration === "removed", "Planned crash did not leave its exact still-matching registration")
         if (unserved) {
+          const issued = await seen(this.model, unserved.label)
+          requireFact(unserved.recipient, "The killed source call has no exact local sender session")
           this.model.abandonCompletion(side, unserved.label)
           unserved.consumed = true
+          const label = this.#label()
+          const reply = "Fixture resume acknowledged"
+          this.model.enqueue(side, { label, cue: { role: "native-restart", after: unserved.label }, reply: { text: reply } })
+          this.#wakeRestart = { label, session: unserved.recipient, call: `FixtureCall${issued.call}`, reply }
         }
         if (stop) {
           const response = await stop.answer
@@ -1047,6 +1062,12 @@ export class TrancheDriver {
   async evidence(plan: Plan) {
     requireFact(!this.#failureFact, "A requested post-rerun failure count was not observed")
     requireFact(!this.#retirementNotices.length, "A commissioned native retirement reply was not witnessed")
+    if (wakeBoot(this.caseID)) {
+      const restarted = this.#wakeRestart
+      requireFact(restarted && !this.boots.has("a"), "Native restart witness is limited to the stopped original source")
+      const proof = await stoppedRestartReceipt(this.home("a"), restarted.session, restarted.call, restarted.reply)
+      await writeNew(path.join(this.homes.run.privateDir, "rk2c-native-restart.json"), proof)
+    }
     if (this.caseID === s75) {
       const notice = this.#taskClose
       requireFact(notice?.item && !this.#fixtureStop && this.snapshots.b?.outbox.some((row) => row.id === notice.item &&

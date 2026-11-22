@@ -4,7 +4,7 @@ import path from "node:path"
 import { rows as readKRows } from "../peer/h/read"
 import { type Home, request, until } from "./home"
 import { beneath, canonical, object } from "./manifest"
-import { type CancelText, fixtureAgent, fixtureModel, type Intent, type Side, type Tool, type scriptedModel } from "./model"
+import { type CancelText, fixtureAgent, fixtureModel, type Intent, nativeRestartText, type Side, type Tool, type scriptedModel } from "./model"
 
 type Model = ReturnType<typeof scriptedModel>
 type Call = {
@@ -218,6 +218,34 @@ export function stopFixtureTurn(home: Home, recipient: string) {
       return { result: "connection-lost", at: Date.now() } as const
     },
   )
+}
+
+/** In a stopped witness, tie the host restart marker to the same authored call, terminalized as interrupted. */
+export async function stoppedRestartReceipt(home: Home, session: string, call: string, reply: string) {
+  const native = await rows<{ id: string; seq: number; type: string; data: string }>(home,
+    `SELECT id, seq, type, data FROM session_message WHERE session_id = ? AND type IN ('synthetic','assistant') ORDER BY seq`, session)
+  const callRows = native.flatMap((row) => {
+    if (row.type !== "assistant") return []
+    const message = object(JSON.parse(row.data))
+    return Array.isArray(message.content) ? message.content.map(object).flatMap((part) =>
+      part.type === "tool" && part.id === call ? [{ part, row }] : []) : []
+  })
+  requireFact(callRows.length === 1 && callRows[0]!.part.name === "interlink", "Expected only the original native Interlink call")
+  const { part, row } = callRows[0]!
+  const state = object(part.state)
+  const error = object(state.error)
+  requireFact(state.status === "error" && error.type === "aborted" && error.message === "Tool execution interrupted: interlink",
+    "Native recovery must retain the selected call as interrupted, not successful")
+  const markers = native.filter((candidate) => {
+    if (candidate.type !== "synthetic" || candidate.seq <= row.seq) return false
+    const data = object(JSON.parse(candidate.data))
+    return data.text === nativeRestartText && object(data.metadata).notice === "restart"
+  })
+  requireFact(markers.length === 1, "Expected one actual native restart marker after the original call")
+  const marker = markers[0]!
+  const answer = native.find((candidate) => candidate.type === "assistant" && candidate.seq > marker.seq)
+  requireFact(successfulReply(answer, reply), "Expected a native text-only reply after restart without another call")
+  return { session, call, toolMessage: row.id, marker: marker.id, markerSeq: marker.seq, answer: answer!.id }
 }
 
 /** A native 404 must name the exact intended session; an auth, routing, transport or parse error is not absence. */

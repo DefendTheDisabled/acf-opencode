@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { acceptedCancelReply, cancelFollowup, type Intent, isReconcileNotice, matchesNotice, matchIntent, modelConfig, resolveReply, streamResponse } from "./model"
+import { acceptedCancelReply, cancelFollowup, type Intent, isReconcileNotice, matchesNotice, matchIntent, modelConfig, nativeRestartText, resolveReply, streamResponse } from "./model"
 
 const body = {
   model: "scripted",
@@ -94,6 +94,17 @@ test("a local recovery input cannot impersonate the attested close report or car
   expect(matchIntent(request(wakeInput), wake).remoteField).toBe(true)
   expect(() => matchIntent(request(wakeInput.replace("]", ` · sent ${at} (FixtureB's clock)]`)), wake)).toThrow("Latest native input")
   expect(() => matchIntent(request(wakeInput.replace(local, peer)), wake)).toThrow("Latest native input")
+})
+
+test("the exact native restart cue must be the new tail and name the earlier issued tool call", () => {
+  const step: Intent = { label: "FixtureRestart", cue: { role: "native-restart", after: "FixtureOriginal" }, reply: { text: "Fixture resume acknowledged" } }
+  const tool = { role: "tool", tool_call_id: "FixtureCall7", content: "Tool execution interrupted: interlink" }
+  const restart = { role: "user", content: nativeRestartText }
+  expect(matchIntent({ ...body, messages: [tool, restart] }, step, 7).remoteField).toBe(true)
+  for (const messages of [[tool, restart, { role: "user", content: "Fixture later" }],
+    [{ ...tool, tool_call_id: "FixtureCall8" }, restart], [tool, { ...restart, content: `${nativeRestartText}\nextra` }],
+    [tool, { role: "tool", content: nativeRestartText }]])
+    expect(() => matchIntent({ ...body, messages }, step, 7)).toThrow("Latest native input")
 })
 
 test("a recovered peer start's title requires its full native header, not the same trailing text", () => {
