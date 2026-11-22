@@ -483,35 +483,60 @@ routes.live(
     }),
 )
 
-routes.live("K-FI-R1M1: told once, nothing re-sent; its controls mark no round; a second notice or round fails", () =>
-  Effect.gen(function* () {
-    const made = yield* home
-    yield* scope(made.base)
-    yield* outItem(made, { id: T, kind: "task", task_state: "returned", reconciled_at: NOW })
-    const atA = yield* rowsNow(made)
-    yield* setOut(made, T, { task_state: "open", reconciled_at: null })
-    const open = yield* rowsNow(made)
-    yield* setScope(made, { reconcile_due: NOW })
-    const due = yield* rowsNow(made)
-    yield* reset(made)
-    yield* outItem(made, { id: U, kind: "return", task: T, peer_service: A, delivery: "expired", attempts: 0 })
-    const atB = yield* rowsNow(made)
-    const told = InterlinkText.peer.reconcile.returnNotDelivered(T, "laptop:daily", NOW)
-    const run = observe({
-      status: { told },
-      rows: { a: atA, b: atB },
-      metadata: { t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" }, back: { id: U } },
-      facts: { "b.off": true, "told.count": 1, "b.service": PEER },
-    })
-    expectPass("K-FI-R1M1 restart", run)
-    expectFail("K-FI-R1M1 restart", withFacts(run, { "told.count": 2 }), "told exactly once")
-    expectFail("K-FI-R1M1 restart", withRows(run, { a: open }), "by one reconcile")
-    const none = observe({ rows: { a: open }, metadata: run.metadata, facts: { rounds: 0, "b.service": PEER } })
-    expectPass("K-FI-R1M1 no candidate", none)
-    expectPass("K-FI-R1M1 no change", none)
-    expectFail("K-FI-R1M1 no change", withRows(none, { a: due }), "no round due")
-    expectFail("K-FI-R1M1 no candidate", withFacts(none, { rounds: 1 }), "no reconcile notice")
-  }),
+routes.live(
+  "K-FI-R1M1: a new contact told once, nothing re-sent; controls mark no round; an unchanged contact fails",
+  () =>
+    Effect.gen(function* () {
+      const [first, second] = ["https://127.0.0.1:41001/peer/v1", "https://127.0.0.1:41002/peer/v1"]
+      const moved = { "b.endpoint.before": first, "b.endpoint.after": second }
+      const kept = { "b.endpoint.before": first, "b.endpoint.after": first }
+      const made = yield* home
+      yield* scope(made.base)
+      yield* outItem(made, { id: T, kind: "task", task_state: "returned", reconciled_at: NOW })
+      const atA = yield* rowsNow(made)
+      yield* setOut(made, T, { task_state: "open", reconciled_at: null })
+      const open = yield* rowsNow(made)
+      yield* setScope(made, { reconcile_due: NOW })
+      const due = yield* rowsNow(made)
+      yield* reset(made)
+      yield* outItem(made, { id: U, kind: "return", task: T, peer_service: A, delivery: "expired", attempts: 0 })
+      const atB = yield* rowsNow(made)
+      const told = InterlinkText.peer.reconcile.returnNotDelivered(T, "laptop:daily", NOW)
+      const run = observe({
+        status: { told },
+        rows: { a: atA, b: atB },
+        metadata: { t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" }, back: { id: U } },
+        facts: { "b.off": true, "told.count": 1, "b.service": PEER, ...moved },
+      })
+      expectPass("K-FI-R1M1 restart", run)
+      expectFail("K-FI-R1M1 restart", withFacts(run, { "told.count": 2 }), "told exactly once")
+      expectFail("K-FI-R1M1 restart", withRows(run, { a: open }), "by one reconcile")
+      // The contact did not change (a chance port reuse, or no restart): the positive does not credit it.
+      expectFail("K-FI-R1M1 restart", withFacts(run, kept), "took a new endpoint")
+      expectFail("K-FI-R1M1 restart", withFacts(run, { "b.endpoint.after": null }), "witnessed before and after")
+      const base = { rows: { a: open }, metadata: run.metadata }
+      const changed = observe({ ...base, facts: { rounds: 0, "b.service": PEER, ...moved } })
+      const unchanged = observe({ ...base, facts: { rounds: 0, "b.service": PEER, ...kept } })
+      expectPass("K-FI-R1M1 no candidate", changed)
+      expectPass("K-FI-R1M1 no change", unchanged)
+      expectFail("K-FI-R1M1 no change", withRows(unchanged, { a: due }), "no round due")
+      expectFail("K-FI-R1M1 no candidate", withFacts(changed, { rounds: 1 }), "no reconcile notice")
+      // Each control's own contact precondition: no candidate needs the change, no change needs none.
+      expectFail("K-FI-R1M1 no candidate", unchanged, "took a new endpoint")
+      expectFail("K-FI-R1M1 no change", changed, "kept its contact")
+      // The witnesses bracket B's restart in the two restart plans, and B is never restarted in the no-change plan.
+      for (const name of ["K-FI-R1M1 restart", "K-FI-R1M1 no candidate", "K-FI-R1M1 no change"] as const) {
+        const steps = plans[name].steps
+        const at = (find: (step: Step) => boolean) => steps.findIndex(find)
+        const before = at((step) => step.step === "endpoint" && step.as === "b.endpoint.before")
+        const after = at((step) => step.step === "endpoint" && step.as === "b.endpoint.after")
+        const restart = at((step) => step.step === "start" && step.home === "b")
+        expect(before).toBeGreaterThanOrEqual(0)
+        expect(after).toBeGreaterThan(before)
+        if (name === "K-FI-R1M1 no change") expect(restart).toBe(-1)
+        else expect(before < restart && restart < after).toBe(true)
+      }
+    }),
 )
 
 routes.live("K-FI-END-RESTART-GRACE over K's real end at A: U ended unclaimed, T closed; a grace attempt fails", () =>

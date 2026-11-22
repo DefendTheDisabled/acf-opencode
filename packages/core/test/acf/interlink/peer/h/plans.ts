@@ -129,6 +129,12 @@ export type Step =
   /** The harness's own clock now, in epoch milliseconds: `facts[as]`. */
   | { readonly step: "clock"; readonly as: string }
   /**
+   * The running home's own peer endpoint for its current boot, as its child witnessed the issued listener at
+   * `n.listener.after-open`: `facts[as]` is `https://127.0.0.1:<port>/peer/v1`, the URL N composes and publishes
+   * (`network/transport.ts:741-758`; N binds loopback port 0, so every boot takes a new port).
+   */
+  | { readonly step: "endpoint"; readonly home: Home; readonly as: string }
+  /**
    * N1 (CP-ocp-115, the F5 assessment): close the running home's own issued N listener after N opened it, witnessed
    * (`facts[<as>]` true once the loss is observed). N's dispatch goes off; native keeps answering.
    */
@@ -1019,7 +1025,11 @@ const rk2cShutdown: Plan = {
     "The stop with K's branch held interrupts both halves; the harness records `a.stop` as `graceful` when the process exits within its graceful bound, `forced` otherwise.",
 }
 
-/** R1M1's restart side: B's new incarnation on the same endpoint, sampled by A's minute check, marks one round. */
+/**
+ * R1M1's restart side: B's restart gives it a new contact, which A's minute check samples and marks one round for.
+ * N binds port 0 (`network/transport.ts:741-758`), so a live restart changes B's endpoint and incarnation together;
+ * the same-endpoint, new-incarnation isolation stays at the D level (`peer/contact.test.ts`), a named 1a limit.
+ */
 const R1M1_A = { state: "linked", boot: { settings: { peer: { openCheckMs: 5_000 } } } } as const
 const R1M1_B = {
   state: "linked",
@@ -1063,16 +1073,18 @@ const r1m1: Plan = {
   setup: { a: R1M1_A, b: R1M1_B },
   steps: [
     ...heldTask("R1M1"),
+    { step: "endpoint", home: "b", as: "b.endpoint.before" },
     { step: "n-off", home: "b", as: "b.off" },
     own("b", "b.h", { links: "links-off" }),
     send("b", "b.h", { kind: "return", task: item("t"), prompt: "Fixture R1M1 back" }, "back"),
     { step: "elapse", ms: 25_000, why: "B's return, written owed while its links are off, expires at B (20 s)" },
     { step: "stop", home: "b" },
     { step: "start", home: "b" },
+    { step: "endpoint", home: "b", as: "b.endpoint.after" },
     ...told,
   ],
   notes:
-    "A runs and stays linked throughout, so its own resume never marks a round: only B's new incarnation, seen by A's minute sample (`worker.ts:173-176`), does. B's expiry notice to its holder is the harness's to answer.",
+    "A runs and stays linked throughout, so its own resume never marks a round: only B's new contact, seen by A's minute sample (`worker.ts:173-176`, compared by `contactChanged`), does. The credit is the ordinary new contact, a new endpoint with a new incarnation, both endpoints witnessed; A's sampled contact has no read surface in 1a, so its one round is the evidence that A saw the change. B's expiry notice to its holder is the harness's to answer.",
 }
 
 const r1m1NoCandidate: Plan = {
@@ -1084,14 +1096,17 @@ const r1m1NoCandidate: Plan = {
     { step: "reply", home: "b", to: "Fixture R1M1 note", with: { text: "Fixture R1M1 note read" } },
     send("a", "a.caller", message("b", "b.r", "Fixture R1M1 note"), "note"),
     { step: "settle", home: "b", session: "b.r" },
+    { step: "endpoint", home: "b", as: "b.endpoint.before" },
     { step: "stop", home: "b" },
     { step: "start", home: "b" },
-    { step: "elapse", ms: 20_000, why: "four check periods after B's new incarnation" },
+    { step: "endpoint", home: "b", as: "b.endpoint.after" },
+    { step: "elapse", ms: 20_000, why: "four check periods after B's new contact" },
     { step: "notices", home: "a", session: "a.caller", contains: "Reconciled with", as: "rounds" },
     { step: "stop", home: "a" },
     { step: "read", home: "a", as: "a" },
   ],
-  notes: "A holds no open task: no candidate, so B's new incarnation marks no round and nothing is queried.",
+  notes:
+    "A holds no open task: no candidate, so B's new contact (both endpoints witnessed) marks no round and nothing is queried.",
 }
 
 const r1m1NoChange: Plan = {
@@ -1099,11 +1114,14 @@ const r1m1NoChange: Plan = {
   setup: { a: R1M1_A, b: R1M1_B },
   steps: [
     ...heldTask("R1M1"),
+    { step: "endpoint", home: "b", as: "b.endpoint.before" },
     { step: "elapse", ms: 20_000, why: "four check periods with B unchanged" },
+    { step: "endpoint", home: "b", as: "b.endpoint.after" },
     { step: "notices", home: "a", session: "a.caller", contains: "Reconciled with", as: "rounds" },
     { step: "stop", home: "a" },
     { step: "read", home: "a", as: "a" },
   ],
+  notes: "B is never restarted: one boot, one endpoint, witnessed at the start and the end of the four periods.",
 }
 
 /** END-RESTART-GRACE, the known side: A's own N recorded the end; A restarts inside the grace. */
