@@ -1,0 +1,88 @@
+# Configuring ACF
+
+The README's _Configure_ section gets you started with ACF's configuration template. These notes cover the rest.
+[ACF-CHANGES.md](../../ACF-CHANGES.md) describes the features these settings belong to.
+
+## Where the configuration goes
+
+Start from [acf/config/opencode.example.jsonc](../../acf/config/opencode.example.jsonc). Copy it, fill in the values in
+angle brackets, and save it as `opencode.jsonc` in OpenCode's config folder: `acf-update status` prints it, or, after
+the manual first run, `acf debug paths` does. With the manual route you can instead set `OPENCODE_CONFIG` to its path in
+the shell that starts the background service; the launcher clears that variable and uses its own folder. Save it while
+ACF's service is stopped (`acf-update stop`, or `acf service stop` on the manual route), so the service reads it when it
+starts. One provider and one model profile per agent are enough to begin. The agents' prompts come from the ACF hub: put
+its prompts folder next to your copy of the template, or delete the template's `system` lines to use OpenCode's default
+prompt. OpenCode logs a warning if a referenced prompt file is missing or unreadable; an agent whose `system` resolves
+to empty uses OpenCode's default system prompt. The template's `<OpenCode temp folder>` is the path `acf debug paths`
+prints as tmp.
+
+## Skills bundled with the fork
+
+The fork ships the `/sub-instance-interlink` skill with its command-line client, in `acf/skills`. Agents use it to reach
+a session by its ID, on their own service or on another one, and to set up and retire isolated test homes for trying a
+changed build; it works without native Interlink and grants no Interlink permission. A home run through the
+[launcher](launcher.md) needs no registration: each time it starts ACF, the launcher adds the current build's
+`acf/skills` through `OPENCODE_CONFIG_CONTENT` rather than a file; the skills your own configuration lists still load
+beside them, and for a skill of the same name the bundled copy is normally the one used. Without the launcher, the
+first-run guide's registration step lists `acf/skills` in a new home's `skills`; for an existing home, add the
+checkout's absolute `acf/skills` path to `skills` yourself.
+
+## Settings that moved out of `experimental`
+
+Six settings moved from `experimental.*` to the top level: `interlink`, `permission_timeout`, `continue_loop_on_deny`,
+`work_dir`, `content_filter_fallback` and `cache_hold`. Their old names still work and log a deprecation warning; within
+one file, a valid top-level value replaces its old name. `experimental.acf_role_profiles` is ignored with a warning.
+
+## Where OpenCode looks for configuration
+
+By default OpenCode looks for configuration in the project's folder and in every folder above it, up to the root of the
+drive the project is on: `opencode.json` and `opencode.jsonc` files, and `.opencode` folders, which can hold plugins.
+`.claude` and `.agents` folders on that path can supply skills. This is upstream behaviour. If other accounts can create
+folders or files along that path, check it, including the drive root, for unexpected files or folders of these names
+before opening the project.
+
+## MCP boot wait
+
+_On by default for sessions with recorded model usage._ When a project starts after a service restart or is reopened
+after idle eviction, its MCP servers connect in the background. If a model request goes out before they are ready, the
+missing tools can invalidate the session's cached prompt prefix and Claude's [preserved
+thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks). A new chat has no
+earlier reply to protect, so its first request keeps upstream's two-second grace. The longer wait uses recorded token
+usage from earlier requests, including title generation and compaction, not a count of saved replies. Sessions without
+recorded usage, including a fork that has not yet recorded its own usage, keep the two-second grace.
+
+For a qualifying session, a request can wait up to 15 seconds from the start of the project's first connection attempts,
+not 15 seconds per server or per request. It proceeds once those servers connect or fail. Disabled servers do not hold
+it up, and a later reconnect still gets two seconds. If time runs out, the request goes ahead with tools that are ready.
+Set top-level `mcp_boot_wait_ms` to change the cap; `0` through `2000` turn off the extension without shortening the
+two-second grace. Use a nonnegative whole number. The setting is read when the project starts, and does not change any
+server's connection timeout.
+
+## Delegation cache keep-alive
+
+_Off unless you turn it on with `cache_hold.enabled`; `agents.<name>.cache_hold` turns it on or off for one agent._ At
+[Claude API prices](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing), a cache read costs a
+tenth of the base input price or less, depending on the model, and a one-hour cache write costs twice the base input
+price. The Claude API defaults to a five-minute TTL and supports a one-hour TTL. Subagent work can outlast the
+five-minute default TTL; in ACF's own use it has stayed outstanding for more than an hour. When the waiting agent
+resumes after the cache expires, a long prompt prefix, in ACF's use often hundreds of thousands of tokens, may have to
+be written into the cache again. With this feature on, while an agent waits on a subagent, OpenCode sends a _hold_
+before the cache expires: the agent's last eligible request again, with a short ping added, every 50 minutes by default
+and up to three times per wait, so the provider can read the prefix from the cache and keep it. Holds require OpenCode's
+native HTTP transport (not WebSocket), a supported request format, and explicit cache breakpoints whose TTLs exceed the
+hold interval. Five-minute breakpoints do not qualify at the default 50-minute interval. Set
+`providers.<id>.settings.cache.ttl` to `"1h"` to request a one-hour TTL on supported breakpoints. At the default INFO
+level, look for `prompt-cache-hold` in the service log (`acf debug paths log` prints its directory). `event=armed`
+confirms OpenCode captured a native HTTP request for a possible hold; its absence does not identify the transport.
+`event=read` records a full cache read, `event=miss` means a full read was not verified, and `event=declined` means the
+hold was not sent. OpenCode skips requests with server-side tools or other recognized options that can start additional
+work at the provider. It checks the hold response for cache usage and discards the reply content. The formats held are
+Anthropic Messages (Anthropic's API and Claude on Vertex), Amazon Bedrock Converse and OpenRouter Chat. The `anthropic`
+provider on Anthropic Messages needs no separate provider opt-in; other provider IDs, including Anthropic-compatible
+gateways, must each be enabled with `cache_hold.providers.<id>.enabled`. OpenAI requests are not held; support for
+caches without explicit breakpoints is planned. A hold goes only to the destination of the request it repeats, with its
+authentication applied afresh. Each hold is a real request, billed or counted against usage limits like other requests.
+Even on a full cache hit, usage includes the cached prefix read, any uncached input (including the ping), and the
+generated output. A hold is an attempt, not a guaranteed cache hit: it can spare a cache write when the agent resumes
+after the cache would otherwise have expired, and it costs extra when it does not. The net effect on cost is not yet
+quantitatively measured.
