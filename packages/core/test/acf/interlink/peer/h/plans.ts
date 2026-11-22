@@ -245,12 +245,21 @@ const held: Plan = {
   ],
 }
 
+/**
+ * NH1 (d), failing: A's first K-aware boot with K's branch failing at `k.branch.after-prepass` on every attempt. Not
+ * `k.branch.after-storage`: K is already `stored` there, so peer resume's one rerun starts past it and links.
+ */
 const failed: Plan = {
   case: "K-FI-NH1 (d) failed",
   setup: { a: { state: "enrolled-stopped" }, b: linked },
   steps: [
     { step: "session", home: "b", as: "b.holder" },
-    { step: "start", home: "a", boot: { cuts: [{ cut: "k.branch.after-storage", action: "fail", fire: "every" }] } },
+    { step: "start", home: "a", boot: { cuts: [{ cut: "k.branch.after-prepass", action: "fail", fire: "every" }] } },
+    {
+      step: "fact",
+      name: "a.prepass.failed",
+      what: "how many times A's child carried out the fail action at k.branch.after-prepass, counted once peer resume's rerun has run: 2",
+    },
     { step: "session", home: "a", as: "a.caller" },
     { step: "session", home: "a", as: "a.local" },
     status("a", "a.caller", { links: "failed" }, "failed.own"),
@@ -261,7 +270,8 @@ const failed: Plan = {
     { step: "stop", home: "a" },
     { step: "read", home: "a", as: "a" },
   ],
-  notes: "K reruns the failed step once before the status line (K-FI-NH1 (d)); `every` fails both attempts.",
+  notes:
+    "K reruns the failed step once before the status line (K-FI-NH1 (d)); `every` at the prepass's cut fails both attempts, the branch's and the rerun's (`plan-cuts.test.ts`).",
 }
 
 /** NH12 (c) and its control share their first part: B's task held at A, then A restarted with its listener off. */

@@ -359,12 +359,19 @@ routes.live(
         },
         rows: { a: empty },
         metadata: { local: metadata.local("msg_000000000000FixtureHLoc001") },
+        facts: { "a.prepass.failed": 2 },
       })
       expectPass("K-FI-NH1 (d) failed", failed)
       expectFail(
         "K-FI-NH1 (d) failed",
         observe({ ...failed, metadata: { local: metadata.launch("msg_000000000000FixtureHLoc001") } }),
         "a local task still runs natively",
+      )
+      // Recovered after one failure, as the plan's cut at `k.branch.after-storage` gave: not this case.
+      expectFail(
+        "K-FI-NH1 (d) failed",
+        observe({ ...failed, facts: { "a.prepass.failed": 1 } }),
+        "both attempts failed",
       )
     }),
 )

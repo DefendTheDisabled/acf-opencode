@@ -388,6 +388,7 @@ export const nh1Held = verdict("K-FI-NH1 (d) held", (judge) => {
 
 /** K-FI-NH1 (d), failing: the branch fails at every attempt; the status says so and native sends still work. */
 export const nh1Failed = verdict("K-FI-NH1 (d) failed", (judge) => {
+  judge.that(judge.fact("a.prepass.failed") === 2, "both attempts failed: the branch's and peer resume's one rerun")
   judge.that(links(judge.status("failed.own"))?.type === "failed", "the links line reads did not start")
   judge.that(refusal(judge.status("failed.send")) === "failed", "a remote send is refused: did not start")
   const local = judge.metadata("local")
