@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import type { ClockStamp, ControlPlan, CutEvent, CutInstruction, LagWindow } from "../../../../../cli/script/interlink-homes-controls"
 import type { AddressPlan, AddressReceipt } from "../../../../../server/test/fixture/interlink-homes-address"
+import type { ProfileEndReceipt } from "../../../../../server/test/fixture/interlink-homes-profile-end"
 import { readBirth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
 import { isServiceID } from "../../../../src/acf/interlink/network/format"
 import { cliArgv, helperArgs, Homes, type Home, type Launch, type Owned, until } from "./home"
@@ -95,6 +96,8 @@ export function controlled(homes: Homes, plan: ControlPlan) {
           subprocess.send({ type: "received-registry-result" })
         if (event.type === "fixture-address-result" && plan.type === "fixture-address")
           subprocess.send({ type: "received-fixture-address" })
+        if (event.type === "profile-end-result" && plan.type === "profile-end")
+          subprocess.send({ type: "received-profile-end" })
       }
     },
     async begin(child) {
@@ -225,6 +228,13 @@ export function controlled(homes: Homes, plan: ControlPlan) {
       if (receipt.step !== plan.action.step) throw new Error("Fixture address receipt names a different operation")
       return { ...receipt as AddressReceipt, pid: created.birth.pid, born: created.birth.born }
     },
+    async profileEndResult() {
+      if (plan.type !== "profile-end") throw new Error("Not a commissioned profile-end child")
+      const event = await wait(() => events.find((entry) => entry.type === "profile-end-result"), "profile-end receipt")
+      if (!created?.birth || (plan.fixtureAncestry && !events.some((entry) => entry.type === "fixture-ancestry")))
+        throw new Error("Profile-end receipt lacks its witnessed child or ancestry lane")
+      return { ...object(event.result) as ProfileEndReceipt, pid: created.birth.pid, born: created.birth.born }
+    },
   }
 }
 
@@ -283,6 +293,10 @@ export async function probeRegistry(homes: Homes, anchor: Owned, fixtureAncestry
 export async function holdRegistry(homes: Homes, anchor: Owned, fixtureAncestry: boolean, maxHoldMs: number) {
   const launch = controlled(homes, { type: "registry-guard", mode: "hold", fixtureAncestry, maxHoldMs })
   const child = await homes.auxiliary(anchor, launch)
+  return guardHold(homes, launch, child)
+}
+
+async function guardHold(homes: Homes, launch: ReturnType<typeof controlled>, child: Owned) {
   const heldAt = receiptTime((await launch.registry("registry-held")).at)
   const identity = await liveIncarnation(homes, child)
   let released: Promise<{ heldAt: number; releasedAt: number; pid: number; born: string }> | undefined
@@ -369,6 +383,34 @@ export async function signedFixtureAddress(homes: Homes, stopped: Owned,
   const result = await homes.helper(stopped.home, fixture)
   if (result.code !== 0) throw new Error("The real signed-address fixture did not exit cleanly; inspect only this child's private log")
   return fixture.addressResult()
+}
+
+/**
+ * Co-owner check 1's `later-profile-end` on the exact cleanly stopped publisher, with every fixture home stopped
+ * (the caller proves the others). N's own issuer and guarded writer; see `interlink-homes-profile-end.ts`.
+ */
+export async function laterProfileEnd(homes: Homes, stopped: Owned, installed: Awaited<ReturnType<typeof enrolledReference>>) {
+  if (stopped.home !== installed.home || stopped.home.name !== "FixtureA") throw new Error("Not the commissioned stopped A")
+  const { service, grant, binding, profile } = installed
+  await homes.proveStoppedBoot(stopped)
+  const fixture = controlled(homes, {
+    type: "profile-end", fixtureAncestry: process.platform === "win32",
+    action: { publisher: "FixtureA", service, grant, binding, profile },
+  })
+  const result = await homes.helper(stopped.home, fixture)
+  if (result.code !== 0) throw new Error("The real profile-end fixture did not exit cleanly; inspect only this child's private log")
+  return fixture.profileEndResult()
+}
+
+/**
+ * Check 1's control: the registry guard held while every home is stopped, so B's next attach meets it. The holder is
+ * spawned on the exact stopped anchor home (`Homes.stoppedAuxiliary`), never a service. Same release contract as
+ * `holdRegistry`.
+ */
+export async function holdRegistryStopped(homes: Homes, anchor: Home, fixtureAncestry: boolean, maxHoldMs: number) {
+  const launch = controlled(homes, { type: "registry-guard", mode: "hold", fixtureAncestry, maxHoldMs })
+  const child = await homes.stoppedAuxiliary(anchor, launch)
+  return guardHold(homes, launch, child)
 }
 
 // N stores these owned PKCS#8 keys in the private vault. Scan only those generated for this run, never another vault.

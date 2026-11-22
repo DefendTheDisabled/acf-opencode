@@ -108,9 +108,13 @@ export function isH2b(name: Plan["case"]) {
   return name === "K-FI-H2b open" || name === "K-FI-H2b closed"
 }
 
+export function isCheck1(name: Plan["case"]) {
+  return name === "K-H-CHECK-1" || name === "K-H-CHECK-1 control"
+}
+
 export function receiverCrashCut(name: Plan["case"]) {
   if (name === "K-FI-S72 fenced") return "k.end.after-fence"
-  if (name === "K-FI-S72" || name === "K-FI-S72 control" || isH2b(name)) return "k.tx.before-commit"
+  if (name === "K-FI-S72" || name === "K-FI-S72 control" || isH2b(name) || isCheck1(name)) return "k.tx.before-commit"
 }
 
 export function wakeBoot(name: Plan["case"]): (Cut & { readonly hits: number }) | undefined {
@@ -184,6 +188,21 @@ export function selectedPlan(suite: InitialSuite): Plan {
       throw new Error("Expected H2c's two timed B boots and four exchange clocks")
   } else if (plan.steps.some((step) => step.step === "start" && step.as !== undefined))
     throw new Error("Only H2c names a timed boot")
+  if (isCheck1(plan.case)) {
+    allowed.add("n-fixture")
+    const control = suite === "h-check-1-control"
+    if (control) for (const step of ["store-hold", "store-release", "elapse"] as const) allowed.add(step)
+    // The reserved start, A stopped, the one stopped profile end; then B's one boot (the control's under the guard).
+    const order = plan.steps.flatMap((step) => ["killed", "stop", "n-fixture", "store-hold", "start", "store-release", "elapse", "read"]
+      .includes(step.step) ? [`${step.step}:${"home" in step ? step.home : "of" in step ? step.of : ""}`] : [])
+    const fixture = plan.steps.filter((step) => step.step === "n-fixture")
+    if (fixture.length !== 1 || fixture[0]?.name !== "later-profile-end" || fixture[0].of !== "a" ||
+      order.join() !== (control
+        ? "killed:b,stop:a,n-fixture:a,store-hold:,start:b,store-release:,elapse:,stop:b,read:b"
+        : "killed:b,stop:a,n-fixture:a,start:b,stop:b,read:b") ||
+      plan.steps.some((step) => step.step === "start" && step.boot !== undefined))
+      throw new Error("Expected check 1's exact stopped profile end and B's one later boot")
+  }
   const check2 = suite === "h-check-2"
   if (check2) {
     for (const step of ["elapse", "count"] as const) allowed.add(step)

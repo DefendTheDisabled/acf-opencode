@@ -14,14 +14,14 @@ import {
   nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool, startedInProject, stopFixtureTurn,
   stoppedRestartReceipt, waitForFirstNoSend,
 } from "./assert"
-import { type ClockBeacon, controlled, countedCuts, type enrolledReference, holdRegistry, liveIncarnation, peerHelper,
-  signedFixtureAddress, windowCuts } from "./control"
+import { type ClockBeacon, controlled, countedCuts, type enrolledReference, holdRegistry, holdRegistryStopped, laterProfileEnd,
+  liveIncarnation, peerHelper, signedFixtureAddress, windowCuts } from "./control"
 import { ForcedFixtureStop, type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
 import { acceptedCancelReply, cancelOutcomeItem, type CancelText, isReconcileNotice, matchesFixtureInput, matchesNotice, matchesReconcileReturn,
   type Intent, type Side, type Tool, type scriptedModel } from "./model"
 import { CaseInconclusive } from "./report"
-import { failureFact, foundSession, isH2b, isH2d, isR1m1, listenerLossSide, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
+import { failureFact, foundSession, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
   s74LocalProbes, s74PeerProbes, selectedSide, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
@@ -951,6 +951,14 @@ export class TrancheDriver {
     }
     if (step.step === "store-hold") {
       requireFact(!this.#guards.size && !Object.hasOwn(this.facts, `${step.as}.held.at`), "Registry guard already held or recorded")
+      // Check 1's control takes the guard with every home stopped, so B's next attach meets it (`holdRegistryStopped`).
+      if (this.caseID === "K-H-CHECK-1 control" && !this.boots.size) {
+        requireFact(Object.hasOwn(this.facts, "profile-end.at"), "The control's guard follows the stopped profile end")
+        const guard = await holdRegistryStopped(this.homes, this.home("a"), process.platform === "win32", 60_000)
+        this.facts[`${step.as}.held.at`] = guard.heldAt
+        this.#guards.set(step.as, guard)
+        return
+      }
       const anchor = this.boots.get("a") ?? this.boots.get("b")
       requireFact(anchor, "Guard hold needs an exact already-started fixture home")
       if (isH2b(this.caseID)) requireFact(!this.boots.has("a") && this.#held.get("b")?.name === "k.branch.after-storage",
@@ -1241,6 +1249,18 @@ export class TrancheDriver {
         const endpoint = `https://127.0.0.1:${port}/peer/v1`
         await writeNew(path.join(this.homes.run.privateDir, `${step.as}.json`), { endpoint, open, aBirth, bBirth })
         this.facts[step.as] = endpoint
+        return
+      }
+      case "n-fixture": {
+        // Co-owner check 1: with every home stopped, N's own issuer and guarded writer publish A's later profile end.
+        const a = this.#stopped.get("a")
+        requireFact(isCheck1(this.caseID) && side === "a" && step.name === "later-profile-end" && a && !this.boots.size &&
+          this.#crashDatabase.has("b") && !Object.hasOwn(this.facts, "profile-end.at"), "Expected check 1's one stopped profile end")
+        // `offlineDatabase` proves each home stopped and its roots intact; it opens no database.
+        for (const other of ["a", "b"] as const) await this.homes.offlineDatabase(this.home(other))
+        const receipt = await laterProfileEnd(this.homes, a, this.installed.a)
+        await writeNew(path.join(this.homes.run.privateDir, "n-fixture-later-profile-end.json"), receipt)
+        this.facts["profile-end.at"] = receipt.at
         return
       }
       case "n-off": {

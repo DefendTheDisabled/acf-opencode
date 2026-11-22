@@ -441,6 +441,21 @@ export class Homes {
     return child
   }
 
+  /**
+   * Check 1's control alone: the registry guard holder with every fixture home stopped. It runs on the exact stopped
+   * anchor home's roots (the shared fixture vault is beside it) and is joined like any auxiliary; it starts no service.
+   */
+  async stoppedAuxiliary(anchor: Home, launch: Launch) {
+    const entry = path.join(this.run.build, "packages", "cli", "script", "interlink-homes-child.ts")
+    if (!this.#homes.has(anchor) || launch.entry !== entry || !launch.begin || !launch.ipc)
+      throw new Error("Stopped auxiliary requires a home created here and the test entry")
+    for (const home of this.#homes) await this.assertStopped(home)
+    if (this.#children.some((child) => alive(child))) throw new Error("Stopped auxiliary requires no live fixture child")
+    const child = await this.#spawn(anchor, launch)
+    this.#auxiliary.add(child)
+    return child
+  }
+
   async joinAuxiliary(child: Owned) {
     if (!this.#auxiliary.has(child)) throw new Error("Not an auxiliary fixture child")
     if ((await deadline(child.process.exited, 8_000)) !== 0 || child.process.signalCode !== null)

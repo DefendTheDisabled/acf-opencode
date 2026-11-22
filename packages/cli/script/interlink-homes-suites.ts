@@ -34,6 +34,8 @@ export const initialCases = {
   "h-waiting-control": "K-H-WAITING control",
   "h-waiting-restored": "K-H-WAITING restored",
   "h-h2c": "K-FI-H2c",
+  "h-check-1": "K-H-CHECK-1",
+  "h-check-1-control": "K-H-CHECK-1 control",
   "h-check-2": "K-H-CHECK-2",
 } as const
 

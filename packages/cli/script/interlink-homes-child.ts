@@ -127,10 +127,28 @@ async function addressRole(home: string, plan: Extract<ControlPlan, { type: "fix
   await exchange({ type: "fixture-address-result", result }, "received-fixture-address", 5_000)
 }
 
+async function profileEndRole(home: string, plan: Extract<ControlPlan, { type: "profile-end" }>) {
+  if (plan.fixtureAncestry !== (process.platform === "win32")) throw new Error("Wrong fixture profile-end ancestry lane")
+  const { OPENCODE_CHANNEL: channel } = await import("../src/version")
+  const { ServiceConfig } = await import("../src/services/service-config")
+  const base = ServiceConfig.filename(channel)
+  const legacy = ServiceConfig.legacyFilename(channel)
+  const { useLaterProfileEnd } = await import("../../server/test/fixture/interlink-homes-profile-end")
+  const result = await useLaterProfileEnd({
+    home, channel,
+    data: path.join(home, "data", "opencode"),
+    state: path.join(home, "state", "opencode"),
+    vault: path.join(path.dirname(home), "Vault"),
+    registrations: [base, ...(legacy ? [legacy] : []), ...(base !== "service.json" && channel !== "local" ? ["service.json"] : [])],
+  }, plan.action)
+  await exchange({ type: "profile-end-result", result }, "received-profile-end", 5_000)
+}
+
 export async function driveFixtureChild() {
   const home = await ownedFixture()
   const plan = await receive()
-  if (!(plan?.type === "boot" || plan?.type === "helper" || plan?.type === "registry-guard" || plan?.type === "fixture-address"))
+  if (!(plan?.type === "boot" || plan?.type === "helper" || plan?.type === "registry-guard" || plan?.type === "fixture-address" ||
+      plan?.type === "profile-end"))
     throw new Error("Invalid fixture child plan")
   if (plan.fixtureAncestry) {
     if (process.platform !== "win32") throw new Error("Fixture ancestry wrapper is Windows only")
@@ -167,6 +185,7 @@ export async function driveFixtureChild() {
   }
   if (plan.type === "registry-guard") return registryRole(home, plan)
   if (plan.type === "fixture-address") return addressRole(home, plan)
+  if (plan.type === "profile-end") return profileEndRole(home, plan)
 
   if (plan.slowPromptMs !== undefined && path.basename(home) !== "FixtureA")
     throw new Error("S74 delay is limited to the commissioned FixtureA child")
