@@ -131,7 +131,9 @@ test("B5 off: native rows/footer and zero Interlink reads, despite retained open
   expect(frame).not.toContain("Interlink ·")
   expect(frame).not.toContain("◷")
   expect(frame).not.toContain("Open tasks:")
-  expect(fake.state.requests.some((path) => path.startsWith("/api/experimental/interlink/"))).toBe(false)
+  // B5's own reads (view and contacts). The service-wide User Tasks list (CP-ocp-121 C20) is read by every window,
+  // whatever the viewed location's switch, and is not B5's.
+  expect(fake.state.requests.some((path) => path.startsWith("/api/experimental/interlink/session/"))).toBe(false)
 })
 
 test("B5 refresh: success metadata without a loaded tool row adds a partner and rebuilds the cached options", async () => {
@@ -274,6 +276,7 @@ test.each(["return", "cancel", "stop"] as const)(
       },
     })
     await app.waitForFrame((frame) => frame.includes("1 session") && !frame.includes("2 sessions"), { maxPasses: 200 })
-    expect(fake.state.requests.filter((path) => path.startsWith("/api/experimental/interlink/"))).toHaveLength(3)
+    // B5's own view reads; the service-wide User Tasks list (CP-ocp-121 C20) is not one of them.
+    expect(fake.state.requests.filter((path) => path.startsWith("/api/experimental/interlink/session/"))).toHaveLength(3)
   },
 )

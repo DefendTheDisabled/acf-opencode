@@ -3,7 +3,16 @@ import { stringWidth } from "./string-width"
 
 const kinds = new Set(["task", "return", "message", "cancel"])
 
-export type InterlinkSent = { kind: string; recipient?: string; label: string; verified: boolean }
+export type InterlinkSent = {
+  kind: string
+  recipient?: string
+  label: string
+  verified: boolean
+  /** ACF CP-ocp-121 C22: a User Task, whose recipient is the user rather than a session. */
+  user?: true
+}
+
+const USER_TASK: Omit<InterlinkSent, "verified"> = { kind: "User Task", label: "the user", user: true }
 
 /** The existing receipt marker and native destination, not a tool's name or model-written description, identify a send. */
 export function interlinkSent(
@@ -32,6 +41,12 @@ export function interlinkSent(
   // Before a native receipt exists only the known tool/input can name an attempted destination. Keep its ordinary
   // pending/error state; an argument is never promoted into a validated clickable recipient.
   if (tool !== "interlink") return undefined
+  // ACF CP-ocp-121 C22: a User Task's receipt carries `user_task`. A sent one is a verified row to the user; a closed
+  // one (an agent's cancel) is an ordinary tool row. Before its receipt, a call with `user: true` names the user.
+  const userTask = metadata.user_task
+  if (typeof userTask === "object" && userTask !== null && "action" in userTask)
+    return userTask.action === "sent" ? { ...USER_TASK, verified: true } : undefined
+  if (input.user === true) return { ...USER_TASK, verified: false }
   const kind =
     typeof input.cancel === "string"
       ? "cancel"

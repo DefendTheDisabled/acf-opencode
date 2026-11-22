@@ -86,6 +86,9 @@ import { SubagentHeader } from "./header"
 import { sessionAgentLabel, taskSelectionLabel } from "@opencode/client/profile-selection"
 import { roleProfiles } from "@opencode/client/saved-agent"
 import { PendingAsksList, pendingAskLine, pendingAsks } from "./pending-asks"
+import { UserTasksLink, UserTasksList } from "./user-tasks"
+import { DialogUserTasks, useGoToUserTask, useOpenUserTasks } from "../../component/dialog-user-tasks"
+import { USER_TASKS_COMPACT_HEIGHT, userTaskLanding, userTaskLandingNotice } from "../../util/user-tasks"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
@@ -283,6 +286,10 @@ export function Session(props: {
   const [answering, setAnswering] = createSignal<string>()
   // Gone once the question is answered anywhere, or once it becomes this view's own.
   const answeringAsk = createMemo(() => foreignAsks().find((ask) => ask.request.id === answering()))
+  // ACF CP-ocp-121 C19: the service's open User Tasks, kept in step by the application (app.tsx); "go to message"
+  // follows one and opens its session at its message.
+  const userTasks = useOpenUserTasks()
+  const goToUserTask = useGoToUserTask()
   // ACF: as permissions above, then the location's global forms.
   const forms = createMemo(() =>
     formMembers()
@@ -506,8 +513,9 @@ export function Session(props: {
   createEffect(() => {
     if (restored || !synced() || !rowsSynced() || !scroll || scroll.isDestroyed) return
     restored = true
-    // Initial synchronization can finish after the reader has already navigated.
-    if (!isAwayFromBottom()) restoreScrollPosition()
+    // Initial synchronization can finish after the reader has already navigated. ACF CP-ocp-121 C18: a session opened
+    // at a message lands there, not at its saved place.
+    if (!isAwayFromBottom() && !route.messageID) restoreScrollPosition()
   })
   let awayTimer: ReturnType<typeof setTimeout> | undefined
   onCleanup(() => {
@@ -1097,6 +1105,36 @@ export function Session(props: {
       if (top === undefined) return
       alignMessage(messageID, top)
     })
+
+  // ACF CP-ocp-121 C18: a route carrying a message (a User Task's "go to message", or a plugin's navigation) pages older
+  // history until it can land, then aligns it as the timeline's jump does. The message leaves the route at once, so a
+  // repeat navigates again; a newer navigation supersedes an older one's paging and alignment. A failed page is
+  // reported by the history loader as an error, not as a missing message.
+  let messageRoute = 0
+  createEffect(
+    on([() => route.messageID, synced, rowsSynced], ([messageID, ready, rowsReady]) => {
+      if (!messageID || !ready || !rowsReady) return
+      const token = ++messageRoute
+      const routed = route.sessionID
+      // The initial position is this message's, not the session's saved place.
+      restored = true
+      navigate({ type: "session", sessionID: routed, ...(route.prompt ? { prompt: route.prompt } : {}) })
+      const land = () => {
+        if (token !== messageRoute || route.sessionID !== routed || !scroll || scroll.isDestroyed) return
+        const landing = userTaskLanding({
+          messages: messages(),
+          messageID,
+          more: data.session.message.more(routed),
+          revert: session()?.revert?.messageID,
+        })
+        if (landing.type === "older") return void prependHistory(0, land)
+        if (landing.type !== "message")
+          return toast.show({ message: userTaskLandingNotice(landing.type), variant: "info", duration: 5000 })
+        jumpToMessage(landing.messageID)
+      }
+      land()
+    }),
+  )
 
   function toBottom() {
     clearMessageNavigation()
@@ -1925,6 +1963,14 @@ export function Session(props: {
               <PendingAsksList
                 asks={foreignAsks().filter((ask) => ask.request.id !== answering())}
                 onSelect={(ask) => setAnswering(ask.request.id)}
+              />
+              {/* ACF CP-ocp-121 C19: open User Tasks, of other sessions and of this one. */}
+              <UserTasksList
+                sessionID={route.sessionID}
+                tasks={userTasks()}
+                compact={terminalHeight() < USER_TASKS_COMPACT_HEIGHT}
+                onSelect={goToUserTask}
+                onOpen={() => dialog.replace(() => <DialogUserTasks />)}
               />
               <Show when={!disabled() && queuedPrompts().length > 0}>
                 <QueuedPromptDock prompts={queuedPrompts()} onOpen={openQueuedPrompts} />
@@ -3180,6 +3226,7 @@ function GenericTool(props: ToolProps) {
   const ctx = use()
   const data = useData()
   const theme = useTheme()
+  const dialog = useDialog()
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const input = createMemo(() => Object.entries(props.input))
   const [expanded, setExpanded] = createSignal(false)
@@ -3208,7 +3255,12 @@ function GenericTool(props: ToolProps) {
         part={props.part}
         status={
           sent()?.verified && props.part.state.status === "completed" ? (
-            <InterlinkSessionLink sessionID={sent()!.recipient!} label={recipient()} bounded />
+            sent()!.user ? (
+              // ACF CP-ocp-121 C22: the user has no session to open; the link opens the User Tasks list.
+              <UserTasksLink label={recipient()} onOpen={() => dialog.replace(() => <DialogUserTasks />)} />
+            ) : (
+              <InterlinkSessionLink sessionID={sent()!.recipient!} label={recipient()} bounded />
+            )
           ) : undefined
         }
         onClick={expandable() ? () => setExpanded((value) => !value) : undefined}
