@@ -315,11 +315,12 @@ describe("the exact home lease, immediately before start, within the start's one
     const homes = new Map<string, unknown>()
     for (const name of named) homes.set(name, (await Bun.file(path.join(leases, name)).json()).home)
     const wellFormed = { kind: "helper", pid: 1, birth: "fixture-birth", executable: "x" }
+    // A malformed field beside this lease's own home; and well-formed fields written for another home.
     for (const sidecar of [
-      { ...wellFormed, birth: { toString: null } },
-      { ...wellFormed, home: path.join(f.root, "Fixture-other-home") },
+      (name: string) => ({ ...wellFormed, birth: { toString: null }, home: homes.get(name) }),
+      () => ({ ...wellFormed, home: path.join(f.root, "Fixture-other-home") }),
     ]) {
-      for (const name of named) await writeFile(path.join(leases, name), JSON.stringify(sidecar))
+      for (const name of named) await writeFile(path.join(leases, name), JSON.stringify(sidecar(name)))
       const result = await run(Effect.scoped(InterlinkPeer.enrolled(f.referenceA, f.pathsA, options(150))))
       expect(result.type).toBe("busy")
       if (result.type === "busy") {
