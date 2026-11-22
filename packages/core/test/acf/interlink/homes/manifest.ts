@@ -1,0 +1,318 @@
+// Test-only run bindings. Importing this module creates nothing.
+import { createHash, randomUUID } from "node:crypto"
+import { createReadStream } from "node:fs"
+import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises"
+import path from "node:path"
+
+export type Lane = "ordinary" | "instrumented" | "controller"
+export type Ports = { readonly a: number; readonly b: number; readonly model: number }
+export type Owner = { readonly session: string; readonly project: string }
+export type Input = {
+  readonly parent: string
+  readonly run: string
+  readonly owner: Owner
+  readonly build: string
+  readonly pin: string
+  readonly channel: string
+  readonly bun: string
+  readonly bunSha256: string
+  readonly git: string
+  readonly excluded: readonly string[]
+  readonly systemRoot?: string
+  readonly path: readonly string[]
+  readonly ports: Ports
+}
+
+const windows = process.platform === "win32"
+const sha = /^[0-9a-f]{64}$/
+const component = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/
+
+export function absolute(value: unknown, platform = process.platform): string {
+  const win = platform === "win32"
+  const flavor = win ? path.win32 : path.posix
+  if (
+    typeof value !== "string" ||
+    !flavor.isAbsolute(value) ||
+    /[\x00-\x1f]/.test(value) ||
+    (win && !/^[A-Za-z]:[\\/][^:]*$/.test(value))
+  )
+    throw new Error("Expected an explicit absolute local path")
+  const parts = value.slice(flavor.parse(value).root.length).split(win ? /[\\/]/ : "/")
+  if (parts.some((part) => part === "." || part === ".." || (win && /[. ]$/.test(part))))
+    throw new Error("Ambiguous path component")
+  return flavor.normalize(value)
+}
+
+export function beneath(parent: string, child: string, platform = process.platform) {
+  const flavor = platform === "win32" ? path.win32 : path.posix
+  const relative = flavor.relative(absolute(parent, platform), absolute(child, platform))
+  return relative !== "" && relative !== ".." && !relative.startsWith(`..${flavor.sep}`) && !flavor.isAbsolute(relative)
+}
+
+function equal(left: string, right: string) {
+  return path.relative(left, right) === ""
+}
+
+function apart(left: string, right: string) {
+  return !equal(left, right) && !beneath(left, right) && !beneath(right, left)
+}
+
+export function excludedRoots(explicit: readonly string[], env: NodeJS.ProcessEnv) {
+  const roots = [
+    env.XDG_CONFIG_HOME,
+    env.XDG_DATA_HOME,
+    env.XDG_STATE_HOME,
+    env.XDG_CACHE_HOME,
+    env.OPENCODE_CONFIG_DIR,
+    env.OPENCODE_TEST_HOME,
+    ...(env.OPENCODE_DB && path.isAbsolute(env.OPENCODE_DB) ? [path.dirname(absolute(env.OPENCODE_DB))] : []),
+  ]
+  return [
+    ...new Set([...explicit, ...roots.filter((root): root is string => Boolean(root)).map((root) => absolute(root))]),
+  ]
+}
+
+export function checkIsolation(inputs: readonly string[], excluded: readonly string[]) {
+  if (inputs.some((item) => excluded.some((root) => !apart(item, root))))
+    throw new Error("Prepared or writable inputs overlap excluded roots")
+}
+
+export function port(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1024 && value <= 65535
+}
+
+export function object(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Expected an object")
+  return value as Record<string, unknown>
+}
+
+function text(value: unknown): string {
+  if (typeof value !== "string" || !value.trim() || /[\x00-\x1f]/.test(value)) throw new Error("Expected nonempty text")
+  return value
+}
+
+function paths(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.length) throw new Error("Expected an explicit path list")
+  return value.map((entry: unknown) => absolute(entry))
+}
+
+export function parseInput(raw: unknown): Input {
+  const value = object(raw)
+  const run = text(value.run)
+  const owner = object(value.owner)
+  const pin = text(value.pin)
+  const channel = text(value.channel)
+  const bunSha256 = text(value.bunSha256)
+  const ports = object(value.ports)
+  if (!component.test(run) || !/^[0-9a-f]{40}$/.test(pin) || !sha.test(bunSha256))
+    throw new Error("Expected a run name, full source commit and SHA-256 runtime pin")
+  if (!component.test(channel)) throw new Error("Expected an explicit source channel")
+  if (!port(ports.a) || !port(ports.b) || !port(ports.model) || new Set([ports.a, ports.b, ports.model]).size !== 3)
+    throw new Error("Supply three distinct, explicit loopback ports")
+  const searchPath = paths(value.path)
+  if (searchPath.some((dir) => dir.includes(path.delimiter))) throw new Error("Ambiguous OS search path")
+  return {
+    parent: absolute(value.parent),
+    run,
+    owner: { session: text(owner.session), project: text(owner.project) },
+    build: absolute(value.build),
+    pin,
+    channel,
+    bun: absolute(value.bun),
+    bunSha256,
+    git: absolute(value.git),
+    excluded: paths(value.excluded),
+    systemRoot: windows ? absolute(value.systemRoot) : undefined,
+    path: searchPath,
+    ports: { a: ports.a, b: ports.b, model: ports.model },
+  }
+}
+
+export async function entry(pathname: string) {
+  return lstat(pathname).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error
+  })
+}
+
+// Do not walk or dereference an alias to discover whether its target is safe.
+export async function canonical(value: string, kind: "folder" | "file") {
+  const name = absolute(value)
+  const root = path.parse(name).root
+  let here = root
+  for (const part of name.slice(root.length).split(path.sep).filter(Boolean)) {
+    here = path.join(here, part)
+    if ((await lstat(here)).isSymbolicLink()) throw new Error("Linked path is not a fixture binding")
+  }
+  const info = await lstat(name)
+  if (kind === "folder" ? !info.isDirectory() : !info.isFile() || info.nlink !== 1)
+    throw new Error(`Expected an unlinked ${kind}`)
+  const result = await realpath(name)
+  if (!equal(result, name)) throw new Error("Noncanonical fixture binding")
+  return result
+}
+
+export async function writeNew(file: string, value: unknown) {
+  await writeFile(file, `${JSON.stringify(value, null, 2)}\n`, { flag: "wx", mode: 0o600 })
+}
+
+export async function hashFile(file: string) {
+  const hash = createHash("sha256")
+  for await (const chunk of createReadStream(file)) hash.update(chunk)
+  return hash.digest("hex")
+}
+
+export function checkOwner(owner: Owner, expected: Owner) {
+  if (owner.session !== expected.session || owner.project !== expected.project)
+    throw new Error("Fixture parent belongs to another owner")
+}
+
+export async function allocate(input: Input) {
+  if (!/^(win32|linux)$/.test(process.platform) || process.arch !== "x64") throw new Error("Unsupported fixture host")
+  const excluded = excludedRoots(input.excluded, process.env)
+  checkIsolation(
+    [input.parent, input.build, input.bun, input.git, ...input.path, ...(input.systemRoot ? [input.systemRoot] : [])],
+    excluded,
+  )
+  const parent = await canonical(input.parent, "folder")
+  for (let current = parent; ; current = path.dirname(current)) {
+    if (await entry(path.join(current, ".git"))) throw new Error("Run roots must be outside Git trees")
+    if (current === path.dirname(current)) break
+  }
+  const marker = await canonical(path.join(parent, "owner.json"), "file")
+  const owner = object(JSON.parse(await readFile(marker, "utf8")))
+  checkOwner({ project: text(owner.project), session: text(owner.session) }, input.owner)
+  if (owner.purpose !== "CP-115 two-homes harness" || owner.credentials !== true)
+    throw new Error("Parent is not marked for credential-bearing CP-115 fixtures")
+  const build = await canonical(input.build, "folder")
+  const bun = await canonical(input.bun, "file")
+  const git = await canonical(input.git, "file")
+  if (!apart(parent, build) || !apart(parent, bun) || !apart(parent, git))
+    throw new Error("Prepared executables/source and writable root must be separate")
+  if (!equal(bun, process.execPath)) throw new Error("Invoke the controller using the declared native Bun")
+  const magic = Buffer.from(await Bun.file(bun).slice(0, 4).arrayBuffer())
+  if (windows ? magic.subarray(0, 2).toString() !== "MZ" : magic.toString("hex") !== "7f454c46")
+    throw new Error("Declared Bun does not match the native executable format")
+  if (!windows && (await entry("/etc/opencode")))
+    throw new Error("System OpenCode configuration is present; fixture isolation not established")
+  const root = path.join(parent, input.run)
+  if (!beneath(parent, root) || (await entry(root)))
+    throw new Error("Run path already exists or would escape its parent")
+  const id = randomUUID()
+  await mkdir(root, { mode: 0o700 })
+  await writeNew(path.join(root, "owner.json"), {
+    ...input.owner,
+    run: id,
+    purpose: "CP-ocp-115 private test run",
+    release: "after evidence promotion, verified exit and owner release",
+    credentials: true,
+    hold: "retain until reported and released",
+  })
+  const privateDir = path.join(root, "private")
+  const results = path.join(root, "results")
+  await mkdir(privateDir, { mode: 0o700 })
+  await mkdir(results, { mode: 0o700 })
+  const run = { ...input, excluded, build, bun, git, id, root, privateDir, results, vault: path.join(root, "Vault") }
+  const start = await fingerprint(run)
+  if (!start.clean || start.pin !== run.pin || start.runtime !== run.bunSha256)
+    throw new Error("Prepared source/runtime does not match the declared clean inputs")
+  return { ...run, start }
+}
+
+export type Run = Awaited<ReturnType<typeof allocate>>
+export type Fingerprint = {
+  readonly pin: string
+  readonly tree: string
+  readonly runtime: string
+  readonly clean: boolean
+}
+
+export async function fingerprint(
+  run: Pick<Run, "git" | "path" | "systemRoot" | "root" | "build" | "bun">,
+): Promise<Fingerprint> {
+  const git = (...args: string[]) => {
+    const result = Bun.spawnSync([run.git, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...args], {
+      cwd: run.build,
+      env: {
+        ...systemEnv(run),
+        HOME: run.root,
+        USERPROFILE: run.root,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_OPTIONAL_LOCKS: "0",
+        GIT_NO_REPLACE_OBJECTS: "1",
+      },
+    })
+    if (!result.success) throw new Error("Could not verify prepared Git source")
+    return result.stdout.toString().trim()
+  }
+  if (!equal(absolute(git("rev-parse", "--show-toplevel")), run.build))
+    throw new Error("Prepared source is not a Git root")
+  return {
+    pin: git("rev-parse", "HEAD"),
+    tree: git("rev-parse", "HEAD^{tree}"),
+    runtime: await hashFile(run.bun),
+    clean: git("status", "--porcelain=v1", "--untracked-files=all") === "",
+  }
+}
+
+export function systemEnv(run: Pick<Input, "path" | "systemRoot">): Record<string, string> {
+  return {
+    PATH: run.path.join(path.delimiter),
+    ...(run.systemRoot ? { SystemRoot: run.systemRoot, WINDIR: run.systemRoot } : {}),
+  }
+}
+
+export type Roots = ReturnType<typeof homeRoots>
+
+export function homeRoots(parent: string, name: string) {
+  if (!component.test(name)) throw new Error("Expected a fixture home name")
+  const home = path.join(absolute(parent), name)
+  const data = path.join(home, "data", "opencode")
+  const state = path.join(home, "state", "opencode")
+  const config = path.join(home, "config", "opencode")
+  return {
+    home,
+    data,
+    state,
+    config,
+    cache: path.join(home, "cache"),
+    database: path.join(data, "Fixture.db"),
+    project: path.join(home, "FixtureProject"),
+    tmp: path.join(home, "tmp"),
+    work: path.join(home, "work"),
+  }
+}
+
+export function homeEnv(run: Pick<Input, "path" | "systemRoot"> & { readonly id: string }, roots: Roots) {
+  return {
+    ...systemEnv(run),
+    HOME: roots.home,
+    USERPROFILE: roots.home,
+    APPDATA: roots.config,
+    LOCALAPPDATA: roots.cache,
+    ProgramData: path.join(roots.home, "system"),
+    ALLUSERSPROFILE: path.join(roots.home, "system"),
+    XDG_CONFIG_HOME: path.dirname(roots.config),
+    XDG_DATA_HOME: path.dirname(roots.data),
+    XDG_STATE_HOME: path.dirname(roots.state),
+    XDG_CACHE_HOME: roots.cache,
+    XDG_RUNTIME_DIR: roots.tmp,
+    TEMP: roots.tmp,
+    TMP: roots.tmp,
+    TMPDIR: roots.tmp,
+    OPENCODE_SYSTEM_TMPDIR: roots.tmp,
+    OPENCODE_TEST_TMPDIR: roots.tmp,
+    OPENCODE_TEST_HOME: roots.home,
+    OPENCODE_CONFIG_DIR: roots.config,
+    OPENCODE_DB: roots.database,
+    OPENCODE_WORK_DIR: roots.work,
+    OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+    OPENCODE_DISABLE_CLAUDE_CODE: "1",
+    OPENCODE_DISABLE_FILEWATCHER: "1",
+    OPENCODE_DISABLE_FFF: "1",
+    OPENCODE_DISABLE_MODELS_FETCH: "1",
+    OPENCODE_DISABLE_AUTOUPDATE: "1",
+    BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(roots.cache, "transpile"),
+    BUN_INSTALL_CACHE_DIR: path.join(roots.cache, "bun"),
+    OPENCODE_FIXTURE_RUN: run.id,
+  }
+}
