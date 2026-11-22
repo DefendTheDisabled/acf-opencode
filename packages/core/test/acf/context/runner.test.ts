@@ -12,6 +12,7 @@ import type {
   CommitResult,
   FloorBatch,
   OwnsFacts,
+  Projection,
   RegisterInput,
 } from "@opencode/plugin/effect/acf-context"
 import type { Instance } from "@opencode/core/instance/service"
@@ -2056,6 +2057,54 @@ it.effect("F1 an unanswered project does not clear standing floor failures", () 
   }),
 )
 
+it.effect("F1 a timed-out project and its later answer cannot clear standing floor failures", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    floorThrows(f)
+    yield* f.prompt()
+    yield* f.prompt()
+    expect(yield* status(f)).toBe("failing")
+
+    const timed = yield* Deferred.make<void>()
+    const started = yield* Deferred.make<void>()
+    const proceed = yield* Deferred.make<void>()
+    const old = Promise.withResolvers<Projection>()
+    f.overrides.project = () =>
+      f.projects.length === 3
+        ? Deferred.succeed(timed, undefined).pipe(Effect.andThen(Effect.promise(() => old.promise)))
+        : Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(proceed)),
+            Effect.as({ figure: 1000, overTrigger: true }),
+          )
+    const timeout = yield* f.prompt().pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Deferred.await(timed)
+    yield* drain
+    yield* TestClock.adjust(HOOK_BUDGETS.project + 1)
+    yield* Fiber.join(timeout)
+    expect(f.run.requests).toHaveLength(3)
+    expect(f.floors).toHaveLength(2)
+    expect(yield* status(f)).toBe("failing")
+
+    const next = yield* f.prompt().pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Deferred.await(started)
+    expect(f.projects).toHaveLength(4)
+    expect(f.projects[3]!.assistantMessageID).not.toBe(f.projects[2]!.assistantMessageID)
+    expect(f.run.requests).toHaveLength(3)
+    old.resolve({ figure: 1000, overTrigger: false })
+    yield* Effect.promise(() => old.promise)
+    // Flush the late Promise continuation without advancing the fresh attempt's virtual timeout.
+    yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+    expect(yield* status(f)).toBe("failing")
+    yield* Deferred.succeed(proceed, undefined)
+    yield* Fiber.join(next)
+    expect(f.run.requests).toHaveLength(4)
+    expect(f.floors).toHaveLength(3)
+    // The fresh project succeeded, leaving no project failure to mask a lost floor count.
+    expect(yield* status(f)).toBe("failing")
+  }),
+)
+
 it.effect("F1 an over-trigger answer on the floor-disabled re-render does not reset floor", () =>
   Effect.gen(function* () {
     const f = yield* setup()
@@ -2097,6 +2146,34 @@ it.effect("F1 an under-trigger answer only clears the floor's count, not lifecyc
     expect(yield* status(f)).toBe("active")
   }),
 )
+
+for (const hook of ["preRender", "prepared"] as const)
+  it.effect(`F1 an under-trigger answer leaves a standing ${hook} failure`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      yield* managed(f)
+      floorThrows(f)
+      f.overrides[hook] = () => Effect.die(`${hook} threw`)
+      yield* f.prompt()
+      expect(yield* status(f)).toBe("active")
+      yield* f.prompt()
+      expect(yield* status(f)).toBe("failing")
+
+      f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: false })
+      yield* f.prompt()
+      expect(f.floors).toHaveLength(2)
+      expect(hook === "preRender" ? f.before : f.prepared).toHaveLength(3)
+      expect(yield* status(f)).toBe("failing")
+
+      // Only the failed hook's own success recovers the session. Floor has not run again.
+      delete f.overrides[hook]
+      yield* f.prompt()
+      expect(f.floors).toHaveLength(2)
+      expect(hook === "preRender" ? f.before : f.prepared).toHaveLength(4)
+      expect(f.run.requests).toHaveLength(4)
+      expect(yield* status(f)).toBe("active")
+    }),
+  )
 
 const revision = (f: Rig) => f.store.session(f.session.id).pipe(Effect.map((state) => state!.revision))
 const commitState = Effect.fn(function* (f: Rig, value: number) {
