@@ -387,7 +387,7 @@ routes.live("K-FI-S72 fenced over K's real fence, a crash after it, then the swe
     expectFail("K-FI-S72 fenced", withRows(run, { "b.fenced": live }), "its scope ended, not swept")
     expectFail("K-FI-S72 fenced", withRows(run, { b: fenced }), '"relationship ended"')
     // T itself: open and waiting at the kill, then withdrawn and cancelled by the sweep.
-    const taskAs = (rows: KRows, state: string) => ({
+    const taskAs = (rows: KRows, state: KRows['peerRows'][number]['state']) => ({
       ...rows,
       peerRows: rows.peerRows.map((row) => (row.id === T ? { ...row, state } : row)),
     })
