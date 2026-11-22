@@ -409,7 +409,7 @@ export async function tool(
   args: unknown,
   remoteField?: boolean,
   cancelOutcome?: { readonly task: string; readonly text: string },
-): Promise<Call> {
+): Promise<Call & { readonly state: "completed" }> {
   armTool(model, side, label, { role: "user", text: label }, { tool: name, args }, { remoteField, cancelOutcome })
   await prompt(home, session, label)
   const result = await settleTool(home, session, model, label, name)
