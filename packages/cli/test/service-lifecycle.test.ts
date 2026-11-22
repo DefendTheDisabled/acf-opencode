@@ -14,7 +14,8 @@ import { isolatedEnv } from "./fixture/environment"
 // the configured port, which a stop removes without leftovers.
 
 const entry = path.join(import.meta.dir, "../src/index.ts")
-const serviceTest = process.platform === "win32" ? test.skip : test
+// ACF: upstream skips these on Windows, where `pgrep` does not exist; `processes()` lists the servers there too.
+const serviceTest = test
 
 serviceTest(
   "concurrent CLI and client starts converge on one server",
@@ -133,25 +134,57 @@ serviceTest(
   120_000,
 )
 
+// ACF: a registration that exists but cannot be read is not absence. Its server may still be running, so no client
+// starts or stops one; the server shuts itself down when its own registration stays unreadable and leaves the file,
+// because it cannot prove the record is its own. Recovery is the operator's: once no server runs for the home, delete
+// the file (README, Troubleshooting). Upstream treats the damaged file as absent and starts a replacement.
 serviceTest(
-  "a damaged registration and then a crash each end with one replacement server",
+  "a damaged registration starts nothing until the operator removes it, and a crash then gets one replacement",
   async () => {
     await using home = await serviceHome()
     await ensure(home)
     const original = await settled(home)
 
-    // The original server keeps the port until its registration self-check notices the damage.
+    // The original server's registration self-check (every 5 s) notices the damage and shuts it down.
     await fs.writeFile(home.registration, "{")
-    await cli(home, "service", "start")
-    const replacement = await settled(home)
-    expect(replacement.pid).not.toBe(original.pid)
-    await exited(original.pid)
+    await exited(original.pid, 30_000)
+    expect(await servers(home)).toEqual([])
+    expect(await fs.readFile(home.registration, "utf8")).toBe("{")
 
-    process.kill(replacement.pid, "SIGKILL")
-    await exited(replacement.pid)
+    // A start waits for the registration to become readable instead of starting a competitor.
+    const start = Bun.spawn([process.execPath, home.entry, "service", "start"], {
+      env: home.env,
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    expect(await appeared(home, 8_000)).toEqual([])
+    expect(start.exitCode).toBe(null)
+    start.kill("SIGKILL")
+    await start.exited
+    expect(await fs.readFile(home.registration, "utf8")).toBe("{")
+
+    // A stop refuses at once and names the file.
+    const refused = await cli(home, "service", "stop").then(
+      () => undefined,
+      (error: Error) => error.message,
+    )
+    expect(refused).toContain(home.registration)
+    expect(refused).toContain("could not be read")
+    expect(await fs.readFile(home.registration, "utf8")).toBe("{")
+
+    // The documented recovery: no server runs for this home, so the file is deleted and a start begins one.
+    expect(await servers(home)).toEqual([])
+    await fs.rm(home.registration)
     await cli(home, "service", "start")
     const recovered = await steady(home)
-    expect(recovered.pid).not.toBe(replacement.pid)
+    expect(recovered.pid).not.toBe(original.pid)
+
+    // Control: a readable registration whose server crashed gets exactly one replacement.
+    process.kill(recovered.pid, "SIGKILL")
+    await exited(recovered.pid)
+    await cli(home, "service", "start")
+    const replacement = await steady(home)
+    expect(replacement.pid).not.toBe(recovered.pid)
     await stopped(home)
   },
   120_000,
@@ -318,13 +351,37 @@ function servers(home: Home) {
   return processes(home.entry + " serve --service")
 }
 
-async function processes(pattern: string) {
-  const output = await Bun.$`pgrep -f ${pattern}`.nothrow().quiet().text()
-  return output.split("\n").filter(Boolean).map(Number)
+/** Any `serve --service` process of this home that starts within the window; empty when none does. */
+async function appeared(home: Home, window: number) {
+  const deadline = Date.now() + window
+  while (Date.now() < deadline) {
+    const found = await servers(home)
+    if (found.length > 0) return found
+    await Bun.sleep(100)
+  }
+  return []
 }
 
-async function exited(pid: number) {
-  const deadline = Date.now() + 10_000
+async function processes(pattern: string) {
+  // ACF: Windows has no pgrep, so its command lines come from CIM, matched as text rather than as a pattern.
+  const output =
+    process.platform === "win32"
+      ? await Bun.$`powershell.exe -NoProfile -NonInteractive -Command ${windowsProcesses}`
+          .env({ ...process.env, LIFECYCLE_PATTERN: pattern })
+          .nothrow()
+          .quiet()
+          .text()
+      : await Bun.$`pgrep -f ${pattern}`.nothrow().quiet().text()
+  return output.split(/\r?\n/).filter(Boolean).map(Number)
+}
+
+const windowsProcesses =
+  "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and " +
+  "$_.CommandLine.IndexOf($env:LIFECYCLE_PATTERN, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | " +
+  "ForEach-Object { $_.ProcessId }"
+
+async function exited(pid: number, timeout = 10_000) {
+  const deadline = Date.now() + timeout
   while (signal(pid, 0)) {
     if (Date.now() >= deadline) throw new Error(`Process ${pid} did not exit`)
     await Bun.sleep(25)
