@@ -1,13 +1,19 @@
 // CP-ocp-115: explicit functional lanes. H failure cases belong to their owning case adapters.
 import path from "node:path"
+import { session } from "./assert"
 import { controlled, enrolledReference, loadRun, peerHelper, pilot, pilotCase, vaultCredentials, workerObservations } from "./control"
 import { type Home, Homes, type Owned } from "./home"
 import { entry, fingerprint, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
 import { digest, type Case, type Receipt, publish } from "./report"
-import { canonicalSmoke, smokeCases } from "./smoke"
+import {
+  canonicalSmoke, listenerOffControl, projectPolicyControl, remoteStatusControl, sameServiceControl, smokeCases,
+  smokeComparisons,
+} from "./smoke"
+import { TrancheDriver, runInitialPlan } from "./tranche"
+import { foundSession, initialCases, initialSuite, selectedPlan, type InitialSuite } from "./tranche-operands"
 
-type Suite = "pilot" | "pair" | "smoke"
+type Suite = "pilot" | "pair" | "smoke" | InitialSuite
 type Model = ReturnType<typeof scriptedModel>
 export type Pass = Pick<Receipt, "observation" | "control" | "facts">
 export type Attempt = <A>(row: Case, perform: () => Promise<{ value: A; proof: Pass }>) => Promise<A>
@@ -65,13 +71,12 @@ function bootPlan(homes: Homes) {
   }
 }
 
-async function pair(
+async function provision(
   homes: Homes,
   attempt: Attempt,
   model: Model | undefined,
   plain: (a: Home, b: Home) => Promise<void>,
 ) {
-  const plan = bootPlan(homes)
   const { a, b, first, second } = await attempt(rows.provision, async () => {
     const a = await homes.create(
       "FixtureA",
@@ -122,11 +127,23 @@ async function pair(
         },
       }
     })
+  return { a, b }
+}
+
+type Installed = Awaited<ReturnType<typeof enrolledReference>>
+async function enrollPair(homes: Homes, a: Home, b: Home, plan: ReturnType<typeof bootPlan>) {
+  const left = await enrolledReference(homes, a, (await plan.enroll(a)).result)
+  const right = await enrolledReference(homes, b, (await plan.enroll(b)).result)
+  if (left.service === right.service || left.grant === right.grant)
+    throw new Error("The two fresh homes must not share enrolled service/grant identity")
+  return { a: left, b: right } satisfies Record<"a" | "b", Installed>
+}
+
+async function pair(homes: Homes, attempt: Attempt, model: Model | undefined, plain: (a: Home, b: Home) => Promise<void>) {
+  const plan = bootPlan(homes)
+  const { a, b } = await provision(homes, attempt, model, plain)
   return attempt(windows ? rows.instrumented : rows.ordinaryLinux, async () => {
-    const left = await enrolledReference(homes, a, (await plan.enroll(a)).result)
-    const right = await enrolledReference(homes, b, (await plan.enroll(b)).result)
-    if (left.service === right.service || left.grant === right.grant)
-      throw new Error("The two fresh homes must not share enrolled service/grant identity")
+    const { a: left, b: right } = await enrollPair(homes, a, b, plan)
     const first = await plan.boot(a)
     const second = await plan.boot(b)
     if (!first.binding || !second.binding || first.binding.id === second.binding.id)
@@ -145,9 +162,63 @@ async function pair(
   })
 }
 
+const hEnrolled: Case = { id: "Fixture-H-Enrolled-Stopped", lane: windows ? "instrumented" : "ordinary" }
+const hCase = (suite: InitialSuite): Case => ({
+  id: initialCases[suite], lane: "instrumented",
+  qualification: windows ? "Windows, instrumented (fixture ancestry and owned carrier)" : "ELF Linux, instrumented (owned carrier)",
+})
+
+function trancheCases(suite: InitialSuite): readonly Case[] {
+  return [rows.provision, ...(windows ? [rows.refusal, rows.ordinaryWindows, rows.wrongOwner] : []), hEnrolled,
+    ...(suite === "h-smoke" ? smokeComparisons(windows) : []), hCase(suite)]
+}
+
+async function trancheRun(homes: Homes, model: Model, attempt: Attempt, suite: InitialSuite, plan: ReturnType<typeof selectedPlan>) {
+  const boot = bootPlan(homes)
+  const { a, b } = await provision(homes, attempt, model, suite === "h-smoke"
+    ? (home) => sameServiceControl(home, model, attempt) : async () => {})
+  const installed = await attempt(hEnrolled, async () => {
+    const value = await enrollPair(homes, a, b, boot)
+    return { value, proof: {
+      observation: "Both stopped helpers enrolled the exact fresh fixture homes",
+      control: "Distinct service/grant IDs matched stored references; no enrolled home was started by this setup",
+      facts: { a: digest(value.a.service), b: digest(value.b.service) },
+    } }
+  })
+  const driver = new TrancheDriver(homes, model, installed)
+  await attempt(hCase(suite), async () => {
+    const verdict = await runInitialPlan(driver, plan, suite === "h-smoke" ? {
+      async atLinkedPair() {
+        const caller = await session(a, "Fixture H Comparison")
+        await projectPolicyControl(a, model, attempt)
+        await listenerOffControl(a, caller, model, attempt, async () => {
+          await driver.stop("a")
+          await driver.start("a", { listenerOff: true })
+          await driver.running("a").carrier.cut("n.listener.before-bind")
+        })
+        await driver.stop("a")
+        await driver.start("a")
+      },
+      async beforeFirstAStop() {
+        await remoteStatusControl(a, model, attempt, foundSession(driver.sessions, "a.caller", "a").id,
+          { service: installed.b.service, session: foundSession(driver.sessions, "b.holder", "b").id })
+      },
+    } : undefined)
+    if (!verdict.pass) throw new Error(verdict.reason ?? "K's stopped-state verdict failed")
+    return { value: undefined, proof: {
+      observation: "The real managed-home plan, native tool turns and K's stopped-state verdict passed",
+      control: "Exact owned cut actions and actual input/results, judged by K's separate plan and verdict; no offline seeds",
+      facts: { checks: verdict.checks.length },
+    } }
+  })
+}
+
 async function execute(suite: Suite, file: string) {
+  // Validate the complete requested K plan before allocating any fixture home or listening socket.
+  const plan = initialSuite(suite) ? selectedPlan(suite) : undefined
   const run = await loadRun(file)
-  const schedule = suite === "pilot" ? [pilotCase] : [...pairCases(), ...(suite === "smoke" ? smokeCases(windows) : [])]
+  const schedule = initialSuite(suite) ? trancheCases(suite)
+    : suite === "pilot" ? [pilotCase] : [...pairCases(), ...(suite === "smoke" ? smokeCases(windows) : [])]
   const homes = new Homes(run)
   const observed: Receipt[] = []
   let model: Model | undefined
@@ -193,7 +264,8 @@ async function execute(suite: Suite, file: string) {
     else if (suite === "pair") await pair(homes, attempt, undefined, async () => {})
     else {
       model = scriptedModel(run.ports.model)
-      await canonicalSmoke(homes, model, attempt, (plain) => pair(homes, attempt, model, plain))
+      if (initialSuite(suite) && plan) await trancheRun(homes, model, attempt, suite, plan)
+      else await canonicalSmoke(homes, model, attempt, (plain) => pair(homes, attempt, model, plain))
       model.assertConsumed()
     }
   } catch (error) {
@@ -237,7 +309,7 @@ async function execute(suite: Suite, file: string) {
 
 if (import.meta.main) {
   const [suite, file] = process.argv.slice(2)
-  if ((suite !== "pilot" && suite !== "pair" && suite !== "smoke") || !file)
-    throw new Error("Expected pilot, pair or smoke and an explicit private fixture manifest")
+  if ((suite !== "pilot" && suite !== "pair" && suite !== "smoke" && !initialSuite(suite)) || !file)
+    throw new Error("Expected a commissioned test suite and an explicit private fixture manifest")
   await execute(suite, file)
 }

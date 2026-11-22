@@ -19,7 +19,7 @@ import {
   terminalTask,
   tool,
 } from "./assert"
-import type { Attempt, Enrolled, Pair } from "./cases"
+import type { Attempt, Pair } from "./cases"
 import { controlled, liveIncarnation } from "./control"
 import type { Home, Homes } from "./home"
 import { writeNew } from "./manifest"
@@ -160,33 +160,33 @@ export async function remoteStatusControl(
   })
 }
 
-export async function listenerOffControl(homes: Homes, a: Enrolled, caller: string, model: Model, attempt: Attempt) {
+export async function listenerOffControl(
+  home: Home, caller: string, model: Model, attempt: Attempt, startOff: () => Promise<void>,
+) {
   await attempt(smokeRows(process.platform === "win32").off, async () => {
     // One smoke comparison, not H-PUBLISH or boot-fault matrix credit. Use the already-commissioned test carrier only.
-    await homes.stop(a.child)
-    const prepared = controlled(homes, {
-      type: "boot",
-      fixtureAncestry: process.platform === "win32",
-      listenerOff: true,
-    })
-    a.child = await homes.start(a.home, prepared)
-    await prepared.cut("n.listener.before-bind")
-    const off = await tool(a.home, "a", caller, model, "FixtureNetworkOffStatus", "session_status", { mode: "peers" })
+    await startOff()
+    const off = await tool(home, "a", caller, model, "FixtureNetworkOffStatus", "session_status", { mode: "peers" })
     requireFact(
       /Links to other services: (off|did not start)/.test(off.output) &&
         !off.output.includes("Links to other services: on."),
       "Listener setup comparison did not report links off",
     )
     response(model, "a", "FixtureNativeStillOn", "FixtureNativeStillOn", { expectInterlink: true })
-    await prompt(a.home, caller, "FixtureNativeStillOn")
+    await prompt(home, caller, "FixtureNativeStillOn")
     await seen(model, "FixtureNativeStillOn")
-    await idle(a.home, caller)
+    await idle(home, caller)
     return finished(
       undefined,
       "Existing test-only listener-setup cut left native model and local Interlink available, but links off",
       "Healthy same enrolled home linked before the cut; a project policy denial hid the tool instead",
     )
   })
+}
+
+export function smokeComparisons(windows: boolean) {
+  const { same, projectOff, off, query } = smokeRows(windows)
+  return [same, projectOff, off, query]
 }
 
 export async function canonicalSmoke(
@@ -495,5 +495,10 @@ export async function canonicalSmoke(
     )
   })
 
-  await listenerOffControl(homes, a, caller, model, attempt)
+  await listenerOffControl(a.home, caller, model, attempt, async () => {
+    await homes.stop(a.child)
+    const prepared = controlled(homes, { type: "boot", fixtureAncestry: process.platform === "win32", listenerOff: true })
+    a.child = await homes.start(a.home, prepared)
+    await prepared.cut("n.listener.before-bind")
+  })
 }

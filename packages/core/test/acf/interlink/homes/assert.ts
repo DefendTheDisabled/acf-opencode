@@ -1,6 +1,7 @@
 // CP-ocp-115: read actual fixture facts, not a second copy of K's state machine.
 import { Database } from "bun:sqlite"
 import path from "node:path"
+import { rows as readKRows } from "../peer/h/read"
 import { type Home, request, until } from "./home"
 import { beneath, canonical, object } from "./manifest"
 import { fixtureAgent, fixtureModel, type Intent, type Side, type Tool, type scriptedModel } from "./model"
@@ -30,7 +31,7 @@ export function requireFact(value: unknown, message: string): asserts value {
 }
 
 // Only an already-created home's canonical named file. No broad search, writes, or open connection between probes.
-async function rows<T>(home: Home, sql: string, ...args: (string | number)[]) {
+async function fixtureRead<T>(home: Home, read: (database: Database) => T) {
   requireFact(beneath(home.roots.home, home.roots.database), "Fixture database path escaped its home")
   const database = new Database(await canonical(home.roots.database, "file"), {
     readonly: true,
@@ -38,15 +39,26 @@ async function rows<T>(home: Home, sql: string, ...args: (string | number)[]) {
     strict: true,
   })
   try {
+    return read(database)
+  } finally {
+    database.close(true)
+  }
+}
+
+function rows<T>(home: Home, sql: string, ...args: (string | number)[]) {
+  return fixtureRead(home, (database) => {
     const statement = database.query<T, (string | number)[]>(sql)
     try {
       return statement.all(...args)
     } finally {
       statement.finalize()
     }
-  } finally {
-    database.close(true)
-  }
+  })
+}
+
+// Legacy canonical waits only. K's H verdicts use stopped snapshots, never this live transaction.
+function peerWait(home: Home) {
+  return fixtureRead(home, (db) => db.transaction(() => readKRows(db))())
 }
 
 function post(home: Home, endpoint: `/${string}`, payload?: unknown, directory?: string) {
@@ -102,6 +114,17 @@ export async function firstTurn(home: Home, started: string, title: string, repl
     started,
   )
   requireFact(successfulReply(assistants[0], reply), "The new session did not persist its successful first native reply")
+}
+
+export function nativePeerRecipient(home: Home, item: string, sender: string) {
+  return until(async () => {
+    const found = await rows<{ session_id: string }>(home, `SELECT session_id FROM session_message
+      WHERE id = ? AND type = 'user'
+        AND json_extract(data, '$.metadata.acf.origin.channel') = 'interlink-peer'
+        AND json_extract(data, '$.metadata.acf.origin.attested.service') = ?`, item, sender)
+    requireFact(found.length < 2, "One peer item appeared in multiple native sessions")
+    return found[0]?.session_id
+  }, 20_000, "native attested input for the recorded peer item")
 }
 
 function successfulReply(row: { data: string } | undefined, reply: string) {
@@ -302,14 +325,8 @@ export function launchMetadata(raw: unknown, expected: { id: string; peer_servic
 export async function item(home: Home, call: Call, kind: "task" | "message" | "start") {
   return until(
     async () => {
-      const found = await rows<Item>(
-        home,
-        `SELECT id, delivery, peer_service, peer_session, task_state, return_id
-      FROM _acf_interlink_out WHERE local_session = ? AND local_message = ? AND local_call = ? AND kind = ?`,
-        call.session,
-        call.message,
-        call.call,
-        kind,
+      const found = (await peerWait(home)).outbox.filter(
+        (row) => row.local_session === call.session && row.local_message === call.message && row.local_call === call.call && row.kind === kind,
       )
       requireFact(found.length < 2, "The native call produced more than one outbox record")
       const row = found[0]
@@ -326,33 +343,14 @@ export async function cancellation(caller: Home, receiver: Home, call: Call, tas
   // K keys cancel on (task, notice_key), not on the tool call triple used for task/message/start.
   return until(
     async () => {
-      const sent = (
-        await rows<{ id: string; delivery: string }>(
-          caller,
-          `SELECT id, delivery FROM _acf_interlink_out
-       WHERE kind = 'cancel' AND notice_key = 'cancel' AND task = ? AND local_session = ? AND peer_service = ?`,
-          task.id,
-          call.session,
-          task.peer_service,
-        )
-      )[0]
+      const sent = (await peerWait(caller)).outbox.find(
+        (row) => row.kind === "cancel" && row.notice_key === "cancel" && row.task === task.id &&
+          row.local_session === call.session && row.peer_service === task.peer_service,
+      )
       if (sent?.delivery !== "accepted") return
-      const accepted = (
-        await rows<{ decision: string }>(
-          receiver,
-          "SELECT decision FROM _acf_interlink_in WHERE id = ? AND peer_service = ? AND kind = 'cancel'",
-          sent.id,
-          sourceService,
-        )
-      )[0]
-      const target = (
-        await rows<{ state: string | null; read_seq: number | null }>(
-          receiver,
-          "SELECT state, read_seq FROM _acf_interlink WHERE id = ? AND peer_service = ?",
-          task.id,
-          sourceService,
-        )
-      )[0]
+      const { receipts, peerRows } = await peerWait(receiver)
+      const accepted = receipts.find((row) => row.id === sent.id && row.peer_service === sourceService && row.kind === "cancel")
+      const target = peerRows.find((row) => row.id === task.id && row.peer_service === sourceService)
       requireFact(
         accepted?.decision === "accepted" && target?.state === "cancelled" && target.read_seq === null,
         "Cancel was not accepted by the right receiver with the target still unread",
@@ -372,41 +370,27 @@ export async function received(
 ) {
   return until(
     async () => {
-      const proof = (
-        await rows<{
-          sender_session: string | null
-          peer_session: string
-          recipient_session: string
-          created: number
-          admitted: string
-          decision: string
-          read_seq: number | null
-          channel: string | null
-          attested: string | null
-        }>(
-          home,
-          `SELECT r.sender_session, r.peer_session, r.recipient_session, r.created, r.admitted, r.read_seq, i.decision,
-              json_extract(m.data, '$.metadata.acf.origin.channel') AS channel,
-              json_extract(m.data, '$.metadata.acf.origin.attested.service') AS attested
-       FROM _acf_interlink r JOIN _acf_interlink_in i ON i.id = r.id AND i.peer_service = r.peer_service
-       LEFT JOIN session_message m ON m.id = r.id AND m.session_id = r.recipient_session
-       WHERE r.id = ? AND r.peer_service = ?`,
-          id,
-          from.service,
-        )
-      )[0]
-      if (!proof) return
+      const { receipts, peerRows } = await peerWait(home)
+      const proof = peerRows.find((row) => row.id === id && row.peer_service === from.service)
+      const decision = receipts.find((row) => row.id === id && row.peer_service === from.service)?.decision
+      if (!proof || !decision) return
       requireFact(
         proof.sender_session === null &&
           proof.peer_session === from.session &&
-          proof.decision === "accepted" &&
+          decision === "accepted" &&
           (options.expected === undefined || proof.recipient_session === options.expected) &&
-          proof.created === Number(options.created ?? false),
+          proof.created === (options.created ?? false),
         "Receipt or durable peer attribution differs from the expected home/session",
       )
       if (options.unread) requireFact(proof.read_seq === null, "Queued cancel fixture was read before cancellation")
-      else if (proof.channel !== "interlink-peer" || proof.attested !== from.service || proof.admitted !== "read")
-        return
+      else {
+        if (proof.admitted !== "read") return
+        const [origin] = await rows<{ channel: string | null; attested: string | null }>(home,
+          `SELECT json_extract(data, '$.metadata.acf.origin.channel') AS channel,
+                  json_extract(data, '$.metadata.acf.origin.attested.service') AS attested
+           FROM session_message WHERE id = ? AND session_id = ?`, id, proof.recipient_session)
+        if (origin?.channel !== "interlink-peer" || origin.attested !== from.service) return
+      }
       return proof
     },
     30_000,
@@ -417,13 +401,7 @@ export async function received(
 export async function terminalTask(home: Home, task: Item, want: "returned" | "cancelled") {
   return until(
     async () => {
-      const result = (
-        await rows<{ task_state: string | null; return_id: string | null }>(
-          home,
-          "SELECT task_state, return_id FROM _acf_interlink_out WHERE id = ?",
-          task.id,
-        )
-      )[0]
+      const result = (await peerWait(home)).outbox.find((row) => row.id === task.id)
       if (result?.task_state !== want) return
       return result
     },
@@ -445,10 +423,6 @@ export async function sameService(home: Home, call: Call, holder: string) {
     matches.length === 1 && matches[0].recipient_session === holder && matches[0].admitted === "read",
     "Same-service send did not create the expected native read row",
   )
-  const peerTable = await rows<{ name: string }>(
-    home,
-    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = '_acf_interlink_out'",
-  )
-  requireFact(peerTable.length === 0, "Never-enrolled control unexpectedly has a peer outbox")
+  requireFact(!(await peerWait(home)).present.outbox, "Never-enrolled control unexpectedly has a peer outbox")
   return matches[0].id
 }
