@@ -46,6 +46,8 @@ export type StoreCut =
   | "guard-tracked"
   | "snapshot-ready"
   | "validity-return"
+  | "repair-held"
+  | "vault-parent-held"
 export type BackendControls = {
   readonly cut?: (name: StoreCut) => void
   /** Internal fixture controls; neither startup config nor K supplies these. */
@@ -74,6 +76,8 @@ export interface Backend {
   checkAncestors(path: string): void
   /** Tighten one exact owner-held regular file's private metadata, then read it back; true when it changed. */
   repairFile(path: string): boolean
+  /** Keep an existing folder from becoming a reparse point until the release, while a new vault is created in it. */
+  holdParent(path: string): Release
   close(): void
 }
 
@@ -159,7 +163,7 @@ export type Reference = {
 }
 export type LeaseHolder = { kind: "helper" | "service"; pid: number; birth: string; executable: string }
 export type HomeLease = { readonly home: BoundObject; readonly holder: LeaseHolder; readonly release: Release }
-type HeldLease = { home: BoundObject; released: boolean; publishing?: Promise<void> }
+type HeldLease = { home: BoundObject; released: boolean; diagnostic: string; publishing?: Promise<void> }
 export type AddressPublication = { type: "published"; generation: string; addressVersion: string; recordID: string }
 interface AddressOptions {
   readonly signal?: AbortSignal
@@ -178,6 +182,13 @@ export class StoreError extends Error {
   }
 }
 
+/** An exact path quoted for an operator, with bidirectional formatting characters escaped so it reads as it is. */
+const display = (path: string) =>
+  JSON.stringify(path).replace(
+    /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  )
+
 /** Operator-only: the exact refused vault object and observed problem; never file contents. */
 export class RepairRefused extends Error {
   constructor(
@@ -185,9 +196,14 @@ export class RepairRefused extends Error {
     readonly problem: string,
     /** True only when this object's permissions were already changed before the refusal. */
     readonly changed = false,
+    /** The refused object is this home's key: its custody, hence its secrecy, is unverified. */
+    key = false,
   ) {
     super(
-      `Cannot repair ${JSON.stringify(path)}: ${problem}. The vault owner must correct custody by hand before retrying.`,
+      `Cannot repair ${display(path)}: ${problem}. The vault owner must correct custody by hand before retrying.` +
+        (key
+          ? " This home key's custody could not be verified, so its secrecy cannot be assured; if exposure cannot be ruled out, use commissioned retirement of the original grant, then enroll with a fresh key."
+          : ""),
     )
   }
 }
@@ -200,7 +216,7 @@ export class CustodyRefused extends StoreError {
   ) {
     super(
       "vault",
-      `The vault's folder chain is not safe at ${JSON.stringify(path)}: ${problem}. Move the vault beneath folders no other account can change, or have that folder's owner restrict it, then retry.`,
+      `The vault's folder chain is not safe at ${display(path)}: ${problem}. Move the vault beneath folders no other account can change, or have that folder's owner restrict it, then retry.`,
     )
   }
 }
@@ -214,7 +230,7 @@ export class RepairIncomplete extends Error {
     keyTightened: boolean,
   ) {
     super(
-      `${reason} Permissions already tightened before this stop: ${tightened.map((item) => JSON.stringify(item)).join(", ")}. No other object was changed.` +
+      `${reason} Permissions already tightened before this stop: ${tightened.map(display).join(", ")}. No other object was changed.` +
         (keyTightened
           ? " The home key was among them, so its past secrecy cannot be assured; use commissioned retirement of the original grant, then enroll with a fresh key."
           : ""),
@@ -597,37 +613,34 @@ export async function open(
     controls?: BackendControls
   } = {},
 ): Promise<Vault> {
-  if (typeof Bun === "undefined" || process.arch !== "x64" || !isAbsolute(path))
-    throw new StoreError("vault", "Unsupported runtime or vault path")
-  const backend =
-    process.platform === "win32"
-      ? (await import("./store.win32.js")).InterlinkNetworkStoreWin32.make(options.controls)
-      : process.platform === "linux"
-        ? (await import("./store.posix.js")).InterlinkNetworkStorePosix.make(options.controls)
-        : null
-  if (!backend) throw new StoreError("vault", "Unsupported private-store platform")
+  const backend = await platformBackend(path, options.controls)
+  // Repair keeps its own refusal; every other mode reports a custody fault, the service's fixed vault fact.
+  const refusal = (error: unknown) =>
+    !options.repair && error instanceof RepairRefused ? new CustodyRefused(error.path, error.problem) : error
+  let hold: Release | undefined
   try {
-    // Walk the real chain (volume GUID / procfs path), so a drive substitution or junction cannot hide an ancestor.
+    // The real chain (volume GUID / procfs path), so a drive substitution or junction cannot hide an ancestor.
+    let real = resolved(backend, path)
+    if (real === undefined && options.create) {
+      // A new vault: hold its real parent first, so the folder walked is the one the vault is created in.
+      const parent = resolved(backend, dirname(path))
+      if (parent !== undefined) {
+        try {
+          hold = backend.holdParent(parent)
+        } catch (error) {
+          throw refusal(error)
+        }
+        options.controls?.cut?.("vault-parent-held")
+        if (resolved(backend, dirname(path)) !== parent) throw refusal(new RepairRefused(parent, "the folder changed"))
+        real = join(parent, basename(path))
+      }
+    }
     if (options.repair || options.ancestors) {
-      let real: string | undefined
-      try {
-        real = backend.canonical(path).canonicalPath
-      } catch {
-        // A vault that does not exist yet is checked from its real parent, before anything is created.
-        if (options.create && !options.repair)
-          try {
-            real = join(backend.canonical(dirname(path)).canonicalPath, basename(path))
-          } catch {}
-      }
-      if (real === undefined) {
-        if (options.repair) throw new RepairRefused(path, "the vault folder could not be resolved")
-        throw new CustodyRefused(path, "the vault folder could not be resolved")
-      }
+      if (real === undefined) throw refusal(new RepairRefused(path, "the vault folder could not be resolved"))
       try {
         backend.checkAncestors(real)
       } catch (error) {
-        if (!options.repair && error instanceof RepairRefused) throw new CustodyRefused(error.path, error.problem)
-        throw error
+        throw refusal(error)
       }
     }
     const directory = (selected: string, create: boolean) => {
@@ -639,15 +652,72 @@ export async function open(
       }
     }
     directory(path, options.create === true)
-    const root = backend.canonical(path).canonicalPath
+    const root = resolved(backend, path)
+    if (root === undefined) throw new StoreError("vault", "The private store folder could not be resolved")
     directory(root, false)
     if (!options.leaseOnly) directory(join(root, "keys"), options.create === true)
     directory(join(root, "leases"), options.create === true)
     return new Vault(root, backend, options.controls)
   } catch (cause) {
     backend.close()
-    throw cause
+    throw refusal(cause)
+  } finally {
+    hold?.()
   }
+}
+
+/** Read-only: the same parent-folder walk enroll, renew and start apply, for inspect. Creates and holds nothing. */
+export async function custody(path: string): Promise<Custody> {
+  const backend = await platformBackend(path)
+  try {
+    let real = resolved(backend, path)
+    if (real === undefined) {
+      const parent = resolved(backend, dirname(path))
+      if (parent === undefined) return { type: "unsafe", path, problem: "the vault folder could not be resolved" }
+      real = join(parent, basename(path))
+    }
+    backend.checkAncestors(real)
+    return { type: "safe" }
+  } catch (error) {
+    if (error instanceof RepairRefused || error instanceof CustodyRefused)
+      return { type: "unsafe", path: error.path, problem: error.problem }
+    throw error
+  } finally {
+    backend.close()
+  }
+}
+
+async function platformBackend(path: string, controls?: BackendControls): Promise<Backend> {
+  if (typeof Bun === "undefined" || process.arch !== "x64" || !isAbsolute(path))
+    throw new StoreError("vault", "Unsupported runtime or vault path")
+  const backend =
+    process.platform === "win32"
+      ? (await import("./store.win32.js")).InterlinkNetworkStoreWin32.make(controls)
+      : process.platform === "linux"
+        ? (await import("./store.posix.js")).InterlinkNetworkStorePosix.make(controls)
+        : null
+  if (!backend) throw new StoreError("vault", "Unsupported private-store platform")
+  return backend
+}
+
+/**
+ * The folder's real path, or undefined when it cannot be opened. Windows folds case for comparison; NTFS does not
+ * expand ß to SS, so the folded spelling must name the very same object before it is used for a walk or I/O.
+ */
+function resolved(backend: Backend, folder: string): string | undefined {
+  let bound: BoundObject
+  try {
+    bound = backend.canonical(folder)
+  } catch {
+    return undefined
+  }
+  let again: BoundObject | undefined
+  try {
+    again = backend.canonical(bound.canonicalPath)
+  } catch {}
+  if (!again || !same(again.platformObjectIdentity, bound.platformObjectIdentity))
+    throw new RepairRefused(folder, "its case-folded path names another folder or none")
+  return bound.canonicalPath
 }
 
 export class Vault {
@@ -669,17 +739,6 @@ export class Vault {
     this.backend.close()
     this.closed = true
   }
-  /** Read-only report of the same parent-folder walk enroll, renew and start require. */
-  custody(): Custody {
-    if (this.closed) throw new StoreError("vault", "The private store is closed")
-    try {
-      this.backend.checkAncestors(this.path)
-      return { type: "safe" }
-    } catch (error) {
-      if (error instanceof RepairRefused) return { type: "unsafe", path: error.path, problem: error.problem }
-      throw error
-    }
-  }
   bind(paths: FolderPaths): HomeBinding {
     const result = {
       home: this.backend.canonical(paths.home),
@@ -690,7 +749,8 @@ export class Vault {
       throw new StoreError("vault", "The private store must stay outside every enrolled copy root")
     return result
   }
-  lease(homeRoot: string, holder: LeaseHolder, existingOnly = false): HomeLease | Busy {
+  /** `describe: false` defers the holder diagnostic, so a caller can recheck its target before writing anything more. */
+  lease(homeRoot: string, holder: LeaseHolder, existingOnly = false, describe = !existingOnly): HomeLease | Busy {
     if (this.closed) throw new StoreError("vault", "The private store is closed")
     const home = this.backend.canonical(homeRoot)
     const name = createHash("sha256")
@@ -706,7 +766,11 @@ export class Vault {
       throw error
     }
     if (!releaseHandle) return busy("The enrolled home lease is held by another start or helper")
-    const held: HeldLease = { home: structuredClone(home), released: false }
+    const held: HeldLease = {
+      home: structuredClone(home),
+      released: false,
+      diagnostic: join(this.path, "leases", `${name}.json`),
+    }
     const lease: HomeLease = Object.freeze({
       home: structuredClone(home),
       holder: Object.freeze({ ...holder }),
@@ -720,18 +784,24 @@ export class Vault {
     })
     this.leases.set(lease, held)
     try {
-      // Diagnostic metadata is not ownership authority; the lock is never renamed or deleted.
-      if (!existingOnly)
-        this.backend.write(
-          join(this.path, "leases", `${name}.json`),
-          new TextEncoder().encode(InterlinkNetworkCodec.canonical({ ...holder, home: home.canonicalPath })),
-          true,
-        )
+      if (describe) this.writeDiagnostic(held, lease.holder)
     } catch (cause) {
       lease.release()
       throw cause
     }
     return lease
+  }
+  /** Write the deferred holder diagnostic for a lease this vault still holds. */
+  describe(lease: HomeLease) {
+    this.writeDiagnostic(this.requireLease(lease), lease.holder)
+  }
+  private writeDiagnostic(held: HeldLease, holder: LeaseHolder) {
+    // Diagnostic metadata is not ownership authority; the lock is never renamed or deleted.
+    this.backend.write(
+      held.diagnostic,
+      new TextEncoder().encode(InterlinkNetworkCodec.canonical({ ...holder, home: held.home.canonicalPath })),
+      true,
+    )
   }
   private requireLease(lease: HomeLease): HeldLease {
     const held = this.leases.get(lease)
@@ -875,7 +945,13 @@ export class Vault {
       )
         throw new StoreError("identity", "The target's exact key reference could not be verified")
       keyPath = join(this.path, stored.relativeFile)
-      const keyTightened = repair(keyPath)
+      let keyTightened: boolean
+      try {
+        keyTightened = repair(keyPath)
+      } catch (cause) {
+        if (!(cause instanceof RepairRefused)) throw cause
+        throw new RepairRefused(cause.path, cause.problem, cause.changed, true)
+      }
       return { registryTightened, keyTightened }
     } catch (cause) {
       if (!tightened.length) throw cause
@@ -885,7 +961,17 @@ export class Vault {
           : "Permission repair stopped before completion."
       throw new RepairIncomplete(tightened, reason, keyPath !== undefined && tightened.includes(keyPath))
     } finally {
-      release()
+      try {
+        release()
+      } catch (cause) {
+        // A cleanup failure must not erase the record of what was already tightened.
+        if (!tightened.length) throw cause
+        throw new RepairIncomplete(
+          tightened,
+          "The registry guard could not be released cleanly.",
+          keyPath !== undefined && tightened.includes(keyPath),
+        )
+      }
     }
   }
   publish(lease: HomeLease, expected: string | null, candidate: unknown): Publication | Busy {

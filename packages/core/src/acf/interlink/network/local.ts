@@ -1,10 +1,11 @@
 // ACF: CP-ocp-114. Stopped-home membership acts over the same lease, guard and lossless writer as the service.
 import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { basename } from "node:path"
-import type { Busy, ServiceID } from "./contract.js"
+import type { Busy, HostID, ServiceID } from "./contract.js"
 import { InterlinkNetworkIdentity as ID } from "./identity.js"
 import { issueAnchor, issueHome } from "./issue.js"
 import {
+  BackendError,
   exactGrant,
   existingGrant,
   helperProfile,
@@ -263,10 +264,23 @@ export async function renew(vault: Vault, lease: HomeLease, paths: FolderPaths, 
   }
 }
 
-export function retire(vault: Vault, lease: HomeLease, paths: FolderPaths, ref: Reference, originalGrant: string) {
+/** `profileID` comes from a reference naming this vault; an unreferenced grant is looked up in the active profile. */
+export function retire(
+  vault: Vault,
+  lease: HomeLease,
+  paths: FolderPaths,
+  profileID: HostID | undefined,
+  originalGrant: string,
+) {
   const at = Date.now()
   const registry = notBusy(vault.helperSnapshot(lease))!
-  const { value, own, end } = exactGrant(registry, vault.bind(paths), ref.profileID, originalGrant, at)
+  const { value, own, end } = exactGrant(
+    registry,
+    vault.bind(paths),
+    profileID ?? registry.activeProfileID,
+    originalGrant,
+    at,
+  )
   if (end?.type === "held") throw new StoreError("identity", "The original grant's end cannot be verified")
   const receipt = (endRecordID: string, revokedAt: number, generation: string) => ({
     type: "retired" as const,
@@ -327,8 +341,31 @@ export function inspect(vault: Vault, paths: FolderPaths, ref: Reference) {
           : unissuedOwnAddress(profile, value)
             ? unissued
             : "The reference matches its verified home grant.",
-    custody: vault.custody(),
   }
+}
+
+/**
+ * Read-only: a current grant for these exact folders in this vault that no reference names here — an uncertain or
+ * lost first enrollment, or the losing side of two concurrent first enrollments into different vaults.
+ */
+export function unreferenced(vault: Vault, paths: FolderPaths) {
+  let registry: Registry | null
+  try {
+    registry = notBusy(vault.helperSnapshot(undefined))
+  } catch (error) {
+    if (error instanceof BackendError && error.code === 2) return { type: "none" as const, generation: null }
+    throw error
+  }
+  if (!registry) return { type: "none" as const, generation: null }
+  const found = existingGrant(registry, vault.bind(paths), Date.now())
+  return found
+    ? {
+        type: "unreferenced" as const,
+        homeGrantID: found.grant.grantID,
+        serviceID: found.serviceID,
+        generation: registry.generation,
+      }
+    : { type: "none" as const, generation: registry.generation }
 }
 
 export function repair(vault: Vault, lease: HomeLease, paths: FolderPaths, ref: Reference) {
@@ -337,13 +374,16 @@ export function repair(vault: Vault, lease: HomeLease, paths: FolderPaths, ref: 
     type: "permissions-checked" as const,
     registryTightened: result.registryTightened,
     keyTightened: result.keyTightened,
-    observation: result.keyTightened
-      ? "The home key's permissions did not match owner-only custody and were tightened, so its past secrecy cannot be assured. Use commissioned retirement of the original grant, then enroll with a fresh key."
-      : result.registryTightened
-        ? "The shared registry's permissions are private now; the home key was already private. Past exposure was not checked."
-        : "The shared registry and the home key were already private; nothing was changed.",
+    observation:
+      (result.keyTightened
+        ? "The home key's permissions did not match owner-only custody and were tightened, so its past secrecy cannot be assured. Use commissioned retirement of the original grant, then enroll with a fresh key."
+        : result.registryTightened
+          ? "The shared registry's permissions are private now; the home key was already private. Past exposure was not checked."
+          : "The shared registry and the home key were already private; nothing was changed.") + signerNote,
   }
 }
+const signerNote =
+  " The host's shared enrollment signer key is outside this repair and was not inspected; its custody is the vault owner's to verify by hand."
 
 export function safeFailure(error: unknown) {
   return error instanceof StoreError || error instanceof RepairRefused || error instanceof RepairIncomplete

@@ -11,12 +11,13 @@ export const peerStore: {
   /** The store's existing fixture fault point. */
   cut: ((name: string) => void) | undefined
   /**
-   * TEST-ONLY STUB (Windows): no folder these tests may use has a safe parent chain (the authorized scratch root grants
-   * Authenticated Users Modify), so Windows success paths drop the vault-ancestry walk unless this is set. Every Linux
-   * run uses the actual walk. The real Windows success path is CP-ocp-115's actual-home residual.
+   * TEST-ONLY STUB (Windows), off by default: no folder these tests may use has a safe parent chain (the authorized
+   * scratch root grants Authenticated Users Modify), so a success-path test body sets this to drop the vault-ancestry
+   * walk, and its wrapper clears it. It never applies on Linux. The real Windows success path is CP-ocp-115's
+   * actual-home residual.
    */
-  realWalk: boolean
-} = { cut: undefined, realWalk: false }
+  stubWalk: boolean
+} = { cut: undefined, stubWalk: false }
 
 mock.module("@opencode/core/acf/interlink/network/store", () => ({
   ...real,
@@ -25,7 +26,7 @@ mock.module("@opencode/core/acf/interlink/network/store", () => ({
     open: (vault: string, options: Parameters<typeof realOpen>[1] = {}) =>
       realOpen(vault, {
         ...options,
-        ancestors: windows && !peerStore.realWalk ? false : options.ancestors,
+        ancestors: windows && peerStore.stubWalk ? false : options.ancestors,
         controls: { cut: (name) => peerStore.cut?.(name) },
       }),
   },

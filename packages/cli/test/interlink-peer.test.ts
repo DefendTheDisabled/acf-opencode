@@ -39,10 +39,12 @@ async function fixture(root: string, label: string) {
 function check(name: string, perform: (root: string) => Promise<void>) {
   test(name, async () => {
     const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-peer-helper-"))
+    // Windows success paths in this file use the labelled test-only walk stub; the custody test turns it off.
+    peerStore.stubWalk = true
     try {
       await perform(root)
     } finally {
-      peerStore.realWalk = false
+      peerStore.stubWalk = false
       if (!windows) await chmod(root, 0o700)
       await rm(root, { recursive: true, force: true })
     }
@@ -52,7 +54,7 @@ function check(name: string, perform: (root: string) => Promise<void>) {
 check("N-T-HELPER custody: the CLI's enroll names the unsafe vault folder and writes nothing", async (root) => {
   const a = await fixture(root, "Fixture-A")
   if (windows)
-    peerStore.realWalk = true // The real walk meets the fixture's own inherited-Modify folder.
+    peerStore.stubWalk = false // The real walk meets the fixture's own inherited-Modify folder.
   else await chmod(root, 0o757)
   const message = await run(["enroll", ...a.args]).then(
     (value) => `unexpected ${JSON.stringify(value)}`,
@@ -165,7 +167,8 @@ check(
     const config = path.join(f.config, "service-local.json")
     await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: path.join(f.data, "other.db") } }))
     await expect(run(["enroll", ...f.args])).rejects.toThrow("declared database")
-    expect(await readdir(f.state)).toEqual([])
+    // Both refusals come from the read-only preflight: no vault, lease or diagnostic was created first.
+    expect([await readdir(f.state), await readdir(root)]).toEqual([[], ["Fixture"]])
     await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: f.database } }))
     const reg = path.join(f.state, "service-local.json")
     const original = '{"pid":1,"password":"Fixture-password-000000"}'
@@ -174,7 +177,7 @@ check(
     expect(refused).toContain("service-local.json")
     expect(refused).not.toContain("Fixture-password-000000")
     expect(await readFile(reg, "utf8")).toBe(original)
-    expect(await readdir(f.state)).toEqual(["service-local.json"])
+    expect([await readdir(f.state), await readdir(root)]).toEqual([["service-local.json"], ["Fixture"]])
   },
 )
 

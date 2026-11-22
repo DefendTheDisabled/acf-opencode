@@ -1,6 +1,6 @@
 // ACF: CP-ocp-114 (N-T-HELPER permission repair: actual FFI tightening and readback, refusals beside healthy controls).
 import { describe, expect, test } from "bun:test"
-import { existsSync } from "node:fs"
+import { existsSync, unlinkSync } from "node:fs"
 import { chmod, chown, link, mkdir, readdir, readFile, rm, rmdir, symlink, unlink } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "../../../fixture/tmpdir.js"
@@ -17,6 +17,7 @@ import {
   users,
   USERS,
   widenDirectory,
+  writeDataOpen,
 } from "./acl.fixtures.js"
 import { holder, storeFixture } from "./store.fixtures.js"
 
@@ -135,6 +136,41 @@ describe("file repair (actual FFI)", () => {
     expect(f.io.repairFile(name)).toBe(true)
     expect(isPrivate(await observe(name))).toBe(true)
   })
+
+  test.skipIf(!windows)(
+    "Windows: the repair handle excludes any other delete of the exact file until readback",
+    async () => {
+      await using root = await tmpdir("peer-repair-held-")
+      const dir = join(root.path, "private")
+      const file = join(dir, "fixture.bin")
+      // Share checks do not depend on the principal: this process's own delete stands in for an account the widened
+      // file's DACL would let delete it.
+      const attempts: string[] = []
+      const { InterlinkNetworkStoreWin32 } = await import("../../../../src/acf/interlink/network/store.win32.js")
+      const io = InterlinkNetworkStoreWin32.make({
+        cut: (name) => {
+          if (name !== "repair-held") return
+          try {
+            unlinkSync(file)
+            attempts.push("deleted")
+          } catch (error) {
+            attempts.push((error as NodeJS.ErrnoException).code ?? "error")
+          }
+        },
+      })
+      try {
+        io.directory(dir, true)
+        io.write(file, bytes, true)
+        await damage(file, "wide")
+        expect(io.repairFile(file)).toBe(true)
+        expect(attempts).toEqual(["EBUSY"])
+        expect(existsSync(file)).toBe(true)
+        expect(isPrivate(await observe(file))).toBe(true)
+      } finally {
+        io.close()
+      }
+    },
+  )
 
   test.skipIf(!root0)(
     "root lane: a foreign-owned file is refused unchanged; the owner's file is repaired",
@@ -263,7 +299,7 @@ describe("ancestor custody (read-only walk)", () => {
   )
 })
 
-describe("vault custody for new or extended authority (Store.open ancestors, Vault.custody)", () => {
+describe("vault custody for new or extended authority (Store.open ancestors, Store.custody)", () => {
   const attempt = (path: string, options: Parameters<typeof Store.open>[1]) =>
     Store.open(path, options).then(
       (vault) => {
@@ -312,7 +348,7 @@ describe("vault custody for new or extended authority (Store.open ancestors, Vau
     }
   })
 
-  test("an existing vault: the walk refuses at its unsafe folder, and custody() reports the same read-only", async () => {
+  test("an existing vault: the walk refuses at its unsafe folder, and Store.custody reports the same read-only", async () => {
     await using root = await tmpdir("peer-custody-existing-")
     const f = await storeFixture(root.path)
     f.vault.close()
@@ -321,25 +357,72 @@ describe("vault custody for new or extended authority (Store.open ancestors, Vau
       if (!windows) await chmod(root.path, 0o757)
       const unsafeAt = io.canonical(root.path).canonicalPath
       expect(custodyRefused(await attempt(f.vault.path, { ancestors: true })).path).toBe(unsafeAt)
-      const store = await Store.open(f.vault.path)
-      try {
-        expect(store.custody()).toEqual({
-          type: "unsafe",
-          path: unsafeAt,
-          problem: "other accounts can write to the ancestor",
-        })
-        if (!windows) {
-          await chmod(root.path, 0o700)
-          expect(store.custody()).toEqual({ type: "safe" })
-          expect(await attempt(f.vault.path, { ancestors: true })).toBeNull()
-        }
-      } finally {
-        store.close()
+      const unsafe = { type: "unsafe" as const, path: unsafeAt, problem: "other accounts can write to the ancestor" }
+      expect(await Store.custody(f.vault.path)).toEqual(unsafe)
+      // A vault that does not exist yet is reported from its real parent, creating nothing.
+      expect(await Store.custody(join(root.path, "Fixture-new"))).toEqual(unsafe)
+      expect(existsSync(join(root.path, "Fixture-new"))).toBe(false)
+      if (!windows) {
+        await chmod(root.path, 0o700)
+        expect(await Store.custody(f.vault.path)).toEqual({ type: "safe" })
+        expect(await attempt(f.vault.path, { ancestors: true })).toBeNull()
       }
     } finally {
       io.close()
     }
   })
+
+  test.skipIf(!windows)(
+    "Windows: a new vault's parent cannot become a junction until the vault exists in it",
+    async () => {
+      await using root = await tmpdir("peer-custody-hold-")
+      const parent = join(root.path, "parent")
+      await mkdir(parent)
+      const vault = join(parent, "Fixture-vault")
+      // Another account's create-file (FILE_WRITE_DATA) open of an EMPTY folder can set a mount point on it; share checks
+      // do not depend on the principal, so this process's own write-data open stands in for that account.
+      const during: number[] = []
+      const store = await Store.open(vault, {
+        create: true,
+        controls: { cut: (name) => void (name === "vault-parent-held" && during.push(writeDataOpen(parent))) },
+      })
+      store.close()
+      expect(during).toEqual([32]) // ERROR_SHARING_VIOLATION while held.
+      expect(existsSync(vault)).toBe(true) // Created inside the held folder.
+      expect(writeDataOpen(parent)).toBe(0) // Released: the same open now succeeds (on a non-empty folder).
+    },
+  )
+
+  test.skipIf(!windows)(
+    "Windows: a case-folded vault path that names another folder is refused, never used",
+    async () => {
+      await using root = await tmpdir("peer-custody-fold-")
+      const io = await backend()
+      try {
+        // NTFS's upper-case table does not expand ß, so these are two folders; JavaScript folds both to STRASSE.
+        const real = join(root.path, "Straße"),
+          lookalike = join(root.path, "STRASSE")
+        await mkdir(real)
+        await mkdir(lookalike)
+        io.directory(join(real, "vault"), true)
+        ;(await Store.open(join(lookalike, "vault"), { create: true })).close() // Control: a stable spelling opens.
+        for (const [mode, options] of [
+          ["default", {}],
+          ["custody", { ancestors: true }],
+          ["repair", { repair: true }],
+        ] as const) {
+          const refusal = await attempt(join(real, "vault"), options)
+          const kind = mode === "repair" ? Store.RepairRefused : Store.CustodyRefused
+          expect([mode, refusal instanceof kind && refusal.problem]).toEqual([
+            mode,
+            "its case-folded path names another folder or none",
+          ])
+        }
+      } finally {
+        io.close()
+      }
+    },
+  )
 })
 
 describe("store repair under the existing lease and guard", () => {
@@ -477,6 +560,8 @@ describe("store repair under the existing lease and guard", () => {
     expect(error.message).toContain("hard link")
     expect(error.message).toContain(JSON.stringify(s.real.registry))
     expect(error.message).not.toContain("home key was among them")
+    // The refused key was not inspected, so its secrecy is unverified, not claimed exposed or repaired.
+    expect(error.message).toContain("This home key's custody could not be verified, so its secrecy cannot be assured")
     expect(isPrivate(await observe(s.paths.registry))).toBe(true)
     expect(await observe(s.paths.keyA)).toEqual(key)
     await unlink(extra)
@@ -486,6 +571,12 @@ describe("store repair under the existing lease and guard", () => {
       `Permissions already tightened before this stop: ${JSON.stringify(s.real.registry)}`,
     )
     expect(await observe(s.paths.keyA)).toEqual(key)
+    // A key refused with nothing tightened before it still carries the secrecy statement.
+    await link(s.paths.keyA, extra)
+    expect(() => s.store.repairPermissions(lease, s.f.pathsA, s.f.referenceA)).toThrow(
+      "This home key's custody could not be verified, so its secrecy cannot be assured",
+    )
+    await unlink(extra)
   })
 
   test.skipIf(windows)("an unsafe lease namespace is refused in repair mode, not bootstrapped", async () => {

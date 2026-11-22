@@ -361,6 +361,7 @@ export function make(controls: BackendControls = {}): Backend {
       // O_NONBLOCK prevents an unexpected FIFO from blocking before its kind is refused.
       const fd = native.openat(target.fd, bytes(target.name), cloexec | nofollow | 0o4000, 0)
       if (fd < 0) throw new RepairRefused(path, errno() === 40 ? "symbolic link" : "file is unavailable")
+      let changed = false
       try {
         noninherited(fd)
         const value = stat(fd)
@@ -378,6 +379,7 @@ export function make(controls: BackendControls = {}): Backend {
             throw cause
         }
         if (native.fchmod(fd, 0o600) !== 0) throw fail("repair-mode")
+        changed = true
         try {
           if (native.fremovexattr(fd, bytes("system.posix_acl_access")) !== 0 && errno() !== 61)
             throw fail("repair-acl")
@@ -391,8 +393,16 @@ export function make(controls: BackendControls = {}): Backend {
         }
         return true
       } finally {
-        close(fd)
+        try {
+          close(fd)
+        } catch (cause) {
+          // A cleanup failure must not erase the record that this file's mode already changed.
+          if (changed) throw new RepairRefused(path, "its mode changed but its descriptor could not be closed", true)
+          throw cause
+        }
       }
     },
+    // A safe POSIX parent grants no other account write, so nothing can replace it before the vault exists.
+    holdParent: () => () => {},
   }
 }

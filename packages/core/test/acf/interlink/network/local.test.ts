@@ -19,8 +19,6 @@ test("an unissued own address blocks reuse and renewal and is reported; its issu
       homeGrantID: f.a.data.grantID,
       generation: "1",
       observation: "The reference matches its verified home grant.",
-      // Windows' fixture folder inherits scratch's unsafe grant; the exact walk is store-repair.test.ts's.
-      custody: expect.objectContaining({ type: process.platform === "win32" ? "unsafe" : "safe" }),
     })
     const body = address(f, f.a, "1", 41_000)
     publish(
@@ -69,7 +67,7 @@ test("retirement ends only the exact original grant, and a repeat returns its fi
   await using root = await tmpdir("peer-local-retire-")
   const f = await storeFixture(root.path, {}, { validity: actualValidity() })
   try {
-    const first = Local.retire(f.vault, f.leaseA, f.pathsA, f.referenceA, f.a.data.grantID)
+    const first = Local.retire(f.vault, f.leaseA, f.pathsA, f.referenceA.profileID, f.a.data.grantID)
     expect(first).toEqual({
       type: "retired",
       serviceID: f.a.serviceID,
@@ -79,9 +77,9 @@ test("retirement ends only the exact original grant, and a repeat returns its fi
       generation: "2",
       observation: "Signed retirement in the local registry only; no K completion or process state is proved.",
     })
-    expect(Local.retire(f.vault, f.leaseA, f.pathsA, f.referenceA, f.a.data.grantID)).toEqual(first)
+    expect(Local.retire(f.vault, f.leaseA, f.pathsA, f.referenceA.profileID, f.a.data.grantID)).toEqual(first)
     // B's grant does not bind A's folders: never another home's grant.
-    expect(() => Local.retire(f.vault, f.leaseA, f.pathsA, f.referenceA, f.b.data.grantID)).toThrow(
+    expect(() => Local.retire(f.vault, f.leaseA, f.pathsA, f.referenceA.profileID, f.b.data.grantID)).toThrow(
       "does not bind these actual folders",
     )
     expect(Local.inspect(f.vault, f.pathsB, f.referenceB)).toMatchObject({

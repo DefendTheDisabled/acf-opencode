@@ -130,3 +130,24 @@ export function leaseFile(vault: string, canonicalHome: string) {
   const name = createHash("sha256").update("opencode-interlink-home-lease-v1\0").update(canonicalHome).digest("hex")
   return join(vault, "leases", `${name}.lock`)
 }
+
+/**
+ * Windows only: open an existing folder for FILE_WRITE_DATA (a folder's create-file right), as another account holding
+ * that right would before setting a mount point. Returns 0 when the open succeeds, else the Win32 error code.
+ */
+export function writeDataOpen(folder: string): number {
+  const k = dlopen("kernel32.dll", {
+    CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "u64"], returns: "u64" },
+    CloseHandle: { args: ["u64"], returns: "i32" },
+    GetLastError: { args: [], returns: "u32" },
+  })
+  try {
+    const name = Buffer.from(`${folder}\0`, "utf16le")
+    const handle = k.symbols.CreateFileW(name, 0x2, 7, null, 3, 0x02000000 | 0x00200000, 0n)
+    if (handle === 0xffffffffffffffffn) return k.symbols.GetLastError()
+    k.symbols.CloseHandle(handle)
+    return 0
+  } finally {
+    k.close()
+  }
+}

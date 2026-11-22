@@ -16,6 +16,8 @@ const allAccess = 0x001f01ff
 const readControl = 0x00020000
 const writeDac = 0x00040000
 const readAttributes = 0x00000080
+const deleteAccess = 0x00010000
+const traverse = 0x00000020
 // DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES/EA. Create-only rights
 // (FILE_ADD_FILE/ADD_SUBDIRECTORY) cannot replace an existing entry and stay allowed.
 const ancestorChangeRights = 0x500d0150
@@ -500,9 +502,12 @@ export function make(controls: BackendControls = {}): Backend {
     },
     repairFile(path) {
       let handle: bigint
+      let changed = false
       try {
-        // Only the owner's implicit metadata rights: a DACL that lost the owner's own read stays repairable.
-        handle = open(path, readControl | writeDac | readAttributes, 0, 3, backup | noReparse)
+        // Metadata rights, never key data. DELETE (granted through the protected parent's delete-child right) makes the
+        // unshared open exclude any other delete, rename or data open until readback: metadata-only access records no
+        // share access, so it would not. A DACL that lost the owner's own read stays repairable.
+        handle = open(path, readControl | writeDac | readAttributes | deleteAccess, 0, 3, backup | noReparse)
       } catch {
         throw new RepairRefused(path, "cannot hold the exact file for ACL repair")
       }
@@ -516,6 +521,7 @@ export function make(controls: BackendControls = {}): Backend {
         }
         if (file.readUInt32LE(0) & 0x10) throw new RepairRefused(path, "not a regular file")
         if (file.readUInt32LE(40) !== 1) throw new RepairRefused(path, "hard link")
+        controls.cut?.("repair-held")
         repairSecurity(handle, path, (sid) => {
           if (sid !== owner) throw new RepairRefused(path, "wrong owner")
         })
@@ -538,6 +544,7 @@ export function make(controls: BackendControls = {}): Backend {
           // Owner unchanged; protect this file's DACL. No directory ACE propagation or takeover.
           const status = s.SetSecurityInfo(handle, 1, 0x80000004, null, null, acl[0], null)
           if (status !== 0) throw new BackendError("repair-dacl", status)
+          changed = true
         } finally {
           k.LocalFree(sd)
         }
@@ -548,6 +555,36 @@ export function make(controls: BackendControls = {}): Backend {
         }
         return true
       } finally {
+        try {
+          close(handle)
+        } catch (cause) {
+          // A cleanup failure must not erase the record that this file's permissions already changed.
+          if (changed) throw new RepairRefused(path, "its permissions changed but its handle could not be closed", true)
+          throw cause
+        }
+      }
+    },
+    holdParent(path) {
+      // Another account's create-file right lets it turn an EMPTY folder into a junction. A traverse open that refuses
+      // write sharing keeps that open out from before the walk until the vault exists inside; it reads no data.
+      let handle: bigint
+      try {
+        handle = open(path, traverse | readControl, 1 | 4, 3, backup | noReparse)
+      } catch {
+        throw new RepairRefused(path, "the folder could not be held against change")
+      }
+      try {
+        const file = info(handle)
+        ntfs(handle)
+        if ((file.readUInt32LE(0) & 0x10) === 0) throw new BackendError("binding", "not-directory")
+      } catch {
+        close(handle)
+        throw new RepairRefused(path, "reparse point or unqualified folder object")
+      }
+      let released = false
+      return () => {
+        if (released) return
+        released = true
         close(handle)
       }
     },

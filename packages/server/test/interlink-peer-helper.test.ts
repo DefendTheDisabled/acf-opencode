@@ -2,7 +2,7 @@
 // The real store is wrapped by ./fixture/interlink-peer-store (fixture cuts and the labelled Windows walk stub).
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync } from "node:fs"
+import { chmodSync, existsSync, writeFileSync } from "node:fs"
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -44,11 +44,13 @@ async function home(root: string, label: string): Promise<Target & { lookup: str
 function check(name: string, perform: (root: string) => Promise<void>) {
   test(name, async () => {
     const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-peer-helper-"))
+    // Windows success paths in this file use the labelled test-only walk stub; custody tests turn it off.
+    peerStore.stubWalk = true
     try {
       await perform(root)
     } finally {
       peerStore.cut = undefined
-      peerStore.realWalk = false
+      peerStore.stubWalk = false
       if (!windows) await chmod(root, 0o700)
       await rm(root, { recursive: true, force: true })
     }
@@ -101,8 +103,19 @@ check("N-T-HELPER: exact results; receipts claim persistence only, never K compl
   const registry = path.join(await realpath(a.vault), "registry.json")
   const leases = path.join(await realpath(a.vault), "leases")
   const before = { registry: await digest(registry), leases: (await readdir(leases)).sort() }
-  expect(await run("inspect", a)).toEqual({
+  expect((await run("inspect", a)) as unknown).toEqual({
     type: "inspected",
+    target: {
+      homeRoot: a.home,
+      dataRoot: a.data,
+      stateRoot: a.state,
+      configRoot: a.config,
+      database: a.database,
+      vault: a.vault,
+      channel: "local",
+    },
+    databaseObservation:
+      "This database path is the one declared here; native startup may resolve another from its saved configuration or launch environment. The peer link does not bind the database.",
     serviceID: reference.serviceID,
     homeGrantID: reference.homeGrantID,
     generation: "1",
@@ -162,6 +175,23 @@ check(
     )
     expect(await exists(b.lookup)).toBe(false)
     peerStore.cut = undefined
+    // Inspect tells this visible, unreferenced grant apart from a never-enrolled home in the same vault.
+    const c = await home(root, "Fixture-C")
+    expect(await run("inspect", b)).toMatchObject({
+      reference: "absent",
+      unreferenced: {
+        type: "unreferenced",
+        generation: "2",
+        observation: expect.stringContaining("Enroll again naming this vault to reuse it"),
+      },
+    })
+    expect(await run("inspect", c)).toMatchObject({
+      reference: "absent",
+      unreferenced: { type: "none", generation: "2" },
+    })
+    const d = { ...(await home(root, "Fixture-D")), vault: path.join(root, "Fixture-no-vault") }
+    expect(await run("inspect", d)).toMatchObject({ reference: "absent", authority: { type: "absent" } })
+    expect(existsSync(d.vault)).toBe(false)
     // The complete visible generation is recovered by reuse, never by a guessed or retried mutation.
     const recovered = await run("enroll", b)
     expect(recovered).toMatchObject({ type: "enrolled", generation: "2", reused: true })
@@ -184,6 +214,45 @@ check(
     const first = await run("retire", a, reference.homeGrantID)
     expect(first).toMatchObject({ type: "retired", generation: "2" })
     expect(await run("retire", a, reference.homeGrantID)).toEqual(first)
+  },
+)
+
+check(
+  "N-T-HELPER: concurrent first enrollments into two vaults leave one reference and a named, retirable orphan",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const other = { ...a, vault: path.join(root, "Fixture-vault-2") }
+    const won = (await run("enroll", a)) as { reference: { homeGrantID: string } }
+    const winner = await readFile(a.lookup)
+    // The race: the loser reads no reference, then the winner's placement lands after the loser's registry write.
+    await rm(a.lookup)
+    peerStore.cut = (name) => {
+      if (name === "after-replace" && inPublication()) writeFileSync(a.lookup, winner)
+    }
+    const message = await refusal(run("enroll", other))
+    peerStore.cut = undefined
+    const orphan = /The fresh grant (grt_\S+) in vault/.exec(message)?.[1] ?? "missing"
+    expect(message).toBe(
+      `Startup metadata changed after the registry write; no new reference was placed. Inspect this home. The fresh grant ${orphan} in vault ${JSON.stringify(await realpath(other.vault))} was never referenced; retire it with retire --grant ${orphan} naming that vault.`,
+    )
+    expect([await readFile(a.lookup), orphan === won.reference.homeGrantID]).toEqual([winner, false])
+    expect(await run("inspect", other)).toMatchObject({
+      reference: "names-another-vault",
+      unreferenced: {
+        type: "unreferenced",
+        homeGrantID: orphan,
+        observation: expect.stringContaining(`retire it with retire --grant ${orphan} naming this vault`),
+      },
+    })
+    // Neither a new nor an extended identity may use the alternate vault.
+    expect(await refusal(run("renew", other))).toContain("names a different vault")
+    expect(await run("retire", other, orphan)).toMatchObject({ type: "retired", homeGrantID: orphan })
+    expect(await run("inspect", other)).toMatchObject({ unreferenced: { type: "none" } })
+    expect(await run("inspect", a)).toMatchObject({
+      reference: "present",
+      homeGrantID: won.reference.homeGrantID,
+      observation: "The reference matches its verified home grant.",
+    })
   },
 )
 
@@ -249,7 +318,10 @@ check(
       const message = await refusal(run("repair-permissions", a))
       expect(message).toContain("other accounts can write to the ancestor")
       // Still widened, so the strict read refuses: nothing was tightened by the refused repair.
-      expect(await refusal(run("inspect", a))).toContain("could not complete")
+      expect(await run("inspect", a)).toMatchObject({
+        reference: "present",
+        authority: { type: "unavailable", observation: expect.stringContaining("could not complete") },
+      })
     } else {
       const result = await run("repair-permissions", a)
       expect(result).toEqual({
@@ -257,7 +329,7 @@ check(
         registryTightened: true,
         keyTightened: true,
         observation:
-          "The home key's permissions did not match owner-only custody and were tightened, so its past secrecy cannot be assured. Use commissioned retirement of the original grant, then enroll with a fresh key.",
+          "The home key's permissions did not match owner-only custody and were tightened, so its past secrecy cannot be assured. Use commissioned retirement of the original grant, then enroll with a fresh key. The host's shared enrollment signer key is outside this repair and was not inspected; its custody is the vault owner's to verify by hand.",
       })
       expect(await run("inspect", a)).toMatchObject({ homeGrantID: reference.homeGrantID, generation: "1" })
       // The enroll anchor is the host signer, not this home's key: it stays as found.
@@ -283,7 +355,7 @@ check(
     const a = await home(root, "Fixture-A")
     // Windows: the real walk meets the fixture's own inherited-Modify folder. Linux: that folder is made writable.
     const exposed = async (on: boolean) => {
-      if (windows) peerStore.realWalk = on
+      if (windows) peerStore.stubWalk = !on
       else await chmod(root, on ? 0o757 : 0o700)
     }
     await exposed(true)

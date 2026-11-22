@@ -1,6 +1,7 @@
 // ACF: CP-ocp-114 (descriptive service-label lookup, never routing or fresh authority).
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
+import { join } from "node:path"
 import { tmpdir } from "../../../fixture/tmpdir.js"
 import { InterlinkNetworkStore } from "../../../../src/acf/interlink/network/store.js"
 import { InterlinkNetworkIdentity } from "../../../../src/acf/interlink/network/identity.js"
@@ -92,8 +93,18 @@ describe("verified service-label resolution", () => {
         process.platform === "win32"
           ? (await import("../../../../src/acf/interlink/network/store.win32.js")).InterlinkNetworkStoreWin32.make()
           : (await import("../../../../src/acf/interlink/network/store.posix.js")).InterlinkNetworkStorePosix.make()
-      raw.directory(root, false)
-      const counts = { canonical: 0, directory: 0, read: 0, write: 0, lock: 0, checkAncestors: 0, repairFile: 0 }
+      // POSIX private IO needs each parent held, as Store.open holds them; Windows needs only the root.
+      for (const dir of [root, join(root, "keys"), join(root, "leases")]) raw.directory(dir, false)
+      const counts = {
+        canonical: 0,
+        directory: 0,
+        read: 0,
+        write: 0,
+        lock: 0,
+        checkAncestors: 0,
+        repairFile: 0,
+        holdParent: 0,
+      }
       const backend: InterlinkNetworkStore.Backend = {
         canonical: (path) => {
           counts.canonical++
@@ -123,6 +134,10 @@ describe("verified service-label resolution", () => {
           counts.repairFile++
           return raw.repairFile(path)
         },
+        holdParent: (path) => {
+          counts.holdParent++
+          return raw.holdParent(path)
+        },
         stageAddress: (path) => raw.stageAddress(path),
         close: () => raw.close(),
       }
@@ -142,6 +157,7 @@ describe("verified service-label resolution", () => {
           lock: 1,
           checkAncestors: 0,
           repairFile: 0,
+          holdParent: 0,
         })
         const before = { ...counts }
         expect(provider.resolve("Fixture device:Fixture B")).toEqual([f.b.serviceID])
