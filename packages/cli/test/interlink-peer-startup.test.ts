@@ -64,6 +64,8 @@ const carrier = [process.execPath, "--no-env-file", path.join(import.meta.dir, "
 function child(env: Record<string, string | undefined>, argv = command) {
   const started = performance.now()
   const process = Bun.spawn(argv, { env, stdout: "ignore", stderr: "pipe" })
+  // The exit time, observed from spawn: a late subscriber would read its own time for an early exit.
+  const exitedAt = process.exited.then(() => performance.now())
   let seen = ""
   const stderr = (async () => {
     const decoder = new TextDecoder()
@@ -84,8 +86,7 @@ function child(env: Record<string, string | undefined>, argv = command) {
       }
       return performance.now()
     },
-    exited: (ms: number) =>
-      Promise.race([process.exited.then(() => performance.now() - started), Bun.sleep(ms).then(() => undefined)]),
+    exited: (ms: number) => Promise.race([exitedAt.then((at) => at - started), Bun.sleep(ms).then(() => undefined)]),
     stderr,
     end: async () => {
       process.kill("SIGTERM")
