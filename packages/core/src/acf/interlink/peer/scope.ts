@@ -405,7 +405,10 @@ export const peerTx = <A>(
               if (peer !== undefined) yield* cut(peer, "k.tx.after-snapshot")
               const value = yield* restore(body(taken))
               // After the body, inside the open transaction with N's guard held, before `COMMIT` (K-FI-H2a, NH7,
-              // BARRIER): a failure or an interruption here rolls back, and the guard is released on exit.
+              // BARRIER): a failure or an interruption here rolls back, and the guard is released on exit. In
+              // production every caller passes K's own `peer` and the cut is `Effect.void`: one inert interruptible
+              // point (`restore(Effect.void)`), observably equivalent. An interruption deferred during the mask lands
+              // here instead of at the mask's exit, and is a rollback either way.
               if (peer !== undefined) yield* restore(cut(peer, "k.tx.before-commit"))
               return value
             }),

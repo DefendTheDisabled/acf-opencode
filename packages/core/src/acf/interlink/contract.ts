@@ -154,11 +154,16 @@ export type KCut =
 
 /**
  * ACF: CP-ocp-113 (2.21). The `kernel` part of CP-ocp-114's `Lifecycle.test` carrier, passed only through
- * `configured`'s `test` argument. Settings overrides travel in `Settings`; tests replace Effect's `Clock`.
+ * `configured`'s `test` argument. D tests replace Effect's `Clock`; an instrumented server takes shortened constants.
  */
 export interface KTestControls {
   /** Called at each named cut, when present. */
   readonly cut?: (name: KCut) => Effect.Effect<void>
+  /**
+   * Slice 8: overrides of K's constants (2.13) and native's `bootStageMs` (K-FI-S74), for an instrumented server, whose
+   * only K input is this carrier part. `configured`'s own settings come first; these replace them field by field.
+   */
+  readonly settings?: { readonly bootStageMs?: number; readonly peer?: Partial<PeerSettings> }
 }
 
 /**
