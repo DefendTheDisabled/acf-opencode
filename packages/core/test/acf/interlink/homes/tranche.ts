@@ -5,7 +5,7 @@ import { peerDefaults } from "../../../../src/acf/interlink/contract"
 import { defaults as networkDefaults } from "../../../../src/acf/interlink/network/settings"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { offline, type KRows } from "../peer/h/read"
-import type { Boot, Cut, Plan, Step } from "../peer/h/plans"
+import { H2D_CLOCK_STEP_TOLERANCE_MS, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
 import { seeds } from "../peer/h/seeds"
 import { meets, verdicts, type Observation } from "../peer/h/verdicts"
 import {
@@ -21,7 +21,7 @@ import { acceptedCancelReply, cancelOutcomeItem, type CancelText, isReconcileNot
   type Intent, type Side, type Tool, type scriptedModel } from "./model"
 import { CaseInconclusive } from "./report"
 import { failureFact, foundSession, isH2b, isH2d, isR1m1, listenerLossSide, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
-  selectedSide, stoppedReservation, wakeBoot } from "./tranche-operands"
+  selectedSide, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
 type Carrier = ReturnType<typeof controlled>
@@ -33,16 +33,20 @@ const r1m1Restart = "K-FI-R1M1 restart"
 const s72Control = "K-FI-S72 control"
 const s75 = "K-FI-S75"
 const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossSide(name) !== undefined || isH2d(name) ||
-  isR1m1(name) || plannedCrash(name) !== undefined || name === knownEnd
+  isR1m1(name) || waitingCase(name) !== undefined || plannedCrash(name) !== undefined || name === knownEnd
 type Session = { readonly side: Side; readonly id: string }
 type Booted = { readonly child: Owned; readonly carrier: Carrier; readonly cuts: readonly Cut[] }
 type QuietWindow = {
+  readonly side: Side
   readonly boot: Booted
   readonly begin: ClockBeacon
   mark?: { readonly as: string; readonly clock: ClockStamp; readonly child: ClockBeacon }
   sleep?: { readonly requested: number; readonly before: ClockStamp; readonly firstWake: ClockStamp; readonly after: ClockStamp }
   finish?: { readonly end: ClockStamp; readonly child: ClockBeacon; readonly events: readonly CutEvent[] }
 }
+
+const elapsed = (from: ClockStamp, to: ClockStamp) => ({ wall: to.at - from.at, mono: to.mono - from.mono })
+const stepped = (duration: ReturnType<typeof elapsed>) => Math.abs(duration.wall - duration.mono) > H2D_CLOCK_STEP_TOLERANCE_MS
 type RetirementNotice = { side: Side; label: string; recipient: string; cue: Extract<Intent["cue"], { role: "notice" }>; reply: string }
 type ReconcileProof = { label: string; spans: Extract<Intent["cue"], { role: "reconcile-return" }>["spans"]; reply: string }
 type CancelProof = {
@@ -97,6 +101,8 @@ export class TrancheDriver {
   readonly #crashDatabase = new Map<Side, string>()
   readonly #seeded: string[] = []
   #quietWindow?: QuietWindow
+  #markedWindows = 0
+  #waitingConflict?: { publisher: Owned; receipt: Awaited<ReturnType<typeof signedFixtureAddress>> }
   #failureFact?: ReturnType<typeof failureFact>
   #startRecipient?: string
   #cancelOutcomeItem?: string
@@ -259,7 +265,7 @@ export class TrancheDriver {
     const resumed = this.caseID === s72Control && side === "b"
     const start = resumed && step.to === "Fixture S72 start"
     const message = this.caseID === "K-H-PASSIVE" || this.caseID === "K-H-PASSIVE control" ||
-      this.caseID === "K-FI-R1M1 no candidate" || (resumed && step.to === "Fixture S72 message")
+      this.caseID === "K-FI-R1M1 no candidate" || waitingCase(this.caseID) !== undefined || (resumed && step.to === "Fixture S72 message")
     const returned = side === "a" && this.caseID === "K-FI-H2d control"
     const closeMessage = this.caseID === s75 && side === "a" && step.to === "Fixture S75 note"
     const localWake = side === "a" && wakeBoot(this.caseID) && step.to === "Fixture RK2c wake"
@@ -299,6 +305,11 @@ export class TrancheDriver {
       this.model.enqueue(side, { label, cue, reply, hold: held?.promise })
       const response: Response = { side, label, cue: step.to, text: reply.text, unhold: held?.resolve }
       if (localWake) response.recipient = foundSession(this.sessions, "a.y", "a").id
+      if (waitingCase(this.caseID)) {
+        requireFact(side === "b" && message && !held && waitingCase(this.caseID) !== "end" &&
+          step.to === "Fixture K-H-WAITING message", "Only the two waiting controls commission a B message reply")
+        response.recipient = foundSession(this.sessions, "b.r", "b").id
+      }
       if (resumed) {
         requireFact(peer && !held && (start || message), "Expected exactly the pending B message or reserved start reply")
         response.recipient = start ? this.reservedB() : foundSession(this.sessions, "b.r", "b").id
@@ -611,40 +622,85 @@ export class TrancheDriver {
     await writeNew(path.join(this.homes.run.privateDir, "crash-plan-retirement.json"), { service, grant, revokedAt: result.result.revokedAt })
   }
 
-  private async beginQuietWindow() {
-    requireFact(isH2d(this.caseID) && !this.#quietWindow, "Expected one H2d witness before the close or return")
-    const boot = this.running("a")
-    this.#quietWindow = { boot, begin: await boot.carrier.clockBeacon() }
+  private async retireWaitingA(as: string) {
+    const variant = waitingCase(this.caseID)
+    requireFact((variant === "end" || variant === "control") && as === "retirement" && !this.boots.has("a") &&
+      this.#stopped.has("a") && !Object.hasOwn(this.facts, `${as}.result`) && this.metadata.m?.delivery === "accepted",
+      "Waiting retirement needs the stopped original A and its actual accepted message to live B")
+    await this.beginQuietWindow("b")
+    const { home, grant, service } = this.installed.a
+    const result = await peerHelper(this.homes, home, "retire", { fixtureAncestry: process.platform === "win32", grant })
+    requireFact(result.code === 0 && result.result?.type === "retired" && result.result.homeGrantID === grant && result.result.serviceID === service,
+      "Waiting retirement did not revoke the exact stopped A grant")
+    this.facts[`${as}.result`] = result.result.type
+    await writeNew(path.join(this.homes.run.privateDir, "waiting-retirement.json"), { service, grant, revokedAt: result.result.revokedAt })
+  }
+
+  private async waitingAddress(step: Extract<Step, { step: "conflict" }>) {
+    const publisher = this.#stopped.get("a")
+    const prior = this.#waitingConflict
+    const top = step.action === "equivocate" && step.as === "held" && !prior
+    const restore = step.action === "resolve" && step.as === "valid" && prior?.publisher === publisher &&
+      this.#quietWindow?.mark?.as === "resolved" && meets({ scopes: "held" }, this.status["b.held.again"] ?? "")
+    requireFact(waitingCase(this.caseID) === "restored" && step.home === "a" && publisher && !this.boots.has("a") &&
+      !Object.hasOwn(this.facts, `${step.as}.at`) && (top || restore),
+      "Waiting address write requires the same stopped A and its exact witnessed conflict phase")
+    const b = this.running("b").child
+    const before = await liveIncarnation(this.homes, b)
+    const source = prior?.receipt
+    const signed = await signedFixtureAddress(this.homes, publisher, this.installed.a, top ? { step: "conflict-top" } : {
+      step: "restore-higher", conflict: { pointer: source!.pointer, revision: source!.issuedVersion, records: source!.after.records },
+    }, "FixtureA")
+    const after = await liveIncarnation(this.homes, b)
+    requireFact(before.pid === after.pid && before.born === after.born && signed.before.admission === signed.after.admission &&
+      signed.before.state === (top ? "valid" : "held") && signed.after.state === (top ? "held" : "valid") &&
+      Number.isSafeInteger(signed.publishedAt), "Signed address transition changed the intended relation or reader birth")
+    if (top) this.#waitingConflict = { publisher, receipt: signed }
+    this.facts[`${step.as}.at`] = signed.publishedAt
+    await writeNew(path.join(this.homes.run.privateDir, `waiting-${step.as}-address.json`), { before, signed, after, publisher: publisher.birth })
+  }
+
+  private async beginQuietWindow(side: Side = "a") {
+    const next = windowMarks(this.caseID)[this.#markedWindows]
+    requireFact(next && windowPlan(this.caseID, next)?.side === side && (!this.#quietWindow || this.#quietWindow.finish),
+      "Expected the next witness on the exact commissioned fixture")
+    const boot = this.running(side)
+    this.#quietWindow = { side, boot, begin: await boot.carrier.clockBeacon() }
   }
 
   private async endQuietWindow(as: string) {
     const window = this.#quietWindow
     const mark = window?.mark
     const sleep = window?.sleep
-    requireFact(window && mark && sleep && !window.finish && window.boot === this.running("a") && as === `${mark.as}.end`,
-      "Expected the end of the exact A quiet window")
+    requireFact(window && mark && sleep && !window.finish && window.boot === this.running(window.side) && as === `${mark.as}.end`,
+      "Expected the end of the exact fixture window")
     const end = fixtureClock()
     // Fence in-flight observations on the same child stream. Its elapsed may not be computed from the controller's origin.
     const childEnd = await window.boot.carrier.clockBeacon()
     const carrierEvents = window.boot.carrier.events
-    const beforeMark = windowCuts(carrierEvents, window.begin, mark.child)
+    const beforeMark = window.begin === mark.child ? [] : windowCuts(carrierEvents, window.begin, mark.child)
     const events = windowCuts(carrierEvents, mark.child, childEnd)
     requireFact(mark.clock.mono <= sleep.before.mono && sleep.after.mono <= end.mono,
       "Quiet window crosses an unordered controller clock")
-    const elapsed = (before: ClockStamp, after: ClockStamp) => ({ wall: after.at - before.at, mono: after.mono - before.mono })
+    const anchor = elapsed(window.begin, mark.child)
     const storeCutsBeforeClose = [...new Set(carrierEvents.slice(0, window.begin.cursor).flatMap((event) =>
       event.type === "cut" && typeof event.name === "string" && event.name.startsWith("n.store.") ? [event.name] : []))].sort()
-    await writeNew(path.join(this.homes.run.privateDir, "h2d-clock-window.json"), {
+    const name = isH2d(this.caseID) ? "h2d-clock-window.json" : `waiting-${mark.as}-clock-window.json`
+    await writeNew(path.join(this.homes.run.privateDir, name), {
       case: this.caseID, mark: mark.as,
       source: "Date.now() epoch ms and Bun process-local Number(process.hrtime.bigint() / 1_000_000n) ms; child cutSequence bounds membership",
       birth: window.boot.child.birth,
       controller: { mark: mark.clock, end, elapsed: elapsed(mark.clock, end) },
-      child: { begin: window.begin, mark: mark.child, end: childEnd, elapsed: elapsed(mark.child, childEnd) },
+      child: { begin: window.begin, mark: mark.child, end: childEnd, anchor, elapsed: elapsed(mark.child, childEnd) },
       sleep: { ...sleep, firstElapsed: elapsed(sleep.before, sleep.firstWake), elapsed: elapsed(sleep.before, sleep.after) },
       storeCutsBeforeClose, cuts: [...beforeMark, ...events],
     })
     if (sleep.after.mono - sleep.before.mono < sleep.requested)
-      throw new CaseInconclusive("Monotonic wait instrument did not observe the complete H2d window: inconclusive, rerun")
+      throw new CaseInconclusive("Monotonic wait instrument did not observe the complete commissioned window: inconclusive, rerun")
+    if (stepped(anchor))
+      throw new CaseInconclusive("The child's wall clock changed between the close/return trigger and the mark: inconclusive, rerun")
+    if (mark.as === "armed" && (stepped(elapsed(mark.clock, end)) || stepped(elapsed(mark.child, childEnd))))
+      throw new CaseInconclusive("A wall clock stepped during the waiting-only arming window: inconclusive, rerun")
     this.facts[as] = end.at
     this.facts[`${as}.mono`] = end.mono
     this.facts[`${mark.as}.child.end`] = childEnd.at
@@ -657,7 +713,7 @@ export class TrancheDriver {
       requireFact(Number.isSafeInteger(step.ms) && step.ms >= 1 && step.ms <= 240_000, "Missing finite commissioned plan window")
       const window = this.#quietWindow
       if (window?.mark && !window.finish) {
-        requireFact(!window.sleep && step.ms === 15_000, "Expected H2d's single commissioned quiet interval")
+        requireFact(!window.sleep && step.ms === windowPlan(this.caseID, window.mark.as)?.sleep, "Expected the commissioned observation interval")
         const before = fixtureClock()
         await Bun.sleep(step.ms)
         const firstWake = fixtureClock()
@@ -706,12 +762,15 @@ export class TrancheDriver {
       return
     }
     if (step.step === "clock") {
-      if (isH2d(this.caseID)) return this.endQuietWindow(step.as)
+      if (step.as === `${this.#quietWindow?.mark?.as}.end`) return this.endQuietWindow(step.as)
       const grace = this.caseID === knownEnd && step.as === "a.restart.at" && !this.boots.has("a")
       const release = this.caseID === s75 && step.as === "b.release.at" &&
         this.#held.get("b")?.name === "k.resume.before-gate" && this.calls.has("pre")
-      requireFact((grace || release) &&
-        !Object.hasOwn(this.facts, step.as), "Expected only the stopped pre-restart grace clock")
+      const waiting = !this.boots.has("a") && this.boots.has("b") && (
+        (waitingCase(this.caseID) === "end" && step.as === "retiring" && typeof this.facts["armed.reads"] === "number") ||
+        ((waitingCase(this.caseID) === "end" || waitingCase(this.caseID) === "control") &&
+          step.as === "retired" && this.facts["retirement.result"] === "retired"))
+      requireFact((grace || release || waiting) && !Object.hasOwn(this.facts, step.as), "Expected only the named fixture clock")
       const stamp = fixtureClock()
       this.facts[step.as] = stamp.at
       this.facts[`${step.as}.mono`] = stamp.mono
@@ -970,12 +1029,17 @@ export class TrancheDriver {
         return
       }
       case "mark": {
+        const planned = windowPlan(this.caseID, step.as)
+        requireFact(planned?.side === side && windowMarks(this.caseID)[this.#markedWindows] === step.as, "Unexpected fixture mark or order")
+        const fromMark = step.as === "armed" || step.as === "resolved"
+        if (fromMark) await this.beginQuietWindow(side)
         const window = this.#quietWindow
-        requireFact(window && !window.mark && side === "a" && window.boot === this.running(side),
-          "Quiet mark must name the exact A boot that observed the close or return")
-        const child = await window.boot.carrier.clockBeacon()
+        requireFact(window && !window.mark && window.side === side && window.boot === this.running(side),
+          "Mark must name the exact commissioned boot")
+        const child = fromMark ? window.begin : await window.boot.carrier.clockBeacon()
         const clock = fixtureClock()
         window.mark = { as: step.as, child, clock }
+        this.#markedWindows++
         this.facts[`${step.as}.at`] = clock.at
         this.facts[`${step.as}.mono`] = clock.mono
         this.facts[`${step.as}.child.at`] = child.at
@@ -985,6 +1049,10 @@ export class TrancheDriver {
       case "count": {
         const window = this.#quietWindow
         const mark = window?.mark
+        const planned = mark && windowPlan(this.caseID, mark.as)
+        requireFact(window && mark && planned && mark.as === step.since && planned.side === side &&
+          Object.hasOwn(planned.counts, step.as) && planned.counts[step.as] === step.cut, "Uncommissioned cut count")
+        if (mark.as === "armed") await this.endQuietWindow("armed.end")
         const finish = window?.finish
         requireFact(window && mark && finish && step.since === mark.as && window.boot === this.running(side) &&
           !Object.hasOwn(this.facts, step.as), "Counter must name this exact fenced quiet window")
@@ -1000,6 +1068,7 @@ export class TrancheDriver {
         return
       }
       case "conflict": {
+        if (waitingCase(this.caseID) === "restored") return this.waitingAddress(step)
         const b = this.#stopped.get("b")
         requireFact(this.caseID === "K-FI-H2d held" && side === "b" && b && step.action === "equivocate" &&
           !Object.hasOwn(this.facts, `${step.as}.at`), "Expected the commissioned stopped B signer's one top conflict")
@@ -1040,7 +1109,7 @@ export class TrancheDriver {
       }
       case "helper": {
         requireFact(!step.background && !step.when && step.action === "retire", "Only the assigned synchronous retirement is commissioned")
-        return side === "b" ? this.retireB(step.as) : this.retireCrashPlanA(step.as)
+        return side === "b" ? this.retireB(step.as) : waitingCase(this.caseID) ? this.retireWaitingA(step.as) : this.retireCrashPlanA(step.as)
       }
       case "read": {
         requireFact(!this.boots.has(side) && !Object.hasOwn(this.snapshots, step.as), "Duplicate or live K verdict snapshot")
@@ -1068,6 +1137,8 @@ export class TrancheDriver {
   async evidence(plan: Plan) {
     requireFact(!this.#failureFact, "A requested post-rerun failure count was not observed")
     requireFact(!this.#retirementNotices.length, "A commissioned native retirement reply was not witnessed")
+    requireFact(this.#markedWindows === windowMarks(this.caseID).length && (!this.#markedWindows || this.#quietWindow?.finish),
+      "A commissioned fixture window was not completed")
     if (wakeBoot(this.caseID)) {
       const restarted = this.#wakeRestart
       requireFact(restarted && !this.boots.has("a"), "Native restart witness is limited to the stopped original source")

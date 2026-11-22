@@ -142,8 +142,10 @@ export function controlled(homes: Homes, plan: ControlPlan) {
     },
     async clockBeacon(): Promise<ClockBeacon> {
       const child = created
-      if (!child || plan.type !== "boot") throw new Error("Clock beacon requires this owned boot")
-      await liveIncarnation(homes, child)
+      if (!child?.birth || child.process.exitCode !== null || child.process.signalCode !== null || plan.type !== "boot")
+        throw new Error("Clock beacon requires this owned live boot")
+      // The IPC stream is bound to the creation-witnessed subprocess, not a PID lookup. A CIM query here
+      // would add an unrelated delay between the controller and child's fences on Windows.
       const sequence = ++clockRequest
       const cursor = events.length
       child.process.send({ type: "clock-beacon", sequence })
@@ -338,14 +340,15 @@ type AddressAction = Pick<Extract<AddressPlan, { step: "restore-higher" }>, "ste
   { step: "conflict-below" | "conflict-top" }
 /** Mutate only the approved fresh fixture's signed address versions after its exact managed stop. */
 export async function signedFixtureAddress(homes: Homes, stopped: Owned,
-    installed: Awaited<ReturnType<typeof enrolledReference>>, action: AddressAction) {
-  if (stopped.home !== installed.home || stopped.home.name !== "FixtureB")
-    throw new Error("Not the commissioned fixture B identity")
+    installed: Awaited<ReturnType<typeof enrolledReference>>, action: AddressAction, publisher: AddressPlan["publisher"] = "FixtureB") {
+  if (stopped.home !== installed.home || stopped.home.name !== publisher ||
+      (publisher === "FixtureA" && action.step === "conflict-below"))
+    throw new Error("Not the commissioned stopped fixture publisher")
   const { service, grant, binding, profile } = installed
   const bootStartedAt = await homes.proveStoppedBoot(stopped)
   const fixture = controlled(homes, {
     type: "fixture-address", fixtureAncestry: process.platform === "win32",
-    action: { ...action, service, grant, binding, profile, bootStartedAt },
+    action: { ...action, publisher, service, grant, binding, profile, bootStartedAt },
   })
   const result = await homes.helper(stopped.home, fixture)
   if (result.code !== 0) throw new Error("The real signed-address fixture did not exit cleanly; inspect only this child's private log")

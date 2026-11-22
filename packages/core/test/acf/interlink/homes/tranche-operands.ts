@@ -1,6 +1,6 @@
 // CP-ocp-115: bounded operands for the commissioned K plan runs. No I/O or launch on import.
 import { initialCases, type InitialSuite } from "../../../../../cli/script/interlink-homes-suites"
-import { plans, type Arg, type Args, type Cut, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
+import { H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Arg, type Args, type Cut, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
 import type { Observation } from "../peer/h/verdicts"
 import type { Side } from "./model"
 
@@ -39,6 +39,64 @@ export function isR1m1(name: Plan["case"]) {
 
 export function isH2d(name: Plan["case"]) {
   return name === "K-FI-H2d off" || name === "K-FI-H2d linked" || name === "K-FI-H2d held" || name === "K-FI-H2d control"
+}
+
+export function waitingCase(name: Plan["case"]) {
+  if (name === "K-H-WAITING") return "end"
+  if (name === "K-H-WAITING control") return "control"
+  if (name === "K-H-WAITING restored") return "restored"
+}
+
+export function windowMarks(name: Plan["case"]) {
+  if (isH2d(name)) return [name === "K-FI-H2d control" ? "idle" : "after"]
+  switch (waitingCase(name)) {
+    case "end": return ["armed", "after"]
+    case "control": return ["idle"]
+    case "restored": return ["resolved"]
+    default: return []
+  }
+}
+
+export function windowPlan(name: Plan["case"], mark: string) {
+  if (!windowMarks(name).includes(mark)) return
+  const brief = mark === "armed" || mark === "resolved"
+  const counts: Readonly<Record<string, string>> = mark === "armed" ? { "armed.reads": "n.store.validity-return" }
+    : mark === "resolved" ? { admits: "il.admit.after-enqueue" }
+    : { [`${mark}.wakes`]: "k.worker.after-scan", [`${mark}.reads`]: "n.store.validity-return" }
+  return {
+    side: isH2d(name) ? "a" as const : "b" as const,
+    sleep: brief ? 2 * H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS : 3 * H2D_CHECK_MS,
+    counts,
+  }
+}
+
+function validateWindows(plan: Plan) {
+  const marks = plan.steps.flatMap((step) => step.step === "mark" ? [step.as] : [])
+  if (marks.join(" ") !== windowMarks(plan.case).join(" ")) throw new Error("Unexpected scoped fixture marks")
+  for (const name of marks) {
+    const expected = windowPlan(plan.case, name)!
+    const index = plan.steps.findIndex((step) => step.step === "mark" && step.as === name && step.home === expected.side)
+    const [resolve, ...rest] = plan.steps.slice(index + 1)
+    const [elapse, clock, ...tail] = name === "resolved" ? rest : [resolve, ...rest]
+    const earlyCount = name === "armed" ? clock : undefined
+    if (index < 0 || elapse?.step !== "elapse" || elapse.ms !== expected.sleep ||
+      (name === "resolved" && (resolve?.step !== "conflict" || resolve.home !== "a" || resolve.action !== "resolve" || resolve.as !== "valid")) ||
+      (name === "armed" ? earlyCount?.step !== "count" : clock?.step !== "clock" || clock.as !== `${name}.end`))
+      throw new Error("Expected the named mark, bounded delay and exact end of the fixture window")
+    const counts = Object.entries(expected.counts)
+    const observed = name === "armed" ? [earlyCount] : tail.slice(0, counts.length)
+    if (counts.some(([as, nameCut], i) => {
+      const step = observed[i]
+      return step?.step !== "count" || step.home !== expected.side || step.as !== as || step.since !== name || step.cut !== nameCut
+    })) throw new Error("Fixture window counters do not match their named cut and home")
+    if (name === "after" || name === "idle") {
+      const [own, stop] = tail.slice(counts.length)
+      const session = expected.side === "a" ? "a.caller" : name === "idle" ? "b.r" : "b.view"
+      if (own?.step !== "call" || own.home !== expected.side || own.session !== session || own.as !== `${name}.own` ||
+        own.tool !== "session_status" || Object.keys(own.args).length || stop?.step !== "stop" || stop.home !== expected.side)
+        throw new Error("Expected the same home's final own links view before stopping")
+    }
+  }
 }
 
 export function isH2b(name: Plan["case"]) {
@@ -95,6 +153,7 @@ export function selectedPlan(suite: InitialSuite): Plan {
   const plan = plans[initialCases[suite]]
   const crash = plannedCrash(plan.case)
   const wake = wakeBoot(plan.case)
+  const waiting = waitingCase(plan.case)
   if (crash) for (const step of ["arm", "prompt", "killed"] as const) allowed.add(step)
   if (suite === "h-s75") for (const step of ["stop-session", "clock"] as const) allowed.add(step)
   if (isH2b(plan.case)) for (const step of ["elapse", "store-hold", "store-release", "probe"] as const) allowed.add(step)
@@ -102,8 +161,8 @@ export function selectedPlan(suite: InitialSuite): Plan {
   const loss = listenerLossSide(plan.case)
   if (loss) allowed.add("n-off")
   if (loss === "b" && !isR1m1(plan.case)) for (const step of ["arm", "prompt"] as const) allowed.add(step)
-  if (isH2d(plan.case)) for (const step of ["mark", "clock", "count", "elapse"] as const) allowed.add(step)
-  if (suite === "h-h2d-held") allowed.add("conflict")
+  if (isH2d(plan.case) || waiting) for (const step of ["mark", "clock", "count", "elapse"] as const) allowed.add(step)
+  if (suite === "h-h2d-held" || waiting === "restored") allowed.add("conflict")
   if (suite === "h-end-restart-grace") for (const step of ["clock", "elapse"] as const) allowed.add(step)
   if (isR1m1(plan.case)) {
     for (const step of ["endpoint", "elapse", "notices"] as const) allowed.add(step)
@@ -125,8 +184,8 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if (!allowed.has(step.step)) throw new Error(`Step ${step.step} is outside this tranche proof`)
     if ("home" in step) selectedSide(step.home)
     if (step.step === "helper") {
-      const side = receiverCrashCut(plan.case) ? "a" : "b"
-      if (step.action !== "retire" || step.background || step.when || step.home !== side || suite === "h-s72-control" || wake || suite === "h-s75")
+      const side = receiverCrashCut(plan.case) || waiting ? "a" : "b"
+      if (step.action !== "retire" || step.background || step.when || step.home !== side || suite === "h-s72-control" || wake || suite === "h-s75" || waiting === "restored")
         throw new Error("Only the assigned synchronous stopped fixture retirement is commissioned")
     }
     if (step.step === "fact") facts.push(failureFact(step.name))
@@ -162,10 +221,17 @@ export function selectedPlan(suite: InitialSuite): Plan {
       if (step.home !== "a" || step.session !== "a.caller" || !(isR1m1(plan.case) ? r1 : item))
         throw new Error("No exact native notice proof for this plan operand")
     }
-    if (step.step === "count" && (step.home !== "a" || !step.since || (step.cut !== "k.worker.after-scan" && step.cut !== "n.store.validity-return")))
-      throw new Error("Expected H2d's exact A worker or validity-return cut after a mark")
-    if (step.step === "conflict" && (step.home !== "b" || step.action !== "equivocate" || step.as !== "held"))
-      throw new Error("Expected only H2d's stopped B top address conflict")
+    if (step.step === "count") {
+      const planned = step.since && windowPlan(plan.case, step.since)
+      if (!planned || step.home !== planned.side || !Object.hasOwn(planned.counts, step.as) || planned.counts[step.as] !== step.cut)
+        throw new Error("Expected the exact named cut, mark and fixture side")
+    }
+    if (step.step === "conflict") {
+      const top = step.action === "equivocate" && step.as === "held"
+      if (!(suite === "h-h2d-held" && step.home === "b" && top) &&
+          !(waiting === "restored" && step.home === "a" && (top || (step.action === "resolve" && step.as === "valid"))))
+        throw new Error("The nominated stopped fixture publisher and exact address action must both match")
+    }
   }
   if (crash && (kills !== 1 || arms !== (crash.cut === "k.tx.before-commit" ? 2 : 1)))
     throw new Error("A fixture crash must name its one ordered cut sequence")
@@ -178,18 +244,7 @@ export function selectedPlan(suite: InitialSuite): Plan {
         rule.action !== expected.action || rule.fire !== expected.fire)
       throw new Error("Expected the exact post-crash boot rule on the killed fixture")
   }
-  if (isH2d(plan.case)) {
-    const name = suite === "h-h2d-control" ? "idle" : "after"
-    const index = plan.steps.findIndex((step) => step.step === "mark" && step.home === "a" && step.as === name)
-    const [mark, elapse, end, wakes, reads, own, stop] = plan.steps.slice(index, index + 7)
-    if (index < 0 || mark?.step !== "mark" || elapse?.step !== "elapse" || elapse.ms !== 15_000 ||
-        end?.step !== "clock" || end.as !== `${name}.end` || wakes?.step !== "count" || wakes.as !== `${name}.wakes` ||
-        wakes.cut !== "k.worker.after-scan" || wakes.since !== name || reads?.step !== "count" || reads.as !== `${name}.reads` ||
-        reads.cut !== "n.store.validity-return" || reads.since !== name || own?.step !== "call" || own.as !== `${name}.own` ||
-        own.home !== "a" || own.session !== "a.caller" || own.tool !== "session_status" || Object.keys(own.args).length ||
-        stop?.step !== "stop" || stop.home !== "a")
-      throw new Error("H2d requires the exact monotonic window, two counters and end-of-window links view")
-  }
+  validateWindows(plan)
   if (isH2b(plan.case)) {
     const bBoot = plan.steps.flatMap((step) => step.step === "start" && step.home === "b" ? [step] : [])
     const cuts = bBoot[0]?.boot?.cuts

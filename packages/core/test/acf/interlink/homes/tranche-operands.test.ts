@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
-  selectedPlan, selectedSide, stoppedReservation, wakeBoot } from "./tranche-operands"
+  selectedPlan, selectedSide, stoppedReservation, wakeBoot, windowPlan } from "./tranche-operands"
 
 test("the H carrier selects only wired plans and rejects unwired case surfaces", () => {
   for (const name of Object.keys(initialCases)) {
@@ -91,4 +91,16 @@ test("plan arguments bind only to recorded metadata, exact sessions and establis
   expect(() => foundSession(sessions, "b.holder", "a")).toThrow("assigned home")
   expect(() => outcomeItem(observed.metadata, "returned")).toThrow("No actual native tool-success item ID")
   expect(() => resolvePlanArgs({ value: { fact: "unset" } }, observed, sessions)).toThrow("No recorded fixture fact")
+})
+
+test("observer windows distinguish the same cut on the correct home, named mark and phase", () => {
+  expect(windowPlan("K-FI-H2d held", "after")).toEqual({ side: "a", sleep: 15_000,
+    counts: { "after.wakes": "k.worker.after-scan", "after.reads": "n.store.validity-return" } })
+  expect(windowPlan("K-H-WAITING", "armed")).toEqual({ side: "b", sleep: 12_000,
+    counts: { "armed.reads": "n.store.validity-return" } })
+  expect(windowPlan("K-H-WAITING restored", "resolved")).toEqual({ side: "b", sleep: 12_000,
+    counts: { admits: "il.admit.after-enqueue" } })
+  expect(windowPlan("K-H-WAITING control", "after")).toBeUndefined()
+  expect(windowPlan("K-FI-H2d held", "resolved")).toBeUndefined()
+  expect(windowPlan("K-H-WAITING restored", "armed")).toBeUndefined()
 })

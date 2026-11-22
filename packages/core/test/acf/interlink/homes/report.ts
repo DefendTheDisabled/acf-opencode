@@ -21,6 +21,12 @@ export type CaseArtifact = { readonly caseID: string; readonly data: unknown }
 /** No verdict can be drawn from this run; the scorecard may not call it a failure or promote any artifact. */
 export class CaseInconclusive extends Error {}
 
+/** A named inconclusive is not an unexplained runner/teardown loss; all real cleanup failures are still counted. */
+export function hasNamedFailure(observed: readonly Receipt[], error: unknown) {
+  return observed.some((row) => row.result === "failed" || (error instanceof CaseInconclusive &&
+    row.result === "invalidated" && row.invalidation === error.message))
+}
+
 export function digest(value: string | Uint8Array) {
   return createHash("sha256").update(value).digest("hex")
 }

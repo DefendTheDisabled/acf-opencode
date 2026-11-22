@@ -1,4 +1,4 @@
-// ACF: CP-ocp-115. Stopped fixture B only; use N's signer, registry writer and reader, never a registry file edit.
+// ACF: CP-ocp-115. Exact stopped fixture publisher only; N signs, writes and reads, never a registry file edit.
 import { InterlinkNetworkCodec as Codec } from "@opencode/core/acf/interlink/network/codec"
 import { InterlinkNetworkIdentity as Identity } from "@opencode/core/acf/interlink/network/identity"
 import { InterlinkNetworkStore as Store } from "@opencode/core/acf/interlink/network/store"
@@ -11,6 +11,7 @@ import { InterlinkPeerStartup as Startup } from "../../src/interlink-peer-startu
 export type AddressStep = "conflict-below" | "conflict-top" | "restore-higher"
 type Conflict = { readonly pointer: string; readonly revision: string; readonly records: readonly string[] }
 export type AddressPlan = {
+  readonly publisher: "FixtureA" | "FixtureB"
   readonly service: string
   readonly grant: string
   readonly binding: string
@@ -109,7 +110,8 @@ function propose(store: Store.Vault, lease: Store.HomeLease, paths: Store.Folder
     } },
   })
   if (published.type !== "published") return undefined // Busy / stale, no committed candidate. Unconfirmed writes throw.
-  return { before, pointer, top: restore ? added[0] : pointer, added, issuedVersion, generation: published.generation }
+  return { before, pointer, top: restore ? added[0] : pointer, added, issuedVersion, generation: published.generation,
+    publishedAt: Date.now() } // N's successful publication receipt, before independent readback.
 }
 
 async function retry<T>(work: () => T | undefined): Promise<T> {
@@ -146,12 +148,14 @@ function attestPublication(store: Store.Vault, paths: Store.FolderPaths, ref: St
 
 /** The child entry supplies only its fixed owned paths, and the controller proves the exact stopped boot. */
 export async function useFixtureAddress(target: Startup.RecoveryTarget & Store.FolderPaths & { vault: string }, plan: AddressPlan) {
-  if (path.basename(target.home) !== "FixtureB" || !["conflict-below", "conflict-top", "restore-higher"].includes(plan?.step) ||
+  if (!plan || path.basename(target.home) !== plan.publisher ||
+      (plan.publisher === "FixtureB" ? !["conflict-below", "conflict-top", "restore-higher"].includes(plan.step)
+        : plan.publisher !== "FixtureA" || (plan.step !== "conflict-top" && plan.step !== "restore-higher")) ||
       !Startup.samePath(target.state, path.join(target.home, "state", "opencode")) ||
       !Startup.samePath(target.data, path.join(target.home, "data", "opencode")) ||
       !Startup.samePath(target.vault, path.join(path.dirname(target.home), "Vault")) ||
       !Number.isSafeInteger(plan.bootStartedAt) || plan.bootStartedAt <= 0)
-    throw new Error("Not a commissioned fixture B address action")
+    throw new Error("Not a commissioned stopped-fixture address action")
   const stopped = () => Startup.requireNoRegistration(target.state, target.registrations)
   const matches = async () => {
     const seen = await Startup.helperReference(target)
@@ -174,7 +178,7 @@ export async function useFixtureAddress(target: Startup.RecoveryTarget & Store.F
       kind: "helper", pid: process.pid, executable: process.execPath,
       birth: new Date(performance.timeOrigin).toISOString(),
     }, true, false)
-    if ("type" in lease) throw new Error("The exact fixture B home lease is not free")
+    if ("type" in lease) throw new Error("The exact fixture publisher lease is not free")
     try {
       await stopped()
       const ref = await matches()

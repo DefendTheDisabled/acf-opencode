@@ -8,7 +8,7 @@ import { controlled, enrolledReference, holdRegistry, liveIncarnation, loadRun, 
 import { type Home, Homes, type Owned, until } from "./home"
 import { entry, fingerprint, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
-import { digest, CaseInconclusive, type Case, type CaseArtifact, type Receipt, publish } from "./report"
+import { digest, CaseInconclusive, type Case, type CaseArtifact, hasNamedFailure, type Receipt, publish } from "./report"
 import {
   canonicalSmoke, listenerOffControl, projectPolicyControl, remoteStatusControl, sameServiceControl, smokeCases,
   smokeComparisons,
@@ -385,7 +385,7 @@ async function execute(suite: Suite, file: string) {
       error: error instanceof Error ? error.stack : String(error),
     })
     // A setup/driver failure without a named case must invalidate any earlier pass, never fall through green.
-    if (!observed.some((row) => row.result === "failed")) unresolved++
+    if (!hasNamedFailure(observed, error)) unresolved++
   } finally {
     if (model) {
       try {

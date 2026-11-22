@@ -18,7 +18,15 @@ import {
   parseInput,
   writeNew,
 } from "./manifest"
-import { containsOwnedCredential, digest, publish, type Receipt, score } from "./report"
+import { CaseInconclusive, containsOwnedCredential, digest, hasNamedFailure, publish, type Receipt, score } from "./report"
+
+test("a named wall-clock invalidation does not manufacture an unresolved teardown", () => {
+  const stopped = new CaseInconclusive("Fixture clock stepped")
+  const invalid: Receipt = { id: "FixtureTimed", lane: "instrumented", result: "invalidated", observation: stopped.message, invalidation: stopped.message }
+  expect(hasNamedFailure([invalid], stopped)).toBe(true)
+  expect(hasNamedFailure([invalid], new Error(stopped.message))).toBe(false)
+  expect(hasNamedFailure([invalid], new CaseInconclusive("Fixture cut missing"))).toBe(false)
+})
 
 const root = process.platform === "win32" ? "C:\\Fixture" : "/Fixture"
 const pathOf = (...parts: string[]) => path.join(root, ...parts)

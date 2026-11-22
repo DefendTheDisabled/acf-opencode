@@ -29,6 +29,9 @@ export const initialCases = {
   "h-rk2c-every": "K-FI-RK2c every",
   "h-rk2c-resume": "K-FI-RK2c resume step",
   "h-rk2c-shutdown": "K-FI-RK2c shutdown",
+  "h-waiting": "K-H-WAITING",
+  "h-waiting-control": "K-H-WAITING control",
+  "h-waiting-restored": "K-H-WAITING restored",
 } as const
 
 export type InitialSuite = keyof typeof initialCases
