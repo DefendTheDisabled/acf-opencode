@@ -25,7 +25,7 @@ export function isolatedEnv(root: string, overrides: Record<string, string | und
   }
 }
 
-// ACF: CP-ocp-115. No child inherits model keys, saved OpenCode config, plugins, or home selectors.
+// ACF: CP-ocp-115. Use as the entire process environment, not as the real client's merge overrides.
 export function managedFixtureEnv(
   root: string,
   config: string,

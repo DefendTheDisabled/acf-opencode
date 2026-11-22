@@ -16,6 +16,8 @@ import { type Birth, crashIncarnation, namesEntry, readBirth, sameIncarnation } 
 // the configured port, which a stop removes without leftovers.
 
 const entry = path.join(import.meta.dir, "../src/index.ts")
+const fixtureSentinel = "OPENCODE_CP115_ENV_SENTINEL"
+const fixtureValue = "FixtureAmbientValue"
 const serviceTest = test
 
 serviceTest(
@@ -210,8 +212,44 @@ serviceTest(
   120_000,
 )
 
+// ACF: CP-ocp-115. The witness also needs a confusable positive, not just an absent field.
+serviceTest(
+  "the real ensure client cannot merge ambient runner variables into its contender",
+  async () => {
+    await using home = await serviceHome()
+    const saved = process.env[fixtureSentinel]
+    process.env[fixtureSentinel] = fixtureValue
+    try {
+      expect(process.env[fixtureSentinel]).toBe(fixtureValue)
+      await ensure(home)
+      const registered = await settled(home)
+      const actual = (await processes(home)).find((item) => item.record.pid === registered.pid)
+      const [client, ...extraClients] = (await witnesses(home)).filter(
+        (item) => item.record.parent === process.pid && !item.server,
+      )
+      expect(extraClients).toHaveLength(0)
+      expect(client?.sentinel).toBe(false)
+      expect(actual?.record.parent).toBe(client?.record.pid)
+      expect(actual?.sentinel).toBe(false)
+
+      const control = Bun.spawn(
+        [process.execPath, "--no-env-file", "--no-install", home.entry, "fixture-sentinel"],
+        { env: { ...home.env, [fixtureSentinel]: fixtureValue }, stdout: "ignore", stderr: "inherit" },
+      )
+      expect(await control.exited).toBe(0)
+      expect((await witnesses(home)).find((item) => item.record.pid === control.pid)?.sentinel).toBe(true)
+      await stopped(home)
+    } finally {
+      if (saved === undefined) delete process.env[fixtureSentinel]
+      else process.env[fixtureSentinel] = saved
+    }
+  },
+  120_000,
+)
+
 type Home = Awaited<ReturnType<typeof serviceHome>>
 type Snapshot = Awaited<ReturnType<typeof snapshot>>
+type Witness = { record: Birth; server: boolean; sentinel: boolean }
 
 async function serviceHome(options: { readonly failBoot?: boolean } = {}) {
   // Bun resolves symlinks in the entry path, so process command lines carry the real directory.
@@ -226,18 +264,25 @@ async function serviceHome(options: { readonly failBoot?: boolean } = {}) {
   if (options.failBoot) await fs.mkdir(path.join(root, "database"))
   // Native `selfCommand()` respawns this unique fixture entry. Only its own successful birth observation nominates a PID.
   const support = path.join(import.meta.dir, "fixture/owned-process.ts")
+  const client = path.join(import.meta.dir, "fixture/managed-ensure.ts")
   const homeEntry = path.join(root, "opencode.ts")
   const oldEntry = path.join(root, "old-opencode.ts")
   const boot = (script: string, old: boolean) => `
     import { readBirth } from ${JSON.stringify(support)}
-    import { writeFile } from "node:fs/promises"
+    import { rename, writeFile } from "node:fs/promises"
     import path from "node:path"
     const record = await readBirth(process.pid, process.env.SystemRoot)
     if (!record) throw new Error("Fixture child birth unavailable")
     const server = ${old} || (process.argv.includes("serve") && process.argv.includes("--service"))
-    await writeFile(path.join(${JSON.stringify(witnesses)}, process.pid + "-" + record.born + ".json"),
-      JSON.stringify({ record, server }), { flag: "wx", mode: 0o600 })
-    await import(${JSON.stringify(script)})
+    const name = path.join(${JSON.stringify(witnesses)}, process.pid + "-" + record.born)
+    const sentinel = process.env[${JSON.stringify(fixtureSentinel)}] === ${JSON.stringify(fixtureValue)}
+    await writeFile(name + ".pending", JSON.stringify({ record, server, sentinel }), { flag: "wx", mode: 0o600 })
+    await rename(name + ".pending", name + ".json")
+    const action = process.argv[2]
+    if (!${old} && action === "fixture-ensure") {
+      const { managedEnsure } = await import(${JSON.stringify(client)})
+      await managedEnsure(import.meta.path, process.argv[3])
+    } else if (${old} || action !== "fixture-sentinel") await import(${JSON.stringify(script)})
   `
   await fs.writeFile(homeEntry, boot(entry, false))
   await fs.writeFile(oldEntry, boot(path.join(import.meta.dir, "fixture/old-protocol-service.ts"), true))
@@ -287,15 +332,7 @@ async function cli(home: Home, ...args: string[]) {
 }
 
 function ensure(home: Home, version?: string) {
-  return Effect.runPromise(
-    Service.ensure({
-      file: home.registration,
-      version,
-      command: [process.execPath, "--no-env-file", "--no-install", home.entry, "serve", "--service"],
-      env: home.env,
-      output: path.join(home.root, "fixture-service-output.log"),
-    }).pipe(Effect.provide(NodeFileSystem.layer)),
-  )
+  return cli(home, "fixture-ensure", ...(version === undefined ? [] : [version]))
 }
 
 /** One live server, registered and ready with the expected version on the configured port. */
@@ -393,25 +430,31 @@ async function servers(home: Home) {
   return (await processes(home)).filter((item) => item.server).map((item) => item.record.pid)
 }
 
-async function processes(home: Home) {
-  const witnesses = await Promise.all(
-    (await fs.readdir(home.witnesses)).map(async (name) => {
+async function witnesses(home: Home) {
+  const names = (await fs.readdir(home.witnesses)).filter((name) => !/^\d+-\d+\.pending$/.test(name))
+  return Promise.all(
+    names.map(async (name) => {
       const match = /^(\d+)-(\d+)\.json$/.exec(name)
       if (!match) throw new Error("Unrecognized fixture witness")
-      const item = JSON.parse(await fs.readFile(path.join(home.witnesses, name), "utf8")) as {
-        record: Birth
-        server: boolean
-      }
+      const item = JSON.parse(await fs.readFile(path.join(home.witnesses, name), "utf8")) as Witness
       if (
         item.record.pid !== Number(match[1]) ||
         item.record.born !== match[2] ||
         ![home.entry, home.oldEntry].some((entry) => namesEntry(item.record, entry))
       )
         throw new Error("Fixture witness does not name a created entry")
-      return sameIncarnation(item.record, await readBirth(item.record.pid, home.env.SystemRoot)) ? item : undefined
+      return item
     }),
   )
-  return witnesses.filter((item) => item !== undefined)
+}
+
+async function processes(home: Home) {
+  const live = await Promise.all(
+    (await witnesses(home)).map(async (item) =>
+      sameIncarnation(item.record, await readBirth(item.record.pid, home.env.SystemRoot)) ? item : undefined,
+    ),
+  )
+  return live.filter((item) => item !== undefined)
 }
 
 async function exited(home: Home, pid: number) {
