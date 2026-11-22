@@ -203,19 +203,42 @@ export function groupCitation(order: readonly { readonly id: string; readonly ti
  * Native renders local times in its own process's zone, which the child reports (Bun's test runner runs the service in
  * UTC; this controller runs in the machine's zone). Render native's own text in that zone, then restore this process's.
  */
-function inZone<T>(zone: string, render: () => T): T {
-  const had = Object.hasOwn(process.env, "TZ")
+export function inZone<T>(zone: string, render: () => T): T {
+  // Bun keeps a TZ accessor on process.env even when the variable is unset, so `hasOwn` is true and the value is
+  // undefined; assigning that back would set the string "undefined". Restore the retrieved value: a string is put
+  // back, an absent value is deleted, and both the value and the effective zone are checked afterwards.
   const was = process.env.TZ
-  const own = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const own = currentZone()
   process.env.TZ = zone
   try {
-    requireFact(Intl.DateTimeFormat().resolvedOptions().timeZone === zone, "The controller cannot render in the child's zone")
+    requireFact(currentZone() === zone, "The controller cannot render in the child's zone")
     return render()
   } finally {
-    if (had) process.env.TZ = was
+    if (typeof was === "string") process.env.TZ = was
     else delete process.env.TZ
-    requireFact(Intl.DateTimeFormat().resolvedOptions().timeZone === own, "The controller's own zone was not restored")
+    requireFact(process.env.TZ === was && currentZone() === own, "The controller's own TZ and zone were not restored")
   }
+}
+
+const currentZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone
+
+/** Fixed zones far from every plausible child zone; the first whose rendering differs is the deliberate negative. */
+export const offsetNegatives = ["Pacific/Kiritimati", "Etc/GMT+12"] as const
+
+/**
+ * The zone control for a rendered native text. The child's zone must give the stored text exactly. The controller's
+ * own zone is a negative only where its rendering actually differs (equal renderings are recorded as non-discriminating,
+ * never as a failure); a fixed zone with a different offset at these instants is always rendered and must differ.
+ */
+export function zoneControl(child: string, render: () => string, stored: string) {
+  const expected = inZone(child, render)
+  requireFact(stored === expected, "The stored text is not native's text in the writing child's zone")
+  const controller = currentZone()
+  const own = render()
+  requireFact(controller !== child || own === expected, "The same zone rendered the same instants differently")
+  const negative = offsetNegatives.map((zone) => ({ zone, text: inZone(zone, render) })).find((value) => value.text !== expected)
+  requireFact(negative !== undefined && stored !== negative.text, "No fixed zone gives a different rendering of these instants")
+  return { child, controller, controllerDiscriminates: own !== expected, negative: { zone: negative.zone, differs: true }, expected }
 }
 
 /** The data's Interlink metadata and origin, as stored, for a local notice: a system origin carries no attested sender. */
@@ -639,13 +662,19 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
     peerInputRow(native, caller, { home: b, session: holder }, B,
       peerInput(InterlinkText.peer.turnFailed(cited, b.name, storedError), "notice", { home: b, session: holder }, cited),
       { kind: "notice", task: cited })
-    const value = {
-      b: { notice: { id: notice.id, key: notice.notice_key, task: notice.task, body, context }, members, failure, previousIdle: since, order },
-      a: { notice: native },
+    // The ordering disposition goes back to the shape, which runs its remaining stopped predicates before an otherwise
+    // correct inversion is invalidated (`invalidateInversion`), so a separate defect is never hidden behind it.
+    return {
+      citation,
+      value: {
+        b: { notice: { id: notice.id, key: notice.notice_key, task: notice.task, body, context }, members, failure, previousIdle: since, order },
+        a: { notice: native },
+      },
     }
+  }
+  const invalidateInversion = (citation: "tested" | "inverted") => {
     if (citation === "inverted")
       throw new CaseInconclusive("B stored another item first and the notice cites it correctly; the nominated first is not tested")
-    return value
   }
 
   const groupedTied = await attempt(corpusRows.groupedTied, async () => {
@@ -657,7 +686,9 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
       launches.push({ call: shape.calls[index]!, item: id, toolPart: part, metadata,
         outbox: { id, kind: outbox.kind, delivery: outbox.delivery, taskState: outbox.task_state } })
     }
-    const value = { caller: shape.caller, holder: shape.holder, launches, ...(await grouped(shape.caller, shape.holder, shape.items, "task")) }
+    const group = await grouped(shape.caller, shape.holder, shape.items, "task")
+    const value = { caller: shape.caller, holder: shape.holder, launches, ...group.value }
+    invalidateInversion(group.citation)
     return { value, proof: {
       observation: "Two completed A launches with K's metadata; B's typed failed idle of the planned 400 with both tasks open; A's one notice cites the first",
       control: "Exact envelope, typed error, failure window and stored order; A's native notice text, relation and attestation",
@@ -684,16 +715,18 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
     const atU = one(kB.peerRows.filter((row) => row.id === shape.outstanding.item && row.peer_service === A), "B unrelated task row")
     requireFact(atU.kind === "task" && atU.recipient_session === shape.other && atU.state === "open" &&
       receipt(kB, shape.outstanding.item, A).decision === "accepted", "The unrelated task is not open at the other holder")
+    const group = await grouped(shape.caller, shape.holder, shape.messages, "message")
     const value = { caller: shape.caller, holder: shape.holder, launches,
       outstanding: { call: shape.outstanding.call, item: shape.outstanding.item, toolPart: unrelated.part, metadata: unrelated.metadata,
         taskState: unrelated.outbox.task_state, holder: shape.other },
-      ...(await grouped(shape.caller, shape.holder, shape.messages, "message")) }
+      ...group.value }
     requireFact(value.b.notice.task !== shape.outstanding.item, "The unrelated task must not explain the failure")
     // A's settlement of the cited message: native's turn-failed loss reason on that outbox row (`peer/receive.ts:1341-1359`).
     const reasons = await readA((query) => shape.messages.map((id) => ({ id,
       reason: one(query<{ task_reason: string | null }>("SELECT task_reason FROM _acf_interlink_out WHERE id = ?", id), "message outbox").task_reason })))
     requireFact(reasons.find((row) => row.id === value.b.notice.task)?.reason === InterlinkText.peer.messageLost["turn-failed"],
       "A's cited message does not carry native's turn-failed reason")
+    invalidateInversion(group.citation)
     return { value: { ...value, messageReasons: reasons }, proof: {
       observation: "Two plain A messages read in B's failed turn; A, with an unrelated task open at another holder, was told once citing the first message",
       control: "No task launch success for the cited item; the unrelated task is accepted and open at a different B session",
@@ -861,21 +894,18 @@ export async function unrecordedLaunch(homes: Homes, model: Model, attempt: Atte
     const tellRow = one(read.told, "told K row")
     requireFact(tellRow.kind === "notice" && tellRow.notice === "delivery" && tellRow.task === driven.owed && tellRow.recipient_session === caller,
       "The told row is not the launch's delivery notice to its caller")
-    const expected = inZone(driven.zone, () =>
-      `${InterlinkText.notice.label(driven.owed, tellRow.time_created)}\n` +
-      InterlinkText.peer.outcome.delivered(driven.owed, b.name, outRow.decided_at, outRow.time_created))
     const notice = await stopped(homes, a, (query) => nativeRow(query, outRow.told))
     const facts = localFacts(notice)
+    // Native's text from the persisted instants, in the writing child's zone; the zone control records whether the
+    // controller's own zone discriminates and always renders a fixed different-offset negative.
+    const zones = zoneControl(driven.zone, () =>
+      `${InterlinkText.notice.label(driven.owed, tellRow.time_created)}\n` +
+      InterlinkText.peer.outcome.delivered(driven.owed, b.name, outRow.decided_at, outRow.time_created), textOf(notice))
+    const expected = zones.expected
     requireFact(notice.session === caller && notice.type === "synthetic" && textOf(notice) === expected && facts.kind === "system" &&
       facts.channel === "interlink" && facts.relation.kind === "notice" && facts.relation.task === driven.owed &&
       facts.interlink.kind === "notice" && facts.interlink.task === driven.owed,
       "The passive notice is not native's exact local delivery notice for the launch")
-    // The confusable control: the same text rendered in this controller's own zone must differ when the zones differ.
-    const ownZone = Intl.DateTimeFormat().resolvedOptions().timeZone
-    const ownText = `${InterlinkText.notice.label(driven.owed, tellRow.time_created)}\n` +
-      InterlinkText.peer.outcome.delivered(driven.owed, b.name, outRow.decided_at, outRow.time_created)
-    requireFact(ownZone === driven.zone || (ownText !== expected && textOf(notice) !== ownText),
-      "The stored notice text does not discriminate the child's zone from the controller's")
     const marked = await nativeStoredNotices(a, caller, driven.owed, (value) => value === expected)
     requireFact(marked.length === 1 && marked[0]!.id === outRow.told, "The passive notice is not one marked native stored notice")
     // This shape's barrier admits the passive notice before B's return; the return's wake promotes the earlier steer first.
@@ -897,7 +927,8 @@ export async function unrecordedLaunch(homes: Homes, model: Model, attempt: Atte
         fileIdentity: { calibration: driven.calibration, live: driven.live, atKill: driven.atKill, beforeRestart: driven.beforeRestart,
           final: launch.final },
         killed: { ...driven.killed, toolPart: driven.killedPart.part, outbox: launch.owed },
-        restart, hold: driven.hold, zones: { child: driven.zone, controller: ownZone },
+        restart, hold: driven.hold, zones: { child: zones.child, controller: zones.controller, controllerDiscriminates: zones.controllerDiscriminates,
+          negative: zones.negative },
         barrier: { scope: "live, drive only: ordered B's return after A's retry outcome; not verdict evidence", ...driven.barrier },
         final: { toolPart: killed, outbox: launch.outbox, passive: notice, passiveText: expected, returned: read.returned },
       },
