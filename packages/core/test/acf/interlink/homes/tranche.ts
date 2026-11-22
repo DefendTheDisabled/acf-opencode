@@ -871,7 +871,8 @@ export class TrancheDriver {
   async execute(step: Step) {
     if (step.step === "elapse") {
       requireFact(Number.isSafeInteger(step.ms) && step.ms >= 1 && step.ms <= 240_000, "Missing finite commissioned plan window")
-      if (this.caseID === s74 && step.ms === 3_000) await this.s74HoldLocal()
+      // Only the first boot's window observes the in-turn local start; the second boot's is a plain wait below its hold.
+      if (this.caseID === s74 && step.ms === 3_000 && !this.#s74Original) await this.s74HoldLocal()
       const window = this.#quietWindow
       if (window?.mark && !window.finish) {
         requireFact(!window.sleep && step.ms === windowPlan(this.caseID, window.mark.as)?.sleep, "Expected the commissioned observation interval")
