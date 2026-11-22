@@ -14,11 +14,15 @@ export interface Local {
   readonly perTurn?: number
   /** CP-ocp-104 2.2: label input that reached a session over HTTP. Read only where Interlink is on. */
   readonly marker: boolean
+  /** CP-ocp-121 C26: User Tasks, off unless set; true only where Interlink is on. */
+  readonly userTasks: boolean
 }
 
 /** Per-key layering: a later document's key wins, and an unrelated key never resets this one. */
 export function read(entries: ReadonlyArray<Entry>): Local {
-  const local: { on: boolean; pairLimit?: number; perTurn?: number; marker?: boolean } = { on: false }
+  const local: { on: boolean; pairLimit?: number; perTurn?: number; marker?: boolean; userTasks?: boolean } = {
+    on: false,
+  }
   for (const entry of entries) {
     if (entry.type !== "document") continue
     const block = entry.info.interlink
@@ -27,7 +31,8 @@ export function read(entries: ReadonlyArray<Entry>): Local {
     if (block.pair_limit !== undefined) local.pairLimit = block.pair_limit
     if (block.per_turn !== undefined) local.perTurn = block.per_turn
     if (block.marker !== undefined) local.marker = block.marker
+    if (block.user_tasks !== undefined) local.userTasks = block.user_tasks
   }
   // ACF: CP-ocp-117. An unset marker follows `enabled`: on wherever Interlink is on.
-  return { ...local, marker: local.marker ?? local.on }
+  return { ...local, marker: local.marker ?? local.on, userTasks: local.on && local.userTasks === true }
 }

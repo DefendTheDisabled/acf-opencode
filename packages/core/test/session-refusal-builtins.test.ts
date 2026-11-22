@@ -66,6 +66,7 @@ import { WebSearchTool } from "@opencode/core/tool/plugin/websearch"
 import { WebSearch } from "@opencode/core/websearch"
 import { DateTime, Duration, Effect, FileSystem, Layer, Stream, Types } from "effect"
 import { TestClock } from "effect/testing"
+import { InterlinkUserTasks } from "@opencode/core/acf/interlink/user-tasks/user-tasks"
 import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
@@ -283,7 +284,7 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     Layer.mock(Provider.Service, { get: () => Effect.undefined }),
     // CP-ocp-103: the plugin registers only when the service is enabled; its hook never reads the service (CP-ocp-111's
     // subagent check reads the session through the host, counted in `gets`).
-    Layer.mock(AcfInterlink.Service, { enabled: true, settings: AcfInterlink.defaults }),
+    Layer.mock(AcfInterlink.Service, { enabled: true, settings: AcfInterlink.defaults, userTasks: InterlinkUserTasks.disabled }),
     Layer.mock(SubagentJob.Service, {
       zero: (id) =>
         Effect.sync(() => {

@@ -2576,6 +2576,7 @@ export type EventSubscribeInput = {
         | "session.revert.cleared"
         | "session.revert.committed"
         | "context.figure"
+        | "interlink.user_tasks.changed"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"

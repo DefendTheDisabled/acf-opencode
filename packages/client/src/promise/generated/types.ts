@@ -410,7 +410,13 @@ export type ConfigModelReasoning =
   | { supported: false }
   | { supported: true; toggle?: boolean; effort?: Array<string>; budget?: { min?: number; max?: number } }
 
-export type ConfigInterlink = { enabled?: boolean; pair_limit?: number; per_turn?: number; marker?: boolean }
+export type ConfigInterlink = {
+  enabled?: boolean
+  pair_limit?: number
+  per_turn?: number
+  marker?: boolean
+  user_tasks?: boolean
+}
 
 export type ConfigContentFilterFallback = {
   models: { [x: string]: string }
@@ -2039,6 +2045,15 @@ export type ContextFigure = {
   }
 }
 
+export type InterlinkUserTasksChanged = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "interlink.user_tasks.changed"
+  location?: LocationRef
+  data: { sessionID: SessionID }
+}
+
 export type FilesystemChanged = {
   id: EventID
   created: number
@@ -3240,6 +3255,7 @@ export type V2Event =
   | SessionRevertCleared
   | SessionRevertCommitted
   | ContextFigure
+  | InterlinkUserTasksChanged
   | FilesystemChanged
   | ReferenceUpdated
   | PermissionAsked
@@ -4956,6 +4972,7 @@ export type EventSubscribeInput = {
         | "session.revert.cleared"
         | "session.revert.committed"
         | "context.figure"
+        | "interlink.user_tasks.changed"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"

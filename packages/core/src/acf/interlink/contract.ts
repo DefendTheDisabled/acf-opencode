@@ -16,6 +16,7 @@ import { Tool } from "../../tool.js"
 import { ProfileIdentity } from "../profiles/identity.js"
 import { InterlinkLimits } from "./limits.js"
 import { InterlinkSql } from "./tables.js"
+import type { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
 
 export type ID = SessionMessage.ID
 export type SessionID = SessionSchema.ID
@@ -382,6 +383,8 @@ export interface Interface {
   readonly boot: Effect.Effect<Boot>
   /** §2.14 boot step 3, after native recovery: finish what the stage did not reach, then wake re-admitted inputs. */
   readonly afterRecovery: (boot: Boot) => Effect.Effect<void>
+  /** CP-ocp-121: User Tasks, tasks whose recipient is the user. */
+  readonly userTasks: InterlinkUserTasks.Interface
 }
 
 /** A Stop's closure, in its two parts (§2.8 item 4). */

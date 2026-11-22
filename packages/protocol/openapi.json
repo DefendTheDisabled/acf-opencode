@@ -11313,6 +11313,7 @@
                     "session.revert.cleared",
                     "session.revert.committed",
                     "context.figure",
+                    "interlink.user_tasks.changed",
                     "filesystem.changed",
                     "reference.updated",
                     "permission.asked",
@@ -11427,6 +11428,7 @@
                           "session.revert.cleared",
                           "session.revert.committed",
                           "context.figure",
+                          "interlink.user_tasks.changed",
                           "filesystem.changed",
                           "reference.updated",
                           "permission.asked",
@@ -19675,6 +19677,9 @@
             "exclusiveMinimum": 0
           },
           "marker": {
+            "type": "boolean"
+          },
+          "user_tasks": {
             "type": "boolean"
           }
         },
