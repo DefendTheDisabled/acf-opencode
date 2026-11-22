@@ -22,7 +22,7 @@ import { acceptedCancelReply, cancelOutcomeItem, type CancelText, isReconcileNot
   type Intent, type Side, type Tool, type scriptedModel } from "./model"
 import { CaseInconclusive } from "./report"
 import { failureFact, foundSession, isH2b, isH2d, isR1m1, listenerLossSide, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
-  selectedSide, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
+  s74LocalProbes, s74PeerProbes, selectedSide, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
 type Carrier = ReturnType<typeof controlled>
@@ -332,47 +332,55 @@ export class TrancheDriver {
     this.#s74Original = { entered, call: `FixtureCall${issued.call}`, response, boot }
   }
 
+  /**
+   * K's probe, no more: native's account of the reserved session (`exists`, `prompted`, `at`) and, from the slow hook's
+   * own events, `hooked` (entered and not left) and `entered` (epoch ms, `null` if not). K's verdict judges them. The
+   * harness keeps only its instrument's integrity (one exact hook event per phase, the whole delay, the same boot) and,
+   * after a first prompt lands, the start's title and first turn, which are the harness's to answer.
+   */
   private async s74Probe(step: Extract<Step, { step: "probe" }>) {
     const home = this.home("a")
     const boot = this.running("a")
-    const linked = step.as === "local.linked"
-    const name = step.as === "peer.after" ? "peer" : "local"
+    const name = s74PeerProbes.includes(step.as) ? "peer" : "local"
     const planned = this.#s74Starts.get(name)
-    requireFact(step.home === "a" && planned && boot !== this.#s74Original?.boot && typeof this.facts["linked.at"] === "number" &&
-      !Object.hasOwn(this.facts, `${step.as}.exists`), "S74 native probe must use the known restarted reservation")
-    // Every hook event this boot's child has reported so far, kept before the check so a failed probe shows which
-    // first preparation the hook actually held. A record only: it decides nothing.
+    requireFact(step.home === "a" && planned && this.#s74Original && boot !== this.#s74Original.boot &&
+      [...s74LocalProbes, ...s74PeerProbes].includes(step.as) && !Object.hasOwn(this.facts, `${step.as}.exists`),
+      "S74 native probe must use the known restarted reservation")
+    // Every hook event this boot's child has reported so far, kept before any check, so a failed probe shows which first
+    // preparation the hook actually held. A record only: it decides nothing.
     await writeNew(path.join(this.homes.run.privateDir, `s74-hook-${step.as}.json`), {
       planned: { name, item: planned.item, recipient: planned.recipient },
-      linkedAt: this.facts["linked.at"],
       at: fixtureClock(),
       events: [...this.s74Events(boot, undefined, "entered"), ...this.s74Events(boot, undefined, "elapsed")],
       birth: boot.child.birth,
     })
-    const hits = this.s74Events(boot, planned.item, "entered")
-    const [entered] = hits
-    requireFact(hits.length === 1 && entered && entered.session === planned.recipient && matchesFixtureInput(entered.text, planned.cue),
-      "The actual first-prompt hook must name the same reserved session and exact payload")
+    const before = await liveIncarnation(this.homes, boot.child)
     const probe = await probeReservedSession(home, planned.recipient, planned.item)
+    const entries = this.s74Events(boot, planned.item, "entered")
     const finished = this.s74Events(boot, planned.item, "elapsed")
-    if (linked) {
-      requireFact(entered.at <= this.facts["linked.at"] && probe.exists && !probe.prompted && !finished.length,
-        "At the linked view the known first-prompt hook must already be entered and still holding the unadmitted prompt")
-    } else {
-      const [end] = finished
-      requireFact(finished.length === 1 && end && end.mono - entered.mono >= s74PromptDelay &&
-        end.text === entered.text && end.session === entered.session && probe.exists && probe.prompted && planned.response.text,
-        "S74 requires native prompt admission after the whole unchanged preparation delay")
-      await seen(this.model, planned.title)
-      await this.settle("a", planned.recipient)
-      await startedInProject(home, foundSession(this.sessions, "a.caller", "a").id, planned.recipient)
-      await firstTurn(home, planned.recipient, s74Title, planned.response.text)
-      this.#s74Proved.add(name)
-    }
+    const after = await liveIncarnation(this.homes, boot.child)
+    requireFact(before.pid === after.pid && before.born === after.born, "The S74 probe crossed a fixture boot")
+    const [entered] = entries
+    const [end] = finished
+    requireFact(entries.length <= 1 && finished.length <= 1 && (!end || entered) &&
+      entries.every((event) => event.session === planned.recipient && matchesFixtureInput(event.text, planned.cue)) &&
+      (!end || (end.session === entered!.session && end.text === entered!.text && end.mono - entered!.mono >= s74PromptDelay)),
+      "The fixture hook's events for this reservation must be exact, one per phase, and hold the whole delay")
     this.facts[`${step.as}.exists`] = probe.exists
     this.facts[`${step.as}.prompted`] = probe.prompted
     this.facts[`${step.as}.at`] = probe.at
-    await writeNew(path.join(this.homes.run.privateDir, `s74-probe-${step.as}.json`), { entered, finished, probe, birth: boot.child.birth })
+    this.facts[`${step.as}.hooked`] = entered !== undefined && end === undefined
+    this.facts[`${step.as}.entered`] = entered?.at ?? null
+    await writeNew(path.join(this.homes.run.privateDir, `s74-probe-${step.as}.json`), { entered, finished, probe, before, after })
+    if (step.as.endsWith(".after") && probe.prompted && !this.#s74Proved.has(name)) {
+      const reply = planned.response.text
+      requireFact(reply, "The reserved start's planned first reply is missing")
+      await seen(this.model, planned.title)
+      await this.settle("a", planned.recipient)
+      await startedInProject(home, foundSession(this.sessions, "a.caller", "a").id, planned.recipient)
+      await firstTurn(home, planned.recipient, s74Title, reply)
+      this.#s74Proved.add(name)
+    }
   }
 
   async proveSetupLinked(side: Side, phase: "initial" | "after-controls") {
@@ -925,7 +933,10 @@ export class TrancheDriver {
           step.as === "retired" && this.facts["retirement.result"] === "retired"))
       const slow = this.caseID === s74 && step.as === "linked.at" && this.#s74Starts.size === 2 &&
         typeof this.status["linked.own"] === "string" && meets({ links: "on" }, this.status["linked.own"])
-      requireFact((grace || release || waiting || slow) && !Object.hasOwn(this.facts, step.as), "Expected only the named fixture clock")
+      // S74's release clock: K's branch still held on A's second boot, both held-state probes recorded.
+      const branch = this.caseID === s74 && step.as === "release" && this.#held.get("a")?.name === "k.branch.after-prepass" &&
+        Object.hasOwn(this.facts, "local.held.exists") && Object.hasOwn(this.facts, "peer.held.exists")
+      requireFact((grace || release || waiting || slow || branch) && !Object.hasOwn(this.facts, step.as), "Expected only the named fixture clock")
       const stamp = fixtureClock()
       this.facts[step.as] = stamp.at
       this.facts[`${step.as}.mono`] = stamp.mono

@@ -9,6 +9,10 @@ export { initialCases, type InitialSuite }
 type FixtureSession = { readonly side: Side; readonly id: string }
 type ResolvedArg = string | number | boolean
 
+/** S74's probes, in K's plan order: the native local start's first prompt, then the peer start's session. */
+export const s74LocalProbes: readonly string[] = ["local.held", "local.linked", "local.after"]
+export const s74PeerProbes: readonly string[] = ["peer.held", "peer.after"]
+
 const failureFacts = {
   "a.prepass.failed": { case: initialCases["h-nh1-failed"], cut: "k.branch.after-prepass", hits: 2 },
   "a.storage.failed": { case: initialCases["h-nh1-recovered"], cut: "k.branch.after-storage", hits: 1 },
@@ -214,9 +218,9 @@ export function selectedPlan(suite: InitialSuite): Plan {
       throw new Error("Only RK2c's named graceful shutdown may stop with an unreleased hold")
     if (step.step === "probe") {
       const reserved = isH2b(plan.case) && step.home === "b" && step.item === "s" && step.prompt === undefined && step.as === "s.held"
-      const slow = s74 && step.home === "a" && ((step.as === "local.linked" || step.as === "local.after")
+      const slow = s74 && step.home === "a" && (s74LocalProbes.includes(step.as)
         ? step.prompt === "Fixture S74 local" && step.item === undefined
-        : step.as === "peer.after" && step.item === "peer" && step.prompt === undefined)
+        : s74PeerProbes.includes(step.as) && step.item === "peer" && step.prompt === undefined)
       if (!reserved && !slow) throw new Error("Only the exact stopped reservations may supply a native probe")
     }
     if (step.step === "seed" && (step.home !== "b" || step.item !== "s" || step.seed !== "close-reserved-start"))
@@ -247,11 +251,20 @@ export function selectedPlan(suite: InitialSuite): Plan {
   if (s74) {
     const boots = plan.steps.filter((step) => step.step === "start")
     const first = boots[0]?.boot?.cuts?.[0]
+    const second = boots[1]?.boot?.cuts?.[0]
     const windows = plan.steps.filter((step) => step.step === "elapse").map((step) => step.ms)
+    // The peer start's own reserved-then-killed sequence holds a different cut, which the crash check above validates.
+    const holds = plan.steps.flatMap((step) => (step.step === "reached" || step.step === "release") && step.cut === "k.branch.after-prepass"
+      ? [`${step.step}:${step.home}:${step.cut}`] : [])
+    const probes = plan.steps.flatMap((step) => step.step === "probe" ? [step.as] : [])
     if (boots.length !== 2 || boots.some((step) => step.home !== "a" || step.boot?.slowPromptMs !== s74PromptDelay) ||
         boots[0]?.boot?.cuts?.length !== 1 || first?.cut !== "k.branch.after-prepass" || first.action !== "fail" || first.fire !== "every" ||
-        boots[1]?.boot?.cuts?.length || boots[1]?.boot?.settings?.bootStageMs !== 1_000 || windows.join() !== [3_000, s74PromptDelay + 5_000].join())
-      throw new Error("S74 requires the two exact slow first-prompt boots and their separate windows")
+        boots[0]?.boot?.settings !== undefined ||
+        boots[1]?.boot?.cuts?.length !== 1 || second?.cut !== "k.branch.after-prepass" || second.action !== "hold" || second.fire !== "once" ||
+        boots[1]?.boot?.settings?.bootStageMs !== 1_000 || windows.join() !== [3_000, 3_000, s74PromptDelay + 5_000].join() ||
+        holds.join() !== ["reached:a:k.branch.after-prepass", "release:a:k.branch.after-prepass"].join() ||
+        probes.join() !== ["local.held", "peer.held", "local.linked", "local.after", "peer.after"].join())
+      throw new Error("S74 requires the two exact slow first-prompt boots, the second's one branch hold, and their separate windows")
   }
   if (wake || suite === "h-s75") {
     const boot = plan.steps.flatMap((step) => step.step === "start" ? [step] : [])
