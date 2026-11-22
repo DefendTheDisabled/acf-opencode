@@ -1,14 +1,16 @@
 // CP-ocp-115: execute only K-H-SMOKE and NH1(d) through the same owned homes and native model loop.
 import path from "node:path"
+import { peerDefaults } from "../../../../src/acf/interlink/contract"
+import { defaults as networkDefaults } from "../../../../src/acf/interlink/network/settings"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { offline, type KRows } from "../peer/h/read"
 import type { Boot, Cut, Plan, Step } from "../peer/h/plans"
 import { meets, verdicts, type Observation } from "../peer/h/verdicts"
-import { armTool, firstTurn, idle, nativeNotice, nativePeerRecipient, prompt, requireFact, seen, session, settleTool, startedInProject } from "./assert"
+import { armTool, firstTurn, idle, nativeNotice, nativePeerRecipient, nativeReplyBetween, prompt, requireFact, seen, session, settleTool, startedInProject } from "./assert"
 import { controlled, type enrolledReference, peerHelper } from "./control"
 import { type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
-import { matchesNotice, type Intent, type Side, type Tool, type scriptedModel } from "./model"
+import { acceptedCancelReply, cancelOutcomeItem, type CancelText, matchesNotice, type Intent, type Side, type Tool, type scriptedModel } from "./model"
 import { failureFact, foundSession, outcomeItem, resolvePlanArgs, selectedSide } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
@@ -17,6 +19,8 @@ type ToolResult = Awaited<ReturnType<typeof settleTool>>
 type Installed = Awaited<ReturnType<typeof enrolledReference>>
 type Session = { readonly side: Side; readonly id: string }
 type Booted = { readonly child: Owned; readonly carrier: Carrier; readonly cuts: readonly Cut[] }
+// One scheduled retry and its normal complete attempt; includes K's transport margin and local model/receipt overhead.
+const cancelRetryWindow = peerDefaults.retrySteps[0]! + networkDefaults.attemptMs + 5_000
 type Response = {
   readonly side: Side
   readonly cue: string
@@ -212,22 +216,19 @@ export class TrancheDriver {
       requireFact(side === "a" && reply?.side === "b" && !reply.call, "Only the real B start's title is commissioned")
       this.model.enqueue("b", { label: title, cue: { role: "title", text: reply.cue }, reply: { text: "Fixture H start title" } })
     }
-    const cancelOutcome = typeof args.cancel === "string"
+    const cancelRetry: CancelText | undefined = typeof args.cancel === "string"
       ? {
           task: args.cancel,
-          text: InterlinkText.peer.outcome.cancelled(args.cancel, "FixtureB", {
+          accepted: InterlinkText.peer.outcome.cancelled(args.cancel, this.home("b").name, {
             kind: "cancelled", at: "2000-01-01T00:00:00.000Z", input: { kind: "withdrawn-before-read" },
           }),
+          pending: InterlinkText.peer.withdrawn.requested(args.cancel, this.home("b").name),
         }
       : undefined
-    armTool(this.model, side, label, { role: "user", text: label }, { tool, args }, { cancelOutcome, remoteField })
+    armTool(this.model, side, label, { role: "user", text: label }, { tool, args }, { cancelRetry, remoteField })
     await prompt(this.home(side), id, label)
-    const result = await settleTool(this.home(side), id, this.model, label, tool)
-    if (cancelOutcome) {
-      const outcome = await seen(this.model, `${label}-Complete`)
-      requireFact(outcome.noticeItem, "The real cancel continuation did not name its native notice item")
-      this.#cancelOutcomeItem = outcome.noticeItem
-    }
+    const result = cancelRetry ? await this.settleCancel(id, label, side, cancelRetry)
+      : await settleTool(this.home(side), id, this.model, label, tool)
     if (reply?.unhold) await seen(this.model, reply.label)
     if (title && reply) {
       const meta = result.state === "completed" && object(result.metadata)
@@ -243,6 +244,28 @@ export class TrancheDriver {
       this.#startRecipient = created
     }
     return { label, result }
+  }
+
+  private async settleCancel(id: string, label: string, side: Side, expected: CancelText) {
+    const complete = await seen(this.model, `${label}-Complete`)
+    const shape = complete.cancelShape
+    requireFact(shape, "No observed exact native cancel continuation shape")
+    this.facts["cancel.shape"] = shape
+    // Do not release B's planned model hold or send another A prompt before the real accepted notice.
+    const outcome = shape === "inline" ? complete
+      : await seen(this.model, `${label}-Complete-Accepted`, cancelRetryWindow)
+    const item = outcome.noticeItem
+    requireFact(item, "The real cancel case did not name its accepted native notice item")
+    const home = this.home(side)
+    const result = await settleTool(home, id, this.model, label, "interlink")
+    requireFact(result.state === "completed" && result.output === expected[shape === "inline" ? "accepted" : "pending"],
+      "Persisted cancel tool result disagrees with the exact scripted continuation")
+    const notice = await nativeNotice(home, id, item,
+      (text) => cancelOutcomeItem(text, expected.task, expected.accepted) === item,
+      shape === "inline" ? "Fixture completed" : acceptedCancelReply)
+    if (shape === "pending") await nativeReplyBetween(home, id, result.message, notice.seq, "Fixture completed")
+    this.#cancelOutcomeItem = item
+    return result
   }
 
   async execute(step: Step) {
@@ -361,8 +384,14 @@ export class TrancheDriver {
       const queued = outcomeItem(this.metadata, "queued")
       requireFact(a?.outbox.some((row) => row.id === start && row.kind === "start" && row.peer_session === this.#startRecipient),
         "Stopped A must name the same started B session that gave the native first reply")
-      requireFact(a.outbox.some((row) => row.id === this.#cancelOutcomeItem && row.kind === "cancel" && row.task === queued && row.delivery === "accepted") &&
-        b?.peerRows.some((row) => row.id === queued && row.peer_service === this.installed.a.service && row.state === "cancelled" && row.read_seq === null),
+      const from = this.installed.a.service
+      const to = this.installed.b.service
+      const cancelled = b?.receipts.find((row) => row.id === this.#cancelOutcomeItem && row.kind === "cancel" &&
+        row.target === queued && row.peer_service === from && row.decision === "accepted")
+      requireFact(a.outbox.some((row) => row.id === this.#cancelOutcomeItem && row.kind === "cancel" && row.task === queued &&
+        row.peer_service === to && row.delivery === "accepted") && cancelled?.result?.kind === "cancelled" &&
+        object(cancelled.result.input).kind === "withdrawn-before-read" &&
+        b?.peerRows.some((row) => row.id === queued && row.peer_service === from && row.state === "cancelled" && row.read_seq === null),
         "The exact native continuation must identify the accepted cancel and B's still-unread target")
     }
     const verdict = verdicts[plan.case](this.observation)

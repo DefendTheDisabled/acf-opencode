@@ -4,7 +4,7 @@ import path from "node:path"
 import { rows as readKRows } from "../peer/h/read"
 import { type Home, request, until } from "./home"
 import { beneath, canonical, object } from "./manifest"
-import { fixtureAgent, fixtureModel, type Intent, type Side, type Tool, type scriptedModel } from "./model"
+import { type CancelText, fixtureAgent, fixtureModel, type Intent, type Side, type Tool, type scriptedModel } from "./model"
 
 type Model = ReturnType<typeof scriptedModel>
 type Call = {
@@ -137,6 +137,15 @@ function successfulReply(row: { data: string } | undefined, reply: string) {
   )
 }
 
+export async function nativeReplyBetween(home: Home, session: string, toolMessage: string, noticeSeq: number, reply: string) {
+  const candidates = await rows<{ data: string }>(home,
+    `SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant'
+     AND seq > (SELECT seq FROM session_message WHERE id = ? AND session_id = ?) AND seq < ?`,
+    session, toolMessage, session, noticeSeq)
+  requireFact(candidates.filter((row) => successfulReply(row, reply)).length === 1,
+    "The pending acknowledgement must succeed separately before admission of the accepted cancel notice")
+}
+
 export async function nativeNotice(
   home: Home,
   recipient: string,
@@ -238,7 +247,7 @@ export function armTool(
   label: string,
   cue: Intent["cue"],
   reply: Extract<Intent["reply"], { readonly tool: Tool }>,
-  options?: { remoteField?: boolean; cancelOutcome?: { readonly task: string; readonly text: string } },
+  options?: { remoteField?: boolean; cancelOutcome?: { readonly task: string; readonly text: string }; cancelRetry?: CancelText },
 ) {
   model.enqueue(
     side,
@@ -250,9 +259,11 @@ export function armTool(
     },
     {
       label: `${label}-Complete`,
-      cue: options?.cancelOutcome
-        ? { role: "cancel-outcome", after: label, ...options.cancelOutcome }
-        : { role: "tool", after: label },
+      cue: options?.cancelRetry
+        ? { role: "cancel-continuation", after: label, ...options.cancelRetry }
+        : options?.cancelOutcome
+          ? { role: "cancel-outcome", after: label, ...options.cancelOutcome }
+          : { role: "tool", after: label },
       reply: { text: "Fixture completed" },
     },
   )

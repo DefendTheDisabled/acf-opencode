@@ -208,7 +208,7 @@ async function trancheRun(homes: Homes, model: Model, attempt: Attempt, suite: I
     return { value: undefined, proof: {
       observation: "The real managed-home plan, native tool turns and K's stopped-state verdict passed",
       control: "Exact owned cut actions and actual input/results, judged by K's separate plan and verdict; no offline seeds",
-      facts: { checks: verdict.checks.length },
+      facts: { checks: verdict.checks.length, ...(suite === "h-smoke" ? { cancelShape: driver.facts["cancel.shape"] } : {}) },
     } }
   })
 }

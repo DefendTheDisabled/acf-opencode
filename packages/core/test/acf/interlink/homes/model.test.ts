@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { type Intent, matchesNotice, matchIntent, modelConfig, resolveReply, streamResponse } from "./model"
+import { acceptedCancelReply, cancelFollowup, type Intent, matchesNotice, matchIntent, modelConfig, resolveReply, streamResponse } from "./model"
 
 const body = {
   model: "scripted",
@@ -88,6 +88,38 @@ test("the cancel continuation requires its actual tool ID and its exact native o
   expect(() => matchIntent(input(cancel, outcome), intent, 8)).toThrow("Latest native input")
   expect(() => matchIntent(input(task, outcome), intent, 7)).toThrow("Latest native input")
   expect(() => matchIntent(input(cancel, "Fixture failure notice"), intent, 7)).toThrow("Latest native input")
+})
+
+test("an H cancel distinguishes exact inline success from pending plus a separately observed notice", () => {
+  const task = "msg_000000FixtureTarget"
+  const item = "msg_000000FixtureCancel"
+  const accepted = `Cancel of ${task} at FixtureB: cancelled at your request; its input was withdrawn before it was read.`
+  const pending = `Asked FixtureB to cancel ${task}. You will get a notice of what became of it.`
+  const step: Intent = {
+    label: "FixtureHCancel-Complete",
+    cue: { role: "cancel-continuation", after: "FixtureHCancel", task, accepted, pending },
+    reply: { text: "Fixture completed" },
+  }
+  const toolResult = (content: unknown, call = 7) => ({ role: "tool", tool_call_id: `FixtureCall${call}`, content })
+  const notice = (id: string, text: string) => ({ role: "user", content: `[Interlink notice · task ${id} · 2000-01-01 00:00 +00:00]\n${text}` })
+  const request = (...messages: readonly unknown[]) => ({ ...body, messages: [...body.messages, ...messages] })
+  const inline = matchIntent(request(toolResult(accepted), notice(item, accepted)), step, 7)
+  expect(inline).toEqual({ remoteField: true, cancelShape: "inline", noticeItem: item })
+  expect(cancelFollowup(step, inline.cancelShape)).toBeUndefined()
+  const requested = matchIntent(request(toolResult(pending)), step, 7)
+  expect(requested).toEqual({ remoteField: true, cancelShape: "pending" })
+  const followup = cancelFollowup(step, requested.cancelShape)
+  expect(followup?.reply).toEqual({ text: acceptedCancelReply })
+  if (!followup) throw new Error("Expected the pending cancel's separate notice cue")
+  expect(matchIntent(request(toolResult(pending), notice(item, accepted)), followup).noticeItem).toBe(item)
+  for (const messages of [
+    [toolResult(accepted)], [toolResult(pending, 8)], [toolResult(pending + " Extra")],
+    [toolResult([{ type: "text", text: pending }, { type: "image" }])],
+    [toolResult(pending), notice(item, accepted)], [toolResult(accepted), notice(task, accepted)],
+    [toolResult(accepted), notice(item, accepted.replace("FixtureB", "FixtureOther"))],
+  ]) expect(() => matchIntent(request(...messages), step, 7)).toThrow("Latest native input")
+  expect(() => matchIntent(request(notice(task, accepted)), followup)).toThrow("Latest native input")
+  expect(() => matchIntent(request(notice(item, `${accepted}\nFixtureNext`)), followup)).toThrow("Latest native input")
 })
 
 test("the live sender's sweep wake matches only its exact standalone notice, modulo native timestamps", () => {

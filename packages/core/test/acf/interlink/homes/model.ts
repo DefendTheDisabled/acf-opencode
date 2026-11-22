@@ -10,6 +10,11 @@ export const fixtureAgent = "fixture"
 type ResolvedReply = { readonly text: string } | { readonly tool: Tool; readonly args: unknown }
 type Reply = ResolvedReply | { readonly tool: Tool; readonly resolve: () => Promise<unknown> }
 type NoticeCue = { readonly role: "notice"; readonly task: string; readonly before: string; readonly after: string }
+export type CancelText = { readonly task: string; readonly accepted: string; readonly pending: string }
+type CancelShape = "inline" | "pending"
+type CancelContinuation = CancelText & { readonly role: "cancel-continuation"; readonly after: string }
+type AcceptedCancelNotice = { readonly role: "accepted-cancel-notice"; readonly task: string; readonly text: string }
+export const acceptedCancelReply = "Fixture accepted cancel read"
 
 export type Intent = {
   readonly label: string
@@ -17,6 +22,8 @@ export type Intent = {
     | { readonly role: "user" | "title"; readonly text: string }
     | { readonly role: "tool"; readonly after: string }
     | { readonly role: "cancel-outcome"; readonly after: string; readonly task: string; readonly text: string }
+    | CancelContinuation
+    | AcceptedCancelNotice
     | NoticeCue
   readonly reply: Reply
   readonly expectRemoteField?: boolean
@@ -34,6 +41,13 @@ function content(value: unknown): string {
       return item.type === "text" && typeof item.text === "string" ? [item.text] : []
     })
     .join("\n")
+}
+
+function exactToolText(value: unknown) {
+  if (typeof value === "string") return value
+  if (!Array.isArray(value) || value.length !== 1) return undefined
+  const part = object(value[0])
+  return part.type === "text" && typeof part.text === "string" ? part.text : undefined
 }
 
 /** Inspect actual product requests. A marker in earlier history, or a named but unavailable tool, is not evidence. */
@@ -54,19 +68,33 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
   const cue = step.cue
   const matchedCall = (message: Record<string, unknown> | undefined) =>
     previousCall !== undefined && message?.role === "tool" && message.tool_call_id === `FixtureCall${previousCall}`
-  const noticeItem = cue.role === "cancel-outcome" ? cancelOutcomeItem(text, cue.task, cue.text) : undefined
-  const matches =
-    cue.role === "title"
-      ? title && (title[1] === cue.text || title[1]?.endsWith(`\n${cue.text}`))
-      : cue.role === "user"
-        ? !title && text.includes(cue.text)
-        : cue.role === "tool"
-          ? matchedCall(tail)
-          : cue.role === "notice"
-            ? matchesNotice(text, cue)
-            : // The accepted inline cancel admits its own active notice before the tool returns. Bind both the latest
-              // exact outcome and the latest actual tool result. No other notice can stand in for a tool continuation.
-              matchedCall(messages.findLast((message) => message.role === "tool")) && noticeItem !== undefined
+  let noticeItem: string | undefined
+  let cancelShape: CancelShape | undefined
+  if (cue.role === "cancel-continuation") {
+    const latestTool = messages.findLast((message) => message.role === "tool")
+    if (matchedCall(latestTool)) {
+      const output = exactToolText(latestTool?.content)
+      if (tail === latestTool && output === cue.pending) cancelShape = "pending"
+      else if (tail?.role === "user" && output === cue.accepted) {
+        noticeItem = cancelOutcomeItem(text, cue.task, cue.accepted)
+        if (noticeItem) cancelShape = "inline"
+      }
+    }
+  } else if (cue.role === "cancel-outcome" || cue.role === "accepted-cancel-notice") {
+    noticeItem = cancelOutcomeItem(text, cue.task, cue.text)
+  }
+  const matches = (() => {
+    switch (cue.role) {
+      case "title": return title && (title[1] === cue.text || title[1]?.endsWith(`\n${cue.text}`))
+      case "user": return !title && text.includes(cue.text)
+      case "tool": return matchedCall(tail)
+      case "notice": return matchesNotice(text, cue)
+      case "cancel-continuation": return cancelShape !== undefined
+      case "accepted-cancel-notice": return noticeItem !== undefined
+      // The canonical smoke's dedicated inline outcome; do not broaden it to accept a pending acknowledgement.
+      case "cancel-outcome": return matchedCall(messages.findLast((message) => message.role === "tool")) && noticeItem !== undefined
+    }
+  })()
   if (!matches) throw new Error("Latest native input does not match the scripted case cue")
   const offered = (name: Tool) =>
     tools.map(object).find((tool) => {
@@ -82,7 +110,7 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
   const remoteField = Boolean(properties && Object.hasOwn(properties, "service"))
   if (step.expectRemoteField !== undefined && remoteField !== step.expectRemoteField)
     throw new Error("Unexpected remote service field on the model's tool schema")
-  return { remoteField, ...(noticeItem === undefined ? {} : { noticeItem }) }
+  return { remoteField, ...(noticeItem === undefined ? {} : { noticeItem }), ...(cancelShape ? { cancelShape } : {}) }
 }
 
 const noticeHeader =
@@ -102,13 +130,23 @@ export function matchesNotice(input: string, cue: NoticeCue) {
   )
 }
 
-function cancelOutcomeItem(text: string, task: string, outcome: string) {
+export function cancelOutcomeItem(text: string, task: string, outcome: string) {
   const [header, body, ...extra] = text.split("\n")
   if (extra.length || body !== outcome) return
   // Natively the header names the newly minted cancel item, not its target. Preserve and compare that ID to the
   // actual accepted cancel row after the response; the exact body names the target and the tool ordinal ties this turn.
   const item = noticeHeader.exec(header)?.[1]
   return item !== task ? item : undefined
+}
+
+export function cancelFollowup(step: Intent, shape: CancelShape | undefined): Intent | undefined {
+  const cue = step.cue
+  if (cue.role !== "cancel-continuation" || shape !== "pending") return
+  return {
+    label: `${step.label}-Accepted`,
+    cue: { role: "accepted-cancel-notice", task: cue.task, text: cue.accepted },
+    reply: { text: acceptedCancelReply },
+  }
 }
 
 export async function resolveReply(reply: Reply): Promise<ResolvedReply> {
@@ -188,11 +226,21 @@ export function scriptedModel(modelPort: number) {
   if (!port(modelPort)) throw new Error("Expected the manifest's model port")
   const password = randomBytes(32).toString("base64url")
   const queue: Record<Side, Intent[]> = { a: [], b: [] }
-  const observations: { side: Side; label: string; remoteField: boolean; call: number; noticeItem?: string }[] = []
+  const observations: {
+    side: Side; label: string; remoteField: boolean; call: number; noticeItem?: string; cancelShape?: CancelShape
+  }[] = []
   const failures: { side: Side; expected?: string; reason: string }[] = []
   const labels = new Set<string>()
   const closing = new AbortController()
   let next = 1
+  function enqueue(side: Side, ...steps: Intent[]) {
+    for (const step of steps) {
+      if (("text" in step.cue && !step.cue.text.trim()) || !/^Fixture[A-Za-z0-9-]+$/.test(step.label) || labels.has(step.label))
+        throw new Error("Fixture model needs a distinct label and exact native input cue")
+      labels.add(step.label)
+      queue[side].push(step)
+    }
+  }
   const host = Bun.serve({
     hostname: "127.0.0.1",
     port: modelPort,
@@ -219,8 +267,11 @@ export function scriptedModel(modelPort: number) {
           }
         })
         if (matches.length !== 1) throw new Error("Model request did not match exactly one armed native case step")
-        const { step, index, remoteField, noticeItem } = matches[0]
+        const { step, index, remoteField, noticeItem, cancelShape } = matches[0]
         queue[side].splice(index, 1)
+        // Arm the distinct real notice before answering the pending turn, not during a later controller poll.
+        const followup = cancelFollowup(step, cancelShape)
+        if (followup) enqueue(side, followup)
         const call = next++
         observations.push({
           side,
@@ -228,6 +279,7 @@ export function scriptedModel(modelPort: number) {
           remoteField,
           call,
           ...(noticeItem === undefined ? {} : { noticeItem }),
+          ...(cancelShape ? { cancelShape } : {}),
         })
         if (step.hold) await releaseOrClose(step.hold, closing.signal)
         if (closing.signal.aborted) return new Response(null, { status: 503 })
@@ -247,18 +299,7 @@ export function scriptedModel(modelPort: number) {
   return {
     password,
     config: (side: Side, enabled = true) => modelConfig(origin, side, password, enabled),
-    enqueue(side: Side, ...steps: Intent[]) {
-      for (const step of steps) {
-        if (
-          ("text" in step.cue && !step.cue.text.trim()) ||
-          !/^Fixture[A-Za-z0-9-]+$/.test(step.label) ||
-          labels.has(step.label)
-        )
-          throw new Error("Fixture model needs a distinct label and exact native input cue")
-        labels.add(step.label)
-        queue[side].push(step)
-      }
-    },
+    enqueue,
     observations: () => observations.slice(),
     assertConsumed() {
       if (failures.length || queue.a.length || queue.b.length)
