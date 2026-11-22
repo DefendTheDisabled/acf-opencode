@@ -1964,11 +1964,18 @@ export function Session(props: {
                 asks={foreignAsks().filter((ask) => ask.request.id !== answering())}
                 onSelect={(ask) => setAnswering(ask.request.id)}
               />
-              {/* ACF CP-ocp-121 C19: open User Tasks, of other sessions and of this one. */}
+              {/* ACF CP-ocp-121 C19: open User Tasks, of other sessions and of this one. While a permission or form
+                  question is shown, each group takes its one-line count, so the question's choices keep the space
+                  (audit A3); the count still opens the list. */}
               <UserTasksList
                 sessionID={route.sessionID}
                 tasks={userTasks()}
-                compact={terminalHeight() < USER_TASKS_COMPACT_HEIGHT}
+                compact={
+                  terminalHeight() < USER_TASKS_COMPACT_HEIGHT ||
+                  !!answeringAsk() ||
+                  promptedPermissions().length > 0 ||
+                  forms().length > 0
+                }
                 onSelect={goToUserTask}
                 onOpen={() => dialog.replace(() => <DialogUserTasks />)}
               />

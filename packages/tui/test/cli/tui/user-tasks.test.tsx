@@ -209,7 +209,8 @@ type Options = {
   older?: Promise<void>
   follow?: (taskID: string) => Response | Promise<Response>
   view?: unknown[]
-  asks?: boolean
+  asks?: boolean | number
+  own?: "permission" | "form"
 }
 
 function server(options: Options = {}) {
@@ -246,9 +247,26 @@ function server(options: Options = {}) {
       said("far", `Filler answer ${i + 1}`, 501 + i * 2),
     ]).flat(),
   ]
-  const asks = options.asks
-    ? [{ id: "per_peer", sessionID: "ses_far", action: "shell", resources: ["git push origin main"] }]
-    : []
+  const asks = Array.from({ length: options.asks === true ? 1 : options.asks || 0 }, (_, i) => ({
+    id: i === 0 ? "per_peer" : `per_peer_${i}`,
+    sessionID: "ses_far",
+    action: "shell",
+    resources: [i === 0 ? "git push origin main" : `fixture request ${i}`],
+  }))
+  const ownPermission = { id: "per_own", sessionID: "ses_view", action: "shell", resources: ["npm publish --tag next"] }
+  const ownForm = {
+    id: "frm_own",
+    sessionID: "ses_view",
+    title: "Input requested",
+    fields: [
+      {
+        key: "target",
+        title: "Target",
+        type: "string",
+        options: ["Staging", "Canary", "Beta", "Production"].map((label) => ({ value: label.toLowerCase(), label })),
+      },
+    ],
+  }
   const handler = async (url: URL, request: Request) => {
     state.requests.push(`${request.method} ${url.pathname}${url.search}`)
     if (url.pathname === "/api/config")
@@ -286,8 +304,10 @@ function server(options: Options = {}) {
       }
       return json({ data: newest.toReversed(), cursor: { next: "older" } })
     }
-    if (match[2] === "permission") return json({ data: session.id === "ses_far" ? asks : [] })
-    if (match[2] === "inbox" || match[2] === "form") return json({ data: [] })
+    if (match[2] === "permission")
+      return json({ data: session.id === "ses_far" ? asks : options.own === "permission" ? [ownPermission] : [] })
+    if (match[2] === "form") return json({ data: session.id === "ses_view" && options.own === "form" ? [ownForm] : [] })
+    if (match[2] === "inbox") return json({ data: [] })
     return undefined
   }
   return { state, handler }
@@ -579,6 +599,91 @@ for (const [width, height] of [
       maxPasses: 200,
     })
     await app.waitForFrame(() => app.renderer.currentFocusedRenderable instanceof InputRenderable, { maxPasses: 200 })
+  })
+
+// Audit A3: a chosen question keeps its choices on screen. At 60x20 both groups are full (three rows and "+1 more"
+// each), so without the rule the question's choices fall below the frame. With one shown, the groups take their
+// one-line counts, which still open the list. 60x19 (already compact) and no tasks are the controls.
+for (const [height, full] of [
+  [20, true],
+  [19, true],
+  [20, false],
+] as const)
+  test(`25 at 60x${height}, ${full ? "four tasks in each group" : "no tasks"}: a chosen ask shows its choices`, async () => {
+    const tasks = full
+      ? (["ses_view", "ses_far"] as const).flatMap((sessionID) =>
+          Array.from({ length: 4 }, (_, i) =>
+            task(`msg_${sessionID}_task${i}`, sessionID, `msg_${sessionID}_src${i}`, `Subject ${sessionID} ${i}`, {
+              title: sessionID === "ses_view" ? "Home work" : "Far work",
+              minutes: i + 1,
+            }),
+          ),
+        )
+      : []
+    const fake = server({ asks: 3, tasks })
+    await using app = await createAppFixture({
+      width: 60,
+      height,
+      config: keyed({ tabs: { mode: "off" }, session: { pending_asks: true } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitForFrame(
+      (value) =>
+        value.includes("△") &&
+        (!full || (height < 20 ? value.includes("4 User Tasks here") : value.includes("+1 more"))),
+      { maxPasses: 300 },
+    )
+    // Choose the first question through the palette, as the asks list's own tests do; a click on its row is the same.
+    app.mockInput.pressKey("p", { ctrl: true })
+    await app.waitForFrame((value) => value.includes("Commands"), { maxPasses: 200 })
+    await app.mockInput.typeText("Answer pending")
+    await app.waitForFrame((value) => value.includes("Answer pending questions"), { maxPasses: 200 })
+    app.mockInput.pressEnter()
+    await app.waitForFrame((value) => value.includes("Pending questions"), { maxPasses: 200 })
+    app.mockInput.pressEnter()
+    const shown = await app.waitForFrame((value) => value.includes("Permission required") && /reject/i.test(value), {
+      maxPasses: 200,
+    })
+    if (full) {
+      expect(shown).toContain("4 User Tasks in other sessions")
+      expect(shown).toContain("4 User Tasks here")
+      expect(shown).not.toContain("+1 more")
+    }
+  })
+
+// The same for this session's own questions: a permission prompt and a form replace the composer, and the groups
+// give way to their choices in the same way.
+for (const own of ["permission", "form"] as const)
+  test(`25 at 60x20, four tasks in each group: this session's own ${own} shows its choices`, async () => {
+    const tasks = (["ses_view", "ses_far"] as const).flatMap((sessionID) =>
+      Array.from({ length: 4 }, (_, i) =>
+        task(`msg_${sessionID}_task${i}`, sessionID, `msg_${sessionID}_src${i}`, `Subject ${sessionID} ${i}`, {
+          title: sessionID === "ses_view" ? "Home work" : "Far work",
+          minutes: i + 1,
+        }),
+      ),
+    )
+    const fake = server({ own, tasks })
+    await using app = await createAppFixture({
+      width: 60,
+      height: 20,
+      config: keyed({ tabs: { mode: "off" }, session: { pending_asks: true } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    const shown = await app.waitForFrame(
+      (value) =>
+        value.includes("4 User Tasks here") &&
+        (own === "permission"
+          ? value.includes("Permission required") && /reject/i.test(value)
+          : value.includes("Staging") && value.includes("Production")),
+      { maxPasses: 300 },
+    )
+    expect(shown).toContain("4 User Tasks in other sessions")
+    expect(shown).not.toContain("+1 more")
   })
 
 test("25: the list groups by session with distinct labels; the home count reads the same snapshot", async () => {
