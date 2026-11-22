@@ -84,6 +84,25 @@ export async function startedInProject(home: Home, existing: string, started: st
   )
 }
 
+export async function firstTurn(home: Home, started: string, title: string, reply: string) {
+  const observedTitle = (await rows<{ title: string }>(home, "SELECT title FROM session_v2 WHERE id = ?", started))[0]
+    ?.title
+  const assistants = await rows<{ data: string }>(
+    home,
+    "SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq",
+    started,
+  )
+  const first = assistants[0] && object(JSON.parse(assistants[0].data))
+  requireFact(
+    observedTitle === title &&
+      first &&
+      first.error === undefined &&
+      Array.isArray(first.content) &&
+      first.content.map(object).some((part) => part.type === "text" && part.text === reply),
+    "The new session did not persist both its generated title and successful first native reply",
+  )
+}
+
 export async function session(home: Home, label: string, mode: "normal" | "project-off" = "normal") {
   const directory = mode === "normal" ? home.roots.project : home.offProject
   requireFact(directory, "Project configuration control wasn't prepared for this home")
@@ -139,6 +158,7 @@ export async function tool(
   name: Tool,
   args: unknown,
   remoteField?: boolean,
+  cancelOutcome?: { readonly task: string; readonly text: string },
 ): Promise<Call> {
   model.enqueue(
     side,
@@ -150,7 +170,7 @@ export async function tool(
     },
     {
       label: `${label}-Complete`,
-      cue: { role: "tool", after: label },
+      cue: cancelOutcome ? { role: "cancel-outcome", after: label, ...cancelOutcome } : { role: "tool", after: label },
       reply: { text: "Fixture completed" },
     },
   )

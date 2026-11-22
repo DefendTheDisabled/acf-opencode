@@ -42,6 +42,53 @@ test("tool follow-up accepts the latest matching tool call, not a lookalike resu
   ).toThrow()
 })
 
+test("the native title wrapper cannot consume the started session's first-turn cue", () => {
+  const user: Intent = {
+    label: "FixtureStartedInput",
+    cue: { role: "user", text: "FixtureStart" },
+    reply: { text: "Fixture reply" },
+  }
+  const title: Intent = { ...user, label: "FixtureStartTitle", cue: { role: "title", text: "FixtureStart" } }
+  const ordinary = { ...body, messages: [{ role: "user", content: "[Interlink task]\nFixtureStart" }] }
+  const named = {
+    ...body,
+    tools: [],
+    messages: [
+      {
+        role: "user",
+        content:
+          "Here is the first message of the conversation:\n\n<message>\n[Interlink task]\nFixtureStart\n</message>\n\nReply with only the title.",
+      },
+    ],
+  }
+  expect(matchIntent(ordinary, user).remoteField).toBe(true)
+  expect(matchIntent(named, title).remoteField).toBe(false)
+  expect(() => matchIntent(named, user)).toThrow("Latest native input")
+  expect(() => matchIntent(ordinary, title)).toThrow("Latest native input")
+})
+
+test("the cancel continuation requires its actual tool ID and its exact native outcome", () => {
+  const outcome = "Fixture withdrawal before read"
+  const task = "msg_000000FixtureTask"
+  const intent: Intent = {
+    label: "FixtureCancelDone",
+    cue: { role: "cancel-outcome", after: "FixtureCancel", task, text: outcome },
+    reply: { text: "Fixture end" },
+  }
+  const input = (id: string, text: string) => ({
+    ...body,
+    messages: [
+      ...body.messages,
+      { role: "tool", tool_call_id: "FixtureCall7", content: "Fixture tool result" },
+      { role: "user", content: `[Interlink notice · task ${id} · 2000-01-01 00:00 +00:00]\n${text}` },
+    ],
+  })
+  expect(matchIntent(input(task, outcome), intent, 7).remoteField).toBe(true)
+  expect(() => matchIntent(input(task, outcome), intent, 8)).toThrow("Latest native input")
+  expect(() => matchIntent(input("msg_000000OtherTask", outcome), intent, 7)).toThrow("Latest native input")
+  expect(() => matchIntent(input(task, "Fixture failure notice"), intent, 7)).toThrow("Latest native input")
+})
+
 test("stream has arguments before finish and usage before DONE, with a separate text path", async () => {
   const result = await streamResponse(
     { tool: "interlink", args: { kind: "task", prompt: "Fixture payload" } },

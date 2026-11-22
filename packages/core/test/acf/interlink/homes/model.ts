@@ -9,7 +9,10 @@ export const fixtureAgent = "fixture"
 
 export type Intent = {
   readonly label: string
-  readonly cue: { readonly role: "user"; readonly text: string } | { readonly role: "tool"; readonly after: string }
+  readonly cue:
+    | { readonly role: "user" | "title"; readonly text: string }
+    | { readonly role: "tool"; readonly after: string }
+    | { readonly role: "cancel-outcome"; readonly after: string; readonly task: string; readonly text: string }
   readonly reply: { readonly text: string } | { readonly tool: Tool; readonly args: unknown }
   readonly expectRemoteField?: boolean
   readonly expectInterlink?: boolean
@@ -33,16 +36,32 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
   const body = object(input)
   if (body.model !== fixtureModel.id || body.stream !== true || !Array.isArray(body.messages))
     throw new Error("Expected the scripted model and streamed chat messages")
-  const tail = body.messages.map(object).findLast((message) => message.role === "user" || message.role === "tool")
-  if (
-    !tail ||
-    tail.role !== step.cue.role ||
-    (step.cue.role === "user"
-      ? !content(tail.content).includes(step.cue.text)
-      : previousCall === undefined || tail.tool_call_id !== `FixtureCall${previousCall}`)
-  )
-    throw new Error("Latest native input does not match the scripted case cue")
+  const messages = body.messages.map(object)
+  const tail = messages.findLast((message) => message.role === "user" || message.role === "tool")
+  const text = tail?.role === "user" ? content(tail.content) : ""
   const tools: unknown[] = Array.isArray(body.tools) ? body.tools : []
+  // Native title preparation runs concurrently with the actual first turn and embeds the same first input.
+  const title =
+    tools.length === 0 &&
+    /^Here is the first message of the conversation:\n\n<message>\n([\s\S]+)\n<\/message>\n\nReply with only the title\.$/.exec(
+      text,
+    )
+  const cue = step.cue
+  const matchedCall = (message: Record<string, unknown> | undefined) =>
+    previousCall !== undefined && message?.role === "tool" && message.tool_call_id === `FixtureCall${previousCall}`
+  const matches =
+    cue.role === "title"
+      ? title && (title[1] === cue.text || title[1]?.endsWith(`\n${cue.text}`))
+      : cue.role === "user"
+        ? !title && text.includes(cue.text)
+        : cue.role === "tool"
+          ? matchedCall(tail)
+          : // The accepted inline cancel admits its own active notice before the tool returns. Bind both the latest
+            // exact outcome and the latest actual tool result. No other notice can stand in for a tool continuation.
+            cue.role === "cancel-outcome" &&
+            matchedCall(messages.findLast((message) => message.role === "tool")) &&
+            matchesCancelOutcome(text, cue.task, cue.text)
+  if (!matches) throw new Error("Latest native input does not match the scripted case cue")
   const offered = (name: Tool) =>
     tools.map(object).find((tool) => {
       if (tool.type !== "function") return false
@@ -58,6 +77,17 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
   if (step.expectRemoteField !== undefined && remoteField !== step.expectRemoteField)
     throw new Error("Unexpected remote service field on the model's tool schema")
   return { remoteField }
+}
+
+function matchesCancelOutcome(text: string, task: string, outcome: string) {
+  const [header, body, ...extra] = text.split("\n")
+  const prefix = `[Interlink notice · task ${task} · `
+  return (
+    !extra.length &&
+    body === outcome &&
+    header.startsWith(prefix) &&
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}\]$/.test(header.slice(prefix.length))
+  )
 }
 
 export function streamResponse(reply: Intent["reply"], call: number) {
@@ -154,9 +184,7 @@ export function scriptedModel(modelPort: number) {
         const matches = queue[side].flatMap((step, index) => {
           const cue = step.cue
           const previous =
-            cue.role === "tool"
-              ? observations.find((prior) => prior.side === side && prior.label === cue.after)
-              : undefined
+            "after" in cue ? observations.find((prior) => prior.side === side && prior.label === cue.after) : undefined
           try {
             return [{ step, index, ...matchIntent(decoded, step, previous?.call) }]
           } catch {
@@ -189,7 +217,7 @@ export function scriptedModel(modelPort: number) {
     enqueue(side: Side, ...steps: Intent[]) {
       for (const step of steps) {
         if (
-          (step.cue.role === "user" && !step.cue.text.trim()) ||
+          ("text" in step.cue && !step.cue.text.trim()) ||
           !/^Fixture[A-Za-z0-9-]+$/.test(step.label) ||
           labels.has(step.label)
         )

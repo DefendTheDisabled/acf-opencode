@@ -1,5 +1,7 @@
+import { InterlinkText } from "../../../../src/acf/interlink/text"
 import {
   cancellation,
+  firstTurn,
   idle,
   item,
   launchMetadata,
@@ -214,7 +216,21 @@ export async function canonicalSmoke(
 
   const startEvidence = await attempt(rows.start, async () => {
     const payload = "FixturePeerStartPayload"
-    response(model, "b", "FixturePeerStartedInput", payload)
+    const title = "Fixture start title"
+    const reply = "Fixture first native reply"
+    model.enqueue(
+      "b",
+      {
+        label: "FixturePeerStartTitle",
+        cue: { role: "title", text: payload },
+        reply: { text: title },
+      },
+      {
+        label: "FixturePeerStartedInput",
+        cue: { role: "user", text: payload },
+        reply: { text: reply },
+      },
+    )
     const sent = await tool(
       a.home,
       "a",
@@ -226,6 +242,7 @@ export async function canonicalSmoke(
       true,
     )
     const started = await item(a.home, sent, "start")
+    await seen(model, "FixturePeerStartTitle")
     await seen(model, "FixturePeerStartedInput")
     const inbound = await received(b.home, started.id, source, { created: true })
     requireFact(
@@ -234,10 +251,11 @@ export async function canonicalSmoke(
     )
     await idle(b.home, inbound.recipient_session)
     await startedInProject(b.home, holder, inbound.recipient_session)
+    await firstTurn(b.home, inbound.recipient_session, title, reply)
     return finished(
       { call: sent, task: started },
-      "Remote start produced and reached a different real session in B's prepared project",
-      "B's created/input row matches A's receipt; the new session and the existing holder share B's persisted project ID and exact directory",
+      "Remote start produced a different real session in B's prepared project, with its own generated title and successful first turn",
+      "B's created/input row matches A's receipt; both sessions share the persisted project and directory; title and first reply used distinct native requests",
       { created: digest(inbound.recipient_session), task: digest(started.id) },
     )
   })
@@ -281,6 +299,14 @@ export async function canonicalSmoke(
         "interlink",
         { cancel: waiting.id },
         true,
+        {
+          task: waiting.id,
+          text: InterlinkText.peer.outcome.cancelled(waiting.id, "FixtureB", {
+            kind: "cancelled",
+            at: "2000-01-01T00:00:00.000Z",
+            input: { kind: "withdrawn-before-read" },
+          }),
+        },
       )
       const cancel = await cancellation(a.home, b.home, call, waiting, source.service)
       await terminalTask(a.home, waiting, "cancelled")
