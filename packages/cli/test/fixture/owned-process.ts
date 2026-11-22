@@ -92,33 +92,50 @@ export async function readBirth(pid: number, systemRoot?: string): Promise<Birth
   return output.trim() ? (JSON.parse(output) as Birth) : undefined
 }
 
-/** Only for the baseline's exact launcher-written record of a service spawned inside native `ensure`. */
+async function signalLinux(pid: number, signal: 9 | 15, accept: () => Promise<boolean>) {
+  const { dlopen } = await import("bun:ffi")
+  const native = dlopen("libc.so.6", {
+    pidfd_open: { args: ["i32", "u32"], returns: "i32" },
+    pidfd_send_signal: { args: ["i32", "i32", "ptr", "u32"], returns: "i32" },
+    close: { args: ["i32"], returns: "i32" },
+  })
+  try {
+    const fd = native.symbols.pidfd_open(pid, 0)
+    if (fd < 0) return false
+    try {
+      return (await accept()) && native.symbols.pidfd_send_signal(fd, signal, null, 0) === 0
+    } finally {
+      native.symbols.close(fd)
+    }
+  } finally {
+    native.close()
+  }
+}
+
+export async function hasLinuxFixtureToken(original: Birth, token: string) {
+  const raw = await procFile(`/proc/${original.pid}/environ`)
+  return (
+    !!token &&
+    raw?.split("\0").includes(`OPENCODE_FIXTURE_RUN=${token}`) === true &&
+    sameBirth(original, await readBirth(original.pid))
+  )
+}
+
+/** Direct controller children must also keep their exact parent and run token. Never fall back to signalling a PID. */
+export function signalLinuxFixture(original: Birth, token: string, signal: "SIGKILL" | "SIGTERM") {
+  if (process.platform !== "linux") throw new Error("Native Linux fixture signals require a pidfd")
+  return signalLinux(original.pid, signal === "SIGKILL" ? 9 : 15, async () => hasLinuxFixtureToken(original, token))
+}
+
+/** The baseline's launcher-written record of a service spawned inside native `ensure`. */
 export async function crashIncarnation(original: Birth, entries: readonly string[], systemRoot?: string) {
   const matches = (current: Birth | undefined) =>
     current !== undefined &&
     entries.some((entry) => namesEntry(current, entry)) &&
     (process.platform === "win32" ? sameBirth : sameIncarnation)(original, current)
   if (!matches(await readBirth(original.pid, systemRoot))) return false
-  if (process.platform === "linux") {
-    const { dlopen } = await import("bun:ffi")
-    const native = dlopen("libc.so.6", {
-      pidfd_open: { args: ["i32", "u32"], returns: "i32" },
-      pidfd_send_signal: { args: ["i32", "i32", "ptr", "u32"], returns: "i32" },
-      close: { args: ["i32"], returns: "i32" },
-    })
-    try {
-      const fd = native.symbols.pidfd_open(original.pid, 0)
-      if (fd < 0) return false
-      try {
-        if (!matches(await readBirth(original.pid))) return false
-        return native.symbols.pidfd_send_signal(fd, 9, null, 0) === 0
-      } finally {
-        native.symbols.close(fd)
-      }
-    } finally {
-      native.close()
-    }
-  }
+  if (process.platform === "linux")
+    return signalLinux(original.pid, 9, async () => matches(await readBirth(original.pid)))
   if (process.platform !== "win32" || !systemRoot || !/^\d+$/.test(original.born)) return false
   const executable = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
   // Open the Process HANDLE before the final birth comparison. Kill uses the retained handle, not a new PID lookup.

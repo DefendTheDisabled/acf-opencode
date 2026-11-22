@@ -2,7 +2,14 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { appendFile, mkdir, open, readFile, unlink } from "node:fs/promises"
 import path from "node:path"
-import { type Birth, namesEntry, readBirth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
+import {
+  type Birth,
+  hasLinuxFixtureToken,
+  namesEntry,
+  readBirth,
+  sameBirth,
+  signalLinuxFixture,
+} from "../../../../../cli/test/fixture/owned-process"
 import { beneath, canonical, entry, homeEnv, homeRoots, object, type Roots, type Run, writeNew } from "./manifest"
 
 export type Registration = {
@@ -356,6 +363,14 @@ export class Homes {
       if (!current) throw new Error("Refused: fresh birth query unavailable")
       if (!sameBirth(child.birth, current) || !(await runToken(current, this.run.id)))
         throw new Error("Refused: fresh witness differs from creation")
+      return child.birth
+    }
+    const signal = async (intent: "SIGKILL" | "SIGTERM") => {
+      const original = await confirm()
+      if (process.platform === "linux") {
+        if (!(await signalLinuxFixture(original, this.run.id, intent)))
+          throw new Error("Refused: pidfd did not signal the exact fixture incarnation")
+      } else child.process.kill(intent) // Bun's Windows subprocess uses the retained libuv process handle.
     }
     await confirm()
     const binding = child.binding
@@ -366,9 +381,8 @@ export class Homes {
       const exit = await deadline(child.process.exited, 12_000)
       if (exit !== undefined) return requireZeroExit(exit)
     }
-    if (mode === "graceful" && process.platform !== "win32") {
-      await confirm()
-      child.process.kill("SIGTERM")
+    if (mode === "graceful" && process.platform === "linux") {
+      await signal("SIGTERM")
       const exit = await deadline(child.process.exited, 8_000)
       if (exit !== undefined) return requireZeroExit(exit)
     }
@@ -376,8 +390,7 @@ export class Homes {
       if (mode === "graceful") requireZeroExit(await child.process.exited)
       return
     }
-    await confirm()
-    child.process.kill("SIGKILL") // creation-bound Bun subprocess handle, never process.kill(pid)
+    await signal("SIGKILL")
     await appendFile(
       path.join(this.run.privateDir, "forced.jsonl"),
       `${JSON.stringify({ pid: child.process.pid, mode })}\n`,
@@ -411,9 +424,7 @@ export class Homes {
 }
 
 async function runToken(birth: Birth, id: string) {
-  if (process.platform !== "linux") return true
-  const env = await readFile(`/proc/${birth.pid}/environ`, "utf8").catch(() => "")
-  return env.split("\0").includes(`OPENCODE_FIXTURE_RUN=${id}`) && sameBirth(birth, await readBirth(birth.pid))
+  return process.platform !== "linux" || (await hasLinuxFixtureToken(birth, id).catch(() => false))
 }
 
 function alive(child: Owned) {
