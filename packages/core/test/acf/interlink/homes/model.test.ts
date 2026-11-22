@@ -70,6 +70,7 @@ test("the native title wrapper cannot consume the started session's first-turn c
 test("the cancel continuation requires its actual tool ID and its exact native outcome", () => {
   const outcome = "Fixture withdrawal before read"
   const task = "msg_000000FixtureTask"
+  const cancel = "msg_000000FixtureCancel"
   const intent: Intent = {
     label: "FixtureCancelDone",
     cue: { role: "cancel-outcome", after: "FixtureCancel", task, text: outcome },
@@ -83,10 +84,10 @@ test("the cancel continuation requires its actual tool ID and its exact native o
       { role: "user", content: `[Interlink notice · task ${id} · 2000-01-01 00:00 +00:00]\n${text}` },
     ],
   })
-  expect(matchIntent(input(task, outcome), intent, 7).remoteField).toBe(true)
-  expect(() => matchIntent(input(task, outcome), intent, 8)).toThrow("Latest native input")
-  expect(() => matchIntent(input("msg_000000OtherTask", outcome), intent, 7)).toThrow("Latest native input")
-  expect(() => matchIntent(input(task, "Fixture failure notice"), intent, 7)).toThrow("Latest native input")
+  expect(matchIntent(input(cancel, outcome), intent, 7)).toEqual({ remoteField: true, noticeItem: cancel })
+  expect(() => matchIntent(input(cancel, outcome), intent, 8)).toThrow("Latest native input")
+  expect(() => matchIntent(input(task, outcome), intent, 7)).toThrow("Latest native input")
+  expect(() => matchIntent(input(cancel, "Fixture failure notice"), intent, 7)).toThrow("Latest native input")
 })
 
 test("stream has arguments before finish and usage before DONE, with a separate text path", async () => {

@@ -49,6 +49,7 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
   const cue = step.cue
   const matchedCall = (message: Record<string, unknown> | undefined) =>
     previousCall !== undefined && message?.role === "tool" && message.tool_call_id === `FixtureCall${previousCall}`
+  const noticeItem = cue.role === "cancel-outcome" ? cancelOutcomeItem(text, cue.task, cue.text) : undefined
   const matches =
     cue.role === "title"
       ? title && (title[1] === cue.text || title[1]?.endsWith(`\n${cue.text}`))
@@ -60,7 +61,7 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
             // exact outcome and the latest actual tool result. No other notice can stand in for a tool continuation.
             cue.role === "cancel-outcome" &&
             matchedCall(messages.findLast((message) => message.role === "tool")) &&
-            matchesCancelOutcome(text, cue.task, cue.text)
+            noticeItem !== undefined
   if (!matches) throw new Error("Latest native input does not match the scripted case cue")
   const offered = (name: Tool) =>
     tools.map(object).find((tool) => {
@@ -76,18 +77,19 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
   const remoteField = Boolean(properties && Object.hasOwn(properties, "service"))
   if (step.expectRemoteField !== undefined && remoteField !== step.expectRemoteField)
     throw new Error("Unexpected remote service field on the model's tool schema")
-  return { remoteField }
+  return { remoteField, ...(noticeItem === undefined ? {} : { noticeItem }) }
 }
 
-function matchesCancelOutcome(text: string, task: string, outcome: string) {
+function cancelOutcomeItem(text: string, task: string, outcome: string) {
   const [header, body, ...extra] = text.split("\n")
-  const prefix = `[Interlink notice · task ${task} · `
-  return (
-    !extra.length &&
-    body === outcome &&
-    header.startsWith(prefix) &&
-    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}\]$/.test(header.slice(prefix.length))
-  )
+  if (extra.length || body !== outcome) return
+  // Natively the header names the newly minted cancel item, not its target. Preserve and compare that ID to the
+  // actual accepted cancel row after the response; the exact body names the target and the tool ordinal ties this turn.
+  const item =
+    /^\[Interlink notice · task (msg_[A-Za-z0-9_-]+) · \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}\]$/.exec(
+      header,
+    )?.[1]
+  return item !== task ? item : undefined
 }
 
 export function streamResponse(reply: Intent["reply"], call: number) {
@@ -161,7 +163,7 @@ export function scriptedModel(modelPort: number) {
   if (!port(modelPort)) throw new Error("Expected the manifest's model port")
   const password = randomBytes(32).toString("base64url")
   const queue: Record<Side, Intent[]> = { a: [], b: [] }
-  const observations: { side: Side; label: string; remoteField: boolean; call: number }[] = []
+  const observations: { side: Side; label: string; remoteField: boolean; call: number; noticeItem?: string }[] = []
   const failures: { side: Side; expected?: string; reason: string }[] = []
   const labels = new Set<string>()
   const closing = new AbortController()
@@ -192,10 +194,16 @@ export function scriptedModel(modelPort: number) {
           }
         })
         if (matches.length !== 1) throw new Error("Model request did not match exactly one armed native case step")
-        const { step, index, remoteField } = matches[0]
+        const { step, index, remoteField, noticeItem } = matches[0]
         queue[side].splice(index, 1)
         const call = next++
-        observations.push({ side, label: step.label, remoteField, call })
+        observations.push({
+          side,
+          label: step.label,
+          remoteField,
+          call,
+          ...(noticeItem === undefined ? {} : { noticeItem }),
+        })
         if (step.hold) await releaseOrClose(step.hold, closing.signal)
         if (closing.signal.aborted) return new Response(null, { status: 503 })
         return streamResponse(step.reply, call)

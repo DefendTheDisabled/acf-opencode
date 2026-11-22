@@ -309,6 +309,10 @@ export async function canonicalSmoke(
         },
       )
       const cancel = await cancellation(a.home, b.home, call, waiting, source.service)
+      requireFact(
+        (await seen(model, "FixturePeerCancel-Complete")).noticeItem === cancel.id,
+        "Model's native outcome did not name the exact accepted cancel item",
+      )
       await terminalTask(a.home, waiting, "cancelled")
       return finished(
         undefined,
