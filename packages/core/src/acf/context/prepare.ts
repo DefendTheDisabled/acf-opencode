@@ -129,6 +129,7 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
             sources,
           }),
         )
+        if (Option.isSome(projected) && projected.value.overTrigger === false) owners.reset(facts.sessionID, "floor")
         const f = Option.isSome(projected) ? projected.value.figure : 0
         // A figure that is not finite and positive is no figure (0, unknown); the gauge then shows upstream's.
         const figure = Number.isFinite(f) && f > 0 ? f : 0
