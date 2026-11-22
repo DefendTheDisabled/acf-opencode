@@ -12,7 +12,7 @@ import { meets } from "../peer/h/verdicts"
 import type { Attempt } from "./cases"
 import {
   armTool, firstTurn, idle, interruptedText, item, launchMetadata, nativeStoredNotices, prompt, received, requireFact,
-  retriedDelivery, seen, session, settleTool, stoppedRestartReceipt, terminalTask,
+  retriedDelivery, seen, session, settleTool, storedOrder, stoppedRestartReceipt, terminalTask,
 } from "./assert"
 import { controlled } from "./control"
 import { type Home, type Homes, type Owned, until } from "./home"
@@ -186,6 +186,17 @@ function rowTimes(query: Query, ids: readonly string[]) {
     requireFact(found.length === 1, "Expected one stopped K row for the grouped item")
     return found[0]!
   })
+}
+
+/**
+ * K cites the group's stored-first item (time_created, then id). A notice citing anything else fails; a correct citation
+ * of an order that inverted the issuance order is reported as such, so the caller marks the nominated specimen untested.
+ */
+export function groupCitation(order: readonly { readonly id: string; readonly time_created: number }[], cited: string, nominal: string) {
+  requireFact(order.length > 0 && order.some((row) => row.id === nominal), "The stored order must include the nominated item")
+  const first = [...order].sort((x, y) => x.time_created - y.time_created || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0))[0]!
+  requireFact(first.id === cited, "The failure notice does not cite B's stored-first item")
+  return cited === nominal ? "tested" as const : "inverted" as const
 }
 
 /**
@@ -401,17 +412,21 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
     const heldG = Promise.withResolvers<void>()
     model.enqueue("b", { label: "FixtureGroupInputTwo", cue: peerInput("FixtureGroupTaskTwo", "task", { home: a, session: callerG }),
       reply: rejection, hold: heldG.promise })
-    model.enqueue("a", { label: "FixtureGroupNotice",
-      cue: peerInput(InterlinkText.peer.turnFailed(groupOne.id, b.name, storedError), "notice", { home: b, session: holderG }, groupOne.id),
-      reply: { text: "Fixture group failure read" } })
     let groupTwoCall: Awaited<ReturnType<typeof exactTool>>
     let groupTwo: Awaited<ReturnType<typeof item>>
+    let tiedOrder: Awaited<ReturnType<typeof storedOrder>>
     try {
       groupTwoCall = await exactTool(a, "a", callerG, model, "FixtureGroupLaunchTwo", "interlink",
         { kind: "task", service: B, sessionID: holderG, prompt: "FixtureGroupTaskTwo" })
       groupTwo = await item(a, groupTwoCall, "task")
       await seen(model, "FixtureGroupInputTwo")
       await received(b, groupTwo.id, { service: A, session: callerG }, { expected: holderG })
+      // Script A's notice for the item B actually stored first (labelled live probe); the stopped scorer decides.
+      tiedOrder = await storedOrder(b, [groupOne.id, groupTwo.id])
+      const cite = tiedOrder[0]!.id
+      model.enqueue("a", { label: "FixtureGroupNotice",
+        cue: peerInput(InterlinkText.peer.turnFailed(cite, b.name, storedError), "notice", { home: b, session: holderG }, cite),
+        reply: { text: "Fixture group failure read" } })
     } finally {
       heldG.resolve()
     }
@@ -434,6 +449,7 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
     const heldH = Promise.withResolvers<void>()
     const messageCalls: Awaited<ReturnType<typeof exactTool>>[] = []
     const messages: string[] = []
+    let untiedOrder: Awaited<ReturnType<typeof storedOrder>>
     try {
       exactResponse(model, "b", "FixtureUntiedHold", "FixtureUntiedHold", "Fixture reply", heldH.promise)
       await prompt(b, holderH, "FixtureUntiedHold")
@@ -448,8 +464,10 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
         messageCalls.push(sent)
         messages.push(accepted.id)
       }
+      untiedOrder = await storedOrder(b, messages)
+      const cite = untiedOrder[0]!.id
       model.enqueue("a", { label: "FixtureUntiedNotice",
-        cue: peerInput(InterlinkText.peer.turnFailed(messages[0]!, b.name, storedError), "notice", { home: b, session: holderH }, messages[0]),
+        cue: peerInput(InterlinkText.peer.turnFailed(cite, b.name, storedError), "notice", { home: b, session: holderH }, cite),
         reply: { text: "Fixture untied failure read" } })
     } finally {
       heldH.resolve()
@@ -465,9 +483,11 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
       task: { caller: callerT, holder: holderT, call: taskCall.call, item: taskItem.id, returned: taskReturned.return_id, text: back },
       untied: { message: later.id, call: laterCall.call },
       start: { caller: callerS, call: startCall.call, item: startItem.id, created, returned: startReturned.return_id },
-      tied: { caller: callerG, holder: holderG, calls: [groupOneCall.call, groupTwoCall!.call], items: [groupOne.id, groupTwo!.id] },
+      tied: { caller: callerG, holder: holderG, calls: [groupOneCall.call, groupTwoCall!.call], items: [groupOne.id, groupTwo!.id],
+        orderProbe: { scope: "live, drive only: scripted the notice cue; not verdict evidence", order: tiedOrder! } },
       untiedGroup: { caller: callerH, holder: holderH, other: holderU, outstanding: { call: outstandingCall.call, item: outstanding.id },
-        calls: messageCalls.map((call) => call.call), messages },
+        calls: messageCalls.map((call) => call.call), messages,
+        orderProbe: { scope: "live, drive only: scripted the notice cue; not verdict evidence", order: untiedOrder! } },
     }
   })
 
@@ -551,26 +571,38 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
     const atB = one(kB.peerRows.filter((row) => row.id === shape.item && row.peer_service === A), "B start peer row")
     requireFact(atB.created === true && atB.recipient_session === shape.created && atB.sender_session === null &&
       atB.peer_session === shape.caller && receipt(kB, shape.item, A).decision === "accepted", "B's stopped start row is not this created start")
-    const input = await readB((query) => nativeRow(query, shape.item))
+    // The created session's earliest stored message is the start itself, read at that sequence (not merely present).
+    const { first, input } = await readB((query) => ({
+      first: query<{ id: string; type: string; seq: number }>(
+        "SELECT id, type, seq FROM session_message WHERE session_id = ? ORDER BY seq LIMIT 1", shape.created),
+      input: nativeRow(query, shape.item),
+    }))
+    const earliest = one(first, "created session's earliest row")
     const facts = peerFacts(input)
-    requireFact(input.session === shape.created && input.source === "history" && facts.channel === "interlink-peer" &&
-      facts.attested.service === A && facts.attested.sessionID === shape.caller &&
-      matchesFixtureInput(textOf(input), peerInput("FixtureCorpusStart", "task", { home: a, session: shape.caller })),
-      "B's created session's first input is not A's exact start")
+    requireFact(earliest.id === shape.item && earliest.type === "user" && atB.read_seq === earliest.seq &&
+      input.session === shape.created && input.source === "history" && input.type === "user" && input.seq === earliest.seq &&
+      facts.kind === "agent" && facts.channel === "interlink-peer" && facts.attested.service === A && facts.attested.sessionID === shape.caller &&
+      facts.relation.kind === "task" && facts.relation.task === shape.item && facts.interlink.kind === "task" && facts.interlink.task === shape.item &&
+      matchesFixtureInput(textOf(input), peerInput("FixtureCorpusStart", "task", { home: a, session: shape.caller }, shape.item)),
+      "B's created session's first input is not A's exact start, read at its own sequence")
     return { value: { ...value, created: shape.created, createdInput: input }, proof: {
       observation: "Stopped B holds the created session from A's start; stopped A holds the created session's attested return",
       control: "The return's attestation names the created session, not a holder; no retirement notice is used",
     } }
   })
 
-  /** B's one failure notice and its typed failed idle row; A's one attested native notice citing the group's first item. */
+  /** B's one failure notice and its typed failed idle row; A's one attested native notice citing B's stored-first item. */
   const grouped = async (caller: string, holder: string, items: readonly string[], kind: "task" | "message") => {
-    const cited = items[0]!
     const notice = one(kB.outbox.filter((row) => row.kind === "notice" && row.peer_session === caller && row.peer_service === A),
       "B failure notice")
-    const seq = Number(/^failed:(\d+)$/.exec(notice.notice_key ?? "")?.[1])
+    const seq = Number(/^failed:([1-9]\d*)$/.exec(notice.notice_key ?? "")?.[1])
+    requireFact(Number.isSafeInteger(seq) && notice.notice_key === `failed:${seq}`, "B's failure notice key is not canonical")
+    // B's stored group order decides "first", before the notice is scored; anything else cited fails.
+    const order = await readB((query) => rowTimes(query, items))
+    const citation = groupCitation(order, notice.task ?? "", items[0]!)
+    const cited = notice.task!
     const body = object(object(notice.payload).payload)
-    requireFact(Number.isSafeInteger(seq) && notice.task === cited && object(notice.payload).kind === "notice" &&
+    requireFact(object(notice.payload).kind === "notice" &&
       sameJSON(Object.keys(body).sort(), ["error", "originDecision", "reportedAt", "targetItemID", "type"]) &&
       body.type === "turn-failed" && body.targetItemID === cited && body.error === storedError,
       "B's stopped failure notice is not the exact turn-failed envelope for the group's first item")
@@ -590,22 +622,30 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
       if (kind === "task") requireFact(row.state === "open", "A grouped task is not open at the failure")
       return { id, kind: row.kind, state: row.state, readSeq: row.read_seq, admitted: row.admitted }
     })
-    // B's stored group order decides "first": time_created, then id. Inverted order is an inconclusive ordering control.
-    const order = await readB((query) => rowTimes(query, items))
-    const sorted = [...order].sort((x, y) => x.time_created - y.time_created || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0))
-    if (sorted[0]!.id !== cited) throw new CaseInconclusive("B's stored order put another item first; the nominated citation is not tested")
-    const told = one(kA.peerRows.filter((row) => row.id === notice.id), "A failure notice")
-    requireFact(told.kind === "notice" && told.notice === "failed" && told.task === cited && told.recipient_session === caller &&
-      told.peer_service === B, "A's notice is not B's one failure notice to this caller")
+    // K groups per (peer service, peer session, context): the members belong to the notice's own context.
+    const contexts = await readB((query) => ({
+      notice: query<{ context: string }>("SELECT context FROM _acf_interlink_out WHERE id = ?", notice.id),
+      members: items.map((id) => query<{ peer_context: string }>("SELECT peer_context FROM _acf_interlink WHERE id = ?", id)),
+    }))
+    const context = one(contexts.notice, "B notice context").context
+    requireFact(typeof context === "string" && contexts.members.every((rows) => one(rows, "member context").peer_context === context),
+      "B's grouped items are not in the failure notice's context")
+    // Every failed notice A holds for this dedicated caller from B: exactly B's one, synthetic in the caller's history.
+    const told = one(kA.peerRows.filter((row) => row.kind === "notice" && row.notice === "failed" && row.recipient_session === caller &&
+      row.peer_service === B), "A failure notice for the caller")
+    requireFact(told.id === notice.id && told.task === cited, "A's notice is not B's one failure notice to this caller")
     const native = await readA((query) => nativeRow(query, told.id))
-    requireFact(native.source === "history", "A's failure notice is not in the caller's history")
+    requireFact(native.source === "history" && native.type === "synthetic", "A's failure notice is not a synthetic row in the caller's history")
     peerInputRow(native, caller, { home: b, session: holder }, B,
       peerInput(InterlinkText.peer.turnFailed(cited, b.name, storedError), "notice", { home: b, session: holder }, cited),
       { kind: "notice", task: cited })
-    return {
-      b: { notice: { id: notice.id, key: notice.notice_key, task: notice.task, body }, members, failure, previousIdle: since, order },
+    const value = {
+      b: { notice: { id: notice.id, key: notice.notice_key, task: notice.task, body, context }, members, failure, previousIdle: since, order },
       a: { notice: native },
     }
+    if (citation === "inverted")
+      throw new CaseInconclusive("B stored another item first and the notice cites it correctly; the nominated first is not tested")
+    return value
   }
 
   const groupedTied = await attempt(corpusRows.groupedTied, async () => {
@@ -613,7 +653,7 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
     const launches = []
     for (const [index, id] of shape.items.entries()) {
       const { part, metadata, outbox } = await launch(shape.caller, shape.calls[index]!, id, "task")
-      requireFact(outbox.task_state !== "returned" && outbox.task_state !== "cancelled", "A grouped task was closed")
+      requireFact(outbox.task_state === "open" && outbox.peer_session === shape.holder, "A grouped task is not open at the holder")
       launches.push({ call: shape.calls[index]!, item: id, toolPart: part, metadata,
         outbox: { id, kind: outbox.kind, delivery: outbox.delivery, taskState: outbox.task_state } })
     }
@@ -639,8 +679,8 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
     }
     // The unrelated task: a completed launch, accepted and open at the OTHER holder; it does not explain the failure.
     const unrelated = await launch(shape.caller, shape.outstanding.call, shape.outstanding.item, "task")
-    requireFact(unrelated.outbox.return_id === null && unrelated.outbox.task_state !== "returned" && unrelated.outbox.task_state !== "cancelled",
-      "The unrelated A task is not outstanding")
+    requireFact(unrelated.outbox.return_id === null && unrelated.outbox.task_state === "open" && unrelated.outbox.peer_session === shape.other,
+      "The unrelated A task is not outstanding at the other holder")
     const atU = one(kB.peerRows.filter((row) => row.id === shape.outstanding.item && row.peer_service === A), "B unrelated task row")
     requireFact(atU.kind === "task" && atU.recipient_session === shape.other && atU.state === "open" &&
       receipt(kB, shape.outstanding.item, A).decision === "accepted", "The unrelated task is not open at the other holder")
@@ -649,7 +689,12 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
         taskState: unrelated.outbox.task_state, holder: shape.other },
       ...(await grouped(shape.caller, shape.holder, shape.messages, "message")) }
     requireFact(value.b.notice.task !== shape.outstanding.item, "The unrelated task must not explain the failure")
-    return { value, proof: {
+    // A's settlement of the cited message: native's turn-failed loss reason on that outbox row (`peer/receive.ts:1341-1359`).
+    const reasons = await readA((query) => shape.messages.map((id) => ({ id,
+      reason: one(query<{ task_reason: string | null }>("SELECT task_reason FROM _acf_interlink_out WHERE id = ?", id), "message outbox").task_reason })))
+    requireFact(reasons.find((row) => row.id === value.b.notice.task)?.reason === InterlinkText.peer.messageLost["turn-failed"],
+      "A's cited message does not carry native's turn-failed reason")
+    return { value: { ...value, messageReasons: reasons }, proof: {
       observation: "Two plain A messages read in B's failed turn; A, with an unrelated task open at another holder, was told once citing the first message",
       control: "No task launch success for the cited item; the unrelated task is accepted and open at a different B session",
     } }
@@ -833,13 +878,12 @@ export async function unrecordedLaunch(homes: Homes, model: Model, attempt: Atte
       "The stored notice text does not discriminate the child's zone from the controller's")
     const marked = await nativeStoredNotices(a, caller, driven.owed, (value) => value === expected)
     requireFact(marked.length === 1 && marked[0]!.id === outRow.told, "The passive notice is not one marked native stored notice")
-    // Promotion to history clears K's payload; a still-pending notice must carry it, passive.
-    if (notice.source === "pending") {
-      const payload = object(JSON.parse(tellRow.payload ?? "null"))
-      requireFact(payload.wake === false && payload.text === expected, "A pending passive notice must be K's non-waking payload")
-    }
+    // This shape's barrier admits the passive notice before B's return; the return's wake promotes the earlier steer first.
+    // Both are stopped history rows, in that order (a pending witness belongs only to the separate passive case).
     peerInputRow(read.returned, caller, { home: b, session: holder }, B,
       peerInput(back, "return", { home: b, session: holder }, driven.owed), { kind: "return", task: driven.owed })
+    requireFact(notice.source === "history" && read.returned.source === "history" && notice.seq < read.returned.seq,
+      "The passive notice and the later return must both be history rows, the notice first")
     requireFact(read.returned.seq > restart.markerSeq, "The later return precedes native's restart marker")
     const receipts = kB.receipts.filter((row) => row.id === driven.owed && row.peer_service === A)
     requireFact(receipts.length === 1 && receipts[0]!.decision === "accepted", "B must hold one accepted receipt for the launch")
@@ -853,7 +897,8 @@ export async function unrecordedLaunch(homes: Homes, model: Model, attempt: Atte
         fileIdentity: { calibration: driven.calibration, live: driven.live, atKill: driven.atKill, beforeRestart: driven.beforeRestart,
           final: launch.final },
         killed: { ...driven.killed, toolPart: driven.killedPart.part, outbox: launch.owed },
-        restart, hold: driven.hold, barrier: driven.barrier, zones: { child: driven.zone, controller: ownZone },
+        restart, hold: driven.hold, zones: { child: driven.zone, controller: ownZone },
+        barrier: { scope: "live, drive only: ordered B's return after A's retry outcome; not verdict evidence", ...driven.barrier },
         final: { toolPart: killed, outbox: launch.outbox, passive: notice, passiveText: expected, returned: read.returned },
       },
       proof: {

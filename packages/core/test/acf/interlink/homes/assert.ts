@@ -84,9 +84,32 @@ export function retriedDelivery(home: Home, id: string) {
     requireFact(row.attempts === 2 && row.last_observation?.type === "decided" && row.last_observation.observation === "accepted",
       "The retried delivery was not decided accepted on its second attempt")
     const told = localRows.find((entry) => entry.id === row.told)
-    if (told?.kind !== "notice" || told.notice !== "delivery" || told.task !== id || told.admitted === "pending") return
+    if (told?.kind !== "notice" || told.notice !== "delivery" || told.task !== id || told.recipient_session !== row.local_session ||
+        told.admitted === "pending") return
+    // Withdrawn or undeliverable also leave pending; only a successful admission lets the return follow it.
+    requireFact(told.admitted === "admitted" || told.admitted === "read", "The passive notice left pending without being admitted")
     return { attempts: row.attempts, told: row.told, observation: row.last_observation, admitted: told.admitted }
   }, 35_000, "live typed wait-probe of the retried delivery's accepted decision and its passive notice")
+}
+
+/**
+ * K's stored order of a group's peer inputs at their recipient (time_created, then id), so the controller can script the
+ * exact citation a failure notice will carry. A labelled live wait-probe for the drive only; never verdict evidence.
+ */
+export function storedOrder(home: Home, ids: readonly string[]) {
+  return fixtureRead(home, (db) => {
+    const statement = db.query<{ id: string; time_created: number }, [string]>("SELECT id, time_created FROM _acf_interlink WHERE id = ?")
+    try {
+      const rows = ids.map((id) => {
+        const found = statement.all(id)
+        requireFact(found.length === 1, "Expected one live K row for each grouped item")
+        return found[0]!
+      })
+      return rows.sort((x, y) => x.time_created - y.time_created || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0))
+    } finally {
+      statement.finalize()
+    }
+  })
 }
 
 function post(home: Home, endpoint: `/${string}`, payload?: unknown, directory?: string) {
