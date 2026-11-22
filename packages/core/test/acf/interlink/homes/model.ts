@@ -13,7 +13,7 @@ type NoticeCue = { readonly role: "notice"; readonly task: string; readonly befo
 type FixtureInputCue = {
   readonly role: "fixture-input"
   readonly text: string
-  readonly peer?: { readonly kind: "task" | "message"; readonly from: string; readonly clockLabel: string }
+  readonly peer?: { readonly kind: "task" | "message" | "return"; readonly from: string; readonly clockLabel: string; readonly task?: string }
 }
 export type CancelText = { readonly task: string; readonly accepted: string; readonly pending: string }
 type CancelShape = "inline" | "pending"
@@ -142,8 +142,8 @@ function matchesFixtureInput(input: string, cue: FixtureInputCue) {
     return sent.endsWith(suffix) && timeText.test(sent.slice(0, -suffix.length))
   }
   if (peer.kind === "message") return nativeClock(field)
-  const task = /^task msg_[A-Za-z0-9_-]+ · (.+)$/.exec(field)
-  return task !== null && nativeClock(task[1])
+  const task = /^task (msg_[A-Za-z0-9_-]+) · (.+)$/.exec(field)
+  return task !== null && (peer.task === undefined ? peer.kind === "task" : task[1] === peer.task) && nativeClock(task[2])
 }
 
 export function matchesNotice(input: string, cue: NoticeCue) {

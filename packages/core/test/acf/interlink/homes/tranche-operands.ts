@@ -33,6 +33,10 @@ export function listenerLossSide(name: Plan["case"]): Side | undefined {
   if (name === "K-FI-NH11 (i)" || name === "K-FI-NH11 (i) control") return "b"
 }
 
+export function isH2d(name: Plan["case"]) {
+  return name === "K-FI-H2d off" || name === "K-FI-H2d linked" || name === "K-FI-H2d held" || name === "K-FI-H2d control"
+}
+
 /** Refuse an extended plan before allocating homes rather than partially acting on a later tranche. */
 export function selectedPlan(suite: InitialSuite): Plan {
   const allowed = new Set<Step["step"]>([
@@ -46,6 +50,9 @@ export function selectedPlan(suite: InitialSuite): Plan {
   const loss = listenerLossSide(plan.case)
   if (loss) allowed.add("n-off")
   if (loss === "b") for (const step of ["arm", "prompt"] as const) allowed.add(step)
+  if (isH2d(plan.case)) for (const step of ["mark", "count", "elapse"] as const) allowed.add(step)
+  if (suite === "h-h2d-held") allowed.add("conflict")
+  if (suite === "h-end-restart-grace") for (const step of ["clock", "elapse"] as const) allowed.add(step)
   if (!plan.setup.a || !plan.setup.b || plan.setup.copy || plan.judgedOn)
     throw new Error("Expected the separately executed two-home plan")
   const losses = plan.steps.filter((step) => step.step === "n-off")
@@ -56,7 +63,7 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if (!allowed.has(step.step)) throw new Error(`Step ${step.step} is outside this tranche proof`)
     if ("home" in step) selectedSide(step.home)
     if (step.step === "helper" && (step.action !== "retire" || step.background || step.when))
-      throw new Error("Only the synchronous stopped smoke retirement is commissioned")
+      throw new Error("Only synchronous stopped fixture retirement is commissioned")
     if (step.step === "fact") facts.push(failureFact(step.name))
     if ((step.step === "store-hold" || step.step === "store-release") && step.as !== "guard")
       throw new Error("No commissioned guard with that name")
@@ -66,9 +73,14 @@ export function selectedPlan(suite: InitialSuite): Plan {
       if ((!claim && !decision) || step.cut.action !== "hold" || step.cut.fire !== "once")
         throw new Error("Expected only the commissioned first-claim or receiver-decision hold")
     }
-    if ((step.step === "notice" || step.step === "notices") && (step.home !== "a" ||
-        step.session !== "a.caller" || (step.item !== "note" && step.item !== "queued")))
-      throw new Error("No exact native notice proof for this plan operand")
+    if (step.step === "notice" || step.step === "notices") {
+      if (step.home !== "a" || step.session !== "a.caller" || (step.item !== "note" && step.item !== "queued"))
+        throw new Error("No exact native notice proof for this plan operand")
+    }
+    if (step.step === "count" && (step.home !== "a" || !step.since || (step.cut !== "k.worker.after-scan" && step.cut !== "n.store.validity-return")))
+      throw new Error("Expected H2d's exact A worker or validity-return cut after a mark")
+    if (step.step === "conflict" && (step.home !== "b" || step.action !== "equivocate" || step.as !== "held"))
+      throw new Error("Expected only H2d's stopped B top address conflict")
   }
   const bootCuts = plan.steps.flatMap((step) => step.step === "start" && step.home === "a" ? step.boot?.cuts ?? [] : [])
   const rule = bootCuts[0]

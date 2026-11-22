@@ -10,19 +10,22 @@ import {
   armTool, firstTurn, idle, nativeNotice, nativeNoticeCandidates, nativeNoticeReceipt, nativePeerRecipient, nativeReplyBetween,
   nativeStoredNotices, prompt, requireFact, seen, session, settleTool, startedInProject, waitForFirstNoSend,
 } from "./assert"
-import { controlled, type enrolledReference, holdRegistry, peerHelper } from "./control"
+import { controlled, type enrolledReference, holdRegistry, liveIncarnation, peerHelper, signedFixtureAddress } from "./control"
 import { type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
 import { acceptedCancelReply, cancelOutcomeItem, type CancelText, matchesNotice, type Intent, type Side, type Tool, type scriptedModel } from "./model"
-import { failureFact, foundSession, listenerLossSide, outcomeItem, resolvePlanArgs, selectedSide } from "./tranche-operands"
+import { failureFact, foundSession, isH2d, listenerLossSide, outcomeItem, resolvePlanArgs, selectedSide } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
 type Carrier = ReturnType<typeof controlled>
 type ToolResult = Awaited<ReturnType<typeof settleTool>>
 type Installed = Awaited<ReturnType<typeof enrolledReference>>
 const exactCohort = new Set<Plan["case"]>(["K-H-RETRY", "K-H-RETRY control", "K-H-PASSIVE", "K-H-PASSIVE control"])
+const knownEnd = "K-FI-END-RESTART-GRACE"
+const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossSide(name) !== undefined || isH2d(name) || name === knownEnd
 type Session = { readonly side: Side; readonly id: string }
 type Booted = { readonly child: Owned; readonly carrier: Carrier; readonly cuts: readonly Cut[] }
+type RetirementNotice = { side: Side; label: string; recipient: string; cue: Extract<Intent["cue"], { role: "notice" }>; reply: string }
 type CancelProof = {
   readonly side: Side
   readonly caller: string
@@ -60,12 +63,14 @@ export class TrancheDriver {
   readonly #held = new Map<Side, Awaited<ReturnType<Carrier["cut"]>>>()
   readonly #guards = new Map<string, Awaited<ReturnType<typeof holdRegistry>>>()
   readonly #armCursors = new Map<string, number>()
+  readonly #stopped = new Map<Side, Owned>()
+  readonly #marks = new Map<string, { boot: Booted; cursor: number; at: number }>()
   #failureFact?: ReturnType<typeof failureFact>
   #startRecipient?: string
   #cancelOutcomeItem?: string
   #cancel?: CancelProof
   #cancelNotice?: string
-  #retirementNotices: Array<{ label: string; recipient: string; cue: Extract<Intent["cue"], { role: "notice" }>; reply: string }> = []
+  #retirementNotices: RetirementNotice[] = []
   #serial = 0
 
   constructor(homes: Homes, model: Model, installed: Readonly<Record<Side, Installed>>, caseID: Plan["case"]) {
@@ -116,6 +121,7 @@ export class TrancheDriver {
       requireFact(carrier.events.some((event) => event.type === "fixture-ancestry"), "Missing fixture ancestry receipt")
     await carrier.cut("n.lease.acquired")
     this.boots.set(side, { child, carrier, cuts })
+    this.#stopped.delete(side)
   }
 
   async stop(side: Side) {
@@ -133,6 +139,7 @@ export class TrancheDriver {
       }
     }
     await this.homes.stop(boot.child)
+    this.#stopped.set(side, boot.child)
     this.boots.delete(side)
     for (const key of this.#armCursors.keys()) if (key.startsWith(`${side}:`)) this.#armCursors.delete(key)
   }
@@ -170,15 +177,18 @@ export class TrancheDriver {
 
   reply(side: Side, step: Extract<Step, { step: "reply" }>) {
     const label = this.#label()
-    const strict = exactCohort.has(this.caseID) || listenerLossSide(this.caseID) !== undefined
+    const strict = strictCue(this.caseID)
     const message = this.caseID === "K-H-PASSIVE" || this.caseID === "K-H-PASSIVE control"
+    const returned = side === "a" && this.caseID === "K-FI-H2d control"
+    const peer = strict && (side === "b" || returned) ? {
+      kind: returned ? "return" as const : message ? "message" as const : "task" as const,
+      ...(returned ? { task: outcomeItem(this.metadata, "t") } : {}),
+      from: `fixture:fixture%2Fscripted%3Adefault@FixtureProject:${foundSession(this.sessions, returned ? "b.h" : "a.caller", returned ? "b" : "a").id}:Local%20device:${this.home(returned ? "b" : "a").name}`,
+      clockLabel: this.home(returned ? "b" : "a").name,
+    } : undefined
     const cue: Intent["cue"] = strict ? {
       role: "fixture-input", text: step.to,
-      ...(side === "b" ? { peer: {
-         kind: message ? "message" as const : "task" as const,
-         from: `fixture:fixture%2Fscripted%3Adefault@FixtureProject:${foundSession(this.sessions, "a.caller", "a").id}:Local%20device:${this.home("a").name}`,
-         clockLabel: this.home("a").name,
-      } } : {}),
+      ...(peer ? { peer } : {}),
     } : { role: "user", text: step.to }
     const reply = step.with
     if ("tool" in reply) {
@@ -256,7 +266,7 @@ export class TrancheDriver {
           pending: InterlinkText.peer.withdrawn.requested(args.cancel, this.home("b").name),
         }
       : undefined
-    const strict = exactCohort.has(this.caseID) || listenerLossSide(this.caseID) !== undefined
+    const strict = strictCue(this.caseID)
     armTool(this.model, side, label, { role: strict ? "fixture-input" : "user", text: label },
       { tool, args }, { cancelRetry, remoteField })
     await prompt(this.home(side), id, label)
@@ -326,6 +336,72 @@ export class TrancheDriver {
     return (text: string) => matchesNotice(text, { role: "notice", task: id, before, after })
   }
 
+  private expectRetirementNotice(side: Side, recipient: string, task: string, text: string, reply: string) {
+    const [before, after, ...extra] = text.split(InterlinkText.localTime(0))
+    requireFact(before && after && !extra.length, "Unknown exact native relationship-ended notice format")
+    const cue = { role: "notice" as const, task, before, after }
+    const label = this.#label()
+    this.model.enqueue(side, { label, cue, reply: { text: reply } })
+    this.#retirementNotices.push({ side, label, recipient, cue, reply })
+  }
+
+  private async settleRetirementNotices(side: Side, within = 20_000) {
+    const home = this.home(side)
+    for (const item of this.#retirementNotices.filter((notice) => notice.side === side)) {
+      await seen(this.model, item.label, within)
+      await idle(home, item.recipient)
+      const notice = await nativeNotice(home, item.recipient, item.cue.task, (text) => matchesNotice(text, item.cue), item.reply)
+      await writeNew(path.join(this.homes.run.privateDir, `notice-proof-${item.label}.json`), { ...notice, side })
+    }
+    this.#retirementNotices = this.#retirementNotices.filter((notice) => notice.side !== side)
+  }
+
+  private async retireB(as: string) {
+    const smoke = this.caseID === "K-H-SMOKE"
+    const h2d = isH2d(this.caseID) && this.caseID !== "K-FI-H2d control"
+    const grace = this.caseID === knownEnd
+    requireFact((smoke || h2d || grace) && !this.boots.has("b") && this.boots.has("a") === h2d,
+      "Unexpected fixture side running at this retirement")
+    const { home, grant, service } = this.installed.b
+    const a = this.boots.get("a")?.child
+    const before = a && await liveIncarnation(this.homes, a)
+    if (h2d || grace) {
+      const caller = foundSession(this.sessions, "a.caller", "a").id
+      const t = outcomeItem(this.metadata, "t")
+      this.expectRetirementNotice("a", caller, t,
+        InterlinkText.peer.outcome.ended({ id: t, kind: "task", task: null }, home.name, 0, true, "other"), "Fixture H task closure read")
+      if (grace) {
+        const u = outcomeItem(this.metadata, "u")
+        requireFact(this.snapshots["a.before"]?.outbox.some((row) => row.id === u && row.delivery === "owed"),
+          "Known grace requires the stopped snapshot's exact owed message")
+        this.expectRetirementNotice("a", caller, u,
+          InterlinkText.peer.outcome.ended({ id: u, kind: "message", task: null }, home.name, 0, false, "other"), "Fixture H message closure read")
+      }
+    }
+    const retired = await peerHelper(this.homes, home, "retire", { fixtureAncestry: process.platform === "win32", grant })
+    requireFact(retired.code === 0 && retired.result?.type === "retired" && retired.result.homeGrantID === grant && retired.result.serviceID === service,
+      "Wrong stopped helper result for planned retirement")
+    this.facts[`${as}.result`] = retired.result.type
+    if (smoke) {
+      requireFact(this.#startRecipient, "Retirement needs the actual started holder")
+      for (const [name, recipient] of [["start", this.#startRecipient], ["busy", foundSession(this.sessions, "b.queue", "b").id]] as const) {
+        const task = outcomeItem(this.metadata, name)
+        this.expectRetirementNotice("b", recipient, task, InterlinkText.notice.endedBy(task, this.installed.a.service, 0, "other"), `Fixture H ${name} closure read`)
+      }
+    } else if (h2d && this.caseID !== "K-FI-H2d held") {
+      const t = outcomeItem(this.metadata, "t")
+      this.expectRetirementNotice("b", foundSession(this.sessions, "b.h", "b").id, t,
+        InterlinkText.notice.endedBy(t, this.installed.a.service, 0, "other"), "Fixture H holder closure read")
+    }
+    if (a && before) {
+      // Complete the independently triggered native reply before a status prompt can co-promote it.
+      await this.settleRetirementNotices("a", 60_000)
+      const after = await liveIncarnation(this.homes, a)
+      requireFact(before.pid === after.pid && before.born === after.born, "H2d changed A's incarnation over retirement")
+      await writeNew(path.join(this.homes.run.privateDir, "h2d-retirement-witness.json"), { before, after, revokedAt: retired.result.revokedAt })
+    }
+  }
+
   async execute(step: Step) {
     if (step.step === "elapse") {
       requireFact(Number.isSafeInteger(step.ms) && step.ms >= 1 && step.ms <= 240_000, "Missing finite commissioned plan window")
@@ -366,6 +442,12 @@ export class TrancheDriver {
       this.#failureFact = failureFact(step.name)
       return
     }
+    if (step.step === "clock") {
+      requireFact(this.caseID === knownEnd && step.as === "a.restart.at" && !this.boots.has("a") &&
+        !Object.hasOwn(this.facts, step.as), "Expected only the stopped pre-restart grace clock")
+      this.facts[step.as] = Date.now()
+      return
+    }
     const side = "home" in step ? selectedSide(step.home) : undefined
     requireFact(side, `Unsupported step in the first selected H proof: ${step.step}`)
     const home = this.home(side)
@@ -373,12 +455,7 @@ export class TrancheDriver {
     switch (step.step) {
       case "start":
         await this.start(side, step.boot)
-        for (const item of this.#retirementNotices) {
-          await seen(this.model, item.label)
-          await idle(home, item.recipient)
-          await nativeNotice(home, item.recipient, item.cue.task, (text) => matchesNotice(text, item.cue), item.reply)
-        }
-        this.#retirementNotices = []
+        await this.settleRetirementNotices(side)
         return
       case "stop": {
         // The accepted control has an actual B input to answer. Do not truncate that response on teardown.
@@ -480,6 +557,37 @@ export class TrancheDriver {
         this.facts[step.as] = true
         return
       }
+      case "mark": {
+        requireFact(!this.#marks.has(step.as), "Unexpected duplicate named fixture mark")
+        const boot = this.running(side)
+        this.#marks.set(step.as, { boot, cursor: boot.carrier.events.length, at: Date.now() })
+        return
+      }
+      case "count": {
+        const boot = this.running(side)
+        const mark = step.since && this.#marks.get(step.since)
+        requireFact(mark && mark.boot === boot && !Object.hasOwn(this.facts, step.as), "Counter mark must name this exact boot")
+        const events = boot.carrier.events.slice(mark.cursor).filter((event) => event.type === "cut" && event.name === step.cut)
+        await writeNew(path.join(this.homes.run.privateDir, `cuts-${step.as}.json`), {
+          cut: step.cut, from: mark.at, until: Date.now(), cursor: mark.cursor, events, birth: boot.child.birth,
+        })
+        this.facts[step.as] = events.length
+        return
+      }
+      case "conflict": {
+        const b = this.#stopped.get("b")
+        requireFact(this.caseID === "K-FI-H2d held" && side === "b" && b && step.action === "equivocate" &&
+          !Object.hasOwn(this.facts, `${step.as}.at`), "Expected the commissioned stopped B signer's one top conflict")
+        const a = this.running("a").child
+        const before = await liveIncarnation(this.homes, a)
+        const signed = await signedFixtureAddress(this.homes, b, this.installed.b, { step: "conflict-top" })
+        const after = await liveIncarnation(this.homes, a)
+        requireFact(before.pid === after.pid && before.born === after.born && signed.before.state === "valid" && signed.after.state === "held" &&
+          signed.before.admission === signed.after.admission, "Signed conflict did not hold the same admission while A stayed in its boot")
+        await writeNew(path.join(this.homes.run.privateDir, "h2d-signed-conflict.json"), { before, signed, after })
+        this.facts[`${step.as}.at`] = after.at
+        return
+      }
       case "notices": {
         requireFact(step.item === "note" && step.contains === "was delivered to", "No exact native stored-notice selector for this plan")
         const item = outcomeItem(this.metadata, step.item)
@@ -496,23 +604,7 @@ export class TrancheDriver {
       }
       case "helper": {
         requireFact(side === "b" && !step.background && !step.when && step.action === "retire", "Only B's synchronous retirement is commissioned")
-        requireFact(!this.boots.has("a") && !this.boots.has("b"), "K's retirement plan ends after both homes stopped")
-        const { grant, service } = this.installed.b
-        const retired = await peerHelper(this.homes, home, "retire", { fixtureAncestry: process.platform === "win32", grant })
-        requireFact(retired.code === 0 && retired.result?.type === "retired" && retired.result.homeGrantID === grant && retired.result.serviceID === service, "Wrong stopped helper result for planned retirement")
-        this.facts[`${step.as}.result`] = retired.result.type
-        requireFact(this.#startRecipient, "Retirement needs the actual started holder")
-        for (const [name, recipient] of [["start", this.#startRecipient], ["busy", prepared("b.queue")]] as const) {
-          const task = outcomeItem(this.metadata, name)
-          const [before, after, ...extra] = InterlinkText.notice.endedBy(task, this.installed.a.service, 0, "other").split(InterlinkText.localTime(0))
-          requireFact(before && after && !extra.length, "Unknown native relationship-ended notice format")
-          const cue = { role: "notice" as const, task, before, after }
-          const label = this.#label()
-          const reply = `Fixture H ${name} closure read`
-          this.model.enqueue("b", { label, cue, reply: { text: reply } })
-          this.#retirementNotices.push({ label, recipient, cue, reply })
-        }
-        return
+        return this.retireB(step.as)
       }
       case "read": {
         requireFact(!this.boots.has(side) && !Object.hasOwn(this.snapshots, step.as), "Duplicate or live K verdict snapshot")
@@ -539,6 +631,7 @@ export class TrancheDriver {
 
   async evidence(plan: Plan) {
     requireFact(!this.#failureFact, "A requested post-rerun failure count was not observed")
+    requireFact(!this.#retirementNotices.length, "A commissioned native retirement reply was not witnessed")
     if (plan.case === "K-H-SMOKE") {
       const a = this.snapshots.a
       const start = outcomeItem(this.metadata, "start")

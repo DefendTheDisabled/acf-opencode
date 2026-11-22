@@ -59,6 +59,22 @@ test("tool follow-up accepts the latest matching tool call, not a lookalike resu
   ).toThrow()
 })
 
+test("a planned remote return must carry the exact original task and holder", () => {
+  const text = "Fixture H2d back"
+  const taskID = "msg_000000FixtureTask"
+  const from = "fixture:fixture%2Fscripted%3Adefault@FixtureProject:ses_000000:Local%20device:FixtureB"
+  const step: Intent = {
+    label: "FixtureReturn", cue: { role: "fixture-input", text, peer: { kind: "return", from, clockLabel: "FixtureB", task: taskID } },
+    reply: { text: "Fixture H2d back read" },
+  }
+  const exact = `[Interlink return · from ${from} · task ${taskID} · 2000-01-01 00:00 +00:00]\n${text}`
+  const request = (content: string) => ({ ...body, messages: [{ role: "user", content }] })
+  expect(matchIntent(request(exact), step).remoteField).toBe(true)
+  for (const wrong of [exact.replace("FixtureTask", "FixtureOther"), exact.replace("ses_000000", "ses_000001"),
+    exact.replace("Interlink return", "Interlink notice"), `${exact}\nExtra`])
+    expect(() => matchIntent(request(wrong), step)).toThrow("Latest native input")
+})
+
 test("the native title wrapper cannot consume the started session's first-turn cue", () => {
   const user: Intent = {
     label: "FixtureStartedInput",
