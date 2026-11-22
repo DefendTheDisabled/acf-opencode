@@ -6,9 +6,10 @@ import { ConfigModel } from "./model.js"
 import { ConfigPolicy } from "./policy.js"
 
 export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
+  // ACF: CP-ocp-082 Part A (Fast per conversation); the defaults are acf/speed/plugin.ts `defaults`.
   fast_models: Schema.Array(Schema.String).pipe(optional).annotate({
     description:
-      "OpenAI model IDs that ask for priority when their root conversation is Fast. Defaults to gpt-6.1-sol and gpt-6-astra. An empty list disables Fast requests.",
+      "OpenAI model IDs that ask for priority when their root conversation is Fast. Defaults to gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-sol and gpt-6-astra. An empty list disables Fast requests.",
   }),
   portable_shell_scanner: Schema.Boolean.pipe(optional).annotate({
     description: "Deprecated: the built-in shell permission scanner is now always enabled.",

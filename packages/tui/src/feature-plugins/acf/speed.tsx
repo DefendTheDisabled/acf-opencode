@@ -5,9 +5,10 @@ import { useData } from "../../context/data"
 import { useTheme } from "../../context/theme"
 import { useToast } from "../../ui/toast"
 
-const defaults = ["gpt-6.1-sol", "gpt-6-astra"]
+// Core's acf/speed/plugin.ts `defaults` keeps the same list.
+const defaults = ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra"]
 export const enabledMessage =
-  "Fast on for this conversation: listed OpenAI models ask for priority (defaults: GPT-6.1 Sol and GPT-6 Astra). OpenAI advertises 2.5× plan usage for Fast."
+  "Fast on for this conversation: listed OpenAI models ask for priority (defaults: GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Sol and GPT-6 Astra). OpenAI advertises 2× plan usage for Fast on GPT-6.2 and 2.5× on the others."
 
 export async function setSpeed(client: OpenCodeClient, sessionID: string, command = "") {
   const mode = command.trim().toLowerCase()
