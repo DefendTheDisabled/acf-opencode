@@ -1,0 +1,23 @@
+// CP-ocp-115: pure suite names shared by the CLI bridge and the test controller.
+export const initialCases = {
+  "h-smoke": "K-H-SMOKE",
+  "h-nh1-held": "K-FI-NH1 (d) held",
+  "h-nh1-failed": "K-FI-NH1 (d) failed",
+  "h-nh1-recovered": "K-FI-NH1 (d) recovered",
+  "h-retry": "K-H-RETRY",
+  "h-retry-control": "K-H-RETRY control",
+  "h-passive": "K-H-PASSIVE",
+  "h-passive-control": "K-H-PASSIVE control",
+  "h-nh11-h": "K-FI-NH11 (h)",
+  "h-nh11-i": "K-FI-NH11 (i)",
+  "h-nh11-i-control": "K-FI-NH11 (i) control",
+} as const
+
+export type InitialSuite = keyof typeof initialCases
+const standalone = ["pilot", "pair", "smoke", "n-registry-control", "n-address-control"] as const
+export type Suite = (typeof standalone)[number] | InitialSuite
+export const suites: readonly string[] = [...standalone, ...Object.keys(initialCases)]
+
+export function isSuite(input: string | undefined): input is Suite {
+  return input !== undefined && suites.includes(input)
+}

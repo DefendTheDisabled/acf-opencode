@@ -1,5 +1,6 @@
 // CP-ocp-115: explicit functional lanes. H failure cases belong to their owning case adapters.
 import path from "node:path"
+import { isSuite, type Suite } from "../../../../../cli/script/interlink-homes-suites"
 import { meets } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
 import { passiveCorpusEvidence } from "./collector-passive"
@@ -15,7 +16,6 @@ import {
 import { TrancheDriver, runInitialPlan } from "./tranche"
 import { foundSession, initialCases, initialSuite, outcomeItem, selectedPlan, type InitialSuite } from "./tranche-operands"
 
-type Suite = "pilot" | "pair" | "smoke" | "n-registry-control" | "n-address-control" | InitialSuite
 type Model = ReturnType<typeof scriptedModel>
 export type Pass = Pick<Receipt, "observation" | "control" | "facts">
 export type Attempt = <A>(row: Case, perform: () => Promise<{ value: A; proof: Pass }>) => Promise<A>
@@ -416,7 +416,7 @@ async function execute(suite: Suite, file: string) {
 
 if (import.meta.main) {
   const [suite, file] = process.argv.slice(2)
-  if ((suite !== "pilot" && suite !== "pair" && suite !== "smoke" && suite !== "n-registry-control" && suite !== "n-address-control" && !initialSuite(suite)) || !file)
+  if (!isSuite(suite) || !file)
     throw new Error("Expected a commissioned test suite and an explicit private fixture manifest")
   await execute(suite, file)
 }
