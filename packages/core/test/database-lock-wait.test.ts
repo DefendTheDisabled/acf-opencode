@@ -421,36 +421,42 @@ describe("database lock waits", () => {
     expect(result.exit).toEqual(Exit.succeed({ stopped: true, openAfter: false, rows: 0 }))
   })
 
-  test("a transaction waiting behind one of Core's own can be interrupted", async () => {
-    await using tmp = await tmpdir()
-    const file = path.join(tmp.path, "opencode.db")
-    const result = await core(file, (db) =>
+  test("a transaction stopped at any point before its body never strands Core's connection", async () => {
+    // The Stop reaches the write at its first yield, after the scheduler's operation budget (128
+    // here). Padding the write by 0-127 operations moves that yield across the first 128
+    // operations of the transaction, including the point between taking the connection's permit
+    // and registering its release. After each Stop an independent read must still get the connection.
+    const pad = <A, E, R>(steps: number, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      steps === 0 ? effect : Effect.suspend(() => pad(steps - 1, effect))
+    const result = await driver(":memory:", (db, native) =>
       Effect.gen(function* () {
-        yield* setup(db)
-        const gate = yield* Deferred.make<void>()
-        const first = yield* Effect.forkChild(
-          db.transaction(() => insert(db, "first").pipe(Effect.andThen(Deferred.await(gate))), {
-            behavior: "immediate",
-          }),
-          { startImmediately: true },
-        )
-        yield* Effect.promise(() => sleep(50))
-        const queued = yield* Effect.forkChild(
-          db.transaction(() => insert(db, "queued"), { behavior: "immediate" }),
-          {
-            startImmediately: true,
-          },
-        )
-        yield* Effect.promise(() => sleep(50))
-        const stopped = yield* Fiber.interrupt(queued).pipe(Effect.timeoutOption(Duration.seconds(1)))
-        yield* Deferred.succeed(gate, undefined)
-        yield* Fiber.join(first)
-        const notes = yield* db.all<{ note: string }>(sql`select note from lock_probe order by id`)
-        return { stopped: Option.isSome(stopped), notes: notes.map((row) => row.note) }
-      }),
+        const report = { stopped: 0, stranded: [] as number[] }
+        for (const steps of Array.from({ length: 128 }, (_, index) => index)) {
+          const write = yield* Effect.forkChild(
+            pad(
+              steps,
+              db.transaction(() => Effect.void, { behavior: "immediate" }),
+            ),
+            { startImmediately: true },
+          )
+          yield* Fiber.interrupt(write)
+          if (Exit.hasInterrupts(yield* Fiber.await(write))) report.stopped += 1
+          const read = yield* Effect.forkChild(db.get<{ ok: number }>("select 1 as ok"), { startImmediately: true })
+          const answered = yield* Fiber.join(read).pipe(Effect.timeoutOption(Duration.seconds(1)))
+          if (Option.isNone(answered)) {
+            report.stranded.push(steps)
+            yield* Fiber.interrupt(read)
+          }
+        }
+        return { ...report, open: native.inTransaction }
+      }).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 128)),
     )
 
-    expect(result.exit).toEqual(Exit.succeed({ stopped: true, notes: ["first"] }))
+    expect(Exit.isSuccess(result.exit)).toBe(true)
+    if (!Exit.isSuccess(result.exit)) return
+    expect(result.exit.value.stranded).toEqual([])
+    expect(result.exit.value.open).toBe(false)
+    expect(result.exit.value.stopped).toBeGreaterThan(20)
   })
 
   test("a fault while reporting a wait cannot leave the transaction it began open", async () => {
@@ -536,13 +542,15 @@ describe("database lock waits", () => {
               yield* db.run(sql`delete from lock_probe`)
               const start = yield* Deferred.make<void>()
               const returned = yield* Deferred.make<void>()
-              // Another fiber's transaction, begun the moment the write yields and rolled back.
+              // Another fiber's transaction, begun the moment the write yields and rolled back once
+              // the write has returned. If it begins before the write takes the connection, the write
+              // waits for it, so it also ends after 100 ms: long enough that a resumed write has run.
               const other = yield* Effect.forkChild(
                 Deferred.await(start).pipe(
                   Effect.andThen(
                     db.transaction(
                       () =>
-                        Effect.raceFirst(Deferred.await(returned), Effect.sleep(Duration.millis(15))).pipe(
+                        Effect.raceFirst(Deferred.await(returned), Effect.sleep(Duration.millis(100))).pipe(
                           Effect.andThen(Effect.fail("rolled back")),
                         ),
                       { behavior: "immediate" },

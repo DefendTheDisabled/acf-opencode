@@ -1,7 +1,7 @@
 export * as LockWait from "./lock-wait.js"
 
 import { basename } from "path"
-import { Clock, Context, Duration, Effect, Exit } from "effect"
+import { Clock, Context, Duration, Effect, Exit, Option } from "effect"
 import { SqlError } from "effect/sql/SqlError"
 import { Sqlite } from "./sqlite.js"
 
@@ -66,9 +66,11 @@ export const retry = <A, E, R>(
     (report.client === undefined || waiting.has(report.client)) && busy(error)
       ? Effect.withFiber((fiber) => {
           const clock = fiber.getRef(Clock.Clock)
-          const budget = BigInt(Duration.toMillis(fiber.getRef(Budget))) * NANOS_PER_MS
+          // An infinite budget never runs out.
+          const budget = Option.getOrUndefined(Duration.toNanos(fiber.getRef(Budget)))
           const started = clock.monotonicTimeNanosUnsafe()
           const elapsed = () => clock.monotonicTimeNanosUnsafe() - started
+          const past = (extra: bigint) => budget !== undefined && elapsed() + extra > budget
           const state = { attempts: 1, spent: false }
           const spent = (last: E) => {
             state.spent = true
@@ -81,12 +83,12 @@ export const retry = <A, E, R>(
             )
           }
           const again = (last: E, delay: number): Effect.Effect<A, E, R> =>
-            elapsed() + BigInt(delay) * NANOS_PER_MS > budget
+            past(BigInt(delay) * NANOS_PER_MS)
               ? spent(last)
               : Effect.andThen(
                   pause(Effect.sleep(Duration.millis(delay))),
                   // A pause can run long; no attempt starts once the budget is spent.
-                  Effect.suspend(() => (elapsed() > budget ? spent(last) : next(delay))),
+                  Effect.suspend(() => (past(0n) ? spent(last) : next(delay))),
                 )
           return again(error, FIRST_PAUSE_MS).pipe(
             Effect.onExit((exit) =>

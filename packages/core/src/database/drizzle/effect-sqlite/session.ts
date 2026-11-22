@@ -191,16 +191,16 @@ export class EffectSQLiteSession<TRelations extends AnyRelations> extends SQLite
         // ACF: CP-ocp-120 - reserving the connection and BEGIN are one attempt. While another
         // connection holds the database lock, a failed attempt closes its own scope, returning the
         // connection so Core's other statements proceed, and the attempt runs again after an
-        // asynchronous pause. Only the pauses and the wait for Core's own connection can be
-        // interrupted (the reserve registers its release before it returns): an interruption between
-        // BEGIN and the transaction's own finalizer would leave a transaction open on the shared
-        // connection.
+        // asynchronous pause. Only the pauses can be interrupted. An interruption while reserving
+        // could land after the connection's permit is taken but before its release is registered,
+        // stranding the only connection; one between BEGIN and the transaction's own finalizer would
+        // leave a transaction open on it.
         const begin = `begin ${config?.behavior ?? "deferred"}`
         return Scope.make().pipe(
           Effect.flatMap((outer) => {
             const attempt = Scope.fork(outer).pipe(
               Effect.flatMap((scope) =>
-                restore(Scope.provide(this.client.reserve, scope)).pipe(
+                Scope.provide(this.client.reserve, scope).pipe(
                   Effect.tap((connection) => this.executeTransactionStatement(connection, begin)),
                   Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
                 ),
