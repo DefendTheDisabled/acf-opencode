@@ -10,16 +10,20 @@ import { Effect } from "effect"
 import { peerDefaults } from "@opencode/core/acf/interlink/contract"
 import type { EndEvidence, Validity } from "@opencode/core/acf/interlink/network/contract"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
+import { SessionInboxTable } from "@opencode/core/session/sql"
 import { tmpdir } from "../../../fixture/tmpdir"
 import {
   CONTEXT,
   HOST,
+  InterlinkPeerScope,
   InterlinkPeerTables,
   PEER,
+  inboxEntry,
   parts,
   peerRow,
   receipt,
   routes,
+  sampled,
   scope,
   session,
   valid,
@@ -28,7 +32,7 @@ import {
 import { plans, type Step } from "./h/plans"
 import { offline, type KRows } from "./h/read"
 import { closeReservedStart } from "./h/seeds"
-import { meets, verdicts, type CaseName, type Observation } from "./h/verdicts"
+import { downgradeAllowed, meets, verdicts, type CaseName, type Observation } from "./h/verdicts"
 
 type Made = Effect.Success<ReturnType<typeof parts>>
 const words = InterlinkText.peer.status
@@ -641,12 +645,16 @@ routes.live("K-FI-H2c: the same native outcome and time with the guard held; a d
         "held.end": hs + 1_500,
         "guard.held.at": hs - 5_000,
         "guard.released.at": hs + 5_000,
-        "free.stage.ms": 300,
-        "held.stage.ms": 400,
+        // The held boot's attach spent N's bounded registry wait (2 s): ready later by about that, not more.
+        "free.ready.ms": 1_800,
+        "held.ready.ms": 4_100,
         "held.lag.ms": 120,
       },
     })
     expectPass("K-FI-H2c", run)
+    // A stage stalled by the held guard: the boot waits up to the raised 10 s bound.
+    expectFail("K-FI-H2c", withFacts(run, { "held.ready.ms": 1_800 + 2_000 + 10_000 }), "stage within bootStageMs")
+    expectFail("K-FI-H2c", withFacts(run, { "held.ready.ms": undefined as never }), 'fact "held.ready.ms"')
     expectFail("K-FI-H2c", withRows(run, { b: differ }), "the same native rows")
     expectFail("K-FI-H2c", withStatus(run, { "held.message": "deferred: the store is busy" }), "no deferred or busy")
     expectFail(
@@ -731,15 +739,27 @@ routes.live(
       yield* setRow(made, S, { created_at: NOW, admitted: "read" })
       const created = yield* rowsNow(made)
       const done = [words.links({ type: "retired", at: NOW }), words.completion(NOW, true, ZERO)].join("\n")
+      // K §16 step 3's reading while the sweep is held after its fence: the scope ended, not swept.
+      const held = [
+        words.links({ type: "retired", at: NOW }),
+        words.completion(NOW, false, { ...ZERO, unswept: 1, pending: 1 }),
+      ].join("\n")
       const crash = observe({
-        status: { "b.done": done },
+        status: { "b.proof.held": held, "b.done": done },
         rows: { "b.before": before, "b.k": swept, "b.prek": swept },
         metadata: { s: { id: S, kind: "task", task: S, service: PEER, delivery: "uncertain" } },
-        facts: { "downgrade.allowed": false },
       })
       expectPass("K-FI-R1H2", crash)
+      expect([downgradeAllowed(held), downgradeAllowed(done), downgradeAllowed(undefined)]).toEqual([
+        false,
+        true,
+        false,
+      ])
       expectFail("K-FI-R1H2", withRows(crash, { "b.prek": created }), "no session created for the start")
-      expectFail("K-FI-R1H2", withFacts(crash, { "downgrade.allowed": true }), "the downgrade check refused")
+      // The vacuous form: no reading at all is not a refusal by the predicate.
+      expectFail("K-FI-R1H2", swap(crash, { status: { "b.done": done } }), 'status "b.proof.held"')
+      expectFail("K-FI-R1H2", withStatus(crash, { "b.proof.held": done }), "the downgrade check refused")
+      expectFail("K-FI-R1H2", withStatus(crash, { "b.done": held }), "allows it")
       const hazard = withRows(crash, { "b.prek": created })
       expectPass("K-FI-R1H2 hazard", hazard)
       expectFail("K-FI-R1H2 hazard", crash, "created the start's session")
@@ -830,6 +850,106 @@ routes.live("K-FI-NH10 exposed: may-have-reached, never not-delivered; a never-e
 )
 
 routes.live(
+  "K-FI-NH4 (p) through the revert's undo site: no fresh sample leaves the message absent and the end withdraws it; a fresh one re-admits it, and the case fails",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* parts("classified", { validity: validityDouble(() => valid).read })
+      const holder = yield* session
+      const key = InterlinkPeerScope.scopeKey(PEER, CONTEXT)
+      const done = [words.links({ type: "retired", at: NOW }), words.completion(NOW, true, ZERO)].join("\n")
+      const reverted = (name: string, stale: boolean) =>
+        Effect.gen(function* () {
+          yield* reset(made)
+          yield* scope(made.base)
+          yield* sampled(made.base)
+          const m = id(name)
+          yield* peerRow(made.base, { id: m, kind: "message", recipient: holder })
+          yield* receipt(made.base, { id: m, kind: "message", decision: "accepted" })
+          // Native's real admission under K's guard: one inbox entry, unread.
+          expect((yield* made.rowPart.admitUnder(holder, m as never))?.admitted).toBe("admitted")
+          expect(yield* inboxEntry(m)).toBeDefined()
+          // The revert commit's own delete of the inbox inputs enqueued since its boundary (`projector.ts:951-960`).
+          yield* made.base.db
+            .delete(SessionInboxTable)
+            .where(eq(SessionInboxTable.id, m as never))
+            .run()
+            .pipe(Effect.orDie)
+          // The sample B last took, aged past `sampleAgeMs` by the plan's elapse, or still fresh.
+          if (stale)
+            made.base.peer.samples.set(key, {
+              epoch: 1,
+              at: (yield* InterlinkPeerScope.monotonic) - (peerDefaults.sampleAgeMs + 1_000),
+            })
+          // The revert subscriber's real reconcile: the undo site asks K's guard (`il/lifecycle.ts:201-215`).
+          const readmitted = yield* made.life.reconcile(holder)
+          const before = yield* rowsNow(made)
+          yield* endNow(made)
+          const after = yield* rowsNow(made)
+          return {
+            readmitted,
+            present: (yield* inboxEntry(m)) !== undefined,
+            observation: observe({
+              status: { "b.done": done },
+              rows: { "b.before": before, "b.k": after, "b.prek": after },
+              metadata: { m: { id: m, kind: "message", service: PEER, delivery: "accepted" } },
+            }),
+          }
+        })
+      const waited = yield* reverted("P1", true)
+      expect([waited.readmitted, waited.present]).toEqual([[], false])
+      expect(made.base.peer.rereads.has(key)).toBe(true)
+      expectPass("K-FI-NH4 (p)", waited.observation)
+      const fresh = yield* reverted("P2", false)
+      expect([fresh.readmitted.length, fresh.present]).toEqual([1, true])
+      expectFail("K-FI-NH4 (p)", fresh.observation, "the revert left the admitted message absent")
+    }),
+)
+
+routes.live(
+  "plans: no native act a running turn refuses; NH4 (p) stages before the message and commits after the sample ages",
+  () =>
+    Effect.gen(function* () {
+      for (const plan of Object.values(plans)) {
+        // A session is held from a prompt that a held reply answers until its unhold, its user Stop or its home's stop.
+        const holds = new Map<string, string>()
+        const held = new Map<string, string>()
+        for (const step of plan.steps) {
+          if (step.step === "reply" && step.hold) holds.set(`${step.home}\u0000${step.to}`, step.to)
+          if (step.step === "prompt")
+            for (const [hold, to] of holds)
+              if (hold.startsWith(`${step.home}\u0000`) && step.text.includes(to))
+                held.set(`${step.home}\u0000${step.session}`, to)
+          if (step.step === "unhold")
+            for (const [session, to] of held)
+              if (session.startsWith(`${step.home}\u0000`) && to === step.to) held.delete(session)
+          if (step.step === "stop-session") held.delete(`${step.home}\u0000${step.session}`)
+          if (step.step === "stop")
+            for (const session of held.keys()) if (session.startsWith(`${step.home}\u0000`)) held.delete(session)
+          if (step.step === "revert")
+            expect({ plan: plan.case, held: held.has(`${step.home}\u0000${step.session}`) }).toEqual({
+              plan: plan.case,
+              held: false,
+            })
+        }
+      }
+      const steps = plans["K-FI-NH4 (p)"].steps
+      const at = (match: (step: Step) => boolean) => steps.findIndex(match)
+      const stage = at((step) => step.step === "revert" && step.action === "stage")
+      const message = at((step) => step.step === "call" && step.as === "m")
+      const commit = at((step) => step.step === "revert" && step.action === "commit")
+      const sampleAgeMs = plans["K-FI-NH4 (p)"].setup.b?.boot?.settings?.peer?.sampleAgeMs ?? Infinity
+      const aged = at((step) => step.step === "elapse" && step.ms > sampleAgeMs)
+      expect(stage >= 0 && stage < message && message < aged && aged < commit).toBe(true)
+      // A prompt to the session between the stage and the commit would commit the staged revert itself.
+      expect(
+        steps
+          .slice(stage + 1, commit)
+          .some((step) => step.step === "prompt" && step.home === "b" && step.session === "b.r"),
+      ).toBe(false)
+    }),
+)
+
+routes.live(
   "co-owner checks 1 and 2: the reader ends the scope; without it nothing ends; storage waits for the lease",
   () =>
     Effect.gen(function* () {
@@ -839,9 +959,20 @@ routes.live(
       yield* endNow(made)
       const endedRows = yield* rowsNow(made)
       const meta = { s: { id: S, kind: "task", task: S, service: PEER, delivery: "uncertain" } }
-      const reader = observe({ rows: { b: endedRows }, metadata: meta, facts: { "a.service": PEER } })
+      const reader = observe({
+        status: { "b.on": words.links(undefined) },
+        rows: { b: endedRows },
+        metadata: meta,
+        facts: { "a.service": PEER },
+      })
       expectPass("K-H-CHECK-1", reader)
       expectFail("K-H-CHECK-1", withRows(reader, { b: waitingRows }), "ended and swept")
+      // The retired-own-fact shortcut would end it too: B must read active.
+      expectFail(
+        "K-H-CHECK-1",
+        withStatus(reader, { "b.on": words.links({ type: "retired", at: NOW }) }),
+        "fact active",
+      )
       const without = withStatus(withRows(reader, { b: waitingRows }), {
         "b.off": words.links({ type: "links-off", since: NOW, cause: "x" }),
       })

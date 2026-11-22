@@ -2,10 +2,11 @@
 // returns K's rows through K's own declarations (`peer/tables.ts`), so K's columns are declared once and the harness
 // keeps raw SQL for native tables only. Only on a stopped home: a running service is that database's writer.
 import { Database } from "bun:sqlite"
-import { isNotNull, isNull } from "drizzle-orm"
+import { inArray, isNotNull, isNull } from "drizzle-orm"
 import { drizzle } from "drizzle-orm/bun-sqlite"
 import { InterlinkPeerTables } from "@opencode/core/acf/interlink/peer/tables"
 import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
+import { SessionInboxTable, SessionMessageTable } from "@opencode/core/session/sql"
 
 export type Scope = typeof InterlinkPeerTables.ScopeTable.$inferSelect
 export type Receipt = typeof InterlinkPeerTables.ReceiptTable.$inferSelect
@@ -28,6 +29,17 @@ export interface KRows {
   readonly peerRows: readonly PeerRow[]
   /** Native's own rows (no peer party: local tasks, messages, returns and notices), through native's declaration. */
   readonly localRows: readonly LocalRow[]
+  /**
+   * For each peer input (a peer row's task or message, no local sender): whether native holds an entry under its
+   * ID, in the session inbox or the transcript, read through native's declarations (K-FI-NH4 (p)'s absence).
+   */
+  readonly peerInputs: readonly PeerInput[]
+}
+
+export interface PeerInput {
+  readonly id: string
+  readonly inbox: boolean
+  readonly transcript: boolean
 }
 
 /** K's rows from an open connection. Every statement is K's declaration; nothing is written. */
@@ -55,17 +67,38 @@ export function rows(client: Database): KRows {
   const db = drizzle({ client })
   const table = InterlinkPeerTables.PeerInterlinkTable
   const native = InterlinkSql.InterlinkTable
+  const peerRows = present.peerColumns ? db.select().from(table).where(isNotNull(table.peer_service)).all() : []
+  const inputIDs = peerRows
+    .filter((row) => row.sender_session === null && (row.kind === "task" || row.kind === "message"))
+    .map((row) => row.id)
+  const held = (has: boolean, ids: () => readonly { id: string }[]) =>
+    new Set(has && inputIDs.length > 0 ? ids().map((row) => row.id) : [])
+  const inbox = held(tables.has("session_inbox"), () =>
+    db
+      .select({ id: SessionInboxTable.id })
+      .from(SessionInboxTable)
+      .where(inArray(SessionInboxTable.id, inputIDs))
+      .all(),
+  )
+  const transcript = held(tables.has("session_message"), () =>
+    db
+      .select({ id: SessionMessageTable.id })
+      .from(SessionMessageTable)
+      .where(inArray(SessionMessageTable.id, inputIDs))
+      .all(),
+  )
   return {
     present,
     scopes: present.scope ? db.select().from(InterlinkPeerTables.ScopeTable).all() : [],
     receipts: present.receipts ? db.select().from(InterlinkPeerTables.ReceiptTable).all() : [],
     outbox: present.outbox ? db.select().from(InterlinkPeerTables.OutboxTable).all() : [],
-    peerRows: present.peerColumns ? db.select().from(table).where(isNotNull(table.peer_service)).all() : [],
+    peerRows,
     localRows: !tables.has("_acf_interlink")
       ? []
       : present.peerColumns
         ? db.select().from(table).where(isNull(table.peer_service)).all()
         : db.select().from(native).all(),
+    peerInputs: inputIDs.map((id) => ({ id, inbox: inbox.has(id), transcript: transcript.has(id) })),
   }
 }
 

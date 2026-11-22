@@ -35,11 +35,19 @@ export interface Boot {
   readonly listenerOff?: true
   /**
    * The build the home runs: the product under test by default; `pre-K`, the native line before K (acf-main-v2
-   * `7871ef6294`, CP-ocp-113 §15.1); `stale-reader` and `stale-no-reader`, N's 1a-local-only reader build and the same
-   * without the reader (CP-ocp-115 H-CUTOVER, CP-ocp-114 N-H-OFFLINE-PROFILE).
+   * `7871ef6294`, CP-ocp-113 §15.1). Check 1 runs on the product build: its terminal reader is N-02's own
+   * (`network/store.ts` `ended`, since `84fb760ff8`), and no commit has K and N's store without it.
    */
-  readonly build?: "pre-K" | "stale-reader" | "stale-no-reader"
-  /** CP-ocp-115's slow native preparation (S74): each native first prompt on this boot waits this long in a hook. */
+  readonly build?: "pre-K"
+  /**
+   * S74's slow native preparation, by an ordinary project test plugin's `session` `prompt` hook
+   * (`core/session/prompt.ts:43-56`), which waits this long only for an Interlink start's first prompt: the hook's
+   * `metadata.acf.interlink.kind` is `"task"` and `metadata.acf.interlink.task` equals its `messageID`. A start's first
+   * prompt is the one `sessions.prompt` call whose ID is the start row's own ID, with the row's stored metadata
+   * (`il/send.ts:604-612`; `il/rows.ts:291-301`, and K's peer rows alike). Every other prompt, the controller's own
+   * turns included, carries no such marker and passes at once; a task to an existing session is admitted to its inbox
+   * and never meets this hook.
+   */
   readonly slowPromptMs?: number
 }
 
@@ -48,9 +56,10 @@ export type Reply = { readonly text: string } | { readonly tool: "interlink"; re
 
 export type Step =
   /**
-   * Start a stopped home, on its own port again. `as` records `<as>.ready.ms` (launch to the authenticated `/api/info`),
-   * `<as>.stage.ms` (the native boot stage's own duration, from the child) and `<as>.lag.ms` (the longest synchronous
-   * span the harness observed in the child during that boot).
+   * Start a stopped home, on its own port again. `as` records `<as>.ready.ms` (launch to the authenticated `/api/info`;
+   * the application answers only after Interlink's boot returns, which waits for its stage up to `bootStageMs`,
+   * `server/process.ts:131-144`) and `<as>.lag.ms` (the longest synchronous span the harness observed in the child
+   * during that boot).
    */
   | { readonly step: "start"; readonly home: Home; readonly boot?: Boot; readonly as?: string }
   /** Stop a running home, gracefully; `whileHeld` stops it with a reached hold still held (the stop interrupts it). */
@@ -171,11 +180,32 @@ export type Step =
       readonly item?: string
       readonly prompt?: string
     }
-  /** Native's revert of the session to before the recorded item's message (a user's revert). */
-  | { readonly step: "revert"; readonly home: Home; readonly session: string; readonly item: string }
+  /**
+   * Native's revert (a user's undo), on an idle session: native refuses both acts while a turn runs
+   * (`core/session/session.ts:385,414`). `stage` marks the revert to before the session's user message containing
+   * `at`, messages only (`files: false`); while it stays staged native wakes no turn. `commit` confirms it: the
+   * transcript from that message on, and the inbox inputs enqueued since, are deleted (`core/session/projector.ts:938-960`).
+   */
+  | {
+      readonly step: "revert"
+      readonly home: Home
+      readonly session: string
+      readonly action: "stage"
+      readonly at: string
+    }
+  | { readonly step: "revert"; readonly home: Home; readonly session: string; readonly action: "commit" }
   /** A labelled seed (`seeds.ts`) on a stopped home: what no real turn reaches; the rows it wrote are reported. */
   | { readonly step: "seed"; readonly home: Home; readonly seed: "close-reserved-start"; readonly item: string }
-  /** N's fixture for co-owner check 1: the store's later profile, in which `of`'s admission is ended (N's stub). */
+  /**
+   * Co-owner check 1's store state, through N's own code only, with every home stopped: under `of`'s stopped helper
+   * lease, N's `Vault.enrollKey` loads the host's enroll signer; N's `InterlinkNetworkIdentity.signRecord` signs one
+   * `profile-end` terminal record (issuer role `enroll`, scope the host context; data `profileID` the local profile's own
+   * host ID) naming exactly `of`'s home grant, its authority record and its admission, `transitionVersion` `"1"`, and
+   * `newProfileID`, the later profile's host ID (`network/store.ts:1954-1966`, read by `ended` at `:1968-2040`); it
+   * joins the active local profile's `records`, `endRecordIDs` and `issuedHashes`; N's guarded `Vault.publish` under
+   * that lease publishes it. The local profile stays active: 1a's attach gives an active own fact only on the active
+   * local profile (`network/store.ts:1517`), so the later profile is named by the record, never made active.
+   */
   | { readonly step: "n-fixture"; readonly name: "later-profile-end"; readonly of: Home }
   /** The user's Stop of the session's running turn. */
   | { readonly step: "stop-session"; readonly home: Home; readonly session: string }
@@ -1230,23 +1260,29 @@ const exchange = (phase: "free" | "held"): readonly Step[] => [
   { step: "settle", home: "b", session: `b.${phase}.y` },
   { step: "clock", as: `${phase}.end` },
 ]
+/**
+ * Both H2c boots wait for the whole native stage (10 s bound, the same on both), so a stage the held guard stalled
+ * shows in full in `ready.ms` rather than being cut at the default 2 s, where it could hide in noise.
+ */
+export const H2C_STAGE_MS = 10_000
+const h2cBoot = { settings: { bootStageMs: H2C_STAGE_MS } } as const
 const h2c: Plan = {
   case: "K-FI-H2c",
   setup: { a: linked, b: linked },
   steps: [
     { step: "stop", home: "b" },
-    { step: "start", home: "b", as: "free" },
+    { step: "start", home: "b", boot: h2cBoot, as: "free" },
     ...exchange("free"),
     { step: "stop", home: "b" },
     { step: "store-hold", as: "guard" },
-    { step: "start", home: "b", as: "held" },
+    { step: "start", home: "b", boot: h2cBoot, as: "held" },
     ...exchange("held"),
     { step: "store-release", as: "guard" },
     { step: "stop", home: "b" },
     { step: "read", home: "b", as: "b" },
   ],
   notes:
-    "The co-owner's C20 (c) condition: the same native exchange (task, return, message between two local sessions) on the peer home with the guard free and then held throughout boot; same normalized rows, no deferred or busy text; the boot stage within bootStageMs, no synchronous span of 1 s, the held exchange within the free one's range. Both durations are reported. With the guard held across the attach N's fact may latch unavailable (store-busy): native work is judged either way.",
+    "The co-owner's C20 (c) condition: the same native exchange (task, return, message between two local sessions) on the peer home with the guard free and then held throughout boot; same normalized rows, no deferred or busy text; the boot stage within bootStageMs, no synchronous span of 1 s, the held exchange within the free one's range. The stage is judged by what the controller already observes: the held boot's `ready.ms` exceeds the free one's by at most N's own bounded registry wait (2 s, `network/bootstrap.ts:158-173`, spent only with the guard held) plus the default bootStageMs; both boots wait for the whole stage up to 10 s, so a stalled stage would show in full. Both durations are reported. With the guard held across the attach N's fact latches unavailable (store-busy): native work is judged either way.",
 }
 
 /** H2d: no end hint produced, by construction; A's open-relationship check ends the scope from the store. */
@@ -1345,13 +1381,13 @@ const r1h2: Plan = {
   setup: { a: linked, b: linked },
   steps: [
     ...crashed,
-    {
-      step: "fact",
-      name: "downgrade.allowed",
-      what: "whether CP-ocp-113 §16 step 3's downgrade check lets the pre-K build start on B now, from B's own completion line (none while B is stopped): false",
-    },
-    { step: "start", home: "b" },
+    // K §16 step 3's predicate read while the retired boot's sweep is held after its fence: not done.
+    { step: "start", home: "b", boot: { cuts: [{ cut: "k.end.after-fence", action: "hold", fire: "once" }] } },
+    { step: "reached", home: "b", cut: "k.end.after-fence" },
     { step: "session", home: "b", as: "b.view" },
+    { step: "call", home: "b", session: "b.view", tool: "session_status", args: { mode: "peers" }, as: "b.proof.held" },
+    { step: "release", home: "b", cut: "k.end.after-fence" },
+    // The same predicate after the sweep, read as the last act before the stop (K §16 step 3): done.
     peers("b", "b.view", { completion: "done" }, "b.done"),
     { step: "stop", home: "b" },
     { step: "read", home: "b", as: "b.k" },
@@ -1399,17 +1435,27 @@ const r1h2Done: Plan = {
   notes: "No crash: B's completion reads done at once, with A stopped; no acknowledgment from A is awaited.",
 }
 
+// B's sample of the scope ages out within seconds, so the revert's undo site finds none fresh and waits.
+const NH4P_SAMPLE_MS = 3_000
 const nh4p: Plan = {
   case: "K-FI-NH4 (p)",
-  setup: { a: linked, b: linked },
+  setup: { a: linked, b: { state: "linked", boot: { settings: { peer: { sampleAgeMs: NH4P_SAMPLE_MS } } } } },
   steps: [
     { step: "session", home: "a", as: "a.caller" },
     { step: "session", home: "b", as: "b.r" },
-    { step: "reply", home: "b", to: "Fixture NH4 busy", with: { text: "Fixture NH4 busy done" }, hold: true },
-    { step: "prompt", home: "b", session: "b.r", text: "Fixture NH4 busy" },
+    { step: "reply", home: "b", to: "Fixture NH4 first", with: { text: "Fixture NH4 first done" } },
+    { step: "prompt", home: "b", session: "b.r", text: "Fixture NH4 first" },
+    { step: "settle", home: "b", session: "b.r" },
+    // Staged on the idle session: native wakes no turn while it stays staged, so the message is admitted unread.
+    { step: "revert", home: "b", session: "b.r", action: "stage", at: "Fixture NH4 first" },
     send("a", "a.caller", message("b", "b.r", "Fixture NH4 message"), "m"),
-    { step: "revert", home: "b", session: "b.r", item: "m" },
-    { step: "unhold", home: "b", to: "Fixture NH4 busy" },
+    {
+      step: "elapse",
+      ms: NH4P_SAMPLE_MS + 2_000,
+      why: "B's last sample of the scope ages past sampleAgeMs: no peer activity, no open relationship at B",
+    },
+    // The commit deletes the message's inbox entry; the undo site's guard waits, so it stays admitted and absent.
+    { step: "revert", home: "b", session: "b.r", action: "commit" },
     { step: "settle", home: "b", session: "b.r" },
     { step: "stop", home: "b" },
     { step: "read", home: "b", as: "b.before" },
@@ -1429,7 +1475,7 @@ const nh4p: Plan = {
     { step: "read", home: "b", as: "b.prek" },
   ],
   notes:
-    "The message is admitted while B's turn runs, then the user's revert removes it before it is read; the retirement follows. (x) stays at unit level, a named 1a limit (no cut before the revert subscriber's repair).",
+    "Native refuses a revert while a turn runs, so the user stages it on the idle session first: no turn runs while it is staged, and the message is admitted unread (`il/rows.ts:254-261`). The commit deletes its inbox entry; the revert subscriber's undo site asks K's guard (`il/lifecycle.ts:201-215`), which waits without a fresh sample, so the message stays admitted and absent until the end withdraws it. With a fresh sample the guard admits and native re-admits it: no absence, and `b.before` fails. The retirement follows. (x) stays at unit level, a named 1a limit (no cut before the revert subscriber's repair).",
 }
 
 const ctl6: Plan = {
@@ -1501,7 +1547,7 @@ const nh10Exposed: Plan = {
 }
 
 /** Co-owner check 1 (CP-ocp-115 H-CUTOVER): N's old-profile reader must let K end the scope positively. */
-const check1 = (build: "stale-reader" | "stale-no-reader", name: CaseName): Plan => ({
+const check1 = (reader: "reads" | "busy", name: CaseName): Plan => ({
   case: name,
   setup: { a: linked, b: linked },
   steps: [
@@ -1509,18 +1555,28 @@ const check1 = (build: "stale-reader" | "stale-no-reader", name: CaseName): Plan
     ...pendingStart("a", "a.caller", "b", "Fixture check start", "s"),
     { step: "stop", home: "a" },
     { step: "n-fixture", name: "later-profile-end", of: "a" },
-    { step: "start", home: "b", boot: { build } },
-    { step: "session", home: "b", as: "b.view" },
-    ...(build === "stale-reader"
-      ? [swept("b", "b.view")]
+    ...(reader === "reads"
+      ? [
+          { step: "start", home: "b" } as Step,
+          { step: "session", home: "b", as: "b.view" } as Step,
+          own("b", "b.view", { links: "on" }, "b.on"),
+          swept("b", "b.view"),
+        ]
       : [
+          // N's bootstrap meets the held guard, retries its bounded 2 s and fixes the fact `unavailable`
+          // (store-busy) for the boot: the reader never runs, and K makes no N call.
+          { step: "store-hold", as: "guard" } as Step,
+          { step: "start", home: "b" } as Step,
+          { step: "session", home: "b", as: "b.view" } as Step,
           own("b", "b.view", { links: "links-off" }, "b.off"),
+          { step: "store-release", as: "guard" } as Step,
           { step: "elapse", ms: 10_000, why: "nothing may end the scope without the reader" } as Step,
         ]),
     { step: "stop", home: "b" },
     { step: "read", home: "b", as: "b" },
   ],
-  notes: "N and CP-ocp-115 own the stale builds and the later-profile stub (CP-ocp-115 row H-CUTOVER).",
+  notes:
+    "Both on the product build, whose terminal reader is N-02's own (`network/store.ts` `ended`): no commit has K and N's store without it, so the control keeps the reader from running instead, with the guard held across B's attach (N's fact `unavailable`, store-busy; K then makes no N call, K 2.8.2a). The positive keeps B's own fact active (links on), so the end cannot come from the retired-own-fact shortcut: B's reread of A's scope reads the `profile-end` and ends it (K 2.8.2, the worker's reread).",
 })
 
 /** Co-owner check 2 (with H-LEASE): K's storage waits for N's home lease, then links. */
@@ -1589,7 +1645,7 @@ export const plans: Readonly<Record<CaseName, Plan>> = {
   "K-FI-NH4 (p)": nh4p,
   "K-CTL-6": ctl6,
   "K-FI-NH10 exposed": nh10Exposed,
-  "K-H-CHECK-1": check1("stale-reader", "K-H-CHECK-1"),
-  "K-H-CHECK-1 control": check1("stale-no-reader", "K-H-CHECK-1 control"),
+  "K-H-CHECK-1": check1("reads", "K-H-CHECK-1"),
+  "K-H-CHECK-1 control": check1("busy", "K-H-CHECK-1 control"),
   "K-H-CHECK-2": check2,
 }
