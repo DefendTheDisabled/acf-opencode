@@ -450,6 +450,7 @@ async function stopped(home: Home) {
     (response) => `listening (${response.status})`,
     (error: { readonly code?: string }) => error.code,
   )
+  if (outcome === undefined) throw new Error("Loopback stop probe supplied no error code")
   expect(["ConnectionRefused", "ECONNREFUSED"]).toContain(outcome)
 }
 
