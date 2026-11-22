@@ -2,12 +2,14 @@
  * No-owner compaction differential: CP-ocp-097 §17.8 "No owner, byte-equal".
  *
  * With no context-management plugin registered, every compaction path is upstream's, byte for byte: the provider
- * request bytes and the stored rows (including the compaction row) match the pre-Part-2 build. The same holds with an
- * unrelated plugin that failed, is still pending, or was dropped by the config scan.
+ * request bytes and the stored rows (including the compaction row) match the pre-Part-2 build, apart from the one
+ * upstream change below. The same holds with an unrelated plugin that failed, is still pending, or was dropped by the
+ * config scan.
  *
  * `no-owner-compaction.golden.json` holds what the pre-Part-2 build (123998375034ba8928beb949c6f590627cc27776)
- * produced for each scenario below. This file uses only APIs that build already has, so it runs unchanged there and
- * on the Part 2 candidate, and each build is held to the same bytes.
+ * produced for each scenario below, with that change applied. The file as first added (be96b97bd3) used only APIs
+ * that build already has, so it ran unchanged there and on the Part 2 candidate, and each build was held to the same
+ * bytes.
  *
  * Compared, per scenario: every request to the model hosts (method, url, every header but the per-request trace
  * headers, and the exact body text), and every row of every non-empty table except `migration` and `project`, with
@@ -19,8 +21,14 @@
  * ids are random. The `plugins/` entries run the production plugin graph, so their request bytes include the builtin
  * plugins' system-prompt text and move if that text is edited on purpose.
  *
- * Regenerating the golden is for the pre-change build only: replace the file with `{}`, run this file, and copy the
- * block printed between `NO-OWNER GOLDEN BEGIN` and `NO-OWNER GOLDEN END`.
+ * Regenerating the golden is for the pre-change build only, with the port below applied to it: replace the file with
+ * `{}`, run be96b97bd3's version of this file there (later additions, such as Q-AT's in 5495dbe4a0, may not run on
+ * that build), and copy the block printed between `NO-OWNER GOLDEN BEGIN` and `NO-OWNER GOLDEN END`.
+ *
+ * The one upstream change: with the port of upstream de291ab7b1 (#64544), the five OpenAI Responses requests
+ * (`native-trigger-*`, `native-endpoint-manual`) carry the system prompt as a leading developer input item instead of
+ * `instructions`, and their content-length follows. Those ten values were updated to exactly that; every other byte
+ * is the pre-Part-2 build's.
  */
 import { afterAll, expect, test } from "bun:test"
 import { LanguageModel } from "@opencode/ai/effect"
