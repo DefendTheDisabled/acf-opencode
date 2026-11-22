@@ -922,9 +922,15 @@ describe("CP-ocp-103 T-17: a Location with Interlink off sends the request a bui
 // `session-refusal-builtins.t17-base.json`. The capture ran this file there with only this block selected
 // (`-t "K-T-T17"`) and ACF_CAPTURE_T17_REQUESTS=<absolute file>. The machine's temporary root is masked (it names
 // the user's folder and differs between machines); the bytes are the capturing platform's (a tool's description
-// names its shell), so the comparison runs there and is skipped elsewhere until that platform's bytes are
-// captured. The assembled stage still re-checks it on the real composition (CP-ocp-113 15.1).
+// names the platform, and the plan folder's separators are its own), so each platform compares with its own base:
+// Windows' file above, and Linux's `session-refusal-builtins.t17-base.linux.json`, captured the same way on Linux.
+// A platform with no base skips. The assembled stage still re-checks it on the real composition (CP-ocp-113 15.1).
 const t17Capture = process.env.ACF_CAPTURE_T17_REQUESTS
+const t17Files: Record<string, string> = {
+  win32: "session-refusal-builtins.t17-base.json",
+  linux: "session-refusal-builtins.t17-base.linux.json",
+}
+const t17File: string | undefined = t17Files[process.platform]
 const t17Root = realpathSync(os.tmpdir())
 const t17Mask = (bytes: string) =>
   [JSON.stringify(t17Root).slice(1, -1), t17Root, t17Root.replaceAll("\\", "/")].reduce(
@@ -942,10 +948,10 @@ const decodeT17 = Schema.decodeUnknownSync(
   ),
 )
 const t17Base =
-  t17Capture === undefined
-    ? decodeT17(readFileSync(path.join(import.meta.dir, "session-refusal-builtins.t17-base.json"), "utf8"))
+  t17Capture === undefined && t17File !== undefined
+    ? decodeT17(readFileSync(path.join(import.meta.dir, t17File), "utf8"))
     : undefined
-describe.skipIf(t17Base !== undefined && t17Base.platform !== process.platform)(
+describe.skipIf(t17Capture === undefined && t17Base === undefined)(
   "CP-ocp-113 K-T-T17: a never-joined and an off Location send the base's request bytes",
   () => {
     it.effect("K-T-T17 (a), (b): byte-equal to the base's; the linked paragraph in one request is a difference", () =>
@@ -958,6 +964,7 @@ describe.skipIf(t17Base !== undefined && t17Base.platform !== process.platform)(
           return
         }
         const base = t17Base!
+        expect(base.platform).toBe(process.platform)
         expect(on).toEqual([...base.on])
         expect(off).toEqual([...base.off])
         // The comparison covers the interlink tool's own description, and sees the linked paragraph added to it.

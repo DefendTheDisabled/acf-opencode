@@ -453,7 +453,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
               return [] as Claimed[]
             }
             yield* InterlinkPeerScope.sampled(peer, key, scope.epoch)
-            const binding: Binding = { origin: scope.admission, destination: scope.own_admission }
+            // N's attempt orientation is fixed, whoever dialed: `origin` is this home's own admission, `destination` the
+            // peer's (N `Attempt`); B checks the same pair from its side (`receive.ts`, the attempt's binding).
+            const binding: Binding = { origin: scope.own_admission, destination: scope.admission }
             const at = yield* now
             const rows = yield* db
               .select()

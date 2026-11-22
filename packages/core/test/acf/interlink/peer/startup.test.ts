@@ -297,6 +297,7 @@ const resumed = (
   fact: NetworkInput["fact"],
   driven: ReturnType<typeof gate>,
   cut?: (name: string) => Effect.Effect<void>,
+  before?: (made: Effect.Success<ReturnType<typeof parts>>) => Effect.Effect<void>,
 ) =>
   Effect.gen(function* () {
     const made = yield* parts("stored", {
@@ -305,6 +306,7 @@ const resumed = (
       surface: driven.surface,
       ...(cut === undefined ? {} : { cut }),
     })
+    if (before !== undefined) yield* before(made)
     yield* made.boot.classify
     yield* made.boot.resume
     return made
@@ -342,14 +344,67 @@ routes.live(
           })
         return { ...driven, calls, surface: { ...driven.surface, openDispatch } }
       }
-      const held = counting()
-      const seen: (readonly [number, number])[] = []
-      const made = yield* resumed(active, held, (name) =>
-        name === "k.resume.before-gate"
-          ? Effect.sync(() => void seen.push([held.log.registered, held.calls.asked]))
-          : Effect.void,
+      // A valid scope, then a reconciliation candidate in it (a task accepted there, open in this view): the resume
+      // rounds mark the scope due, so `reconcile_due` read at the cut shows whether the cut comes after them. The
+      // resumes below share this test's database: the control runs first, on the scope alone.
+      const Out = InterlinkPeerTables.OutboxTable
+      let db: Effect.Success<ReturnType<typeof parts>>["base"]["db"] | undefined
+      const due = () =>
+        db!
+          .select({ due: InterlinkPeerTables.ScopeTable.reconcile_due })
+          .from(InterlinkPeerTables.ScopeTable)
+          .get()
+          .pipe(
+            Effect.orDie,
+            Effect.map((row) => row?.due ?? null),
+          )
+      const plain = counting()
+      const unmarked: boolean[] = []
+      yield* resumed(
+        active,
+        plain,
+        (name) =>
+          name === "k.resume.before-gate"
+            ? due().pipe(Effect.map((at) => void unmarked.push(at !== null)))
+            : Effect.void,
+        (bare) =>
+          Effect.gen(function* () {
+            db = bare.base.db
+            yield* scope(bare.base)
+          }),
       )
-      expect(seen).toEqual([[1, 0]])
+      expect(unmarked).toEqual([false])
+      const held = counting()
+      const seen: (readonly [number, number, boolean])[] = []
+      const made = yield* resumed(
+        active,
+        held,
+        (name) =>
+          name === "k.resume.before-gate"
+            ? due().pipe(Effect.map((at) => void seen.push([held.log.registered, held.calls.asked, at !== null])))
+            : Effect.void,
+        (next) =>
+          next.base.db
+            .insert(Out)
+            .values({
+              id: "msg_000000000000FixtureRec01" as never,
+              schema_version: 1,
+              kind: "task",
+              context: CONTEXT,
+              epoch: 1,
+              peer_service: PEER,
+              local_session: "ses_fixture_reconcile_caller" as never,
+              delivery: "accepted",
+              admission: "accepted",
+              task_state: "open",
+              attempts: 1,
+              expires_at: Number.MAX_SAFE_INTEGER,
+              time_created: 1,
+            })
+            .run()
+            .pipe(Effect.orDie, Effect.asVoid),
+      )
+      expect(seen).toEqual([[1, 0, true]])
       expect([made.base.peer.readiness, held.calls.asked]).toEqual(["linked", 1])
       // A failing cut there: N's gate is never asked, so nothing opens.
       const failing = counting()
