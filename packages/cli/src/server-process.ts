@@ -123,6 +123,8 @@ const processEffect = Effect.fnUntraced(function* (options: Options, test?: Inte
         process.exitCode = 75
         return
       }
+      // An ordinary startup failure, not exit 75: the lease was not verified held at the deadline.
+      if (peer?.type === "unverified") return yield* Effect.fail(new Error(peer.message))
       const launch = start(
         {
           app: {

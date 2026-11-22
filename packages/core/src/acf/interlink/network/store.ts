@@ -3,6 +3,7 @@ export * as InterlinkNetworkStore from "./store.js"
 
 import { Effect, Exit, Schema } from "effect"
 import { createHash, createPrivateKey, KeyObject, randomBytes, X509Certificate } from "node:crypto"
+import { lstatSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 import { InterlinkNetworkCodec } from "./codec.js"
 import { InterlinkNetworkFormat } from "./format.js"
@@ -852,10 +853,26 @@ export class Vault {
       .digest("hex")
     return { home, base: join(this.path, "leases", name) }
   }
-  /** Whether a file's real parent folder lies inside this home's folder (CP-ocp-114 2.2 step 2's path sanity). */
+  /**
+   * Whether the start's database path lies in this home (CP-ocp-114 2.2 step 2's path sanity): the leaf positively
+   * absent, or one regular file under one name, never an alias or a linked object; and its parent folder inside the
+   * home's, both qualified by the folded-path round trip. Anything unreadable is refused. No DB-file identity binding.
+   */
   holds(homeRoot: string, file: string): boolean {
     if (!isAbsolute(file)) return false
-    return !outside(this.backend.canonical(dirname(file)).canonicalPath, this.backend.canonical(homeRoot).canonicalPath)
+    try {
+      const leaf = lstatSync(file)
+      if (!leaf.isFile() || leaf.nlink !== 1) return false
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== "ENOENT") return false
+    }
+    try {
+      const parent = resolvedObject(this.backend, dirname(file))
+      const home = resolvedObject(this.backend, homeRoot)
+      return parent !== undefined && home !== undefined && !outside(parent.canonicalPath, home.canonicalPath)
+    } catch {
+      return false
+    }
   }
   /**
    * The holder diagnostic a lease's owner wrote, for a refused start's message: never ownership or stop authority.
@@ -864,16 +881,16 @@ export class Vault {
   holder(homeRoot: string): LeaseHolder | undefined {
     const text = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 1024
     try {
+      const target = this.leaseName(homeRoot)
       const value: unknown = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(
-          this.backend.read(`${this.leaseName(homeRoot).base}.json`, 4096),
-        ),
+        new TextDecoder("utf-8", { fatal: true }).decode(this.backend.read(`${target.base}.json`, 4096)),
       )
       if (typeof value !== "object" || value === null) return undefined
-      const { kind, pid, birth, executable } = value as Record<string, unknown>
+      const { kind, pid, birth, executable, home } = value as Record<string, unknown>
       if ((kind !== "helper" && kind !== "service") || !Number.isSafeInteger(pid) || (pid as number) <= 0)
         return undefined
-      if (!text(birth) || !text(executable)) return undefined
+      // A sidecar written for another home's lease names no holder of this one.
+      if (!text(birth) || !text(executable) || home !== target.home.canonicalPath) return undefined
       return { kind, pid: pid as number, birth: birth as string, executable: executable as string }
     } catch {
       return undefined

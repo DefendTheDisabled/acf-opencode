@@ -1,13 +1,15 @@
 // ACF: CP-ocp-114 §2.2 steps 5-7, C-1 (N-T-BOOT-FACT-ORDER, lead decision A14). A real managed `ServerProcess.start`
 // with N's handle in its lifecycle: N's fact is fixed after registration and before any construction. Test-only
-// call-through probes record each entry into K's `configured` and the routes' construction, and what K was given; they
-// replace no behavior. While the bootstrap is paused past a shortened guard wait, the service answers starting and
+// call-through probes record each entry into K's `configured` and the routes' construction, what K was given, and the
+// graph's own Location map, whose first Location's tool registry gives the catalog; they replace no behavior. While the bootstrap is paused past a shortened guard wait, the service answers starting and
 // nothing is constructed; released, construction begins on the proved fact (active, which then attempts to open, or a
 // caught pre-proof fault's unavailable), never on a placeholder. Synthetic IDs only.
 import { describe, expect, mock, test } from "bun:test"
-import { Effect as E, Layer } from "effect"
+import { type Context, Effect as E, Layer } from "effect"
 import * as serviceModule from "@opencode/core/acf/interlink/service"
-import * as routesModule from "../src/routes"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
+// Imported before the routes, so the routes' handler set is built from the call-through below.
+import * as handlerModule from "../src/handlers/interlink"
 
 type Seen =
   | { readonly entry: "configured"; readonly input?: serviceModule.AcfInterlink.Input }
@@ -15,6 +17,16 @@ type Seen =
   /** K's service actually built by the Layer, with the schema decision every Location's tools then read. */
   | { readonly entry: "constructed"; readonly remoteSchema: boolean }
 const seen: Seen[] = []
+/** The managed graph's own Location map, read by a handler as it is constructed; nothing else is changed. */
+const constructedLocations: Context.Service.Shape<typeof LocationServiceMap.Service>[] = []
+mock.module("../src/handlers/interlink", () => ({
+  ...handlerModule,
+  InterlinkHandler: Layer.merge(
+    handlerModule.InterlinkHandler,
+    Layer.effectDiscard(E.map(LocationServiceMap.Service, (locations) => void constructedLocations.push(locations))),
+  ),
+}))
+const routesModule = await import("../src/routes")
 const realInterlink = { ...serviceModule.AcfInterlink }
 const realRoutes = { ...routesModule }
 mock.module("@opencode/core/acf/interlink/service", () => ({
@@ -44,7 +56,7 @@ mock.module("../src/routes", () => ({
   },
 }))
 
-const { mkdir, mkdtemp, rm } = await import("node:fs/promises")
+const { mkdir, mkdtemp, rm, writeFile } = await import("node:fs/promises")
 const os = await import("node:os")
 const path = await import("node:path")
 const { Deferred, Effect, Exit, Fiber, Scope } = await import("effect")
@@ -53,6 +65,11 @@ const { InterlinkNetworkBootstrap: Bootstrap } = await import("@opencode/core/ac
 const { actualValidity } = await import("../../core/test/acf/interlink/network/identity.fixtures")
 const { holder, storeFixture } = await import("../../core/test/acf/interlink/network/store.fixtures")
 const { ServerProcess } = await import("../src/process")
+const { AcfInterlinkPlugin } = await import("@opencode/core/acf/interlink/plugin")
+const { Location } = await import("@opencode/core/location")
+const { Plugin } = await import("@opencode/core/plugin")
+const { AbsolutePath } = await import("@opencode/core/schema")
+const { Tool } = await import("@opencode/core/tool")
 type NTestControls = import("@opencode/core/acf/interlink/network/test").NTestControls
 type Lifecycle = import("../src/process").Lifecycle
 
@@ -71,6 +88,8 @@ async function until(condition: () => boolean, ms = 30_000) {
 async function managed(lifecycle: Omit<Lifecycle, "onListen">) {
   const root = await mkdtemp(path.join(os.tmpdir(), "n07-boot-"))
   await mkdir(path.join(root, "global"), { recursive: true })
+  // The Location's own switch (CP-ocp-103 2.1): its sessions get the Interlink tools the managed service offers.
+  await writeFile(path.join(root, "opencode.json"), JSON.stringify({ interlink: { enabled: true } }))
   const listened = await run(Deferred.make<string>())
   const scope = await run(Scope.make())
   const fiber = Effect.runFork(
@@ -125,6 +144,23 @@ async function enrolled(controls: NTestControls) {
   }
 }
 
+/**
+ * The selected Location's first tool catalog, from the managed graph's own Location map and tool registry: the input
+ * schema the Interlink tool was registered with. Undefined when no Location map has been constructed.
+ */
+async function firstInput(directory: string) {
+  const locations = constructedLocations.at(-1)
+  if (locations === undefined) return undefined
+  const ref = LocationServiceMap.canonical(Location.Ref.make({ directory: AbsolutePath.make(directory) }))
+  return await run(
+    Effect.gen(function* () {
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation)
+      const registry = yield* Tool.Service
+      return (yield* registry.list()).find((entry) => entry.id === "interlink")?.input
+    }).pipe(Effect.provide(locations.get(ref)), Effect.scoped),
+  )
+}
+
 const configured = () => seen.flatMap((item) => (item.entry === "configured" ? [item.input] : []))
 const constructed = () => seen.flatMap((item) => (item.entry === "constructed" ? [item.remoteSchema] : []))
 
@@ -153,6 +189,7 @@ async function pause(fail = false) {
 describe("C-1: N's fact is fixed after registration and before any construction", () => {
   test("paused past the guard wait: starting, nothing constructed; released: active is constructed and opens", async () => {
     seen.length = 0
+    constructedLocations.length = 0
     const paused = await pause()
     const binds: number[] = []
     const kernelCuts: string[] = []
@@ -176,11 +213,15 @@ describe("C-1: N's fact is fixed after registration and before any construction"
       expect(early.status).toBe(503)
       expect(((await early.json()) as { code?: string }).code).toBe("service_starting")
       expect(seen).toEqual([])
+      // No Location map, so no Location and no tool catalog, exists yet.
+      expect(await firstInput(server.root)).toBeUndefined()
       await paused.release()
       await run(Fiber.join(server.fiber))
       // Exactly one construction, on the proved fact; the schema every Location's tools read is the present one.
       expect(seen.map((item) => item.entry)).toEqual(["configured", "routes", "constructed"])
       expect(constructed()).toEqual([true])
+      // The selected Location's first tool catalog has the remote input.
+      expect(await firstInput(server.root)).toBe(AcfInterlinkPlugin.RemoteInput)
       const input = configured()[0]!
       expect(input.network?.fact).toMatchObject({ type: "active", own: { serviceID: home.f.a.serviceID } })
       // K's carrier part, passed once, reaches K's own cuts.
@@ -197,17 +238,20 @@ describe("C-1: N's fact is fixed after registration and before any construction"
 
   test("a caught fault before proof is constructed as unavailable, never a placeholder; no open is offered", async () => {
     seen.length = 0
+    constructedLocations.length = 0
     const paused = await pause(true)
     const home = await enrolled({ cut: paused.cut })
     const server = await managed({ peer: home.peer })
     try {
       await paused.held()
       expect(seen).toEqual([])
+      expect(await firstInput(server.root)).toBeUndefined()
       expect((await server.location()).status).toBe(503)
       await paused.release()
       await run(Fiber.join(server.fiber))
       expect(seen.map((item) => item.entry)).toEqual(["configured", "routes", "constructed"])
       expect(constructed()).toEqual([true])
+      expect(await firstInput(server.root)).toBe(AcfInterlinkPlugin.RemoteInput)
       const input = configured()[0]!
       expect(input.network?.fact).toMatchObject({ type: "unavailable", failure: { cause: "vault" } })
       expect(Object.keys(input.network!)).toEqual(["fact"])
@@ -221,12 +265,14 @@ describe("C-1: N's fact is fixed after registration and before any construction"
 
   test("a managed start with no N handle passes K no N input or carrier: the never-enrolled schema unchanged", async () => {
     seen.length = 0
+    constructedLocations.length = 0
     const server = await managed({})
     try {
       await run(Fiber.join(server.fiber))
       expect(seen.map((item) => item.entry)).toEqual(["configured", "routes", "constructed"])
       expect(configured()[0]).toEqual({ enabled: true, network: undefined, test: undefined })
       expect(constructed()).toEqual([false])
+      expect(await firstInput(server.root)).toBe(AcfInterlinkPlugin.Input)
     } finally {
       await server.close()
     }

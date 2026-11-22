@@ -17,8 +17,10 @@ export type Started =
   | { readonly type: "off"; readonly peer: Bootstrap.NetworkBootstrap }
   /** A usable incumbent answered: the existing clean result. */
   | { readonly type: "incumbent" }
-  /** The window ended after contention with no lease taken and no usable registration: exit 75. */
+  /** The window ended with the lease last observed held and no usable registration: exit 75. */
   | { readonly type: "busy"; readonly message: string }
+  /** The window ended after a Busy with the lease's later observations faults: an ordinary failure, no native start. */
+  | { readonly type: "unverified"; readonly message: string }
 
 export interface Options<R = never> {
   /** The start's one database path, captured after the saved environment: it must lie inside this home. */
@@ -52,8 +54,12 @@ export const enrolled = <R>(
     )
     if (!("vault" in prepared)) return { type: "off", peer: fixed(prepared) } as const
     let deadline: number | undefined
+    // The most recent acquisition's outcome: a definitive Busy, or a fault's observed detail after one.
+    let last: { type: "busy" } | { type: "fault"; detail: string } = { type: "busy" }
     const left = () => deadline! - performance.now()
     const expired = () => {
+      if (last.type === "fault")
+        return { type: "unverified", message: text.unverified(paths.home, last.detail) } as const
       const seen = Bootstrap.holder(prepared)
       const detail =
         seen === undefined
@@ -82,9 +88,14 @@ export const enrolled = <R>(
         yield* options.controls?.cut?.("n.lease.acquired") ?? Effect.void
         return { type: "leased", peer: Bootstrap.handle(prepared, taken) } as const
       }
-      // A fault before any contention is links off with native on. After a definitive Busy it proves nothing about
-      // the holder: the fence against a native start across that lease stays until the lease or an incumbent settles it.
-      if (taken.type === "fault" && deadline === undefined) return { type: "off", peer: fixed(taken.fixed) } as const
+      // A fault before any contention is links off with native on; the unused vault closes now, not at shutdown. After
+      // a definitive Busy a fault proves nothing about the holder: the fence against a native start across that lease
+      // stays until the lease or an incumbent settles it, and an expiry then reports what it last observed.
+      if (taken.type === "fault" && deadline === undefined) {
+        Bootstrap.abandon(prepared)
+        return { type: "off", peer: fixed(taken.fixed) } as const
+      }
+      last = taken.type === "fault" ? { type: "fault", detail: taken.detail } : { type: "busy" }
       deadline ??= options.window()
       if (left() <= 0) return expired()
       const found = yield* options.incumbent.pipe(Effect.timeoutOption(Duration.millis(Math.max(1, left()))))

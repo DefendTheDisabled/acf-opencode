@@ -17,7 +17,11 @@ export const peerStore: {
    * actual-home residual.
    */
   stubWalk: boolean
-} = { cut: undefined, stubWalk: false }
+  /** Each vault the wrapper opened, newest last, for a test that observes its closing. */
+  opened: storeModule.InterlinkNetworkStore.Vault[]
+  /** A fault the next lease acquisition throws once, as a first acquisition's unreadable lease would. */
+  leaseFault: Error | undefined
+} = { cut: undefined, stubWalk: false, opened: [], leaseFault: undefined }
 
 /**
  * Takes the exact home lease as a stopped-home helper would, from this test process, for a test that runs a real
@@ -45,8 +49,8 @@ mock.module("@opencode/core/acf/interlink/network/store", () => ({
   ...real,
   InterlinkNetworkStore: {
     ...real.InterlinkNetworkStore,
-    open: (vault: string, options: Parameters<typeof realOpen>[1] = {}) =>
-      realOpen(vault, {
+    open: async (vault: string, options: Parameters<typeof realOpen>[1] = {}) => {
+      const opened = await realOpen(vault, {
         ...options,
         ancestors: windows && peerStore.stubWalk ? false : options.ancestors,
         // The caller's own store controls are kept; the fixture's fault point runs beside them.
@@ -57,6 +61,16 @@ mock.module("@opencode/core/acf/interlink/network/store", () => ({
             peerStore.cut?.(name)
           },
         },
-      }),
+      })
+      const lease = opened.lease.bind(opened)
+      opened.lease = (...args: Parameters<typeof lease>) => {
+        const fault = peerStore.leaseFault
+        peerStore.leaseFault = undefined
+        if (fault) throw fault
+        return lease(...args)
+      }
+      peerStore.opened.push(opened)
+      return opened
+    },
   },
 }))

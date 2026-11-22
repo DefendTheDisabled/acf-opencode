@@ -3,7 +3,7 @@
 // window, and the bootstrap's fixed fact with N's local surface. One discriminating pair per condition. Synthetic IDs.
 import { peerStore } from "./fixture/interlink-peer-store"
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmod, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises"
+import { chmod, link, mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { Deferred, Effect, Exit, Fiber, Scope } from "effect"
@@ -126,6 +126,45 @@ describe("before the lease: the vault's parent folders and the folders the refer
     if ("vault" in inside) Bootstrap.abandon(inside)
   })
 
+  test("a database name in this home that leads to another object is refused; one regular file there is prepared", async () => {
+    const f = await fixture()
+    peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+    const foreign = path.join(f.root, "foreign.db")
+    await writeFile(foreign, "fixture")
+    const refused = async (name: string) => {
+      const result = (await Bootstrap.prepare(f.referenceA, f.pathsA, name)) as Bootstrap.Fixed
+      expect([name, result.fact]).toMatchObject([
+        name,
+        { type: "unavailable", failure: { cause: "home-mismatch", observation: expect.stringContaining("database") } },
+      ])
+    }
+    // A second name of the outside file (a hard link), inside the data folder.
+    const linked = path.join(f.pathsA.data, "linked.db")
+    await link(foreign, linked)
+    await refused(linked)
+    // A folder at the name.
+    const folder = path.join(f.pathsA.data, "folder.db")
+    await mkdir(folder)
+    await refused(folder)
+    if (!windows) {
+      // A symbolic link from inside the home to the outside file; and one that leads nowhere.
+      const alias = path.join(f.pathsA.data, "alias.db")
+      await symlink(foreign, alias)
+      await refused(alias)
+      const dangling = path.join(f.pathsA.data, "dangling.db")
+      await symlink(path.join(f.root, "absent.db"), dangling)
+      await refused(dangling)
+    }
+    // Opposites: one regular file under one name, and a positively absent name, both in the data folder.
+    const regular = path.join(f.pathsA.data, "regular.db")
+    await writeFile(regular, "fixture")
+    for (const name of [regular, database(f)]) {
+      const prepared = await Bootstrap.prepare(f.referenceA, f.pathsA, name)
+      expect([name, "vault" in prepared]).toEqual([name, true])
+      if ("vault" in prepared) Bootstrap.abandon(prepared)
+    }
+  })
+
   test("a missing key folder does not hide the proved grant: active with open off, and retired, both still proved", async () => {
     const f = await fixture()
     peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
@@ -209,22 +248,33 @@ describe("the exact home lease, immediately before start, within the start's one
     expect("type" in f.vault.lease(f.pathsA.home, holder())).toBe(true)
   })
 
-  test("after a definitive Busy, a lease fault is no release: the fence holds to the deadline; before any Busy, it is links off", async () => {
+  test("after a definitive Busy, later lease faults keep the fence but end unverified, naming no holder", async () => {
     const f = await fixture()
     peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
-    // Mid-contention the home folder is moved away, so every later acquisition faults instead of meeting Busy.
+    // Mid-contention the holder releases and the home folder is moved away: every later acquisition faults.
     const moved = `${f.pathsA.home}-moved`
     let probes = 0
     const incumbent = Effect.promise(async () => {
-      if (++probes === 1) await rename(f.pathsA.home, moved)
+      if (++probes === 1) {
+        f.leaseA.release()
+        await rename(f.pathsA.home, moved)
+      }
       return false
     })
+    const started = performance.now()
     const result = await run(Effect.scoped(InterlinkPeer.enrolled(f.referenceA, f.pathsA, options(400, incumbent))))
-    expect(result.type).toBe("busy")
+    // The fence held to the deadline (no native start), and the result asserts no holder: not 75's busy.
+    expect(performance.now() - started).toBeGreaterThanOrEqual(390)
     expect(probes).toBeGreaterThan(1)
-    // Opposite: the same fault on the first acquisition, with no contention seen, is links off with native on.
-    f.leaseA.release()
+    expect(result.type).toBe("unverified")
+    if (result.type === "unverified") {
+      expect(result.message.startsWith(text.leaseUnverified)).toBe(true)
+      expect(result.message).toContain(JSON.stringify(f.pathsA.home))
+      expect(result.message).not.toContain("holder diagnostic")
+      expect(result.message).not.toContain("INTERLINK_ENROLLED_START_BUSY")
+    }
     await rename(moved, f.pathsA.home)
+    // Opposite: the same fault on the first acquisition, with no contention seen, is links off with native on.
     const prepared = await Bootstrap.prepare(f.referenceA, f.pathsA, database(f))
     if (!("vault" in prepared)) throw new Error("not prepared")
     await rename(f.pathsA.home, moved)
@@ -236,22 +286,45 @@ describe("the exact home lease, immediately before start, within the start's one
     await rename(moved, f.pathsA.home)
   })
 
-  test("a malformed holder diagnostic is reported unreadable; the tagged busy result stands", async () => {
+  test("a first acquisition's fault is links off, and the unused vault closes then, not at the scope's end", async () => {
+    const f = await fixture()
+    peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+    f.leaseA.release()
+    peerStore.leaseFault = new Store.StoreError("vault", "Fixture lease fault")
+    const scope = await run(Scope.make())
+    const result = await run(InterlinkPeer.enrolled(f.referenceA, f.pathsA, options(5_000)).pipe(Scope.provide(scope)))
+    expect(result.type).toBe("off")
+    // Closed while the start's scope still lives.
+    expect(() => peerStore.opened.at(-1)!.lease(f.pathsA.home, holder())).toThrow("The private store is closed")
+    await run(Scope.close(scope, Exit.void))
+  })
+
+  test("a malformed holder diagnostic, or one written for another home, is reported unreadable; busy stands", async () => {
     const f = await fixture()
     peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
     const leases = path.join(f.root, "vault", "leases")
-    for (const name of await readdir(leases))
-      if (name.endsWith(".json"))
-        await writeFile(
-          path.join(leases, name),
-          JSON.stringify({ kind: "helper", pid: 1, birth: { toString: null }, executable: "x" }),
-        )
-    const result = await run(Effect.scoped(InterlinkPeer.enrolled(f.referenceA, f.pathsA, options(150))))
-    expect(result.type).toBe("busy")
-    if (result.type === "busy") {
-      expect(result.message.startsWith("INTERLINK_ENROLLED_START_BUSY: ")).toBe(true)
-      expect(result.message).toContain("its holder diagnostic: unreadable.")
+    const named = (await readdir(leases)).filter((name) => name.endsWith(".json"))
+    const homes = new Map<string, unknown>()
+    for (const name of named) homes.set(name, (await Bun.file(path.join(leases, name)).json()).home)
+    const wellFormed = { kind: "helper", pid: 1, birth: "fixture-birth", executable: "x" }
+    for (const sidecar of [
+      { ...wellFormed, birth: { toString: null } },
+      { ...wellFormed, home: path.join(f.root, "Fixture-other-home") },
+    ]) {
+      for (const name of named) await writeFile(path.join(leases, name), JSON.stringify(sidecar))
+      const result = await run(Effect.scoped(InterlinkPeer.enrolled(f.referenceA, f.pathsA, options(150))))
+      expect(result.type).toBe("busy")
+      if (result.type === "busy") {
+        expect(result.message.startsWith("INTERLINK_ENROLLED_START_BUSY: ")).toBe(true)
+        expect(result.message).toContain("its holder diagnostic: unreadable.")
+        expect(result.message).toContain("Registration controls cannot reach an unregistered holder.")
+      }
     }
+    // Opposite: each sidecar again names the home its lease was written for, and names its holder.
+    for (const name of named)
+      await writeFile(path.join(leases, name), JSON.stringify({ ...wellFormed, home: homes.get(name) }))
+    const restored = await run(Effect.scoped(InterlinkPeer.enrolled(f.referenceA, f.pathsA, options(150))))
+    expect(restored.type === "busy" && restored.message).toContain("an enrollment helper, PID 1, started fixture-birth")
   })
 
   test("a usable incumbent during contention is the clean result; the window is not waited out", async () => {

@@ -57,10 +57,13 @@ async function home(enroll = true) {
   return { base, home, vault, port, env, registration: path.join(state, "service-local.json") }
 }
 
+/** TEST-ONLY: the same managed start, called programmatically with a composition whose N half reports its cuts. */
+const carrier = [process.execPath, "--no-env-file", path.join(import.meta.dir, "fixture/interlink-carrier.ts")]
+
 /** An owned child: its exit within a real bound, its stderr read concurrently, and always ended in `finally`. */
-function child(env: Record<string, string | undefined>) {
+function child(env: Record<string, string | undefined>, argv = command) {
   const started = performance.now()
-  const process = Bun.spawn(command, { env, stdout: "ignore", stderr: "pipe" })
+  const process = Bun.spawn(argv, { env, stdout: "ignore", stderr: "pipe" })
   const stderr = new Response(process.stderr).text()
   return {
     process,
@@ -106,6 +109,8 @@ test.if(!windows)(
         expect(await holdHomeLease(h.vault, h.home)).toBe("busy")
         await stop(h.registration)
         expect(await owner.exited(30_000)).toBeDefined()
+        // The command line passes no test composition: no N cut reports.
+        expect(await owner.stderr).not.toContain("FIXTURE-N-CUT")
       } finally {
         await owner.end()
       }
@@ -124,19 +129,38 @@ test.if(!windows)(
 test.if(!windows)(
   "Linux: lease contention and a later bind conflict share one window; native-only, the bind conflict has its own",
   async () => {
-    const enrolled = await home()
-    const native = await home(false)
-    const listeners = [enrolled, native].map((h) =>
-      Bun.serve({ hostname: "127.0.0.1", port: h.port, fetch: () => new Response("not opencode", { status: 404 }) }),
-    )
-    const release = await holdHomeLease(enrolled.vault, enrolled.home)
-    if (release === "busy") throw new Error("Fixture lease unexpectedly busy")
-    let released = false
-    const mixed = child(enrolled.env)
-    const plain = child(native.env)
+    // Every fixture is owned by this cleanup from the moment it exists; it runs newest first.
+    const cleanup: (() => unknown)[] = []
+    const foreign = (port: number) => {
+      const listener = Bun.serve({
+        hostname: "127.0.0.1",
+        port,
+        fetch: () => new Response("not opencode", { status: 404 }),
+      })
+      cleanup.push(() => listener.stop(true))
+    }
     try {
-      // Six seconds of lease contention, then the lease is free and the bind meets the foreign listener.
-      await Bun.sleep(6_000)
+      const enrolled = await home()
+      cleanup.push(() => rm(enrolled.base, { recursive: true, force: true }))
+      const native = await home(false)
+      cleanup.push(() => rm(native.base, { recursive: true, force: true }))
+      foreign(native.port)
+      const release = await holdHomeLease(enrolled.vault, enrolled.home)
+      if (release === "busy") throw new Error("Fixture lease unexpectedly busy")
+      let released = false
+      cleanup.push(() => released || release())
+      const mixed = child(enrolled.env)
+      cleanup.push(() => mixed.end())
+      const plain = child(native.env)
+      cleanup.push(() => plain.end())
+      // The witness that the enrolled start met the held lease: its own port stays free for six seconds and it
+      // registers nothing. A start that skipped N, or left it before the lease, would bind that free port at once.
+      for (const at of [3_000, 6_000]) {
+        await Bun.sleep(3_000)
+        expect([at, await Bun.file(enrolled.registration).exists()]).toEqual([at, false])
+      }
+      // Still free: the foreign listener binds it (an earlier bind would make this throw), then the lease is released.
+      foreign(enrolled.port)
       release()
       released = true
       const [shared, own] = await Promise.all([mixed.exited(60_000), plain.exited(60_000)])
@@ -150,13 +174,35 @@ test.if(!windows)(
         expect(await value.stderr).toContain("is already in use")
       }
     } finally {
-      if (!released) release()
-      await Promise.all([mixed.end(), plain.end()])
-      for (const listener of listeners) await listener.stop(true)
-      for (const h of [enrolled, native]) await rm(h.base, { recursive: true, force: true })
+      for (const step of cleanup.reverse())
+        await Promise.resolve()
+          .then(step)
+          .catch(() => {})
     }
   },
   120_000,
+)
+
+test.if(!windows)(
+  "Linux: a programmatic test composition's N half reaches the managed start at its ingress",
+  async () => {
+    const h = await home()
+    const driven = child(h.env, carrier)
+    try {
+      await waitForRegistration(h.registration)
+      await stop(h.registration)
+      expect(await driven.exited(30_000)).toBeDefined()
+      const stderr = await driven.stderr
+      // The start's own cuts, in its order: the lease taken, then the bootstrap's pre-registry point.
+      expect(stderr).toContain("FIXTURE-N-CUT n.lease.acquired\n")
+      expect(stderr).toContain("FIXTURE-N-CUT n.bootstrap.before-registry\n")
+      expect(stderr.indexOf("n.lease.acquired")).toBeLessThan(stderr.indexOf("n.bootstrap.before-registry"))
+    } finally {
+      await driven.end()
+      await rm(h.base, { recursive: true, force: true })
+    }
+  },
+  90_000,
 )
 
 test.if(windows)(

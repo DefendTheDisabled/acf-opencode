@@ -50,11 +50,10 @@ export function escape(value: string): string {
   )
 }
 
-/** The fixed template around one escaped observed detail, which alone is shortened to keep the whole within LIMIT. */
-function within(head: string, detail: string, tail = ""): string {
+/** An observed detail, escaped, and shortened to `room` UTF-8 bytes with a trailing "…" when it is longer. */
+function fit(detail: string, room: number): string {
   const shown = escape(detail)
-  const room = LIMIT - size(head) - size(tail)
-  if (size(shown) <= room) return head + shown + tail
+  if (size(shown) <= room) return shown
   let kept = ""
   let used = size("…")
   for (const char of shown) {
@@ -63,7 +62,12 @@ function within(head: string, detail: string, tail = ""): string {
     kept += char
     used += next
   }
-  return `${head}${kept}…${tail}`
+  return `${kept}…`
+}
+
+/** The fixed template around one escaped observed detail, which alone is shortened to keep the whole within LIMIT. */
+function within(head: string, detail: string, tail = ""): string {
+  return head + fit(detail, LIMIT - size(head) - size(tail)) + tail
 }
 
 /** A cause's template, with an observed detail when there is one. */
@@ -80,9 +84,26 @@ export function disabled(disabledAt: number, home: string): string {
   )
 }
 
-/** The lease deadline's message: the stable tag first, then the home and its holder diagnostic, never authority. */
+/**
+ * The lease deadline's message: the stable tag first, then the home and its holder diagnostic, never authority. The
+ * home and the diagnostic each keep their own share of the limit, so a long path cannot hide the holder.
+ */
 export function busy(home: string, holder: string): string {
-  return within(`${leaseDeadline} Home `, `${JSON.stringify(home)}; its holder diagnostic: ${holder}`, ".")
+  const head = `${leaseDeadline} Home `
+  const middle = "; its holder diagnostic: "
+  const tail = ". Registration controls cannot reach an unregistered holder."
+  const room = LIMIT - size(head) - size(middle) - size(tail)
+  const place = fit(JSON.stringify(home), Math.floor(room / 2))
+  return head + place + middle + fit(holder, room - size(place)) + tail
+}
+
+// Provisional wording; not in the §2.10 table. An ordinary failure, not exit 75: no holder is asserted.
+export const leaseUnverified =
+  "The enrolled start found this home's identity held, then could not check its lease again before the 15-second window ended, so native OpenCode did not start. Inspect this home with the commissioned helper before retrying."
+
+/** After a definitive Busy, the lease's later observations were faults: what was last observed, never a holder. */
+export function unverified(home: string, observed: string): string {
+  return within(`${leaseUnverified} Home `, `${JSON.stringify(home)}; last observed: ${observed}`, ".")
 }
 
 /** Local date and time with the numeric UTC offset, as `2026-01-02 03:04 -06:00`. */

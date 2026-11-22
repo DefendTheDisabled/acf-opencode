@@ -36,6 +36,8 @@ describe("N's text", () => {
 
   test("an observed detail is escaped and alone shortened to keep the whole within 4 KiB of UTF-8", () => {
     const bytes = (value: string) => new TextEncoder().encode(value).length
+    // The limit itself is §2.10's, pinned here independently of the renderer's constant.
+    expect(text.LIMIT).toBe(4096)
     expect(text.failure("vault")).toBe(text.off.vault)
     const shown = text.failure("vault", "C:\\vault\u202e\u0007 name")
     expect(shown).toBe(`${text.off.vault} Observed: C:\\vault\\u202e\\u0007 name`)
@@ -49,9 +51,18 @@ describe("N's text", () => {
     const marker = text.disabled(0, "家".repeat(5_000))
     expect(bytes(marker)).toBeLessThanOrEqual(text.LIMIT)
     expect(marker.endsWith("…); run the helper's enable-startup to restore, or retire")).toBe(true)
-    const busy = text.busy("家".repeat(5_000), "unreadable")
-    expect(bytes(busy)).toBeLessThanOrEqual(text.LIMIT)
+    // A long home cannot hide the holder: each keeps its own share, and the registration-control sentence stays.
+    const holder = "an enrollment helper, PID 1, started fixture-birth"
+    const busy = text.busy("家".repeat(5_000), holder)
+    expect(bytes(busy)).toBeLessThanOrEqual(4096)
     expect(busy.startsWith(`${text.leaseDeadline} Home "`)).toBe(true)
+    expect(busy).toContain(`…; its holder diagnostic: ${holder}.`)
+    expect(busy.endsWith("Registration controls cannot reach an unregistered holder.")).toBe(true)
+    const both = text.busy("家".repeat(5_000), "😀".repeat(5_000))
+    expect(bytes(both)).toBeLessThanOrEqual(4096)
+    expect(both).toContain("…; its holder diagnostic: 😀")
+    expect(text.unverified("家".repeat(5_000), "fixture").startsWith(text.leaseUnverified)).toBe(true)
+    expect(bytes(text.unverified("家".repeat(5_000), "fixture"))).toBeLessThanOrEqual(4096)
   })
 
   test("the marker's diagnostic uses its own time with a numeric UTC offset and its escaped target", () => {

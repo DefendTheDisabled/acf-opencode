@@ -95,16 +95,21 @@ export async function prepare(
   }
 }
 
-/** Step 4, immediately before `start`: the exact home lease alone. Busy is contention; a fault is reported. */
+/**
+ * Step 4, immediately before `start`: the exact home lease alone. Busy is contention; a fault is reported, with only a
+ * store error's own message as its observed detail.
+ */
 export function lease(
   prepared: Prepared,
   holder: Store.LeaseHolder,
-): Store.HomeLease | { type: "busy" } | { type: "fault"; fixed: Fixed } {
+): Store.HomeLease | { type: "busy" } | { type: "fault"; fixed: Fixed; detail: string } {
   try {
     const taken = prepared.vault.lease(prepared.paths.home, holder)
     return "type" in taken ? { type: "busy" } : taken
   } catch (error) {
-    return { type: "fault", fixed: unavailable("vault", error, prepared.controls.clock) }
+    const detail =
+      error instanceof Store.StoreError && !error.wrapped ? error.message : "the home lease could not be opened"
+    return { type: "fault", fixed: unavailable("vault", error, prepared.controls.clock), detail }
   }
 }
 
