@@ -93,7 +93,7 @@ describe("verified service-label resolution", () => {
           ? (await import("../../../../src/acf/interlink/network/store.win32.js")).InterlinkNetworkStoreWin32.make()
           : (await import("../../../../src/acf/interlink/network/store.posix.js")).InterlinkNetworkStorePosix.make()
       raw.directory(root, false)
-      const counts = { canonical: 0, directory: 0, read: 0, write: 0, lock: 0 }
+      const counts = { canonical: 0, directory: 0, read: 0, write: 0, lock: 0, checkAncestors: 0, repairFile: 0 }
       const backend: InterlinkNetworkStore.Backend = {
         canonical: (path) => {
           counts.canonical++
@@ -111,9 +111,17 @@ describe("verified service-label resolution", () => {
           counts.write++
           raw.write(path, bytes, replace)
         },
-        lock: (path) => {
+        lock: (path, create) => {
           counts.lock++
-          return raw.lock(path)
+          return raw.lock(path, create)
+        },
+        checkAncestors: (path) => {
+          counts.checkAncestors++
+          raw.checkAncestors(path)
+        },
+        repairFile: (path) => {
+          counts.repairFile++
+          return raw.repairFile(path)
         },
         stageAddress: (path) => raw.stageAddress(path),
         close: () => raw.close(),
@@ -126,7 +134,15 @@ describe("verified service-label resolution", () => {
         const provider = vault.attach(f.referenceA, f.pathsA, lease, f.clock)
         if ("type" in provider) throw new Error("Unexpected fixture attach contention")
         // Existing attach: six canonical folder/reference checks, one registry and one key read, one guard.
-        expect(counts).toEqual({ canonical: 6, directory: 2, read: 2, write: 0, lock: 1 })
+        expect(counts).toEqual({
+          canonical: 6,
+          directory: 2,
+          read: 2,
+          write: 0,
+          lock: 1,
+          checkAncestors: 0,
+          repairFile: 0,
+        })
         const before = { ...counts }
         expect(provider.resolve("Fixture device:Fixture B")).toEqual([f.b.serviceID])
         expect(counts).toEqual(before)

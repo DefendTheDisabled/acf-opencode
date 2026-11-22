@@ -1,0 +1,302 @@
+// ACF: CP-ocp-114 (N-T-HELPER: the stopped-home helper's lease, publication-uncertainty and result contracts).
+// The real store is wrapped only to pass its existing fixture `controls` option; no product signature carries a test port.
+import { expect, mock, test } from "bun:test"
+import { createHash } from "node:crypto"
+import { chmodSync } from "node:fs"
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import * as storeModule from "@opencode/core/acf/interlink/network/store"
+
+const real = { ...storeModule }
+const realOpen = storeModule.InterlinkNetworkStore.open
+let cut: ((name: string) => void) | undefined
+mock.module("@opencode/core/acf/interlink/network/store", () => ({
+  ...real,
+  InterlinkNetworkStore: {
+    ...real.InterlinkNetworkStore,
+    open: (vault: string, options: Parameters<typeof realOpen>[1] = {}) =>
+      realOpen(vault, { ...options, controls: { cut: (name) => cut?.(name) } }),
+  },
+}))
+const { run } = await import("../src/interlink-peer-helper")
+type Target = Parameters<typeof run>[1]
+const windows = process.platform === "win32"
+const icacls = (file: string, ...args: string[]) => {
+  const child = Bun.spawnSync(["icacls", file, ...args], { stdout: "pipe", stderr: "pipe" })
+  if (child.exitCode !== 0) throw new Error(`icacls exited ${child.exitCode}`)
+}
+const widen = async (file: string) => (windows ? icacls(file, "/grant", "*S-1-5-32-545:(R)") : chmod(file, 0o644))
+
+/** Fault the registry publication only: the writer's guarded replacement, not a key or lease diagnostic write. */
+const inPublication = () => (new Error().stack ?? "").includes("commitHeld")
+
+async function home(root: string, label: string): Promise<Target & { lookup: string }> {
+  const base = path.join(root, label)
+  const dirs = ["state", "data", "config"].map((name) => path.join(base, name, "opencode"))
+  for (const dir of dirs) await mkdir(dir, { recursive: true })
+  const [state, data, config] = await Promise.all(dirs.map((dir) => realpath(dir)))
+  const database = path.join(data, "Fixture.db")
+  await writeFile(path.join(config, "service-local.json"), JSON.stringify({ env: { OPENCODE_DB: database } }))
+  return {
+    home: await realpath(base),
+    state,
+    data,
+    config,
+    database,
+    vault: path.join(root, "Fixture-vault"),
+    channel: "local",
+    configFiles: ["service-local.json"],
+    registrations: ["service-local.json"],
+    lookup: path.join(state, "interlink-peer.json"),
+  }
+}
+
+function check(name: string, perform: (root: string) => Promise<void>) {
+  test(name, async () => {
+    const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-peer-helper-"))
+    try {
+      await perform(root)
+    } finally {
+      cut = undefined
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+}
+
+async function refusal(promise: Promise<unknown>) {
+  return promise.then(
+    (value) => {
+      throw new Error(`Expected a refusal, got ${JSON.stringify(value)}`)
+    },
+    (error: Error) => error.message,
+  )
+}
+const exists = (file: string) =>
+  readFile(file).then(
+    () => true,
+    () => false,
+  )
+const digest = async (file: string) =>
+  createHash("sha256")
+    .update(await readFile(file))
+    .digest("hex")
+
+check("N-T-HELPER: exact results; receipts claim persistence only, never K completion", async (root) => {
+  const a = await home(root, "Fixture-A")
+  const enrolled = await run("enroll", a)
+  const reference = JSON.parse(await readFile(a.lookup, "utf8"))
+  expect(enrolled).toEqual({ type: "enrolled", reference, generation: "1", reused: false })
+  expect(reference).toEqual({
+    format: 1,
+    homeRoot: a.home,
+    vault: await realpath(a.vault),
+    bindingID: expect.stringMatching(/^bnd_/),
+    serviceID: expect.any(String),
+    homeGrantID: expect.stringMatching(/^grt_/),
+    profileID: expect.any(String),
+  })
+  const registry = path.join(await realpath(a.vault), "registry.json")
+  const leases = path.join(await realpath(a.vault), "leases")
+  const before = { registry: await digest(registry), leases: (await readdir(leases)).sort() }
+  expect(await run("inspect", a)).toEqual({
+    type: "inspected",
+    serviceID: reference.serviceID,
+    homeGrantID: reference.homeGrantID,
+    generation: "1",
+    observation: "The reference matches its verified home grant.",
+    reference: "present",
+    lookup: a.lookup,
+  })
+  expect({ registry: await digest(registry), leases: (await readdir(leases)).sort() }).toEqual(before)
+  expect(await run("renew", a)).toEqual({
+    type: "renewed",
+    generation: "2",
+    homeGrantID: reference.homeGrantID,
+    serviceID: reference.serviceID,
+  })
+  const retired: unknown = await run("retire", a, reference.homeGrantID)
+  expect(retired).toEqual({
+    type: "retired",
+    serviceID: reference.serviceID,
+    homeGrantID: reference.homeGrantID,
+    endRecordID: expect.any(String),
+    revokedAt: expect.any(Number),
+    generation: "3",
+    observation: "Signed retirement in the local registry only; no K completion or process state is proved.",
+  })
+  expect(JSON.parse(await readFile(a.lookup, "utf8"))).toEqual(reference) // K first sees the end at next boot.
+  expect((await run("inspect", a)) as object).toMatchObject({
+    observation: "The signed end is retained; no K completion or process state is proved.",
+  })
+})
+
+check("N-T-PUBLISH: a fault before replacement publishes nothing and leaves no reference", async (root) => {
+  const a = await home(root, "Fixture-A")
+  cut = (name) => {
+    if (name === "before-replace" && inPublication()) throw new Error("Fixture pre-replace fault")
+  }
+  expect(await refusal(run("enroll", a))).toBe(
+    "The stopped-home helper could not complete the exact target operation. Inspect before retrying.",
+  )
+  expect(await exists(a.lookup)).toBe(false)
+  expect(await exists(path.join(await realpath(a.vault), "registry.json"))).toBe(false)
+  cut = undefined
+  expect(await run("enroll", a)).toMatchObject({ type: "enrolled", generation: "1", reused: false })
+})
+
+check(
+  "N-T-PUBLISH: after replacement, the observed generation is reported and no reference is installed",
+  async (root) => {
+    const a = await home(root, "Fixture-A"),
+      b = await home(root, "Fixture-B")
+    await run("enroll", a)
+    cut = (name) => {
+      if (name === "after-replace" && inPublication()) throw new Error("Fixture post-replace fault")
+    }
+    expect(await refusal(run("enroll", b))).toBe(
+      "Registry publication durability could not be confirmed; observed generation 2. Inspect before retrying.",
+    )
+    expect(await exists(b.lookup)).toBe(false)
+    cut = undefined
+    // The complete visible generation is recovered by reuse, never by a guessed or retried mutation.
+    const recovered = await run("enroll", b)
+    expect(recovered).toMatchObject({ type: "enrolled", generation: "2", reused: true })
+    expect(JSON.parse(await readFile(b.lookup, "utf8"))).toEqual((recovered as { reference: unknown }).reference)
+  },
+)
+
+check(
+  "N-T-PUBLISH: an uncertain retirement keeps its persisted end; a repeat returns that original end",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const { reference } = (await run("enroll", a)) as { reference: { homeGrantID: string } }
+    cut = (name) => {
+      if (name === "after-replace" && inPublication()) throw new Error("Fixture post-replace fault")
+    }
+    expect(await refusal(run("retire", a, reference.homeGrantID))).toBe(
+      "Registry publication durability could not be confirmed; observed generation 2. Inspect before retrying.",
+    )
+    cut = undefined
+    const first = await run("retire", a, reference.homeGrantID)
+    expect(first).toMatchObject({ type: "retired", generation: "2" })
+    expect(await run("retire", a, reference.homeGrantID)).toEqual(first)
+  },
+)
+
+check("N-T-PUBLISH: an unreadable visible generation is reported unknown, never guessed", async (root) => {
+  const a = await home(root, "Fixture-A"),
+    b = await home(root, "Fixture-B")
+  await run("enroll", a)
+  const registry = path.join(await realpath(a.vault), "registry.json")
+  cut = (name) => {
+    if (name !== "after-replace" || !inPublication()) return
+    // An independent tool widens the just-visible generation, so every guarded reread fails its private readback.
+    if (windows) icacls(registry, "/grant", "*S-1-5-32-545:(R)")
+    else chmodSync(registry, 0o644)
+    throw new Error("Fixture post-replace fault")
+  }
+  expect(await refusal(run("enroll", b))).toBe(
+    "Registry publication durability could not be confirmed; current generation unknown. Inspect before retrying.",
+  )
+  expect(await exists(b.lookup)).toBe(false)
+})
+
+check("N-T-HELPER: the held lease excludes a start and an aliased home for the whole mutation", async (root) => {
+  const a = await home(root, "Fixture-A")
+  const { reference } = (await run("enroll", a)) as { reference: { homeGrantID: string } }
+  const alias = path.join(root, "Fixture-alias")
+  await symlink(a.home, alias, windows ? "junction" : "dir")
+  const other = await realOpen(await realpath(a.vault))
+  const holder = { kind: "service" as const, pid: process.pid, birth: "fixture", executable: process.execPath }
+  const seen: unknown[] = []
+  try {
+    cut = (name) => {
+      if (name !== "before-replace" || !inPublication()) return
+      for (const attempt of [a.home, alias]) seen.push(other.lease(attempt, holder))
+    }
+    expect(await run("renew", a)).toMatchObject({ type: "renewed", homeGrantID: reference.homeGrantID })
+    expect(seen).toEqual([expect.objectContaining({ type: "busy" }), expect.objectContaining({ type: "busy" })])
+    cut = undefined
+    const after = other.lease(a.home, holder)
+    expect(after).not.toHaveProperty("type")
+  } finally {
+    other.close()
+  }
+})
+
+check(
+  "N-T-HELPER: repair-permissions refuses an unsafe vault ancestry or tightens exactly registry and key",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const { reference } = (await run("enroll", a)) as {
+      reference: { homeGrantID: string; serviceID: string }
+    }
+    const vault = await realpath(a.vault)
+    const registry = path.join(vault, "registry.json")
+    const keys = (await readdir(path.join(vault, "keys"))).filter((name) => name.endsWith(".pk8"))
+    await widen(registry)
+    for (const key of keys) await widen(path.join(vault, "keys", key))
+    const leases = (await readdir(path.join(vault, "leases"))).sort()
+    const diagnostics = await Promise.all(
+      leases.filter((name) => name.endsWith(".json")).map((name) => readFile(path.join(vault, "leases", name), "utf8")),
+    )
+    if (windows) {
+      // Authorized scratch grants Authenticated Users Modify: a positive refusal, before any lease or change.
+      const message = await refusal(run("repair-permissions", a))
+      expect(message).toContain("other accounts can write to the ancestor")
+      // Still widened, so the strict read refuses: nothing was tightened by the refused repair.
+      expect(await refusal(run("inspect", a))).toContain("could not complete")
+    } else {
+      const result = await run("repair-permissions", a)
+      expect(result).toEqual({
+        type: "permissions-checked",
+        registryTightened: true,
+        keyTightened: true,
+        observation:
+          "The home key's permissions did not match owner-only custody and were tightened, so its past secrecy cannot be assured. Use commissioned retirement of the original grant, then enroll with a fresh key.",
+      })
+      expect(await run("inspect", a)).toMatchObject({ homeGrantID: reference.homeGrantID, generation: "1" })
+      // The enroll anchor is the host signer, not this home's key: it stays as found.
+      const modes = await Promise.all(
+        keys.map(async (key) => (await Bun.file(path.join(vault, "keys", key)).stat()).mode & 0o777),
+      )
+      expect(modes.sort()).toEqual([0o600, 0o644])
+    }
+    expect((await readdir(path.join(vault, "leases"))).sort()).toEqual(leases)
+    expect(
+      await Promise.all(
+        leases
+          .filter((name) => name.endsWith(".json"))
+          .map((name) => readFile(path.join(vault, "leases", name), "utf8")),
+      ),
+    ).toEqual(diagnostics)
+  },
+)
+
+test.skipIf(windows)("N-T-HELPER: repair while a start holds the home lease is Busy and changes nothing", async () => {
+  const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-peer-helper-"))
+  try {
+    const a = await home(root, "Fixture-A")
+    await run("enroll", a)
+    const vault = await realpath(a.vault)
+    const registry = path.join(vault, "registry.json")
+    await chmod(registry, 0o644)
+    const other = await realOpen(vault)
+    try {
+      const start = other.lease(a.home, { kind: "service", pid: process.pid, birth: "fixture", executable: "fixture" })
+      if ("type" in start) throw new Error("Unexpected busy")
+      expect(await refusal(run("repair-permissions", a))).toBe(
+        "The exact home lease is busy; no mutation was attempted",
+      )
+      expect((await Bun.file(registry).stat()).mode & 0o777).toBe(0o644)
+      start.release()
+    } finally {
+      other.close()
+    }
+    expect(await run("repair-permissions", a)).toMatchObject({ registryTightened: true, keyTightened: false })
+    expect((await Bun.file(registry).stat()).mode & 0o777).toBe(0o600)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

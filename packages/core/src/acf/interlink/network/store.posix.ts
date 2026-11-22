@@ -5,7 +5,7 @@ import { dlopen, read } from "bun:ffi"
 import { randomUUID } from "node:crypto"
 import { fsync } from "node:fs"
 import { basename, dirname, isAbsolute, normalize } from "node:path"
-import { BackendError } from "./store.js"
+import { BackendError, RepairRefused } from "./store.js"
 import type { Backend, BackendControls, BoundObject, Release } from "./store.js"
 
 const create = 0o100
@@ -33,6 +33,8 @@ export function make(controls: BackendControls = {}): Backend {
     fstatfs: { args: ["i32", "ptr"], returns: "i32" },
     ioctl: { args: ["i32", "u64", "ptr"], returns: "i32" },
     flistxattr: { args: ["i32", "ptr", "u64"], returns: "i64" },
+    fchmod: { args: ["i32", "u32"], returns: "i32" },
+    fremovexattr: { args: ["i32", "ptr"], returns: "i32" },
     geteuid: { args: [], returns: "u32" },
     __errno_location: { args: [], returns: "ptr" },
   })
@@ -316,8 +318,8 @@ export function make(controls: BackendControls = {}): Backend {
         throw cause
       }
     },
-    lock(path): Release | null {
-      const fd = openPrivate(path, 2 | create)
+    lock(path, createLock = true): Release | null {
+      const fd = openPrivate(path, 2 | (createLock ? create : 0))
       if (native.flock(fd, 2 | 4) !== 0) {
         const code = errno()
         close(fd)
@@ -335,6 +337,61 @@ export function make(controls: BackendControls = {}): Backend {
         if (released) return
         close(fd)
         released = true
+      }
+    },
+    checkAncestors(path) {
+      // Owner this user or root, and no group/other write bit; an ACL grant shows in the group-class mask bits.
+      for (let ancestor = dirname(path); ; ancestor = dirname(ancestor)) {
+        const fd = native.open(pathBytes(ancestor), directory | cloexec | nofollow, 0)
+        if (fd < 0) throw new RepairRefused(ancestor, "ancestor is unavailable or a symbolic link")
+        try {
+          const value = stat(fd)
+          const owner = value.readUInt32LE(20)
+          if (owner !== native.geteuid() && owner !== 0) throw new RepairRefused(ancestor, "wrong ancestor owner")
+          if (value.readUInt16LE(28) & 0o022)
+            throw new RepairRefused(ancestor, "other accounts can write to the ancestor")
+        } finally {
+          close(fd)
+        }
+        if (dirname(ancestor) === ancestor) break
+      }
+    },
+    repairFile(path) {
+      const target = parent(path)
+      // O_NONBLOCK prevents an unexpected FIFO from blocking before its kind is refused.
+      const fd = native.openat(target.fd, bytes(target.name), cloexec | nofollow | 0o4000, 0)
+      if (fd < 0) throw new RepairRefused(path, errno() === 40 ? "symbolic link" : "file is unavailable")
+      try {
+        noninherited(fd)
+        const value = stat(fd)
+        if (value.readUInt32LE(20) !== native.geteuid()) throw new RepairRefused(path, "wrong owner")
+        if ((value.readUInt16LE(28) & 0o170000) !== 0o100000) throw new RepairRefused(path, "not a regular file")
+        if (value.readUInt32LE(16) !== 1) throw new RepairRefused(path, "hard link")
+        try {
+          privateFD(fd, false)
+          return false
+        } catch (cause) {
+          if (
+            !(cause instanceof BackendError) ||
+            !["owner-mode-kind-or-links", "extended-acl"].includes(String(cause.code))
+          )
+            throw cause
+        }
+        if (native.fchmod(fd, 0o600) !== 0) throw fail("repair-mode")
+        try {
+          if (native.fremovexattr(fd, bytes("system.posix_acl_access")) !== 0 && errno() !== 61)
+            throw fail("repair-acl")
+          privateFD(fd, false)
+        } catch {
+          throw new RepairRefused(
+            path,
+            "its mode changed but the extended-ACL removal or private readback failed",
+            true,
+          )
+        }
+        return true
+      } finally {
+        close(fd)
       }
     },
   }

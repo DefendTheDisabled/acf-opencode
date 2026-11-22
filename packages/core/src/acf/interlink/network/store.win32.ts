@@ -4,7 +4,7 @@ export * as InterlinkNetworkStoreWin32 from "./store.win32.js"
 import { dlopen, toBuffer } from "bun:ffi"
 import { randomUUID } from "node:crypto"
 import { dirname, isAbsolute } from "node:path"
-import { BackendError } from "./store.js"
+import { BackendError, RepairRefused } from "./store.js"
 import type { Backend, BackendControls, BoundObject, Release } from "./store.js"
 
 const invalid = 0xffffffffffffffffn
@@ -13,6 +13,17 @@ const writeAccess = 0x40000000
 const backup = 0x02000000
 const noReparse = 0x00200000
 const allAccess = 0x001f01ff
+const readControl = 0x00020000
+const writeDac = 0x00040000
+const readAttributes = 0x00000080
+// DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES/EA. Create-only rights
+// (FILE_ADD_FILE/ADD_SUBDIRECTORY) cannot replace an existing entry and stay allowed.
+const ancestorChangeRights = 0x500d0150
+const trustedAncestorSIDs = new Set([
+  "S-1-5-18",
+  "S-1-5-32-544",
+  "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+])
 
 export function make(controls: BackendControls = {}): Backend {
   if (process.platform !== "win32" || process.arch !== "x64") throw new BackendError("runtime", "unsupported")
@@ -41,6 +52,8 @@ export function make(controls: BackendControls = {}): Backend {
     ConvertSidToStringSidW: { args: ["ptr", "ptr"], returns: "i32" },
     ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: ["ptr", "u32", "ptr", "ptr"], returns: "i32" },
     GetSecurityInfo: { args: ["u64", "u32", "u32", "ptr", "ptr", "ptr", "ptr", "ptr"], returns: "u32" },
+    SetSecurityInfo: { args: ["u64", "u32", "u32", "ptr", "ptr", "ptr", "ptr"], returns: "u32" },
+    GetSecurityDescriptorDacl: { args: ["ptr", "ptr", "ptr", "ptr"], returns: "i32" },
     GetSecurityDescriptorControl: { args: ["ptr", "ptr", "ptr"], returns: "i32" },
     GetAclInformation: { args: ["ptr", "ptr", "u32", "u32"], returns: "i32" },
     GetAce: { args: ["ptr", "u32", "ptr"], returns: "i32" },
@@ -179,6 +192,41 @@ export function make(controls: BackendControls = {}): Backend {
   const stageSize = (file: Buffer) => (BigInt(file.readUInt32LE(32)) << 32n) | BigInt(file.readUInt32LE(36))
   const stageMetadata = (file: Buffer) =>
     `${fileID(file)}:${stageSize(file)}:${file.readBigUInt64LE(20)}:${file.readUInt32LE(40)}`
+
+  function repairSecurity<A>(handle: bigint, path: string, check: (sid: string, dacl: bigint) => A) {
+    const actualOwner = new BigUint64Array(1)
+    const dacl = new BigUint64Array(1)
+    const sd = new BigUint64Array(1)
+    const status = s.GetSecurityInfo(handle, 1, 5, actualOwner, null, dacl, null, sd)
+    if (status !== 0) throw new RepairRefused(path, "owner and permissions could not be verified")
+    try {
+      if (actualOwner[0] === 0n) throw new RepairRefused(path, "unknown owner")
+      return check(sidText(actualOwner[0]), dacl[0])
+    } finally {
+      k.LocalFree(sd[0])
+    }
+  }
+
+  function safeAncestor(handle: bigint, path: string) {
+    repairSecurity(handle, path, (sid, dacl) => {
+      // SIDs, never localized names: this user, SYSTEM, Administrators and TrustedInstaller (the usual volume-root
+      // owner). Each can already take over this user's files, so trusting them adds no new principal.
+      const trusted = (id: string) => id === owner || trustedAncestorSIDs.has(id)
+      if (!trusted(sid)) throw new RepairRefused(path, "wrong ancestor owner")
+      const details = Buffer.alloc(12)
+      if (!dacl || s.GetAclInformation(dacl, details, 12, 2) === 0)
+        throw new RepairRefused(path, "uncertain ancestor DACL")
+      for (let index = 0; index < details.readUInt32LE(0); index++) {
+        const pointer = new BigUint64Array(1)
+        if (s.GetAce(dacl, index, pointer) === 0) throw new RepairRefused(path, "unreadable ancestor ACE")
+        const ace = toBuffer(pointer[0], 0, 8)
+        if ((ace[1] & 8) !== 0 || ace[0] === 1) continue // Inherit-only, or an access denial.
+        if (ace[0] !== 0 || ace.readUInt16LE(2) < 12) throw new RepairRefused(path, "uncertain ancestor ACE")
+        if ((ace.readUInt32LE(4) & ancestorChangeRights) !== 0 && !trusted(sidText(pointer[0] + 8n)))
+          throw new RepairRefused(path, "other accounts can write to the ancestor")
+      }
+    })
+  }
 
   return {
     close() {
@@ -401,12 +449,12 @@ export function make(controls: BackendControls = {}): Backend {
         throw cause
       }
     },
-    lock(path): Release | null {
+    lock(path, createLock = true): Release | null {
       const sd = descriptor(false)
       const handle = (() => {
         try {
           // This is the W1-qualified nonblocking, exclusive-open primitive, not a PID/TTL lock.
-          return open(path, readAccess | writeAccess, 0, 4, noReparse, sd)
+          return open(path, readAccess | writeAccess, 0, createLock ? 4 : 3, noReparse, sd)
         } catch (cause) {
           if (cause instanceof BackendError && (cause.code === 32 || cause.code === 33)) return null
           throw cause
@@ -426,6 +474,81 @@ export function make(controls: BackendControls = {}): Backend {
         if (released) return
         close(handle)
         released = true
+      }
+    },
+    checkAncestors(path) {
+      for (let ancestor = dirname(path); ; ancestor = dirname(ancestor)) {
+        let handle: bigint
+        try {
+          handle = open(ancestor, readControl, 7, 3, backup | noReparse)
+        } catch {
+          throw new RepairRefused(ancestor, "unavailable ancestor")
+        }
+        try {
+          try {
+            info(handle)
+            ntfs(handle)
+          } catch {
+            throw new RepairRefused(ancestor, "reparse point or unqualified ancestor object")
+          }
+          safeAncestor(handle, ancestor)
+        } finally {
+          close(handle)
+        }
+        if (dirname(ancestor) === ancestor) break
+      }
+    },
+    repairFile(path) {
+      let handle: bigint
+      try {
+        // Only the owner's implicit metadata rights: a DACL that lost the owner's own read stays repairable.
+        handle = open(path, readControl | writeDac | readAttributes, 0, 3, backup | noReparse)
+      } catch {
+        throw new RepairRefused(path, "cannot hold the exact file for ACL repair")
+      }
+      try {
+        let file: Buffer
+        try {
+          file = info(handle)
+          ntfs(handle)
+        } catch {
+          throw new RepairRefused(path, "reparse point or unqualified file object")
+        }
+        if (file.readUInt32LE(0) & 0x10) throw new RepairRefused(path, "not a regular file")
+        if (file.readUInt32LE(40) !== 1) throw new RepairRefused(path, "hard link")
+        repairSecurity(handle, path, (sid) => {
+          if (sid !== owner) throw new RepairRefused(path, "wrong owner")
+        })
+        try {
+          privateHandle(handle, false)
+          return false
+        } catch (cause) {
+          if (
+            !(cause instanceof BackendError) ||
+            cause.operation !== "security-readback" ||
+            typeof cause.code !== "string"
+          )
+            throw cause
+        }
+        const sd = descriptor(false)
+        try {
+          const acl = new BigUint64Array(1)
+          if (s.GetSecurityDescriptorDacl(sd, new Uint32Array(1), acl, new Uint32Array(1)) === 0 || !acl[0])
+            throw error("repair-descriptor")
+          // Owner unchanged; protect this file's DACL. No directory ACE propagation or takeover.
+          const status = s.SetSecurityInfo(handle, 1, 0x80000004, null, null, acl[0], null)
+          if (status !== 0) throw new BackendError("repair-dacl", status)
+        } finally {
+          k.LocalFree(sd)
+        }
+        try {
+          privateHandle(handle, false)
+        } catch {
+          throw new RepairRefused(path, "its permissions changed but the private readback did not verify", true)
+        }
+        return true
+      } finally {
+        close(handle)
       }
     },
   }

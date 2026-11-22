@@ -69,7 +69,11 @@ export interface Backend {
   read(path: string, maxBytes: number): Uint8Array
   write(path: string, bytes: Uint8Array, replace: boolean): void
   stageAddress(path: string): AddressStage
-  lock(path: string): Release | null
+  lock(path: string, create?: boolean): Release | null
+  /** Read-only: refuse unless only trusted principals can rename, replace or reconfigure each ancestor. */
+  checkAncestors(path: string): void
+  /** Tighten one exact owner-held regular file's private metadata, then read it back; true when it changed. */
+  repairFile(path: string): boolean
   close(): void
 }
 
@@ -171,6 +175,36 @@ export class StoreError extends Error {
     readonly wrapped = false,
   ) {
     super(message)
+  }
+}
+
+/** Operator-only: the exact refused vault object and observed problem; never file contents. */
+export class RepairRefused extends Error {
+  constructor(
+    readonly path: string,
+    problem: string,
+    /** True only when this object's permissions were already changed before the refusal. */
+    readonly changed = false,
+  ) {
+    super(
+      `Cannot repair ${JSON.stringify(path)}: ${problem}. The vault owner must correct custody by hand before retrying.`,
+    )
+  }
+}
+
+/** A later refusal after earlier tightening: report exactly what changed, and nothing else. */
+export class RepairIncomplete extends Error {
+  constructor(
+    readonly tightened: readonly string[],
+    reason: string,
+    keyTightened: boolean,
+  ) {
+    super(
+      `${reason} Permissions already tightened before this stop: ${tightened.map((item) => JSON.stringify(item)).join(", ")}. No other object was changed.` +
+        (keyTightened
+          ? " The home key was among them, so its past secrecy cannot be assured; use commissioned retirement of the original grant, then enroll with a fresh key."
+          : ""),
+    )
   }
 }
 export class PublicationUnconfirmed extends Error {
@@ -540,7 +574,7 @@ export function prepareAddress(request: AddressRequest, bytes: Uint8Array) {
 /** Explicit vault path only; platform preparation happens before any K transaction or private-key access. */
 export async function open(
   path: string,
-  options: { create?: boolean; controls?: BackendControls } = {},
+  options: { create?: boolean; leaseOnly?: boolean; repair?: boolean; controls?: BackendControls } = {},
 ): Promise<Vault> {
   if (typeof Bun === "undefined" || process.arch !== "x64" || !isAbsolute(path))
     throw new StoreError("vault", "Unsupported runtime or vault path")
@@ -552,11 +586,29 @@ export async function open(
         : null
   if (!backend) throw new StoreError("vault", "Unsupported private-store platform")
   try {
-    backend.directory(path, options.create === true)
+    // Walk the real chain (volume GUID / procfs path), so a drive substitution or junction cannot hide an ancestor.
+    if (options.repair) {
+      let real: string
+      try {
+        real = backend.canonical(path).canonicalPath
+      } catch {
+        throw new RepairRefused(path, "the vault folder could not be resolved")
+      }
+      backend.checkAncestors(real)
+    }
+    const directory = (selected: string, create: boolean) => {
+      try {
+        backend.directory(selected, create)
+      } catch (error) {
+        if (options.repair) throw new RepairRefused(selected, "private directory custody could not be verified")
+        throw error
+      }
+    }
+    directory(path, options.create === true)
     const root = backend.canonical(path).canonicalPath
-    backend.directory(root, false)
-    backend.directory(join(root, "keys"), options.create === true)
-    backend.directory(join(root, "leases"), options.create === true)
+    directory(root, false)
+    if (!options.leaseOnly) directory(join(root, "keys"), options.create === true)
+    directory(join(root, "leases"), options.create === true)
     return new Vault(root, backend, options.controls)
   } catch (cause) {
     backend.close()
@@ -593,14 +645,21 @@ export class Vault {
       throw new StoreError("vault", "The private store must stay outside every enrolled copy root")
     return result
   }
-  lease(homeRoot: string, holder: LeaseHolder): HomeLease | Busy {
+  lease(homeRoot: string, holder: LeaseHolder, existingOnly = false): HomeLease | Busy {
     if (this.closed) throw new StoreError("vault", "The private store is closed")
     const home = this.backend.canonical(homeRoot)
     const name = createHash("sha256")
       .update("opencode-interlink-home-lease-v1\0")
       .update(home.canonicalPath)
       .digest("hex")
-    const releaseHandle = this.backend.lock(join(this.path, "leases", `${name}.lock`))
+    const leasePath = join(this.path, "leases", `${name}.lock`)
+    let releaseHandle: Release | null
+    try {
+      releaseHandle = this.backend.lock(leasePath, !existingOnly)
+    } catch (error) {
+      if (existingOnly) throw new RepairRefused(leasePath, "healthy existing home lease could not be secured")
+      throw error
+    }
     if (!releaseHandle) return busy("The enrolled home lease is held by another start or helper")
     const held: HeldLease = { home: structuredClone(home), released: false }
     const lease: HomeLease = Object.freeze({
@@ -617,11 +676,12 @@ export class Vault {
     this.leases.set(lease, held)
     try {
       // Diagnostic metadata is not ownership authority; the lock is never renamed or deleted.
-      this.backend.write(
-        join(this.path, "leases", `${name}.json`),
-        new TextEncoder().encode(InterlinkNetworkCodec.canonical({ ...holder, home: home.canonicalPath })),
-        true,
-      )
+      if (!existingOnly)
+        this.backend.write(
+          join(this.path, "leases", `${name}.json`),
+          new TextEncoder().encode(InterlinkNetworkCodec.canonical({ ...holder, home: home.canonicalPath })),
+          true,
+        )
     } catch (cause) {
       lease.release()
       throw cause
@@ -637,9 +697,9 @@ export class Vault {
   addressSettled(lease: HomeLease): Promise<void> {
     return this.leases.get(lease)?.publishing ?? Promise.resolve()
   }
-  private guard(): Release | null {
+  private guard(existingOnly = false): Release | null {
     if (this.closed) throw new StoreError("vault", "The private store is closed")
-    const native = this.backend.lock(join(this.path, "registry.lock"))
+    const native = this.backend.lock(join(this.path, "registry.lock"), !existingOnly)
     if (!native) return null
     try {
       this.controls.cut?.("guard-acquired")
@@ -700,6 +760,87 @@ export class Vault {
         cause instanceof BackendError ? cause.message : "The current host registry could not be verified",
         true,
       )
+    }
+  }
+
+  /** Copy one observed generation. Inspect never creates a guard or a directory. */
+  helperSnapshot(lease: HomeLease | undefined, firstEnrollment = false): Registry | Busy | null {
+    if (lease) this.requireHelper(lease)
+    const release = this.guard(lease === undefined)
+    if (!release) return busy("The host registry is busy")
+    try {
+      return this.readHeld()
+    } catch (error) {
+      if (firstEnrollment && lease && error instanceof BackendError && error.code === 2) return null
+      throw error
+    } finally {
+      release()
+    }
+  }
+
+  prepareKeys(lease: HomeLease, create: boolean) {
+    this.requireHelper(lease)
+    this.backend.directory(join(this.path, "keys"), create)
+  }
+
+  private requireHelper(lease: HomeLease) {
+    const held = this.requireLease(lease)
+    if (lease.holder.kind !== "helper")
+      throw new StoreError("vault", "This operation requires the stopped-home helper lease")
+    return held
+  }
+
+  /** Repair only ACL metadata on the shared registry and this exact home's verified key, not a directory tree. */
+  repairPermissions(lease: HomeLease, paths: FolderPaths, reference: Reference) {
+    const actual = this.bind(paths)
+    if (!same(actual.home, this.requireHelper(lease).home))
+      throw new StoreError("home-mismatch", "The repair target is not the leased home")
+    const guardPath = join(this.path, "registry.lock")
+    let release: Release | null
+    try {
+      release = this.guard(true)
+    } catch {
+      throw new RepairRefused(guardPath, "healthy existing registry guard could not be secured")
+    }
+    if (!release) return busy("The host registry is busy")
+    const tightened: string[] = []
+    let keyPath: string | undefined
+    const repair = (file: string) => {
+      try {
+        const changed = this.backend.repairFile(file)
+        if (changed) tightened.push(file)
+        return changed
+      } catch (cause) {
+        if (cause instanceof RepairRefused && cause.changed) tightened.push(file)
+        throw cause
+      }
+    }
+    try {
+      const registryTightened = repair(join(this.path, registryName))
+      const snapshot = this.readHeld()
+      const { value } = exactGrant(snapshot, actual, reference.profileID, reference.homeGrantID)
+      if (value.serviceID !== reference.serviceID || value.grant.bindingID !== reference.bindingID)
+        throw new StoreError("identity", "The enrollment reference does not match the repair target")
+      const id = InterlinkNetworkIdentity.keyID(InterlinkNetworkIdentity.readKey(value.grant.homePublicKey))
+      const stored = InterlinkNetworkCodec.body(keyReference, snapshot.keys[id])
+      if (
+        stored.kind !== "online-pkcs8" ||
+        stored.relativeFile !== `keys/${id}.pk8` ||
+        !same(stored.publicKey, value.grant.homePublicKey)
+      )
+        throw new StoreError("identity", "The target's exact key reference could not be verified")
+      keyPath = join(this.path, stored.relativeFile)
+      const keyTightened = repair(keyPath)
+      return { registryTightened, keyTightened }
+    } catch (cause) {
+      if (!tightened.length) throw cause
+      const reason =
+        cause instanceof StoreError || cause instanceof RepairRefused || cause instanceof BackendError
+          ? cause.message
+          : "Permission repair stopped before completion."
+      throw new RepairIncomplete(tightened, reason, keyPath !== undefined && tightened.includes(keyPath))
+    } finally {
+      release()
     }
   }
   publish(lease: HomeLease, expected: string | null, candidate: unknown): Publication | Busy {
@@ -1000,6 +1141,29 @@ export class Vault {
       return this.keyHeld(taken.registry, profile.enroll.keyID, profile.enroll.publicKey)
     } finally {
       taken.release()
+    }
+  }
+
+  /** Reuse the binding and protected-key checks for manual renewal; expiry is not a grant end. */
+  renewalKey(lease: HomeLease, paths: FolderPaths, snapshot: Registry, reference: Reference, at: number) {
+    const binding = this.bind(paths)
+    if (!same(binding.home, this.requireHelper(lease).home))
+      throw new StoreError("home-mismatch", "The renewal target is not the leased home")
+    const { profile, value, end } = exactGrant(snapshot, binding, reference.profileID, reference.homeGrantID, at)
+    requireActive(snapshot, profile, value)
+    if (end || value.serviceID !== reference.serviceID || value.grant.bindingID !== reference.bindingID)
+      throw new StoreError("identity", "The exact grant cannot be renewed")
+    if (unissuedOwnAddress(profile, value))
+      throw new StoreError("identity", "A signed own address lacks a retained issuance ID")
+    const release = this.guard()
+    if (!release) return busy("The host registry is busy")
+    try {
+      const current = this.readHeld()
+      if (current.generation !== snapshot.generation) return busy("The host registry changed during renewal")
+      const id = InterlinkNetworkIdentity.keyID(InterlinkNetworkIdentity.readKey(value.grant.homePublicKey))
+      return this.keyHeld(current, id, value.grant.homePublicKey)
+    } finally {
+      release()
     }
   }
 
@@ -1392,6 +1556,59 @@ function grant(profile: LoadedProfile, id: string, service: ServiceID): Grant {
     return value
   }
   throw new StoreError("identity", "The selected home grant is unavailable")
+}
+
+export function exactGrant(registry: Registry, binding: HomeBinding, profileID: HostID, id: string, at = Date.now()) {
+  const profile = localProfile(registry, profileID)
+  for (const recordID of profile.homeGrants) {
+    const raw = profile.records[recordID]
+    if (!isObject(raw) || !isObject(raw.body) || !isObject(raw.body.data) || raw.body.data.grantID !== id) continue
+    const service = InterlinkNetworkCodec.body(scalar.service, raw.body.data.serviceID)
+    const value = grant(profile, id, service)
+    if (!same(binding, InterlinkNetworkCodec.body(bindingShape, registry.bindings[value.grant.bindingID])))
+      throw new StoreError("home-mismatch", "The original grant does not bind these actual folders")
+    const own = ownIdentity(profile, value)
+    return { profile, value, own, end: ended(profile, value, own.admission, at) }
+  }
+  throw new StoreError("identity", "The original home grant is unavailable")
+}
+
+export function helperProfile(registry: Registry) {
+  const profile = localProfile(registry, registry.activeProfileID)
+  if (registry.formatMinor !== 0 || profile.state !== "active" || profile.requiredFeatures.length)
+    throw new StoreError("identity", "This profile cannot accept stopped-home mutations")
+  return profile
+}
+
+/** Enrollment recovery may reuse one already published grant for the exact bound objects, never a copy's pointer. */
+export function existingGrant(registry: Registry, binding: HomeBinding, at: number) {
+  const profile = helperProfile(registry)
+  const bindings = new Set(
+    Object.entries(registry.bindings)
+      .filter(([, item]) => same(item, binding))
+      .map(([id]) => id),
+  )
+  const matches = Object.entries(profile.selected).flatMap(([service, id]) => {
+    const value = grant(profile, id, InterlinkNetworkCodec.body(scalar.service, service))
+    if (!bindings.has(value.grant.bindingID)) return []
+    const own = ownIdentity(profile, value)
+    const end = ended(profile, value, own.admission, at)
+    if (end?.type === "held") throw new StoreError("identity", "The prior home grant has unverified terminal authority")
+    return end ? [] : [value]
+  })
+  if (matches.length > 1) throw new StoreError("identity", "The actual folders match conflicting current home grants")
+  return matches[0]
+}
+
+export function unissuedOwnAddress(profile: LoadedProfile, own: Grant) {
+  const history: AddressHistory = {
+    issued: new Set(profile.issuedHashes),
+    versions: new Map(),
+    floor: 0n,
+    unissued: false,
+  }
+  registeredAddress(profile, own, history)
+  return history.unissued
 }
 function ownIdentity(profile: LoadedProfile, value: Grant): OwnHomeIdentity {
   const context: ContextID = `host:${profile.hostID}`
