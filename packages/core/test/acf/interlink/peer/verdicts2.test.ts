@@ -411,7 +411,7 @@ routes.live("K-FI-S72 fenced over K's real fence, a crash after it, then the swe
 )
 
 routes.live(
-  "K-FI-S74: linked while the native prompt is held; a prompt landed by then, or a late peer session, fails",
+  "K-FI-S74: the native start held, the peer start prepared beside it after the release; the stage holding the peer start instead, a prompt landed by then, or a late peer session, fails",
   () =>
     Effect.gen(function* () {
       const made = yield* parts("classified", { validity: validityDouble(() => valid).read })
@@ -420,15 +420,23 @@ routes.live(
       yield* receipt(made.base, { id: S, kind: "start", decision: "pending" })
       yield* local(made, { id: T, kind: "task", created: true, admitted: "pending", state: "open" })
       const before = yield* rowsNow(made)
-      yield* setRow(made, S, { created_at: NOW + 1_000, admitted: "read" })
+      // The second boot: the native start's prompt enters the hook at +1 s, K's branch is released at +4 s, the peer
+      // start's session is made at +5 s, and the native prompt lands at +21 s.
+      yield* setRow(made, S, { created_at: NOW + 5_000, admitted: "read" })
       yield* setReceipt(made, S, { decision: "accepted" })
-      yield* setRow(made, T, { admitted: "read", created_at: NOW, time_admitted: NOW + 20_000 })
+      yield* setRow(made, T, { admitted: "read", created_at: NOW - 60_000, time_admitted: NOW + 21_000 })
       const after = yield* rowsNow(made)
       const run = observe({
         status: { "linked.own": words.links(undefined) },
         rows: { "a.before": before, a: after },
         metadata: { peer: { id: S, kind: "task", task: S, service: A, delivery: "uncertain" } },
         facts: {
+          "local.held.hooked": true,
+          "local.held.prompted": false,
+          "local.held.entered": NOW + 1_000,
+          "peer.held.exists": false,
+          release: NOW + 4_000,
+          "local.linked.hooked": true,
           "local.linked.prompted": false,
           "local.after.prompted": true,
           "peer.after.exists": true,
@@ -436,9 +444,38 @@ routes.live(
         },
       })
       expectPass("K-FI-S74", run)
+      // The harness's first run, an unheld branch that won the race: the stage held the peer start, the native start
+      // not yet in the hook.
+      expectFail(
+        "K-FI-S74",
+        withFacts(run, { "local.held.hooked": false, "local.held.entered": null, "peer.held.exists": true }),
+        "the native start's first prompt held in the hook",
+      )
+      expectFail("K-FI-S74", withFacts(run, { "peer.held.exists": true }), "the peer start not prepared")
+      expectFail(
+        "K-FI-S74",
+        withFacts(run, { "local.held.entered": NOW + 4_500 }),
+        "held in the hook before K's branch went on",
+      )
       expectFail("K-FI-S74", withFacts(run, { "local.linked.prompted": true }), "still held")
+      expectFail("K-FI-S74", withFacts(run, { "local.linked.hooked": false }), "still held in the hook")
+      yield* setRow(made, S, { created_at: NOW + 3_000 })
+      expectFail("K-FI-S74", withRows(run, { a: yield* rowsNow(made) }), "prepared after K's branch went on")
       yield* setRow(made, S, { created_at: NOW + 30_000 })
       expectFail("K-FI-S74", withRows(run, { a: yield* rowsNow(made) }), "before the native start's first prompt")
+      // The plan: A's second boot holds K's branch at the prepass's cut, the held probes come before the release, and
+      // the release before the linked reading.
+      const steps = plans["K-FI-S74"].steps
+      const second = steps.flatMap((step, i) => (step.step === "start" && step.home === "a" ? [i] : [])).at(-1)!
+      const boot = steps[second]!
+      expect(
+        boot.step === "start" &&
+          (boot.boot?.cuts ?? []).some((cut) => cut.cut === "k.branch.after-prepass" && cut.action === "hold"),
+      ).toBe(true)
+      const index = (as: string) => steps.findIndex((step: Step) => "as" in step && step.as === as)
+      const release = steps.findIndex((step) => step.step === "release" && step.cut === "k.branch.after-prepass")
+      expect(second < release && index("local.held") < release && index("peer.held") < release).toBe(true)
+      expect(index("local.held") > second && release < index("linked.own")).toBe(true)
     }),
 )
 

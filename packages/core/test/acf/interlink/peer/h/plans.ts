@@ -192,7 +192,9 @@ export type Step =
   /**
    * Native's own account of the session a first task made: the recorded call's item (a start's session at its
    * recipient), or the local start whose first prompt is `prompt`. Records `<as>.exists`, `<as>.prompted` (its first
-   * prompt is a user message there) and `<as>.at` (epoch ms), read through native's API on the running home.
+   * prompt is a user message there) and `<as>.at` (epoch ms), read through native's API on the running home. On a boot
+   * with `slowPromptMs`, also `<as>.hooked` (that first prompt has entered the slow hook and not left it) and
+   * `<as>.entered` (epoch ms it entered, `null` if it has not), from the hook's own events.
    */
   | {
       readonly step: "probe"
@@ -916,7 +918,15 @@ const s72Kept: Plan = {
   notes: `${S72_NOTE} No retirement: B restarts with defaults, admits the message and prepares the start; the start's session title is the harness's to answer.`,
 }
 
-/** S74: a native first preparation held past K's shortened `bootStageMs`, with a peer start pending at the same boot. */
+/**
+ * S74: a native first preparation held past K's shortened `bootStageMs`, with a peer start pending at the same boot.
+ * Native's stage prepares its rows one after another (`il/lifecycle.ts:612-631`: starts with no session first, then
+ * each recipient's), and a first prompt waits on the prompt hooks (`il/send.ts:601-612`). So which start the stage holds
+ * depends on whether K is `classified` when the stage reaches the peer start: if it is, the guard lets the stage
+ * prepare it, and the stage holds there. K's branch is therefore held at its prepass's cut until the stage has passed
+ * the peer start, below `classified`, and is holding the native start's first prompt; after the release the worker
+ * prepares the peer start beside it, in its own fiber (`peer/receive.ts:918-931`).
+ */
 const SLOW = 20_000
 const s74: Plan = {
   case: "K-FI-S74",
@@ -944,7 +954,25 @@ const s74: Plan = {
     { step: "read", home: "a", as: "a.before" },
     { step: "reply", home: "a", to: "Fixture S74 local", with: { text: "Fixture S74 local read" } },
     { step: "reply", home: "a", to: "Fixture S74 peer", with: { text: "Fixture S74 peer read" } },
-    { step: "start", home: "a", boot: { settings: { bootStageMs: 1_000 }, slowPromptMs: SLOW } },
+    {
+      step: "start",
+      home: "a",
+      boot: {
+        cuts: [{ cut: "k.branch.after-prepass", action: "hold", fire: "once" }],
+        settings: { bootStageMs: 1_000 },
+        slowPromptMs: SLOW,
+      },
+    },
+    { step: "reached", home: "a", cut: "k.branch.after-prepass" },
+    {
+      step: "elapse",
+      ms: 3_000,
+      why: "below classified the stage passes the peer start and holds the native start's first prompt in the hook",
+    },
+    { step: "probe", home: "a", prompt: "Fixture S74 local", as: "local.held" },
+    { step: "probe", home: "a", item: "peer", as: "peer.held" },
+    { step: "clock", as: "release" },
+    { step: "release", home: "a", cut: "k.branch.after-prepass" },
     { step: "session", home: "a", as: "a.view" },
     own("a", "a.view", { links: "on" }, "linked.own"),
     { step: "clock", as: "linked.at" },
@@ -956,7 +984,7 @@ const s74: Plan = {
     { step: "read", home: "a", as: "a" },
   ],
   notes:
-    "CP-ocp-115 chooses the slow native preparation (a fixture prompt hook); every first prompt on those boots waits in it, the peer start's included. Shutdown during both stays at its D test (LS-M02). The start sessions' titles are the harness's to answer.",
+    "CP-ocp-115 chooses the slow native preparation (a fixture prompt hook); every first prompt on those boots waits in it, the peer start's included. The second boot holds K's branch at its prepass's cut until the stage holds the native start (an unheld branch races the stage, and when it wins the stage prepares the peer start first and holds there). Shutdown during both stays at its D test (LS-M02). The start sessions' titles are the harness's to answer.",
 }
 
 /** S75: a close committed before a crash, its report due; a remote send before `linked` refused, then made. */
