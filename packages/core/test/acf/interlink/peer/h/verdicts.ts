@@ -5,7 +5,7 @@
 // Tranche 1: K-H-SMOKE's K part, K-T-COLLECTOR, K-FI-NH1 (d), NH12 (c) and (f), NH7 with BARRIER and H2a, S83,
 // END-COPY-OWNER and NH10. Tranche 2: K-H-RETRY, K-H-PASSIVE, S72, S74, S75, RK2c, R1M1's restart side,
 // END-RESTART-GRACE's known side, NH11 (h) and (i), H2b-d, R1H2, NH4 (p), K-CTL-6, NH10's exposed items and the
-// co-owner's checks 1 and 2. Synthetic IDs only.
+// co-owner's checks 1 and 2. Later in slice 8: K-H-WAITING, with its control and restored side. Synthetic IDs only.
 import { defaults, peerDefaults } from "@opencode/core/acf/interlink/contract"
 import { InterlinkNetworkSettings } from "@opencode/core/acf/interlink/network/settings"
 import { InterlinkPeerScope } from "@opencode/core/acf/interlink/peer/scope"
@@ -1140,26 +1140,20 @@ export const h2c = verdict("K-FI-H2c", (judge) => {
  * Stops when empty, proved by time: after A's last open relationship closed (T's `time_closed` at A, A's own clock for
  * an end, B's decision for a return), at most one `k.worker.after-scan`, the final scan, by the close plus one check
  * period and the margin; after that bound, no scan and no validity read for the rest of the window. A worker that
- * re-arms its check scans again by the close plus two periods. Hit times are the child's `at`, taken at the cut.
+ * re-arms its check scans again by the close plus two periods. Hit times are the child's `at`, taken at the cut; a hit
+ * belongs to the window by the child's `cutSequence` between its mark and end beacons, never by comparing clocks.
  */
-const quietAfter = (judge: Judge, mark: string, noRead: boolean) => {
-  // The scan rule reads wall times, and the worker sleeps relative times against wall deadlines: a wall step inside
-  // the window moves its scans without any change in K. Such a run is inconclusive, and is rerun.
-  const [wallFrom, monoFrom, wallTo, monoTo] = [`${mark}.at`, `${mark}.mono`, `${mark}.end`, `${mark}.end.mono`].map(
-    (name) => judge.fact(name),
-  )
-  judge.that(
-    [wallFrom, monoFrom, wallTo, monoTo].every((value) => typeof value === "number"),
-    "the window's wall and monotonic clocks recorded at the mark and at its end",
-  )
-  const wall = (wallTo as number) - (wallFrom as number)
-  const mono = (monoTo as number) - (monoFrom as number)
-  judge.unless(
-    Math.abs(wall - mono) > H2D_CLOCK_STEP_TOLERANCE_MS,
-    `wall clock stepped in the window (wall ${wall} ms, monotonic ${mono} ms): inconclusive, rerun`,
-  )
-  const closed = judge.out(judge.rows("a"), judge.id("t"))?.time_closed ?? null
-  judge.that(closed !== null, "A: T's close time recorded")
+const quietAfter = (
+  judge: Judge,
+  mark: string,
+  noRead: boolean,
+  side = "A",
+  close: () => number | null = () => judge.out(judge.rows("a"), judge.id("t"))?.time_closed ?? null,
+  what = "T's close time",
+) => {
+  steady(judge, mark)
+  const closed = close()
+  judge.that(closed !== null, `${side}: ${what} recorded`)
   const bound = closed! + H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS
   const last = (name: string) => {
     const hits = judge.fact(name)
@@ -1168,33 +1162,62 @@ const quietAfter = (judge: Judge, mark: string, noRead: boolean) => {
   }
   const wakes = judge.fact(`${mark}.wakes`)
   const wake = last(`${mark}.wakes`)
-  judge.that(typeof wakes === "number" && wakes <= 1, "A: at most one worker scan after the close, the final one")
+  judge.that(typeof wakes === "number" && wakes <= 1, `${side}: at most one worker scan after the close, the final one`)
   judge.that(
     wake === undefined || (typeof wake === "number" && wake >= closed! && wake <= bound),
-    "A: the final scan by the close plus one check period; no scan after that bound",
+    `${side}: the final scan by the close plus one check period; no scan after that bound`,
   )
   const read = last(`${mark}.reads`)
-  judge.that(read === undefined || (typeof read === "number" && read <= bound), "A: no validity read after that bound")
-  if (noRead) judge.that(judge.fact(`${mark}.reads`) === 0, "A: no validity read in that window")
+  judge.that(
+    read === undefined || (typeof read === "number" && read <= bound),
+    `${side}: no validity read after that bound`,
+  )
+  if (noRead) judge.that(judge.fact(`${mark}.reads`) === 0, `${side}: no validity read in that window`)
 }
 /**
- * A's own links line at the window's end (`<mark>.own`). N's fatal listener path emits `dispatch-off` with no cut
- * (`network/transport.ts:404-409`); K takes the links off and wakes its worker (`peer/scope.ts:241-248`), and the line
- * is where that shows. Linked runs must still read on; a links-off run must still read off, for its own cause.
+ * A window whose times the verdict reads must not hold a wall-clock step. The worker sleeps relative times against
+ * wall deadlines, so a wall step inside the window, in either process, moves its scans or the window's ends without
+ * any change in K: such a run is inconclusive, and is rerun. Each process is held to its own pair, the controller's at
+ * the mark and the window's end and the child's at its beacons: a monotonic clock is process-relative (Bun's
+ * `process.hrtime` on Windows), so `mono` is never compared across processes.
  */
-const linksAtEnd = (judge: Judge, mark: string, off?: string) => {
+const steady = (judge: Judge, mark: string) => {
+  const pairs = [
+    ["the controller", `${mark}.at`, `${mark}.mono`, `${mark}.end`, `${mark}.end.mono`],
+    ["the child", `${mark}.child.at`, `${mark}.child.mono`, `${mark}.child.end`, `${mark}.child.end.mono`],
+  ] as const
+  for (const [who, ...names] of pairs) {
+    const [wallFrom, monoFrom, wallTo, monoTo] = names.map((name) => judge.fact(name))
+    judge.that(
+      [wallFrom, monoFrom, wallTo, monoTo].every((value) => typeof value === "number"),
+      `${who}'s wall and monotonic clocks recorded at the mark and at the window's end`,
+    )
+    const wall = (wallTo as number) - (wallFrom as number)
+    const mono = (monoTo as number) - (monoFrom as number)
+    judge.unless(
+      Math.abs(wall - mono) > H2D_CLOCK_STEP_TOLERANCE_MS,
+      `wall clock stepped in the window, in ${who} (wall ${wall} ms, monotonic ${mono} ms): inconclusive, rerun`,
+    )
+  }
+}
+/**
+ * A home's own links line at the window's end (`<mark>.own`). N's fatal listener path emits `dispatch-off` with no
+ * cut (`network/transport.ts:404-409`); K takes the links off and wakes its worker (`peer/scope.ts:241-248`), and the
+ * line is where that shows. Linked runs must still read on; a links-off run must still read off, for its own cause.
+ */
+const linksAtEnd = (judge: Judge, mark: string, off?: string, side = "A") => {
   const end = links(judge.status(`${mark}.own`))
   if (off === undefined) {
     judge.that(
       end?.type === "on",
-      "A's links stayed on through the window (a links-off line here means A's links went off during the window)",
+      `${side}'s links stayed on through the window (a links-off line here means ${side}'s links went off during the window)`,
     )
     return
   }
   const start = links(judge.status(off))
   judge.that(
     end?.type === "links-off" && start?.type === "links-off" && end.cause === start.cause,
-    "A's links still off at the window's end, for the same cause",
+    `${side}'s links still off at the window's end, for the same cause`,
   )
 }
 /** H2d at A: T closed by A's own reading of the store, the scope ended and swept, and nothing else to B. */
@@ -1260,6 +1283,101 @@ export const h2dHeld = verdict("K-FI-H2d held", (judge) => {
   judge.that(listed.length > 0 && listed.every((line) => line.state === "held"), "A's scope with B read held")
   closedByCheck(judge)
   linksAtEnd(judge, "after")
+})
+
+/**
+ * K-H-WAITING's restored side: after the clean record, the restore read by B's check keeps its re-trigger's key, so the
+ * next scan, at once, re-drives and admits the waiting message (`3a2d62d943`). This bounds the admission after the
+ * restore; without the kept key it comes at the next check, a period later (5 s here). It allows for the rest of the
+ * restore's own pass, whose reconcile page toward the stopped A is refused at connect.
+ */
+export const RESTORE_CYCLE_MS = 2_000
+/** A step's own receipt time (the controller's) may follow the record's publication, which the home can read first. */
+export const WAITING_SLACK_MS = 1_500
+const admittedNow = (row: PeerRow | undefined) => row?.admitted === "admitted" || row?.admitted === "read"
+
+/**
+ * K-H-WAITING (the co-owner's held message-only finding, live): a message waiting at B, which opens no relationship,
+ * keeps B's open-relationship check armed: B rereads its scope with A every period while the message waits, reads A's
+ * retirement within one period, withdraws the message as ended, ends and sweeps the scope, then goes quiet.
+ */
+export const waitingEnded = verdict("K-H-WAITING", (judge) => {
+  const a = String(judge.fact("a.service"))
+  const m = judge.id("m")
+  const reads = judge.fact("armed.reads")
+  judge.that(
+    typeof reads === "number" && reads >= 2,
+    "B: while only the message waited, its check reread the scope with A each period (two reads in two periods)",
+  )
+  judge.that(judge.fact("retirement.result") === "retired", "the helper retired A while B ran")
+  const atB = judge.rows("b")
+  judge.that(judge.receipt(atB, m)?.decision === "accepted", "B: the message's receipt accepted")
+  withdrawnByEnd(judge, atB, m, "B")
+  sweptWith(judge, atB, a, "B", "other")
+  const ended = scopesWith(atB, a)[0]?.since ?? null
+  const [from, to] = [judge.fact("retiring"), judge.fact("retired")]
+  judge.that(
+    typeof from === "number" &&
+      typeof to === "number" &&
+      ended !== null &&
+      ended >= from &&
+      ended <= to + H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS,
+    "B: its scope ended within one check period of A's retirement",
+  )
+  quietAfter(judge, "after", false, "B", () => ended, "its scope's end time")
+  linksAtEnd(judge, "after", undefined, "B")
+})
+
+/** K-H-WAITING's control: the message admitted at once, so nothing at B waits or is open: no check, no read. */
+export const waitingKept = verdict("K-H-WAITING control", (judge) => {
+  const a = String(judge.fact("a.service"))
+  const atB = judge.rows("b")
+  judge.that(admittedNow(judge.peerRow(atB, judge.id("m"))), "B: the message admitted at once")
+  judge.that(judge.fact("retirement.result") === "retired", "the helper retired A while B ran")
+  judge.that(
+    scopesWith(atB, a)[0]?.state === "valid",
+    "B: its scope with A still valid: nothing open and nothing waiting, so B read nothing",
+  )
+  const retired = judge.fact("retired")
+  quietAfter(judge, "idle", true, "B", () => (typeof retired === "number" ? retired : null), "A's retirement time")
+  linksAtEnd(judge, "idle", undefined, "B")
+})
+
+/**
+ * K-H-WAITING's restored side (N4a, A the publisher): B's check, armed by the waiting message alone, reads the hold
+ * and then the clean record; the restore re-drives the message in its own scan.
+ */
+export const waitingRestored = verdict("K-H-WAITING restored", (judge) => {
+  const a = String(judge.fact("a.service"))
+  const m = judge.id("m")
+  for (const name of ["b.held", "b.held.again"]) {
+    const listed = scopes(judge.status(name))
+    judge.that(listed.length > 0 && listed.every((line) => line.state === "held"), `${name}: B's scope with A held`)
+  }
+  steady(judge, "resolved")
+  const atB = judge.rows("b")
+  const scope = scopesWith(atB, a)[0]
+  judge.that(scope?.state === "valid", "B: its scope with A valid again, restored")
+  const restored = scope?.since ?? null
+  const published = judge.fact("valid.at")
+  judge.that(
+    restored !== null &&
+      typeof published === "number" &&
+      restored >= published - WAITING_SLACK_MS &&
+      restored <= published + H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS,
+    "B: the restore read within one check period of the clean record",
+  )
+  const admitted = judge.fact("admits.last")
+  judge.that(judge.fact("admits") === 1, "B: one admission after the clean record, the waiting message's")
+  judge.that(
+    restored !== null &&
+      typeof admitted === "number" &&
+      admitted >= restored &&
+      admitted - restored <= RESTORE_CYCLE_MS,
+    `B: the waiting message admitted in the restore's own scan, within ${RESTORE_CYCLE_MS} ms`,
+  )
+  judge.that(admittedNow(judge.peerRow(atB, m)), "B: the message admitted")
+  judge.that(judge.receipt(atB, m)?.decision === "accepted", "B: the message's receipt accepted")
 })
 
 /**
@@ -1440,6 +1558,9 @@ export const verdicts = {
   "K-FI-H2d linked": h2dLinked,
   "K-FI-H2d control": h2dKept,
   "K-FI-H2d held": h2dHeld,
+  "K-H-WAITING": waitingEnded,
+  "K-H-WAITING control": waitingKept,
+  "K-H-WAITING restored": waitingRestored,
   "K-FI-R1H2": r1h2,
   "K-FI-R1H2 hazard": r1h2Hazard,
   "K-FI-R1H2 done": r1h2Done,

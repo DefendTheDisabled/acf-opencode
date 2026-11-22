@@ -117,10 +117,12 @@ export type Step =
   | { readonly step: "reached"; readonly home: Home; readonly cut: KCut | NCut }
   | { readonly step: "release"; readonly home: Home; readonly cut: KCut | NCut }
   /**
-   * Remember where the home's reported cuts stand now, for a later `count`. Records `<as>.at` (wall, epoch ms) and
-   * `<as>.mono`, both read at the same instant. `mono` (here, on `clock` and on every cut event) is milliseconds on
-   * the host's monotonic clock, comparable across the controller and its children (`process.hrtime`), never the wall
-   * clock.
+   * Remember where the home's reported cuts stand now, for a later `count`. Records the controller's pair, `<as>.at`
+   * (wall, epoch ms) and `<as>.mono`, read at one instant, and the child's own pair at its mark beacon, `<as>.child.at`
+   * and `<as>.child.mono`. `mono` (here, on `clock` and on every cut event) is milliseconds on that process's own
+   * monotonic clock: Bun's `process.hrtime` is process-relative on Windows (Bun 1.4.2), so a `mono` is compared only
+   * with the same process's, never across processes. Cuts belong to the window by the child's `cutSequence` between
+   * its mark and end beacons.
    */
   | { readonly step: "mark"; readonly home: Home; readonly as: string }
   /**
@@ -135,7 +137,11 @@ export type Step =
       readonly since?: string
       readonly as: string
     }
-  /** The harness's own clock now, in epoch milliseconds: `facts[as]`; and `facts[<as>.mono]`, read at the same instant. */
+  /**
+   * The harness's own clock now, in epoch milliseconds: `facts[as]`; and `facts[<as>.mono]`, read at the same instant.
+   * At a window's end (`as` = `<mark>.end`) the child's own pair at its end beacon too: `<mark>.child.end` and
+   * `<mark>.child.end.mono`.
+   */
   | { readonly step: "clock"; readonly as: string }
   /**
    * The running home's own peer endpoint for its current boot, as its child witnessed the issued listener at
@@ -863,8 +869,9 @@ const s72: Plan = {
 
 /**
  * S72 fenced needs B, live, to read A's end. A waiting input's guard asks for one reread and the worker's reread then
- * clears its key (`peer/inputs.ts:148-149`, `worker.ts:194-209, 317-324`), and a message arms no open-relationship
- * check (`worker.ts:69-93`). So an open inbound task in the same scope (it waits too) arms B's check, every 5 s here.
+ * clears its key (`peer/inputs.ts:148-149`, `worker.ts:317-324`). An open inbound task in the same scope (it waits
+ * too) arms B's open-relationship check, every 5 s here. Since slice 8's waiting-input fix the waiting message arms it
+ * as well (`worker.ts`'s `openScopes`); T stays, so the verdict on T stands.
  */
 const S72_FENCED_B = {
   state: "linked",
@@ -1333,15 +1340,16 @@ export const H2D_CHECK_MS = 5_000
  */
 export const H2D_FINAL_SCAN_MARGIN_MS = 2_000
 /**
- * Wall and monotonic elapsed time over an H2d window agree to well within this unless the wall clock stepped: NTP
- * slewing moves at most about 8 ms over 15 s, and each pair is read at one instant. It stays far below the margin, so
- * a judged run's scan times cannot have moved past the bound.
+ * Wall and monotonic elapsed time over an H2d window, in one process, agree to well within this unless the wall clock
+ * stepped: NTP slewing moves at most about 8 ms over 15 s, and each pair is read at one instant. It stays far below the
+ * margin, so a judged run's scan times cannot have moved past the bound. The controller and the child are each held to
+ * it over their own pairs.
  */
 export const H2D_CLOCK_STEP_TOLERANCE_MS = 200
 const CHECK_5S = { settings: { peer: { openCheckMs: H2D_CHECK_MS } } } as const
-const quiet = (as: string): readonly Step[] => [
-  { step: "settle", home: "a", session: "a.caller" },
-  { step: "mark", home: "a", as },
+const quiet = (as: string, home: Home = "a", session = "a.caller"): readonly Step[] => [
+  { step: "settle", home, session },
+  { step: "mark", home, as },
   {
     step: "elapse",
     ms: 3 * H2D_CHECK_MS,
@@ -1350,11 +1358,11 @@ const quiet = (as: string): readonly Step[] => [
   // The window's end on both clocks: a wall step inside the window makes its scan times unreadable (the worker
   // compares wall deadlines but sleeps relative times), so the verdict is inconclusive rather than pass or fail.
   { step: "clock", as: `${as}.end` },
-  { step: "count", home: "a", cut: "k.worker.after-scan", since: as, as: `${as}.wakes` },
-  { step: "count", home: "a", cut: "n.store.validity-return", since: as, as: `${as}.reads` },
-  // A's own links line at the window's end: N's fatal listener path (`dispatch-off`) has no cut, so links that went
-  // off during the window show only here.
-  { step: "call", home: "a", session: "a.caller", tool: "session_status", args: {}, as: `${as}.own` },
+  { step: "count", home, cut: "k.worker.after-scan", since: as, as: `${as}.wakes` },
+  { step: "count", home, cut: "n.store.validity-return", since: as, as: `${as}.reads` },
+  // The home's own links line at the window's end: N's fatal listener path (`dispatch-off`) has no cut, so links that
+  // went off during the window show only here.
+  { step: "call", home, session, tool: "session_status", args: {}, as: `${as}.own` },
 ]
 const h2dEnd: readonly Step[] = [
   { step: "stop", home: "b" },
@@ -1429,6 +1437,98 @@ const h2dHeld: Plan = {
     { step: "read", home: "a", as: "a" },
   ],
   notes: `Needs N4a, in its order: B stopped for the signed write, A live. A's scope with B is durably held, with T open in it, when the stopped B retires; B is not restarted (its own side is the off and linked variants'). ${H2D_NOTE}`,
+}
+
+/**
+ * K-H-WAITING (the co-owner's held message-only finding, live): a message waiting at B opens no relationship, yet keeps
+ * B's open-relationship check armed (`peer/worker.ts`'s `openScopes`, `InterlinkPeerInputs.waiting`), so B, live, reads
+ * A's end, or a hold that resolves, within one check period, and then disarms. B's check period is H2d's, so the
+ * final-scan rule is H2d's (`H2D_CHECK_MS`, `H2D_FINAL_SCAN_MARGIN_MS`).
+ */
+const WAITING_B = {
+  state: "linked",
+  boot: { settings: { peer: { sampleAgeMs: -1, openCheckMs: H2D_CHECK_MS } } },
+} as const
+const WAITING_DEFAULTS = { settings: { peer: { openCheckMs: H2D_CHECK_MS } } } as const
+const WAITING_TEXT = "Fixture K-H-WAITING message"
+const waitingMessage: readonly Step[] = [
+  { step: "session", home: "a", as: "a.caller" },
+  { step: "session", home: "b", as: "b.r" },
+  send("a", "a.caller", message("b", "b.r", WAITING_TEXT), "m"),
+]
+/** Two check periods while the message waits: under the fix B's check rereads its scope with A in each. */
+const twoPeriods = (why: string): Step => ({
+  step: "elapse",
+  ms: 2 * H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS,
+  why,
+})
+const WAITING_NOTE =
+  "No end hint is produced, by construction: A is stopped, and B holds no owed item for A and makes no call toward it, so only B's check reads the end."
+const waitingEnded: Plan = {
+  case: "K-H-WAITING",
+  setup: { a: linked, b: WAITING_B },
+  steps: [
+    ...waitingMessage,
+    { step: "mark", home: "b", as: "armed" },
+    twoPeriods("B's check rereads A's scope each period while only the message waits"),
+    { step: "count", home: "b", cut: "n.store.validity-return", since: "armed", as: "armed.reads" },
+    { step: "stop", home: "a" },
+    { step: "clock", as: "retiring" },
+    { step: "helper", home: "a", action: "retire", as: "retirement" },
+    { step: "clock", as: "retired" },
+    { step: "session", home: "b", as: "b.view" },
+    peers("b", "b.view", { scopes: "ended" }, "b.ended", MINUTE),
+    ...quiet("after", "b", "b.view"),
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+  ],
+  notes: `At B every sample is stale (\`sampleAgeMs: -1\`), so the accepted message waits, pending, and B stays live throughout. No reply is armed at B for the message, so a turn there fails the run. ${WAITING_NOTE} After A's retirement B's next check reads the end, withdraws the message ("relationship ended"), ends and sweeps the scope; with nothing left waiting, its next check finds nothing and arms nothing.`,
+}
+const waitingKept: Plan = {
+  case: "K-H-WAITING control",
+  setup: { a: linked, b: { state: "linked", boot: WAITING_DEFAULTS } },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    { step: "session", home: "b", as: "b.r" },
+    { step: "reply", home: "b", to: WAITING_TEXT, with: { text: `${WAITING_TEXT} read` } },
+    send("a", "a.caller", message("b", "b.r", WAITING_TEXT), "m"),
+    { step: "settle", home: "b", session: "b.r" },
+    { step: "stop", home: "a" },
+    { step: "helper", home: "a", action: "retire", as: "retirement" },
+    { step: "clock", as: "retired" },
+    ...quiet("idle", "b", "b.r"),
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+  ],
+  notes:
+    "The same scope with the message admitted at once (default sample age): nothing open and nothing waiting at B, so B arms no check and reads nothing after A's retirement; its scope stays valid. The message's turn is answered by the armed reply.",
+}
+const waitingRestored: Plan = {
+  case: "K-H-WAITING restored",
+  setup: { a: linked, b: WAITING_B },
+  steps: [
+    ...waitingMessage,
+    // N4a's order: A, the publisher, published normally and is stopped before the signed write; B stays live and
+    // reads held. A is not restarted.
+    { step: "stop", home: "a" },
+    { step: "conflict", home: "a", action: "equivocate", as: "held" },
+    { step: "session", home: "b", as: "b.view" },
+    peers("b", "b.view", { scopes: "held" }, "b.held", MINUTE),
+    // B restarts with the default sample age, so a fresh sample can admit; the hold, and the message, stay.
+    { step: "stop", home: "b" },
+    { step: "start", home: "b", boot: WAITING_DEFAULTS },
+    { step: "reply", home: "b", to: WAITING_TEXT, with: { text: `${WAITING_TEXT} read` } },
+    peers("b", "b.view", { scopes: "held" }, "b.held.again", MINUTE),
+    { step: "mark", home: "b", as: "resolved" },
+    { step: "conflict", home: "a", action: "resolve", as: "valid" },
+    twoPeriods("B's check reads the clean record within one period; the restore admits the message in its own scan"),
+    { step: "clock", as: "resolved.end" },
+    { step: "count", home: "b", cut: "il.admit.after-enqueue", since: "resolved", as: "admits" },
+    { step: "settle", home: "b", session: "b.r" },
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+  ],
+  notes: `Needs N4a with A as the publisher: A stopped for both signed writes, B live reading held, then valid on the same admission. B first holds the message waiting (\`sampleAgeMs: -1\`); its check, armed by the waiting message alone, reads the hold. Restarted with the default sample age, B's check keeps reading held; after the clean record its check reads valid with the stored pair, the restore keeps its re-trigger's key, and the next scan, at once, re-drives and admits the message (\`3a2d62d943\`). Before the fix it was admitted only at the next check, a period later. ${WAITING_NOTE}`,
 }
 
 /** R1H2, NH4 (p) and K-CTL-6: the pre-K build on a K-migrated home. */
@@ -1701,6 +1801,9 @@ export const plans: Readonly<Record<CaseName, Plan>> = {
   "K-FI-H2d linked": h2dLinked,
   "K-FI-H2d control": h2dKept,
   "K-FI-H2d held": h2dHeld,
+  "K-H-WAITING": waitingEnded,
+  "K-H-WAITING control": waitingKept,
+  "K-H-WAITING restored": waitingRestored,
   "K-FI-R1H2": r1h2,
   "K-FI-R1H2 hazard": r1h2Hazard,
   "K-FI-R1H2 done": r1h2Done,

@@ -2,11 +2,14 @@ export * as InterlinkPeerWorker from "./worker.js"
 
 import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm"
 import { Cause, Deferred, Effect, Fiber, Option } from "effect"
+import type { Database } from "../../../database/database.js"
 import type { ContextID, ServiceID } from "../network/contract.js"
 import type { SessionID } from "../contract.js"
 import type { InterlinkBase } from "../base.js"
+import { InterlinkSql } from "../tables.js"
 import type { InterlinkRows } from "../rows.js"
 import type { InterlinkPeerDispatch } from "./dispatch.js"
+import { InterlinkPeerInputs } from "./inputs.js"
 import type { InterlinkPeerLife } from "./life.js"
 import type { InterlinkPeerOutbox } from "./outbox.js"
 import type { InterlinkPeerReceive } from "./receive.js"
@@ -24,6 +27,44 @@ const Out = InterlinkPeerTables.OutboxTable
 const Rows = InterlinkPeerTables.PeerInterlinkTable
 const Scopes = InterlinkPeerTables.ScopeTable
 const Receipts = InterlinkPeerTables.ReceiptTable
+
+type DB = Database.Interface["db"]
+
+/**
+ * The scopes with a relationship this home sent and the peer accepted or may have (K 3.8). It carries the open-outbox
+ * index's predicate verbatim (`InterlinkPeerTables.OPEN_OUT`), so SQLite reads that index's open rows. The unary `+`
+ * keeps the delivery term from steering the planner to the schedule index, whose accepted rows are every item this
+ * home ever had accepted.
+ */
+export const sentScopes = (db: DB) =>
+  db
+    .selectDistinct({ service: Out.peer_service, context: Out.context })
+    .from(Out)
+    .where(
+      and(
+        sql.raw(InterlinkPeerTables.OPEN_OUT),
+        inArray(Out.kind, ["task", "start"]),
+        sql`+${Out.delivery} IN (${"uncertain"}, ${"accepted"})`,
+      ),
+    )
+
+/**
+ * The scopes with an open task this home holds for a peer (K 3.8). Native's live predicate covers an open task, so
+ * SQLite reads native's live partial index; the unary `+` keeps the sender term from steering it to the sender index,
+ * which the planner, once the table is analysed, may pass over for a full scan.
+ */
+export const heldScopes = (db: DB) =>
+  db
+    .selectDistinct({ service: Rows.peer_service, context: Rows.peer_context })
+    .from(Rows)
+    .where(
+      and(
+        sql.raw(InterlinkSql.LIVE),
+        sql`+${Rows.sender_session} IS NULL`,
+        eq(Rows.kind, "task"),
+        eq(Rows.state, "open"),
+      ),
+    )
 
 /** A scheduler gap: woken this long after its own deadline, the worker counts the time between as not running. */
 const GAP_MS = 60_000
@@ -63,30 +104,19 @@ export const make = (
     let check: number | undefined
 
     /**
-     * The scopes with an open relationship (K 3.8): an open task this home holds for a peer, or one it sent that the
-     * peer accepted or may have (an item still owed was never exposed, so no relationship holds it open).
+     * The scopes the check rereads (K 3.8): an open relationship (an open task this home holds for a peer, or one it
+     * sent that the peer accepted or may have; an item still owed was never exposed, so no relationship holds it open),
+     * or a peer input a guard left waiting there (slice 8), so a hold that resolves, or the peer's end, is read.
      */
     const openScopes = Effect.gen(function* () {
-      const sent = yield* db
-        .selectDistinct({ service: Out.peer_service, context: Out.context })
-        .from(Out)
-        .where(
-          and(
-            inArray(Out.kind, ["task", "start"]),
-            eq(Out.task_state, "open"),
-            inArray(Out.delivery, ["uncertain", "accepted"]),
-          ),
-        )
-        .all()
-        .pipe(Effect.orDie)
-      const held = yield* db
-        .selectDistinct({ service: Rows.peer_service, context: Rows.peer_context })
-        .from(Rows)
-        .where(and(sql`${Rows.sender_session} IS NULL`, eq(Rows.kind, "task"), eq(Rows.state, "open")))
-        .all()
-        .pipe(Effect.orDie)
+      // ACF: CP-ocp-113 (slice 8, the co-owner's notes): these reads run on every scan with no check armed, so each
+      // reads a partial index's live rows, never a table's history (`sentScopes`, `heldScopes`,
+      // `InterlinkPeerInputs.waitingScopes`).
+      const sent = yield* sentScopes(db).all().pipe(Effect.orDie)
+      const held = yield* heldScopes(db).all().pipe(Effect.orDie)
+      const waiting = yield* InterlinkPeerInputs.waitingScopes(db).all().pipe(Effect.orDie)
       const keys = new Set<string>()
-      for (const row of [...sent, ...held])
+      for (const row of [...sent, ...held, ...waiting])
         if (row.service !== null && row.context !== null)
           keys.add(InterlinkPeerScope.scopeKey(row.service, row.context))
       return [...keys]
@@ -186,24 +216,16 @@ export const make = (
         (value.type === "held" && scope.state === "held")
       if (!verified) {
         // ACF: CP-ocp-113 (slice 6): any other answer is applied through the fence: a hold, an end, a changed pair
-        // (the old lifetime ends, then revives), or a restore, whose re-trigger rereads it once more.
-        yield* life.apply(service, context, value)
-        return "dropped" as const
+        // (the old lifetime ends, then revives), or a restore, whose re-trigger rereads it once more. Slice 8: that
+        // re-trigger is answered `again`, so the key it set is kept, not cleared below.
+        const applied = yield* life.apply(service, context, value)
+        return applied === "restored" ? ("again" as const) : ("dropped" as const)
       }
       yield* InterlinkPeerScope.sampled(peer, key, scope.epoch)
       const waiting = yield* db
         .select({ id: Rows.id, recipient: Rows.recipient_session })
         .from(Rows)
-        .where(
-          and(
-            eq(Rows.peer_service, service),
-            eq(Rows.peer_context, context),
-            sql`${Rows.sender_session} IS NULL`,
-            inArray(Rows.kind, ["task", "message"]),
-            eq(Rows.admitted, "pending"),
-            eq(Rows.created, false),
-          ),
-        )
+        .where(and(eq(Rows.peer_service, service), eq(Rows.peer_context, context), InterlinkPeerInputs.waiting))
         .all()
         .pipe(Effect.orDie)
       for (const row of waiting) yield* rowPart.admitUnder(row.recipient as SessionID, row.id)
@@ -283,8 +305,9 @@ export const make = (
         else if (event.type === "membership-changed") yield* life.apply(event.serviceID, event.context, event.value)
       }
       // The open-relationship check (K 3.8, the co-owner's five bounds): once a minute, only while an open relationship
-      // exists, each such scope reread outside any transaction through the same path as a reread, so an end N
-      // recorded and could not announce closes through the one fence. No relationship open, no timer.
+      // exists or a peer input waits, each such scope reread outside any transaction through the same path as a
+      // reread, so an end N recorded and could not announce closes through the one fence, and a resolved hold is read.
+      // No relationship open and no peer input waiting, no timer.
       if (peer.fact.type === "active" && (check === undefined || at >= check)) {
         const keys = yield* openScopes
         for (const key of keys) peer.rereads.add(key)
@@ -319,6 +342,8 @@ export const make = (
         yield* retried([...peer.rereads], rereads, rereadSteps, at, deadlines, (key) =>
           Effect.map(reread(key), (read) => {
             if (read === "busy") return "retry" as const
+            // A restore's re-trigger (K 2.4a): the scope is reread at once, now `valid`, and what waited is re-driven.
+            if (read === "again") return "done" as const
             peer.rereads.delete(key)
             return read === "verified" ? ("done" as const) : ("dropped" as const)
           }),
