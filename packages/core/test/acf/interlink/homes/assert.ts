@@ -5,7 +5,13 @@ import { beneath, canonical, object } from "./manifest"
 import { fixtureAgent, fixtureModel, type Intent, type Side, type Tool, type scriptedModel } from "./model"
 
 type Model = ReturnType<typeof scriptedModel>
-type Call = { readonly session: string; readonly message: string; readonly call: string; readonly output: string }
+type Call = {
+  readonly session: string
+  readonly message: string
+  readonly call: string
+  readonly output: string
+  readonly metadata: unknown
+}
 type Item = {
   readonly id: string
   readonly delivery: string
@@ -153,7 +159,24 @@ export async function tool(
     .flatMap((part) => (part.type === "text" && typeof part.text === "string" ? [part.text] : []))
     .join("\n")
   requireFact(output !== "", "No persisted native tool output text")
-  return { session, call, message: matches[0].message_id, output }
+  return { session, call, message: matches[0].message_id, output, metadata: state.metadata }
+}
+
+export function launchMetadata(raw: unknown, expected: { id: string; peer_service: string }) {
+  requireFact(raw, "No persisted CP-ocp-113 tool-success metadata")
+  const { kind, id, task, service, delivery, ...other } = object(raw)
+  requireFact(
+    kind === "task" &&
+      id === expected.id &&
+      task === id &&
+      service === expected.peer_service &&
+      typeof delivery === "string" &&
+      ["owed", "uncertain", "accepted", "refused", "withdrawn", "expired", "ended"].includes(delivery) &&
+      !Object.hasOwn(other, "recipient"),
+    "Persisted remote launch metadata does not match the actual task and peer service",
+  )
+  // A later durable outbox state corroborates identity; these values are from the completed tool part itself.
+  return { kind, id, task, service, delivery }
 }
 
 export async function item(home: Home, call: Call, kind: "task" | "message" | "start") {

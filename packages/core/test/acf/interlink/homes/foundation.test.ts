@@ -4,6 +4,7 @@ import { link, mkdtemp, mkdir, readdir, rm, symlink, writeFile } from "node:fs/p
 import os from "node:os"
 import path from "node:path"
 import { type Birth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
+import { launchMetadata } from "./assert"
 import { matchesRegistration } from "./home"
 import {
   absolute,
@@ -294,6 +295,31 @@ describe("qualification scoring and export", () => {
       complete: false,
       result: [{ result: "invalidated" }],
     })
+  })
+
+  test("an instrumented qualification label does not turn a missing ordinary lane into a pass", () => {
+    const fixture = { ...a, qualification: "Fixture instrumented" }
+    const missing = { ...b, lane: "ordinary" as const, qualification: "Fixture ordinary", missing: "MISSING" }
+    expect(score([fixture, missing], [pass], stable)).toMatchObject({
+      complete: false,
+      result: [
+        { qualification: "Fixture instrumented", result: "passed" },
+        { qualification: "Fixture ordinary", result: "not-run", observation: "MISSING" },
+      ],
+    })
+  })
+
+  test("a remote launch uses actual tool metadata, not a lookalike local or separately accepted task", () => {
+    const expected = { id: "FixtureTask", peer_service: "FixturePeer" }
+    const metadata = { kind: "task", id: expected.id, task: expected.id, service: expected.peer_service, delivery: "owed" }
+    expect(launchMetadata(metadata, expected)).toEqual(metadata)
+    for (const invalid of [
+      undefined,
+      { ...metadata, recipient: "FixtureLocal" },
+      { ...metadata, task: "FixtureUnrelated" },
+      { ...metadata, service: "FixtureOtherPeer" },
+    ])
+      expect(() => launchMetadata(invalid, expected)).toThrow()
   })
 
   test("planted raw, quoted, encoded and DER secrets hit; the corresponding public key does not", () => {

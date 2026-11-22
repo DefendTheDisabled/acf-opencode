@@ -3,13 +3,14 @@ import path from "node:path"
 import { canonical, hashFile, type Fingerprint, type Lane, type Run, writeNew } from "./manifest"
 
 export type Result = "passed" | "failed" | "not-run" | "unsupported" | "invalidated"
-export type Case = { readonly id: string; readonly lane: Lane; readonly missing?: string }
+export type Case = { readonly id: string; readonly lane: Lane; readonly missing?: string; readonly qualification?: string }
 type Fact = string | number | boolean | null
 export type Receipt = {
   readonly id: string
   readonly lane: Lane
   readonly result: Result
   readonly observation: string
+  readonly qualification?: string
   readonly control?: string
   readonly facts?: Readonly<Record<string, Fact>>
   readonly invalidation?: string
@@ -40,11 +41,13 @@ export function score(
   }
   const stable = Boolean(valid(provenance.start, provenance.end))
   const result = schedule.map((item): Receipt => {
+    const label = item.qualification ? { qualification: item.qualification } : {}
     const row = indexed.get(item.id)
-    if (!row) return { id: item.id, lane: item.lane, result: "not-run", observation: item.missing ?? "No case receipt" }
+    if (!row)
+      return { id: item.id, lane: item.lane, result: "not-run", observation: item.missing ?? "No case receipt", ...label }
     if (row.result === "passed" && (!stable || provenance.unresolved !== 0))
-      return { ...row, result: "invalidated", invalidation: "Source/runtime or teardown not verified" }
-    return row
+      return { ...row, ...label, result: "invalidated", invalidation: "Source/runtime or teardown not verified" }
+    return { ...row, ...label }
   })
   return { stable, result, complete: result.every((row) => row.result === "passed") }
 }

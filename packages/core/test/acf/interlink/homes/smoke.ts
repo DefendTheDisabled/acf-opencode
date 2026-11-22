@@ -2,6 +2,7 @@ import {
   cancellation,
   idle,
   item,
+  launchMetadata,
   prompt,
   received,
   requireFact,
@@ -33,21 +34,27 @@ function smokeRows(windows: boolean) {
     retired: { id: "Fixture-Stopped-Retirement-Completion", lane },
     off: { id: "Fixture-Enrolled-N-Off-Control", lane: "instrumented" },
     projectOff: { id: "Fixture-Project-Interlink-Off-Control", lane },
-    launchMetadata: {
-      id: "Fixture-Remote-Launch-Metadata",
-      lane,
-      missing: "Blocked on K's CP-ocp-113 tool-success metadata fix; SQL tie is separate evidence",
-    },
+    launchMetadata: { id: "Fixture-Remote-Launch-Metadata", lane },
     corpus: {
       id: "Fixture-Collector-Corpus",
       lane,
-      missing: "Blocked on K's CP-ocp-113 tool-success metadata fix and the later caller-input export",
+      missing: "NOT RUN: the separate CP-ocp-115 collector export includes later inputs and all §2.6 negatives",
     },
   } as const satisfies Record<string, Case>
 }
 
-export function smokeCases(windows: boolean) {
-  return Object.values(smokeRows(windows))
+export function smokeCases(windows: boolean): readonly Case[] {
+  const rows = Object.values(smokeRows(windows))
+  if (!windows) return rows
+  return [
+    ...rows.map((row) => ({ ...row, qualification: "Windows, instrumented (fixture ancestry)" })),
+    {
+      id: "Fixture-Windows-Ordinary-Smoke",
+      lane: "ordinary",
+      qualification: "Windows, ordinary",
+      missing: "MISSING: safe Windows vault custody pending the user's decision",
+    },
+  ]
 }
 
 const finished = <T>(
@@ -135,7 +142,7 @@ export async function canonicalSmoke(
     )
   })
 
-  await attempt(rows.task, async () => {
+  const taskEvidence = await attempt(rows.task, async () => {
     const payload = "FixturePeerTaskPayload"
     response(model, "b", "FixturePeerTaskInput", payload)
     const call = await tool(
@@ -171,7 +178,7 @@ export async function canonicalSmoke(
     await idle(a.home, caller)
     await received(a.home, returned.return_id, destination, { expected: caller })
     return finished(
-      undefined,
+      { call, task },
       "Actual task accepted/read on B and actual return accepted/read on A",
       "Both native inputs tie exact peer identity and NULL native sender to durable receipts, not tool prose",
       { task: digest(task.id), return: digest(returned.return_id) },
@@ -204,7 +211,7 @@ export async function canonicalSmoke(
     )
   })
 
-  await attempt(rows.start, async () => {
+  const startEvidence = await attempt(rows.start, async () => {
     const payload = "FixturePeerStartPayload"
     response(model, "b", "FixturePeerStartedInput", payload)
     const sent = await tool(
@@ -226,10 +233,22 @@ export async function canonicalSmoke(
     )
     await idle(b.home, inbound.recipient_session)
     return finished(
-      undefined,
+      { call: sent, task: started },
       "Remote start produced and reached a different real session in B's prepared project",
       "Recipient matches B's created/input row and A's receipt; the earlier send reused the holder",
       { created: digest(inbound.recipient_session), task: digest(started.id) },
+    )
+  })
+
+  await attempt(rows.launchMetadata, async () => {
+    const task = launchMetadata(taskEvidence.call.metadata, taskEvidence.task)
+    const start = launchMetadata(startEvidence.call.metadata, startEvidence.task)
+    requireFact(task.id !== start.id, "Remote task and new-session start must have different launch IDs")
+    return finished(
+      undefined,
+      "Actual completed native tool parts for task and new-session start both carried CP-ocp-113 launch metadata",
+      "Exact call-ID tool parts yielded kind/task/id/service/delivery and no recipient; separately tied outbox rows corroborate identity but do not supply metadata",
+      { taskMetadata: digest(JSON.stringify(task)), startMetadata: digest(JSON.stringify(start)) },
     )
   })
 
