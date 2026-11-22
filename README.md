@@ -375,7 +375,8 @@ acf-rollback                             # only if you need to go back
 On Windows the commands are `.cmd` files, and `acf-rollback.cmd` can be double-clicked; on Linux they are shell
 scripts. TODO(release): Linux was tested on Ubuntu 24.04 under WSL 2; macOS is not supported yet. Run `apply` and
 `acf-rollback` in a terminal of your own, not in a shell inside OpenCode, and close ACF windows you started some other
-way, including the desktop app. [docs/acf/launcher.md](docs/acf/launcher.md) has the details.
+way, including the desktop app. [docs/acf/launcher.md](docs/acf/launcher.md) has the details, including
+[what a switch costs running sessions](docs/acf/launcher.md#what-a-switch-costs-running-sessions).
 
 ## Part of ACF
 
