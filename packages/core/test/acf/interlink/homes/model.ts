@@ -9,7 +9,8 @@ export const fixtureAgent = "fixture"
 
 type ResolvedReply = { readonly text: string } | { readonly tool: Tool; readonly args: unknown }
 type Reply = ResolvedReply | { readonly tool: Tool; readonly resolve: () => Promise<unknown> }
-type NoticeCue = { readonly role: "notice"; readonly task: string; readonly before: string; readonly after: string }
+type ExactNotice = { readonly task: string; readonly before: string; readonly after: string }
+type NoticeCue = ExactNotice & { readonly role: "notice"; readonly paired?: { readonly label: string; readonly cue: ExactNotice } }
 type FixtureInputCue = {
   readonly role: "fixture-input"
   readonly text: string
@@ -76,6 +77,7 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
     previousCall !== undefined && message?.role === "tool" && message.tool_call_id === `FixtureCall${previousCall}`
   let noticeItem: string | undefined
   let cancelShape: CancelShape | undefined
+  let pairedLabel: string | undefined
   if (cue.role === "cancel-continuation") {
     const latestTool = messages.findLast((message) => message.role === "tool")
     if (matchedCall(latestTool)) {
@@ -95,7 +97,20 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
       case "user": return !title && text.includes(cue.text)
       case "fixture-input": return !title && matchesFixtureInput(exactToolText(tail?.content) ?? "", cue) && tail?.role === "user"
       case "tool": return matchedCall(tail)
-      case "notice": return matchesNotice(text, cue)
+      case "notice": {
+        if (!cue.paired) return matchesNotice(text, cue)
+        // Only the two named retirement notices may be co-promoted. Check the unanswered native batch,
+        // whether the provider sees separate user messages or one text with both native headers.
+        const boundary = messages.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
+        const inputs = messages.slice(boundary + 1).filter((message) => message.role === "user")
+          .flatMap((message) => content(message.content).split(/\n(?=\[Interlink notice · task )/))
+        const peer = cue.paired.cue
+        if (inputs.length === 1) return matchesNotice(inputs[0], cue)
+        if (inputs.length !== 2 || inputs.filter((input) => matchesNotice(input, cue)).length !== 1 ||
+          inputs.filter((input) => matchesNotice(input, peer)).length !== 1) return false
+        pairedLabel = cue.paired.label
+        return true
+      }
       case "cancel-continuation": return cancelShape !== undefined
       case "accepted-cancel-notice": return noticeItem !== undefined
       // The canonical smoke's dedicated inline outcome; do not broaden it to accept a pending acknowledgement.
@@ -117,7 +132,8 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
   const remoteField = Boolean(properties && Object.hasOwn(properties, "service"))
   if (step.expectRemoteField !== undefined && remoteField !== step.expectRemoteField)
     throw new Error("Unexpected remote service field on the model's tool schema")
-  return { remoteField, ...(noticeItem === undefined ? {} : { noticeItem }), ...(cancelShape ? { cancelShape } : {}) }
+  return { remoteField, ...(noticeItem === undefined ? {} : { noticeItem }), ...(cancelShape ? { cancelShape } : {}),
+    ...(pairedLabel ? { pairedLabel } : {}) }
 }
 
 const noticeHeader =
@@ -146,7 +162,7 @@ function matchesFixtureInput(input: string, cue: FixtureInputCue) {
   return task !== null && (peer.task === undefined ? peer.kind === "task" : task[1] === peer.task) && nativeClock(task[2])
 }
 
-export function matchesNotice(input: string, cue: NoticeCue) {
+export function matchesNotice(input: string, cue: ExactNotice) {
   const [header, body, ...extra] = input.split("\n")
   // Except for the two native timestamps, require the entire input: header item, producer's body, nothing appended.
   return (
@@ -295,6 +311,18 @@ export function scriptedModel(modelPort: number) {
             return []
           }
         })
+        if (matches[0]?.pairedLabel) {
+          const [first, second] = matches
+          const left = first?.step.reply
+          const right = second?.step.reply
+          if (matches.length !== 2 || first.pairedLabel !== second?.step.label || second.pairedLabel !== first.step.label ||
+            !left || !right || !("text" in left) || !("text" in right) || left.text !== right.text || first.step.hold || second.step.hold)
+            throw new Error("Paired native notices did not match their two exact armed responses")
+          const call = next++
+          for (const match of matches.toReversed()) queue[side].splice(match.index, 1)
+          for (const match of matches) observations.push({ side, label: match.step.label, remoteField: match.remoteField, call })
+          return streamResponse(left, call)
+        }
         if (matches.length !== 1) throw new Error("Model request did not match exactly one armed native case step")
         const { step, index, remoteField, noticeItem, cancelShape } = matches[0]
         queue[side].splice(index, 1)

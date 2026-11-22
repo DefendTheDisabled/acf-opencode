@@ -333,16 +333,31 @@ export class TrancheDriver {
     // This one real retry is bounded below 90 seconds, so the native rounded minute count is exactly one.
     const [before, after, ...extra] = InterlinkText.peer.outcome.delivered(id, this.home("b").name, 0, 0).split(InterlinkText.localTime(0))
     requireFact(before && after && !extra.length, "Unknown exact passive delivery notice format")
-    return (text: string) => matchesNotice(text, { role: "notice", task: id, before, after })
+    return (text: string) => matchesNotice(text, { task: id, before, after })
   }
 
-  private expectRetirementNotice(side: Side, recipient: string, task: string, text: string, reply: string) {
+  private retirementIntent(side: Side, recipient: string, task: string, text: string, reply: string): RetirementNotice {
     const [before, after, ...extra] = text.split(InterlinkText.localTime(0))
     requireFact(before && after && !extra.length, "Unknown exact native relationship-ended notice format")
     const cue = { role: "notice" as const, task, before, after }
     const label = this.#label()
-    this.model.enqueue(side, { label, cue, reply: { text: reply } })
-    this.#retirementNotices.push({ side, label, recipient, cue, reply })
+    return { side, label, recipient, cue, reply }
+  }
+
+  private armRetirementNotices(...intents: readonly RetirementNotice[]) {
+    requireFact(intents.length === 1 || (intents.length === 2 && intents[0].side === intents[1].side &&
+      intents[0].recipient === intents[1].recipient && intents[0].cue.task !== intents[1].cue.task && intents[0].reply === intents[1].reply),
+      "Only a real pair of notices to the same fixture recipient may share a response")
+    for (const intent of intents) {
+      const other = intents.find((candidate) => candidate !== intent)
+      const { side, label, cue, reply } = intent
+      this.model.enqueue(side, { label, cue: other ? { ...cue, paired: { label: other.label, cue: other.cue } } : cue, reply: { text: reply } })
+      this.#retirementNotices.push(intent)
+    }
+  }
+
+  private expectRetirementNotice(side: Side, recipient: string, task: string, text: string, reply: string) {
+    this.armRetirementNotices(this.retirementIntent(side, recipient, task, text, reply))
   }
 
   private async settleRetirementNotices(side: Side, within = 20_000) {
@@ -368,15 +383,17 @@ export class TrancheDriver {
     if (h2d || grace) {
       const caller = foundSession(this.sessions, "a.caller", "a").id
       const t = outcomeItem(this.metadata, "t")
-      this.expectRetirementNotice("a", caller, t,
-        InterlinkText.peer.outcome.ended({ id: t, kind: "task", task: null }, home.name, 0, true, "other"), "Fixture H task closure read")
+      // The known-grace A boots after B is already retired: its current labels have no live B entry.
+      const peer = grace ? service : home.name
+      const closed = InterlinkText.peer.outcome.ended({ id: t, kind: "task", task: null }, peer, 0, true, "other")
       if (grace) {
         const u = outcomeItem(this.metadata, "u")
         requireFact(this.snapshots["a.before"]?.outbox.some((row) => row.id === u && row.delivery === "owed"),
           "Known grace requires the stopped snapshot's exact owed message")
-        this.expectRetirementNotice("a", caller, u,
-          InterlinkText.peer.outcome.ended({ id: u, kind: "message", task: null }, home.name, 0, false, "other"), "Fixture H message closure read")
-      }
+        const reply = "Fixture H restart closure read"
+        const message = InterlinkText.peer.outcome.ended({ id: u, kind: "message", task: null }, peer, 0, false, "other")
+        this.armRetirementNotices(this.retirementIntent("a", caller, t, closed, reply), this.retirementIntent("a", caller, u, message, reply))
+      } else this.expectRetirementNotice("a", caller, t, closed, "Fixture H task closure read")
     }
     const retired = await peerHelper(this.homes, home, "retire", { fixtureAncestry: process.platform === "win32", grant })
     requireFact(retired.code === 0 && retired.result?.type === "retired" && retired.result.homeGrantID === grant && retired.result.serviceID === service,

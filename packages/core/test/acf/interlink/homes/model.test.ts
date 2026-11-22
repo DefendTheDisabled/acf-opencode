@@ -75,6 +75,27 @@ test("a planned remote return must carry the exact original task and holder", ()
     expect(() => matchIntent(request(wrong), step)).toThrow("Latest native input")
 })
 
+test("the two planned retirement notices can be co-promoted, not borrowed from old history or a third input", () => {
+  const time = "2000-01-01 00:00 +00:00"
+  const task = { task: "msg_000000FixtureTask", before: "Fixture task ended at ", after: "." }
+  const message = { task: "msg_000000FixtureMessage", before: "Fixture message ended at ", after: "." }
+  const toText = (notice: typeof task) => `[Interlink notice · task ${notice.task} · ${time}]\n${notice.before}${time}${notice.after}`
+  const step: Intent = {
+    label: "FixtureTask", cue: { role: "notice", ...task, paired: { label: "FixtureMessage", cue: message } },
+    reply: { text: "Fixture closure read" },
+  }
+  const user = (content: string) => ({ role: "user", content })
+  const request = (...messages: unknown[]) => ({ ...body, messages })
+  const t = user(toText(task))
+  const u = user(toText(message))
+  expect(matchIntent(request(t), step).pairedLabel).toBeUndefined()
+  expect(matchIntent(request(u, t), step).pairedLabel).toBe("FixtureMessage")
+  expect(matchIntent(request(user(`${u.content}\n${t.content}`)), step).pairedLabel).toBe("FixtureMessage")
+  expect(matchIntent(request(u, { role: "assistant", content: "Fixture old reply" }, t), step).pairedLabel).toBeUndefined()
+  for (const inputs of [[t, t], [t, u, user("Fixture other")], [t, user(u.content.replace("FixtureMessage", "FixtureOther"))]])
+    expect(() => matchIntent(request(...inputs), step)).toThrow("Latest native input")
+})
+
 test("the native title wrapper cannot consume the started session's first-turn cue", () => {
   const user: Intent = {
     label: "FixtureStartedInput",
