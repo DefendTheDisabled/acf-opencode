@@ -228,6 +228,8 @@ export function cancelFollowup(step: Intent, shape: CancelShape | undefined): In
 }
 
 export const scriptedRejectionMessage = "FixtureScriptedRejection"
+/** Bound on a held request's connection (seconds): longer than any planned hold, finite if a controller never releases. */
+const heldRequestSeconds = 120
 
 /** The exact planned rejection body: the `{error:{message}}` layout native decodes. */
 function assertRejection(reply: ScriptedRejection) {
@@ -325,6 +327,8 @@ export function scriptedModel(modelPort: number) {
     side: Side; label: string; remoteField: boolean; call: number; noticeItem?: string; cancelShape?: CancelShape
   }[] = []
   const failures: { side: Side; expected?: string; reason: string }[] = []
+  /** What was actually answered for a matched step, after any hold: a match alone is not a served response. */
+  const responses: { side: Side; label: string; call: number; sent: "rejection" | "stream" | "closed" }[] = []
   const labels = new Set<string>()
   const closing = new AbortController()
   let next = 1
@@ -341,7 +345,7 @@ export function scriptedModel(modelPort: number) {
     hostname: "127.0.0.1",
     port: modelPort,
     reusePort: false,
-    async fetch(request) {
+    async fetch(request, server) {
       const url = new URL(request.url)
       const side = /^\/(a|b)\/v1\/chat\/completions$/.exec(url.pathname)?.[1] as Side | undefined
       if (request.method !== "POST" || side === undefined || url.search) return new Response(null, { status: 404 })
@@ -372,7 +376,9 @@ export function scriptedModel(modelPort: number) {
           const call = next++
           for (const match of matches.toReversed()) queue[side].splice(match.index, 1)
           for (const match of matches) observations.push({ side, label: match.step.label, remoteField: match.remoteField, call })
-          return streamResponse(left, call)
+          const answer = streamResponse(left, call)
+          for (const match of matches) responses.push({ side, label: match.step.label, call, sent: "stream" })
+          return answer
         }
         if (matches.length !== 1) throw new Error("Model request did not match exactly one armed native case step")
         const { step, index, remoteField, noticeItem, cancelShape } = matches[0]
@@ -389,10 +395,24 @@ export function scriptedModel(modelPort: number) {
           ...(noticeItem === undefined ? {} : { noticeItem }),
           ...(cancelShape ? { cancelShape } : {}),
         })
-        if (step.hold) await releaseOrClose(step.hold, closing.signal)
-        if (closing.signal.aborted) return new Response(null, { status: 503 })
-        if ("error" in step.reply) return rejectionResponse(step.reply)
-        return streamResponse(await resolveReply(step.reply), call)
+        if (step.hold) {
+          // A held request outlives Bun's default 10 s idle timer, which would reset it before any byte and reach
+          // native as a transport failure rather than the planned answer. Bounded here; the controller releases it.
+          server.timeout(request, heldRequestSeconds)
+          await releaseOrClose(step.hold, closing.signal)
+        }
+        if (closing.signal.aborted) {
+          responses.push({ side, label: step.label, call, sent: "closed" })
+          return new Response(null, { status: 503 })
+        }
+        if ("error" in step.reply) {
+          const answer = rejectionResponse(step.reply)
+          responses.push({ side, label: step.label, call, sent: "rejection" })
+          return answer
+        }
+        const answer = streamResponse(await resolveReply(step.reply), call)
+        responses.push({ side, label: step.label, call, sent: "stream" })
+        return answer
       } catch (error) {
         // Never copy request bodies or provider headers into errors. Parse errors may quote the actual input.
         failures.push({
@@ -418,6 +438,7 @@ export function scriptedModel(modelPort: number) {
       queue[side].splice(index, 1)
     },
     observations: () => observations.slice(),
+    responses: () => responses.slice(),
     assertConsumed() {
       if (failures.length || queue.a.length || queue.b.length)
         throw new Error("Scripted model mismatch or unconsumed step")

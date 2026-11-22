@@ -72,6 +72,23 @@ export function waitForFirstNoSend(home: Home, id: string, call: { session: stri
   }, 5_000, "live typed wait-probe of the first counted pre-byte attempt")
 }
 
+/**
+ * Corpus barrier: the retried owned delivery decided accepted on attempt two, its claim cleared, and its passive notice
+ * told and admitted, before the controller asks for any later input. A labelled live wait-probe; not verdict evidence.
+ */
+export function retriedDelivery(home: Home, id: string) {
+  return until(async () => {
+    const { outbox, localRows } = await peerWait(home)
+    const row = outbox.find((entry) => entry.id === id)
+    if (row?.delivery !== "accepted" || row.in_flight !== null || !row.told) return
+    requireFact(row.attempts === 2 && row.last_observation?.type === "decided" && row.last_observation.observation === "accepted",
+      "The retried delivery was not decided accepted on its second attempt")
+    const told = localRows.find((entry) => entry.id === row.told)
+    if (told?.kind !== "notice" || told.notice !== "delivery" || told.task !== id || told.admitted === "pending") return
+    return { attempts: row.attempts, told: row.told, observation: row.last_observation, admitted: told.admitted }
+  }, 35_000, "live typed wait-probe of the retried delivery's accepted decision and its passive notice")
+}
+
 function post(home: Home, endpoint: `/${string}`, payload?: unknown, directory?: string) {
   return request(
     home,

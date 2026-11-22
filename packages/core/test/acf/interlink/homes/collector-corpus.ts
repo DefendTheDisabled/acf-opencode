@@ -1,5 +1,7 @@
 // CP-ocp-115 §2.6: genuine native producer rows for the collector corpus, verified and exported from stopped fixtures.
 // Slice C makes the unknown-channel and same-native-parent-ID projections from these rows; nothing here classifies.
+// Every scored row is decided from stopped snapshots only. Live reads during the drive are labelled wait-probes that
+// pace the controller; they decide nothing, and a drive failure scores the first row failed with its diagnostics.
 import { Database } from "bun:sqlite"
 import { appendFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
@@ -9,14 +11,14 @@ import { offline, type KRows } from "../peer/h/read"
 import { meets } from "../peer/h/verdicts"
 import type { Attempt } from "./cases"
 import {
-  armTool, firstTurn, idle, interruptedText, item, launchMetadata, nativeStoredNotices, prompt, received, requireFact, response, seen, session,
-  stoppedRestartReceipt, terminalTask, tool,
+  armTool, firstTurn, idle, interruptedText, item, launchMetadata, nativeStoredNotices, prompt, received, requireFact,
+  retriedDelivery, seen, session, settleTool, stoppedRestartReceipt, terminalTask,
 } from "./assert"
 import { controlled } from "./control"
 import { type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
-import { type Intent, type ScriptedRejection, scriptedRejectionMessage, type scriptedModel } from "./model"
-import { digest, type Case, type CaseArtifact } from "./report"
+import { type Intent, matchesFixtureInput, type ScriptedRejection, scriptedRejectionMessage, type scriptedModel, type Tool } from "./model"
+import { CaseInconclusive, digest, type Case, type CaseArtifact } from "./report"
 
 type Model = ReturnType<typeof scriptedModel>
 type Side = "a" | "b"
@@ -25,6 +27,7 @@ type Parties = Readonly<Record<Side, Party>>
 type Boot = { readonly child: Owned; readonly carrier: ReturnType<typeof controlled> }
 type Who = { readonly home: Home; readonly session: string }
 type PeerKind = "task" | "message" | "return" | "notice"
+type FixtureInput = Extract<Intent["cue"], { role: "fixture-input" }>
 
 const windows = process.platform === "win32"
 const lane = (id: string): Case => ({
@@ -33,8 +36,8 @@ const lane = (id: string): Case => ({
 })
 export const corpusRows = {
   task: lane("Fixture-Collector-Tied-Task-Return"),
-  start: lane("Fixture-Collector-Tied-Start-Return"),
   untied: lane("Fixture-Collector-Untied-Same-Text"),
+  start: lane("Fixture-Collector-Tied-Start-Return"),
   groupedTied: lane("Fixture-Collector-Grouped-Tied"),
   groupedUntied: lane("Fixture-Collector-Grouped-Untied"),
   export: lane("Fixture-Collector-Corpus-Export"),
@@ -45,17 +48,35 @@ export const unrecordedRows = {
 } as const
 
 const rejection: ScriptedRejection = { error: { status: 400, message: scriptedRejectionMessage } }
-/** What native stores and K carries for the planned rejection (`acf/interlink/text.ts` providerError). */
-const storedError = `400 ${scriptedRejectionMessage}`
+/** The literal wire answer and what native stores for it (pinned through native's own path in `model.test.ts`). */
+const wireRejection = '{"error":{"message":"FixtureScriptedRejection"}}'
+const storedError = "400 FixtureScriptedRejection"
+const nativeFailure = { type: "provider.invalid-request", message: "FixtureScriptedRejection", status: 400, response: { body: wireRejection } }
 
 /** The remote attested sender a fixture session's input header names, on a running home with its project loaded. */
 function sender({ home, session }: Who) {
   return `fixture:fixture%2Fscripted%3Adefault@FixtureProject:${session}:Local%20device:${home.name}`
 }
 
-function peerInput(text: string, kind: PeerKind, from: Who, task?: string): Extract<Intent["cue"], { role: "fixture-input" }> {
+function peerInput(text: string, kind: PeerKind, from: Who, task?: string): FixtureInput {
   requireFact(kind !== "message" || task === undefined, "A plain message header carries no task")
   return { role: "fixture-input", text, peer: { kind, from: sender(from), clockLabel: from.home.name, ...(task ? { task } : {}) } }
+}
+
+/** An exact plain prompt: the provider's tail is this text alone (no substring selection). */
+const plain = (text: string): FixtureInput => ({ role: "fixture-input", text })
+
+function exactResponse(model: Model, side: Side, label: string, text: string, reply: string, hold?: Promise<void>) {
+  model.enqueue(side, { label, cue: plain(text), reply: { text: reply }, ...(hold ? { hold } : {}) })
+}
+
+/** `assert.tool` with an exact prompt cue; its continuation stays the exact native tool follow-up. */
+async function exactTool(home: Home, side: Side, session: string, model: Model, label: string, name: Tool, args: unknown, remoteField = true) {
+  armTool(model, side, label, plain(label), { tool: name, args }, { remoteField })
+  await prompt(home, session, label)
+  const result = await settleTool(home, session, model, label, name)
+  requireFact(result.state === "completed", "Scripted invocation did not complete as the real tool")
+  return result
 }
 
 async function boot(homes: Homes, home: Home, cuts: readonly CutInstruction[] = []): Promise<Boot> {
@@ -70,9 +91,18 @@ async function linked(home: Home, side: Side, model: Model, prefix: string) {
   const caller = await session(home, `${prefix} Status`)
   let call = 0
   await until(async () => {
-    const status = await tool(home, side, caller, model, `${prefix}-${++call}`, "session_status", { mode: "peers" }, true)
+    const status = await exactTool(home, side, caller, model, `${prefix}-${++call}`, "session_status", { mode: "peers" })
     return meets({ links: "on" }, status.output) || undefined
   }, 60_000, `actual linked status at ${side}`)
+}
+
+/** A drive failure is recorded once, on the first row, with its stack in the private diagnostics; nothing passes. */
+async function drive<T>(attempt: Attempt, first: Case, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work()
+  } catch (error) {
+    return attempt(first, () => Promise.reject(error))
+  }
 }
 
 // ---- Stopped native reads. Only a stopped home's own database, read-only, every statement finalized, closed. ----
@@ -88,8 +118,9 @@ type NativeRow = {
   readonly dataSha256: string
 }
 type ToolPart = { readonly message: string; readonly seq: number; readonly data: string; readonly dataSha256: string }
+type Query = <R>(sql: string, ...args: (string | number)[]) => R[]
 
-async function stopped<T>(homes: Homes, home: Home, read: (query: <R>(sql: string, ...args: (string | number)[]) => R[]) => T) {
+async function stopped<T>(homes: Homes, home: Home, read: (query: Query) => T) {
   const database = new Database(await homes.offlineDatabase(home), { readonly: true, create: false, strict: true })
   try {
     return read(<R>(sql: string, ...args: (string | number)[]) => {
@@ -104,8 +135,6 @@ async function stopped<T>(homes: Homes, home: Home, read: (query: <R>(sql: strin
     database.close(true)
   }
 }
-
-type Query = <R>(sql: string, ...args: (string | number)[]) => R[]
 
 function nativeRow(query: Query, id: string): NativeRow {
   const found = query<Omit<NativeRow, "dataSha256">>(
@@ -145,29 +174,49 @@ function parentOf(query: Query, sessionID: string) {
   return rows[0]!.parent
 }
 
-/** The data's Interlink metadata, origin channel and attested sender, as stored. */
+/** K's raw row times, for B's stored group order (`il/lifecycle.ts` failed: time_created, then id). */
+function rowTimes(query: Query, ids: readonly string[]) {
+  return ids.map((id) => {
+    const found = query<{ id: string; time_created: number }>("SELECT id, time_created FROM _acf_interlink WHERE id = ?", id)
+    requireFact(found.length === 1, "Expected one stopped K row for the grouped item")
+    return found[0]!
+  })
+}
+
+/** The data's Interlink metadata, origin and attested sender, as stored. */
 function peerFacts(row: NativeRow) {
   const data = object(JSON.parse(row.data))
   const acf = object(object(data.metadata).acf)
   const origin = object(acf.origin)
   const attested = object(origin.attested)
-  return { data, interlink: object(acf.interlink), channel: origin.channel, relation: origin.relation, attested }
+  return { data, interlink: object(acf.interlink), channel: origin.channel, kind: origin.kind, relation: object(origin.relation), attested }
+}
+
+function textOf(row: NativeRow) {
+  const text = object(JSON.parse(row.data)).text
+  requireFact(typeof text === "string", "Stored native input has no text")
+  return text
 }
 
 function bodyAfterHeader(row: NativeRow) {
-  const text = object(JSON.parse(row.data)).text
-  requireFact(typeof text === "string" && text.includes("\n"), "Stored peer input has no native header")
+  const text = textOf(row)
+  requireFact(text.includes("\n"), "Stored peer input has no native header")
   return text.slice(text.indexOf("\n") + 1)
 }
 
-function findPayload(value: unknown, type: string): Record<string, unknown> | undefined {
-  if (value === null || typeof value !== "object") return
-  const record = value as Record<string, unknown>
-  if (record.type === type) return record
-  for (const child of Object.values(record)) {
-    const found = findPayload(child, type)
-    if (found) return found
-  }
+/** An attested `interlink-peer` input at A from B's `from` session, exactly the planned native text and relation. */
+function peerInputRow(row: NativeRow, caller: string, from: Who, B: string, cue: FixtureInput, relation: { kind: string; task?: string }) {
+  const facts = peerFacts(row)
+  requireFact(row.session === caller && facts.channel === "interlink-peer" && facts.kind === "agent" &&
+    facts.interlink.kind === relation.kind && facts.interlink.task === relation.task &&
+    facts.relation.kind === relation.kind && facts.relation.task === relation.task &&
+    facts.attested.service === B && facts.attested.sessionID === from.session && matchesFixtureInput(textOf(row), cue),
+    `The stopped row is not A's exact attested ${relation.kind} from B's planned session`)
+  return facts
+}
+
+function sameJSON(left: unknown, right: unknown) {
+  return JSON.stringify(left) === JSON.stringify(right)
 }
 
 // ---- File identity: the same database across a kill and restart, calibrated against a replaced file. ----
@@ -198,306 +247,6 @@ async function calibrateIdentity(privateDir: string) {
   return { first, inPlace, replaced }
 }
 
-// ---- The corpus suite: tied task and start returns, untied same text, both grouped-failure shapes. ----
-
-export async function collectorCorpus(homes: Homes, model: Model, attempt: Attempt, parties: Parties): Promise<Record<string, CaseArtifact>> {
-  const a = parties.a.home
-  const b = parties.b.home
-  const A = parties.a.service
-  const B = parties.b.service
-  const boots = { a: await boot(homes, a), b: await boot(homes, b) }
-  await linked(a, "a", model, "FixtureCorpusLinkedA")
-  await linked(b, "b", model, "FixtureCorpusLinkedB")
-
-  const callerT = await session(a, "Fixture Corpus Caller T")
-  const holderT = await session(b, "Fixture Corpus Holder T")
-  const task = await attempt(corpusRows.task, async () => {
-    const text = "FixtureCorpusTask"
-    model.enqueue("b", { label: "FixtureCorpusTaskInput", cue: peerInput(text, "task", { home: a, session: callerT }),
-      reply: { text: "Fixture corpus task read" } })
-    const call = await tool(a, "a", callerT, model, "FixtureCorpusLaunchTask", "interlink",
-      { kind: "task", service: B, sessionID: holderT, prompt: text }, true)
-    const launched = await item(a, call, "task")
-    await seen(model, "FixtureCorpusTaskInput")
-    await idle(b, holderT)
-    await received(b, launched.id, { service: A, session: callerT }, { expected: holderT })
-    const back = "FixtureCorpusReturn"
-    model.enqueue("a", { label: "FixtureCorpusReturnInput", cue: peerInput(back, "return", { home: b, session: holderT }, launched.id),
-      reply: { text: "Fixture corpus return read" } })
-    await tool(b, "b", holderT, model, "FixtureCorpusReturnTask", "interlink", { kind: "return", task: launched.id, prompt: back }, true)
-    const returned = await terminalTask(a, launched, "returned")
-    requireFact(returned.return_id, "A has no durable return ID")
-    await seen(model, "FixtureCorpusReturnInput")
-    await idle(a, callerT)
-    await received(a, returned.return_id, { service: B, session: holderT }, { expected: callerT })
-    return { value: { call: call.call, item: launched.id, returned: returned.return_id, text: back }, proof: {
-      observation: "A real remote task was read on B and B's holder returned it to A through the peer path",
-      control: "The return's exact native header names B's holder and the task; live reads are labelled wait-probes, the export reads stopped rows",
-    } }
-  })
-
-  const untied = await attempt(corpusRows.untied, async () => {
-    // The same B holder sends the return's exact text again as a plain message: same sender, same body, no task tie.
-    model.enqueue("a", { label: "FixtureCorpusLaterInput", cue: peerInput(task.text, "message", { home: b, session: holderT }),
-      reply: { text: "Fixture corpus later read" } })
-    const sent = await tool(b, "b", holderT, model, "FixtureCorpusLaterMessage", "interlink",
-      { kind: "message", service: A, sessionID: callerT, prompt: task.text }, true)
-    const later = await item(b, sent, "message")
-    await seen(model, "FixtureCorpusLaterInput")
-    await idle(a, callerT)
-    await received(a, later.id, { service: B, session: holderT }, { expected: callerT })
-    response(model, "a", "FixtureCorpusBoundary", "FixtureCorpusBoundary")
-    await prompt(a, callerT, "FixtureCorpusBoundary")
-    await seen(model, "FixtureCorpusBoundary")
-    await idle(a, callerT)
-    return { value: later.id, proof: {
-      observation: "B's holder sent the return's exact text as a later plain message; A read it, then an ordinary A prompt followed",
-      control: "The tied return precedes it in the same caller; only the stopped rows decide its shape",
-    } }
-  })
-
-  const callerS = await session(a, "Fixture Corpus Caller S")
-  const start = await attempt(corpusRows.start, async () => {
-    const text = "FixtureCorpusStart"
-    const title = "Fixture corpus start title"
-    const first = "Fixture corpus start read"
-    const cue = peerInput(text, "task", { home: a, session: callerS })
-    model.enqueue("b",
-      { label: "FixtureCorpusStartTitle", cue: { role: "title", text, peer: cue.peer }, reply: { text: title } },
-      { label: "FixtureCorpusStartInput", cue, reply: { text: first } })
-    const call = await tool(a, "a", callerS, model, "FixtureCorpusLaunchStart", "interlink",
-      { kind: "task", service: B, target_project: b.roots.project, agent: "fixture", prompt: text }, true)
-    const launched = await item(a, call, "start")
-    await seen(model, "FixtureCorpusStartTitle")
-    await seen(model, "FixtureCorpusStartInput")
-    const inbound = await received(b, launched.id, { service: A, session: callerS }, { created: true })
-    const created = inbound.recipient_session
-    requireFact(created === launched.peer_session, "The remote start did not return its new native session")
-    await idle(b, created)
-    await firstTurn(b, created, title, first)
-    const back = "FixtureCorpusStartReturn"
-    model.enqueue("a", { label: "FixtureCorpusStartReturnInput", cue: peerInput(back, "return", { home: b, session: created }, launched.id),
-      reply: { text: "Fixture corpus start return read" } })
-    await tool(b, "b", created, model, "FixtureCorpusReturnStart", "interlink", { kind: "return", task: launched.id, prompt: back }, true)
-    const returned = await terminalTask(a, launched, "returned")
-    requireFact(returned.return_id, "A has no durable return ID for the start")
-    await seen(model, "FixtureCorpusStartReturnInput")
-    await idle(a, callerS)
-    await received(a, returned.return_id, { service: B, session: created }, { expected: callerS })
-    return { value: { call: call.call, item: launched.id, created, returned: returned.return_id }, proof: {
-      observation: "A real remote start made a new B session, which returned to A through the peer path",
-      control: "The return's native header names the created session, not a holder; A's retirement notice is a separate local row and is not used",
-    } }
-  })
-
-  const callerG = await session(a, "Fixture Corpus Caller G")
-  const holderG = await session(b, "Fixture Corpus Holder G")
-  const tied = await attempt(corpusRows.groupedTied, async () => {
-    const one = "FixtureGroupTaskOne"
-    const two = "FixtureGroupTaskTwo"
-    model.enqueue("b", { label: "FixtureGroupInputOne", cue: peerInput(one, "task", { home: a, session: callerG }),
-      reply: { text: "Fixture group task one read" } })
-    const first = await tool(a, "a", callerG, model, "FixtureGroupLaunchOne", "interlink",
-      { kind: "task", service: B, sessionID: holderG, prompt: one }, true)
-    const firstTask = await item(a, first, "task")
-    await seen(model, "FixtureGroupInputOne")
-    await idle(b, holderG)
-    await received(b, firstTask.id, { service: A, session: callerG }, { expected: holderG })
-    const held = Promise.withResolvers<void>()
-    model.enqueue("b", { label: "FixtureGroupInputTwo", cue: peerInput(two, "task", { home: a, session: callerG }), reply: rejection,
-      hold: held.promise })
-    model.enqueue("a", { label: "FixtureGroupNotice",
-      cue: peerInput(InterlinkText.peer.turnFailed(firstTask.id, b.name, storedError), "notice", { home: b, session: holderG }, firstTask.id),
-      reply: { text: "Fixture group failure read" } })
-    // B's request for task two is held at the provider until A's second native tool success has settled.
-    const second = await (async () => {
-      try {
-        const call = await tool(a, "a", callerG, model, "FixtureGroupLaunchTwo", "interlink",
-          { kind: "task", service: B, sessionID: holderG, prompt: two }, true)
-        const launched = await item(a, call, "task")
-        await seen(model, "FixtureGroupInputTwo")
-        await received(b, launched.id, { service: A, session: callerG }, { expected: holderG })
-        return { call: call.call, item: launched.id }
-      } finally {
-        held.resolve()
-      }
-    })()
-    await seen(model, "FixtureGroupNotice", 45_000)
-    await idle(a, callerG)
-    await idle(b, holderG)
-    return { value: { calls: [first.call, second.call], items: [firstTask.id, second.item] }, proof: {
-      observation: "Two actual tasks succeeded at A; B's held turn on the second got the one planned 400 and A was told once",
-      control: "The rejection was released only after A's second tool success; A's notice cue names the first task exactly",
-    } }
-  })
-
-  const callerH = await session(a, "Fixture Corpus Caller H")
-  const holderU = await session(b, "Fixture Corpus Holder U")
-  const holderH = await session(b, "Fixture Corpus Holder H")
-  const untiedGroup = await attempt(corpusRows.groupedUntied, async () => {
-    // An unrelated outstanding A task, held by a different B session than the one that fails.
-    const unrelated = "FixtureUntiedTask"
-    model.enqueue("b", { label: "FixtureUntiedTaskInput", cue: peerInput(unrelated, "task", { home: a, session: callerH }),
-      reply: { text: "Fixture untied task read" } })
-    const launch = await tool(a, "a", callerH, model, "FixtureUntiedLaunch", "interlink",
-      { kind: "task", service: B, sessionID: holderU, prompt: unrelated }, true)
-    const outstanding = await item(a, launch, "task")
-    await seen(model, "FixtureUntiedTaskInput")
-    await idle(b, holderU)
-    await received(b, outstanding.id, { service: A, session: callerH }, { expected: holderU })
-    const held = Promise.withResolvers<void>()
-    response(model, "b", "FixtureUntiedHold", "FixtureUntiedHold", { hold: held.promise })
-    await prompt(b, holderH, "FixtureUntiedHold")
-    await seen(model, "FixtureUntiedHold")
-    const one = "FixtureGroupMessageOne"
-    const two = "FixtureGroupMessageTwo"
-    let messages: string[] = []
-    let calls: string[] = []
-    try {
-      // Both messages steer into holder H's held turn; its next step, which reads both, gets the planned 400.
-      model.enqueue("b", { label: "FixtureUntiedMessages", cue: peerInput(two, "message", { home: a, session: callerH }), reply: rejection })
-      for (const [label, text] of [["FixtureUntiedSendOne", one], ["FixtureUntiedSendTwo", two]] as const) {
-        const sent = await tool(a, "a", callerH, model, label, "interlink", { kind: "message", service: B, sessionID: holderH, prompt: text }, true)
-        const accepted = await item(a, sent, "message")
-        await received(b, accepted.id, { service: A, session: callerH }, { expected: holderH, unread: true })
-        messages = [...messages, accepted.id]
-        calls = [...calls, sent.call]
-      }
-      model.enqueue("a", { label: "FixtureUntiedNotice",
-        cue: peerInput(InterlinkText.peer.turnFailed(messages[0]!, b.name, storedError), "notice", { home: b, session: holderH }, messages[0]),
-        reply: { text: "Fixture untied failure read" } })
-    } finally {
-      held.resolve()
-    }
-    await seen(model, "FixtureUntiedMessages")
-    await seen(model, "FixtureUntiedNotice", 45_000)
-    await idle(a, callerH)
-    await idle(b, holderH)
-    return { value: { outstanding: { call: launch.call, item: outstanding.id }, calls, messages }, proof: {
-      observation: "Two actual messages were read by B's failing step; A, which holds an unrelated outstanding task, was told once",
-      control: "The outstanding task is held by a different B session; A's notice cue names the first message exactly",
-    } }
-  })
-
-  await homes.stop(boots.a.child)
-  await homes.stop(boots.b.child)
-
-  const data = await attempt(corpusRows.export, async () => {
-    const kA = offline(await homes.offlineDatabase(a))
-    const kB = offline(await homes.offlineDatabase(b))
-    const out = (id: string) => kA.outbox.filter((row) => row.id === id)
-    const readA = <T>(read: (query: Query) => T) => stopped(homes, a, read)
-    const readB = <T>(read: (query: Query) => T) => stopped(homes, b, read)
-
-    // Tied returns: the completed launch part with K's metadata, A's outbox, and A's later interlink-peer return row.
-    const tiedShape = async (caller: string, call: string, id: string, returned: string, holder: string, kind: "task" | "start") => {
-      const outbox = one(out(id), `${kind} outbox row`)
-      const { part, state } = await readA((query) => oneToolPart(query, caller, call))
-      requireFact(state.status === "completed", "The launch's native tool part did not complete")
-      const metadata = launchMetadata(state.metadata, { id, peer_service: B })
-      requireFact(outbox.kind === kind && outbox.local_session === caller && outbox.local_message === part.message &&
-        outbox.local_call === call && outbox.task_state === "returned" && outbox.return_id === returned,
-        "The stopped outbox row does not tie the launch to its return")
-      const row = await readA((query) => nativeRow(query, returned))
-      const facts = peerFacts(row)
-      requireFact(row.session === caller && row.seq > part.seq && facts.channel === "interlink-peer" &&
-        facts.interlink.kind === "return" && facts.interlink.task === id && facts.attested.service === B &&
-        facts.attested.sessionID === holder && one(peerAt(kA, returned), "A return peer row").task === id,
-        "The stopped return row is not A's attested interlink-peer return for this launch")
-      return {
-        caller, callerParent: await readA((query) => parentOf(query, caller)),
-        launch: { call, item: id, toolPart: part, metadata },
-        outbox: { id: outbox.id, kind: outbox.kind, delivery: outbox.delivery, taskState: outbox.task_state, returnID: outbox.return_id },
-        returned: row,
-      }
-    }
-    const tiedTask = await tiedShape(callerT, task.call, task.item, task.returned, holderT, "task")
-    const tiedStart = { ...(await tiedShape(callerS, start.call, start.item, start.returned, start.created, "start")), created: start.created }
-
-    // Untied: the later same-text plain message, its row shape, and the next ordinary A prompt as the native boundary.
-    const later = await readA((query) => nativeRow(query, untied))
-    const laterFacts = peerFacts(later)
-    const laterRow = one(peerAt(kA, untied), "A message peer row")
-    requireFact(later.session === callerT && later.seq > tiedTask.returned.seq && laterFacts.channel === "interlink-peer" &&
-      laterFacts.interlink.kind === "message" && !Object.hasOwn(laterFacts.interlink, "task") &&
-      laterFacts.attested.service === B && laterFacts.attested.sessionID === holderT &&
-      bodyAfterHeader(later) === bodyAfterHeader(tiedTask.returned) && out(untied).length === 0 &&
-      laterRow.kind === "message" && laterRow.task === null,
-      "The later input is not an untied plain message from the same sender with the same text")
-    const following = await readA((query) => rowsAfter(query, callerT, later.seq))
-    const boundary = following.findIndex((row) => row.type === "user" && object(JSON.parse(row.data)).text === "FixtureCorpusBoundary")
-    requireFact(boundary >= 0, "The ordinary A prompt after the untied input is missing")
-    const untiedSameText = {
-      caller: callerT, sameTextAs: tiedTask.returned.id, later,
-      between: following.slice(0, boundary), boundary: following[boundary],
-    }
-
-    // Grouped failures: A's launches, B's one notice and failed-turn row, A's one notice citing the group's first item.
-    const grouped = async (caller: string, holder: string, calls: readonly string[], items: readonly string[], kind: "task" | "message") => {
-      const cited = items[0]!
-      const launches = []
-      for (const [index, id] of items.entries()) {
-        const call = calls[index]!
-        const { part, state } = await readA((query) => oneToolPart(query, caller, call))
-        const outbox = one(out(id), "grouped outbox row")
-        requireFact(state.status === "completed" && outbox.kind === kind && outbox.local_session === caller &&
-          outbox.local_call === call && outbox.local_message === part.message, "A grouped outbox row does not tie to its launch")
-        launches.push({ call, item: id, toolPart: part, metadata: state.metadata ?? null,
-          outbox: { id, kind: outbox.kind, delivery: outbox.delivery, taskState: outbox.task_state } })
-      }
-      const notice = one(kB.outbox.filter((row) => row.kind === "notice" && row.peer_session === caller), "B failure notice")
-      const payload = findPayload(notice.payload, "turn-failed")
-      const seq = Number(/^failed:(\d+)$/.exec(notice.notice_key ?? "")?.[1])
-      requireFact(Number.isSafeInteger(seq) && notice.task === cited && payload?.targetItemID === cited && payload.error === storedError,
-        "B's stopped failure notice does not cite the group's first item with the planned error")
-      const atB = items.map((id) => {
-        const row = one(kB.peerRows.filter((value) => value.id === id && value.peer_service === A), "B peer row")
-        requireFact(row.recipient_session === holder && (kind === "message" || row.state === "open") &&
-          row.read_seq !== null && row.read_seq <= seq, "B's grouped item was not held and read by the failed turn")
-        return { id, kind: row.kind, state: row.state, readSeq: row.read_seq, admitted: row.admitted }
-      })
-      const failure = await readB((query) => rowsAt(query, holder, seq))
-      requireFact(failure.length === 1 && failure[0]!.data.includes(scriptedRejectionMessage),
-        "B's failed-turn row is not at the notice's sequence")
-      const told = one(kA.peerRows.filter((row) => row.kind === "notice" && row.recipient_session === caller), "A failure notice")
-      requireFact(told.id === notice.id && told.notice === "failed" && told.task === cited, "A's notice is not B's one failure notice")
-      return {
-        caller, holder, launches,
-        b: { notice: { id: notice.id, key: notice.notice_key, task: notice.task, payload }, items: atB, failure: failure[0] },
-        a: { notice: await readA((query) => nativeRow(query, told.id)) },
-      }
-    }
-    const groupedTied = await grouped(callerG, holderG, tied.calls, tied.items, "task")
-    const { part: unrelatedPart, state: unrelatedState } = await readA((query) => oneToolPart(query, callerH, untiedGroup.outstanding.call))
-    const unrelated = one(out(untiedGroup.outstanding.item), "outstanding outbox row")
-    requireFact(unrelatedState.status === "completed" && unrelated.kind === "task" && unrelated.local_session === callerH &&
-      unrelated.return_id === null && unrelated.task_state !== "returned", "The unrelated A task is not an outstanding launch")
-    const groupedUntied = {
-      ...(await grouped(callerH, holderH, untiedGroup.calls, untiedGroup.messages, "message")),
-      outstanding: { call: untiedGroup.outstanding.call, item: unrelated.id, toolPart: unrelatedPart, taskState: unrelated.task_state,
-        metadata: launchMetadata(unrelatedState.metadata, { id: unrelated.id, peer_service: B }) },
-    }
-    const observed = model.observations()
-    requireFact(["FixtureGroupInputTwo", "FixtureUntiedMessages"].every((label) =>
-      observed.filter((step) => step.side === "b" && step.label === label).length === 1),
-      "Each planned rejection must be served exactly once")
-    return {
-      value: {
-        platform: process.platform, qualification: corpusRows.export.qualification, source: homes.run.start,
-        rejection: { status: 400, body: { error: { message: scriptedRejectionMessage } }, stored: storedError },
-        shapes: { tiedTask, tiedStart, untiedSameText, groupedTied, groupedUntied },
-      },
-      proof: {
-        observation: "Exported each shape's genuine native and K rows from the stopped fixtures, with digests",
-        control: "Every row is read from the stopped databases; no row is written, relabelled or projected here",
-        facts: { tiedTask: tiedTask.returned.dataSha256, tiedStart: tiedStart.returned.dataSha256, untied: later.dataSha256,
-          groupedTied: groupedTied.a.notice.dataSha256, groupedUntied: groupedUntied.a.notice.dataSha256 },
-      },
-    }
-  })
-  return { "Fixture-Collector-Corpus.json": { caseID: corpusRows.export.id, data } }
-}
-
 function one<T>(rows: readonly T[], what: string) {
   requireFact(rows.length === 1, `Expected one stopped ${what}`)
   return rows[0]!
@@ -519,6 +268,381 @@ function rowsAt(query: Query, sessionID: string, seq: number) {
     WHERE session_id = ? AND seq = ?`, sessionID, seq))
 }
 
+/** The failed turn's lower bound: B's previous idle marker before the failure (`il/lifecycle.ts` failed). */
+function previousIdle(query: Query, sessionID: string, seq: number) {
+  const found = query<{ seq: number | null }>(
+    "SELECT max(seq) AS seq FROM session_message WHERE session_id = ? AND type = 'idle' AND seq < ?", sessionID, seq)
+  return found[0]?.seq ?? 0
+}
+
+// ---- The corpus suite: tied task and start returns, untied same text, both grouped-failure shapes. ----
+
+export async function collectorCorpus(homes: Homes, model: Model, attempt: Attempt, parties: Parties): Promise<Record<string, CaseArtifact>> {
+  const a = parties.a.home
+  const b = parties.b.home
+  const A = parties.a.service
+  const B = parties.b.service
+
+  // ---- Drive: real native exchanges only. Nothing here is scored. ----
+  const driven = await drive(attempt, corpusRows.task, async () => {
+    const boots = { a: await boot(homes, a), b: await boot(homes, b) }
+    await linked(a, "a", model, "FixtureCorpusLinkedA")
+    await linked(b, "b", model, "FixtureCorpusLinkedB")
+
+    // Tied task: A's real task to B's holder, B's holder returns it.
+    const callerT = await session(a, "Fixture Corpus Caller T")
+    const holderT = await session(b, "Fixture Corpus Holder T")
+    const taskText = "FixtureCorpusTask"
+    const back = "FixtureCorpusReturn"
+    model.enqueue("b", { label: "FixtureCorpusTaskInput", cue: peerInput(taskText, "task", { home: a, session: callerT }),
+      reply: { text: "Fixture corpus task read" } })
+    const taskCall = await exactTool(a, "a", callerT, model, "FixtureCorpusLaunchTask", "interlink",
+      { kind: "task", service: B, sessionID: holderT, prompt: taskText })
+    const taskItem = await item(a, taskCall, "task")
+    await seen(model, "FixtureCorpusTaskInput")
+    await idle(b, holderT)
+    await received(b, taskItem.id, { service: A, session: callerT }, { expected: holderT })
+    model.enqueue("a", { label: "FixtureCorpusReturnInput", cue: peerInput(back, "return", { home: b, session: holderT }, taskItem.id),
+      reply: { text: "Fixture corpus return read" } })
+    await exactTool(b, "b", holderT, model, "FixtureCorpusReturnTask", "interlink", { kind: "return", task: taskItem.id, prompt: back })
+    const taskReturned = await terminalTask(a, taskItem, "returned")
+    requireFact(taskReturned.return_id, "A has no durable return ID")
+    await seen(model, "FixtureCorpusReturnInput")
+    await idle(a, callerT)
+    await received(a, taskReturned.return_id, { service: B, session: holderT }, { expected: callerT })
+
+    // Untied: the same B holder sends the return's exact text again as a plain message, then an ordinary A prompt.
+    model.enqueue("a", { label: "FixtureCorpusLaterInput", cue: peerInput(back, "message", { home: b, session: holderT }),
+      reply: { text: "Fixture corpus later read" } })
+    const laterCall = await exactTool(b, "b", holderT, model, "FixtureCorpusLaterMessage", "interlink",
+      { kind: "message", service: A, sessionID: callerT, prompt: back })
+    const later = await item(b, laterCall, "message")
+    await seen(model, "FixtureCorpusLaterInput")
+    await idle(a, callerT)
+    await received(a, later.id, { service: B, session: holderT }, { expected: callerT })
+    exactResponse(model, "a", "FixtureCorpusBoundary", "FixtureCorpusBoundary", "Fixture reply")
+    await prompt(a, callerT, "FixtureCorpusBoundary")
+    await seen(model, "FixtureCorpusBoundary")
+    await idle(a, callerT)
+
+    // Tied start: A's real start makes a new B session, which returns to A.
+    const callerS = await session(a, "Fixture Corpus Caller S")
+    const startText = "FixtureCorpusStart"
+    const title = "Fixture corpus start title"
+    const firstReply = "Fixture corpus start read"
+    const startCue = peerInput(startText, "task", { home: a, session: callerS })
+    model.enqueue("b",
+      { label: "FixtureCorpusStartTitle", cue: { role: "title", text: startText, peer: startCue.peer }, reply: { text: title } },
+      { label: "FixtureCorpusStartInput", cue: startCue, reply: { text: firstReply } })
+    const startCall = await exactTool(a, "a", callerS, model, "FixtureCorpusLaunchStart", "interlink",
+      { kind: "task", service: B, target_project: b.roots.project, agent: "fixture", prompt: startText })
+    const startItem = await item(a, startCall, "start")
+    await seen(model, "FixtureCorpusStartTitle")
+    await seen(model, "FixtureCorpusStartInput")
+    const inbound = await received(b, startItem.id, { service: A, session: callerS }, { created: true })
+    const created = inbound.recipient_session
+    requireFact(created === startItem.peer_session, "The remote start did not return its new native session")
+    await idle(b, created)
+    await firstTurn(b, created, title, firstReply)
+    const startBack = "FixtureCorpusStartReturn"
+    model.enqueue("a", { label: "FixtureCorpusStartReturnInput", cue: peerInput(startBack, "return", { home: b, session: created }, startItem.id),
+      reply: { text: "Fixture corpus start return read" } })
+    await exactTool(b, "b", created, model, "FixtureCorpusReturnStart", "interlink", { kind: "return", task: startItem.id, prompt: startBack })
+    const startReturned = await terminalTask(a, startItem, "returned")
+    requireFact(startReturned.return_id, "A has no durable return ID for the start")
+    await seen(model, "FixtureCorpusStartReturnInput")
+    await idle(a, callerS)
+    await received(a, startReturned.return_id, { service: B, session: created }, { expected: callerS })
+
+    // Grouped, tied: two actual tasks; B's held request for the second gets the one planned 400 after both A successes.
+    const callerG = await session(a, "Fixture Corpus Caller G")
+    const holderG = await session(b, "Fixture Corpus Holder G")
+    model.enqueue("b", { label: "FixtureGroupInputOne", cue: peerInput("FixtureGroupTaskOne", "task", { home: a, session: callerG }),
+      reply: { text: "Fixture group task one read" } })
+    const groupOneCall = await exactTool(a, "a", callerG, model, "FixtureGroupLaunchOne", "interlink",
+      { kind: "task", service: B, sessionID: holderG, prompt: "FixtureGroupTaskOne" })
+    const groupOne = await item(a, groupOneCall, "task")
+    await seen(model, "FixtureGroupInputOne")
+    await idle(b, holderG)
+    await received(b, groupOne.id, { service: A, session: callerG }, { expected: holderG })
+    const heldG = Promise.withResolvers<void>()
+    model.enqueue("b", { label: "FixtureGroupInputTwo", cue: peerInput("FixtureGroupTaskTwo", "task", { home: a, session: callerG }),
+      reply: rejection, hold: heldG.promise })
+    model.enqueue("a", { label: "FixtureGroupNotice",
+      cue: peerInput(InterlinkText.peer.turnFailed(groupOne.id, b.name, storedError), "notice", { home: b, session: holderG }, groupOne.id),
+      reply: { text: "Fixture group failure read" } })
+    let groupTwoCall: Awaited<ReturnType<typeof exactTool>>
+    let groupTwo: Awaited<ReturnType<typeof item>>
+    try {
+      groupTwoCall = await exactTool(a, "a", callerG, model, "FixtureGroupLaunchTwo", "interlink",
+        { kind: "task", service: B, sessionID: holderG, prompt: "FixtureGroupTaskTwo" })
+      groupTwo = await item(a, groupTwoCall, "task")
+      await seen(model, "FixtureGroupInputTwo")
+      await received(b, groupTwo.id, { service: A, session: callerG }, { expected: holderG })
+    } finally {
+      heldG.resolve()
+    }
+    await seen(model, "FixtureGroupNotice", 45_000)
+    await idle(a, callerG)
+    await idle(b, holderG)
+
+    // Grouped, untied: an unrelated A task outstanding at holder U; two A messages read by holder H's failing step.
+    const callerH = await session(a, "Fixture Corpus Caller H")
+    const holderU = await session(b, "Fixture Corpus Holder U")
+    const holderH = await session(b, "Fixture Corpus Holder H")
+    model.enqueue("b", { label: "FixtureUntiedTaskInput", cue: peerInput("FixtureUntiedTask", "task", { home: a, session: callerH }),
+      reply: { text: "Fixture untied task read" } })
+    const outstandingCall = await exactTool(a, "a", callerH, model, "FixtureUntiedLaunch", "interlink",
+      { kind: "task", service: B, sessionID: holderU, prompt: "FixtureUntiedTask" })
+    const outstanding = await item(a, outstandingCall, "task")
+    await seen(model, "FixtureUntiedTaskInput")
+    await idle(b, holderU)
+    await received(b, outstanding.id, { service: A, session: callerH }, { expected: holderU })
+    const heldH = Promise.withResolvers<void>()
+    const messageCalls: Awaited<ReturnType<typeof exactTool>>[] = []
+    const messages: string[] = []
+    try {
+      exactResponse(model, "b", "FixtureUntiedHold", "FixtureUntiedHold", "Fixture reply", heldH.promise)
+      await prompt(b, holderH, "FixtureUntiedHold")
+      await seen(model, "FixtureUntiedHold")
+      // Both messages steer into holder H's held turn; its next step, which reads both, gets the planned 400.
+      model.enqueue("b", { label: "FixtureUntiedMessages", cue: peerInput("FixtureGroupMessageTwo", "message", { home: a, session: callerH }),
+        reply: rejection })
+      for (const [label, text] of [["FixtureUntiedSendOne", "FixtureGroupMessageOne"], ["FixtureUntiedSendTwo", "FixtureGroupMessageTwo"]] as const) {
+        const sent = await exactTool(a, "a", callerH, model, label, "interlink", { kind: "message", service: B, sessionID: holderH, prompt: text })
+        const accepted = await item(a, sent, "message")
+        await received(b, accepted.id, { service: A, session: callerH }, { expected: holderH, unread: true })
+        messageCalls.push(sent)
+        messages.push(accepted.id)
+      }
+      model.enqueue("a", { label: "FixtureUntiedNotice",
+        cue: peerInput(InterlinkText.peer.turnFailed(messages[0]!, b.name, storedError), "notice", { home: b, session: holderH }, messages[0]),
+        reply: { text: "Fixture untied failure read" } })
+    } finally {
+      heldH.resolve()
+    }
+    await seen(model, "FixtureUntiedMessages")
+    await seen(model, "FixtureUntiedNotice", 45_000)
+    await idle(a, callerH)
+    await idle(b, holderH)
+
+    await homes.stop(boots.a.child)
+    await homes.stop(boots.b.child)
+    return {
+      task: { caller: callerT, holder: holderT, call: taskCall.call, item: taskItem.id, returned: taskReturned.return_id, text: back },
+      untied: { message: later.id, call: laterCall.call },
+      start: { caller: callerS, call: startCall.call, item: startItem.id, created, returned: startReturned.return_id },
+      tied: { caller: callerG, holder: holderG, calls: [groupOneCall.call, groupTwoCall!.call], items: [groupOne.id, groupTwo!.id] },
+      untiedGroup: { caller: callerH, holder: holderH, other: holderU, outstanding: { call: outstandingCall.call, item: outstanding.id },
+        calls: messageCalls.map((call) => call.call), messages },
+    }
+  })
+
+  // ---- Stopped verdicts. Each row is decided only by the stopped databases below. ----
+  const kA = offline(await homes.offlineDatabase(a))
+  const kB = offline(await homes.offlineDatabase(b))
+  const out = (id: string) => kA.outbox.filter((row) => row.id === id)
+  const readA = <T>(read: (query: Query) => T) => stopped(homes, a, read)
+  const readB = <T>(read: (query: Query) => T) => stopped(homes, b, read)
+  const receipt = (rows: KRows, id: string, from: string) => one(rows.receipts.filter((row) => row.id === id && row.peer_service === from), "receipt")
+
+  /** A completed launch at A with K's exact launch metadata and its tied outbox row. */
+  const launch = async (caller: string, call: string, id: string, kind: "task" | "start") => {
+    const { part, state } = await readA((query) => oneToolPart(query, caller, call))
+    requireFact(state.status === "completed", "The launch's native tool part did not complete")
+    const metadata = launchMetadata(state.metadata, { id, peer_service: B })
+    const outbox = one(out(id), `${kind} outbox row`)
+    requireFact(outbox.kind === kind && outbox.local_session === caller && outbox.local_message === part.message &&
+      outbox.local_call === call && outbox.delivery === "accepted" && outbox.peer_service === B, "The stopped outbox row does not tie to its launch")
+    return { part, metadata, outbox }
+  }
+
+  const tiedShape = async (shape: { caller: string; call: string; item: string; returned: string }, holder: string, kind: "task" | "start",
+      cue: FixtureInput) => {
+    const { part, metadata, outbox } = await launch(shape.caller, shape.call, shape.item, kind)
+    requireFact(outbox.task_state === "returned" && outbox.return_id === shape.returned, "The stopped outbox row is not returned by this return")
+    const row = await readA((query) => nativeRow(query, shape.returned))
+    requireFact(row.source === "history" && row.seq > part.seq, "The return is not a later history row in the caller")
+    peerInputRow(row, shape.caller, { home: b, session: holder }, B, cue, { kind: "return", task: shape.item })
+    const atA = one(peerAt(kA, shape.returned), "A return peer row")
+    requireFact(atA.kind === "return" && atA.task === shape.item && atA.recipient_session === shape.caller && atA.peer_service === B,
+      "A's K row is not this launch's return")
+    return {
+      caller: shape.caller, callerParent: await readA((query) => parentOf(query, shape.caller)),
+      launch: { call: shape.call, item: shape.item, toolPart: part, metadata },
+      outbox: { id: outbox.id, kind: outbox.kind, delivery: outbox.delivery, taskState: outbox.task_state, returnID: outbox.return_id },
+      returned: row,
+    }
+  }
+
+  const tiedTask = await attempt(corpusRows.task, async () => {
+    const value = await tiedShape(driven.task, driven.task.holder, "task",
+      peerInput(driven.task.text, "return", { home: b, session: driven.task.holder }, driven.task.item))
+    requireFact(receipt(kB, driven.task.item, A).decision === "accepted", "B did not accept the task")
+    return { value, proof: {
+      observation: "Stopped A holds the completed launch with K's metadata, its returned outbox row and B's holder's attested return",
+      control: "Exact native text, relation and attestation; the return is a later history row of the same caller",
+    } }
+  })
+
+  const untiedSameText = await attempt(corpusRows.untied, async () => {
+    const later = await readA((query) => nativeRow(query, driven.untied.message))
+    requireFact(later.source === "history" && later.seq > tiedTask.returned.seq, "The later message is not a later history row")
+    peerInputRow(later, driven.task.caller, { home: b, session: driven.task.holder }, B,
+      peerInput(driven.task.text, "message", { home: b, session: driven.task.holder }), { kind: "message" })
+    const laterRow = one(peerAt(kA, driven.untied.message), "A message peer row")
+    requireFact(bodyAfterHeader(later) === bodyAfterHeader(tiedTask.returned) && out(driven.untied.message).length === 0 &&
+      laterRow.kind === "message" && laterRow.task === null, "The later input is not an untied plain message with the same text")
+    const sent = one(kB.outbox.filter((row) => row.id === driven.untied.message), "B message outbox row")
+    requireFact(sent.kind === "message" && sent.task === null && sent.local_session === driven.task.holder &&
+      sent.local_call === driven.untied.call, "B's later send is not a plain message from the holder")
+    const following = await readA((query) => rowsAfter(query, driven.task.caller, later.seq))
+    const boundary = following.findIndex((row) => row.type === "user" && object(JSON.parse(row.data)).text === "FixtureCorpusBoundary")
+    requireFact(boundary >= 0, "The ordinary A prompt after the untied input is missing")
+    return { value: {
+      caller: driven.task.caller, sameTextAs: tiedTask.returned.id, later,
+      between: following.slice(0, boundary), boundary: following[boundary],
+    }, proof: {
+      observation: "Stopped A holds B's holder's later plain message with the return's exact text, then an ordinary A prompt",
+      control: "No task in its relation, header or K row, no A outbox item; the tied return precedes it in the same caller",
+    } }
+  })
+
+  const tiedStart = await attempt(corpusRows.start, async () => {
+    const shape = driven.start
+    const value = await tiedShape(shape, shape.created, "start",
+      peerInput("FixtureCorpusStartReturn", "return", { home: b, session: shape.created }, shape.item))
+    requireFact(value.outbox.kind === "start" && one(out(shape.item), "start").peer_session === shape.created,
+      "A's start does not name the created session")
+    // Stopped B: the reserved, created session from this start, accepted, and its first input from A's caller.
+    const atB = one(kB.peerRows.filter((row) => row.id === shape.item && row.peer_service === A), "B start peer row")
+    requireFact(atB.created === true && atB.recipient_session === shape.created && atB.sender_session === null &&
+      atB.peer_session === shape.caller && receipt(kB, shape.item, A).decision === "accepted", "B's stopped start row is not this created start")
+    const input = await readB((query) => nativeRow(query, shape.item))
+    const facts = peerFacts(input)
+    requireFact(input.session === shape.created && input.source === "history" && facts.channel === "interlink-peer" &&
+      facts.attested.service === A && facts.attested.sessionID === shape.caller &&
+      matchesFixtureInput(textOf(input), peerInput("FixtureCorpusStart", "task", { home: a, session: shape.caller })),
+      "B's created session's first input is not A's exact start")
+    return { value: { ...value, created: shape.created, createdInput: input }, proof: {
+      observation: "Stopped B holds the created session from A's start; stopped A holds the created session's attested return",
+      control: "The return's attestation names the created session, not a holder; no retirement notice is used",
+    } }
+  })
+
+  /** B's one failure notice and its typed failed idle row; A's one attested native notice citing the group's first item. */
+  const grouped = async (caller: string, holder: string, items: readonly string[], kind: "task" | "message") => {
+    const cited = items[0]!
+    const notice = one(kB.outbox.filter((row) => row.kind === "notice" && row.peer_session === caller && row.peer_service === A),
+      "B failure notice")
+    const seq = Number(/^failed:(\d+)$/.exec(notice.notice_key ?? "")?.[1])
+    const body = object(object(notice.payload).payload)
+    requireFact(Number.isSafeInteger(seq) && notice.task === cited && object(notice.payload).kind === "notice" &&
+      sameJSON(Object.keys(body).sort(), ["error", "originDecision", "reportedAt", "targetItemID", "type"]) &&
+      body.type === "turn-failed" && body.targetItemID === cited && body.error === storedError,
+      "B's stopped failure notice is not the exact turn-failed envelope for the group's first item")
+    const failure = one(await readB((query) => rowsAt(query, holder, seq)), "B failed idle row")
+    const failed = object(JSON.parse(failure.data))
+    requireFact(failure.type === "idle" && failed.outcome === "failed" && sameJSON(failed.error, nativeFailure),
+      "B's row at the notice's sequence is not the typed failed idle of the planned 400")
+    const since = await readB((query) => previousIdle(query, holder, seq))
+    const members = items.map((id, index) => {
+      const row = one(kB.peerRows.filter((value) => value.id === id && value.peer_service === A), "B grouped peer row")
+      requireFact(row.kind === kind && row.recipient_session === holder && row.sender_session === null && row.peer_session === caller &&
+        row.admitted === "read" && row.read_seq !== null && row.read_seq <= seq && receipt(kB, id, A).decision === "accepted",
+        "B's grouped item is not held and read by this holder")
+      // A read message belongs to the failed turn only inside (previous idle, failure]; an open task belongs either way,
+      // and the second task, whose request failed, was read in it.
+      if (kind === "message" || index > 0) requireFact((row.read_seq ?? 0) > since, "The grouped item was not read in the failed turn")
+      if (kind === "task") requireFact(row.state === "open", "A grouped task is not open at the failure")
+      return { id, kind: row.kind, state: row.state, readSeq: row.read_seq, admitted: row.admitted }
+    })
+    // B's stored group order decides "first": time_created, then id. Inverted order is an inconclusive ordering control.
+    const order = await readB((query) => rowTimes(query, items))
+    const sorted = [...order].sort((x, y) => x.time_created - y.time_created || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0))
+    if (sorted[0]!.id !== cited) throw new CaseInconclusive("B's stored order put another item first; the nominated citation is not tested")
+    const told = one(kA.peerRows.filter((row) => row.id === notice.id), "A failure notice")
+    requireFact(told.kind === "notice" && told.notice === "failed" && told.task === cited && told.recipient_session === caller &&
+      told.peer_service === B, "A's notice is not B's one failure notice to this caller")
+    const native = await readA((query) => nativeRow(query, told.id))
+    requireFact(native.source === "history", "A's failure notice is not in the caller's history")
+    peerInputRow(native, caller, { home: b, session: holder }, B,
+      peerInput(InterlinkText.peer.turnFailed(cited, b.name, storedError), "notice", { home: b, session: holder }, cited),
+      { kind: "notice", task: cited })
+    return {
+      b: { notice: { id: notice.id, key: notice.notice_key, task: notice.task, body }, members, failure, previousIdle: since, order },
+      a: { notice: native },
+    }
+  }
+
+  const groupedTied = await attempt(corpusRows.groupedTied, async () => {
+    const shape = driven.tied
+    const launches = []
+    for (const [index, id] of shape.items.entries()) {
+      const { part, metadata, outbox } = await launch(shape.caller, shape.calls[index]!, id, "task")
+      requireFact(outbox.task_state !== "returned" && outbox.task_state !== "cancelled", "A grouped task was closed")
+      launches.push({ call: shape.calls[index]!, item: id, toolPart: part, metadata,
+        outbox: { id, kind: outbox.kind, delivery: outbox.delivery, taskState: outbox.task_state } })
+    }
+    const value = { caller: shape.caller, holder: shape.holder, launches, ...(await grouped(shape.caller, shape.holder, shape.items, "task")) }
+    return { value, proof: {
+      observation: "Two completed A launches with K's metadata; B's typed failed idle of the planned 400 with both tasks open; A's one notice cites the first",
+      control: "Exact envelope, typed error, failure window and stored order; A's native notice text, relation and attestation",
+    } }
+  })
+
+  const groupedUntied = await attempt(corpusRows.groupedUntied, async () => {
+    const shape = driven.untiedGroup
+    const launches = []
+    for (const [index, id] of shape.messages.entries()) {
+      const call = shape.calls[index]!
+      const { part, state } = await readA((query) => oneToolPart(query, shape.caller, call))
+      const metadata = object(state.metadata)
+      const outbox = one(out(id), "message outbox row")
+      requireFact(state.status === "completed" && metadata.kind === "message" && metadata.id === id && !Object.hasOwn(metadata, "task") &&
+        outbox.kind === "message" && outbox.task === null && outbox.local_session === shape.caller && outbox.local_call === call &&
+        outbox.local_message === part.message && outbox.delivery === "accepted", "A message send is not a plain message success")
+      launches.push({ call, item: id, toolPart: part, metadata, outbox: { id, kind: outbox.kind, delivery: outbox.delivery } })
+    }
+    // The unrelated task: a completed launch, accepted and open at the OTHER holder; it does not explain the failure.
+    const unrelated = await launch(shape.caller, shape.outstanding.call, shape.outstanding.item, "task")
+    requireFact(unrelated.outbox.return_id === null && unrelated.outbox.task_state !== "returned" && unrelated.outbox.task_state !== "cancelled",
+      "The unrelated A task is not outstanding")
+    const atU = one(kB.peerRows.filter((row) => row.id === shape.outstanding.item && row.peer_service === A), "B unrelated task row")
+    requireFact(atU.kind === "task" && atU.recipient_session === shape.other && atU.state === "open" &&
+      receipt(kB, shape.outstanding.item, A).decision === "accepted", "The unrelated task is not open at the other holder")
+    const value = { caller: shape.caller, holder: shape.holder, launches,
+      outstanding: { call: shape.outstanding.call, item: shape.outstanding.item, toolPart: unrelated.part, metadata: unrelated.metadata,
+        taskState: unrelated.outbox.task_state, holder: shape.other },
+      ...(await grouped(shape.caller, shape.holder, shape.messages, "message")) }
+    requireFact(value.b.notice.task !== shape.outstanding.item, "The unrelated task must not explain the failure")
+    return { value, proof: {
+      observation: "Two plain A messages read in B's failed turn; A, with an unrelated task open at another holder, was told once citing the first message",
+      control: "No task launch success for the cited item; the unrelated task is accepted and open at a different B session",
+    } }
+  })
+
+  const data = await attempt(corpusRows.export, async () => {
+    const answered = model.responses().filter((step) => step.side === "b" && step.sent === "rejection")
+    requireFact(answered.length === 2 && ["FixtureGroupInputTwo", "FixtureUntiedMessages"].every((label) =>
+      answered.filter((step) => step.label === label).length === 1), "Each planned rejection must be answered exactly once")
+    return {
+      value: {
+        platform: process.platform, qualification: corpusRows.export.qualification, source: homes.run.start,
+        rejection: { status: 400, body: wireRejection, stored: storedError, native: nativeFailure },
+        shapes: { tiedTask, tiedStart, untiedSameText, groupedTied, groupedUntied },
+      },
+      proof: {
+        observation: "Exported each shape's genuine native and K rows from the stopped fixtures, with digests",
+        control: "Every row is read from the stopped databases; no row is written, relabelled or projected here",
+        facts: { tiedTask: tiedTask.returned.dataSha256, tiedStart: tiedStart.returned.dataSha256, untied: untiedSameText.later.dataSha256,
+          groupedTied: groupedTied.a.notice.dataSha256, groupedUntied: groupedUntied.a.notice.dataSha256 },
+      },
+    }
+  })
+  return { "Fixture-Collector-Corpus.json": { caseID: corpusRows.export.id, data } }
+}
+
 // ---- The unrecorded-launch suite: a kill after the claim commits, before any bytes and before native tool success. ----
 
 export async function unrecordedLaunch(homes: Homes, model: Model, attempt: Attempt, parties: Parties): Promise<Record<string, CaseArtifact>> {
@@ -526,25 +650,27 @@ export async function unrecordedLaunch(homes: Homes, model: Model, attempt: Atte
   const b = parties.b.home
   const A = parties.a.service
   const B = parties.b.service
-  const calibration = await calibrateIdentity(homes.run.privateDir)
-  let bootA = await boot(homes, a)
-  const bootB = await boot(homes, b)
-  await linked(a, "a", model, "FixtureUnrecordedLinkedA")
-  await linked(b, "b", model, "FixtureUnrecordedLinkedB")
-  const caller = await session(a, "Fixture Unrecorded Caller")
-  const holder = await session(b, "Fixture Unrecorded Holder")
   const text = "FixtureUnrecordedTask"
   const back = "FixtureUnrecordedReturn"
   const label = "FixtureUnrecordedLaunch"
   const resumeLabel = "FixtureUnrecordedResume"
   const resumeReply = "Fixture unrecorded resume acknowledged"
 
-  const launch = await attempt(unrecordedRows.launch, async () => {
+  const driven = await drive(attempt, unrecordedRows.launch, async () => {
+    const calibration = await calibrateIdentity(homes.run.privateDir)
+    // The first boot parks K's worker at its idle scan, so the tool's own inline claim is the one the kill meets.
+    let bootA = await boot(homes, a, [{ name: "k.worker.after-scan", action: "hold", repeat: "once" }])
+    const bootB = await boot(homes, b)
+    await linked(a, "a", model, "FixtureUnrecordedLinkedA")
+    await linked(b, "b", model, "FixtureUnrecordedLinkedB")
+    const parked = await bootA.carrier.cut("k.worker.after-scan", 0, "hold")
+    const caller = await session(a, "Fixture Unrecorded Caller")
+    const holder = await session(b, "Fixture Unrecorded Holder")
     // A stat reads file metadata only; it opens no database connection on the live fixture.
     const live = await fileIdentity(a.roots.database)
     const cursor = await bootA.carrier.arm({ name: "k.claim.after-commit", action: "kill", repeat: "once" })
-    armTool(model, "a", label, { role: "user", text: label },
-      { tool: "interlink", args: { kind: "task", service: B, sessionID: holder, prompt: text } }, { remoteField: true })
+    armTool(model, "a", label, plain(label), { tool: "interlink", args: { kind: "task", service: B, sessionID: holder, prompt: text } },
+      { remoteField: true })
     await prompt(a, caller, label)
     const issued = await seen(model, label)
     const call = `FixtureCall${issued.call}`
@@ -556,103 +682,135 @@ export async function unrecordedLaunch(homes: Homes, model: Model, attempt: Atte
     const database = await homes.offlineDatabase(a)
     requireFact(database === retired.database, "The stopped fixture database is not the killed boot's")
     const atKill = await fileIdentity(database)
-    requireFact(sameFile(live, atKill), "The killed boot's database is not the file the live boot used")
-    const before = offline(database)
-    const owed = one(before.outbox.filter((row) => row.local_session === caller), "killed outbox row")
-    const { part, state } = await stopped(homes, a, (query) => oneToolPart(query, caller, call))
-    const metadata = state.metadata
-    requireFact(owed.kind === "task" && owed.local_call === call && owed.local_message === part.message && owed.delivery === "owed" &&
-      owed.attempts === 1 && owed.in_flight === 1 && owed.last_observation === null && state.status === "running" &&
-      (metadata === undefined || (typeof metadata === "object" && metadata !== null && Object.keys(metadata).length === 0)),
-      "The kill must leave one committed, unsent claim and a running call with no launch metadata")
-    await writeNew(path.join(homes.run.privateDir, "unrecorded-killed.json"), { cut, retired, owed, part })
+    // The stopped snapshot between kill and restart: A is down, so this is a stopped read.
+    const kill = offline(database)
+    const killedPart = await stopped(homes, a, (query) => oneToolPart(query, caller, call))
+    await writeNew(path.join(homes.run.privateDir, "unrecorded-killed.json"), { cut, retired, parked, outbox: kill.outbox, part: killedPart })
     // The interrupted call never gets its continuation; native's restart cue is answered with text only.
     model.abandonCompletion("a", label)
     model.enqueue("a", { label: resumeLabel, cue: { role: "native-restart", after: label }, reply: { text: resumeReply } })
     const beforeRestart = await fileIdentity(await homes.offlineDatabase(a))
     requireFact(sameFile(atKill, beforeRestart), "The fixture database changed identity before the restart")
-    // Hold the retry's claim once, after it commits, until native's restart turn is answered and idle.
+    // The restarted worker owns the retry. Hold its claim once, after it commits, until native's restart turn is idle.
     bootA = await boot(homes, a, [{ name: "k.claim.after-commit", action: "hold", repeat: "once" }])
     await seen(model, resumeLabel, 30_000)
     await idle(a, caller)
     const hold = await bootA.carrier.cut("k.claim.after-commit", 0, "hold")
     model.enqueue("b", { label: "FixtureUnrecordedInput", cue: peerInput(text, "task", { home: a, session: caller }),
       reply: { text: "Fixture unrecorded task read" } })
+    const owed = one(kill.outbox.filter((row) => row.local_session === caller), "killed outbox row")
     const released = Date.now()
     bootA.carrier.resume(hold)
     await received(b, owed.id, { service: A, session: caller }, { expected: holder })
     await seen(model, "FixtureUnrecordedInput")
     await idle(b, holder)
+    // Barrier: attempt two decided accepted at A, claim cleared, passive notice told and admitted, before B's return.
+    const barrier = await retriedDelivery(a, owed.id)
+    await writeNew(path.join(homes.run.privateDir, "unrecorded-passive-barrier.json"), {
+      scope: "Live typed fixture read used only to order B's return after A's retry outcome; not verdict evidence", ...barrier,
+    })
     model.enqueue("a", { label: "FixtureUnrecordedReturnInput", cue: peerInput(back, "return", { home: b, session: holder }, owed.id),
       reply: { text: "Fixture unrecorded return read" } })
-    await tool(b, "b", holder, model, "FixtureUnrecordedReturnTask", "interlink", { kind: "return", task: owed.id, prompt: back }, true)
+    await exactTool(b, "b", holder, model, "FixtureUnrecordedReturnTask", "interlink", { kind: "return", task: owed.id, prompt: back })
     const returned = await terminalTask(a, owed, "returned")
     requireFact(returned.return_id, "A has no durable return ID")
     await seen(model, "FixtureUnrecordedReturnInput")
     await idle(a, caller)
     await received(a, returned.return_id, { service: B, session: holder }, { expected: caller })
-    return {
-      value: { call, item: owed.id, returned: returned.return_id, database, identities: { live, atKill, beforeRestart },
-        killed: { cut, exit: killed.exit, signal: killed.signal, retired }, killedPart: part,
-        owed: { id: owed.id, kind: owed.kind, delivery: owed.delivery, attempts: owed.attempts, inFlight: owed.in_flight },
-        hold: { cut: hold, released } },
-      proof: {
-        observation: "A's real task claim committed and the exact boot was killed before any bytes; the same home restarted and B returned the task",
-        control: "Exact-birth kill, matching-registration retirement and the same database file across the kill and restart; the retry's claim held until native's restart turn was answered",
-      },
-    }
+    await homes.stop(bootA.child)
+    await homes.stop(bootB.child)
+    return { calibration, caller, holder, call, live, atKill, beforeRestart, database, kill, killedPart, owed: owed.id,
+      killed: { cut, exit: killed.exit, signal: killed.signal, retired, parked }, hold: { cut: hold, released }, barrier,
+      returned: returned.return_id }
   })
 
-  await homes.stop(bootA.child)
-  await homes.stop(bootB.child)
-
-  const data = await attempt(unrecordedRows.export, async () => {
+  // ---- Stopped verdicts. ----
+  const launch = await attempt(unrecordedRows.launch, async () => {
+    const { caller, call, kill, killedPart } = driven
+    // At the kill (stopped): one committed, unsent claim, and a running call with no launch metadata.
+    const owed = one(kill.outbox.filter((row) => row.local_session === caller), "killed outbox row")
+    const metadata = killedPart.state.metadata
+    requireFact(owed.kind === "task" && owed.local_call === call && owed.local_message === killedPart.part.message &&
+      owed.delivery === "owed" && owed.attempts === 1 && owed.in_flight === 1 && owed.last_observation === null &&
+      killedPart.state.status === "running" &&
+      (metadata === undefined || (typeof metadata === "object" && metadata !== null && Object.keys(metadata).length === 0)),
+      "The kill must leave one committed, unsent claim and a running call with no launch metadata")
+    requireFact(driven.killed.parked.action === "hold" && sameFile(driven.live, driven.atKill) && sameFile(driven.atKill, driven.beforeRestart),
+      "The killed boot did not park its worker or keep the same database file")
+    // Final (stopped): the same file; the one launch accepted on attempt two and returned.
     const database = await homes.offlineDatabase(a)
     const final = await fileIdentity(database)
-    requireFact(database === launch.database && sameFile(launch.identities.atKill, final),
-      "The fixture database is not the same file across the kill and restart")
+    requireFact(database === driven.database && sameFile(driven.atKill, final), "The fixture database is not the same file across the kill and restart")
+    const kA = offline(database)
+    const outbox = one(kA.outbox.filter((row) => row.local_session === caller), "final outbox row")
+    requireFact(outbox.id === owed.id && outbox.delivery === "accepted" && outbox.attempts === 2 && outbox.in_flight === null &&
+      outbox.last_observation?.type === "decided" && outbox.last_observation.observation === "accepted" &&
+      outbox.task_state === "returned" && outbox.return_id === driven.returned, "The one launch did not end accepted on attempt two and returned")
+    return { value: { owed, final, outbox: { id: outbox.id, delivery: outbox.delivery, attempts: outbox.attempts,
+      observation: outbox.last_observation, taskState: outbox.task_state, returnID: outbox.return_id, told: outbox.told } }, proof: {
+      observation: "Stopped at the kill: one committed unsent claim and a running call; stopped at the end: the same launch accepted on attempt two and returned",
+      control: "Exact-birth kill with the worker parked, matching-registration retirement, and the same database file across the kill and restart",
+    } }
+  })
+
+  const data = await attempt(unrecordedRows.export, async () => {
+    const { caller, holder, call } = driven
+    const database = await homes.offlineDatabase(a)
     const kA = offline(database)
     const kB = offline(await homes.offlineDatabase(b))
-    const outbox = one(kA.outbox.filter((row) => row.local_session === caller), "final outbox row")
-    requireFact(outbox.id === launch.item && outbox.delivery === "accepted" && outbox.attempts === 2 &&
-      outbox.task_state === "returned" && outbox.return_id === launch.returned, "The one launch did not end accepted on attempt two and returned")
     const read = await stopped(homes, a, (query) => ({
       parts: toolParts(query, caller),
-      returned: nativeRow(query, launch.returned),
+      returned: nativeRow(query, driven.returned),
+      out: query<{ decided_at: number; time_created: number; told: string }>(
+        "SELECT decided_at, time_created, told FROM _acf_interlink_out WHERE id = ?", driven.owed),
+      told: query<{ time_created: number; kind: string; notice: string; task: string; recipient_session: string; payload: string | null }>(
+        "SELECT time_created, kind, notice, task, recipient_session, payload FROM _acf_interlink WHERE id = ?", launch.outbox.told ?? ""),
     }))
     const interlink = read.parts.filter((part) => object(JSON.parse(part.data)).name === "interlink")
     const killed = one(interlink, "Interlink tool part")
     const killedData = object(JSON.parse(killed.data))
     const killedState = object(killedData.state)
     const error = object(killedState.error)
-    requireFact(killedData.id === launch.call && killedState.status === "error" && error.type === "aborted" &&
+    requireFact(killedData.id === call && killedState.status === "error" && error.type === "aborted" &&
       error.message === interruptedText.kill && !("metadata" in killedState),
       "The interrupted call must end as native's interruption with no metadata, and be the only Interlink call")
-    const restart = await stoppedRestartReceipt(a, caller, launch.call, resumeReply, "kill")
-    const passive = one(kA.localRows.filter((row) => row.kind === "notice" && row.notice === "delivery" && row.task === launch.item &&
-      row.recipient_session === caller), "passive delivery notice")
-    requireFact(passive.payload?.wake === false && typeof passive.payload.text === "string", "The retry's delivery notice is not passive")
-    const passiveText = passive.payload.text
-    const stored = await nativeStoredNotices(a, caller, launch.item, (value) => value === passiveText)
-    requireFact(stored.length === 1 && stored[0]!.id === passive.id, "The passive notice is not one marked native stored notice")
-    const notice = await stopped(homes, a, (query) => nativeRow(query, passive.id))
-    const facts = peerFacts(read.returned)
-    requireFact(read.returned.session === caller && read.returned.seq > restart.markerSeq && facts.channel === "interlink-peer" &&
-      facts.interlink.kind === "return" && facts.interlink.task === launch.item && facts.attested.service === B &&
-      facts.attested.sessionID === holder, "The later return is not A's attested interlink-peer row for the unrecorded launch")
-    const receipts = kB.receipts.filter((row) => row.id === launch.item && row.peer_service === A)
+    const restart = await stoppedRestartReceipt(a, caller, call, resumeReply, "kill")
+    // The passive delivery notice: K's told row, native's same-ID stored notice, exact text from the persisted times.
+    const outRow = one(read.out, "raw outbox row")
+    const tellRow = one(read.told, "told K row")
+    requireFact(tellRow.kind === "notice" && tellRow.notice === "delivery" && tellRow.task === driven.owed && tellRow.recipient_session === caller,
+      "The told row is not the launch's delivery notice to its caller")
+    const body = InterlinkText.peer.outcome.delivered(driven.owed, b.name, outRow.decided_at, outRow.time_created)
+    const expected = `${InterlinkText.notice.label(driven.owed, tellRow.time_created)}\n${body}`
+    const notice = await stopped(homes, a, (query) => nativeRow(query, outRow.told))
+    const facts = peerFacts(notice)
+    requireFact(notice.session === caller && notice.type === "synthetic" && textOf(notice) === expected && facts.kind === "system" &&
+      facts.channel === "interlink" && facts.relation.kind === "notice" && facts.relation.task === driven.owed,
+      "The passive notice is not native's exact local delivery notice for the launch")
+    const marked = await nativeStoredNotices(a, caller, driven.owed, (value) => value === expected)
+    requireFact(marked.length === 1 && marked[0]!.id === outRow.told, "The passive notice is not one marked native stored notice")
+    // Promotion to history clears K's payload; a still-pending notice must carry it, passive.
+    if (notice.source === "pending") {
+      const payload = object(JSON.parse(tellRow.payload ?? "null"))
+      requireFact(payload.wake === false && payload.text === expected, "A pending passive notice must be K's non-waking payload")
+    }
+    peerInputRow(read.returned, caller, { home: b, session: holder }, B,
+      peerInput(back, "return", { home: b, session: holder }, driven.owed), { kind: "return", task: driven.owed })
+    requireFact(read.returned.seq > restart.markerSeq, "The later return precedes native's restart marker")
+    const receipts = kB.receipts.filter((row) => row.id === driven.owed && row.peer_service === A)
     requireFact(receipts.length === 1 && receipts[0]!.decision === "accepted", "B must hold one accepted receipt for the launch")
     const observed = model.observations().filter((step) => step.side === "a")
     requireFact(observed.filter((step) => step.label === label).length === 1 &&
       !observed.some((step) => step.label === `${label}-Complete`), "The model must have issued the one launch call and no continuation")
+    requireFact(kA.outbox.filter((row) => row.local_session === caller).length === 1, "A must hold one outbox row for the caller")
     return {
       value: {
         platform: process.platform, qualification: unrecordedRows.export.qualification, source: homes.run.start,
-        fileIdentity: { calibration, ...launch.identities, final },
-        killed: { ...launch.killed, toolPart: launch.killedPart, outbox: launch.owed },
-        restart, hold: launch.hold,
-        final: { toolPart: killed, outbox: { id: outbox.id, delivery: outbox.delivery, attempts: outbox.attempts,
-          taskState: outbox.task_state, returnID: outbox.return_id }, passive: notice, returned: read.returned },
+        fileIdentity: { calibration: driven.calibration, live: driven.live, atKill: driven.atKill, beforeRestart: driven.beforeRestart,
+          final: launch.final },
+        killed: { ...driven.killed, toolPart: driven.killedPart.part, outbox: launch.owed },
+        restart, hold: driven.hold, barrier: driven.barrier,
+        final: { toolPart: killed, outbox: launch.outbox, passive: notice, passiveText: expected, returned: read.returned },
       },
       proof: {
         observation: "Exported the unrecorded launch's stopped call, claim, restart, passive notice and later genuine return",

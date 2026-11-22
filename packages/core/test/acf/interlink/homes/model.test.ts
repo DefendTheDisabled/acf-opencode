@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test"
 import { AIError } from "@opencode/ai/effect"
 import { classifyProviderFailure, isRetryable, providerErrorMessage } from "../../../../../ai/src/provider-error"
+import { httpFailure } from "../../../../../ai/src/route/executor"
+import { InterlinkText } from "../../../../src/acf/interlink/text"
+import { toSessionError } from "../../../../src/session/to-session-error"
 import {
   acceptedCancelReply, cancelFollowup, type Intent, isReconcileNotice, matchesNotice, matchIntent, modelConfig, nativeRestartText,
   rejectionResponse, resolveReply, scriptedModel, scriptedRejectionMessage, streamResponse,
@@ -311,17 +314,44 @@ test("a matched receiver can defer its return arguments until the actual sender 
   expect(calls).toBe(1)
 })
 
+/** The literal wire answer, pinned independently of the module's constant. */
+const literalRejection = '{"error":{"message":"FixtureScriptedRejection"}}'
+
+/** Native's own path for a provider status error: executor `httpFailure`, then `toSessionError`, then Interlink's text. */
+function nativeFailure(status: number, headers: Headers, body: string) {
+  const error = httpFailure({
+    message: providerErrorMessage(body) ?? `Provider request failed with HTTP ${status}`,
+    url: "http://127.0.0.1/b/v1/chat/completions",
+    status,
+    responseHeaders: Object.fromEntries(headers.entries()),
+    responseBody: body,
+  })
+  const session = toSessionError(error)
+  return { error, session, text: InterlinkText.providerError(session) }
+}
+
 test("the one planned rejection is a bodied, non-retryable 400 that native stores as its exact text", async () => {
   const response = rejectionResponse({ error: { status: 400, message: scriptedRejectionMessage } })
   const body = await response.text()
   expect(response.status).toBe(400)
-  expect(body).toBe(`{"error":{"message":"${scriptedRejectionMessage}"}}`)
+  expect(response.headers.get("content-type")).toBe("application/json")
+  expect(body).toBe(literalRejection)
   const message = providerErrorMessage(body)
-  expect(message).toBe(scriptedRejectionMessage)
+  expect(message).toBe("FixtureScriptedRejection")
   const reason = classifyProviderFailure({ message: message!, status: 400, rawBody: body })
   expect(reason._tag).toBe("InvalidRequest")
   expect("classification" in reason ? reason.classification : undefined).toBeUndefined()
   expect(isRetryable(new AIError({ reason }))).toBe(false)
+  // Through native's own normalization, with the response's actual headers and HTTP context.
+  const native = nativeFailure(response.status, response.headers, body)
+  expect(native.error.reason._tag).toBe("InvalidRequest")
+  expect(native.error.reason.http?.status).toBe(400)
+  expect(isRetryable(native.error)).toBe(false)
+  expect(native.session).toEqual({ type: "provider.invalid-request", message: "FixtureScriptedRejection", status: 400,
+    response: { body: literalRejection } })
+  expect(native.text).toBe("400 FixtureScriptedRejection")
+  // A bodiless 400 is the confusable negative: the same type, but native's text is its fallback, not the planned one.
+  expect(nativeFailure(400, new Headers(), "").text).toBe("400 Provider request failed with HTTP 400")
   // A different status, message or extra field is not the commissioned rejection.
   for (const wrong of [
     { error: { status: 401, message: scriptedRejectionMessage } },
@@ -355,13 +385,16 @@ test("a held planned rejection is consumed as a step, recorded as no failure, an
       body: JSON.stringify(body),
     }).then(async (response) => {
       answered = true
-      return { status: response.status, text: await response.text() }
+      return { status: response.status, type: response.headers.get("content-type"), text: await response.text() }
     })
-    await Bun.sleep(100)
-    expect(answered).toBe(false)
+    // Barrier: the match is recorded; nothing has been answered while it is held.
+    for (let tries = 0; tries < 200 && !model.observations().length; tries++) await Bun.sleep(10)
     expect(model.observations().map((step) => step.label)).toEqual(["FixtureRejected"])
+    expect(model.responses()).toEqual([])
+    expect(answered).toBe(false)
     held.resolve()
-    expect(await request).toEqual({ status: 400, text: `{"error":{"message":"${scriptedRejectionMessage}"}}` })
+    expect(await request).toEqual({ status: 400, type: "application/json", text: literalRejection })
+    expect(model.responses()).toEqual([{ side: "b", label: "FixtureRejected", call: 1, sent: "rejection" }])
     model.assertConsumed()
   } finally {
     const closed = await model.close()
