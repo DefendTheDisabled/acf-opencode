@@ -1,6 +1,6 @@
 // ACF: CP-ocp-114 (N-T-HELPER permission repair: actual FFI tightening and readback, refusals beside healthy controls).
 import { describe, expect, test } from "bun:test"
-import { existsSync, unlinkSync } from "node:fs"
+import { existsSync, mkdirSync, renameSync, rmdirSync, unlinkSync } from "node:fs"
 import { chmod, chown, link, mkdir, readdir, readFile, rm, rmdir, symlink, unlink } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "../../../fixture/tmpdir.js"
@@ -452,6 +452,60 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
       io.close()
     }
   })
+
+  test("an existing vault that disappears after it was resolved is refused, never recreated", async () => {
+    await using root = await tmpdir("peer-custody-gone-")
+    const io = await backend()
+    try {
+      const vault = join(root.path, "Fixture-vault")
+      io.directory(vault, true)
+      const outcome = await attempt(vault, {
+        create: true,
+        controls: { cut: (name) => void (name === "vault-resolved" && rmdirSync(vault)) },
+      })
+      expect([outcome instanceof Error, existsSync(vault)]).toEqual([true, false])
+      // Control: the same open with the vault left in place succeeds.
+      io.directory(vault, true)
+      expect(await attempt(vault, { create: true })).toBeNull()
+    } finally {
+      io.close()
+    }
+  })
+
+  test("a new vault is created only in the held, walked parent: a same-name replacement is refused", async () => {
+    await using root = await tmpdir("peer-custody-replace-")
+    const parent = join(root.path, "parent"),
+      moved = join(root.path, "parent-moved")
+    await mkdir(parent)
+    const vault = join(parent, "Fixture-vault")
+    // Another account with rights over the chain swaps the parent for a same-named folder while it is held.
+    const seen: string[] = []
+    const replace = () => {
+      try {
+        renameSync(parent, moved)
+        mkdirSync(parent)
+        seen.push("replaced")
+      } catch (error) {
+        seen.push((error as NodeJS.ErrnoException).code ?? "unknown")
+      }
+    }
+    const outcome = await attempt(vault, {
+      create: true,
+      controls: { cut: (name) => void (name === "vault-parent-held" && replace()) },
+    })
+    if (windows) {
+      // The hold refuses delete sharing, so the folder cannot be renamed until the vault exists in it.
+      expect(seen).toEqual([expect.stringMatching(/^(EBUSY|EPERM|EACCES)$/)])
+      expect([outcome, existsSync(vault)]).toEqual([null, true])
+      renameSync(parent, moved) // Control: released, the same rename succeeds.
+      expect(existsSync(join(moved, "Fixture-vault"))).toBe(true)
+    } else {
+      // Without a hold primitive, the held folder's identity is rechecked before and after the create.
+      expect(seen).toEqual(["replaced"])
+      expect(custodyRefused(outcome).problem).toBe("the folder changed")
+      expect([await readdir(parent), await readdir(moved)]).toEqual([[], []])
+    }
+  })
 })
 
 describe("store repair under the existing lease and guard", () => {
@@ -664,6 +718,29 @@ describe("store repair under the existing lease and guard", () => {
       })
     } finally {
       lease.release()
+      io.close()
+    }
+  })
+
+  test("an inspect read proves absence only from a missing registry under the guard, never a missing folder", async () => {
+    await using s = await prepared("peer-snapshot-folder-")
+    const io = await backend()
+    for (const dir of [s.store.path, join(s.store.path, "keys"), join(s.store.path, "leases")]) io.directory(dir, false)
+    let fault = false
+    // The vault folder cannot be reopened after the guard is held, as when the namespace moves under the reader.
+    const faulty: Store.Backend = {
+      ...io,
+      directory: (path, create) => {
+        if (fault && path === s.store.path) throw new Store.BackendError("Fixture directory-open", 2)
+        return io.directory(path, create)
+      },
+    }
+    const vault = new Store.Vault(s.store.path, faulty)
+    try {
+      expect(vault.helperSnapshot(undefined)).toHaveProperty("generation") // Control: the guarded read succeeds.
+      fault = true
+      expect(() => vault.helperSnapshot(undefined)).toThrow("could not be reopened, so the registry's state is unknown")
+    } finally {
       io.close()
     }
   })

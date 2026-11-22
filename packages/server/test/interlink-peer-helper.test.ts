@@ -2,7 +2,7 @@
 // The real store is wrapped by ./fixture/interlink-peer-store (fixture cuts and the labelled Windows walk stub).
 import { expect, mock, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import * as fsPromises from "node:fs/promises"
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -18,6 +18,7 @@ const fsCuts: {
   afterLink?: (to: string) => void
   openFault?: string
   lstatFault?: string
+  beforeOpen?: (file: string) => void
 } = {}
 const fault = (code: string) => Promise.reject(Object.assign(new Error("Fixture"), { code }))
 mock.module("node:fs/promises", () => ({
@@ -40,6 +41,7 @@ mock.module("node:fs/promises", () => ({
     fsCuts.afterLink?.(to)
   },
   open: (file: string, ...rest: unknown[]) => {
+    fsCuts.beforeOpen?.(file)
     if (file !== fsCuts.openFault) return (fsReal.open as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
     fsCuts.openFault = undefined
     return fault("EPERM")
@@ -92,7 +94,7 @@ function check(name: string, perform: (root: string) => Promise<void>) {
     } finally {
       peerStore.cut = undefined
       peerStore.stubWalk = false
-      fsCuts.barrier = fsCuts.afterLink = fsCuts.openFault = fsCuts.lstatFault = undefined
+      fsCuts.barrier = fsCuts.afterLink = fsCuts.openFault = fsCuts.lstatFault = fsCuts.beforeOpen = undefined
       if (!windows) await chmod(root, 0o700)
       await rm(root, { recursive: true, force: true })
     }
@@ -324,6 +326,18 @@ check(
       reference: "names-another-vault",
       unreferenced: { type: "unreferenced", homeGrantID: orphan },
     })
+    // A reference rewritten between its two reads in one inspection withholds the retirement advice.
+    let opens = 0
+    fsCuts.beforeOpen = (file) => {
+      if (file === a.lookup && ++opens === 2) writeFileSync(a.lookup, JSON.stringify(reference, null, 2) + "\n")
+    }
+    expect(await run("inspect", loser)).toMatchObject({
+      reference: "names-another-vault",
+      authority: { type: "unavailable", observation: "The reference changed during this inspection." },
+    })
+    fsCuts.beforeOpen = undefined
+    expect(opens).toBe(2)
+    await writeFile(a.lookup, lookup)
     expect(await run("retire", loser, orphan)).toMatchObject({ type: "retired", homeGrantID: orphan })
     expect(await readFile(a.lookup)).toEqual(lookup)
     expect(await run("inspect", winner)).toMatchObject({
@@ -423,6 +437,61 @@ check("N-T-HELPER: inspect reports each observation alone and never an absence i
   expect(await run("inspect", b)).toMatchObject({ reference: "absent", authority: missing })
   expect(await run("inspect", a)).toMatchObject({ reference: "present", authority: missing })
   expect(existsSync(guard)).toBe(false) // Inspect creates nothing.
+})
+
+check("N-T-HELPER: the vault's location, opened store and locator are one resolved folder", async (root) => {
+  const a = await home(root, "Fixture-A"),
+    b = await home(root, "Fixture-B")
+  const link = (target: string, name: string) => symlinkSync(target, name, windows ? "junction" : "dir")
+  // An apparent vault outside the home that resolves inside it is refused before anything is created there.
+  const inside = path.join(a.home, "Fixture-inside")
+  await mkdir(inside)
+  const alias = path.join(root, "Fixture-vault-alias")
+  link(inside, alias)
+  expect(await refusal(run("enroll", { ...a, vault: alias }))).toBe(
+    "The vault must be outside the commissioned home and its copy roots",
+  )
+  expect([await readdir(inside), await exists(a.lookup)]).toEqual([[], false])
+  // An alias retargeted after resolution: the grant and its locator stay with the folder actually opened.
+  const first = path.join(root, "Fixture-vault-1"),
+    second = path.join(root, "Fixture-vault-2")
+  await run("enroll", { ...b, vault: first })
+  await mkdir(second)
+  unlinkSync(alias)
+  link(first, alias)
+  let retargeted = false
+  peerStore.cut = (name) => {
+    if (name !== "vault-resolved" || retargeted) return
+    retargeted = true
+    unlinkSync(alias)
+    link(second, alias)
+  }
+  const { reference } = (await run("enroll", { ...a, vault: alias })) as {
+    reference: { vault: string; homeGrantID: string }
+  }
+  peerStore.cut = undefined
+  expect([retargeted, reference.vault]).toEqual([true, await realpath(first)])
+  expect(JSON.parse(await readFile(a.lookup, "utf8"))).toEqual(reference)
+  expect(await readdir(second)).toEqual([])
+  // Inspect through a parent alias retargeted mid-inspection still matches the reference to the store it opened.
+  const parent = path.join(root, "Fixture-parent-alias")
+  link(root, parent)
+  fsCuts.beforeOpen = (file) => {
+    if (file !== a.lookup) return
+    fsCuts.beforeOpen = undefined
+    unlinkSync(parent)
+    link(second, parent)
+  }
+  expect(await run("inspect", { ...a, vault: path.join(parent, "Fixture-vault-1") })).toMatchObject({
+    reference: "present",
+    homeGrantID: reference.homeGrantID,
+  })
+  expect(fsCuts.beforeOpen).toBeUndefined()
+  // A vault moved with an alias left at its recorded path is still the same vault, by real path, before it opens.
+  const moved = path.join(root, "Fixture-vault-1-moved")
+  await fsReal.rename(first, moved)
+  link(moved, first)
+  expect(await run("renew", { ...b, vault: moved })).toMatchObject({ type: "renewed" })
 })
 
 check("N-T-PUBLISH: an unreadable visible generation is reported unknown, never guessed", async (root) => {

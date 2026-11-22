@@ -566,10 +566,11 @@ export function make(controls: BackendControls = {}): Backend {
     },
     holdParent(path) {
       // Another account's create-file right lets it turn an EMPTY folder into a junction. A traverse open that refuses
-      // write sharing keeps that open out from before the walk until the vault exists inside; it reads no data.
+      // write and delete sharing keeps that open, and any rename of the folder, out from before the walk until the vault
+      // exists inside; it reads no data.
       let handle: bigint
       try {
-        handle = open(path, traverse | readControl, 1 | 4, 3, backup | noReparse)
+        handle = open(path, traverse | readControl, 1, 3, backup | noReparse)
       } catch {
         throw new RepairRefused(path, "the folder could not be held against change")
       }

@@ -619,15 +619,19 @@ export async function open(
   const refusal = (error: unknown) =>
     !options.repair && error instanceof RepairRefused ? new CustodyRefused(error.path, error.problem) : error
   let hold: Release | undefined
+  let held: BoundObject | undefined
   try {
     // The real chain (volume GUID / procfs path), so a drive substitution or junction cannot hide an ancestor.
     let real = resolved(backend, path)
+    const existed = real !== undefined
     if (real === undefined && options.create) {
       // A new vault: hold its real parent first, so the folder walked is the one the vault is created in.
       const parent = resolved(backend, dirname(path))
       if (parent !== undefined) {
         try {
           hold = backend.holdParent(parent)
+          // Windows' hold refuses delete sharing, so this name keeps naming the held folder until the release.
+          held = backend.canonical(parent)
         } catch (error) {
           throw refusal(error)
         }
@@ -635,6 +639,15 @@ export async function open(
         if (resolved(backend, dirname(path)) !== parent) throw refusal(new RepairRefused(parent, "the folder changed"))
         real = join(parent, basename(path))
       }
+    }
+    // The parent the vault is created in must be the very folder that was held and walked, before and after creation.
+    const stable = (folder: string) => {
+      let now: BoundObject | undefined
+      try {
+        now = backend.canonical(folder)
+      } catch {}
+      if (held && (!now || !same(now.platformObjectIdentity, held.platformObjectIdentity)))
+        throw refusal(new RepairRefused(held.canonicalPath, "the folder changed"))
     }
     if (options.repair || options.ancestors) {
       if (real === undefined) throw refusal(new RepairRefused(path, "the vault folder could not be resolved"))
@@ -654,12 +667,14 @@ export async function open(
       }
     }
     // All I/O goes to the object that was resolved and walked, never back through the operand's name, which an
-    // unsafe parent could repoint or empty after the walk.
-    directory(real ?? path, options.create === true)
+    // unsafe parent could repoint or empty after the walk. An existing vault that has gone is not recreated.
+    if (real !== undefined) stable(dirname(real))
+    directory(real ?? path, options.create === true && !existed)
     const root = resolved(backend, real ?? path)
     if (root === undefined) throw new StoreError("vault", "The private store folder could not be resolved")
     if (real !== undefined && dirname(root) !== dirname(real))
       throw refusal(new RepairRefused(path, "the folder changed after its parent folders were checked"))
+    stable(dirname(root))
     directory(root, false)
     if (!options.leaseOnly) directory(join(root, "keys"), options.create === true)
     directory(join(root, "leases"), options.create === true)
@@ -744,6 +759,14 @@ export class Vault {
     for (const lease of this.leases.keys()) lease.release()
     this.backend.close()
     this.closed = true
+  }
+  /** Whether a locator names this opened vault: true or false, or undefined when its folder could not be read. */
+  locates(path: string): boolean | undefined {
+    try {
+      return this.backend.canonical(path).canonicalPath === this.path
+    } catch (error) {
+      return error instanceof BackendError && (error.code === 2 || error.code === 3) ? false : undefined
+    }
   }
   bind(paths: FolderPaths): HomeBinding {
     const result = {
@@ -897,7 +920,16 @@ export class Vault {
     }
     if (!release) return busy("The host registry is busy")
     try {
-      return this.readHeld()
+      try {
+        this.backend.directory(this.path, false)
+      } catch {
+        // Only a missing registry file under the guard, never a missing or moved folder, proves there is none.
+        throw new StoreError(
+          "vault",
+          "The private store folder could not be reopened, so the registry's state is unknown",
+        )
+      }
+      return parseRegistry(this.backend.read(join(this.path, registryName), MAX_REGISTRY_BYTES))
     } catch (error) {
       if (firstEnrollment && lease && error instanceof BackendError && error.code === 2) return null
       throw error

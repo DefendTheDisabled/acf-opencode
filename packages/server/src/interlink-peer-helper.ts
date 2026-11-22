@@ -49,20 +49,35 @@ export async function run(action: Action, target: Target, originalGrant?: string
 async function act(action: Action, target: Target, opened: { store?: Store.Vault }, originalGrant?: string) {
   const paths = { home: target.home, data: target.data, state: target.state }
   const registerCheck = () => startup.requireNoRegistration(target.state, target.registrations)
+  if (action === "inspect")
+    return await inspectTarget(
+      target,
+      paths,
+      await commissionedVault(target).catch((error) => {
+        if (error instanceof startup.OperatorError) throw error
+        return undefined // Unresolvable: reported beside the other observations.
+      }),
+    )
+  const vault = await commissionedVault(target)
+  // Before the store opens, a locator is compared by real path; afterwards, with the store actually opened.
+  let opening: Store.Vault | undefined
+  const isThisVault = async (other: string) => (opening ? opening.locates(other) : await sameVault(vault, other))
   // A reference for this home that names another vault, or one not proved to be this one: here only inspect, and
   // retirement of the grant it leaves unreferenced, may act. Nothing may take an alternate lease to create or extend identity.
   const elsewhere = async (prior: Prior) =>
     prior !== null &&
     startup.samePath(target.home, prior.reference.homeRoot) &&
-    (await sameVault(target.vault, prior.reference.vault)) !== true
+    (await isThisVault(prior.reference.vault)) !== true
   const checkExistingVault = async (prior: Prior) => {
     if (action !== "retire" && (await elsewhere(prior)))
       throw new startup.OperatorError(
-        "The exact home's existing reference names a different vault; no alternate lease or identity was accepted",
+        "The exact home's existing reference names a different vault, or one not proved to be this one; no alternate lease or identity was accepted",
       )
   }
-  const vault = await commissionedVault(target)
-  if (action === "inspect") return await inspectTarget(target, paths, vault)
+  const requireLocator = async (ref: Store.Reference) => {
+    if (!startup.samePath(target.home, ref.homeRoot) || (await isThisVault(ref.vault)) !== true)
+      throw new startup.OperatorError("The reference does not name this commissioned home and vault")
+  }
   // Read-only preflight: a live target or a contradicting saved database is refused before any vault or lease exists.
   await registerCheck()
   await requireDatabase(target)
@@ -75,6 +90,7 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     // New or extended authority needs a vault no other account can rename or replace; retirement is never blocked.
     ancestors: action === "enroll" || action === "renew",
   }))
+  opening = store
   const lease = store.lease(
     target.home,
     {
@@ -97,7 +113,7 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     if (prior?.disabled)
       throw new startup.OperatorError("Enable the preserved startup reference before enrolling this home")
     store.prepareKeys(lease, true)
-    const result = await enroll(store, lease, paths, { homeRoot: target.home, vault: await realpath(target.vault) })
+    const result = await enroll(store, lease, paths, { homeRoot: target.home, vault })
     if (!prior || JSON.stringify(prior.reference) !== JSON.stringify(result.reference)) {
       try {
         await registerCheck()
@@ -113,11 +129,11 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     if (originalGrant === undefined) throw new startup.OperatorError("Retirement requires the original home-grant ID")
     // With no reference here, the grant is proved from this vault's own profile against the actual folders.
     const referenced = prior !== null && !(await elsewhere(prior)) ? prior.reference : undefined
-    if (referenced) await requireLocator(target, referenced)
+    if (referenced) await requireLocator(referenced)
     return retire(store, lease, paths, referenced?.profileID, originalGrant)
   }
   if (!prior) throw new startup.OperatorError("The exact home has no verifiable enrollment reference")
-  await requireLocator(target, prior.reference)
+  await requireLocator(prior.reference)
   if (action === "repair-permissions") return repair(store, lease, paths, prior.reference)
   return await renew(store, lease, paths, prior.reference)
 }
@@ -147,8 +163,12 @@ async function sameVault(a: string, b: string) {
   return startup.samePath(x, y)
 }
 
+/** Resolved once, its final alias too, so the location checked, the store opened and the locator are one folder. */
 async function commissionedVault(target: Target) {
-  const vault = path.join(await realpath(path.dirname(target.vault)), path.basename(target.vault))
+  const vault = await realpath(target.vault).catch(async (error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw new Error("Vault path unresolved")
+    return path.join(await realpath(path.dirname(target.vault)), path.basename(target.vault))
+  })
   if (
     startup.samePath(vault, target.home) ||
     startup.beneath(target.home, vault) ||
@@ -162,20 +182,25 @@ const databaseObservation =
   "This database path is the one declared here; native startup may resolve another from its saved configuration or launch environment. The peer link does not bind the database."
 
 /** Read-only: the reference, custody and the vault's evidence for these folders are separate observations. */
-async function inspectTarget(target: Target, paths: { home: string; data: string; state: string }, vault: string) {
+async function inspectTarget(
+  target: Target,
+  paths: { home: string; data: string; state: string },
+  vault: string | undefined,
+) {
   const unavailable = (error: unknown) => ({
     type: "unavailable" as const,
     observation: error instanceof startup.OperatorError ? error.message : safeFailure(error),
   })
+  const unresolved = unavailable(new startup.OperatorError("The vault path could not be resolved."))
   // Each read below is reported on its own; a failed one withholds only what depends on it.
   const savedDatabase = await requireDatabase(target).then(() => ({ type: "consistent" as const }), unavailable)
-  const prior = await startup.helperReference(target).catch(() => "unverifiable" as const)
+  const read = () => startup.helperReference(target).catch(() => "unverifiable" as const)
+  const prior = await read()
   if (prior !== "unverifiable" && prior && !startup.samePath(target.home, prior.reference.homeRoot))
     throw new startup.OperatorError("The reference does not name this commissioned home and vault")
-  const identity =
-    prior === "unverifiable" || prior === null ? undefined : await sameVault(target.vault, prior.reference.vault)
-  const named = identity === true && prior !== "unverifiable" && prior ? prior.reference : undefined
-  const base = {
+  const custody = vault === undefined ? unresolved : await Store.custody(vault).catch(unavailable)
+  // `identity` says whether the reference names the vault inspected: the opened store itself when there is one.
+  const result = (identity: boolean | undefined, rest: object) => ({
     type: "inspected" as const,
     target: {
       homeRoot: target.home,
@@ -183,7 +208,7 @@ async function inspectTarget(target: Target, paths: { home: string; data: string
       stateRoot: target.state,
       configRoot: target.config,
       database: target.database,
-      vault,
+      vault: vault ?? target.vault,
       channel: target.channel,
     },
     databaseObservation,
@@ -201,57 +226,73 @@ async function inspectTarget(target: Target, paths: { home: string; data: string
             : identity === false
               ? "names-another-vault"
               : "vault-unproved",
-    custody: await Store.custody(vault).catch(unavailable),
-  }
+    custody,
+    ...rest,
+  })
+  const byPath = async () =>
+    vault === undefined || prior === null || prior === "unverifiable"
+      ? undefined
+      : await sameVault(vault, prior.reference.vault)
+  if (vault === undefined) return result(undefined, { authority: unresolved })
   const present = await lstat(vault).then(
     () => true,
     (error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? false : error),
   )
   if (present === false)
-    return {
-      ...base,
+    return result(await byPath(), {
       authority: { type: "absent" as const, observation: "No private store exists at this vault path." },
-    }
-  if (present !== true) return { ...base, authority: unavailable(present) }
-  // An unverifiable reference, or one not proved to name or not name this vault, attributes no grant either way.
-  if (prior === "unverifiable" || (prior !== null && identity === undefined))
-    return {
-      ...base,
-      authority: {
-        type: "unavailable" as const,
-        observation: "Which grant the reference names is unproved, so no grant here is classified.",
-      },
-    }
+    })
+  if (present !== true) return result(await byPath(), { authority: unavailable(present) })
   let store: Store.Vault
   try {
     store = await Store.open(vault)
   } catch (error) {
-    return { ...base, authority: unavailable(error) }
+    return result(await byPath(), { authority: unavailable(error) })
+  }
+  const identity = prior === null || prior === "unverifiable" ? undefined : store.locates(prior.reference.vault)
+  let outcome: ReturnType<typeof result>
+  try {
+    outcome = await classify(store, identity)
+  } catch (error) {
+    outcome = result(identity, { authority: unavailable(error) })
   }
   try {
-    if (named) return { ...base, ...inspect(store, paths, named) }
+    store.close()
+  } catch {
+    return { ...outcome, cleanup: cleanupNote }
+  }
+  return outcome
+
+  async function classify(store: Store.Vault, identity: boolean | undefined) {
+    // An unverifiable reference, or one not proved to name or not name this vault, attributes no grant either way.
+    if (prior === "unverifiable" || (prior !== null && identity === undefined))
+      return result(identity, {
+        authority: {
+          type: "unavailable" as const,
+          observation: "Which grant the reference names is unproved, so no grant here is classified.",
+        },
+      })
+    if (prior !== null && identity === true) return result(identity, inspect(store, paths, prior.reference))
     const found = unreferenced(store, paths)
-    if (found.type === "none") return { ...base, unreferenced: found }
+    if (found.type === "none") return result(identity, { unreferenced: found })
+    // Retirement is advised only if the reference read before the vault is still the one there.
+    const again = await read()
+    const unchanged =
+      again === null || again === "unverifiable" || prior === null ? again === prior : again.bytes.equals(prior.bytes)
+    if (!unchanged)
+      return result(identity, {
+        authority: { type: "unavailable" as const, observation: "The reference changed during this inspection." },
+      })
     const id = found.homeGrantID
-    return {
-      ...base,
+    return result(identity, {
       unreferenced: {
         ...found,
         observation: prior
-          ? `This vault holds a current grant for these exact folders that the home's reference does not name. Nothing references it; retire it with retire --grant ${id} naming this vault.`
+          ? `This vault holds a current grant for these exact folders that the home's reference, read before and after the vault, does not name. Nothing references it; retire it with retire --grant ${id} naming this vault.`
           : `A current grant for these exact folders has no reference (an uncertain or lost first enrollment). Enroll again naming this vault to reuse it, or retire it with retire --grant ${id} naming this vault.`,
       },
-    }
-  } catch (error) {
-    return { ...base, authority: unavailable(error) }
-  } finally {
-    store.close()
+    })
   }
-}
-
-async function requireLocator(target: Target, ref: Store.Reference) {
-  if (!startup.samePath(target.home, ref.homeRoot) || (await sameVault(target.vault, ref.vault)) !== true)
-    throw new startup.OperatorError("The reference does not name this commissioned home and vault")
 }
 
 async function requireDatabase(target: Target) {
