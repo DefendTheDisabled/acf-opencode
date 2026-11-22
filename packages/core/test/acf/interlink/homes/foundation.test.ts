@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { type Birth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
 import { launchMetadata } from "./assert"
-import { matchesRegistration } from "./home"
+import { crashRegistrationDisposition, matchesRegistration } from "./home"
 import {
   absolute,
   beneath,
@@ -40,6 +40,14 @@ const input = {
   path: [pathOf("System", "bin")],
   ports: { a: 17120, b: 17121, model: 17122 },
 }
+
+test("crash registration retirement distinguishes exact, missing and retained current records", () => {
+  const bound = { pid: 1234, id: "FixtureService", url: "http://127.0.0.1:17120", password: "Synthetic", epoch: 1 }
+  expect(crashRegistrationDisposition({ ...bound }, bound)).toBe("removed")
+  expect(crashRegistrationDisposition(undefined, bound)).toBe("already-absent")
+  for (const change of [{ id: "FixtureOther" }, { pid: 1235 }, { password: "Differing" }, { epoch: 2 }])
+    expect(() => crashRegistrationDisposition({ ...bound, ...change }, bound)).toThrow("retained")
+})
 
 describe("explicit bindings", () => {
   test("Windows requires a native absolute non-device path and an unambiguous leaf", () => {

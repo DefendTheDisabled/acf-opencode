@@ -189,6 +189,20 @@ export async function nativeNoticeReceipt(
   return { seq, time, text }
 }
 
+/** A native 404 must name the exact intended session; an auth, routing, transport or parse error is not absence. */
+export async function probeReservedSession(home: Home, sessionID: string, item: string) {
+  requireFact(/^ses_[A-Za-z0-9_-]+$/.test(sessionID) && /^msg_[A-Za-z0-9_-]+$/.test(item), "Not an exact stopped reservation")
+  const response = await request(home, `/api/session/${sessionID}`)
+  const body = object(await response.json())
+  const at = Date.now()
+  if (response.status === 404 && body._tag === "SessionNotFoundError" && body.sessionID === sessionID)
+    return { sessionID, exists: false, prompted: false, at }
+  requireFact(response.ok && object(body.data).id === sessionID, `Native exact session lookup failed (${response.status})`)
+  const inputs = await rows<{ id: string }>(home, `SELECT id FROM session_message WHERE session_id = ? AND id = ?
+    UNION ALL SELECT id FROM session_inbox WHERE session_id = ? AND id = ?`, sessionID, item, sessionID, item)
+  return { sessionID, exists: true, prompted: inputs.length > 0, at }
+}
+
 export async function nativeNotice(...args: Parameters<typeof nativeNoticeReceipt>) {
   const { seq, time } = await nativeNoticeReceipt(...args)
   return { seq, time }

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
-import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, outcomeItem, resolvePlanArgs, selectedPlan, selectedSide } from "./tranche-operands"
+import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, outcomeItem, receiverCrashCut, resolvePlanArgs,
+  selectedPlan, selectedSide, stoppedReservation } from "./tranche-operands"
 
 test("the H carrier selects only wired plans and rejects unwired case surfaces", () => {
   for (const name of Object.keys(initialCases)) {
@@ -27,6 +28,38 @@ test("the failure-count evidence cannot confuse the branch and the rerun", () =>
   expect(failureFact("a.prepass.failed")).toMatchObject({ cut: "k.branch.after-prepass", hits: 2 })
   expect(failureFact("a.storage.failed")).toMatchObject({ cut: "k.branch.after-storage", hits: 1 })
   expect(() => failureFact("b.prepass.failed")).toThrow("Uncommissioned plan fact")
+})
+
+test("reservation plans use only B's ordered cuts and the one labelled stopped seed", () => {
+  const suites = ["h-s72", "h-s72-fenced", "h-s72-control", "h-h2b-open", "h-h2b-closed"] as const
+  for (const suite of suites) {
+    const plan = selectedPlan(suite)
+    const cut = suite === "h-s72-fenced" ? "k.end.after-fence" : "k.tx.before-commit"
+    expect(receiverCrashCut(plan.case)).toBe(cut)
+    expect(plan.steps.filter((step) => step.step === "killed")).toEqual([{ step: "killed", home: "b", cut }])
+    const actions = suite === "h-s72-fenced" ? ["kill"] as const : ["hold", "kill"] as const
+    expect(plan.steps.flatMap((step) => step.step === "arm" ? [[step.home, step.cut.cut, step.cut.action, step.cut.fire]] : []))
+      .toEqual(actions.map((action) => ["b", cut, action, "once"]))
+    expect(plan.steps.filter((step) => step.step === "seed")).toEqual(suite === "h-h2b-closed" ?
+      [{ step: "seed", home: "b", item: "s", seed: "close-reserved-start" }] : [])
+  }
+  expect(receiverCrashCut(selectedPlan("h-h2d-off").case)).toBeUndefined()
+})
+
+test("an exact stopped start reservation cannot be confused with a completed start or another party's row", () => {
+  type Rows = NonNullable<Parameters<typeof stoppedReservation>[0]>
+  const sender = "srv_000000" as Rows["peerRows"][number]["peer_service"]
+  const id = "msg_000000" as Rows["peerRows"][number]["id"]
+  const recipient = "ses_000000" as Rows["peerRows"][number]["recipient_session"]
+  const row = { id, peer_service: sender, created: true, created_at: null,
+    admitted: "pending", state: "open", recipient_session: recipient } as const
+  const receipt = { id, peer_service: sender, decision: "pending", kind: "start" } as Rows["receipts"][number]
+  expect(stoppedReservation({ peerRows: [row], receipts: [receipt] }, id, String(sender))).toBe(recipient)
+  for (const change of [{ created_at: 123 }, { admitted: "admitted" as const }, { state: "stopped" as const }]) {
+    expect(() => stoppedReservation({ peerRows: [{ ...row, ...change }], receipts: [receipt] }, id, String(sender))).toThrow("Invalid reservation fixture")
+  }
+  expect(() => stoppedReservation({ peerRows: [row], receipts: [{ ...receipt, decision: "accepted" }] }, id, String(sender))).toThrow("Invalid reservation fixture")
+  expect(() => stoppedReservation({ peerRows: [row], receipts: [receipt] }, id, "srv_000001")).toThrow("Invalid reservation fixture")
 })
 
 test("plan arguments bind only to recorded metadata, exact sessions and established facts", () => {

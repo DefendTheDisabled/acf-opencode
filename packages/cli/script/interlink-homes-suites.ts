@@ -19,6 +19,11 @@ export const initialCases = {
   "h-r1m1-restart": "K-FI-R1M1 restart",
   "h-r1m1-no-candidate": "K-FI-R1M1 no candidate",
   "h-r1m1-no-change": "K-FI-R1M1 no change",
+  "h-s72": "K-FI-S72",
+  "h-s72-fenced": "K-FI-S72 fenced",
+  "h-s72-control": "K-FI-S72 control",
+  "h-h2b-open": "K-FI-H2b open",
+  "h-h2b-closed": "K-FI-H2b closed",
 } as const
 
 export type InitialSuite = keyof typeof initialCases

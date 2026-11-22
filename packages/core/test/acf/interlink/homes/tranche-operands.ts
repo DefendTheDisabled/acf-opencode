@@ -41,6 +41,31 @@ export function isH2d(name: Plan["case"]) {
   return name === "K-FI-H2d off" || name === "K-FI-H2d linked" || name === "K-FI-H2d held" || name === "K-FI-H2d control"
 }
 
+export function isH2b(name: Plan["case"]) {
+  return name === "K-FI-H2b open" || name === "K-FI-H2b closed"
+}
+
+export function receiverCrashCut(name: Plan["case"]) {
+  if (name === "K-FI-S72 fenced") return "k.end.after-fence"
+  if (name === "K-FI-S72" || name === "K-FI-S72 control" || isH2b(name)) return "k.tx.before-commit"
+}
+
+/** Resolve the intended uncreated session from K's stopped reservation, not a live typed read or title search. */
+type KSnapshot = Observation["rows"][string]
+type ReservationRows = {
+  readonly peerRows: readonly Pick<KSnapshot["peerRows"][number],
+    "id" | "peer_service" | "created" | "created_at" | "admitted" | "state" | "recipient_session">[]
+  readonly receipts: readonly Pick<KSnapshot["receipts"][number], "id" | "peer_service" | "decision" | "kind">[]
+}
+export function stoppedReservation(rows: ReservationRows | undefined, item: string, sender: string) {
+  const row = rows?.peerRows.find((value) => value.id === item && value.peer_service === sender)
+  const receipt = rows?.receipts.find((value) => value.id === item && value.peer_service === sender)
+  if (receipt?.decision !== "pending" || receipt.kind !== "start" || row?.created !== true || row.created_at !== null ||
+      row.admitted !== "pending" || row.state !== "open" || !/^ses_[A-Za-z0-9_-]+$/.test(row.recipient_session))
+    throw new Error("Invalid reservation fixture: exact stopped pending start was not left by the receiver cut")
+  return row.recipient_session
+}
+
 /** Refuse an extended plan before allocating homes rather than partially acting on a later tranche. */
 export function selectedPlan(suite: InitialSuite): Plan {
   const allowed = new Set<Step["step"]>([
@@ -51,6 +76,10 @@ export function selectedPlan(suite: InitialSuite): Plan {
   if (suite === "h-passive" || suite === "h-passive-control") for (const step of ["prompt", "notices"] as const) allowed.add(step)
   if (suite === "h-passive") for (const step of ["arm", "store-hold", "store-release", "notice"] as const) allowed.add(step)
   const plan = plans[initialCases[suite]]
+  const crash = receiverCrashCut(plan.case)
+  if (crash) for (const step of ["arm", "prompt", "killed"] as const) allowed.add(step)
+  if (isH2b(plan.case)) for (const step of ["elapse", "store-hold", "store-release", "probe"] as const) allowed.add(step)
+  if (suite === "h-h2b-closed") allowed.add("seed")
   const loss = listenerLossSide(plan.case)
   if (loss) allowed.add("n-off")
   if (loss === "b" && !isR1m1(plan.case)) for (const step of ["arm", "prompt"] as const) allowed.add(step)
@@ -71,20 +100,36 @@ export function selectedPlan(suite: InitialSuite): Plan {
   if (loss && (losses.length !== 1 || losses[0]?.home !== loss || losses[0].as !== `${loss}.off`))
     throw new Error("Expected one loss of the commissioned home's issued listener")
   const facts: ReturnType<typeof failureFact>[] = []
+  let arms = 0
+  let kills = 0
   for (const step of plan.steps) {
     if (!allowed.has(step.step)) throw new Error(`Step ${step.step} is outside this tranche proof`)
     if ("home" in step) selectedSide(step.home)
-    if (step.step === "helper" && (step.action !== "retire" || step.background || step.when))
-      throw new Error("Only synchronous stopped fixture retirement is commissioned")
+    if (step.step === "helper") {
+      const side = crash ? "a" : "b"
+      if (step.action !== "retire" || step.background || step.when || step.home !== side || suite === "h-s72-control")
+        throw new Error("Only the assigned synchronous stopped fixture retirement is commissioned")
+    }
     if (step.step === "fact") facts.push(failureFact(step.name))
     if ((step.step === "store-hold" || step.step === "store-release") && step.as !== "guard")
       throw new Error("No commissioned guard with that name")
     if (step.step === "arm") {
       const claim = suite === "h-passive" && step.home === "a" && step.cut.cut === "k.claim.after-commit"
       const decision = loss === "b" && step.home === "b" && step.cut.cut === "k.decision.before-gate"
-      if ((!claim && !decision) || step.cut.action !== "hold" || step.cut.fire !== "once")
-        throw new Error("Expected only the commissioned first-claim or receiver-decision hold")
+      const reserved = crash && step.home === "b" && step.cut.cut === crash &&
+        step.cut.action === (crash === "k.tx.before-commit" && arms === 0 ? "hold" : "kill")
+      const permitted = ((claim || decision) && step.cut.action === "hold") || reserved
+      if (!permitted || step.cut.fire !== "once")
+        throw new Error("Expected only a named once cut on its commissioned fixture")
+      arms++
     }
+    if (step.step === "killed") {
+      if (step.home !== "b" || step.cut !== crash || ++kills !== 1) throw new Error("Unexpected receiver kill step")
+    }
+    if (step.step === "probe" && (step.home !== "b" || step.item !== "s" || step.prompt !== undefined || step.as !== "s.held"))
+      throw new Error("Only H2b's exact reserved recipient is commissioned")
+    if (step.step === "seed" && (step.home !== "b" || step.item !== "s" || step.seed !== "close-reserved-start"))
+      throw new Error("Only K's named stopped H2b seed is commissioned")
     if (step.step === "notice" || step.step === "notices") {
       const item = step.item === "note" || step.item === "queued"
       const r1 = isR1m1(plan.case) && (suite === "h-r1m1-restart"
@@ -98,6 +143,15 @@ export function selectedPlan(suite: InitialSuite): Plan {
       throw new Error("Expected H2d's exact A worker or validity-return cut after a mark")
     if (step.step === "conflict" && (step.home !== "b" || step.action !== "equivocate" || step.as !== "held"))
       throw new Error("Expected only H2d's stopped B top address conflict")
+  }
+  if (crash && (kills !== 1 || arms !== (crash === "k.tx.before-commit" ? 2 : 1)))
+    throw new Error("A receiver crash must name its one ordered cut sequence")
+  if (isH2b(plan.case)) {
+    const bBoot = plan.steps.flatMap((step) => step.step === "start" && step.home === "b" ? [step] : [])
+    const cuts = bBoot[0]?.boot?.cuts
+    const rule = cuts?.[0]
+    if (bBoot.length !== 1 || cuts?.length !== 1 || rule?.cut !== "k.branch.after-storage" || rule.action !== "hold" || rule.fire !== "once")
+      throw new Error("The H2b guard is acquired after the one post-attach storage hold")
   }
   const bootCuts = plan.steps.flatMap((step) => step.step === "start" && step.home === "a" ? step.boot?.cuts ?? [] : [])
   const rule = bootCuts[0]

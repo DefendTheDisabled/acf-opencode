@@ -26,7 +26,8 @@ export const acceptedCancelReply = "Fixture accepted cancel read"
 export type Intent = {
   readonly label: string
   readonly cue:
-    | { readonly role: "user" | "title"; readonly text: string }
+    | { readonly role: "user"; readonly text: string }
+    | { readonly role: "title"; readonly text: string; readonly peer?: FixtureInputCue["peer"] }
     | { readonly role: "tool"; readonly after: string }
     | { readonly role: "cancel-outcome"; readonly after: string; readonly task: string; readonly text: string }
     | CancelContinuation
@@ -95,11 +96,12 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
   }
   const matches = (() => {
     switch (cue.role) {
-      case "title": return title && (title[1] === cue.text || title[1]?.endsWith(`\n${cue.text}`))
+      case "title": return title && (cue.peer ? matchesFixtureInput(title[1], cue) :
+        (title[1] === cue.text || title[1]?.endsWith(`\n${cue.text}`)))
       case "user": return !title && text.includes(cue.text)
       case "fixture-input": return !title && matchesFixtureInput(exactToolText(tail?.content) ?? "", cue) && tail?.role === "user"
       case "tool": return matchedCall(tail)
-      case "reconcile-return": return matchesReconcileReturn(exactToolText(tail?.content) ?? "", cue.spans)
+      case "reconcile-return": return tail?.role === "user" && matchesReconcileReturn(exactToolText(tail.content) ?? "", cue.spans)
       case "notice": {
         if (!cue.paired) return matchesNotice(text, cue)
         // Only the two named retirement notices may be co-promoted. Check the unanswered native batch,
@@ -161,7 +163,7 @@ export function matchesReconcileReturn(input: string, [before, between, after]: 
 }
 
 /** Full native input, not a substring cue. Only the producer's fresh item and clock fields vary. */
-function matchesFixtureInput(input: string, cue: FixtureInputCue) {
+function matchesFixtureInput(input: string, cue: Pick<FixtureInputCue, "text" | "peer">) {
   const peer = cue.peer
   if (!peer) return input === cue.text
   const newline = input.indexOf("\n")

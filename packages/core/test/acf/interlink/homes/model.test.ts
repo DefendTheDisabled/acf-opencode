@@ -75,6 +75,21 @@ test("a planned remote return must carry the exact original task and holder", ()
     expect(() => matchIntent(request(wrong), step)).toThrow("Latest native input")
 })
 
+test("a recovered peer start's title requires its full native header, not the same trailing text", () => {
+  const text = "Fixture S72 start"
+  const from = "fixture:fixture%2Fscripted%3Adefault@FixtureProject:ses_000000:Local%20device:FixtureA"
+  const task = "msg_000000"
+  const step: Intent = { label: "FixtureTitle", cue: { role: "title", text, peer: { kind: "task", from, clockLabel: "FixtureA", task } },
+    reply: { text: "Fixture H start title" } }
+  const header = `[Interlink task · from ${from} · task ${task} · 2000-01-01 00:00 +00:00]`
+  const request = (first: string) => ({ ...body, tools: [], messages: [{ role: "user",
+    content: `Here is the first message of the conversation:\n\n<message>\n${first}\n</message>\n\nReply with only the title.`,
+  }] })
+  expect(matchIntent(request(`${header}\n${text}`), step).remoteField).toBe(false)
+  for (const wrong of [text, `${header.replace(task, "msg_000001")}\n${text}`, `${header.replace("FixtureA", "FixtureB")}\n${text}`])
+    expect(() => matchIntent(request(wrong), step)).toThrow("Latest native input")
+})
+
 test("the two planned retirement notices can be co-promoted, not borrowed from old history or a third input", () => {
   const time = "2000-01-01 00:00 +00:00"
   const task = { task: "msg_000000FixtureTask", before: "Fixture task ended at ", after: "." }

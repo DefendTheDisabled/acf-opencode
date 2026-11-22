@@ -2,6 +2,7 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import { appendFile, mkdir, open, readFile, unlink } from "node:fs/promises"
 import path from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import {
   type Birth,
   hasLinuxFixtureToken,
@@ -47,6 +48,13 @@ export function matchesRegistration(
     value.url === origin &&
     value.password === password
   )
+}
+
+/** A missing record is not a deletion; any change to the witnessed registration is a refusal. */
+export function crashRegistrationDisposition(record: unknown, original: Registration) {
+  if (record === undefined) return "already-absent" as const
+  if (!isDeepStrictEqual(record, original)) throw new Error("Dead fixture registration no longer matches the live witness; retained")
+  return "removed" as const
 }
 
 async function newHome(
@@ -225,6 +233,7 @@ export class Homes {
   #children: Owned[] = []
   #auxiliary = new Set<Owned>()
   #recentBoot = new WeakMap<Home, Owned>()
+  #unretiredCrashes = new WeakSet<Owned>()
   constructor(readonly run: Run) {}
 
   async create(name: string, port: number, config: unknown, options?: { readonly projectControl?: boolean }) {
@@ -359,6 +368,27 @@ export class Homes {
     return child.startedAt
   }
 
+  /** Only after our own intentional kill has exited. Leave the exact original home and database intact. */
+  async retireCrashRegistration(child: Owned) {
+    const { home, birth, binding } = child
+    if (this.#recentBoot.get(home) !== child || !this.#unretiredCrashes.has(child) || !binding || !birth ||
+        birth.pid !== child.process.pid || binding.pid !== birth.pid || alive(child) ||
+        this.#children.some((other) => other.home === home && alive(other)))
+      throw new Error("Crash retirement requires the latest exact killed, bound and exited fixture")
+    const exit = await child.process.exited
+    const signal = child.process.signalCode
+    if (exit === 0 && signal === null) throw new Error("No proved abnormal fixture exit")
+    await verifyHome(this.run, home)
+    const database = await canonical(home.roots.database, "file")
+    if (await readBirth(birth.pid, this.run.systemRoot)) throw new Error("Killed fixture PID is still occupied; registration retained")
+    await available(home.port)
+    const registration = crashRegistrationDisposition(await readRegistration(home.registration), binding)
+    if (registration === "removed") await unlink(home.registration)
+    await this.assertStopped(home)
+    this.#unretiredCrashes.delete(child)
+    return { pid: birth.pid, born: birth.born, registration, registrationID: binding.id, exit, signal, database, at: Date.now() }
+  }
+
   /** A live fixture's distinct programmatic auxiliary child; never used to run a stopped-home helper. */
   async auxiliary(anchor: Owned, launch: Launch) {
     const entry = path.join(this.run.build, "packages", "cli", "script", "interlink-homes-child.ts")
@@ -446,6 +476,7 @@ export class Homes {
     if ((await deadline(child.process.exited, 8_000)) === undefined) throw new Error("Owned child exit not established")
     if (mode === "graceful") throw new Error("Graceful teardown failed; child exited after forced termination")
     child.intendedCrash = true
+    this.#unretiredCrashes.add(child)
   }
 
   async close() {
