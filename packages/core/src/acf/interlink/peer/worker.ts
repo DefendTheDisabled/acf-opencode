@@ -186,9 +186,10 @@ export const make = (
         (value.type === "held" && scope.state === "held")
       if (!verified) {
         // ACF: CP-ocp-113 (slice 6): any other answer is applied through the fence: a hold, an end, a changed pair
-        // (the old lifetime ends, then revives), or a restore, whose re-trigger rereads it once more.
-        yield* life.apply(service, context, value)
-        return "dropped" as const
+        // (the old lifetime ends, then revives), or a restore, whose re-trigger rereads it once more. Slice 8: that
+        // re-trigger is answered `again`, so the key it set is kept, not cleared below.
+        const applied = yield* life.apply(service, context, value)
+        return applied === "restored" ? ("again" as const) : ("dropped" as const)
       }
       yield* InterlinkPeerScope.sampled(peer, key, scope.epoch)
       const waiting = yield* db
@@ -319,6 +320,8 @@ export const make = (
         yield* retried([...peer.rereads], rereads, rereadSteps, at, deadlines, (key) =>
           Effect.map(reread(key), (read) => {
             if (read === "busy") return "retry" as const
+            // A restore's re-trigger (K 2.4a): the scope is reread at once, now `valid`, and what waited is re-driven.
+            if (read === "again") return "done" as const
             peer.rereads.delete(key)
             return read === "verified" ? ("done" as const) : ("dropped" as const)
           }),
