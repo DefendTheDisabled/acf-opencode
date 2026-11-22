@@ -159,6 +159,8 @@ can be dropped.
 | Upstream change | Upstream PR and commit | Applied here |
 |---|---|---|
 | MCP startup grace: before a model call, OpenCode waits briefly for MCP servers that are still starting. | [#60490](https://github.com/anomalyco/opencode/pull/60490), commit `c811c0cb51` (upstream v2.2.6) | commit `d33aa7d8d5` |
+| System prompt as a developer message: every Responses route sends the system prompt as the first `developer` item in `input`, not in `instructions`, which GPT-6.2 models bill as uncached input on every request. `/compact` replies that echo it still decode. | [#64544](https://github.com/anomalyco/opencode/pull/64544), commit `de291ab7b1`, with tests from [#64542](https://github.com/anomalyco/opencode/pull/64542) (upstream v2.3.2) | commit `06b0dd2576` |
+| GPT-6.2 Sol and Astra on the ChatGPT token-sharing sign-in, whose fixed model list ended at GPT-6.1. | [#64508](https://github.com/anomalyco/opencode/pull/64508), commit `b7340e6415` (upstream v2.3.1) | commit `6924826d38` |
 
 ## Known limits
 
