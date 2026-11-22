@@ -33,6 +33,7 @@ import type { Mcp } from "@opencode/schema/mcp"
 import type { PtyTicket } from "@opencode/schema/pty-ticket"
 import type { Credential } from "@opencode/schema/credential"
 import type { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
+import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import type { PermissionSaved } from "@opencode/schema/permission-saved"
 import type { FileSystem } from "@opencode/schema/filesystem"
 import type { Command } from "@opencode/schema/command"
@@ -2311,9 +2312,23 @@ export type ExperimentalInterlinkContactsOperation<E = never> = (
   input: ExperimentalInterlinkContactsInput,
 ) => Effect.Effect<ExperimentalInterlinkContactsOutput, E>
 
+export type ExperimentalInterlinkUserTasksOutput = AcfUserTasks.List
+export type ExperimentalInterlinkUserTasksOperation<E = never> = () => Effect.Effect<
+  ExperimentalInterlinkUserTasksOutput,
+  E
+>
+
+export type ExperimentalInterlinkUserTaskFollowInput = { readonly id: SessionMessage.ID }
+export type ExperimentalInterlinkUserTaskFollowOutput = AcfUserTasks.Follow
+export type ExperimentalInterlinkUserTaskFollowOperation<E = never> = (
+  input: ExperimentalInterlinkUserTaskFollowInput,
+) => Effect.Effect<ExperimentalInterlinkUserTaskFollowOutput, E>
+
 export interface ExperimentalInterlinkApi<E = never> {
   readonly view: ExperimentalInterlinkViewOperation<E>
   readonly contacts: ExperimentalInterlinkContactsOperation<E>
+  readonly userTasks: ExperimentalInterlinkUserTasksOperation<E>
+  readonly userTaskFollow: ExperimentalInterlinkUserTaskFollowOperation<E>
 }
 
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
@@ -2576,6 +2591,7 @@ export type EventSubscribeInput = {
         | "session.revert.cleared"
         | "session.revert.committed"
         | "context.figure"
+        | "interlink.user_tasks.changed"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"

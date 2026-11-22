@@ -1,0 +1,62 @@
+export * as AcfUserTasks from "./acf-user-tasks.js"
+
+import { Schema } from "effect"
+import { AcfAgentIdentity } from "./acf-agent-identity.js"
+import { Event } from "./event.js"
+import { Project } from "./project.js"
+import { NonNegativeInt, optional } from "./schema.js"
+import { SessionID } from "./session-id.js"
+import { SessionMessage } from "./session-message.js"
+
+// CP-ocp-121: User Tasks, Interlink tasks whose recipient is the user.
+
+/**
+ * A User Task row changed: sent, closed, followed, answered or reopened. Live observation only, so a client that
+ * missed one refreshes on reconnect. `sessionID` is the session that sent the task.
+ */
+export const Changed = Event.ephemeral({
+  type: "interlink.user_tasks.changed",
+  schema: { sessionID: SessionID },
+})
+
+/**
+ * One open User Task whose session exists unarchived and whose message exists. `messageID` is the assistant message
+ * the agent asks the user to review; `sender` is the agent's identity frozen when it sent the task; `followed` is when
+ * the user last followed it.
+ */
+export const Task = Schema.Struct({
+  id: SessionMessage.ID,
+  sessionID: SessionID,
+  projectID: Project.ID,
+  title: Schema.String.pipe(optional),
+  sender: AcfAgentIdentity.Info.pipe(optional),
+  messageID: SessionMessage.ID,
+  subject: Schema.String,
+  created: NonNegativeInt,
+  followed: NonNegativeInt.pipe(optional),
+}).annotate({ identifier: "AcfUserTasks.Task" })
+export interface Task extends Schema.Schema.Type<typeof Task> {}
+
+/**
+ * Open User Tasks across the service, newest first. `enabled` is false while Interlink is disabled or before any User
+ * Task has been sent on this service; a client then offers nothing.
+ */
+export const List = Schema.Struct({
+  enabled: Schema.Boolean,
+  tasks: Schema.Array(Task),
+}).annotate({ identifier: "AcfUserTasks.List" })
+export interface List extends Schema.Schema.Type<typeof List> {}
+
+/** Why a follow did not take: Interlink is disabled, or the task is not open, is archived or is gone. */
+export const FollowReason = Schema.Literals(["disabled", "not-open", "archived", "gone"])
+export type FollowReason = typeof FollowReason.Type
+
+/**
+ * A follow's outcome. `reason` is present exactly when `followed` is false. Except when `disabled`, a false result has
+ * still cleared the session's previous follow, so the user's next terminal message there closes nothing.
+ */
+export const Follow = Schema.Struct({
+  followed: Schema.Boolean,
+  reason: FollowReason.pipe(optional),
+}).annotate({ identifier: "AcfUserTasks.Follow" })
+export interface Follow extends Schema.Schema.Type<typeof Follow> {}

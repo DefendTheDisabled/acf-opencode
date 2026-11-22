@@ -6,6 +6,7 @@ import type { SessionSchema } from "../../session/schema.js"
 import { InterlinkIdentity } from "./identity.js"
 import type { AcfInterlink } from "./service.js"
 import { InterlinkText } from "./text.js"
+import type { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
 
 // `session_status` (CP-ocp-103 §2.7): live state, read-only. It writes no row, admits no input and wakes no session.
 // Every list has a fixed cap and says how many it left out; there is no paging and no history browsing.
@@ -123,6 +124,21 @@ const finished = Effect.fnUntraced(function* (
     : [`Recently finished (the ${FINISHED_LIMIT} most recent at most):`, ...merged.map((item) => item.text)]
 })
 
+/**
+ * CP-ocp-121 C11: the open User Tasks this session sent, in the `tasks()` header form; omitted when there are none. An
+ * archived session's tasks are hidden from the user's lists, and the header says so.
+ */
+const userTasks = (owned: InterlinkUserTasks.Owned, now: number) => {
+  if (owned.total === 0) return []
+  const shown = owned.items.length
+  return [
+    `Open User Tasks you sent: ${owned.total}${shown < owned.total ? ` (newest ${shown} shown)` : ""}; oldest opened ${ago(now, owned.oldest)}${owned.archived ? "; hidden from the user's lists while this session is archived" : ""}`,
+    ...owned.items.map(
+      (row) => `- ${row.id} · ${InterlinkText.quoted(row.subject)} · opened ${ago(now, row.time_created)}`,
+    ),
+  ]
+}
+
 const own = Effect.fnUntraced(function* (service: AcfInterlink.Interface, sessionID: SessionSchema.ID, now: number) {
   const view = yield* service.view(sessionID, { limit: OPEN_LIMIT })
   return [
@@ -140,6 +156,7 @@ const own = Effect.fnUntraced(function* (service: AcfInterlink.Interface, sessio
       (task) =>
         `- ${task.id} to ${task.recipient} · opened ${ago(now, task.created)} · input ${task.admitted}${task.description ? ` · ${task.description}` : ""}`,
     ),
+    ...userTasks(yield* service.userTasks.own(sessionID, OPEN_LIMIT), now),
     ...work(yield* service.work(sessionID), now),
     ...(yield* finished(service, sessionID, now)),
   ]
@@ -260,7 +277,31 @@ const active = Effect.fnUntraced(function* (
   ]
 })
 
+/**
+ * CP-ocp-121 C12: a User Task by its ID, for its sender's session only. Archived reads as hidden, gone as ended (§4.5).
+ */
+const userTask = (found: InterlinkUserTasks.Found, now: number) => {
+  const row = found.row
+  const state =
+    found.source === "gone"
+      ? "ended (its message or session no longer exists)"
+      : found.source === "archived" && row.state === "open"
+        ? "open (its session is archived: hidden from the user's lists until it is unarchived)"
+        : row.state
+  return [
+    `User Task ${row.id}: ${state}`,
+    `Opened ${ago(now, row.time_created)}${row.time_closed === null ? "" : ` · closed ${ago(now, row.time_closed)}`}`,
+    "Subject:",
+    row.subject,
+  ]
+}
+
 const task = Effect.fnUntraced(function* (service: AcfInterlink.Interface, caller: Caller, id: string, now: number) {
+  const user = yield* service.userTasks.get(id)
+  if (user !== undefined)
+    return user.row.sender_session === caller.sessionID
+      ? userTask(user, now)
+      : [`User Task ${user.row.id}: not visible; only the session that sent it may read it.`]
   const found = yield* service.row(id as AcfInterlink.ID)
   const row = found?.kind === "return" && found.task !== null ? yield* service.row(found.task) : found
   if (row === undefined || row.kind !== "task") {

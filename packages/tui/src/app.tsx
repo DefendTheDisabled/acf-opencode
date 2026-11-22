@@ -80,6 +80,7 @@ import { DialogThemeList } from "./component/dialog-theme-list"
 import { DialogHelp } from "./ui/dialog-help"
 import { DialogAgent } from "./component/dialog-agent"
 import { DialogSessionList } from "./component/dialog-session-list"
+import { DialogUserTasks } from "./component/dialog-user-tasks"
 import { DialogSavedApprovals } from "./component/dialog-saved-approvals"
 import { DialogOpen, DialogOpenKey, moveOpenSession } from "./component/dialog-open"
 import { SessionTabs } from "./component/session-tabs"
@@ -123,7 +124,8 @@ import { PanelProvider, usePanel } from "./context/panel"
 import { SessionFrame } from "./component/session-frame"
 import { createTuiClipboard } from "./clipboard"
 
-const appGlobalBindingCommands = ["session.list", "session.new", "open.menu"] as const
+// ACF CP-ocp-121 C20: the User Tasks list is reachable from home and from every session.
+const appGlobalBindingCommands = ["session.list", "session.new", "open.menu", "session.user_tasks"] as const
 
 const sessionTabBindingCommands = [
   "session.tab.next",
@@ -571,6 +573,11 @@ function App() {
     if (!pendingAsks() || client.connection.status() !== "connected") return
     syncActiveRequests(data)
   })
+  // ACF CP-ocp-121 C20: the open User Tasks are kept in step for the life of the application, so the strip, the home
+  // count and the list show them wherever the user is. Watching is enough: the client then reads the list on every
+  // connection (`server.connected`) and on each change it hears of (client/src/solid/data.ts). A service where no User
+  // Task was ever sent answers with no table read.
+  onCleanup(data.session.userTasks.watch())
   const [layout, updateLayout] = useStorage().store<{ verticalTabsWidth?: number }>("layout", {
     initial: { verticalTabsWidth: SESSION_SIDEBAR_WIDTH },
   })
@@ -815,6 +822,16 @@ function App() {
         slash: { name: "sessions", aliases: ["resume", "continue"] },
         run: () => {
           dialog.replace(() => <DialogSessionList />)
+        },
+      },
+      {
+        // ACF CP-ocp-121 C20: offered while the service offers User Tasks (none sent yet: not offered).
+        name: "session.user_tasks",
+        title: "User Tasks",
+        category: "Session",
+        enabled: () => data.session.userTasks.get().enabled,
+        run: () => {
+          dialog.replace(() => <DialogUserTasks />)
         },
       },
       {

@@ -36,6 +36,7 @@ describe("ACF private tables stay outside drizzle-kit's schema", () => {
     // Positive controls: the real private-table modules, and fixtures drizzle-kit would migrate.
     expect(await privateTables(path.join(core, "src/acf/context/tables.ts"))).toContain("_acf_context_session")
     expect(await privateTables(path.join(core, "src/acf/interlink/tables.ts"))).toEqual(["_acf_interlink"])
+    expect(await privateTables(path.join(core, "src/acf/interlink/user-tasks/tables.ts"))).toEqual(["_acf_user_task"])
     expect(await privateTables(path.join(fixtures, "direct.ts"))).toEqual(["_acf_fixture_direct"])
     expect(await privateTables(path.join(fixtures, "aliased.ts"))).toEqual(["_acf_fixture_aliased"])
     expect(await privateTables(path.join(fixtures, "reexport.ts"))).toEqual(["_acf_fixture_direct"])

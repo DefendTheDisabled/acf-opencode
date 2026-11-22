@@ -15,6 +15,7 @@ import { useTheme } from "../context/theme"
 import { useUpdateNotification } from "../context/update-notification"
 import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
+import { UserTasksCount } from "../component/dialog-user-tasks"
 
 let once = false
 const placeholder = {
@@ -107,6 +108,8 @@ export function Home() {
         <box flexGrow={1} minHeight={0} />
       </box>
       <box width="100%" flexShrink={0}>
+        {/* ACF CP-ocp-121 C21: open User Tasks across the service; a click opens the list. */}
+        <UserTasksCount />
         <Slot path="home.footer" />
       </box>
       <Show when={forms()[0]?.id} keyed>

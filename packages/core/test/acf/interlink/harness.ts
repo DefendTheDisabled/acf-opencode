@@ -110,6 +110,16 @@ export const disabled = testEffect(AppNodeBuilder.build(nodes, replacements({}))
 export const withSettings = (settings: Partial<AcfInterlink.Settings>) =>
   testEffect(AppNodeBuilder.build(nodes, replacements({ enabled: true, ...settings })))
 
+/**
+ * The enabled graph over a database file instead of memory (CP-ocp-121 test 1): providing it twice over one file is a
+ * restart, a rebuilt service over the same rows.
+ */
+export const graphAt = (file: string, settings: Partial<AcfInterlink.Settings> = {}) =>
+  AppNodeBuilder.build(nodes, [
+    ...replacements({ enabled: true, ...settings }),
+    Database.node.replace(Database.configured({ path: file })),
+  ])
+
 /** Rows the native session list returned to its callers, by call: the native row budget, not only what is shown. */
 export const listed: { readonly input: SessionStore.ListInput | undefined; readonly rows: number }[] = []
 /** Every primary-key session read, by session (CP-ocp-111 P7's read counts). */

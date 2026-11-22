@@ -316,6 +316,8 @@ export type AcfAgentIdentityProfile =
   | { state: "known"; alias: string }
   | { state: "unknown"; reason: "catalog-unavailable" | "selection-unavailable" | "unlisted" | "ambiguous" }
 
+export type AcfUserTasksFollow = { followed: boolean; reason?: "disabled" | "not-open" | "archived" | "gone" }
+
 export type PermissionID = string
 
 export type PermissionSource = { type: "tool"; messageID: string; id: string }
@@ -410,7 +412,13 @@ export type ConfigModelReasoning =
   | { supported: false }
   | { supported: true; toggle?: boolean; effort?: Array<string>; budget?: { min?: number; max?: number } }
 
-export type ConfigInterlink = { enabled?: boolean; pair_limit?: number; per_turn?: number; marker?: boolean }
+export type ConfigInterlink = {
+  enabled?: boolean
+  pair_limit?: number
+  per_turn?: number
+  marker?: boolean
+  user_tasks?: boolean
+}
 
 export type ConfigContentFilterFallback = {
   models: { [x: string]: string }
@@ -2039,6 +2047,15 @@ export type ContextFigure = {
   }
 }
 
+export type InterlinkUserTasksChanged = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "interlink.user_tasks.changed"
+  location?: LocationRef
+  data: { sessionID: SessionID }
+}
+
 export type FilesystemChanged = {
   id: EventID
   created: number
@@ -2732,6 +2749,18 @@ export type ScheduleInfo = {
 
 export type AcfInterlinkViewParty = { sessionID: SessionID; projectID?: ProjectID; identity?: AcfAgentIdentityInfo }
 
+export type AcfUserTasksTask = {
+  id: SessionMessageID
+  sessionID: SessionID
+  projectID: ProjectID
+  title?: string
+  sender?: AcfAgentIdentityInfo
+  messageID: SessionMessageID
+  subject: string
+  created: number
+  followed?: number
+}
+
 export type AgentInfo = {
   id: AgentID
   name: string
@@ -2858,6 +2887,8 @@ export type AcfInterlinkViewTask = {
   created: number
   age: number
 }
+
+export type AcfUserTasksList = { enabled: boolean; tasks: Array<AcfUserTasksTask> }
 
 export type ConfigEntry =
   | {
@@ -3240,6 +3271,7 @@ export type V2Event =
   | SessionRevertCleared
   | SessionRevertCommitted
   | ContextFigure
+  | InterlinkUserTasksChanged
   | FilesystemChanged
   | ReferenceUpdated
   | PermissionAsked
@@ -4765,6 +4797,12 @@ export type ExperimentalInterlinkContactsInput = { readonly sessionID: string }
 
 export type ExperimentalInterlinkContactsOutput = AcfInterlinkContacts
 
+export type ExperimentalInterlinkUserTasksOutput = AcfUserTasksList
+
+export type ExperimentalInterlinkUserTaskFollowInput = { readonly id: string }
+
+export type ExperimentalInterlinkUserTaskFollowOutput = AcfUserTasksFollow
+
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 
 export type FormListOutput = { location: LocationPublicRef; data: Array<FormInfo> }
@@ -4956,6 +4994,7 @@ export type EventSubscribeInput = {
         | "session.revert.cleared"
         | "session.revert.committed"
         | "context.figure"
+        | "interlink.user_tasks.changed"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"

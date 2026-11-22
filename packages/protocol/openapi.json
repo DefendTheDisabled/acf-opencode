@@ -9269,6 +9269,99 @@
         "summary": "List a family's Interlink contacts"
       }
     },
+    "/api/experimental/interlink/user-tasks": {
+      "get": {
+        "tags": ["server.interlink"],
+        "operationId": "experimental.interlink.userTasks",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcfUserTasks.List",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcfUserTasks.List"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Open User Tasks across this service's sessions, newest first. A task whose session is archived, or whose session or message is gone, is left out. This read never activates a project.",
+        "summary": "List open User Tasks"
+      }
+    },
+    "/api/experimental/interlink/user-tasks/{id}/follow": {
+      "post": {
+        "tags": ["server.interlink"],
+        "operationId": "experimental.interlink.userTaskFollow",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.Message.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcfUserTasks.Follow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcfUserTasks.Follow"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Record that the user followed this open User Task, so the user's next terminal message in its session closes it. Any authorized client may call it; it is not proof of a human click. When Interlink is disabled, or the task is not open, is archived or is gone, it returns followed false with that reason. Except when disabled, the attempt has still cleared the session's previous follow, so the user's next terminal message there closes nothing.",
+        "summary": "Follow a User Task"
+      }
+    },
     "/api/form": {
       "get": {
         "tags": ["form"],
@@ -11313,6 +11406,7 @@
                     "session.revert.cleared",
                     "session.revert.committed",
                     "context.figure",
+                    "interlink.user_tasks.changed",
                     "filesystem.changed",
                     "reference.updated",
                     "permission.asked",
@@ -11427,6 +11521,7 @@
                           "session.revert.cleared",
                           "session.revert.committed",
                           "context.figure",
+                          "interlink.user_tasks.changed",
                           "filesystem.changed",
                           "reference.updated",
                           "permission.asked",
@@ -18478,6 +18573,74 @@
         "required": ["id", "state", "admitted", "holder", "created", "age"],
         "additionalProperties": false
       },
+      "AcfUserTasks.Follow": {
+        "type": "object",
+        "properties": {
+          "followed": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "enum": ["disabled", "not-open", "archived", "gone"]
+          }
+        },
+        "required": ["followed"],
+        "additionalProperties": false
+      },
+      "AcfUserTasks.List": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcfUserTasks.Task"
+            }
+          }
+        },
+        "required": ["enabled", "tasks"],
+        "additionalProperties": false
+      },
+      "AcfUserTasks.Task": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "title": {
+            "type": "string"
+          },
+          "sender": {
+            "$ref": "#/components/schemas/AcfAgentIdentity.Info"
+          },
+          "messageID": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "created": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "followed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": ["id", "sessionID", "projectID", "messageID", "subject", "created"],
+        "additionalProperties": false
+      },
       "Agent.Color": {
         "type": "string"
       },
@@ -19675,6 +19838,9 @@
             "exclusiveMinimum": 0
           },
           "marker": {
+            "type": "boolean"
+          },
+          "user_tasks": {
             "type": "boolean"
           }
         },

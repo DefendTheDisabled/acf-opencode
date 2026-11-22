@@ -45,8 +45,9 @@ import { Worktree } from "@opencode/schema/worktree"
 import { SessionID } from "@opencode/schema/session-id"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
+import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { Schema } from "effect"
-import { interlinkSessions } from "./interlink"
+import { interlinkSessions, userTaskRefresh } from "./interlink"
 import {
   isFormAlreadySettledError,
   isFormNotFoundError,
@@ -148,6 +149,8 @@ type Store = {
     // Pending forms keyed by owner: a session ID or the temporary "global" elicitation sentinel.
     form: Record<string, FormWithLocation[]>
     interlink: Record<string, AcfInterlinkView.Info>
+    // ACF CP-ocp-121 C16: open User Tasks across the service, one home-wide list.
+    userTasks: AcfUserTasks.List
   }
   project: {
     info: Record<string, Project>
@@ -318,6 +321,7 @@ export function createData(config: CreateDataInput) {
       permission: {},
       form: {},
       interlink: {},
+      userTasks: { enabled: false, tasks: [] },
     },
     project: {
       info: {},
@@ -354,6 +358,10 @@ export function createData(config: CreateDataInput) {
       refresh(() => result.session.interlink.sync(id))
     }
   }
+  // ACF CP-ocp-121 C16: the User Task list is read only while a consumer watches it, and a read whose revision changed
+  // while it ran is discarded rather than painted, as B5's view is.
+  let userTaskReaders = 0
+  let userTaskRevision = 0
   let activeUpdates: Map<string, DataSessionStatus | undefined> | undefined
   const pendingUpdates = new Map<string, Map<string, SessionInboxInfo | SessionInbox.Delivery | undefined>>()
   // ACF CP-ocp-104 §2.4 (review B-08): the `permission.asked` and `permission.replied` events for a session that arrive
@@ -2110,6 +2118,37 @@ export function createData(config: CreateDataInput) {
           sync.invalidate(`session.interlink:${sessionID}`)
         },
       },
+      // ACF CP-ocp-121 C16: the user's open User Tasks across the service.
+      userTasks: {
+        get() {
+          return store.session.userTasks
+        },
+        watch() {
+          if (userTaskReaders === 0) result.session.userTasks.invalidate()
+          userTaskReaders++
+          return () => {
+            userTaskReaders = Math.max(0, userTaskReaders - 1)
+          }
+        },
+        sync() {
+          return sync.run("user-tasks", async () => {
+            const version = userTaskRevision
+            const value = Schema.decodeUnknownSync(AcfUserTasks.List)(await api().experimental.interlink.userTasks())
+            if (version !== userTaskRevision) return
+            setStore("session", "userTasks", reconcile(value))
+          })
+        },
+        invalidate() {
+          userTaskRevision++
+          sync.invalidate("user-tasks")
+        },
+        // On the session's admission chain, so a reply typed after the click is prepared after the follow settles.
+        follow(sessionID: string, id: string) {
+          return sendAdmission(sessionID, async () =>
+            Schema.decodeUnknownSync(AcfUserTasks.Follow)(await api().experimental.interlink.userTaskFollow({ id })),
+          )
+        },
+      },
       message: {
         list(sessionID: string) {
           return store.session.message[sessionID] ?? []
@@ -2503,6 +2542,17 @@ export function createData(config: CreateDataInput) {
       handleEvent(details)
       if (interlinkReaders.size > 0)
         refreshInterlink(details.type === "server.connected" ? undefined : interlinkSessions(details))
+      if (
+        userTaskReaders > 0 &&
+        userTaskRefresh(
+          details,
+          (sessionID) => store.session.userTasks.tasks.some((task) => task.sessionID === sessionID),
+          !sync.has("user-tasks") || sync.pending("user-tasks"),
+        )
+      ) {
+        result.session.userTasks.invalidate()
+        refresh(() => result.session.userTasks.sync())
+      }
     }),
   )
 
