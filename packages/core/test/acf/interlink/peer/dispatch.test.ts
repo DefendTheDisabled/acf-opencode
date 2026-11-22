@@ -8,12 +8,24 @@ import { eq } from "drizzle-orm"
 import { Effect } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import type { SessionID } from "@opencode/core/acf/interlink/contract"
-import type { CancelResult, FinalDecision, TransportObservation } from "@opencode/core/acf/interlink/network/contract"
+import type {
+  CancelResult,
+  Ended,
+  FinalDecision,
+  TransportObservation,
+  Validity,
+} from "@opencode/core/acf/interlink/network/contract"
+import { retire } from "@opencode/core/acf/interlink/network/local"
+import { InterlinkNetworkText } from "@opencode/core/acf/interlink/network/text"
 import type { InterlinkPeerDispatch } from "@opencode/core/acf/interlink/peer/dispatch"
 import { SessionMessage } from "@opencode/core/session/message"
+import { tmpdir } from "../../../fixture/tmpdir"
+import { actualValidity } from "../network/identity.fixtures"
+import { attach, storeFixture } from "../network/store.fixtures"
 import {
   CONTEXT,
   HOST,
+  InterlinkPeerScope,
   InterlinkPeerTables,
   PEER,
   notices,
@@ -316,6 +328,105 @@ routes.live(
       yield* made.dispatch.expire()
       expect((yield* read(made, graced.id)).delivery).toBe("expired")
       expect(yield* made.dispatch.claim(PEER, CONTEXT)).toEqual([])
+    }),
+)
+
+/**
+ * N's own `ended` answer for B, read from N's real store after the enrolment helper's retirement of B (CP-ocp-114's
+ * `retire`): the evidence a peer's `ended` answer carries, never shaped by K.
+ */
+const retiredB = Effect.promise(async (): Promise<Ended> => {
+  await using root = await tmpdir("peer-grace-retired-")
+  const f = await storeFixture(root.path, {}, { validity: actualValidity(), clock: Date.now })
+  try {
+    const retired = retire(f.vault, f.leaseB, f.pathsB, f.referenceB.profileID, f.b.data.grantID)
+    const snapshot = await Effect.runPromise(attach(f).validity(f.b.serviceID, f.context))
+    if ("type" in snapshot) throw new Error(snapshot.observation)
+    snapshot.release()
+    if (snapshot.value.type !== "ended") throw new Error(`N's read after the retirement: ${snapshot.value.type}`)
+    expect(snapshot.value.evidence.endRecordIDs).toEqual([retired.endRecordID])
+    return snapshot.value
+  } finally {
+    f.vault.close()
+  }
+})
+
+routes.live(
+  "K-FI-END-RESTART-GRACE pair at unit level (a 1a limit): the missed side's one grace attempt, answered `ended`, blocked or not sent, is only an observation and T stays open; the known side's claim reads the end and takes nothing",
+  () =>
+    Effect.gen(function* () {
+      const ended = yield* retiredB
+      const caller = yield* session
+      let view: Validity = valid
+      let answer: TransportObservation = acceptedTask()
+      const network = script(() => Effect.succeed(answer))
+      const made: Made = {
+        ...(yield* parts("linked", { validity: validityDouble(() => view).read, deliver: network.deliver })),
+        calls: network.calls,
+      }
+      const start = Date.now()
+      made.base.peer.startedAt = start
+      // T: an accepted, open task in the scope, accepted by a real attempt.
+      const task = yield* write(made, caller)
+      yield* made.dispatch.attempt(PEER, CONTEXT, [task.id])
+      const open = (row: InterlinkPeerDispatch.OutRow) => [row.delivery, row.task_state, row.task_local]
+      expect(open(yield* read(made, task.id))).toEqual(["accepted", "open", null])
+      const scopeNow = () => InterlinkPeerScope.scopeOf(made.base.db, PEER, CONTEXT)
+      const before = yield* scopeNow()
+      expect(before?.state).toBe("valid")
+      // Missed side: A's own N still reads the scope `valid`; U's period ended while A was down, inside the grace.
+      const answers: readonly (readonly [string, TransportObservation, string])[] = [
+        ["ended", ended, "ended"],
+        [
+          "blocked",
+          {
+            type: "blocked",
+            stable: false,
+            observation: "blocked (fixture)",
+            decidedBy: decider,
+            revisit: "when the fixture allows",
+          },
+          "blocked (fixture)",
+        ],
+        [
+          "notSent",
+          { type: "notSent", cause: "admission-changed", observation: InterlinkNetworkText.changed },
+          InterlinkNetworkText.changed,
+        ],
+      ]
+      for (const [type, observation, last] of answers) {
+        const item = yield* write(made, caller, { kind: "message" })
+        yield* set(made, item.id, { expires_at: start - 5 * 60_000 })
+        answer = observation
+        const sent = made.calls.length
+        yield* made.dispatch.attempt(PEER, CONTEXT)
+        // Exactly its one grace attempt, then expiry in the same transaction, recorded with B's answer.
+        expect(made.calls.slice(sent).map((call) => call.id)).toEqual([item.id])
+        const row = yield* read(made, item.id)
+        expect([row.attempts, row.grace_attempt, row.in_flight, row.delivery]).toEqual([1, 1, null, "expired"])
+        expect((row.last_observation as { readonly type: string }).type).toBe(type)
+        const told = (yield* texts(made, caller)).find((text) => text.includes(item.id))
+        expect(told).toContain("was not delivered")
+        expect(told).toContain(`(last: ${last})`)
+        // Only an observation: T stays open, the scope is unchanged, nothing is claimed again.
+        expect(open(yield* read(made, task.id))).toEqual(["accepted", "open", null])
+        expect(yield* scopeNow()).toEqual(before)
+        expect(yield* made.dispatch.claim(PEER, CONTEXT)).toEqual([])
+        expect(made.calls.length).toBe(sent + 1)
+      }
+      // No period closes T either; no end handler ran.
+      yield* made.dispatch.expire()
+      expect(open(yield* read(made, task.id))).toEqual(["accepted", "open", null])
+      expect((yield* texts(made, caller)).some((text) => text.includes(task.id))).toBe(false)
+      // Known side: A's own read now finds the end. The claim takes nothing, so the grace is never spent.
+      const known = yield* write(made, caller, { kind: "message" })
+      yield* set(made, known.id, { expires_at: start - 5 * 60_000 })
+      view = ended
+      const sent = made.calls.length
+      expect(yield* made.dispatch.attempt(PEER, CONTEXT)).toEqual([])
+      expect(made.calls.length).toBe(sent)
+      const kept = yield* read(made, known.id)
+      expect([kept.attempts, kept.grace_attempt, kept.in_flight, kept.delivery]).toEqual([0, null, null, "owed"])
     }),
 )
 

@@ -642,6 +642,8 @@ export const peer = {
             .join("; ")}). Restart this build so it can finish, then read this again before stopping.`,
   },
   starting: "this service's links to other services are not open yet; nothing was decided",
+  /** K 2.8.2: the links-off cause a failed peer resume shows; the backend's own error stays in the log. */
+  resumeFailed: "peer resume failed",
   stale: (context: string) => `sent under an earlier admission in ${context}; nothing was decided, retry`,
   held: (context: string) => `the relationship in ${context} is on hold here; nothing was decided`,
   busy: "this service's link records are busy; nothing was decided, retry",

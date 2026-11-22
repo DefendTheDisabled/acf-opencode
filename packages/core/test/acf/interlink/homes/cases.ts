@@ -1,6 +1,6 @@
 // CP-ocp-115: explicit functional lanes. H failure cases belong to their owning case adapters.
 import path from "node:path"
-import { controlled, enrolledReference, loadRun, peerHelper, pilot, pilotCase, vaultCredentials } from "./control"
+import { controlled, enrolledReference, loadRun, peerHelper, pilot, pilotCase, vaultCredentials, workerObservations } from "./control"
 import { type Home, Homes, type Owned } from "./home"
 import { entry, fingerprint, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
@@ -39,6 +39,7 @@ function pairCases(): readonly Case[] {
 }
 
 function bootPlan(homes: Homes) {
+  const probes = new WeakMap<Owned, ReturnType<typeof controlled>>()
   return {
     async boot(home: Home) {
       if (!windows) return homes.start(home)
@@ -48,7 +49,12 @@ function bootPlan(homes: Homes) {
         throw new Error("Windows boot did not acknowledge the existing fixture ancestry wrapper")
       await instrument.cut("n.lease.acquired")
       await instrument.cut("n.bootstrap.before-registry")
+      probes.set(child, instrument)
       return child
+    },
+    workerCounts(child: Owned) {
+      const probe = probes.get(child)
+      return probe && workerObservations(probe.events)
     },
     enroll(home: Home) {
       return peerHelper(homes, home, "enroll", { fixtureAncestry: windows })

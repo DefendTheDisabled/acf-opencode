@@ -43,6 +43,8 @@ type ID = SessionMessage.ID
 const FINAL = new Set(["accepted", "refused", "expired", "withdrawn", "ended"])
 /** New reach and the plain messages that go with it: their owner session must exist at the claim (K 2.8.4 item 4). */
 const OWNED = new Set(["task", "start", "message"])
+/** A sent view's deliveries that hold a relationship open while its task is open (K 3.8; the worker's `openScopes`). */
+const OPEN = new Set(["accepted", "uncertain"])
 /** K's margin past N's attempt deadline before a claim with no observation resolves `unknown` (K 2.5). */
 const DEADLINE_MARGIN_MS = 2_000
 
@@ -648,6 +650,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
           if (answered) update = { ...update, cancel: { ...(row.cancel ?? {}), state: "answered" } }
           yield* setOut(row.id, update)
           const after = (yield* outRow(id))!
+          // K 2.8.8: an open relationship is the minute check's work (K 3.8; the worker's `openScopes` test), and the
+          // tool's inline attempt runs outside the worker, so this commit wakes it.
+          if (isView(after) && after.task_state === "open" && OPEN.has(after.delivery)) yield* InterlinkPeerScope.mark
           const cancel = cancelling
             ? yield* cancelItem(after, "cancel", (row.cancel?.["reason"] as string | null) ?? "", at)
             : undefined

@@ -1,11 +1,36 @@
 import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import type { ControlPlan, CutEvent } from "../../../../../cli/script/interlink-homes-controls"
-import { readBirth } from "../../../../../cli/test/fixture/owned-process"
+import { readBirth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
 import { isServiceID } from "../../../../src/acf/interlink/network/format"
 import { cliArgv, helperArgs, Homes, type Home, type Launch, type Owned, until } from "./home"
 import { absolute, allocate, canonical, entry, object, parseInput, type Run } from "./manifest"
 import { type OwnedCredential, type Receipt } from "./report"
+
+export function workerObservations(events: readonly Record<string, unknown>[]) {
+  // These are wait-boundary cuts and successful provider returns, not every scan or every validity attempt.
+  const counts = { scanWaits: 0, validityReturns: 0 }
+  for (const event of events) {
+    if (event.type !== "cut" || event.action !== "observe") continue
+    if (event.name === "k.worker.after-scan") counts.scanWaits++
+    if (event.name === "n.store.validity-return") counts.validityReturns++
+  }
+  return counts
+}
+
+export async function liveIncarnation(homes: Homes, child: Owned) {
+  const expected = child.birth
+  const current = expected && (await readBirth(expected.pid, homes.run.systemRoot))
+  if (
+    !expected ||
+    !current ||
+    !sameBirth(expected, current) ||
+    child.process.exitCode !== null ||
+    child.process.signalCode !== null
+  )
+    throw new Error("The original managed fixture process is not still running")
+  return { pid: current.pid, born: current.born, at: Date.now() }
+}
 
 export function controlled(homes: Homes, plan: ControlPlan) {
   const { run } = homes

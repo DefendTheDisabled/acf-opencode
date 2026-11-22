@@ -191,9 +191,9 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
      * and peer resume concurrently, each under `Effect.exit`, so neither half's end can cut the other short: not a
      * failure, and not an interrupt-only cause either, which peer resume can meet without being interrupted itself
      * (joining K's branch, or a fiber inside N's opening, that a third party interrupted). Peer resume's failure is
-     * logged, whatever its cause; native's own exit is returned once both have finished, so its caller sees exactly
-     * what it saw before. The parent's own interruption still stops both. Peer resume waits for K's branch
-     * (rerunning it once), then starts the worker and the link.
+     * logged, whatever its cause, and takes the links off for this boot; native's own exit is returned once both have
+     * finished, so its caller sees exactly what it saw before. The parent's own interruption still stops both. Peer
+     * resume waits for K's branch (rerunning it once), then starts the worker and the link.
      */
     const afterRecovery: Interface["afterRecovery"] = (result) =>
       Effect.gen(function* () {
@@ -204,10 +204,19 @@ const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; 
           ],
           { concurrency: 2 },
         )
-        if (Exit.isFailure(resumed))
+        if (Exit.isFailure(resumed)) {
+          // ACF: CP-ocp-113 (K 2.8.2): peer resume's own failure takes the links off for the rest of this boot, with a
+          // safe cause; a restart retries. Only its own exit reaches here: the parent's interruption stops both above.
+          const since = yield* now
+          InterlinkPeerScope.linkDown(base.peer, {
+            cause: "not-active",
+            observation: InterlinkText.peer.resumeFailed,
+            since,
+          })
           yield* Effect.logError("Interlink peer resume failed; native recovery continued").pipe(
             Effect.annotateLogs({ cause: Cause.pretty(resumed.cause) }),
           )
+        }
         if (Exit.isFailure(native)) return yield* Effect.failCause(native.cause)
       })
     // ---- The committed-stream subscriber ----------------------------------------------------------------------

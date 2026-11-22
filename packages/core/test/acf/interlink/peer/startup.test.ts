@@ -9,6 +9,7 @@ import { Deferred, Effect, Exit, Fiber } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
+import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import type { NetworkInput, PeerHandlers } from "@opencode/core/acf/interlink/contract"
 import type {
   DispatchOpenResult,
@@ -574,7 +575,12 @@ interruptedHome.live(
           .pipe(Effect.exit)
         expect(Exit.isSuccess(exit)).toBe(true)
         expect(execution.wakes.filter((id) => id === b.session.id)).toHaveLength(1)
-        expect((yield* service.peerState).readiness).toBe("classified")
+        // K 2.8.2: the contained failure takes the links off for this boot, with the safe cause.
+        const state = yield* service.peerState
+        expect([state.readiness, state.unavailable?.observation]).toEqual([
+          "links-off",
+          InterlinkText.peer.resumeFailed,
+        ])
       }),
     ),
 )
@@ -586,7 +592,9 @@ failingHome.live(
       const service = yield* AcfInterlink.Service
       const result = yield* service.boot
       yield* service.afterRecovery(result)
-      // Peer resume died inside N's opening: K never published `linked`, and afterRecovery itself succeeded.
-      expect((yield* service.peerState).readiness).toBe("classified")
+      // Peer resume died inside N's opening: K never published `linked`, and afterRecovery itself succeeded. K 2.8.2:
+      // the links are off for this boot, with the safe cause.
+      const state = yield* service.peerState
+      expect([state.readiness, state.unavailable?.observation]).toEqual(["links-off", InterlinkText.peer.resumeFailed])
     }),
 )
