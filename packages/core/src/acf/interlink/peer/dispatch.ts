@@ -43,8 +43,10 @@ type ID = SessionMessage.ID
 const FINAL = new Set(["accepted", "refused", "expired", "withdrawn", "ended"])
 /** New reach and the plain messages that go with it: their owner session must exist at the claim (K 2.8.4 item 4). */
 const OWNED = new Set(["task", "start", "message"])
-/** A sent view's deliveries that hold a relationship open while its task is open (K 3.8; the worker's `openScopes`). */
-const OPEN = new Set(["accepted", "uncertain"])
+/** The deliveries the worker claims again at the item's next attempt (K 2.5, 4.1; the worker's `claimable`). */
+const CLAIMABLE = new Set(["owed", "uncertain"])
+/** A claim whose read of N was busy: nothing was claimed or committed (the worker then sets its short backoff). */
+const BUSY = "busy" as const
 /** K's margin past N's attempt deadline before a claim with no observation resolves `unknown` (K 2.5). */
 const DEADLINE_MARGIN_MS = 2_000
 
@@ -434,7 +436,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
      * envelope or its restart grace, its owner present for owned kinds, and its causal hold released. `only` narrows
      * the batch to named rows (the inline attempt); otherwise rows whose next attempt is due.
      */
-    const claim = Effect.fnUntraced(function* (service: string, context: string, only?: readonly string[]) {
+    const claimOrBusy = Effect.fnUntraced(function* (service: string, context: string, only?: readonly string[]) {
       const validity = peer.validity
       if (validity === undefined || peer.deliver === undefined || !linked()) return [] as Claimed[]
       const told: Notified[] = []
@@ -515,10 +517,20 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
         peer,
       )
       yield* admit(told)
-      if (!Array.isArray(result)) return [] as Claimed[]
+      if (!Array.isArray(result)) {
+        // K 2.8.8, a reasoned exception to signalling through the cell: a busy read commits nothing, so there is no
+        // cell to mark. The named rows were committed earlier (`enqueue`, `cancelItem`), so this bump cannot run ahead
+        // of them, like the bumps after a cancel's commit and owner disposal; the worker claims them in its pass.
+        // Callers with `only` run outside any transaction (`sendNow`: the tool's calls and `withdraw` after its commit);
+        // inside an outer `atomically` this bump would come before that commit, the stall it exists to prevent.
+        if (only !== undefined) peer.latch.bump()
+        return BUSY
+      }
       if (result.length > 0) yield* InterlinkPeerScope.cut(peer, "k.claim.after-commit")
       return result
     })
+    const claim = (service: string, context: string, only?: readonly string[]) =>
+      Effect.map(claimOrBusy(service, context, only), (claimed) => (claimed === BUSY ? ([] as Claimed[]) : claimed))
 
     // ---- The observation (K 2.5's transition table) -------------------------------------------------------------
 
@@ -650,9 +662,14 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
           if (answered) update = { ...update, cancel: { ...(row.cancel ?? {}), state: "answered" } }
           yield* setOut(row.id, update)
           const after = (yield* outRow(id))!
-          // K 2.8.8: an open relationship is the minute check's work (K 3.8; the worker's `openScopes` test), and the
-          // tool's inline attempt runs outside the worker, so this commit wakes it.
-          if (isView(after) && after.task_state === "open" && OPEN.has(after.delivery)) yield* InterlinkPeerScope.mark
+          // K 2.8.8: the tool's inline attempt runs outside the worker, so this commit wakes it when it leaves the
+          // worker work: the item claimable again at its next attempt, or an accepted open view, a relationship for
+          // the minute check (K 3.8; with an uncertain one, the worker's `openScopes` test).
+          if (
+            CLAIMABLE.has(after.delivery) ||
+            (isView(after) && after.task_state === "open" && after.delivery === "accepted")
+          )
+            yield* InterlinkPeerScope.mark
           const cancel = cancelling
             ? yield* cancelItem(after, "cancel", (row.cancel?.["reason"] as string | null) ?? "", at)
             : undefined
@@ -672,10 +689,11 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
      * primary-key re-read aborts an item a withdrawal or a final state reached meanwhile (`notSent`); then N's
      * `deliver` within its deadline plus K's margin, else `unknown`; then each item's observation.
      */
-    const attempt = Effect.fnUntraced(function* (service: string, context: string, only?: readonly string[]) {
+    const attemptOrBusy = Effect.fnUntraced(function* (service: string, context: string, only?: readonly string[]) {
       // No transport seam (a home N has not wired): nothing is claimed, so nothing is left in flight.
       if (peer.deliver === undefined) return [] as Observed[]
-      const claimed = yield* claim(service, context, only)
+      const claimed = yield* claimOrBusy(service, context, only)
+      if (claimed === BUSY) return BUSY
       const observed: Observed[] = []
       for (const row of claimed) {
         const fresh = yield* outRow(row.id)
@@ -699,6 +717,12 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       }
       return observed
     })
+    const attempt = (service: string, context: string, only?: readonly string[]) =>
+      Effect.map(attemptOrBusy(service, context, only), (observed) =>
+        observed === BUSY ? ([] as Observed[]) : observed,
+      )
+    /** The worker's attempt for a due group: `"busy"` when its claim's read of N was busy, so nothing was claimed. */
+    const attemptDue = (service: string, context: string) => attemptOrBusy(service, context)
 
     /** The inline first attempt of a row just written (K 3.1 step 8), and its observation. */
     const sendNow = Effect.fnUntraced(function* (row: OutRow) {
@@ -974,6 +998,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       claim,
       observe,
       attempt,
+      attemptDue,
       sendNow,
       expire,
       recover,

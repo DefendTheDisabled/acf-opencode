@@ -56,6 +56,8 @@ export const make = (
     const notices: Tries = new Map()
     const owners: Tries = new Map()
     const rereads: Tries = new Map()
+    /** Due groups whose claim read N busy, by scope key: retried on the reread schedule (K 2.8.8). */
+    const busyClaims: Tries = new Map()
     let fiber: Fiber.Fiber<void> | undefined
     /** When the open-relationship check is next due; undefined while no relationship is open (slice 6). */
     let check: number | undefined
@@ -344,8 +346,21 @@ export const make = (
 
       if (peer.readiness === "linked") {
         const claims = yield* claimable(at)
-        for (const group of claims.groups)
-          if ((yield* dispatch.attempt(group.service, group.context)).length > 0) found = true
+        // A due group whose claim read N busy (K 2.8.8) is retried on the reread schedule, like every busy read here:
+        // nothing was attempted, so the item's own delivery steps do not apply and its next attempt stays due. A
+        // claim that is not busy forgets the group, and so does a group no longer due.
+        const due = new Map(
+          claims.groups.map((group) => [InterlinkPeerScope.scopeKey(group.service, group.context), group]),
+        )
+        for (const key of busyClaims.keys()) if (!due.has(key)) busyClaims.delete(key)
+        if (
+          yield* retried([...due.keys()], busyClaims, rereadSteps, at, deadlines, (key) =>
+            Effect.map(dispatch.attemptDue(due.get(key)!.service, due.get(key)!.context), (observed) =>
+              observed === "busy" ? "retry" : observed.length > 0 ? "done" : "dropped",
+            ),
+          )
+        )
+          found = true
         if (claims.next !== undefined) deadlines.push(claims.next)
         for (const scope of yield* reconcile.due) {
           const page = yield* reconcile.page(scope.service, scope.context)
