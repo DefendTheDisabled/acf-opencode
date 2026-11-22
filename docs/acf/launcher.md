@@ -117,6 +117,26 @@ then.
 | 3 | Held: ACF is stopped, or what runs could not be confirmed. The message says which, and what to do. |
 | 130 | Interrupted before anything changed. |
 
+## What a switch costs running sessions
+
+A provider that caches prompts can reuse a session's cache only for the part of its next request before the first
+change. Tool definitions and system prompt text come first, so a switch that changes them makes each session that
+resumes rebuild nearly all of its cache, once, at its next request. On Claude models that keep earlier thinking, a
+change before a kept thinking block also
+[makes that block unusable](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks).
+Where you can, put nonurgent changes like these into one switch, at a time when fewer sessions are likely to resume
+with warm caches: a session whose cache has expired (at most an hour on Anthropic) rebuilds it anyway.
+
+A switch that leaves the requests as they were (tools, system prompt text, and how earlier messages are sent) costs
+much less. In one Claude Opus restart with unchanged tools and system text, five recently active sessions read back
+everything they had cached; two older ones rebuilt most of their history, as expiry predicts. No other provider was in
+that comparison. An MCP server that is not ready when a session's first request is built can leave its tools out of
+that request ([MCP boot wait](../../README.md#mcp-boot-wait)).
+
+A live edit to an agent's own prompt can have the same cost as a switch that changes system prompt text. Edits to
+`AGENTS.md` files and to skill descriptions do not: they reach existing sessions as a note appended to the
+conversation, not as new leading instructions.
+
 ## The database
 
 OpenCode keeps one database file. A newer build can change its tables (a migration), and an older build should not
