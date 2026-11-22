@@ -29,7 +29,7 @@ import {
   valid,
   validityDouble,
 } from "./harness"
-import { plans, type Step } from "./h/plans"
+import { H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Step } from "./h/plans"
 import { offline, type KRows } from "./h/read"
 import { closeReservedStart } from "./h/seeds"
 import { downgradeAllowed, meets, verdicts, type CaseName, type Observation } from "./h/verdicts"
@@ -712,17 +712,51 @@ routes.live(
       yield* receipt(made.base, { id: T, kind: "task", decision: "accepted", sessionID: holder })
       yield* endNow(made)
       const atB = yield* rowsNow(made)
+      // A's real close time; the run's one final scan lands just inside the check period after it, as observed.
+      const closed = atA.outbox.find((row) => row.id === T)!.time_closed!
+      const bound = closed + H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS
       const base = {
         rows: { a: atA, b: atB },
         metadata: { t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" } },
-        facts: { "b.service": PEER, "after.wakes": 0 },
+        facts: {
+          "b.service": PEER,
+          "after.wakes": 1,
+          "after.wakes.last": closed + H2D_CHECK_MS - 40,
+          "after.reads": 0,
+        },
       }
       const off = observe({
         ...base,
         status: { "off.own": words.links({ type: "links-off", since: NOW, cause: "x" }) },
       })
       expectPass("K-FI-H2d off", off)
-      expectFail("K-FI-H2d off", withFacts(off, { "after.wakes": 3 }), "no worker wake-up")
+      expectPass("K-FI-H2d off", withFacts(off, { "after.wakes": 0, "after.wakes.last": null }))
+      // A worker that never stops: a second scan inside the window, or its one counted scan after the bound.
+      expectFail(
+        "K-FI-H2d off",
+        withFacts(off, { "after.wakes": 2, "after.wakes.last": closed + 2 * H2D_CHECK_MS }),
+        "at most one worker scan",
+      )
+      expectFail("K-FI-H2d off", withFacts(off, { "after.wakes.last": bound + 1 }), "no scan after that bound")
+      expectFail(
+        "K-FI-H2d off",
+        withFacts(off, { "after.reads": 1, "after.reads.last": bound + 1 }),
+        "no validity read after that bound",
+      )
+      expectFail("K-FI-H2d off", withFacts(off, { "after.wakes.last": undefined as never }), 'fact "after.wakes.last"')
+      // Each window is long enough to show a re-armed worker's second scan (by the close plus two periods) after the
+      // bound, and A's check runs at the period the bound assumes.
+      for (const name of ["K-FI-H2d off", "K-FI-H2d linked", "K-FI-H2d control", "K-FI-H2d held"] as const) {
+        const steps = plans[name].steps
+        const mark = steps.findIndex((step) => step.step === "mark")
+        const window = steps[mark + 1]
+        expect(window?.step === "elapse" && window.ms >= 2 * H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS).toBe(true)
+        const boots = [
+          plans[name].setup.a?.boot,
+          ...steps.flatMap((step) => (step.step === "start" && step.home === "a" ? [step.boot] : [])),
+        ]
+        expect(boots.at(-1)?.settings?.peer?.openCheckMs).toBe(H2D_CHECK_MS)
+      }
       expectFail("K-FI-H2d off", withRows(off, { a: open }), "T closed")
       const linked = observe({ ...base, status: { "linked.own": words.links(undefined) } })
       expectPass("K-FI-H2d linked", linked)
@@ -736,15 +770,25 @@ routes.live(
       // The confusable side and the idle-valid control: valid, T returned, then quiet.
       yield* reset(made)
       yield* scope(made.base)
-      yield* outItem(made, { id: T, kind: "task", task_state: "returned", return_id: U })
+      yield* outItem(made, { id: T, kind: "task", task_state: "returned", return_id: U, time_closed: NOW })
       const returned = yield* rowsNow(made)
       const kept = observe({
         ...base,
         rows: { a: returned },
-        facts: { "b.service": PEER, "idle.wakes": 0, "idle.reads": 0 },
+        facts: { "b.service": PEER, "idle.wakes": 1, "idle.wakes.last": NOW + H2D_CHECK_MS - 40, "idle.reads": 0 },
       })
       expectPass("K-FI-H2d control", kept)
-      expectFail("K-FI-H2d control", withFacts(kept, { "idle.reads": 1 }), "no validity read")
+      expectFail(
+        "K-FI-H2d control",
+        withFacts(kept, { "idle.wakes": 2, "idle.wakes.last": NOW + 2 * H2D_CHECK_MS }),
+        "at most one worker scan",
+      )
+      // A read inside the bound still fails the idle-valid control: no read at all in its window.
+      expectFail(
+        "K-FI-H2d control",
+        withFacts(kept, { "idle.reads": 1, "idle.reads.last": NOW + 100 }),
+        "no validity read in that window",
+      )
       expectFail("K-FI-H2d control", withRows(kept, { a: atA }), "still valid")
       expectFail("K-FI-H2d off", withRows(off, { a: returned }), "T closed")
     }),
