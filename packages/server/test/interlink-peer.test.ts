@@ -155,6 +155,14 @@ describe("before the lease: the vault's parent folders and the folders the refer
       await symlink(path.join(f.root, "absent.db"), dangling)
       await refused(dangling)
     }
+    // A spelling the Bun driver trims before opening names another leaf: refused, whatever the spelled leaf is. On
+    // Linux the checked leaf is a regular in-home file while the trimmed one is an alias to the outside file.
+    const spaced = `${path.join(f.pathsA.data, "spaced.db")} `
+    if (!windows) {
+      await writeFile(spaced, "fixture")
+      await symlink(foreign, spaced.trimEnd())
+    }
+    await refused(spaced)
     // Opposites: one regular file under one name, and a positively absent name, both in the data folder.
     const regular = path.join(f.pathsA.data, "regular.db")
     await writeFile(regular, "fixture")

@@ -64,9 +64,16 @@ const carrier = [process.execPath, "--no-env-file", path.join(import.meta.dir, "
 function child(env: Record<string, string | undefined>, argv = command) {
   const started = performance.now()
   const process = Bun.spawn(argv, { env, stdout: "ignore", stderr: "pipe" })
-  const stderr = new Response(process.stderr).text()
+  let seen = ""
+  const stderr = (async () => {
+    const decoder = new TextDecoder()
+    for await (const chunk of process.stderr) seen += decoder.decode(chunk, { stream: true })
+    return seen + decoder.decode()
+  })()
   return {
     process,
+    /** The stderr read so far, while the child runs. */
+    seen: () => seen,
     exited: (ms: number) =>
       Promise.race([process.exited.then(() => performance.now() - started), Bun.sleep(ms).then(() => undefined)]),
     stderr,
@@ -190,6 +197,11 @@ test.if(!windows)(
     const driven = child(h.env, carrier)
     try {
       await waitForRegistration(h.registration)
+      // The bootstrap's cut follows registration: wait for its own report before stopping the child.
+      for (let attempt = 0; !driven.seen().includes("FIXTURE-N-CUT n.bootstrap.before-registry\n"); attempt++) {
+        if (attempt === 600) throw new Error("Timed out waiting for the bootstrap's cut")
+        await Bun.sleep(50)
+      }
       await stop(h.registration)
       expect(await driven.exited(30_000)).toBeDefined()
       const stderr = await driven.stderr

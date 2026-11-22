@@ -857,9 +857,11 @@ export class Vault {
    * Whether the start's database path lies in this home (CP-ocp-114 2.2 step 2's path sanity): the leaf positively
    * absent, or one regular file under one name, never an alias or a linked object; and its parent folder inside the
    * home's, both qualified by the folded-path round trip. Anything unreadable is refused. No DB-file identity binding.
+   * The Bun driver trims the filename it is given, so a spelling that trimming would change is refused: it could name
+   * another leaf than the one checked here.
    */
   holds(homeRoot: string, file: string): boolean {
-    if (!isAbsolute(file)) return false
+    if (!isAbsolute(file) || file !== file.trim()) return false
     try {
       const leaf = lstatSync(file)
       if (!leaf.isFile() || leaf.nlink !== 1) return false
