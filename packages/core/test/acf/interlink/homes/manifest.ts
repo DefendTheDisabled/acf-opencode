@@ -135,7 +135,7 @@ export async function entry(pathname: string) {
 }
 
 // Do not walk or dereference an alias to discover whether its target is safe.
-export async function canonical(value: string, kind: "folder" | "file") {
+export async function canonical(value: string, kind: "folder" | "file" | "executable") {
   const name = absolute(value)
   const root = path.parse(name).root
   let here = root
@@ -144,8 +144,9 @@ export async function canonical(value: string, kind: "folder" | "file") {
     if ((await lstat(here)).isSymbolicLink()) throw new Error("Linked path is not a fixture binding")
   }
   const info = await lstat(name)
-  if (kind === "folder" ? !info.isDirectory() : !info.isFile() || info.nlink !== 1)
-    throw new Error(`Expected an unlinked ${kind}`)
+  // Operators can pin deduplicated read-only tools; that does not permit aliases for a fixture file.
+  if (kind === "folder" ? !info.isDirectory() : !info.isFile() || (kind === "file" && info.nlink !== 1))
+    throw new Error(`Expected a canonical ${kind}${kind === "file" ? " with one link" : ""}`)
   const result = await realpath(name)
   if (!equal(result, name)) throw new Error("Noncanonical fixture binding")
   return result
@@ -184,8 +185,8 @@ export async function allocate(input: Input) {
   if (owner.purpose !== "CP-115 two-homes harness" || owner.credentials !== true)
     throw new Error("Parent is not marked for credential-bearing CP-115 fixtures")
   const build = await canonical(input.build, "folder")
-  const bun = await canonical(input.bun, "file")
-  const git = await canonical(input.git, "file")
+  const bun = await canonical(input.bun, "executable")
+  const git = await canonical(input.git, "executable")
   if (!apart(parent, build) || !apart(parent, bun) || !apart(parent, git))
     throw new Error("Prepared executables/source and writable root must be separate")
   if (!equal(bun, process.execPath)) throw new Error("Invoke the controller using the declared native Bun")

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { generateKeyPairSync } from "node:crypto"
-import { mkdtemp, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises"
+import { link, mkdtemp, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { type Birth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
@@ -173,6 +173,23 @@ describe("explicit bindings", () => {
     expect(await Bun.file(path.join(import.meta.dir, "manifest.ts")).text()).toMatch(fixtureOnly)
     for (const file of ["cli/src/index.ts", "cli/src/server-process.ts", "server/src/process.ts"])
       expect(await Bun.file(path.join(packages, file)).text()).not.toMatch(fixtureOnly)
+  })
+
+  test("canonical resolution separates deduplicated tools from linked fixture files", async () => {
+    const dir = await mkdtemp(path.join(await canonical(os.tmpdir(), "folder"), "Fixture-"))
+    try {
+      const original = path.join(dir, "FixtureExecutable")
+      const second = path.join(dir, "FixtureSecondLink")
+      await writeFile(original, "Fixture tool bytes", { flag: "wx" })
+      await link(original, second)
+      expect(await canonical(second, "executable")).toBe(second)
+      await expect(canonical(second, "file")).rejects.toThrow("one link")
+      const alias = path.join(dir, "FixtureAlias")
+      await symlink(dir, alias, "junction")
+      await expect(canonical(path.join(alias, path.basename(second)), "executable")).rejects.toThrow("Linked path")
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   test("canonical resolution refuses a junction/symlink and an unfamiliar marker cannot be overwritten", async () => {
