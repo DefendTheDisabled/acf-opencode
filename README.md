@@ -63,7 +63,7 @@ Each feature has one of five statuses:
 | [Stored notices](#stored-notices) | Supported notices are stored as messages in the conversation, removing one cause of invalidated thinking blocks on Claude models and of prompt-cache misses on GPT models | On by default |
 | [MCP boot wait](#mcp-boot-wait) | An existing conversation can wait for slow MCP servers to connect, so missing tools at startup don't needlessly invalidate its cached prompt or preserved thinking | On by default for sessions with recorded model usage |
 | [Context-management API](#context-management-api) | OpenCode saves and applies a context plugin's decisions for the sessions it manages | For plugins |
-| [Update and rollback launcher](#update-and-rollback-launcher) | Prepare a release or your own build while you keep working, switch to it with one command, and go back with one | Separate tool |
+| [Update and rollback launcher](#update-and-rollback-launcher) | Prepare a release or your own build while you keep working, switch to it with one command and, unless it migrated the database, go back with one | Separate tool |
 
 ### Delegation and coordination
 
@@ -96,14 +96,15 @@ prompt and per-model permission rules.
 
 _On in ACF's configuration (`interlink.enabled`)._ ACF runs lead agents in several sessions at once, often in different
 projects, each with its own context and state. Interlink makes the top-level sessions on one OpenCode service peers when
-it is on for both. A lead agent tasks or messages another session's lead with one call to the Interlink tool
-(`interlink`). A task expects an answer, which comes back through the Interlink tool as a tracked reply; a message
-informs and needs none. OpenCode stamps each delivery with its sender and time, keeps the list of tasks still owed, and
-reconciles it after Stop, undo or a restart. The `session_status` tool shows an agent the sessions it may contact and
-its open tasks; per-turn and per-pair limits keep an exchange from running away, and permission rules decide which
-agents may reach which. A subagent that can delegate can message its own parent with the `interlink_parent` tool. While
-Interlink is on, input from your terminal, a script or another client carries a label naming the origin it states, so
-agents can tell it from each other's messages; the label marks origin, it does not authenticate it.
+it is on for both; a `--standalone` run is outside the service. A lead agent tasks or messages another session's lead
+with one call to the Interlink tool (`interlink`). A task expects an answer, which comes back through the Interlink tool
+as a tracked reply; a message informs and needs none. OpenCode stamps each delivery with its sender and time, keeps the
+list of tasks still owed, and reconciles it after Stop, undo or a restart. The `session_status` tool shows an agent the
+sessions it may contact and its open tasks; per-turn and per-pair limits keep an exchange from running away, and
+permission rules decide which agents may reach which. A subagent that can delegate can message its own parent with the
+`interlink_parent` tool. While Interlink is on, input from your terminal, a script or another client carries a label
+naming the origin it states, so agents can tell it from each other's messages; the label marks origin, it does not
+authenticate it (`interlink.marker: false` turns it off).
 
 This is what lets ACF work as a team of leads rather than one hierarchy under one session: leads in different projects
 hand each other work and get answers back while their own work goes on. This release's preparation was coordinated that
@@ -111,11 +112,11 @@ way, across ACF's component projects. Stock OpenCode's delegation reaches only a
 Interlink, ACF's leads used an external messaging script that could not see a session stop, its work undone or OpenCode
 restart.
 
-_User Tasks: off unless you turn it on (`interlink.user_tasks`). It is new and has not yet been through ACF's daily
-use._ An agent can send you a User Task when it needs a decision that is yours or input it cannot continue without: it
-explains in its own message, then sends a short subject pointing at that message. Every open User Task on the service is
-listed in each window; choosing one opens its session at that message, and while User Tasks stay on in that session's
-project, your next reply there from the terminal closes the task you chose.
+_User Tasks: off unless you turn it on (`interlink.user_tasks`); it also needs Interlink on. It is new and has not yet
+been through ACF's daily use._ An agent can send you a User Task when it needs a decision that is yours or input it
+cannot continue without: it explains in its own message, then sends a short subject pointing at that message. The full
+TUI's *User Tasks* palette entry lists open tasks across the service. Choosing one opens its session at that message;
+while User Tasks are on in that session's project, your next reply there in the full TUI closes that task.
 
 _In development: Interlink networking._ Its design is approved, and its first phase is being built: it links separate
 OpenCode homes, each running its own service, on one computer, over loopback with mutual TLS. It is not part of this
@@ -153,8 +154,8 @@ agent waiting on that subagent is left without its result. Persistent retries us
 delays from 2 seconds to about 4 minutes and up to eight retries in an outage streak: about eight and a half minutes of
 scheduled waits if all eight are used. A separate time limit (3 hours by default, 15 minutes in ACF's template) starts
 at the first retryable outage failure and is checked at later failures rather than enforced as a deadline.
-ACF-CHANGES.md gives the full rules, including a [known limit](ACF-CHANGES.md#known-limits) on usage-limit waits that a
-provider plugin vouches for.
+ACF-CHANGES.md gives the full rules. Its [Known limits](ACF-CHANGES.md#known-limits) describe the separate path for
+marked usage-limit waits: OpenCode does not check who set the mark, and repeated marked waits have no total cutoff.
 
 #### A busy service is waited for
 
@@ -188,8 +189,9 @@ deletes it recursively, which can erase a directory and any Git repositories ins
 unnoticed: on ACF's OpenCode 1.x build in January 2026, a file named `nul`, a reserved device name on Windows, made the
 snapshot step fail without a warning, and restoring from the stale snapshots put files back to versions about two weeks
 old. In this fork undo and redo check every selected path first and refuse the whole request if any path is unsafe, such
-as a directory, a symbolic link or junction, or a path inside another repository; they remove only individual files. A
-failed snapshot is reported in the conversation, and undo refuses to restore files across that gap.
+as a directory, a symbolic link or junction, or a path inside another repository; they remove only individual files
+absent from the snapshot. A failed snapshot is reported in the conversation, and undo refuses to restore files across
+that gap.
 
 ### Model requests and context
 
@@ -239,15 +241,15 @@ session.
 
 #### Update and rollback launcher
 
-_A separate tool in `acf/launcher`; it changes nothing in OpenCode._ When you run ACF from a clone, moving to a new
-build means checking it out and installing its packages in the folder you run from, while OpenCode's background service
-keeps running the code it started with; going back means doing it again. The launcher keeps two builds, called slots, as
-Git worktrees of your clone. `acf-update prepare <release>` checks a release, or any branch or commit of your own, out
-into the slot not in use, installs its packages and test-starts it in a throwaway folder while you keep working.
-`acf-update apply` holds new ACF windows, waits for open ones to close, asks before stopping sessions that are still
-running, switches to the prepared build and lets the held windows open once its service answers. `acf-rollback` returns
-to the build you updated from. The `acf` command it installs runs the current build with the launcher's own folders.
-ACF's own daily build is updated the same way, by the launcher this one generalizes.
+_A separate tool in `acf/launcher`; it leaves OpenCode's defaults unchanged._ When you run ACF from a clone, moving to a
+new build means checking it out and installing its packages in the folder you run from, while OpenCode's background
+service keeps running the code it started with; going back means doing it again. The launcher keeps two builds, called
+slots, as Git worktrees of your clone. `acf-update prepare <release>` checks a release, or any branch or commit of your
+own, out into the slot not in use, installs its packages and test-starts it in a throwaway folder while you keep
+working. `acf-update apply` holds new ACF windows, waits for open ones to close, asks before stopping sessions that are
+still running, switches to the prepared build and lets the held windows open once its service answers. `acf-rollback`
+returns to the build you updated from. The `acf` command it installs runs the current build with the launcher's own
+folders. ACF's own daily build is updated the same way, by the launcher this one generalizes.
 
 If the new build does not start, the launcher returns to the one you had, or, if it cannot do that safely, leaves ACF
 stopped and tells you why. Before stopping anything, it refuses a build that would change the tables in OpenCode's
@@ -271,11 +273,12 @@ sessions](docs/acf/launcher.md#what-a-switch-costs-running-sessions).
 
 ### Also changed
 
-These are some of the smaller changes; ACF-CHANGES.md describes them, and every other change, in full.
+These are some of the smaller changes; [ACF-CHANGES.md](ACF-CHANGES.md) covers these and the fork's other material
+changes.
 
 - **Permission prompts that show the request** (on by default): the fallback permission prompt shows the details a
-  plugin or MCP request supplies, where upstream shows only the tool's name; the full TUI adds _Allow until restart_,
-  confirms _Always allow_ and lists saved approvals.
+  plugin or MCP request supplies, where upstream shows only the tool's name. The full TUI offers _Allow until restart_
+  for saveable scopes, asks you to confirm _Always allow_ and lists saved approvals.
 - **Content-filter recovery** (off unless you turn it on): after a `content-filter` finish, OpenCode can retry, and
   after repeated blocks switch to a fallback model you pair with the model; a response recorded as a content-filter
   refusal is left out of later requests even with recovery off.
@@ -283,17 +286,19 @@ These are some of the smaller changes; ACF-CHANGES.md describes them, and every 
   its last eligible request to keep its prompt cache alive; each hold is a real request, billed or counted against usage
   limits, and the net effect on cost is not yet quantitatively measured
   ([settings](docs/acf/configuration.md#delegation-cache-keep-alive)).
-- **Click a path to show it** (full TUI): a plain click on a full file path in a reply shows that file selected in your
-  file manager; it never opens or runs the file.
-- **Faster Sessions window:** it reads only the child lists a family still lacks; on ACF's benchmark a 697-session
-  family opens in about 0.2 seconds instead of 5.
+- **Click a path to show it** (on by default in the full TUI): click a supported absolute file path in a reply to select
+  it in your file manager. On Linux, if selection is unavailable, it opens the parent folder. It never opens or runs the
+  file.
+- **Faster first open of the Sessions window:** it reads only the child lists a family still lacks; on ACF's benchmark
+  the first open of a 697-session family took about 0.2 seconds instead of 5.
 - **Sidebar per window:** the sidebar toggle (`<leader>b`) changes only its window; Settings → Sidebar sets the default
   for every window.
-- **Locked database:** when another process holds the database's write lock, Core waits up to 30 seconds without
-  freezing the service, where upstream freezes every session for up to 5 seconds and then fails the write.
-- **Bundled Interlink skill:** `acf/skills` ships the `/sub-instance-interlink` skill and its command-line client, with
-  which agents reach a session by its ID, on their own service or another one, and set up isolated test homes; it works
-  without native Interlink ([registering it](docs/acf/configuration.md#skills-bundled-with-the-fork)).
+- **Locked database:** for its database in WAL mode, Core waits out another process's write lock in short attempts for
+  up to 30 seconds rather than blocking the service for the whole wait. Upstream can block every session for up to 5
+  seconds, then fails the write if the lock is still held.
+- **Bundled Interlink skill:** `acf/skills` ships the `/sub-instance-interlink` skill with its own command-line client,
+  separate from native Interlink, with which agents reach a session by its ID, on their own service or another one, and
+  set up isolated test homes ([registering it](docs/acf/configuration.md#skills-bundled-with-the-fork)).
 - **For plugin authors:** the _Plugin API_ section of ACF-CHANGES.md lists what ACF adds; TUI plugins should read
   `ctx.client` when they call it, because it follows a managed reconnect.
 
