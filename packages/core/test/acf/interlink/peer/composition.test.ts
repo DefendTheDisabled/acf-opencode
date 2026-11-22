@@ -145,6 +145,83 @@ routes.live(
     }),
 )
 
+routes.live(
+  "K-T-SEAMS' commit cut (K-FI-H2a, NH7, BARRIER; slice 8): `k.tx.before-commit` holds the transaction open with N's real guard after the body; released it commits, failed or interrupted there it rolls back, and the guard is released each time",
+  () =>
+    Effect.gen(function* () {
+      const { f, fixed } = yield* composed
+      let at: (() => Effect.Effect<void>) | undefined
+      const wrote: string[] = []
+      const made = yield* parts("classified", {
+        fact: fixed.fact,
+        validity: fixed.validity,
+        cut: (name) => (name === "k.tx.before-commit" && at !== undefined ? at() : Effect.void),
+      })
+      const db = made.base.db
+      const write = (service: string) =>
+        db
+          .insert(Scopes)
+          .values({
+            peer_service: service,
+            context: f.context,
+            admission: "adm_fixture",
+            own_admission: "adm_fixture_own",
+            epoch: 1,
+            state: "valid",
+            since: 1,
+          })
+          .run()
+          .pipe(Effect.orDie)
+      const stored = (service: string) =>
+        db
+          .select()
+          .from(Scopes)
+          .where(eq(Scopes.peer_service, service))
+          .all()
+          .pipe(
+            Effect.orDie,
+            Effect.map((rows) => rows.length),
+          )
+      const tx = (service: string) =>
+        InterlinkPeerScope.peerTx(
+          made.base.atomically,
+          fixed.validity(f.b.serviceID, f.context),
+          () => write(service).pipe(Effect.andThen(Effect.sync(() => void wrote.push(service)))),
+          made.base.peer,
+        )
+      const hold = () => {
+        const reached = Deferred.makeUnsafe<void>()
+        const held = Deferred.makeUnsafe<void>()
+        at = () => Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(held)))
+        return { reached, held }
+      }
+      // Held after the body: the transaction is open and N's guard held, so N's own writer cannot publish.
+      const first = hold()
+      const fiber = yield* tx("srv_fixture_barrier").pipe(Effect.forkChild)
+      yield* Deferred.await(first.reached)
+      expect([free(f), retirable(f)]).toEqual([false, false])
+      // The body has run: the cut is after it.
+      expect(wrote).toEqual(["srv_fixture_barrier"])
+      yield* Deferred.succeed(first.held, undefined)
+      yield* Fiber.join(fiber)
+      expect(free(f)).toBe(true)
+      expect(yield* stored("srv_fixture_barrier")).toBe(1)
+      // A failing cut there: the body's write rolls back, and the guard is released.
+      at = () => Effect.die(new Error("the cut failed (fixture)"))
+      expect((yield* tx("srv_fixture_cut_failed").pipe(Effect.exit))._tag).toBe("Failure")
+      expect(free(f)).toBe(true)
+      expect(yield* stored("srv_fixture_cut_failed")).toBe(0)
+      // An interruption there: the same.
+      const second = hold()
+      const interrupted = yield* tx("srv_fixture_cut_interrupted").pipe(Effect.forkChild)
+      yield* Deferred.await(second.reached)
+      expect(free(f)).toBe(false)
+      yield* Fiber.interrupt(interrupted)
+      expect(free(f)).toBe(true)
+      expect(yield* stored("srv_fixture_cut_interrupted")).toBe(0)
+      at = undefined
+    }),
+)
 // ---- The real service: K built from N-07's fixed input, the carrier's `kernel` part, the real tool ------------------
 const serviceRoot = await mkdtemp(path.join(os.tmpdir(), "k-compose-service-"))
 const real = await storeFixture(serviceRoot, {}, { validity: actualValidity(), clock: () => Date.now() })

@@ -158,6 +158,8 @@ export const make = (
         }),
       )
       yield* reconcile.resume()
+      // K's handlers and the rounds due at resume are in place; N's dispatch gate has not been asked (K-FI-NH8).
+      yield* InterlinkPeerScope.cut(peer, "k.resume.before-gate")
       const opened = yield* n.openDispatch(publish)
       yield* InterlinkPeerScope.cut(peer, "k.open.before-cut")
       // Read afresh: N's opening ran K's `publish`, and an event may have taken the links down since.

@@ -371,10 +371,11 @@ export class Nested extends Error {}
  * Taking the guard and registering its release are one uninterruptible step, and only the body runs interruptible:
  * an interruption between the two would strand a real N guard (C20). The release is registered as soon as a read
  * is not busy, before anything else runs, so nothing that fails after the take can strand it either. The mask waits
- * for nothing, because `validity` never waits inside `peerTx` (a busy read is `Busy`). `peer` carries two test
+ * for nothing, because `validity` never waits inside `peerTx` (a busy read is `Busy`). `peer` carries three test
  * cuts, inert in production: `k.tx.after-take`, in the mask's own gap, where an external interruption is deferred to
- * the body's start and every cause of the cut itself is dropped; and `k.tx.after-snapshot`, after the registration,
- * where a failing cut exits with the release already owed.
+ * the body's start and every cause of the cut itself is dropped; `k.tx.after-snapshot`, after the registration,
+ * where a failing cut exits with the release already owed; and `k.tx.before-commit`, after the body, where the
+ * transaction is still open and the guard held.
  */
 export const peerTx = <A>(
   atomically: <X>(effect: Effect.Effect<X>) => Effect.Effect<X>,
@@ -402,7 +403,11 @@ export const peerTx = <A>(
                 Effect.sync(() => taken.release()),
               )
               if (peer !== undefined) yield* cut(peer, "k.tx.after-snapshot")
-              return yield* restore(body(taken))
+              const value = yield* restore(body(taken))
+              // After the body, inside the open transaction with N's guard held, before `COMMIT` (K-FI-H2a, NH7,
+              // BARRIER): a failure or an interruption here rolls back, and the guard is released on exit.
+              if (peer !== undefined) yield* restore(cut(peer, "k.tx.before-commit"))
+              return value
             }),
           ).pipe(Effect.provideService(InPeerTx, true)),
         )

@@ -329,6 +329,39 @@ routes.live(
 )
 
 routes.live(
+  "K-T-SEAMS' resume cut (K-FI-NH8; slice 8): `k.resume.before-gate` comes after K's handlers and the resume rounds and before N's dispatch gate is asked; a failure there asks nothing",
+  () =>
+    Effect.gen(function* () {
+      const counting = () => {
+        const driven = gate("open")
+        const calls = { asked: 0 }
+        const openDispatch: typeof driven.surface.openDispatch = (publish) =>
+          Effect.suspend(() => {
+            calls.asked++
+            return driven.surface.openDispatch(publish)
+          })
+        return { ...driven, calls, surface: { ...driven.surface, openDispatch } }
+      }
+      const held = counting()
+      const seen: (readonly [number, number])[] = []
+      const made = yield* resumed(active, held, (name) =>
+        name === "k.resume.before-gate"
+          ? Effect.sync(() => void seen.push([held.log.registered, held.calls.asked]))
+          : Effect.void,
+      )
+      expect(seen).toEqual([[1, 0]])
+      expect([made.base.peer.readiness, held.calls.asked]).toEqual(["linked", 1])
+      // A failing cut there: N's gate is never asked, so nothing opens.
+      const failing = counting()
+      const exit = yield* resumed(active, failing, (name) =>
+        name === "k.resume.before-gate" ? Effect.die(new Error("the cut failed (fixture)")) : Effect.void,
+      ).pipe(Effect.exit)
+      expect(exit._tag).toBe("Failure")
+      expect([failing.log.registered, failing.calls.asked]).toEqual([1, 0])
+    }),
+)
+
+routes.live(
   "K-FI-NH11 (h), (h2) pair: a fatal event at the cut, or N's dispatch no longer open there, never publishes `linked`",
   () =>
     Effect.gen(function* () {
