@@ -105,3 +105,20 @@ test("a count read as zero live and one stopped, or one live and two stopped, is
     expect(differences(file, [count([])])[0]).toBe("live and stopped counted notices differ")
   })
 })
+
+test("a malformed stopped row is reported as that input's own difference, alongside the others", async () => {
+  await withDatabase((file) => {
+    const results = differences(file, [live, notice])
+    expect(results[0]).toBeUndefined()
+    expect(results[1]).toStartWith("malformed stopped row:")
+  }, (db) => {
+    db.run("UPDATE session_message SET data = '{not json' WHERE id = 'msg_notice'")
+  })
+  await withDatabase((file) => {
+    const results = differences(file, [live, notice])
+    expect(results[0]).toStartWith("malformed stopped row:")
+    expect(results[1]).toBeUndefined()
+  }, (db) => {
+    db.query("INSERT INTO session_part VALUES ('prt_1', 'ses_x', 'msg_inline', 'tool', 'FixtureCall1', '{not json')").run()
+  })
+})

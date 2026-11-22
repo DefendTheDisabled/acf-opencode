@@ -554,8 +554,17 @@ export function stoppedAttestation(file: string, entries: readonly Attested[]) {
          AND NOT EXISTS (SELECT 1 FROM session_part s WHERE s.message_id = m.id)`)
     const row = database.query<NoticeRow, [string, string]>(noticeRowSQL)
     const candidates = database.query<CandidateRow, [string, string | null, string | null, string, string | null, string | null]>(noticeCandidatesSQL)
+    type Read = { entry: Attested; stopped: StoppedValue | undefined; difference: string | undefined }
+    // A malformed stopped row is a difference for its own input, reported with the rest, never an escape from the report.
+    const guarded = (entry: Attested, read: () => Read): Read => {
+      try {
+        return read()
+      } catch (error) {
+        return { entry, stopped: undefined, difference: `malformed stopped row: ${error instanceof Error ? error.message : String(error)}` }
+      }
+    }
     try {
-      return entries.map((entry): { entry: Attested; stopped: StoppedValue | undefined; difference: string | undefined } => {
+      return entries.map((entry) => guarded(entry, (): Read => {
         if (entry.kind === "tool") {
           const found = part.all(entry.session, entry.call, entry.session, entry.call)
           if (found.length !== 1) return { entry, stopped: undefined, difference: `${found.length} stopped parts for ${entry.call}` }
@@ -586,7 +595,7 @@ export function stoppedAttestation(file: string, entries: readonly Attested[]) {
         const stopped = { session: found[0]!.session, text, facts: noticeFacts(found[0]!.type, found[0]!.data), source: found[0]!.source }
         const same = stopped.session === entry.session && text === entry.text && canonicalJSON(stopped.facts) === canonicalJSON(entry.facts)
         return { entry, stopped, difference: same ? undefined : "live and stopped notice differ" }
-      })
+      }))
     } finally {
       part.finalize()
       row.finalize()
