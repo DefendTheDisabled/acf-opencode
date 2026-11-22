@@ -1,6 +1,6 @@
 export * as InterlinkPeerInputs from "./inputs.js"
 
-import { and, eq, inArray } from "drizzle-orm"
+import { and, eq, inArray, sql } from "drizzle-orm"
 import { Effect } from "effect"
 import type { Database } from "../../../database/database.js"
 import type { SessionInbox } from "../../../session/inbox.js"
@@ -149,6 +149,27 @@ export const admission = Effect.fnUntraced(function* (
     yield* InterlinkPeerScope.reread(peer, key)
   return verdict
 })
+
+const Rows = InterlinkPeerTables.PeerInterlinkTable
+
+/**
+ * A peer input its guard left waiting (K 2.8.0, 3.8): pending, never a start's first prompt. One predicate for what a
+ * scope's reread re-drives and for what keeps the open-relationship check armed, so the two cannot drift. It carries
+ * native's live predicate, which `admitted = 'pending'` implies, so SQLite can read it through the live partial index
+ * (`tables.ts:20-24`): the rows native's idle boot reads. The unary `+` keeps the sender term from steering the planner
+ * to the sender index instead, whose rows with no sender are every peer input this home ever held.
+ */
+export const waiting = and(
+  sql.raw(InterlinkSql.LIVE),
+  sql`+${Rows.sender_session} IS NULL`,
+  inArray(Rows.kind, ["task", "message"]),
+  eq(Rows.admitted, "pending"),
+  eq(Rows.created, false),
+)
+
+/** The scopes where a peer input waits: with an open relationship, what the check rereads (K 3.8). */
+export const waitingScopes = (db: DB) =>
+  db.selectDistinct({ service: Rows.peer_service, context: Rows.peer_context }).from(Rows).where(waiting)
 
 /** The guard's `withdraw` for a message in the gate: withdrawn, 'relationship ended', its copy cleared (K 2.8.5). */
 export const withdrawEnded = (db: DB, id: string) =>

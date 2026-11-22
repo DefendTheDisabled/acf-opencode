@@ -863,8 +863,9 @@ const s72: Plan = {
 
 /**
  * S72 fenced needs B, live, to read A's end. A waiting input's guard asks for one reread and the worker's reread then
- * clears its key (`peer/inputs.ts:148-149`, `worker.ts:194-209, 317-324`), and a message arms no open-relationship
- * check (`worker.ts:69-93`). So an open inbound task in the same scope (it waits too) arms B's check, every 5 s here.
+ * clears its key (`peer/inputs.ts:148-149`, `worker.ts:317-324`). An open inbound task in the same scope (it waits
+ * too) arms B's open-relationship check, every 5 s here. Since slice 8's waiting-input fix the waiting message arms it
+ * as well (`worker.ts`'s `openScopes`); T stays, so the verdict on T stands.
  */
 const S72_FENCED_B = {
   state: "linked",

@@ -7,6 +7,7 @@ import type { SessionID } from "../contract.js"
 import type { InterlinkBase } from "../base.js"
 import type { InterlinkRows } from "../rows.js"
 import type { InterlinkPeerDispatch } from "./dispatch.js"
+import { InterlinkPeerInputs } from "./inputs.js"
 import type { InterlinkPeerLife } from "./life.js"
 import type { InterlinkPeerOutbox } from "./outbox.js"
 import type { InterlinkPeerReceive } from "./receive.js"
@@ -63,8 +64,9 @@ export const make = (
     let check: number | undefined
 
     /**
-     * The scopes with an open relationship (K 3.8): an open task this home holds for a peer, or one it sent that the
-     * peer accepted or may have (an item still owed was never exposed, so no relationship holds it open).
+     * The scopes the check rereads (K 3.8): an open relationship (an open task this home holds for a peer, or one it
+     * sent that the peer accepted or may have; an item still owed was never exposed, so no relationship holds it open),
+     * or a peer input a guard left waiting there (slice 8), so a hold that resolves, or the peer's end, is read.
      */
     const openScopes = Effect.gen(function* () {
       const sent = yield* db
@@ -85,8 +87,11 @@ export const make = (
         .where(and(sql`${Rows.sender_session} IS NULL`, eq(Rows.kind, "task"), eq(Rows.state, "open")))
         .all()
         .pipe(Effect.orDie)
+      // ACF: CP-ocp-113 (slice 8, the co-owner's held message-only finding): run on every scan with no check armed,
+      // it reads native's live partial index (`InterlinkPeerInputs.waiting`), never the table's history.
+      const waiting = yield* InterlinkPeerInputs.waitingScopes(db).all().pipe(Effect.orDie)
       const keys = new Set<string>()
-      for (const row of [...sent, ...held])
+      for (const row of [...sent, ...held, ...waiting])
         if (row.service !== null && row.context !== null)
           keys.add(InterlinkPeerScope.scopeKey(row.service, row.context))
       return [...keys]
@@ -195,16 +200,7 @@ export const make = (
       const waiting = yield* db
         .select({ id: Rows.id, recipient: Rows.recipient_session })
         .from(Rows)
-        .where(
-          and(
-            eq(Rows.peer_service, service),
-            eq(Rows.peer_context, context),
-            sql`${Rows.sender_session} IS NULL`,
-            inArray(Rows.kind, ["task", "message"]),
-            eq(Rows.admitted, "pending"),
-            eq(Rows.created, false),
-          ),
-        )
+        .where(and(eq(Rows.peer_service, service), eq(Rows.peer_context, context), InterlinkPeerInputs.waiting))
         .all()
         .pipe(Effect.orDie)
       for (const row of waiting) yield* rowPart.admitUnder(row.recipient as SessionID, row.id)
@@ -284,8 +280,9 @@ export const make = (
         else if (event.type === "membership-changed") yield* life.apply(event.serviceID, event.context, event.value)
       }
       // The open-relationship check (K 3.8, the co-owner's five bounds): once a minute, only while an open relationship
-      // exists, each such scope reread outside any transaction through the same path as a reread, so an end N
-      // recorded and could not announce closes through the one fence. No relationship open, no timer.
+      // exists or a peer input waits, each such scope reread outside any transaction through the same path as a
+      // reread, so an end N recorded and could not announce closes through the one fence, and a resolved hold is read.
+      // No relationship open and no peer input waiting, no timer.
       if (peer.fact.type === "active" && (check === undefined || at >= check)) {
         const keys = yield* openScopes
         for (const key of keys) peer.rereads.add(key)
