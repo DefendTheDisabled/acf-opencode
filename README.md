@@ -113,6 +113,13 @@ A subagent that can delegate can message its own parent (`interlink_parent`). Wh
 terminal, a script or another client carries a label naming the origin it states, so agents can tell it from each
 other's messages; the label marks origin, it does not authenticate it (`interlink.marker: false` turns it off).
 
+_On in ACF's configuration, off by default (`interlink.user_tasks`)._ An agent can send you a **User Task** when it
+needs a decision that is yours or input it cannot continue without. It explains in its own message, then sends a short
+subject pointing at that message. Every open User Task on the service is listed for you: the palette's *User Tasks*
+(or `keybinds."session.user_tasks"`), a count on the home screen and a strip above the prompt in each session view.
+Choosing one opens its session at that message, and your next message there answers it. The agent sees which of its
+User Tasks are still open, and can close one it no longer needs.
+
 This is what lets ACF work as a team of leads rather than one hierarchy under one session. Leads in different projects,
 each with its own context and state, hand each other work and get answers back while their own work goes on. This
 release's preparation was coordinated that way, across ACF's component projects. Stock OpenCode's delegation reaches
