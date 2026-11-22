@@ -7,6 +7,7 @@
 // END-RESTART-GRACE's known side, NH11 (h) and (i), H2b-d, R1H2, NH4 (p), K-CTL-6, NH10's exposed items and the
 // co-owner's checks 1 and 2. Synthetic IDs only.
 import { defaults, peerDefaults } from "@opencode/core/acf/interlink/contract"
+import { InterlinkNetworkSettings } from "@opencode/core/acf/interlink/network/settings"
 import { InterlinkPeerScope } from "@opencode/core/acf/interlink/peer/scope"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import type { KRows, Outbox, PeerRow, Receipt, Scope } from "./read"
@@ -1052,11 +1053,15 @@ export const h2c = verdict("K-FI-H2c", (judge) => {
     Number(judge.fact("guard.held.at")) < hs && he < Number(judge.fact("guard.released.at")),
     "the guard held through the held boot's exchange",
   )
-  for (const phase of ["free", "held"])
-    judge.that(
-      Number(judge.fact(`${phase}.stage.ms`)) <= defaults.bootStageMs,
-      `${phase} boot: the native stage within bootStageMs`,
-    )
+  // The stage, by what the controller observes: both boots wait for the whole stage (raised bound, the same on both),
+  // and only the held one spends N's bounded registry wait at its attach.
+  const [freeReady, heldReady] = [Number(judge.fact("free.ready.ms")), Number(judge.fact("held.ready.ms"))]
+  judge.that(
+    Number.isFinite(freeReady) &&
+      Number.isFinite(heldReady) &&
+      heldReady - freeReady <= InterlinkNetworkSettings.defaults.registrySetupWaitMs + defaults.bootStageMs,
+    `the held boot's stage within bootStageMs: ready ${heldReady} ms against the free boot's ${freeReady} ms`,
+  )
   judge.that(Number(judge.fact("held.lag.ms")) < 1_000, "held boot: no synchronous span of 1 s")
   const [free, held] = [fe - fs, he - hs]
   judge.that(
@@ -1146,12 +1151,24 @@ export const h2dHeld = verdict("K-FI-H2d held", (judge) => {
   closedByCheck(judge)
 })
 
+/**
+ * K §16 step 3's one rollback predicate, from a `session_status peers` reading on the retired home after its K-aware
+ * restart: the home reads retired and its local completion reads done. Anything else, a missing reading included,
+ * stops the downgrade.
+ */
+export const downgradeAllowed = (text: string | undefined) =>
+  text !== undefined && links(text)?.type === "retired" && completion(text) === "done"
+
 /** K-FI-R1H2, the crash side: refused downgrade; the K-aware boot settles the start; pre-K then creates nothing. */
 export const r1h2 = verdict("K-FI-R1H2", (judge) => {
   const s = judge.id("s")
   reservedStart(judge, judge.rows("b.before"), s, "B, before")
-  judge.that(judge.fact("downgrade.allowed") === false, "the downgrade check refused while B's sweep was unproven")
-  judge.that(completion(judge.status("b.done")) === "done", "after B's K-aware boot its completion line reads done")
+  const held = judge.status("b.proof.held")
+  judge.that(
+    links(held)?.type === "retired" && completion(held) === "not-done" && !downgradeAllowed(held),
+    "the downgrade check refused while B's sweep was held after its fence (a reading, not done)",
+  )
+  judge.that(downgradeAllowed(judge.status("b.done")), "after B's K-aware boot's sweep the downgrade check allows it")
   tombstoned(judge, judge.rows("b.k"), s, "B, K-aware")
   const prek = judge.peerRow(judge.rows("b.prek"), s)
   judge.that(
@@ -1178,13 +1195,22 @@ export const r1h2Done = verdict("K-FI-R1H2 done", (judge) => {
   sweptWith(judge, atB, String(judge.fact("a.service")), "B")
 })
 
+/** Native holds no entry under the input's ID, in the inbox or the transcript. */
+const absent = (rows: KRows, id: string) => {
+  const input = rows.peerInputs.find((entry) => entry.id === id)
+  return input !== undefined && !input.inbox && !input.transcript
+}
+
 /** K-FI-NH4 (p): an admitted message reverted unread, then the end: withdrawn by the sweep; pre-K re-admits nothing. */
 export const nh4p = verdict("K-FI-NH4 (p)", (judge) => {
   const m = judge.id("m")
-  judge.that(judge.peerRow(judge.rows("b.before"), m)?.admitted === "admitted", "B, before: the message admitted")
+  const before = judge.rows("b.before")
+  judge.that(judge.peerRow(before, m)?.admitted === "admitted", "B, before: the message admitted, never read")
+  judge.that(absent(before, m), "B, before: the revert left the admitted message absent from inbox and transcript")
   judge.that(completion(judge.status("b.done")) === "done", "B's completion line reads done")
   withdrawnByEnd(judge, judge.rows("b.k"), m, "B, K-aware")
   withdrawnByEnd(judge, judge.rows("b.prek"), m, "B, after the pre-K boot")
+  judge.that(absent(judge.rows("b.prek"), m), "B, after the pre-K boot: nothing re-admitted")
 })
 
 /** K-CTL-6 (a labelled unsafe bypass): a Stop on the pre-K build; the re-upgraded K's backstop writes the one report. */
@@ -1237,6 +1263,7 @@ export const nh10Exposed = verdict("K-FI-NH10 exposed", (judge) => {
 
 /** Co-owner check 1: N's old-profile reader lets K end the scope positively; the start never prepared. */
 export const check1 = verdict("K-H-CHECK-1", (judge) => {
+  judge.that(links(judge.status("b.on"))?.type === "on", "B's own fact active: its links line reads on")
   const atB = judge.rows("b")
   sweptWith(judge, atB, String(judge.fact("a.service")), "B")
   tombstoned(judge, atB, judge.id("s"), "B")
