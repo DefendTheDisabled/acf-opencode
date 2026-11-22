@@ -20,6 +20,7 @@ import {
   SQLiteEffectSession,
   SQLiteEffectTransaction,
 } from "../sqlite-core/effect/session.js"
+import { LockWait } from "../../lock-wait.js"
 import type { SelectedFieldsOrdered } from "drizzle-orm/sqlite-core/query-builders/select.types"
 import type { PreparedQueryConfig, SQLiteExecuteMethod, SQLiteTransactionConfig } from "drizzle-orm/sqlite-core/session"
 
@@ -118,15 +119,20 @@ export class EffectSQLiteSession<TRelations extends AnyRelations> extends SQLite
     )
   }
 
+  // ACF: CP-ocp-120 — a statement refused because another connection holds the database lock runs
+  // again after an asynchronous pause instead of holding the JavaScript thread in SQLite's busy wait.
+  // Outside a transaction each attempt takes the connection afresh; inside one it stays on the
+  // transaction's connection.
   private execute(query: Query, params: unknown[], method: SQLiteExecuteMethod | "values") {
     const statement = this.client.unsafe(query.sql, params)
-    if (method === "values") return statement.values.pipe(Effect.withTracerEnabled(false))
+    const report = { sql: query.sql, client: this.client }
+    if (method === "values") return LockWait.retry(statement.values, report).pipe(Effect.withTracerEnabled(false))
     if (method === "get")
-      return statement.withoutTransform.pipe(
+      return LockWait.retry(statement.withoutTransform, report).pipe(
         Effect.map((rows) => rows[0]),
         Effect.withTracerEnabled(false),
       )
-    return statement.withoutTransform.pipe(Effect.withTracerEnabled(false))
+    return LockWait.retry(statement.withoutTransform, report).pipe(Effect.withTracerEnabled(false))
   }
 
   private isInTransaction() {
@@ -143,66 +149,67 @@ export class EffectSQLiteSession<TRelations extends AnyRelations> extends SQLite
       Effect.withFiber<A, E | SqlError, R>((fiber) => {
         const services = fiber.context
         const connectionOption = Context.getOption(services, this.client.transactionService)
-        const connection: Effect.Effect<
-          readonly [Scope.Closeable | undefined, Effect.Success<SqlClient["reserve"]>],
-          SqlError
-        > =
-          connectionOption._tag === "Some"
-            ? Effect.succeed([undefined, connectionOption.value[0]] as const)
-            : Scope.make().pipe(
-                Effect.flatMap((scope) =>
-                  Scope.provide(this.client.reserve, scope).pipe(
-                    Effect.map((connection) => [scope, connection] as const),
-                    Effect.catch((error) =>
-                      Scope.close(scope, Exit.fail(error)).pipe(Effect.andThen(Effect.fail(error))),
-                    ),
-                  ),
-                ),
-              )
-        const id = connectionOption._tag === "Some" ? connectionOption.value[1] + 1 : 0
+        const run = (connection: Effect.Success<SqlClient["reserve"]>, id: number) =>
+          Effect.provideContext(
+            restore(effect),
+            Context.add(services, this.client.transactionService, [connection, id]),
+          ).pipe(
+            Effect.exit,
+            Effect.flatMap((exit) => {
+              const finalize = Exit.isSuccess(exit)
+                ? id === 0
+                  ? this.executeTransactionStatement(connection, "commit").pipe(
+                      // SQLite keeps the transaction open after deferred constraint commit failures.
+                      Effect.catch((error) =>
+                        this.executeTransactionStatement(connection, "rollback").pipe(
+                          Effect.catch(() => Effect.void),
+                          Effect.andThen(Effect.fail(error)),
+                        ),
+                      ),
+                    )
+                  : this.executeTransactionStatement(connection, `release savepoint effect_sql_${id}`)
+                : id === 0
+                  ? this.executeTransactionStatement(connection, "rollback")
+                  : this.executeTransactionStatement(connection, `rollback to savepoint effect_sql_${id}`).pipe(
+                      Effect.andThen(
+                        this.executeTransactionStatement(connection, `release savepoint effect_sql_${id}`),
+                      ),
+                    )
 
-        return connection.pipe(
-          Effect.flatMap(([scope, connection]) => {
-            const transaction = this.executeTransactionStatement(
-              connection,
-              id === 0 ? `begin ${config?.behavior ?? "deferred"}` : `savepoint effect_sql_${id}`,
-            ).pipe(
-              Effect.flatMap(() =>
-                Effect.provideContext(
-                  restore(effect),
-                  Context.add(services, this.client.transactionService, [connection, id]),
-                ).pipe(
-                  Effect.exit,
-                  Effect.flatMap((exit) => {
-                    const finalize = Exit.isSuccess(exit)
-                      ? id === 0
-                        ? this.executeTransactionStatement(connection, "commit").pipe(
-                            // SQLite keeps the transaction open after deferred constraint commit failures.
-                            Effect.catch((error) =>
-                              this.executeTransactionStatement(connection, "rollback").pipe(
-                                Effect.catch(() => Effect.void),
-                                Effect.andThen(Effect.fail(error)),
-                              ),
-                            ),
-                          )
-                        : this.executeTransactionStatement(connection, `release savepoint effect_sql_${id}`)
-                      : id === 0
-                        ? this.executeTransactionStatement(connection, "rollback")
-                        : this.executeTransactionStatement(connection, `rollback to savepoint effect_sql_${id}`).pipe(
-                            Effect.andThen(
-                              this.executeTransactionStatement(connection, `release savepoint effect_sql_${id}`),
-                            ),
-                          )
+              return finalize.pipe(Effect.flatMap(() => exit))
+            }),
+          )
 
-                    return finalize.pipe(Effect.flatMap(() => exit))
-                  }),
+        if (connectionOption._tag === "Some") {
+          const connection = connectionOption.value[0]
+          const id = connectionOption.value[1] + 1
+          return this.executeTransactionStatement(connection, `savepoint effect_sql_${id}`).pipe(
+            Effect.flatMap(() => run(connection, id)),
+          )
+        }
+
+        // ACF: CP-ocp-120 - reserving the connection and BEGIN are one attempt. While another
+        // connection holds the database lock, a failed attempt closes its own scope, returning the
+        // connection so Core's other statements proceed, and the attempt runs again after an
+        // asynchronous pause. Only the pauses can be interrupted. An interruption while reserving
+        // could land after the connection's permit is taken but before its release is registered,
+        // stranding the only connection; one between BEGIN and the transaction's own finalizer would
+        // leave a transaction open on it.
+        const begin = `begin ${config?.behavior ?? "deferred"}`
+        return Scope.make().pipe(
+          Effect.flatMap((outer) => {
+            const attempt = Scope.fork(outer).pipe(
+              Effect.flatMap((scope) =>
+                Scope.provide(this.client.reserve, scope).pipe(
+                  Effect.tap((connection) => this.executeTransactionStatement(connection, begin)),
+                  Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
                 ),
               ),
             )
-
-            return scope === undefined
-              ? transaction
-              : transaction.pipe(Effect.onExit((exit) => Scope.close(scope, exit)))
+            return LockWait.retry(attempt, { sql: begin, client: this.client }, restore).pipe(
+              Effect.flatMap((connection) => run(connection, 0)),
+              Effect.onExit((exit) => Scope.close(outer, exit)),
+            )
           }),
         )
       }),
