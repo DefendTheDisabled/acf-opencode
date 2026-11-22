@@ -292,8 +292,10 @@ async function trancheRun(homes: Homes, model: Model, attempt: Attempt, suite: I
     if (!verdict.pass) throw new Error(verdict.reason ?? "K's stopped-state verdict failed")
     return { value: undefined, proof: {
       observation: "The real managed-home plan, native tool turns and K's stopped-state verdict passed",
-      control: "Exact owned cut actions and actual input/results, judged by K's separate plan and verdict; no offline seeds",
-      facts: { checks: verdict.checks.length, ...(driver.facts["cancel.shape"] ? { cancelShape: driver.facts["cancel.shape"] } : {}) },
+      control: "Exact owned cut actions and actual input/results, judged by K's separate plan and verdict; " +
+        (verdict.seeded.length ? "one named stopped-fixture seed, not an observed native close" : "no offline seeds"),
+      facts: { checks: verdict.checks.length, seeds: verdict.seeded.length,
+        ...(driver.facts["cancel.shape"] ? { cancelShape: driver.facts["cancel.shape"] } : {}) },
     } }
   })
   if (suite !== "h-passive") return {}
