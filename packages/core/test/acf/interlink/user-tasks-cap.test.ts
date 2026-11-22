@@ -1,14 +1,19 @@
 // CP-ocp-121 U2: the per-turn cap User Tasks share (tests 2, 3, and 18's cold cap and rollback) and the status views
 // (C11, C12), through the real graph. The witnessed schedules hold a send at the service's test seams, which production
 // never sets. Every case has a confusable control.
+import path from "path"
 import { beforeEach, describe, expect } from "bun:test"
+import { Database as Native } from "bun:sqlite"
 import { sql } from "drizzle-orm"
-import { Deferred, Effect, Fiber } from "effect"
+import { Deferred, Effect, Fiber, Stream } from "effect"
+import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
+import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { Session } from "@opencode/core/session"
-import { call, enabled, execution, idle, location, party, step, text, withDir, withSettings } from "./harness"
+import { it } from "../../lib/effect"
+import { call, enabled, execution, graphAt, idle, location, party, step, text, withDir, withSettings } from "./harness"
 import { config, nativeTable, on, rows, tableExists, userTask } from "./user-tasks-harness"
 
 /** What the seams saw, and which call they hold or fail. Reset before each test. */
@@ -171,6 +176,74 @@ describe("CP-ocp-121 U2: the shared cap", () => {
         accepted(yield* userTask(principal, "after", {}, { id: "call_after" }))
         expect(service.userTasks.ready()).toBe(true)
         expect(yield* rows()).toHaveLength(1)
+      }),
+    ),
+  )
+})
+
+describe("CP-ocp-121 U3: the send's write and cancellation (test 16, review R5)", () => {
+  // An interrupt inside the transaction's body: the helper masks BEGIN, COMMIT and ROLLBACK but runs the body with the
+  // caller's interruptibility (`database/drizzle/effect-sqlite/session.ts:148-157`), so the body ends and the
+  // transaction rolls back: no task and no event, and the next send works. (An interrupt arriving during COMMIT is
+  // deferred past it and the write's exit finalizer publishes; no seam holds a send at COMMIT, so that branch rests on
+  // the helper's source.)
+  hooked.live("an interrupt inside the send's transaction rolls it back: no task, no event; the next send works", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const service = yield* AcfInterlink.Service
+        const principal = yield* party(yield* location(dir, config()), "principal")
+        const changed: string[] = []
+        yield* (yield* Bus.Service).subscribe(AcfUserTasks.Changed).pipe(
+          Stream.runForEach((event) => Effect.sync(() => changed.push(event.data.sessionID))),
+          Effect.forkScoped({ startImmediately: true }),
+        )
+        witness.countHold = "call_A"
+        const a = yield* userTask(principal, "A", {}, { id: "call_A" }).pipe(Effect.forkChild)
+        yield* Deferred.await(witness.reached)
+        yield* Fiber.interrupt(a)
+        expect(yield* rows()).toEqual([])
+        expect(service.userTasks.ready()).toBe(false)
+        yield* Effect.sleep("20 millis")
+        expect(changed).toEqual([])
+        accepted(yield* userTask(principal, "B", {}, { id: "call_B" }))
+        expect((yield* rows()).map((row) => row.sender_call)).toEqual(["call_B"])
+      }),
+    ),
+  )
+
+  // Interrupt while waiting for the lock: another connection holds the database's write lock; the send waits for it
+  // and is interrupted. The wait stays cancellable, so the interrupt completes before the lock is released, and no task
+  // or event exists after it is. M23 (the write in an outer uninterruptible region) waits out the lock and creates the
+  // task.
+  it.live("an interrupt while the send waits for the write lock ends it promptly; no task, no event", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const file = path.join(dir, "db.sqlite")
+        const project = path.join(dir, "project")
+        yield* Effect.promise(() => Bun.write(path.join(project, ".keep"), ""))
+        yield* Effect.gen(function* () {
+          const principal = yield* party(yield* location(project, config()), "principal")
+          const changed: string[] = []
+          yield* (yield* Bus.Service).subscribe(AcfUserTasks.Changed).pipe(
+            Stream.runForEach((event) => Effect.sync(() => changed.push(event.data.sessionID))),
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          const messageID = yield* step(principal.session.id, "principal")
+          const other = new Native(file)
+          other.run("BEGIN IMMEDIATE")
+          const send = yield* userTask(principal, "waits", {}, { messageID, id: "call_wait" }).pipe(Effect.forkChild)
+          yield* Effect.sleep("150 millis")
+          const stopping = yield* Fiber.interrupt(send).pipe(Effect.forkChild)
+          // The interrupt finishes while the lock is still held.
+          const prompt = yield* Fiber.join(stopping).pipe(Effect.timeoutOption("1 second"))
+          other.run("ROLLBACK")
+          other.close()
+          expect(prompt._tag).toBe("Some")
+          yield* Fiber.join(stopping)
+          yield* Effect.sleep("50 millis")
+          expect(yield* rows()).toEqual([])
+          expect(changed).toEqual([])
+        }).pipe(Effect.scoped, Effect.provide(graphAt(file)))
       }),
     ),
   )
