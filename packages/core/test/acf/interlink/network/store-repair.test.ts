@@ -1,7 +1,7 @@
 // ACF: CP-ocp-114 (N-T-HELPER permission repair: actual FFI tightening and readback, refusals beside healthy controls).
 import { describe, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
-import { chmod, chown, link, mkdir, readdir, readFile, rmdir, symlink, unlink } from "node:fs/promises"
+import { chmod, chown, link, mkdir, readdir, readFile, rm, rmdir, symlink, unlink } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "../../../fixture/tmpdir.js"
 import { InterlinkNetworkStore as Store } from "../../../../src/acf/interlink/network/store.js"
@@ -261,6 +261,85 @@ describe("ancestor custody (read-only walk)", () => {
       }
     },
   )
+})
+
+describe("vault custody for new or extended authority (Store.open ancestors, Vault.custody)", () => {
+  const attempt = (path: string, options: Parameters<typeof Store.open>[1]) =>
+    Store.open(path, options).then(
+      (vault) => {
+        vault.close()
+        return null
+      },
+      (error: unknown) => error,
+    )
+  function custodyRefused(error: unknown): Store.CustodyRefused {
+    if (error instanceof Store.CustodyRefused) return error
+    throw new Error(`Expected a custody refusal, got ${String(error)}`)
+  }
+
+  test("a new vault is walked from its real parent and refused before anything is created", async () => {
+    await using root = await tmpdir("peer-custody-new-")
+    const io = await backend()
+    try {
+      const outer = join(root.path, "outer")
+      // Windows: the walk passes the protected parent and meets the fixture's own folder, inheriting scratch's grant.
+      if (windows) io.directory(outer, true)
+      else {
+        await mkdir(outer)
+        await chmod(outer, 0o757)
+      }
+      const unsafeAt = io.canonical(windows ? root.path : outer).canonicalPath
+      const vault = join(outer, "Fixture-vault")
+      const refusal = custodyRefused(await attempt(vault, { create: true, ancestors: true }))
+      expect([refusal.path, refusal.problem, refusal.cause]).toEqual([
+        unsafeAt,
+        "other accounts can write to the ancestor",
+        "vault", // A StoreError: the service maps it to its fixed vault fact, never a path.
+      ])
+      expect(refusal.message).toContain("Move the vault beneath folders no other account can change")
+      expect(existsSync(vault)).toBe(false)
+      // Opposite: the same open without the walk creates it, so the refusal comes from the walk alone.
+      expect(await attempt(vault, { create: true })).toBeNull()
+      expect(existsSync(vault)).toBe(true)
+      if (!windows) {
+        await rm(vault, { recursive: true })
+        await chmod(outer, 0o755)
+        expect(await attempt(vault, { create: true, ancestors: true })).toBeNull() // Linux healthy control.
+        expect(existsSync(vault)).toBe(true)
+      }
+    } finally {
+      io.close()
+    }
+  })
+
+  test("an existing vault: the walk refuses at its unsafe folder, and custody() reports the same read-only", async () => {
+    await using root = await tmpdir("peer-custody-existing-")
+    const f = await storeFixture(root.path)
+    f.vault.close()
+    const io = await backend()
+    try {
+      if (!windows) await chmod(root.path, 0o757)
+      const unsafeAt = io.canonical(root.path).canonicalPath
+      expect(custodyRefused(await attempt(f.vault.path, { ancestors: true })).path).toBe(unsafeAt)
+      const store = await Store.open(f.vault.path)
+      try {
+        expect(store.custody()).toEqual({
+          type: "unsafe",
+          path: unsafeAt,
+          problem: "other accounts can write to the ancestor",
+        })
+        if (!windows) {
+          await chmod(root.path, 0o700)
+          expect(store.custody()).toEqual({ type: "safe" })
+          expect(await attempt(f.vault.path, { ancestors: true })).toBeNull()
+        }
+      } finally {
+        store.close()
+      }
+    } finally {
+      io.close()
+    }
+  })
 })
 
 describe("store repair under the existing lease and guard", () => {

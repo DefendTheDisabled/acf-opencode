@@ -19,6 +19,8 @@ test("an unissued own address blocks reuse and renewal and is reported; its issu
       homeGrantID: f.a.data.grantID,
       generation: "1",
       observation: "The reference matches its verified home grant.",
+      // Windows' fixture folder inherits scratch's unsafe grant; the exact walk is store-repair.test.ts's.
+      custody: expect.objectContaining({ type: process.platform === "win32" ? "unsafe" : "safe" }),
     })
     const body = address(f, f.a, "1", 41_000)
     publish(

@@ -1,8 +1,12 @@
 import { expect, test } from "bun:test"
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { run } from "../script/interlink-peer"
+// The helper's own test wrapper of its store (the labelled Windows walk stub); the CLI imports no Core module itself.
+import { peerStore } from "../../server/test/fixture/interlink-peer-store"
+
+const windows = process.platform === "win32"
+const { run } = await import("../script/interlink-peer")
 
 async function fixture(root: string, label: string) {
   const home = path.join(root, label)
@@ -38,10 +42,26 @@ function check(name: string, perform: (root: string) => Promise<void>) {
     try {
       await perform(root)
     } finally {
+      peerStore.realWalk = false
+      if (!windows) await chmod(root, 0o700)
       await rm(root, { recursive: true, force: true })
     }
   })
 }
+
+check("N-T-HELPER custody: the CLI's enroll names the unsafe vault folder and writes nothing", async (root) => {
+  const a = await fixture(root, "Fixture-A")
+  if (windows)
+    peerStore.realWalk = true // The real walk meets the fixture's own inherited-Modify folder.
+  else await chmod(root, 0o757)
+  const message = await run(["enroll", ...a.args]).then(
+    (value) => `unexpected ${JSON.stringify(value)}`,
+    (error: Error) => error.message,
+  )
+  expect(message).toContain("The vault's folder chain is not safe at")
+  expect(message).toContain("other accounts can write to the ancestor")
+  expect(await readdir(root)).toEqual(["Fixture-A"])
+})
 
 check(
   "N-T-HELPER/N-T-RENEW: explicit B with A ambient, reuse, renew, exact original-grant replay after G2",

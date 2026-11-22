@@ -3,7 +3,7 @@ export * as InterlinkNetworkStore from "./store.js"
 
 import { Effect, Exit, Schema } from "effect"
 import { createHash, createPrivateKey, KeyObject, randomBytes, X509Certificate } from "node:crypto"
-import { isAbsolute, join, relative, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 import { InterlinkNetworkCodec } from "./codec.js"
 import { InterlinkNetworkFormat } from "./format.js"
 import { InterlinkNetworkIdentity } from "./identity.js"
@@ -182,7 +182,7 @@ export class StoreError extends Error {
 export class RepairRefused extends Error {
   constructor(
     readonly path: string,
-    problem: string,
+    readonly problem: string,
     /** True only when this object's permissions were already changed before the refusal. */
     readonly changed = false,
   ) {
@@ -191,6 +191,20 @@ export class RepairRefused extends Error {
     )
   }
 }
+
+/** A vault folder another account could rename or replace. The service maps it to its fixed vault fact; the helper shows the path. */
+export class CustodyRefused extends StoreError {
+  constructor(
+    readonly path: string,
+    readonly problem: string,
+  ) {
+    super(
+      "vault",
+      `The vault's folder chain is not safe at ${JSON.stringify(path)}: ${problem}. Move the vault beneath folders no other account can change, or have that folder's owner restrict it, then retry.`,
+    )
+  }
+}
+export type Custody = { type: "safe" } | { type: "unsafe"; path: string; problem: string }
 
 /** A later refusal after earlier tightening: report exactly what changed, and nothing else. */
 export class RepairIncomplete extends Error {
@@ -574,7 +588,14 @@ export function prepareAddress(request: AddressRequest, bytes: Uint8Array) {
 /** Explicit vault path only; platform preparation happens before any K transaction or private-key access. */
 export async function open(
   path: string,
-  options: { create?: boolean; leaseOnly?: boolean; repair?: boolean; controls?: BackendControls } = {},
+  options: {
+    create?: boolean
+    leaseOnly?: boolean
+    repair?: boolean
+    /** Refuse before any write unless only trusted accounts can rename or replace the vault's parent folders. */
+    ancestors?: boolean
+    controls?: BackendControls
+  } = {},
 ): Promise<Vault> {
   if (typeof Bun === "undefined" || process.arch !== "x64" || !isAbsolute(path))
     throw new StoreError("vault", "Unsupported runtime or vault path")
@@ -587,14 +608,27 @@ export async function open(
   if (!backend) throw new StoreError("vault", "Unsupported private-store platform")
   try {
     // Walk the real chain (volume GUID / procfs path), so a drive substitution or junction cannot hide an ancestor.
-    if (options.repair) {
-      let real: string
+    if (options.repair || options.ancestors) {
+      let real: string | undefined
       try {
         real = backend.canonical(path).canonicalPath
       } catch {
-        throw new RepairRefused(path, "the vault folder could not be resolved")
+        // A vault that does not exist yet is checked from its real parent, before anything is created.
+        if (options.create && !options.repair)
+          try {
+            real = join(backend.canonical(dirname(path)).canonicalPath, basename(path))
+          } catch {}
       }
-      backend.checkAncestors(real)
+      if (real === undefined) {
+        if (options.repair) throw new RepairRefused(path, "the vault folder could not be resolved")
+        throw new CustodyRefused(path, "the vault folder could not be resolved")
+      }
+      try {
+        backend.checkAncestors(real)
+      } catch (error) {
+        if (!options.repair && error instanceof RepairRefused) throw new CustodyRefused(error.path, error.problem)
+        throw error
+      }
     }
     const directory = (selected: string, create: boolean) => {
       try {
@@ -634,6 +668,17 @@ export class Vault {
     for (const lease of this.leases.keys()) lease.release()
     this.backend.close()
     this.closed = true
+  }
+  /** Read-only report of the same parent-folder walk enroll, renew and start require. */
+  custody(): Custody {
+    if (this.closed) throw new StoreError("vault", "The private store is closed")
+    try {
+      this.backend.checkAncestors(this.path)
+      return { type: "safe" }
+    } catch (error) {
+      if (error instanceof RepairRefused) return { type: "unsafe", path: error.path, problem: error.problem }
+      throw error
+    }
   }
   bind(paths: FolderPaths): HomeBinding {
     const result = {

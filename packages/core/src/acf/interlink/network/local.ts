@@ -327,6 +327,7 @@ export function inspect(vault: Vault, paths: FolderPaths, ref: Reference) {
           : unissuedOwnAddress(profile, value)
             ? unissued
             : "The reference matches its verified home grant.",
+    custody: vault.custody(),
   }
 }
 

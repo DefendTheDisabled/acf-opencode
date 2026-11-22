@@ -39,6 +39,8 @@ export async function run(action: Action, target: Target, originalGrant?: string
       create,
       leaseOnly: action === "enroll",
       repair: action === "repair-permissions",
+      // New or extended authority needs a vault no other account can rename or replace; retirement is never blocked.
+      ancestors: action === "enroll" || action === "renew",
     })
   }
 

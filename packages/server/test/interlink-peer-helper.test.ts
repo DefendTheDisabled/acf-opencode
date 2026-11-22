@@ -1,27 +1,16 @@
 // ACF: CP-ocp-114 (N-T-HELPER: the stopped-home helper's lease, publication-uncertainty and result contracts).
-// The real store is wrapped only to pass its existing fixture `controls` option; no product signature carries a test port.
-import { expect, mock, test } from "bun:test"
+// The real store is wrapped by ./fixture/interlink-peer-store (fixture cuts and the labelled Windows walk stub).
+import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync } from "node:fs"
+import { chmodSync, existsSync } from "node:fs"
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import * as storeModule from "@opencode/core/acf/interlink/network/store"
+import { peerStore, realOpen } from "./fixture/interlink-peer-store"
 
-const real = { ...storeModule }
-const realOpen = storeModule.InterlinkNetworkStore.open
-let cut: ((name: string) => void) | undefined
-mock.module("@opencode/core/acf/interlink/network/store", () => ({
-  ...real,
-  InterlinkNetworkStore: {
-    ...real.InterlinkNetworkStore,
-    open: (vault: string, options: Parameters<typeof realOpen>[1] = {}) =>
-      realOpen(vault, { ...options, controls: { cut: (name) => cut?.(name) } }),
-  },
-}))
+const windows = process.platform === "win32"
 const { run } = await import("../src/interlink-peer-helper")
 type Target = Parameters<typeof run>[1]
-const windows = process.platform === "win32"
 const icacls = (file: string, ...args: string[]) => {
   const child = Bun.spawnSync(["icacls", file, ...args], { stdout: "pipe", stderr: "pipe" })
   if (child.exitCode !== 0) throw new Error(`icacls exited ${child.exitCode}`)
@@ -58,11 +47,24 @@ function check(name: string, perform: (root: string) => Promise<void>) {
     try {
       await perform(root)
     } finally {
-      cut = undefined
+      peerStore.cut = undefined
+      peerStore.realWalk = false
+      if (!windows) await chmod(root, 0o700)
       await rm(root, { recursive: true, force: true })
     }
   })
 }
+
+/** Windows' chain (the fixture's own folder inheriting scratch) is unsafe; Linux's lane chain is safe. */
+const custody = (root: string) =>
+  windows
+    ? {
+        type: "unsafe" as const,
+        path: expect.stringMatching(new RegExp(`\\\\${path.basename(root)}$`, "i")) as string,
+        problem: unsafe,
+      }
+    : { type: "safe" as const }
+const unsafe = "other accounts can write to the ancestor"
 
 async function refusal(promise: Promise<unknown>) {
   return promise.then(
@@ -105,6 +107,7 @@ check("N-T-HELPER: exact results; receipts claim persistence only, never K compl
     homeGrantID: reference.homeGrantID,
     generation: "1",
     observation: "The reference matches its verified home grant.",
+    custody: custody(root),
     reference: "present",
     lookup: a.lookup,
   })
@@ -133,7 +136,7 @@ check("N-T-HELPER: exact results; receipts claim persistence only, never K compl
 
 check("N-T-PUBLISH: a fault before replacement publishes nothing and leaves no reference", async (root) => {
   const a = await home(root, "Fixture-A")
-  cut = (name) => {
+  peerStore.cut = (name) => {
     if (name === "before-replace" && inPublication()) throw new Error("Fixture pre-replace fault")
   }
   expect(await refusal(run("enroll", a))).toBe(
@@ -141,7 +144,7 @@ check("N-T-PUBLISH: a fault before replacement publishes nothing and leaves no r
   )
   expect(await exists(a.lookup)).toBe(false)
   expect(await exists(path.join(await realpath(a.vault), "registry.json"))).toBe(false)
-  cut = undefined
+  peerStore.cut = undefined
   expect(await run("enroll", a)).toMatchObject({ type: "enrolled", generation: "1", reused: false })
 })
 
@@ -151,14 +154,14 @@ check(
     const a = await home(root, "Fixture-A"),
       b = await home(root, "Fixture-B")
     await run("enroll", a)
-    cut = (name) => {
+    peerStore.cut = (name) => {
       if (name === "after-replace" && inPublication()) throw new Error("Fixture post-replace fault")
     }
     expect(await refusal(run("enroll", b))).toBe(
       "Registry publication durability could not be confirmed; observed generation 2. Inspect before retrying.",
     )
     expect(await exists(b.lookup)).toBe(false)
-    cut = undefined
+    peerStore.cut = undefined
     // The complete visible generation is recovered by reuse, never by a guessed or retried mutation.
     const recovered = await run("enroll", b)
     expect(recovered).toMatchObject({ type: "enrolled", generation: "2", reused: true })
@@ -171,13 +174,13 @@ check(
   async (root) => {
     const a = await home(root, "Fixture-A")
     const { reference } = (await run("enroll", a)) as { reference: { homeGrantID: string } }
-    cut = (name) => {
+    peerStore.cut = (name) => {
       if (name === "after-replace" && inPublication()) throw new Error("Fixture post-replace fault")
     }
     expect(await refusal(run("retire", a, reference.homeGrantID))).toBe(
       "Registry publication durability could not be confirmed; observed generation 2. Inspect before retrying.",
     )
-    cut = undefined
+    peerStore.cut = undefined
     const first = await run("retire", a, reference.homeGrantID)
     expect(first).toMatchObject({ type: "retired", generation: "2" })
     expect(await run("retire", a, reference.homeGrantID)).toEqual(first)
@@ -189,7 +192,7 @@ check("N-T-PUBLISH: an unreadable visible generation is reported unknown, never 
     b = await home(root, "Fixture-B")
   await run("enroll", a)
   const registry = path.join(await realpath(a.vault), "registry.json")
-  cut = (name) => {
+  peerStore.cut = (name) => {
     if (name !== "after-replace" || !inPublication()) return
     // An independent tool widens the just-visible generation, so every guarded reread fails its private readback.
     if (windows) icacls(registry, "/grant", "*S-1-5-32-545:(R)")
@@ -211,13 +214,13 @@ check("N-T-HELPER: the held lease excludes a start and an aliased home for the w
   const holder = { kind: "service" as const, pid: process.pid, birth: "fixture", executable: process.execPath }
   const seen: unknown[] = []
   try {
-    cut = (name) => {
+    peerStore.cut = (name) => {
       if (name !== "before-replace" || !inPublication()) return
       for (const attempt of [a.home, alias]) seen.push(other.lease(attempt, holder))
     }
     expect(await run("renew", a)).toMatchObject({ type: "renewed", homeGrantID: reference.homeGrantID })
     expect(seen).toEqual([expect.objectContaining({ type: "busy" }), expect.objectContaining({ type: "busy" })])
-    cut = undefined
+    peerStore.cut = undefined
     const after = other.lease(a.home, holder)
     expect(after).not.toHaveProperty("type")
   } finally {
@@ -271,6 +274,41 @@ check(
           .map((name) => readFile(path.join(vault, "leases", name), "utf8")),
       ),
     ).toEqual(diagnostics)
+  },
+)
+
+check(
+  "N-T-HELPER custody: enroll and renew refuse an unsafe vault ancestry before any write; retire is never blocked",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    // Windows: the real walk meets the fixture's own inherited-Modify folder. Linux: that folder is made writable.
+    const exposed = async (on: boolean) => {
+      if (windows) peerStore.realWalk = on
+      else await chmod(root, on ? 0o757 : 0o700)
+    }
+    await exposed(true)
+    const refused = await refusal(run("enroll", a))
+    expect(refused).toContain("The vault's folder chain is not safe at")
+    expect(refused).toContain(unsafe)
+    expect(refused).toContain("Move the vault beneath folders no other account can change")
+    if (windows) expect(refused).toMatch(new RegExp(`\\\\${path.basename(root)}": `, "i"))
+    else expect(refused).toContain(JSON.stringify(await realpath(root)))
+    expect([existsSync(a.vault), existsSync(a.lookup)]).toEqual([false, false])
+
+    await exposed(false) // Windows: the test-only stub. Linux: the actual walk over the lane's safe chain.
+    const { reference } = (await run("enroll", a)) as { reference: { homeGrantID: string } }
+    const registry = path.join(await realpath(a.vault), "registry.json")
+    const before = await digest(registry)
+    await exposed(true)
+    expect(await refusal(run("renew", a))).toContain(unsafe)
+    expect(await run("inspect", a)).toMatchObject({ generation: "1", custody: { type: "unsafe", problem: unsafe } })
+    expect(await digest(registry)).toBe(before)
+
+    await exposed(false)
+    expect(await run("inspect", a)).toMatchObject({ custody: custody(root) })
+    expect(await run("renew", a)).toMatchObject({ type: "renewed", generation: "2" })
+    await exposed(true)
+    expect(await run("retire", a, reference.homeGrantID)).toMatchObject({ type: "retired", generation: "3" })
   },
 )
 
