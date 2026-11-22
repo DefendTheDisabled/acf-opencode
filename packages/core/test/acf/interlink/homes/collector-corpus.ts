@@ -188,6 +188,25 @@ function rowTimes(query: Query, ids: readonly string[]) {
   })
 }
 
+/**
+ * Native renders local times in its own process's zone, which the child reports (Bun's test runner runs the service in
+ * UTC; this controller runs in the machine's zone). Render native's own text in that zone, then restore this process's.
+ */
+function inZone<T>(zone: string, render: () => T): T {
+  const had = Object.hasOwn(process.env, "TZ")
+  const was = process.env.TZ
+  const own = Intl.DateTimeFormat().resolvedOptions().timeZone
+  process.env.TZ = zone
+  try {
+    requireFact(Intl.DateTimeFormat().resolvedOptions().timeZone === zone, "The controller cannot render in the child's zone")
+    return render()
+  } finally {
+    if (had) process.env.TZ = was
+    else delete process.env.TZ
+    requireFact(Intl.DateTimeFormat().resolvedOptions().timeZone === own, "The controller's own zone was not restored")
+  }
+}
+
 /** The data's Interlink metadata and origin, as stored, for a local notice: a system origin carries no attested sender. */
 function localFacts(row: NativeRow) {
   const data = object(JSON.parse(row.data))
@@ -731,11 +750,14 @@ export async function unrecordedLaunch(homes: Homes, model: Model, attempt: Atte
     await seen(model, "FixtureUnrecordedReturnInput")
     await idle(a, caller)
     await received(a, returned.return_id, { service: B, session: holder }, { expected: caller })
+    // The zone the restarted A (the passive notice's writer) renders local times in, reported by that exact child.
+    const zone = (await bootA.carrier.clockBeacon()).zone
+    requireFact(typeof zone === "string" && zone.length > 0, "The restarted A child did not report its time zone")
     await homes.stop(bootA.child)
     await homes.stop(bootB.child)
     return { calibration, caller, holder, call, live, atKill, beforeRestart, database, kill, killedPart, owed: owed.id,
       killed: { cut, exit: killed.exit, signal: killed.signal, retired, parked }, hold: { cut: hold, released }, barrier,
-      returned: returned.return_id }
+      returned: returned.return_id, zone }
   })
 
   // ---- Stopped verdicts. ----
@@ -794,14 +816,21 @@ export async function unrecordedLaunch(homes: Homes, model: Model, attempt: Atte
     const tellRow = one(read.told, "told K row")
     requireFact(tellRow.kind === "notice" && tellRow.notice === "delivery" && tellRow.task === driven.owed && tellRow.recipient_session === caller,
       "The told row is not the launch's delivery notice to its caller")
-    const body = InterlinkText.peer.outcome.delivered(driven.owed, b.name, outRow.decided_at, outRow.time_created)
-    const expected = `${InterlinkText.notice.label(driven.owed, tellRow.time_created)}\n${body}`
+    const expected = inZone(driven.zone, () =>
+      `${InterlinkText.notice.label(driven.owed, tellRow.time_created)}\n` +
+      InterlinkText.peer.outcome.delivered(driven.owed, b.name, outRow.decided_at, outRow.time_created))
     const notice = await stopped(homes, a, (query) => nativeRow(query, outRow.told))
     const facts = localFacts(notice)
     requireFact(notice.session === caller && notice.type === "synthetic" && textOf(notice) === expected && facts.kind === "system" &&
       facts.channel === "interlink" && facts.relation.kind === "notice" && facts.relation.task === driven.owed &&
       facts.interlink.kind === "notice" && facts.interlink.task === driven.owed,
       "The passive notice is not native's exact local delivery notice for the launch")
+    // The confusable control: the same text rendered in this controller's own zone must differ when the zones differ.
+    const ownZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+    const ownText = `${InterlinkText.notice.label(driven.owed, tellRow.time_created)}\n` +
+      InterlinkText.peer.outcome.delivered(driven.owed, b.name, outRow.decided_at, outRow.time_created)
+    requireFact(ownZone === driven.zone || (ownText !== expected && textOf(notice) !== ownText),
+      "The stored notice text does not discriminate the child's zone from the controller's")
     const marked = await nativeStoredNotices(a, caller, driven.owed, (value) => value === expected)
     requireFact(marked.length === 1 && marked[0]!.id === outRow.told, "The passive notice is not one marked native stored notice")
     // Promotion to history clears K's payload; a still-pending notice must carry it, passive.
@@ -824,7 +853,7 @@ export async function unrecordedLaunch(homes: Homes, model: Model, attempt: Atte
         fileIdentity: { calibration: driven.calibration, live: driven.live, atKill: driven.atKill, beforeRestart: driven.beforeRestart,
           final: launch.final },
         killed: { ...driven.killed, toolPart: driven.killedPart.part, outbox: launch.owed },
-        restart, hold: driven.hold, barrier: driven.barrier,
+        restart, hold: driven.hold, barrier: driven.barrier, zones: { child: driven.zone, controller: ownZone },
         final: { toolPart: killed, outbox: launch.outbox, passive: notice, passiveText: expected, returned: read.returned },
       },
       proof: {

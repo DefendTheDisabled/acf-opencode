@@ -34,7 +34,8 @@ export async function liveIncarnation(homes: Homes, child: Owned) {
   return { pid: current.pid, born: current.born, at: Date.now() }
 }
 
-export type ClockBeacon = ClockStamp & { readonly cursor: number; readonly cutSequence: number }
+/** `zone`: the child's own time zone at the beacon, when it reported one. */
+export type ClockBeacon = ClockStamp & { readonly cursor: number; readonly cutSequence: number; readonly zone?: string }
 
 export function controlled(homes: Homes, plan: ControlPlan) {
   const { run } = homes
@@ -158,7 +159,7 @@ export function controlled(homes: Homes, plan: ControlPlan) {
         const event = events[index]!
         const sample = readClock(event)
         const cutSequence = sequenceNumber(event.cutSequence)
-        return { ...sample, cursor: index, cutSequence }
+        return { ...sample, cursor: index, cutSequence, ...(typeof event.zone === "string" ? { zone: event.zone } : {}) }
       }, "owned fixture child clock beacon")
     },
     /** H2c: close and read the child's one lag window (see `lagSampler`). Only a boot planned with `lagWindow`. */

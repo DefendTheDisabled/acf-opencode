@@ -197,7 +197,9 @@ export async function driveFixtureChild() {
   const release = (reply: { readonly type?: string; readonly sequence?: number; readonly instruction?: Parameters<typeof arm>[0] }) => {
     if (typeof reply?.sequence !== "number") return
     if (reply.type === "clock-beacon" && reply.sequence === lastClock + 1) {
-      process.send?.({ type: "clock-beacon", sequence: ++lastClock, cutSequence: cuts.sequence, ...fixtureClock() })
+      // `zone`: this process's own time zone, in which native renders local times (Bun's test runner runs it in UTC).
+      process.send?.({ type: "clock-beacon", sequence: ++lastClock, cutSequence: cuts.sequence,
+        zone: Intl.DateTimeFormat().resolvedOptions().timeZone, ...fixtureClock() })
       return
     }
     if (reply.type === "arm-cut") {
