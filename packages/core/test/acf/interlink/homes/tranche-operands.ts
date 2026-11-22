@@ -30,7 +30,11 @@ export function selectedSide(home: PlannedHome): Side {
 
 export function listenerLossSide(name: Plan["case"]): Side | undefined {
   if (name === "K-FI-NH11 (h)") return "a"
-  if (name === "K-FI-NH11 (i)" || name === "K-FI-NH11 (i) control") return "b"
+  if (name === "K-FI-NH11 (i)" || name === "K-FI-NH11 (i) control" || name === "K-FI-R1M1 restart") return "b"
+}
+
+export function isR1m1(name: Plan["case"]) {
+  return name === "K-FI-R1M1 restart" || name === "K-FI-R1M1 no candidate" || name === "K-FI-R1M1 no change"
 }
 
 export function isH2d(name: Plan["case"]) {
@@ -49,10 +53,18 @@ export function selectedPlan(suite: InitialSuite): Plan {
   const plan = plans[initialCases[suite]]
   const loss = listenerLossSide(plan.case)
   if (loss) allowed.add("n-off")
-  if (loss === "b") for (const step of ["arm", "prompt"] as const) allowed.add(step)
+  if (loss === "b" && !isR1m1(plan.case)) for (const step of ["arm", "prompt"] as const) allowed.add(step)
   if (isH2d(plan.case)) for (const step of ["mark", "count", "elapse"] as const) allowed.add(step)
   if (suite === "h-h2d-held") allowed.add("conflict")
   if (suite === "h-end-restart-grace") for (const step of ["clock", "elapse"] as const) allowed.add(step)
+  if (isR1m1(plan.case)) {
+    for (const step of ["endpoint", "elapse", "notices"] as const) allowed.add(step)
+    if (suite === "h-r1m1-restart") allowed.add("notice")
+    const endpoints = plan.steps.filter((step) => step.step === "endpoint")
+    if (endpoints.length !== 2 || endpoints[0]?.home !== "b" || endpoints[1]?.home !== "b" ||
+      endpoints[0].as !== "b.endpoint.before" || endpoints[1].as !== "b.endpoint.after")
+      throw new Error("Expected the two ordered B issued-listener witnesses")
+  }
   if (!plan.setup.a || !plan.setup.b || plan.setup.copy || plan.judgedOn)
     throw new Error("Expected the separately executed two-home plan")
   const losses = plan.steps.filter((step) => step.step === "n-off")
@@ -74,7 +86,12 @@ export function selectedPlan(suite: InitialSuite): Plan {
         throw new Error("Expected only the commissioned first-claim or receiver-decision hold")
     }
     if (step.step === "notice" || step.step === "notices") {
-      if (step.home !== "a" || step.session !== "a.caller" || (step.item !== "note" && step.item !== "queued"))
+      const item = step.item === "note" || step.item === "queued"
+      const r1 = isR1m1(plan.case) && (suite === "h-r1m1-restart"
+        ? step.item === "t" && step.contains === "but its return was not delivered" &&
+          step.as === (step.step === "notice" ? "told" : "told.count")
+        : step.step === "notices" && step.item === undefined && step.contains === "Reconciled with" && step.as === "rounds")
+      if (step.home !== "a" || step.session !== "a.caller" || !(isR1m1(plan.case) ? r1 : item))
         throw new Error("No exact native notice proof for this plan operand")
     }
     if (step.step === "count" && (step.home !== "a" || !step.since || (step.cut !== "k.worker.after-scan" && step.cut !== "n.store.validity-return")))

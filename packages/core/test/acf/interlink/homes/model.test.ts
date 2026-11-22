@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { acceptedCancelReply, cancelFollowup, type Intent, matchesNotice, matchIntent, modelConfig, resolveReply, streamResponse } from "./model"
+import { acceptedCancelReply, cancelFollowup, type Intent, isReconcileNotice, matchesNotice, matchIntent, modelConfig, resolveReply, streamResponse } from "./model"
 
 const body = {
   model: "scripted",
@@ -94,6 +94,21 @@ test("the two planned retirement notices can be co-promoted, not borrowed from o
   expect(matchIntent(request(u, { role: "assistant", content: "Fixture old reply" }, t), step).pairedLabel).toBeUndefined()
   for (const inputs of [[t, t], [t, u, user("Fixture other")], [t, user(u.content.replace("FixtureMessage", "FixtureOther"))]])
     expect(() => matchIntent(request(...inputs), step)).toThrow("Latest native input")
+})
+
+test("the native reconcile receipt has a bare header, the same peer and exactly the planned task finding", () => {
+  const stamp = "2000-01-01 00:00 +00:00"
+  const spans = ["Reconciled with FixtureB (it answered at ", ").\nTask msg_000000 returned at ",
+    ", but its return was not delivered. To read it, run `session_status task:msg_000000 return`, which asks FixtureB for its text."] as const
+  const exact = `[Interlink notice · ${stamp}]\n${spans[0]}${stamp}${spans[1]}${stamp}${spans[2]}`
+  const step: Intent = { label: "FixtureReconcile", cue: { role: "reconcile-return", spans }, reply: { text: "Fixture read" } }
+  const request = (content: string) => ({ ...body, messages: [{ role: "user", content }] })
+  expect(matchIntent(request(exact), step).remoteField).toBe(true)
+  expect(isReconcileNotice(exact)).toBe(true)
+  expect(isReconcileNotice(`Fixture other text\n${exact}`)).toBe(false)
+  for (const wrong of [exact.replace("notice ·", "notice · task msg_000000 ·"), exact.replace("FixtureB", "FixtureA"),
+    exact.replace("msg_000000", "msg_000001"), exact.replace("returned at 2000", "returned at 200"), `${exact}\nFixture extra finding`])
+    expect(() => matchIntent(request(wrong), step)).toThrow("Latest native input")
 })
 
 test("the native title wrapper cannot consume the started session's first-turn cue", () => {

@@ -1,7 +1,7 @@
 // ACF: CP-ocp-115. Component calibration of the harness action, not a K verdict or a two-home H run.
 import { expect, test } from "bun:test"
 import { Effect } from "effect"
-import { listenerLoss } from "../../../../../cli/script/interlink-homes-controls"
+import { issuedLoopbackPort, listenerLoss } from "../../../../../cli/script/interlink-homes-controls"
 import { tmpdir } from "../../../fixture/tmpdir"
 import { frozenMessage, homes, observation, open, pair, run, until } from "../network/transport.fixtures"
 
@@ -9,14 +9,19 @@ test("owned listener loss closes a real in-flight peer session once, not its sib
   await using root = await tmpdir("fixture-listener-loss-")
   const events: Parameters<Parameters<typeof listenerLoss>[0]>[0][] = []
   const target = listenerLoss((event) => events.push(event))
+  let issued: number | undefined
   const fixture = await homes(root.path, {
-    b: { controls: { afterOpen: (server) => target.capture(server, 29) } },
+    b: { controls: { afterOpen: (server) => {
+      issued = issuedLoopbackPort(server)
+      target.capture(server, 29)
+    } } },
   })
   const release = Promise.withResolvers<void>()
   let sent: ReturnType<typeof run> | undefined
   try {
     expect(await open(fixture.a)).toEqual({ type: "open" })
     expect(await open(fixture.b)).toEqual({ type: "open" })
+    expect(issued).toBeGreaterThan(0)
     fixture.b.behaviour.receive = () =>
       Effect.promise(() => release.promise).pipe(Effect.as(observation(fixture.b.material.serviceID)))
     sent = run(fixture.a.transport.deliver(fixture.f.context, fixture.b.material.serviceID,

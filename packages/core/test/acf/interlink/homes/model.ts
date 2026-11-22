@@ -11,6 +11,7 @@ type ResolvedReply = { readonly text: string } | { readonly tool: Tool; readonly
 type Reply = ResolvedReply | { readonly tool: Tool; readonly resolve: () => Promise<unknown> }
 type ExactNotice = { readonly task: string; readonly before: string; readonly after: string }
 type NoticeCue = ExactNotice & { readonly role: "notice"; readonly paired?: { readonly label: string; readonly cue: ExactNotice } }
+type ReconcileCue = { readonly role: "reconcile-return"; readonly spans: readonly [string, string, string] }
 type FixtureInputCue = {
   readonly role: "fixture-input"
   readonly text: string
@@ -31,6 +32,7 @@ export type Intent = {
     | CancelContinuation
     | AcceptedCancelNotice
     | NoticeCue
+    | ReconcileCue
     | FixtureInputCue
   readonly reply: Reply
   readonly expectRemoteField?: boolean
@@ -97,6 +99,7 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
       case "user": return !title && text.includes(cue.text)
       case "fixture-input": return !title && matchesFixtureInput(exactToolText(tail?.content) ?? "", cue) && tail?.role === "user"
       case "tool": return matchedCall(tail)
+      case "reconcile-return": return matchesReconcileReturn(exactToolText(tail?.content) ?? "", cue.spans)
       case "notice": {
         if (!cue.paired) return matchesNotice(text, cue)
         // Only the two named retirement notices may be co-promoted. Check the unanswered native batch,
@@ -139,6 +142,23 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
 const noticeHeader =
   /^\[Interlink notice · task (msg_[A-Za-z0-9_-]+) · \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}\]$/
 const timeText = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}$/
+const bareNoticeHeader = /^\[Interlink notice · \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}\]$/
+
+export function isReconcileNotice(input: string) {
+  const newline = input.indexOf("\n")
+  return newline >= 0 && bareNoticeHeader.test(input.slice(0, newline)) && input.slice(newline + 1).startsWith("Reconciled with ")
+}
+
+/** Reconcile pages have a bare header and one outcome line for the only commissioned task. */
+export function matchesReconcileReturn(input: string, [before, between, after]: ReconcileCue["spans"]) {
+  if (!isReconcileNotice(input)) return false
+  const timeLength = "2000-01-01 00:00 +00:00".length
+  const body = input.slice(input.indexOf("\n") + 1)
+  if (!body.startsWith(before) || !timeText.test(body.slice(before.length, before.length + timeLength))) return false
+  const rest = body.slice(before.length + timeLength)
+  return rest.startsWith(between) && timeText.test(rest.slice(between.length, between.length + timeLength)) &&
+    rest.slice(between.length + timeLength) === after
+}
 
 /** Full native input, not a substring cue. Only the producer's fresh item and clock fields vary. */
 function matchesFixtureInput(input: string, cue: FixtureInputCue) {

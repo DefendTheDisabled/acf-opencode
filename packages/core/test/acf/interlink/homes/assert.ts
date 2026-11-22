@@ -45,9 +45,9 @@ async function fixtureRead<T>(home: Home, read: (database: Database) => T) {
   }
 }
 
-function rows<T>(home: Home, sql: string, ...args: (string | number)[]) {
+function rows<T>(home: Home, sql: string, ...args: (string | number | null)[]) {
   return fixtureRead(home, (database) => {
-    const statement = database.query<T, (string | number)[]>(sql)
+    const statement = database.query<T, (string | number | null)[]>(sql)
     try {
       return statement.all(...args)
     } finally {
@@ -195,15 +195,16 @@ export async function nativeNotice(...args: Parameters<typeof nativeNoticeReceip
 }
 
 /** Count native notices in both locations. A differently worded or unmarked delivery is still a notice. */
-export async function nativeNoticeCandidates(home: Home, session: string, task: string, match: (text: string) => boolean) {
+export async function nativeNoticeCandidates(home: Home, session: string, task: string | undefined, match: (text: string) => boolean) {
+  const target = task ?? null
   const rowsFound = await rows<{ id: string; data: string; source: "pending" | "history" }>(home,
     `SELECT id, payload AS data, 'pending' AS source FROM session_inbox WHERE session_id = ? AND type = 'synthetic'
        AND json_extract(payload, '$.metadata.acf.interlink.kind') = 'notice'
-       AND json_extract(payload, '$.metadata.acf.interlink.task') = ?
+       AND (? IS NULL OR json_extract(payload, '$.metadata.acf.interlink.task') = ?)
      UNION ALL
      SELECT id, data, 'history' AS source FROM session_message WHERE session_id = ? AND type = 'synthetic'
        AND json_extract(data, '$.metadata.acf.interlink.kind') = 'notice'
-        AND json_extract(data, '$.metadata.acf.interlink.task') = ?`, session, task, session, task)
+       AND (? IS NULL OR json_extract(data, '$.metadata.acf.interlink.task') = ?)`, session, target, target, session, target, target)
   return rowsFound.flatMap((row) => {
     const data = object(JSON.parse(row.data))
     return typeof data.text === "string" && match(data.text) ? [{ ...row, text: data.text }] : []

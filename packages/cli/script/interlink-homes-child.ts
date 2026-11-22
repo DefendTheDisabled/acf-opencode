@@ -3,7 +3,7 @@ import type { InterlinkTestComposition } from "@opencode/server/interlink-test"
 import { Effect } from "effect"
 import { lstat, readFile, realpath } from "node:fs/promises"
 import path from "node:path"
-import { type ControlPlan, fixtureCuts, listenerLoss } from "./interlink-homes-controls"
+import { type ControlPlan, fixtureCuts, issuedLoopbackPort, listenerLoss } from "./interlink-homes-controls"
 
 async function ownedFixture() {
   const home = process.env.OPENCODE_TEST_HOME
@@ -207,12 +207,13 @@ export async function driveFixtureChild() {
           ),
         beforePublish: () => cut("n.address.before-publish"),
         afterOpen: (server) => {
-          const sequence = observe("n.listener.after-open")
+          let sequence: number | undefined
           try {
+            sequence = observe("n.listener.after-open", plan.witnessListener ? issuedLoopbackPort(server) : undefined)
             listener?.capture(server, sequence)
           } catch {
             // A missing fixture handle fails the test control, not the real N setup.
-            process.send?.({ type: "listener-capture-failed", sequence })
+            process.send?.({ type: "listener-capture-failed", sequence: sequence ?? observe("n.listener.after-open") })
           }
         },
         beforeOpen: () => cut("n.dispatch.before-open"),

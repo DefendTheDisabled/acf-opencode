@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { Cause, Effect, Exit, Fiber } from "effect"
-import { type CutEvent, fixtureCuts } from "../../../../../cli/script/interlink-homes-controls"
+import { type CutEvent, fixtureCuts, issuedLoopbackPort } from "../../../../../cli/script/interlink-homes-controls"
 import { workerObservations } from "./control"
 
 test("retirement counters keep only observed wait-boundary cuts and successful validity returns", () => {
@@ -19,6 +19,7 @@ test("retirement counters keep only observed wait-boundary cuts and successful v
 })
 
 test("an armed cut distinguishes a defect, interruption, an adjacent observer and an exhausted once", async () => {
+  const before = Date.now()
   const events: CutEvent[] = []
   const plan = fixtureCuts(
     [
@@ -37,9 +38,11 @@ test("an armed cut distinguishes a defect, interruption, an adjacent observer an
     expect(Exit.isFailure(stopped) && Cause.hasInterruptsOnly(stopped.cause)).toBe(true)
   }
   expect(events.map((event) => event.action)).toEqual(["observe", "fail", "observe", "interrupt", "interrupt"])
+  expect(events.every(({ at }) => Number.isSafeInteger(at) && at >= before && at <= Date.now())).toBe(true)
 })
 
 test("only the exact one-time hold can resume; a kill cut stays blocked for the controller", async () => {
+  const before = Date.now()
   const hold = Promise.withResolvers<CutEvent>()
   const kill = Promise.withResolvers<CutEvent>()
   const plan = fixtureCuts(
@@ -56,6 +59,7 @@ test("only the exact one-time hold can resume; a kill cut stays blocked for the 
   const killed = Effect.runFork(plan.cut("k.claim.after-commit"))
   try {
     const [waiting, crashing] = await Promise.all([hold.promise, kill.promise])
+    expect([waiting, crashing].every(({ at }) => Number.isSafeInteger(at) && at >= before && at <= Date.now())).toBe(true)
     expect(waiting.sequence).not.toBe(crashing.sequence)
     expect(plan.resume(crashing.sequence)).toBe(false)
     expect(plan.resume(waiting.sequence)).toBe(true)
@@ -96,6 +100,20 @@ test("competing actions at one named cut fail before any effect runs", () => {
       () => {},
     ),
   ).toThrow("duplicate fixture cut instruction")
+})
+
+test("the issued-listener observation records wall time and its TCP port, never a closed or other interface", () => {
+  const port = 46000
+  const address = (host: string) => () => ({ address: host, port, family: "IPv4" })
+  const events: CutEvent[] = []
+  const cuts = fixtureCuts([], (event) => events.push(event))
+  const before = Date.now()
+  cuts.observe("n.listener.after-open", issuedLoopbackPort({ listening: true, address: address("127.0.0.1") }))
+  expect(events).toEqual([{ type: "cut", name: "n.listener.after-open", action: "observe", sequence: 1, at: expect.any(Number), listenerPort: port }])
+  expect(events[0]!.at).toBeGreaterThanOrEqual(before)
+  expect(events[0]!.at).toBeLessThanOrEqual(Date.now())
+  expect(() => issuedLoopbackPort({ listening: false, address: address("127.0.0.1") })).toThrow("live issued")
+  expect(() => issuedLoopbackPort({ listening: true, address: address("0.0.0.0") })).toThrow("live issued")
 })
 
 test("a running carrier can re-arm a consumed once rule but not an unconsumed one", async () => {

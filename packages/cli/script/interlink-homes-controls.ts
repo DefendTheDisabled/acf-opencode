@@ -14,6 +14,9 @@ export type CutEvent = {
   readonly name: string
   readonly sequence: number
   readonly action: CutInstruction["action"] | "observe"
+  /** Epoch milliseconds on the fixture child's wall clock, when the cut is emitted. */
+  readonly at: number
+  readonly listenerPort?: number
 }
 type Boot = {
   readonly type: "boot"
@@ -22,6 +25,7 @@ type Boot = {
   readonly kernelSettings?: NonNullable<InterlinkTestComposition["kernel"]>["settings"]
   readonly listenerOff?: true
   readonly listenerFault?: true
+  readonly witnessListener?: true
 }
 type Helper = { readonly type: "helper"; readonly args: string[]; readonly fixtureAncestry: boolean }
 type Registry = { readonly type: "registry-guard"; readonly fixtureAncestry: boolean } & (
@@ -36,6 +40,14 @@ type ListenerEvent = {
   readonly sequence: number
   readonly at: number
   readonly openSessions: number
+}
+
+export function issuedLoopbackPort(server: Pick<Http2SecureServer, "address" | "listening">) {
+  const address = server.address()
+  if (!server.listening || !address || typeof address === "string" || address.address !== "127.0.0.1" ||
+    !Number.isInteger(address.port) || address.port < 1 || address.port > 65535)
+    throw new Error("Expected the live issued IPv4 loopback peer listener")
+  return address.port
 }
 
 /** Only this N afterOpen listener and its later accepted sessions, not a count of active HTTP/2 requests. */
@@ -98,8 +110,9 @@ export function fixtureCuts(plan: readonly CutInstruction[], send: (event: CutEv
   return {
     arm,
     // A synchronous port may report a cut but must never pretend to wait or inject an Effect cause.
-    observe(name: string) {
-      const event = { type: "cut", name, sequence: ++sequence, action: "observe" } as const
+    observe(name: string, listenerPort?: number) {
+      const event = { type: "cut", name, sequence: ++sequence, action: "observe", at: Date.now(),
+        ...(listenerPort === undefined ? {} : { listenerPort }) } as const
       send(event)
       return event.sequence
     },
@@ -109,7 +122,7 @@ export function fixtureCuts(plan: readonly CutInstruction[], send: (event: CutEv
         if (rule?.repeat === "once") rules.delete(name)
         const action = rule?.action ?? "observe"
         const id = ++sequence
-        const publish = () => send({ type: "cut", name, sequence: id, action })
+        const publish = () => send({ type: "cut", name, sequence: id, action, at: Date.now() })
         if (action === "observe") return Effect.sync(publish)
         if (action === "fail")
           return Effect.sync(publish).pipe(Effect.andThen(Effect.die(new Error(`Fixture failure at ${name}`))))

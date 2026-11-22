@@ -13,8 +13,9 @@ import {
 import { controlled, type enrolledReference, holdRegistry, liveIncarnation, peerHelper, signedFixtureAddress } from "./control"
 import { type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
-import { acceptedCancelReply, cancelOutcomeItem, type CancelText, matchesNotice, type Intent, type Side, type Tool, type scriptedModel } from "./model"
-import { failureFact, foundSession, isH2d, listenerLossSide, outcomeItem, resolvePlanArgs, selectedSide } from "./tranche-operands"
+import { acceptedCancelReply, cancelOutcomeItem, type CancelText, isReconcileNotice, matchesNotice, matchesReconcileReturn,
+  type Intent, type Side, type Tool, type scriptedModel } from "./model"
+import { failureFact, foundSession, isH2d, isR1m1, listenerLossSide, outcomeItem, resolvePlanArgs, selectedSide } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
 type Carrier = ReturnType<typeof controlled>
@@ -22,10 +23,12 @@ type ToolResult = Awaited<ReturnType<typeof settleTool>>
 type Installed = Awaited<ReturnType<typeof enrolledReference>>
 const exactCohort = new Set<Plan["case"]>(["K-H-RETRY", "K-H-RETRY control", "K-H-PASSIVE", "K-H-PASSIVE control"])
 const knownEnd = "K-FI-END-RESTART-GRACE"
-const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossSide(name) !== undefined || isH2d(name) || name === knownEnd
+const r1m1Restart = "K-FI-R1M1 restart"
+const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossSide(name) !== undefined || isH2d(name) || isR1m1(name) || name === knownEnd
 type Session = { readonly side: Side; readonly id: string }
 type Booted = { readonly child: Owned; readonly carrier: Carrier; readonly cuts: readonly Cut[] }
 type RetirementNotice = { side: Side; label: string; recipient: string; cue: Extract<Intent["cue"], { role: "notice" }>; reply: string }
+type ReconcileProof = { label: string; spans: Extract<Intent["cue"], { role: "reconcile-return" }>["spans"]; reply: string }
 type CancelProof = {
   readonly side: Side
   readonly caller: string
@@ -71,6 +74,9 @@ export class TrancheDriver {
   #cancel?: CancelProof
   #cancelNotice?: string
   #retirementNotices: RetirementNotice[] = []
+  #r1m1Before?: { b: Booted; a: Booted }
+  #returnExpiry?: RetirementNotice
+  #reconcile?: ReconcileProof
   #serial = 0
 
   constructor(homes: Homes, model: Model, installed: Readonly<Record<Side, Installed>>, caseID: Plan["case"]) {
@@ -112,6 +118,7 @@ export class TrancheDriver {
       cuts: cuts.map(({ cut, action, fire }) => ({ name: cut, action, repeat: fire })),
       kernelSettings: boot?.settings,
       listenerOff: boot?.listenerOff,
+      witnessListener: isR1m1(this.caseID) && side === "b" ? true : undefined,
       listenerFault: listenerLossSide(this.caseID) === side &&
         (this.caseID !== "K-FI-NH11 (h)" || cuts.some((rule) => rule.cut === "k.open.before-cut" && rule.action === "hold"))
         ? true : undefined,
@@ -178,7 +185,7 @@ export class TrancheDriver {
   reply(side: Side, step: Extract<Step, { step: "reply" }>) {
     const label = this.#label()
     const strict = strictCue(this.caseID)
-    const message = this.caseID === "K-H-PASSIVE" || this.caseID === "K-H-PASSIVE control"
+    const message = this.caseID === "K-H-PASSIVE" || this.caseID === "K-H-PASSIVE control" || this.caseID === "K-FI-R1M1 no candidate"
     const returned = side === "a" && this.caseID === "K-FI-H2d control"
     const peer = strict && (side === "b" || returned) ? {
       kind: returned ? "return" as const : message ? "message" as const : "task" as const,
@@ -371,6 +378,25 @@ export class TrancheDriver {
     this.#retirementNotices = this.#retirementNotices.filter((notice) => notice.side !== side)
   }
 
+  private armR1m1Notices(holder: string) {
+    const task = outcomeItem(this.metadata, "t")
+    const back = outcomeItem(this.metadata, "back")
+    requireFact(!this.#returnExpiry && !this.#reconcile && this.metadata.back.kind === "return" &&
+      this.metadata.back.delivery === "owed" && this.facts["b.off"] === true,
+      "Expected B's actual owed return after its issued listener closed")
+    const blankTime = InterlinkText.localTime(0)
+    const a = this.home("a").name
+    const b = this.home("b").name
+    const expiry = InterlinkText.peer.outcome.expired({ id: back, kind: "return", task, expires_at: 0,
+      first_sent_at: null, admission: null }, a, false, 0)
+    const pending = this.#returnExpiry = this.retirementIntent("b", holder, back, expiry, "Fixture return expiry read")
+    this.model.enqueue("b", { label: pending.label, cue: pending.cue, reply: { text: pending.reply } })
+    const [first, middle, last, ...extra] = InterlinkText.peer.reconciled(b, 0, [InterlinkText.peer.reconcile.returnNotDelivered(task, b, 0)]).split(blankTime)
+    requireFact(first && middle && last && !extra.length, "Unexpected exact native reconcile notification layout")
+    const proof = this.#reconcile = { label: this.#label(), spans: [first, middle, last], reply: "Fixture reconcile return read" }
+    this.model.enqueue("a", { label: proof.label, cue: { role: "reconcile-return", spans: proof.spans }, reply: { text: proof.reply } })
+  }
+
   private async retireB(as: string) {
     const smoke = this.caseID === "K-H-SMOKE"
     const h2d = isH2d(this.caseID) && this.caseID !== "K-FI-H2d control"
@@ -477,6 +503,15 @@ export class TrancheDriver {
       case "stop": {
         // The accepted control has an actual B input to answer. Do not truncate that response on teardown.
         if (this.caseID === "K-FI-NH11 (i) control" && side === "b") await this.settle(side, prepared("b.h"))
+        if (this.caseID === r1m1Restart && side === "b" && !Object.hasOwn(this.facts, "b.endpoint.after")) {
+          const expiry = this.#returnExpiry
+          requireFact(expiry, "Expected B's actual return expiry before restart")
+          await seen(this.model, expiry.label)
+          await idle(home, expiry.recipient)
+          const notice = await nativeNotice(home, expiry.recipient, expiry.cue.task, (text) => matchesNotice(text, expiry.cue), expiry.reply)
+          await writeNew(path.join(this.homes.run.privateDir, "r1m1-b-expiry.json"), notice)
+          this.#returnExpiry = undefined
+        }
         return this.stop(side)
       }
       case "session": {
@@ -507,6 +542,10 @@ export class TrancheDriver {
         const args = resolvePlanArgs(step.args, this.observation, this.sessions)
         const { result } = await this.call(side, prepared(step.session), step.tool, args)
         this.#record(side, step.as, result, step.tool)
+        if (this.caseID === r1m1Restart && step.as === "back") {
+          requireFact(side === "b" && step.session === "b.h" && step.tool === "interlink" && args.kind === "return", "Wrong R1M1 holder return")
+          this.armR1m1Notices(prepared(step.session))
+        }
         return
       }
       case "until": {
@@ -536,7 +575,16 @@ export class TrancheDriver {
       case "notice": {
         const item = outcomeItem(this.metadata, step.item)
         const id = prepared(step.session)
-        if (this.#cancel?.expected.task === item && this.#cancel.caller === id) {
+        if (this.caseID === r1m1Restart) {
+          const proof = this.#reconcile
+          requireFact(proof && side === "a" && step.item === "t" && step.as === "told" && Object.hasOwn(this.facts, "b.endpoint.after"),
+            "Expected the exact A reconcile notice after B's restart")
+          await seen(this.model, proof.label, step.within)
+          await idle(home, id)
+          const notice = await nativeNoticeReceipt(home, id, item, (text) => matchesReconcileReturn(text, proof.spans), proof.reply)
+          this.status[step.as] = notice.text
+          await writeNew(path.join(this.homes.run.privateDir, "r1m1-a-reconcile.json"), { seq: notice.seq, at: notice.time })
+        } else if (this.#cancel?.expected.task === item && this.#cancel.caller === id) {
           requireFact(step.contains === "Cancel of", "The cancel's plan expects a different native notice")
           this.status[step.as] = await this.cancelNotice(step.within)
         } else {
@@ -552,6 +600,32 @@ export class TrancheDriver {
           }, step.within, "native marked passive notice")
           this.status[step.as] = notice.text
         }
+        return
+      }
+      case "endpoint": {
+        requireFact(isR1m1(this.caseID) && side === "b" && !Object.hasOwn(this.facts, step.as), "Unexpected issued-listener endpoint step")
+        const b = this.running("b")
+        const a = this.running("a")
+        const open = await b.carrier.cut("n.listener.after-open", 0, "observe")
+        const port = open.listenerPort
+        const bBirth = await liveIncarnation(this.homes, b.child)
+        const aBirth = await liveIncarnation(this.homes, a.child)
+        requireFact(typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535 &&
+          port !== home.port && Number.isSafeInteger(open.at) && open.at <= bBirth.at &&
+          b.carrier.events.filter((event) => event.type === "cut" && event.name === "n.listener.after-open").length === 1 &&
+          !b.carrier.events.some((event) => event.type === "listener-capture-failed" && event.sequence === open.sequence),
+          "Only one actual issued B loopback peer listener can supply the endpoint")
+        if (step.as === "b.endpoint.before") {
+          requireFact(!this.#r1m1Before, "Duplicate initial endpoint witness")
+          this.#r1m1Before = { a, b }
+        } else {
+          requireFact(step.as === "b.endpoint.after" && this.#r1m1Before?.a === a &&
+            (this.#r1m1Before.b === b) === (this.caseID === "K-FI-R1M1 no change"),
+            "A must stay the same owned boot, and B must follow the selected restart/control plan")
+        }
+        const endpoint = `https://127.0.0.1:${port}/peer/v1`
+        await writeNew(path.join(this.homes.run.privateDir, `${step.as}.json`), { endpoint, open, aBirth, bBirth })
+        this.facts[step.as] = endpoint
         return
       }
       case "n-off": {
@@ -606,6 +680,16 @@ export class TrancheDriver {
         return
       }
       case "notices": {
+        if (isR1m1(this.caseID)) {
+          const id = prepared(step.session)
+          const restart = this.caseID === r1m1Restart
+          const proof = this.#reconcile
+          requireFact(side === "a" && (restart ? proof && step.item === "t" && step.as === "told.count" :
+            step.item === undefined && step.as === "rounds"), "Unexpected R1M1 notice count")
+          const task = step.item === undefined ? undefined : outcomeItem(this.metadata, step.item)
+          this.facts[step.as] = (await nativeNoticeCandidates(home, id, task, isReconcileNotice)).length
+          return
+        }
         requireFact(step.item === "note" && step.contains === "was delivered to", "No exact native stored-notice selector for this plan")
         const item = outcomeItem(this.metadata, step.item)
         this.facts[step.as] = (await nativeNoticeCandidates(home, prepared(step.session), item,
