@@ -14,7 +14,7 @@ import { controlled, type enrolledReference, holdRegistry, peerHelper } from "./
 import { type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
 import { acceptedCancelReply, cancelOutcomeItem, type CancelText, matchesNotice, type Intent, type Side, type Tool, type scriptedModel } from "./model"
-import { failureFact, foundSession, outcomeItem, resolvePlanArgs, selectedSide } from "./tranche-operands"
+import { failureFact, foundSession, listenerLossSide, outcomeItem, resolvePlanArgs, selectedSide } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
 type Carrier = ReturnType<typeof controlled>
@@ -107,6 +107,9 @@ export class TrancheDriver {
       cuts: cuts.map(({ cut, action, fire }) => ({ name: cut, action, repeat: fire })),
       kernelSettings: boot?.settings,
       listenerOff: boot?.listenerOff,
+      listenerFault: listenerLossSide(this.caseID) === side &&
+        (this.caseID !== "K-FI-NH11 (h)" || cuts.some((rule) => rule.cut === "k.open.before-cut" && rule.action === "hold"))
+        ? true : undefined,
     })
     const child = await this.homes.start(this.home(side), carrier)
     if (fixtureAncestry)
@@ -167,11 +170,12 @@ export class TrancheDriver {
 
   reply(side: Side, step: Extract<Step, { step: "reply" }>) {
     const label = this.#label()
-    const retry = this.caseID === "K-H-RETRY" || this.caseID === "K-H-RETRY control"
-    const cue: Intent["cue"] = exactCohort.has(this.caseID) ? {
+    const strict = exactCohort.has(this.caseID) || listenerLossSide(this.caseID) !== undefined
+    const message = this.caseID === "K-H-PASSIVE" || this.caseID === "K-H-PASSIVE control"
+    const cue: Intent["cue"] = strict ? {
       role: "fixture-input", text: step.to,
       ...(side === "b" ? { peer: {
-         kind: retry ? "task" as const : "message" as const,
+         kind: message ? "message" as const : "task" as const,
          from: `fixture:fixture%2Fscripted%3Adefault@FixtureProject:${foundSession(this.sessions, "a.caller", "a").id}:Local%20device:${this.home("a").name}`,
          clockLabel: this.home("a").name,
       } } : {}),
@@ -252,7 +256,8 @@ export class TrancheDriver {
           pending: InterlinkText.peer.withdrawn.requested(args.cancel, this.home("b").name),
         }
       : undefined
-    armTool(this.model, side, label, { role: exactCohort.has(this.caseID) ? "fixture-input" : "user", text: label },
+    const strict = exactCohort.has(this.caseID) || listenerLossSide(this.caseID) !== undefined
+    armTool(this.model, side, label, { role: strict ? "fixture-input" : "user", text: label },
       { tool, args }, { cancelRetry, remoteField })
     await prompt(this.home(side), id, label)
     const result = cancelRetry ? await this.settleCancel(id, label, side, cancelRetry)
@@ -375,7 +380,11 @@ export class TrancheDriver {
         }
         this.#retirementNotices = []
         return
-      case "stop": return this.stop(side)
+      case "stop": {
+        // The accepted control has an actual B input to answer. Do not truncate that response on teardown.
+        if (this.caseID === "K-FI-NH11 (i) control" && side === "b") await this.settle(side, prepared("b.h"))
+        return this.stop(side)
+      }
       case "session": {
         this.running(side)
         requireFact(!this.sessions.has(step.as), "Duplicate named planned session")
@@ -449,6 +458,26 @@ export class TrancheDriver {
           }, step.within, "native marked passive notice")
           this.status[step.as] = notice.text
         }
+        return
+      }
+      case "n-off": {
+        requireFact(side === listenerLossSide(this.caseID) && !Object.hasOwn(this.facts, step.as),
+          "Only the named home's own issued listener may be closed once")
+        const held = this.#held.get(side)
+        if (this.caseID === "K-FI-NH11 (h)")
+          requireFact(held?.name === "k.open.before-cut", "Expected A held immediately before its link cut")
+        if (this.caseID === "K-FI-NH11 (i)")
+          requireFact(held?.name === "k.decision.before-gate", "Expected B held at its actual receiver decision")
+        if (this.caseID === "K-FI-NH11 (i) control")
+          requireFact(!held && this.calls.get("t")?.result.state === "completed",
+            "The receiver decision control must complete its native call before loss")
+        const { carrier } = this.running(side)
+        const opened = await carrier.cut("n.listener.after-open", 0, "observe")
+        const closed = await carrier.closeListener(opened)
+        if (this.caseID === "K-FI-NH11 (i)")
+          requireFact(closed.openSessions > 0, "The held receiver decision had no owned accepted session to close")
+        await writeNew(path.join(this.homes.run.privateDir, `listener-window-${step.as}.json`), { opened, held, ...closed })
+        this.facts[step.as] = true
         return
       }
       case "notices": {

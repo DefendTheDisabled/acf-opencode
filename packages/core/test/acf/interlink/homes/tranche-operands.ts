@@ -12,6 +12,9 @@ export const initialCases = {
   "h-retry-control": "K-H-RETRY control",
   "h-passive": "K-H-PASSIVE",
   "h-passive-control": "K-H-PASSIVE control",
+  "h-nh11-h": "K-FI-NH11 (h)",
+  "h-nh11-i": "K-FI-NH11 (i)",
+  "h-nh11-i-control": "K-FI-NH11 (i) control",
 } as const
 export type InitialSuite = keyof typeof initialCases
 type FixtureSession = { readonly side: Side; readonly id: string }
@@ -37,6 +40,11 @@ export function selectedSide(home: PlannedHome): Side {
   throw new Error("This tranche proof does not commission a copy home")
 }
 
+export function listenerLossSide(name: Plan["case"]): Side | undefined {
+  if (name === "K-FI-NH11 (h)") return "a"
+  if (name === "K-FI-NH11 (i)" || name === "K-FI-NH11 (i) control") return "b"
+}
+
 /** Refuse an extended plan before allocating homes rather than partially acting on a later tranche. */
 export function selectedPlan(suite: InitialSuite): Plan {
   const allowed = new Set<Step["step"]>([
@@ -47,8 +55,14 @@ export function selectedPlan(suite: InitialSuite): Plan {
   if (suite === "h-passive" || suite === "h-passive-control") for (const step of ["prompt", "notices"] as const) allowed.add(step)
   if (suite === "h-passive") for (const step of ["arm", "store-hold", "store-release", "notice"] as const) allowed.add(step)
   const plan = plans[initialCases[suite]]
+  const loss = listenerLossSide(plan.case)
+  if (loss) allowed.add("n-off")
+  if (loss === "b") for (const step of ["arm", "prompt"] as const) allowed.add(step)
   if (!plan.setup.a || !plan.setup.b || plan.setup.copy || plan.judgedOn)
     throw new Error("Expected the separately executed two-home plan")
+  const losses = plan.steps.filter((step) => step.step === "n-off")
+  if (loss && (losses.length !== 1 || losses[0]?.home !== loss || losses[0].as !== `${loss}.off`))
+    throw new Error("Expected one loss of the commissioned home's issued listener")
   const facts: ReturnType<typeof failureFact>[] = []
   for (const step of plan.steps) {
     if (!allowed.has(step.step)) throw new Error(`Step ${step.step} is outside this tranche proof`)
@@ -58,17 +72,21 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if (step.step === "fact") facts.push(failureFact(step.name))
     if ((step.step === "store-hold" || step.step === "store-release") && step.as !== "guard")
       throw new Error("No commissioned guard with that name")
-    if (step.step === "arm" && (step.home !== "a" || step.cut.cut !== "k.claim.after-commit" ||
-        step.cut.action !== "hold" || step.cut.fire !== "once"))
-      throw new Error("Expected only the commissioned first-claim hold")
+    if (step.step === "arm") {
+      const claim = suite === "h-passive" && step.home === "a" && step.cut.cut === "k.claim.after-commit"
+      const decision = loss === "b" && step.home === "b" && step.cut.cut === "k.decision.before-gate"
+      if ((!claim && !decision) || step.cut.action !== "hold" || step.cut.fire !== "once")
+        throw new Error("Expected only the commissioned first-claim or receiver-decision hold")
+    }
     if ((step.step === "notice" || step.step === "notices") && (step.home !== "a" ||
         step.session !== "a.caller" || (step.item !== "note" && step.item !== "queued")))
       throw new Error("No exact native notice proof for this plan operand")
   }
   const bootCuts = plan.steps.flatMap((step) => step.step === "start" && step.home === "a" ? step.boot?.cuts ?? [] : [])
   const rule = bootCuts[0]
-  if (suite === "h-nh1-held" && !(bootCuts.length === 1 && rule?.cut === "k.branch.after-storage" && rule.action === "hold" && rule.fire === "once"))
-    throw new Error("Expected K's held plan at the exact after-storage cut")
+  const hold = suite === "h-nh1-held" ? "k.branch.after-storage" : suite === "h-nh11-h" ? "k.open.before-cut" : undefined
+  if (hold && !(bootCuts.length === 1 && rule?.cut === hold && rule.action === "hold" && rule.fire === "once"))
+    throw new Error("Expected K's held plan at the commissioned boot cut")
   if (suite === "h-nh1-failed" || suite === "h-nh1-recovered") {
     const fact = facts[0]
     if (facts.length !== 1 || fact?.case !== plan.case || bootCuts.length !== 1 || rule?.cut !== fact.cut || rule.action !== "fail" || rule.fire !== "every")

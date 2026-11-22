@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { failureFact, foundSession, initialCases, initialSuite, outcomeItem, resolvePlanArgs, selectedPlan, selectedSide } from "./tranche-operands"
+import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, outcomeItem, resolvePlanArgs, selectedPlan, selectedSide } from "./tranche-operands"
 
 test("the H carrier selects only wired plans and rejects unwired case surfaces", () => {
   for (const name of Object.keys(initialCases)) {
@@ -11,6 +11,16 @@ test("the H carrier selects only wired plans and rejects unwired case surfaces",
   expect(initialSuite("K-FI-S74")).toBe(false)
   expect(initialSuite("copy")).toBe(false)
   expect(() => selectedSide("copy")).toThrow("does not commission")
+})
+
+test("the N1 plans capture only the specified native listener, not its sibling or every boot", () => {
+  for (const [suite, side] of [["h-nh11-h", "a"], ["h-nh11-i", "b"], ["h-nh11-i-control", "b"]] as const) {
+    const plan = selectedPlan(suite)
+    expect(listenerLossSide(plan.case)).toBe(side)
+    expect(plan.steps.filter((step) => step.step === "n-off")).toEqual([{ step: "n-off", home: side, as: `${side}.off` }])
+  }
+  expect(listenerLossSide(selectedPlan("h-smoke").case)).toBeUndefined()
+  expect(listenerLossSide(selectedPlan("h-passive").case)).toBeUndefined()
 })
 
 test("the failure-count evidence cannot confuse the branch and the rerun", () => {
