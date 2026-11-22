@@ -386,8 +386,25 @@ export const nh1Held = verdict("K-FI-NH1 (d) held", (judge) => {
   )
 })
 
+/**
+ * K-FI-NH1 (d), recovered: the branch fails once, after storage; peer resume's one rerun starts past that cut and K
+ * links. Exactly one failure: none would be the plain path, two a failure that could not recover.
+ */
+export const nh1Recovered = verdict("K-FI-NH1 (d) recovered", (judge) => {
+  judge.that(judge.fact("a.storage.failed") === 1, "exactly one failure: the branch's, not the rerun's")
+  judge.that(links(judge.status("recovered.own"))?.type === "on", "after the rerun: the links line reads on")
+  launch(judge, "recovered", String(judge.fact("b.service")))
+  const atA = judge.rows("a")
+  judge.that(
+    atA.present.scope && atA.present.receipts && atA.present.outbox && atA.present.peerColumns,
+    "A: K's storage complete",
+  )
+  judge.that(atA.outbox.length === 1 && atA.outbox[0]!.id === judge.id("recovered"), "A: the send wrote its one row")
+})
+
 /** K-FI-NH1 (d), failing: the branch fails at every attempt; the status says so and native sends still work. */
 export const nh1Failed = verdict("K-FI-NH1 (d) failed", (judge) => {
+  judge.that(judge.fact("a.prepass.failed") === 2, "both attempts failed: the branch's and peer resume's one rerun")
   judge.that(links(judge.status("failed.own"))?.type === "failed", "the links line reads did not start")
   judge.that(refusal(judge.status("failed.send")) === "failed", "a remote send is refused: did not start")
   const local = judge.metadata("local")
@@ -607,6 +624,7 @@ export const verdicts = {
   "K-H-SMOKE": smoke,
   "K-T-COLLECTOR": collector,
   "K-FI-NH1 (d) held": nh1Held,
+  "K-FI-NH1 (d) recovered": nh1Recovered,
   "K-FI-NH1 (d) failed": nh1Failed,
   "K-FI-NH12 (c)": nh12Ended,
   "K-FI-NH12 (c) control": nh12Kept,

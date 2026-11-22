@@ -347,6 +347,28 @@ routes.live(
       })
       expectPass("K-FI-NH1 (d) held", held)
       expectFail("K-FI-NH1 (d) held", observe({ ...held, rows: { a: two } }), "the refused send wrote nothing")
+      // Recovered: linked after exactly one failure; no failure, or two, is not this case.
+      const recovered = observe({
+        status: { "recovered.own": words.links(undefined) },
+        rows: { a: one },
+        metadata: { recovered: metadata.launch(TASK) },
+        facts: { "b.service": PEER, "a.storage.failed": 1 },
+      })
+      expectPass("K-FI-NH1 (d) recovered", recovered)
+      for (const count of [0, 2])
+        expectFail(
+          "K-FI-NH1 (d) recovered",
+          observe({ ...recovered, facts: { ...recovered.facts, "a.storage.failed": count } }),
+          "exactly one failure",
+        )
+      expectFail(
+        "K-FI-NH1 (d) recovered",
+        observe({
+          ...recovered,
+          status: { "recovered.own": words.links({ type: "failed", cause: "the fixture's failure" }) },
+        }),
+        "the links line reads on",
+      )
       // Storage short of K's: one of its tables absent, as `read.ts` reports it.
       yield* made.base.db.run(sql`DROP TABLE _acf_interlink_in`).pipe(Effect.orDie)
       const partial = yield* snapshot(made)
@@ -359,12 +381,19 @@ routes.live(
         },
         rows: { a: empty },
         metadata: { local: metadata.local("msg_000000000000FixtureHLoc001") },
+        facts: { "a.prepass.failed": 2 },
       })
       expectPass("K-FI-NH1 (d) failed", failed)
       expectFail(
         "K-FI-NH1 (d) failed",
         observe({ ...failed, metadata: { local: metadata.launch("msg_000000000000FixtureHLoc001") } }),
         "a local task still runs natively",
+      )
+      // Recovered after one failure, as the plan's cut at `k.branch.after-storage` gave: not this case.
+      expectFail(
+        "K-FI-NH1 (d) failed",
+        observe({ ...failed, facts: { "a.prepass.failed": 1 } }),
+        "both attempts failed",
       )
     }),
 )
