@@ -76,8 +76,8 @@ test("a planned remote return must carry the exact original task and holder", ()
 })
 
 test("a local recovery input cannot impersonate the attested close report or carry a peer clock", () => {
-  const local = "fixture:fixture%2Fscripted%3Adefault@FixtureProject:ses_000000"
-  const peer = `${local}:Local%20device:FixtureB`
+  const local = "fixture:scripted@FixtureProject:ses_000000"
+  const peer = "fixture:fixture%2Fscripted%3Adefault@0000000000000000000000000000000000000000:ses_000000:Local%20device:FixtureB"
   const at = "2000-01-01 00:00 +00:00"
   const task = "msg_000000"
   const request = (content: string) => ({ ...body, messages: [{ role: "user", content }] })

@@ -9,7 +9,7 @@ import type { Boot, Cut, Plan, Step } from "../peer/h/plans"
 import { seeds } from "../peer/h/seeds"
 import { meets, verdicts, type Observation } from "../peer/h/verdicts"
 import {
-  armTool, firstTurn, idle, nativeNotice, nativeNoticeCandidates, nativeNoticeReceipt, nativePeerRecipient, nativeReplyBetween,
+  armTool, firstTurn, fixtureProjectID, idle, nativeNotice, nativeNoticeCandidates, nativeNoticeReceipt, nativePeerRecipient, nativeReplyBetween,
   nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool, startedInProject, stopFixtureTurn,
   waitForFirstNoSend,
 } from "./assert"
@@ -213,10 +213,10 @@ export class TrancheDriver {
     return `FixtureH${++this.#serial}`
   }
 
-  private fixtureSender(session: string, side: Side, remote = true) {
+  private fixtureSender(session: string, side: Side, remote = true, project = "FixtureProject") {
     const id = foundSession(this.sessions, session, side).id
-    const local = `fixture:fixture%2Fscripted%3Adefault@FixtureProject:${id}`
-    return remote ? `${local}:Local%20device:${this.home(side).name}` : local
+    return remote ? `fixture:fixture%2Fscripted%3Adefault@${project}:${id}:Local%20device:${this.home(side).name}`
+      : `fixture:scripted@${project}:${id}`
   }
 
   async proveSetupLinked(side: Side, phase: "initial" | "after-controls") {
@@ -480,14 +480,18 @@ export class TrancheDriver {
     this.model.enqueue("a", { label: proof.label, cue: { role: "reconcile-return", spans: proof.spans }, reply: { text: proof.reply } })
   }
 
-  private armTaskClose() {
+  private async armTaskClose() {
     requireFact(!this.#taskClose && this.caseID === s75, "Only S75 commissions the native peer Stop report")
     const task = outcomeItem(this.metadata, "t")
+    const holder = foundSession(this.sessions, "b.h", "b").id
+    // The report is built on B's cold recovery, before its project Location is loaded: native attestation omits
+    // the project label and the receiving service prints this actual persisted project ID, not the directory name.
+    const project = await fixtureProjectID(this.home("b"), holder)
     const proof: TaskCloseProof = {
       label: this.#label(),
       cue: { role: "fixture-input", text: InterlinkText.peer.closed(task, this.home("b").name, "stopped"),
-        peer: { kind: "notice", from: this.fixtureSender("b.h", "b"), task, clockLabel: this.home("b").name } },
-      task, caller: foundSession(this.sessions, "a.caller", "a").id, holder: foundSession(this.sessions, "b.h", "b").id,
+        peer: { kind: "notice", from: this.fixtureSender("b.h", "b", true, project), task, clockLabel: this.home("b").name } },
+      task, caller: foundSession(this.sessions, "a.caller", "a").id, holder,
       reply: "Fixture S75 close read",
     }
     this.#taskClose = proof
@@ -767,7 +771,7 @@ export class TrancheDriver {
         }
         const { result } = await this.call(side, prepared(step.session), step.tool, args)
         this.#record(side, step.as, result, step.tool)
-        if (this.caseID === s75 && step.as === "t") this.armTaskClose()
+        if (this.caseID === s75 && step.as === "t") await this.armTaskClose()
         if (this.caseID === r1m1Restart && step.as === "back") {
           requireFact(side === "b" && step.session === "b.h" && step.tool === "interlink" && args.kind === "return", "Wrong R1M1 holder return")
           this.armR1m1Notices(prepared(step.session))

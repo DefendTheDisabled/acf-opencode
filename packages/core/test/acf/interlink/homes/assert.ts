@@ -194,6 +194,15 @@ export async function nativeNoticeReceipt(
   return { id, seq, time, text }
 }
 
+export async function fixtureProjectID(home: Home, sessionID: string) {
+  const facts = await rows<{ project: string; directory: string }>(home,
+    "SELECT project_id AS project, directory FROM session_v2 WHERE id = ?", sessionID)
+  requireFact(facts.length === 1 && /^[0-9a-f]{40}$/.test(facts[0]!.project) &&
+    path.isAbsolute(facts[0]!.directory) && path.relative(home.roots.project, facts[0]!.directory) === "",
+    "The stored sender must name this exact native fixture project")
+  return facts[0]!.project
+}
+
 /** Native user Stop on the already validated fixture session, not the operational Interlink interrupt command. */
 export function stopFixtureTurn(home: Home, recipient: string) {
   requireFact(/^ses_[A-Za-z0-9_-]+$/.test(recipient), "Not an exact owned fixture session ID")
