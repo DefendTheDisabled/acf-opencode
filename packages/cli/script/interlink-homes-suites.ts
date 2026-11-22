@@ -36,7 +36,7 @@ export const initialCases = {
 } as const
 
 export type InitialSuite = keyof typeof initialCases
-const standalone = ["pilot", "pair", "smoke", "n-registry-control", "n-address-control"] as const
+const standalone = ["pilot", "pair", "smoke", "n-registry-control", "n-address-control", "corpus", "corpus-unrecorded"] as const
 export type Suite = (typeof standalone)[number] | InitialSuite
 export const suites: readonly string[] = [...standalone, ...Object.keys(initialCases)]
 

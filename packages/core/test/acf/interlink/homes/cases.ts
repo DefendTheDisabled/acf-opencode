@@ -3,6 +3,7 @@ import path from "node:path"
 import { isSuite, type Suite } from "../../../../../cli/script/interlink-homes-suites"
 import { meets } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
+import { collectorCorpus, corpusRows, unrecordedLaunch, unrecordedRows } from "./collector-corpus"
 import { passiveCorpusEvidence } from "./collector-passive"
 import { controlled, enrolledReference, holdRegistry, liveIncarnation, loadRun, peerHelper, pilot, pilotCase, probeRegistry, signedFixtureAddress, vaultCredentials, workerObservations } from "./control"
 import { type Home, Homes, type Owned, until } from "./home"
@@ -320,11 +321,36 @@ async function trancheRun(homes: Homes, model: Model, attempt: Attempt, suite: I
   return { "Fixture-Collector-Passive.json": { caseID: passiveExportCase.id, data } }
 }
 
+// CP-ocp-115 §2.6: the collector corpus's genuine producers, on the same provisioned and enrolled pair as the H cases.
+type CorpusSuite = "corpus" | "corpus-unrecorded"
+const corpusSuite = (suite: Suite): suite is CorpusSuite => suite === "corpus" || suite === "corpus-unrecorded"
+const corpusCases = (suite: CorpusSuite): readonly Case[] => [rows.provision,
+  ...(windows ? [rows.refusal, rows.ordinaryWindows, rows.wrongOwner] : []), hEnrolled,
+  ...Object.values(suite === "corpus" ? corpusRows : unrecordedRows)]
+
+async function corpusRun(homes: Homes, model: Model, attempt: Attempt, suite: CorpusSuite) {
+  const boot = bootPlan(homes)
+  const { a, b } = await provision(homes, attempt, model, async () => {})
+  const installed = await attempt(hEnrolled, async () => {
+    const value = await enrollPair(homes, a, b, boot)
+    return { value, proof: {
+      observation: "Both stopped helpers enrolled the exact fresh fixture homes",
+      control: "Distinct service/grant IDs matched stored references; no enrolled home was started by this setup",
+      facts: { a: digest(value.a.service), b: digest(value.b.service) },
+    } }
+  })
+  const parties = {
+    a: { home: installed.a.home, service: installed.a.service },
+    b: { home: installed.b.home, service: installed.b.service },
+  }
+  return suite === "corpus" ? collectorCorpus(homes, model, attempt, parties) : unrecordedLaunch(homes, model, attempt, parties)
+}
+
 async function execute(suite: Suite, file: string) {
   // Validate the complete requested K plan before allocating any fixture home or listening socket.
   const plan = initialSuite(suite) ? selectedPlan(suite) : undefined
   const run = await loadRun(file)
-  const schedule = initialSuite(suite) ? trancheCases(suite)
+  const schedule = initialSuite(suite) ? trancheCases(suite) : corpusSuite(suite) ? corpusCases(suite)
     : suite === "pilot" ? [pilotCase] : [...pairCases(), ...(suite === "smoke" ? smokeCases(windows) :
       suite === "n-registry-control" ? [registryControlCase] : suite === "n-address-control" ? [addressControlCase] : [])]
   const homes = new Homes(run)
@@ -376,6 +402,7 @@ async function execute(suite: Suite, file: string) {
     else {
       model = scriptedModel(run.ports.model)
       if (initialSuite(suite) && plan) artifacts = await trancheRun(homes, model, attempt, suite, plan)
+      else if (corpusSuite(suite)) artifacts = await corpusRun(homes, model, attempt, suite)
       else if (suite === "n-registry-control") await registryControl(homes, model, attempt)
       else if (suite === "n-address-control") await addressControl(homes, model, attempt)
       else await canonicalSmoke(homes, model, attempt, (plain) => pair(homes, attempt, model, plain))

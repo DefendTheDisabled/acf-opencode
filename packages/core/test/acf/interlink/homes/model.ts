@@ -9,7 +9,13 @@ export const fixtureAgent = "fixture"
 export const nativeRestartText = "The server restarted while you were working. Continue from where you left off without repeating completed work."
 
 type ResolvedReply = { readonly text: string } | { readonly tool: Tool; readonly args: unknown }
-type Reply = ResolvedReply | { readonly tool: Tool; readonly resolve: () => Promise<unknown> }
+/**
+ * One planned provider rejection, consumed like any step and never a fixture failure. A bodied HTTP 400 whose message
+ * matches none of native's overflow, auth, policy, quota or rate patterns classifies as a non-retryable invalid request
+ * (`ai/src/provider-error.ts`), so native sends no second request and stores `400 <message>`.
+ */
+export type ScriptedRejection = { readonly error: { readonly status: 400; readonly message: string } }
+type Reply = ResolvedReply | { readonly tool: Tool; readonly resolve: () => Promise<unknown> } | ScriptedRejection
 type ExactNotice = { readonly task: string; readonly before: string; readonly after: string }
 type NoticeCue = ExactNotice & { readonly role: "notice"; readonly paired?: { readonly label: string; readonly cue: ExactNotice } }
 type ReconcileCue = { readonly role: "reconcile-return"; readonly spans: readonly [string, string, string] }
@@ -221,7 +227,24 @@ export function cancelFollowup(step: Intent, shape: CancelShape | undefined): In
   }
 }
 
-export async function resolveReply(reply: Reply): Promise<ResolvedReply> {
+export const scriptedRejectionMessage = "FixtureScriptedRejection"
+
+/** The exact planned rejection body: the `{error:{message}}` layout native decodes. */
+function assertRejection(reply: ScriptedRejection) {
+  if (Object.keys(reply).length !== 1 || Object.keys(reply.error).length !== 2 || reply.error.status !== 400 ||
+    reply.error.message !== scriptedRejectionMessage)
+    throw new Error("Only the one pinned scripted rejection is commissioned")
+}
+
+export function rejectionResponse(reply: ScriptedRejection) {
+  assertRejection(reply)
+  return new Response(JSON.stringify({ error: { message: reply.error.message } }), {
+    status: 400,
+    headers: { "content-type": "application/json" },
+  })
+}
+
+export async function resolveReply(reply: Exclude<Reply, ScriptedRejection>): Promise<ResolvedReply> {
   // A receiver can read the task before the sender records the tool success that supplies its item ID.
   // Resolve these arguments only for a matched real input, never guess the ID or synthesize a receipt.
   return "resolve" in reply ? { tool: reply.tool, args: await reply.resolve() } : reply
@@ -309,6 +332,7 @@ export function scriptedModel(modelPort: number) {
     for (const step of steps) {
       if (("text" in step.cue && !step.cue.text.trim()) || !/^Fixture[A-Za-z0-9-]+$/.test(step.label) || labels.has(step.label))
         throw new Error("Fixture model needs a distinct label and exact native input cue")
+      if ("error" in step.reply) assertRejection(step.reply)
       labels.add(step.label)
       queue[side].push(step)
     }
@@ -367,6 +391,7 @@ export function scriptedModel(modelPort: number) {
         })
         if (step.hold) await releaseOrClose(step.hold, closing.signal)
         if (closing.signal.aborted) return new Response(null, { status: 503 })
+        if ("error" in step.reply) return rejectionResponse(step.reply)
         return streamResponse(await resolveReply(step.reply), call)
       } catch (error) {
         // Never copy request bodies or provider headers into errors. Parse errors may quote the actual input.

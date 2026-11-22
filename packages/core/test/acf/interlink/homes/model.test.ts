@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test"
-import { acceptedCancelReply, cancelFollowup, type Intent, isReconcileNotice, matchesNotice, matchIntent, modelConfig, nativeRestartText, resolveReply, streamResponse } from "./model"
+import { AIError } from "@opencode/ai/effect"
+import { classifyProviderFailure, isRetryable, providerErrorMessage } from "../../../../../ai/src/provider-error"
+import {
+  acceptedCancelReply, cancelFollowup, type Intent, isReconcileNotice, matchesNotice, matchIntent, modelConfig, nativeRestartText,
+  rejectionResponse, resolveReply, scriptedModel, scriptedRejectionMessage, streamResponse,
+} from "./model"
 
 const body = {
   model: "scripted",
@@ -304,6 +309,65 @@ test("a matched receiver can defer its return arguments until the actual sender 
   source.resolve("msg_000000FixtureObserved")
   expect(await encoded).toContain("msg_000000FixtureObserved")
   expect(calls).toBe(1)
+})
+
+test("the one planned rejection is a bodied, non-retryable 400 that native stores as its exact text", async () => {
+  const response = rejectionResponse({ error: { status: 400, message: scriptedRejectionMessage } })
+  const body = await response.text()
+  expect(response.status).toBe(400)
+  expect(body).toBe(`{"error":{"message":"${scriptedRejectionMessage}"}}`)
+  const message = providerErrorMessage(body)
+  expect(message).toBe(scriptedRejectionMessage)
+  const reason = classifyProviderFailure({ message: message!, status: 400, rawBody: body })
+  expect(reason._tag).toBe("InvalidRequest")
+  expect("classification" in reason ? reason.classification : undefined).toBeUndefined()
+  expect(isRetryable(new AIError({ reason }))).toBe(false)
+  // A different status, message or extra field is not the commissioned rejection.
+  for (const wrong of [
+    { error: { status: 401, message: scriptedRejectionMessage } },
+    { error: { status: 400, message: "prompt is too long" } },
+    { error: { status: 400, message: scriptedRejectionMessage, code: "x" } },
+  ])
+    expect(() => rejectionResponse(wrong as never)).toThrow("pinned scripted rejection")
+})
+
+test("a held planned rejection is consumed as a step, recorded as no failure, and answered only after release", async () => {
+  const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })
+  const port = free.port!
+  await free.stop(true)
+  const model = scriptedModel(port)
+  try {
+    const held = Promise.withResolvers<void>()
+    model.enqueue("b", {
+      label: "FixtureRejected",
+      cue: { role: "user", text: "FixtureCurrent" },
+      reply: { error: { status: 400, message: scriptedRejectionMessage } },
+      hold: held.promise,
+    })
+    expect(() => model.enqueue("b", {
+      label: "FixtureRejectedWrong", cue: { role: "user", text: "FixtureOther" },
+      reply: { error: { status: 500, message: scriptedRejectionMessage } } as never,
+    })).toThrow("pinned scripted rejection")
+    let answered = false
+    const request = fetch(`http://127.0.0.1:${port}/b/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${model.password}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(async (response) => {
+      answered = true
+      return { status: response.status, text: await response.text() }
+    })
+    await Bun.sleep(100)
+    expect(answered).toBe(false)
+    expect(model.observations().map((step) => step.label)).toEqual(["FixtureRejected"])
+    held.resolve()
+    expect(await request).toEqual({ status: 400, text: `{"error":{"message":"${scriptedRejectionMessage}"}}` })
+    model.assertConsumed()
+  } finally {
+    const closed = await model.close()
+    expect(closed.failures).toEqual([])
+    expect(closed.unconsumed).toEqual([])
+  }
 })
 
 test("model config uses built-in provider at the one explicit loopback route", () => {
