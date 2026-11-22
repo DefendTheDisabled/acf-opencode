@@ -213,7 +213,11 @@ export async function driveFixtureChild() {
       }
       return
     }
-    if (reply.type === "resume") resume(reply.sequence)
+    if (reply.type === "resume") {
+      // The release fence: every cut this child emitted before the held work continues has a sequence at most this one.
+      process.send?.({ type: "resumed", sequence: reply.sequence, cutSequence: cuts.sequence, ...fixtureClock() })
+      resume(reply.sequence)
+    }
     if (reply.type === "close-listener" && listener && !listener.close(reply.sequence))
       process.send?.({ type: "listener-close-refused", sequence: reply.sequence })
   }

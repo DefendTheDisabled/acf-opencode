@@ -151,6 +151,91 @@ export function stoppedReservation(rows: ReservationRows | undefined, item: stri
   return row.recipient_session
 }
 
+/**
+ * The ordered milestones of a plan whose timing or fences matter: boots, stops, reads, delays (with their length),
+ * clocks, guard holds, cut holds, counts, kills, N fixtures and status waits (with their predicate). A validator
+ * compares this subsequence, so a delay moved, shortened or detached from the fence it brackets is refused.
+ */
+export function milestones(plan: Plan) {
+  return plan.steps.flatMap((step) => {
+    switch (step.step) {
+      case "start": return [`start:${step.home}${step.as ? `:${step.as}` : ""}`]
+      case "stop": return [`stop:${step.home}`]
+      case "read": return [`read:${step.home}:${step.as}`]
+      case "elapse": return [`elapse:${step.ms}`]
+      case "clock": return [`clock:${step.as}`]
+      case "store-hold": case "store-release": return [`${step.step}:${step.as}`]
+      case "reached": case "release": return [`${step.step}:${step.home}:${step.cut}`]
+      case "count": return [`count:${step.home}:${step.cut}:${step.as}${step.since ? `:${step.since}` : ""}`]
+      case "killed": return [`killed:${step.home}:${step.cut}`]
+      case "n-fixture": return [`n-fixture:${step.of}`]
+      case "until": return [`until:${step.home}:${step.as ?? ""}:${JSON.stringify(step.until)}`]
+      default: return []
+    }
+  }).join(",")
+}
+
+/**
+ * H2c's exchange durations are wall-clock differences (K bins rows by wall time). A phase whose wall and monotonic
+ * durations differ beyond the tolerance had its wall clock stepped: its comparison is inconclusive, never scored.
+ */
+export function steppedExchange(facts: Readonly<Record<string, unknown>>, tolerance: number) {
+  for (const phase of ["free", "held"] as const) {
+    const read = (key: string) => {
+      const value = facts[key]
+      if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`Missing H2c clock ${key}`)
+      return value
+    }
+    const wall = read(`${phase}.end`) - read(`${phase}.start`)
+    const mono = read(`${phase}.end.mono`) - read(`${phase}.start.mono`)
+    if (mono < 0 || Math.abs(wall - mono) > tolerance) return { phase, wall, mono }
+  }
+}
+
+const linkedPair = (plan: Plan) => plan.setup.a?.state === "linked" && plan.setup.b?.state === "linked"
+
+/** H2c: B stopped, its free boot and exchange, stopped; the guard held across the held boot and exchange; then read. */
+export function validateH2c(plan: Plan) {
+  const boots = plan.steps.flatMap((step) => step.step === "start" ? [step] : [])
+  if (!linkedPair(plan) || boots.length !== 2 || boots.some((boot, index) => boot.home !== "b" || boot.as !== ["free", "held"][index] ||
+      boot.boot?.settings?.bootStageMs !== H2C_STAGE_MS || Object.keys(boot.boot).length !== 1 ||
+      Object.keys(boot.boot.settings).length !== 1) ||
+      milestones(plan) !== "stop:b,start:b:free,clock:free.start,clock:free.end,stop:b,store-hold:guard,start:b:held," +
+        "clock:held.start,clock:held.end,store-release:guard,stop:b,read:b:b")
+    throw new Error("Expected H2c's two timed B boots, the guard across the held one, and four ordered exchange clocks")
+}
+
+/** Check 1: the reserved start killed at B, A stopped, the one profile end, then B's one plain boot (the control's under the guard). */
+export function validateCheck1(plan: Plan, control: boolean) {
+  const fixture = plan.steps.filter((step) => step.step === "n-fixture")
+  const reserved = "reached:b:k.tx.before-commit,release:b:k.tx.before-commit,killed:b:k.tx.before-commit,stop:a,n-fixture:a,"
+  const expected = control
+    ? `${reserved}store-hold:guard,start:b,until:b:b.off:{"links":"links-off"},store-release:guard,elapse:10000,stop:b,read:b:b`
+    : `${reserved}start:b,until:b:b.on:{"links":"on"},until:b::{"scopes":"ended"},stop:b,read:b:b`
+  if (!linkedPair(plan) || fixture.length !== 1 || fixture[0]?.name !== "later-profile-end" || fixture[0].of !== "a" ||
+      milestones(plan) !== expected || plan.steps.some((step) => step.step === "start" && step.boot !== undefined))
+    throw new Error("Expected check 1's exact stopped profile end and B's one later boot")
+}
+
+/** Check 2: one A boot holding N's home lease once; 3 s and the held count inside the hold; links on, then the after count. */
+export function validateCheck2(plan: Plan) {
+  const boots = plan.steps.flatMap((step) => step.step === "start" ? [step] : [])
+  const rule = boots[0]?.boot?.cuts?.[0]
+  if (plan.setup.a?.state !== "enrolled-stopped" || plan.setup.b?.state !== "linked" || boots.length !== 1 ||
+      boots[0]?.boot?.cuts?.length !== 1 || rule?.cut !== "n.lease.acquired" || rule.action !== "hold" || rule.fire !== "once" ||
+      Object.keys(boots[0].boot).length !== 1 ||
+      milestones(plan) !== "start:a,reached:a:n.lease.acquired,elapse:3000,count:a:k.branch.after-storage:held.storage," +
+        `release:a:n.lease.acquired,until:a:linked.own:{"links":"on"},count:a:k.branch.after-storage:after.storage,stop:a,read:a:a`)
+    throw new Error("Expected CHECK-2's one lease-held A boot, its window and count inside the hold, then links on and the after count")
+}
+
+/** K's check-1 fixture step names its stopped home by `of`, never `home`; only A's later profile end is commissioned. */
+export function nFixtureOperand(step: Step) {
+  if (step.step !== "n-fixture" || "home" in step || step.of !== "a" || step.name !== "later-profile-end")
+    throw new Error("Only A's later profile end, named by `of`, is a commissioned N fixture")
+  return "a" as const
+}
+
 /** Refuse an extended plan before allocating homes rather than partially acting on a later tranche. */
 export function selectedPlan(suite: InitialSuite): Plan {
   const allowed = new Set<Step["step"]>([
@@ -178,46 +263,19 @@ export function selectedPlan(suite: InitialSuite): Plan {
   if (suite === "h-end-restart-grace") for (const step of ["clock", "elapse"] as const) allowed.add(step)
   if (suite === "h-h2c") {
     for (const step of ["clock", "store-hold", "store-release"] as const) allowed.add(step)
-    // Two timed B boots, free then held, with the raised stage bound and nothing else; four exchange clocks.
-    const boots = plan.steps.flatMap((step) => step.step === "start" ? [step] : [])
-    const clocks = plan.steps.flatMap((step) => step.step === "clock" ? [step.as] : [])
-    if (boots.length !== 2 || boots.some((boot, index) => boot.home !== "b" || boot.as !== ["free", "held"][index] ||
-      boot.boot?.settings?.bootStageMs !== H2C_STAGE_MS || Object.keys(boot.boot).length !== 1 ||
-      Object.keys(boot.boot.settings).length !== 1) ||
-      clocks.join() !== "free.start,free.end,held.start,held.end")
-      throw new Error("Expected H2c's two timed B boots and four exchange clocks")
+    validateH2c(plan)
   } else if (plan.steps.some((step) => step.step === "start" && step.as !== undefined))
     throw new Error("Only H2c names a timed boot")
   if (isCheck1(plan.case)) {
     allowed.add("n-fixture")
     const control = suite === "h-check-1-control"
     if (control) for (const step of ["store-hold", "store-release", "elapse"] as const) allowed.add(step)
-    // The reserved start, A stopped, the one stopped profile end; then B's one boot (the control's under the guard).
-    const order = plan.steps.flatMap((step) => ["killed", "stop", "n-fixture", "store-hold", "start", "store-release", "elapse", "read"]
-      .includes(step.step) ? [`${step.step}:${"home" in step ? step.home : "of" in step ? step.of : ""}`] : [])
-    const fixture = plan.steps.filter((step) => step.step === "n-fixture")
-    if (fixture.length !== 1 || fixture[0]?.name !== "later-profile-end" || fixture[0].of !== "a" ||
-      order.join() !== (control
-        ? "killed:b,stop:a,n-fixture:a,store-hold:,start:b,store-release:,elapse:,stop:b,read:b"
-        : "killed:b,stop:a,n-fixture:a,start:b,stop:b,read:b") ||
-      plan.steps.some((step) => step.step === "start" && step.boot !== undefined))
-      throw new Error("Expected check 1's exact stopped profile end and B's one later boot")
+    validateCheck1(plan, control)
   }
   const check2 = suite === "h-check-2"
   if (check2) {
     for (const step of ["elapse", "count"] as const) allowed.add(step)
-    // One A boot holding N's home lease once; the two whole-boot storage counts, held then after; one 3 s window.
-    const boots = plan.steps.flatMap((step) => step.step === "start" ? [step] : [])
-    const rule = boots[0]?.boot?.cuts?.[0]
-    const counts = plan.steps.flatMap((step) => step.step === "count" ? [`${step.home}:${step.cut}:${step.as}:${step.since ?? ""}`] : [])
-    const holds = plan.steps.flatMap((step) => step.step === "reached" || step.step === "release" ? [`${step.step}:${step.home}:${step.cut}`] : [])
-    if (plan.setup.a?.state !== "enrolled-stopped" || boots.length !== 1 || boots[0]?.home !== "a" ||
-      boots[0].boot?.cuts?.length !== 1 || rule?.cut !== "n.lease.acquired" || rule.action !== "hold" || rule.fire !== "once" ||
-      Object.keys(boots[0].boot).length !== 1 ||
-      counts.join() !== "a:k.branch.after-storage:held.storage:,a:k.branch.after-storage:after.storage:" ||
-      holds.join() !== "reached:a:n.lease.acquired,release:a:n.lease.acquired" ||
-      plan.steps.filter((step) => step.step === "elapse").map((step) => step.ms).join() !== "3000")
-      throw new Error("Expected CHECK-2's one lease-held A boot, its two storage counts and one window")
+    validateCheck2(plan)
   } else if (plan.steps.some((step) => step.step === "start" && step.boot?.cuts?.some((rule) => rule.cut === "n.lease.acquired")))
     throw new Error("Only CHECK-2 holds N's home lease")
   if (isR1m1(plan.case)) {

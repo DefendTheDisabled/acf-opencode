@@ -181,6 +181,20 @@ export function controlled(homes: Homes, plan: ControlPlan) {
     resume(cut: CutEvent) {
       assertAction(cut, "hold").process.send({ type: "resume", sequence: cut.sequence })
     },
+    /**
+     * Resume a held cut and return the child's release fence: its acknowledgement, sent on the same IPC stream just
+     * before it lets the held work continue, with the cut sequence it had emitted by then.
+     */
+    async resumeFenced(cut: CutEvent): Promise<ClockBeacon> {
+      const cursor = events.length
+      assertAction(cut, "hold").process.send({ type: "resume", sequence: cut.sequence })
+      return wait(() => {
+        const index = events.findIndex((event, i) => i >= cursor && event.type === "resumed" && event.sequence === cut.sequence)
+        if (index < 0) return
+        const event = events[index]!
+        return { ...readClock(event), cursor: index, cutSequence: sequenceNumber(event.cutSequence) }
+      }, "owned fixture child release fence")
+    },
     async crash(cut: CutEvent) {
       const child = assertAction(cut, "kill")
       await homes.stop(child, "crash")

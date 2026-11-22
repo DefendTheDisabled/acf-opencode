@@ -29,9 +29,11 @@ export type LagWindow = {
   readonly toMono: number
 }
 /**
- * Ticks run only when the event loop is free, so a gap between two ticks bounds any synchronous span inside it from
- * above (by at most one interval). The report is the raw gap, never reduced by the interval: it over-reports, it cannot
- * hide a span. Reading it ends the window.
+ * The maximum event-loop gap through the child's report. Ticks run only when the loop is free, so a synchronous span
+ * inside the window lies within one inter-tick gap: the largest gap bounds every such span from above. It is not the
+ * span's measurement: scheduling, descheduling, other callbacks and IPC delivery can also widen a gap. The raw gap
+ * is reported, never reduced: a small gap is a conservative bound inside the window, a large one needs diagnosis or a
+ * quiet comparison, never attribution to N. Work after the window closes is not covered. Reading it ends the window.
  */
 export function lagSampler(interval = lagIntervalMs) {
   const now = () => Number(process.hrtime.bigint()) / 1e6

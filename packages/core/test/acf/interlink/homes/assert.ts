@@ -466,6 +466,65 @@ export async function settleTool(home: Home, session: string, model: Model, labe
   return { ...identity, ...terminal }
 }
 
+/** A live-read verdict input, by its native identity, for the stopped re-read before scoring. */
+export type Attested =
+  | { readonly kind: "tool"; readonly name: string; readonly session: string; readonly call: string; readonly message: string;
+      readonly state: "completed" | "error"; readonly output: string; readonly metadata?: unknown }
+  | { readonly kind: "notice"; readonly name: string; readonly session: string; readonly id: string; readonly text: string }
+
+/** Key-order-independent JSON, for comparing a stored value read twice. */
+export function canonicalJSON(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJSON).join(",")}]`
+  if (value !== null && typeof value === "object")
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJSON((value as Record<string, unknown>)[key])}`).join(",")}}`
+  return JSON.stringify(value) ?? "undefined"
+}
+
+/**
+ * Re-read live verdict inputs from a stopped fixture's database (the path its `offlineDatabase` returned): each tool part
+ * by (session, call), each notice by its row ID, through the same split/inline precedence. Returns the stopped values
+ * and every difference; the caller reports a difference as a finding and never reconciles it. Read-only; finalized.
+ */
+export function stoppedAttestation(file: string, entries: readonly Attested[]) {
+  const database = new Database(file, { readonly: true, create: false, strict: true })
+  try {
+    const part = database.query<{ message_id: string; data: string }, [string, string, string, string]>(
+      `SELECT message_id, data FROM session_part WHERE session_id = ? AND type = 'tool' AND call_id = ?
+       UNION ALL
+       SELECT m.id, p.value FROM session_message m JOIN json_each(m.data, '$.content') p
+       WHERE m.session_id = ? AND m.type = 'assistant' AND json_extract(p.value, '$.type') = 'tool'
+         AND json_extract(p.value, '$.id') = ?
+         AND NOT EXISTS (SELECT 1 FROM session_part s WHERE s.message_id = m.id)`)
+    const row = database.query<{ session: string; data: string }, [string, string]>(
+      `SELECT session_id AS session, data FROM session_message WHERE id = ?
+       UNION ALL SELECT session_id, payload FROM session_inbox WHERE id = ?`)
+    try {
+      return entries.map((entry) => {
+        if (entry.kind === "tool") {
+          const found = part.all(entry.session, entry.call, entry.session, entry.call)
+          if (found.length !== 1) return { entry, stopped: undefined, difference: `${found.length} stopped parts for ${entry.call}` }
+          const terminal = toolOutput(object(object(JSON.parse(found[0]!.data)).state))
+          const stopped = { message: found[0]!.message_id, ...terminal }
+          const same = stopped.message === entry.message && stopped.state === entry.state && stopped.output === entry.output &&
+            canonicalJSON(stopped.state === "completed" ? stopped.metadata : undefined) === canonicalJSON(entry.metadata)
+          return { entry, stopped, difference: same ? undefined : "live and stopped tool part differ" }
+        }
+        const found = row.all(entry.id, entry.id)
+        if (found.length !== 1) return { entry, stopped: undefined, difference: `${found.length} stopped rows for ${entry.id}` }
+        const text = object(JSON.parse(found[0]!.data)).text
+        const stopped = { session: found[0]!.session, text }
+        const same = stopped.session === entry.session && text === entry.text
+        return { entry, stopped, difference: same ? undefined : "live and stopped notice differ" }
+      })
+    } finally {
+      part.finalize()
+      row.finalize()
+    }
+  } finally {
+    database.close(true)
+  }
+}
+
 export function toolOutput(state: Record<string, unknown>) {
   if (state.status === "error") {
     const message = object(state.error).message

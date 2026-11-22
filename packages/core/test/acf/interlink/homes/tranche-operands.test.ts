@@ -1,7 +1,69 @@
 import { expect, test } from "bun:test"
 import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first-prompt"
-import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
-  selectedPlan, selectedSide, stoppedReservation, wakeBoot, windowPlan } from "./tranche-operands"
+import { plans, type Plan, type Step } from "../peer/h/plans"
+import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
+  resolvePlanArgs, selectedPlan, selectedSide, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateH2c, wakeBoot,
+  windowPlan } from "./tranche-operands"
+
+/** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
+function changed(name: Plan["case"], edit: (steps: Step[]) => void): Plan {
+  const plan = structuredClone(plans[name]) as Plan & { steps: Step[] }
+  edit(plan.steps)
+  return plan
+}
+const at = (steps: Step[], predicate: (step: Step) => boolean) => steps.findIndex(predicate)
+
+test("timing and fence validators accept K's plans and refuse near misses", () => {
+  expect(() => validateH2c(plans["K-FI-H2c"])).not.toThrow()
+  expect(() => validateCheck1(plans["K-H-CHECK-1"], false)).not.toThrow()
+  expect(() => validateCheck1(plans["K-H-CHECK-1 control"], true)).not.toThrow()
+  expect(() => validateCheck2(plans["K-H-CHECK-2"])).not.toThrow()
+  // The control's 10 s window shortened, or moved before the guard's release.
+  expect(() => validateCheck1(changed("K-H-CHECK-1 control", (steps) => {
+    const index = at(steps, (step) => step.step === "elapse")
+    steps[index] = { ...steps[index], ms: 1 } as Step
+  }), true)).toThrow()
+  expect(() => validateCheck1(changed("K-H-CHECK-1 control", (steps) => {
+    const index = at(steps, (step) => step.step === "elapse")
+    const [elapse] = steps.splice(index, 1)
+    steps.splice(at(steps, (step) => step.step === "store-release"), 0, elapse!)
+  }), true)).toThrow()
+  // CHECK-2's 3 s window moved after the release, or its held count after the release, or B not linked.
+  expect(() => validateCheck2(changed("K-H-CHECK-2", (steps) => {
+    const [elapse] = steps.splice(at(steps, (step) => step.step === "elapse"), 1)
+    steps.splice(at(steps, (step) => step.step === "release") + 1, 0, elapse!)
+  }))).toThrow()
+  expect(() => validateCheck2(changed("K-H-CHECK-2", (steps) => {
+    const [count] = steps.splice(at(steps, (step) => step.step === "count"), 1)
+    steps.splice(at(steps, (step) => step.step === "release") + 1, 0, count!)
+  }))).toThrow()
+  expect(() => validateCheck2({ ...plans["K-H-CHECK-2"], setup: { ...plans["K-H-CHECK-2"].setup, b: { state: "enrolled-stopped" } } })).toThrow()
+  // H2c's held clocks outside the guard, or the free boot's stage bound changed.
+  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
+    const [release] = steps.splice(at(steps, (step) => step.step === "store-release"), 1)
+    steps.splice(at(steps, (step) => step.step === "clock" && step.as === "held.end"), 0, release!)
+  }))).toThrow()
+  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
+    const index = at(steps, (step) => step.step === "start" && step.as === "free")
+    steps[index] = { ...steps[index], boot: { settings: { bootStageMs: 2_000 } } } as Step
+  }))).toThrow()
+})
+
+test("check 1's N fixture is routed by `of` alone", () => {
+  expect(nFixtureOperand({ step: "n-fixture", name: "later-profile-end", of: "a" })).toBe("a")
+  expect(() => nFixtureOperand({ step: "n-fixture", name: "later-profile-end", of: "b" })).toThrow()
+  expect(() => nFixtureOperand({ step: "n-fixture", name: "later-profile-end", of: "a", home: "a" } as unknown as Step)).toThrow()
+})
+
+test("an H2c exchange with a stepped wall clock is caught even when row membership could survive", () => {
+  const clean = { "free.start": 1_000, "free.start.mono": 50, "free.end": 4_000, "free.end.mono": 3_050,
+    "held.start": 10_000, "held.start.mono": 9_050, "held.end": 19_000, "held.end.mono": 18_050 }
+  expect(steppedExchange(clean, 1_000)).toBeUndefined()
+  // Held truly took 9 s; a 4 s backward step before its end scores 5 s on the wall (under a 6 s limit).
+  expect(steppedExchange({ ...clean, "held.end": 15_000 }, 1_000)).toEqual({ phase: "held", wall: 5_000, mono: 9_000 })
+  expect(steppedExchange({ ...clean, "free.end": 9_000 }, 1_000)?.phase).toBe("free")
+  expect(() => steppedExchange({ ...clean, "held.end.mono": undefined }, 1_000)).toThrow("Missing H2c clock")
+})
 
 test("the H carrier selects only wired plans and rejects unwired case surfaces", () => {
   for (const name of Object.keys(initialCases)) {

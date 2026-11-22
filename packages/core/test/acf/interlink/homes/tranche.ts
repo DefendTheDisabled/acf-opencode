@@ -4,15 +4,16 @@ import { fixtureClock, type ClockStamp, type CutEvent } from "../../../../../cli
 import { s74PromptDelay, type FirstTaskPromptEvent } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { peerDefaults } from "../../../../src/acf/interlink/contract"
 import { defaults as networkDefaults } from "../../../../src/acf/interlink/network/settings"
+import { InterlinkNetworkText } from "../../../../src/acf/interlink/network/text"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { offline, type KRows } from "../peer/h/read"
 import { H2C_STAGE_MS, H2D_CLOCK_STEP_TOLERANCE_MS, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
 import { seeds } from "../peer/h/seeds"
-import { meets, verdicts, type Observation } from "../peer/h/verdicts"
+import { links, meets, verdicts, type Observation } from "../peer/h/verdicts"
 import {
-  armTool, firstTurn, fixtureProjectID, idle, nativeNotice, nativeNoticeCandidates, nativeNoticeReceipt, nativePeerRecipient, nativeReplyBetween,
-  nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool, startedInProject, stopFixtureTurn,
-  stoppedRestartReceipt, waitForFirstNoSend,
+  armTool, type Attested, canonicalJSON, firstTurn, fixtureProjectID, idle, nativeNotice, nativeNoticeCandidates, nativeNoticeReceipt,
+  nativePeerRecipient, nativeReplyBetween, nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool,
+  startedInProject, stopFixtureTurn, stoppedAttestation, stoppedRestartReceipt, waitForFirstNoSend,
 } from "./assert"
 import { type ClockBeacon, controlled, countedCuts, type enrolledReference, holdRegistry, holdRegistryStopped, laterProfileEnd,
   liveIncarnation, peerHelper, signedFixtureAddress, windowCuts } from "./control"
@@ -20,9 +21,9 @@ import { ForcedFixtureStop, type Home, type Homes, type Owned, until } from "./h
 import { object, writeNew } from "./manifest"
 import { acceptedCancelReply, cancelOutcomeItem, type CancelText, isReconcileNotice, matchesFixtureInput, matchesNotice, matchesReconcileReturn,
   type Intent, type Side, type Tool, type scriptedModel } from "./model"
-import { CaseInconclusive } from "./report"
-import { failureFact, foundSession, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
-  s74LocalProbes, s74PeerProbes, selectedSide, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
+import { CaseInconclusive, digest } from "./report"
+import { failureFact, foundSession, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
+  s74LocalProbes, s74PeerProbes, selectedSide, steppedExchange, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
 type Carrier = ReturnType<typeof controlled>
@@ -38,7 +39,8 @@ const h2cCase = "K-FI-H2c"
 const check2Case = "K-H-CHECK-2"
 const h2cClocks = ["free.start", "free.end", "held.start", "held.end"] as const
 const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossSide(name) !== undefined || isH2d(name) ||
-  isR1m1(name) || waitingCase(name) !== undefined || plannedCrash(name) !== undefined || name === knownEnd || name === h2cCase
+  isR1m1(name) || waitingCase(name) !== undefined || plannedCrash(name) !== undefined || name === knownEnd || name === h2cCase ||
+  name === check2Case
 type Session = { readonly side: Side; readonly id: string }
 type Booted = { readonly child: Owned; readonly carrier: Carrier; readonly cuts: readonly Cut[] }
 type QuietWindow = {
@@ -58,6 +60,8 @@ function h2cInput(text: string) {
   return { phase: match[1] as "free" | "held", kind }
 }
 
+/** A boot's own origin: before its first IPC event and first cut, so `windowCuts` validates the whole stream to a beacon. */
+const bootOrigin: ClockBeacon = { at: 0, mono: 0, cursor: -1, cutSequence: 0 }
 const elapsed = (from: ClockStamp, to: ClockStamp) => ({ wall: to.at - from.at, mono: to.mono - from.mono })
 const stepped = (duration: ReturnType<typeof elapsed>) => Math.abs(duration.wall - duration.mono) > H2D_CLOCK_STEP_TOLERANCE_MS
 type RetirementNotice = { side: Side; label: string; recipient: string; cue: Extract<Intent["cue"], { role: "notice" }>; reply: string }
@@ -127,7 +131,7 @@ export class TrancheDriver {
   #startRecipient?: string
   #cancelOutcomeItem?: string
   #cancel?: CancelProof
-  #cancelNotice?: string
+  #cancelNotice?: { readonly id: string; readonly text: string }
   #retirementNotices: RetirementNotice[] = []
   #r1m1Before?: { b: Booted; a: Booted }
   #returnExpiry?: RetirementNotice
@@ -139,6 +143,10 @@ export class TrancheDriver {
   #s74Original?: { readonly entered: FirstTaskPromptEvent; readonly call: string; readonly response: Response; readonly boot: Booted }
   readonly #s74Starts = new Map<FirstPromptCandidate["name"], FirstPromptCandidate & { readonly response: Response; readonly title: string }>()
   readonly #s74Proved = new Set<FirstPromptCandidate["name"]>()
+  /** Every live-read verdict input (`status`, `metadata`), by native identity, re-read stopped before scoring. */
+  readonly #attested: (Attested & { readonly side: Side })[] = []
+  #check2Release?: ClockBeacon
+  #check1?: { readonly item: string; readonly recipient: string; readonly context: string; readonly admission: string; readonly record: string }
   #serial = 0
 
   constructor(homes: Homes, model: Model, installed: Readonly<Record<Side, Installed>>, caseID: Plan["case"]) {
@@ -446,11 +454,14 @@ export class TrancheDriver {
     const home = this.home(side)
     this.running(side)
     const caller = await session(home, this.#label())
-    this.status[`${side}.setup.${phase}`] = await until(async () => {
+    const name = `${side}.setup.${phase}`
+    const result = await until(async () => {
       const { result } = await this.call(side, caller, "session_status", { mode: "peers" }, true)
       requireFact(result.state === "completed", "Native setup status did not complete")
-      return meets({ links: "on" }, result.output) ? result.output : undefined
+      return meets({ links: "on" }, result.output) ? result : undefined
     }, 60_000, `actual linked setup at ${side}`)
+    this.status[name] = result.output
+    this.#attestTool(side, name, result)
   }
 
   async proveFreshEnrolled(side: Side) {
@@ -465,8 +476,89 @@ export class TrancheDriver {
     requireFact(!this.calls.has(name), "Duplicate recorded planned call")
     this.calls.set(name, { side, result })
     this.status[name] = result.output
+    this.#attestTool(side, name, result)
     if (tool === "interlink" && result.state === "completed" && typeof result.metadata === "object" && result.metadata !== null)
       this.metadata[name] = object(result.metadata)
+  }
+
+  #attestTool(side: Side, name: string, result: ToolResult) {
+    this.#attested.push({ kind: "tool", side, name, session: result.session, call: result.call, message: result.message,
+      state: result.state, output: result.output, ...(result.state === "completed" ? { metadata: result.metadata } : {}) })
+  }
+
+  /**
+   * Co-owner check 1: with every home stopped, N's own issuer and guarded writer publish A's later profile end. Before it,
+   * stopped B names the exact pending uncreated start and its scope for A; the receipt binds that scope's admission.
+   */
+  private async publishProfileEnd(side: "a") {
+    const a = this.#stopped.get(side)
+    requireFact(isCheck1(this.caseID) && a && !this.boots.size && this.#crashDatabase.has("b") && !this.#check1 &&
+      !Object.hasOwn(this.facts, "profile-end.at"), "Expected check 1's one stopped profile end")
+    // `offlineDatabase` proves each home stopped and its roots intact; only B's stopped K rows are read.
+    await this.homes.offlineDatabase(this.home("a"))
+    const before = offline(await this.homes.offlineDatabase(this.home("b")))
+    const item = outcomeItem(this.metadata, "s")
+    const recipient = stoppedReservation(before, item, this.installed.a.service)
+    const scopes = before.scopes.filter((scope) => scope.peer_service === this.installed.a.service)
+    requireFact(scopes.length === 1 && scopes[0]!.state !== "ended", "Stopped B must hold one live scope for A before the profile end")
+    const receipt = await laterProfileEnd(this.homes, a, this.installed.a)
+    requireFact(receipt.admission === scopes[0]!.admission, "The published profile end does not name B's stored admission for A")
+    this.#check1 = { item, recipient, context: scopes[0]!.context, admission: receipt.admission, record: receipt.record }
+    await writeNew(path.join(this.homes.run.privateDir, "n-fixture-later-profile-end.json"), {
+      ...receipt, before: { item, recipient, scope: scopes[0] } })
+    this.facts["profile-end.at"] = receipt.at
+  }
+
+  /** Check 1's adapter witnesses (not K's verdict): the positive's end names this record; the control's cause is store-busy. */
+  private proveCheck1() {
+    const proof = this.#check1
+    const b = this.snapshots.b
+    requireFact(proof && b, "Check 1 needs its stopped profile end and B's stopped final rows")
+    const scope = b.scopes.find((row) => row.peer_service === this.installed.a.service && row.context === proof.context)
+    requireFact(scope && scope.admission === proof.admission, "Stopped B lost the scope the profile end named")
+    if (this.caseID === "K-H-CHECK-1") {
+      requireFact(scope.state === "ended" && canonicalJSON(scope.reason) === canonicalJSON({ what: "ended", records: [proof.record] }),
+        "B's scope did not end by exactly the published profile-end record")
+    } else {
+      const off = links(this.status["b.off"] ?? "")
+      requireFact(off?.type === "links-off" && off.cause === InterlinkNetworkText.failure("store-busy"),
+        "The control's links-off cause is not N's store-busy observation")
+      requireFact(scope.state !== "ended" && stoppedReservation(b, proof.item, this.installed.a.service) === proof.recipient,
+        "The control's scope ended or its reservation changed")
+    }
+  }
+
+  #attestNotice(side: Side, name: string, session: string, notice: { readonly id: string; readonly text: string }) {
+    this.#attested.push({ kind: "notice", side, name, session, id: notice.id, text: notice.text })
+  }
+
+  /**
+   * Before scoring: every live-read verdict input re-read from its stopped home (CP-113 §2.20: a part can be republished
+   * after it first completed). The stopped values are what the verdict scores; any difference is a finding to report.
+   */
+  private async attestStopped() {
+    const results = []
+    for (const side of ["a", "b"] as const) {
+      const entries = this.#attested.filter((entry) => entry.side === side)
+      if (!entries.length) continue
+      const file = await this.homes.offlineDatabase(this.home(side))
+      results.push(...stoppedAttestation(file, entries).map((result) => ({ side, ...result })))
+    }
+    const differences = results.filter((result) => result.difference !== undefined)
+    await writeNew(path.join(this.homes.run.privateDir, "stopped-attestation.json"), {
+      scope: "Each live-read verdict input re-read from its stopped home before scoring; the verdict scores the stopped values",
+      count: results.length, differences: differences.length,
+      entries: results.map(({ side, entry, stopped, difference }) => ({ side, kind: entry.kind, name: entry.name, difference,
+        live: digest(canonicalJSON(entry)), stopped: stopped === undefined ? null : digest(canonicalJSON(stopped)), ...(difference ? { entry, stopped } : {}) })),
+    })
+    requireFact(!differences.length, `FINDING: ${differences.length} live verdict input(s) differ from the stopped database; see stopped-attestation.json`)
+    for (const { entry, stopped } of results) {
+      if (entry.kind === "tool" && stopped && "output" in stopped) {
+        this.status[entry.name] = stopped.output
+        if (entry.name in this.metadata && stopped.state === "completed") this.metadata[entry.name] = object(stopped.metadata)
+      } else if (entry.kind === "notice" && stopped && "text" in stopped && typeof stopped.text === "string") this.status[entry.name] = stopped.text
+    }
+    return results.length
   }
 
   reply(side: Side, step: Extract<Step, { step: "reply" }>) {
@@ -656,7 +748,7 @@ export class TrancheDriver {
     this.#cancelOutcomeItem = item
     this.facts["cancel.notice.seq"] = notice.seq
     this.facts["cancel.notice.at"] = notice.time
-    return this.#cancelNotice = notice.text
+    return this.#cancelNotice = { id: notice.id, text: notice.text }
   }
 
   private passiveMatcher(id: string) {
@@ -1019,6 +1111,8 @@ export class TrancheDriver {
       this.facts[`${step.as}.mono`] = stamp.mono
       return
     }
+    // K's check-1 fixture names its stopped home by `of`, not `home`: dispatch it before the generic home requirement.
+    if (step.step === "n-fixture") return this.publishProfileEnd(nFixtureOperand(step))
     const side = "home" in step ? selectedSide(step.home) : undefined
     requireFact(side, `Unsupported step in the first selected H proof: ${step.step}`)
     const home = this.home(side)
@@ -1102,12 +1196,15 @@ export class TrancheDriver {
       }
       case "until": {
         const args = resolvePlanArgs(step.args, this.observation, this.sessions)
-        const output = await until(async () => {
+        const result = await until(async () => {
           const { result } = await this.call(side, prepared(step.session), "session_status", args)
           requireFact(result.state === "completed", "Native status poll did not complete")
-          return meets(step.until, result.output) ? result.output : undefined
+          return meets(step.until, result.output) ? result : undefined
         }, step.within, "K's status predicate")
-        if (step.as) this.status[step.as] = output
+        if (step.as) {
+          this.status[step.as] = result.output
+          this.#attestTool(side, step.as, result)
+        }
         return
       }
       case "arm": {
@@ -1141,10 +1238,13 @@ export class TrancheDriver {
           await idle(home, id)
           const notice = await nativeNoticeReceipt(home, id, item, (text) => matchesReconcileReturn(text, proof.spans), proof.reply)
           this.status[step.as] = notice.text
+          this.#attestNotice(side, step.as, id, notice)
           await writeNew(path.join(this.homes.run.privateDir, "r1m1-a-reconcile.json"), { seq: notice.seq, at: notice.time })
         } else if (this.#cancel?.expected.task === item && this.#cancel.caller === id) {
           requireFact(step.contains === "Cancel of", "The cancel's plan expects a different native notice")
-          this.status[step.as] = await this.cancelNotice(step.within)
+          const notice = await this.cancelNotice(step.within)
+          this.status[step.as] = notice.text
+          this.#attestNotice(side, step.as, id, notice)
         } else {
            requireFact(step.item === "note" && step.contains === "was delivered to", "No exact native notice selector for this plan")
            const [notice] = await until(async () => {
@@ -1157,6 +1257,7 @@ export class TrancheDriver {
              return matches
           }, step.within, "native marked passive notice")
           this.status[step.as] = notice.text
+          this.#attestNotice(side, step.as, id, notice)
         }
         return
       }
@@ -1249,18 +1350,6 @@ export class TrancheDriver {
         const endpoint = `https://127.0.0.1:${port}/peer/v1`
         await writeNew(path.join(this.homes.run.privateDir, `${step.as}.json`), { endpoint, open, aBirth, bBirth })
         this.facts[step.as] = endpoint
-        return
-      }
-      case "n-fixture": {
-        // Co-owner check 1: with every home stopped, N's own issuer and guarded writer publish A's later profile end.
-        const a = this.#stopped.get("a")
-        requireFact(isCheck1(this.caseID) && side === "a" && step.name === "later-profile-end" && a && !this.boots.size &&
-          this.#crashDatabase.has("b") && !Object.hasOwn(this.facts, "profile-end.at"), "Expected check 1's one stopped profile end")
-        // `offlineDatabase` proves each home stopped and its roots intact; it opens no database.
-        for (const other of ["a", "b"] as const) await this.homes.offlineDatabase(this.home(other))
-        const receipt = await laterProfileEnd(this.homes, a, this.installed.a)
-        await writeNew(path.join(this.homes.run.privateDir, "n-fixture-later-profile-end.json"), receipt)
-        this.facts["profile-end.at"] = receipt.at
         return
       }
       case "n-off": {
@@ -1358,7 +1447,11 @@ export class TrancheDriver {
       case "release": {
         const cut = this.#held.get(side)
         requireFact(cut?.name === step.cut, "Expected this home's exact reached hold")
-        this.running(side).carrier.resume(cut)
+        // CHECK-2's lease release keeps the child's own fence: every cut before the held work continued.
+        if (this.caseID === check2Case && cut.name === "n.lease.acquired") {
+          requireFact(!this.#check2Release, "CHECK-2 releases its lease hold once")
+          this.#check2Release = await this.running(side).carrier.resumeFenced(cut)
+        } else this.running(side).carrier.resume(cut)
         this.#held.delete(side)
         if (this.caseID === s75 && cut.name === "k.resume.before-gate") await this.settleTaskClose()
         const unready = this.#unready.get(side)
@@ -1395,11 +1488,22 @@ export class TrancheDriver {
       !Object.hasOwn(this.facts, step.as), "Uncommissioned CHECK-2 cut count")
     const boot = this.running(side)
     const beacon = await boot.carrier.clockBeacon()
-    const hits = boot.carrier.events.slice(0, beacon.cursor)
-      .filter((event) => event.type === "cut" && event.name === step.cut)
+    // The whole boot's cut stream to the beacon, complete and in emission order (no IPC gap), not a prefix sample.
+    const stream = windowCuts(boot.carrier.events, bootOrigin, beacon)
+    const hits = stream.filter((event) => event.name === step.cut)
+    let fence: { release: ClockBeacon; before: number; after: number } | undefined
+    if (step.as === "after.storage") {
+      // The held count's claim, carried through the actual release: no storage hit up to the child's release fence,
+      // exactly the one hit after it.
+      const release = this.#check2Release
+      requireFact(release && release.cursor < beacon.cursor && release.cutSequence <= beacon.cutSequence, "CHECK-2's release fence is missing")
+      const before = hits.filter((event) => event.sequence <= release.cutSequence).length
+      fence = { release, before, after: hits.length - before }
+      requireFact(before === 0, "A storage hit preceded the lease's actual release")
+    }
     await writeNew(path.join(this.homes.run.privateDir, `cuts-${step.as}.json`), {
-      cut: step.cut, scope: "every hit of this exact boot's child before its own clock beacon", beacon, events: hits,
-      birth: boot.child.birth,
+      cut: step.cut, scope: "every hit of this exact boot's child, complete to its own clock beacon", beacon, events: hits,
+      streamLength: stream.length, ...(fence ? { fence } : {}), birth: boot.child.birth,
     })
     this.facts[step.as] = hits.length
   }
@@ -1419,6 +1523,7 @@ export class TrancheDriver {
   }
 
   async evidence(plan: Plan) {
+    const attested = await this.attestStopped()
     requireFact(!this.#failureFact, "A requested post-rerun failure count was not observed")
     requireFact(!this.#retirementNotices.length, "A commissioned native retirement reply was not witnessed")
     requireFact(this.#markedWindows === windowMarks(this.caseID).length && (!this.#markedWindows || this.#quietWindow?.finish),
@@ -1435,6 +1540,15 @@ export class TrancheDriver {
           "The original interrupted native call must own the stopped local reservation")
       }
       await writeNew(path.join(this.homes.run.privateDir, this.caseID === s74 ? "s74-native-restart.json" : "rk2c-native-restart.json"), proof)
+    }
+    if (isCheck1(this.caseID)) this.proveCheck1()
+    if (this.caseID === h2cCase) {
+      const step = steppedExchange(this.facts, H2D_CLOCK_STEP_TOLERANCE_MS)
+      await writeNew(path.join(this.homes.run.privateDir, "h2c-exchange-clocks.json"), {
+        scope: "Each phase's exchange on the controller's wall and monotonic clocks", tolerance: H2D_CLOCK_STEP_TOLERANCE_MS,
+        stepped: step ?? null,
+      })
+      if (step) throw new CaseInconclusive(`H2c's ${step.phase} exchange: wall ${step.wall} ms against monotonic ${step.mono} ms; rerun`)
     }
     if (this.caseID === s75) {
       const notice = this.#taskClose
@@ -1469,6 +1583,7 @@ export class TrancheDriver {
     await writeNew(path.join(this.homes.run.privateDir, "tranche-evidence.json"), {
       case: plan.case,
       ...this.observation,
+      stoppedAttested: attested,
       verdict,
     })
     return verdict
@@ -1509,6 +1624,8 @@ export async function runInitialPlan(
     }
     if (compare) requireFact(comparedRemote, "K's smoke never reached the native remote-status comparison")
     if (driver.boots.has("b")) await driver.stop("b")
+    // Every verdict input is re-read stopped, so a home the plan left running stops here, after its last step.
+    if (driver.boots.has("a")) await driver.stop("a")
     driver.model.assertConsumed()
     return await driver.evidence(plan)
   } finally {
