@@ -72,8 +72,18 @@ function child(env: Record<string, string | undefined>, argv = command) {
   })()
   return {
     process,
+    started,
     /** The stderr read so far, while the child runs. */
     seen: () => seen,
+    /** When `marker` first appears on stderr, within `ms`. */
+    reached: async (marker: string, ms: number) => {
+      const deadline = performance.now() + ms
+      while (!seen.includes(marker)) {
+        if (performance.now() > deadline) throw new Error(`Timed out waiting for ${JSON.stringify(marker)}`)
+        await Bun.sleep(25)
+      }
+      return performance.now()
+    },
     exited: (ms: number) =>
       Promise.race([process.exited.then(() => performance.now() - started), Bun.sleep(ms).then(() => undefined)]),
     stderr,
@@ -156,24 +166,29 @@ test.if(!windows)(
       if (release === "busy") throw new Error("Fixture lease unexpectedly busy")
       let released = false
       cleanup.push(() => released || release())
-      const mixed = child(enrolled.env)
+      // The enrolled start through the test carrier, so its store's existing `vault-resolved` point reports when it
+      // has opened the vault, immediately before its lease attempt; the same managed start as the command line's.
+      const mixed = child(enrolled.env, carrier)
       cleanup.push(() => mixed.end())
       const plain = child(native.env)
       cleanup.push(() => plain.end())
-      // The witness that the enrolled start met the held lease: its own port stays free for six seconds and it
-      // registers nothing. A start that skipped N, or left it before the lease, would bind that free port at once.
+      const contended = await mixed.reached("FIXTURE-STORE-CUT vault-resolved\n", 60_000)
+      // The witness that it met the held lease: no lease report, and its own port stays free with nothing registered
+      // for six seconds. A taken lease reports; a fault before contention, or a start that skipped N, binds at once.
       for (const at of [3_000, 6_000]) {
-        await Bun.sleep(3_000)
+        await Bun.sleep(Math.max(0, at - (performance.now() - contended)))
         expect([at, await Bun.file(enrolled.registration).exists()]).toEqual([at, false])
+        expect(mixed.seen()).not.toContain("FIXTURE-N-CUT n.lease.acquired")
       }
       // Still free: the foreign listener binds it (an earlier bind would make this throw), then the lease is released.
       foreign(enrolled.port)
       release()
       released = true
       const [shared, own] = await Promise.all([mixed.exited(60_000), plain.exited(60_000)])
-      // One window from the first contention: about 15 s in all, not 6 s plus a fresh 15 s.
-      expect(shared).toBeGreaterThanOrEqual(14_500)
-      expect(shared).toBeLessThan(19_500)
+      // One window from the first contention: about 15 s in all from it, not 6 s plus a fresh 15 s.
+      const window = mixed.started + shared! - contended
+      expect(window).toBeGreaterThanOrEqual(14_500)
+      expect(window).toBeLessThan(19_500)
       expect(own).toBeGreaterThanOrEqual(14_500)
       for (const value of [mixed, plain]) {
         expect(value.process.exitCode).not.toBe(75)
@@ -198,10 +213,7 @@ test.if(!windows)(
     try {
       await waitForRegistration(h.registration)
       // The bootstrap's cut follows registration: wait for its own report before stopping the child.
-      for (let attempt = 0; !driven.seen().includes("FIXTURE-N-CUT n.bootstrap.before-registry\n"); attempt++) {
-        if (attempt === 600) throw new Error("Timed out waiting for the bootstrap's cut")
-        await Bun.sleep(50)
-      }
+      await driven.reached("FIXTURE-N-CUT n.bootstrap.before-registry\n", 30_000)
       await stop(h.registration)
       expect(await driven.exited(30_000)).toBeDefined()
       const stderr = await driven.stderr
