@@ -340,6 +340,15 @@ export class TrancheDriver {
     const planned = this.#s74Starts.get(name)
     requireFact(step.home === "a" && planned && boot !== this.#s74Original?.boot && typeof this.facts["linked.at"] === "number" &&
       !Object.hasOwn(this.facts, `${step.as}.exists`), "S74 native probe must use the known restarted reservation")
+    // Every hook event this boot's child has reported so far, kept before the check so a failed probe shows which
+    // first preparation the hook actually held. A record only: it decides nothing.
+    await writeNew(path.join(this.homes.run.privateDir, `s74-hook-${step.as}.json`), {
+      planned: { name, item: planned.item, recipient: planned.recipient },
+      linkedAt: this.facts["linked.at"],
+      at: fixtureClock(),
+      events: [...this.s74Events(boot, undefined, "entered"), ...this.s74Events(boot, undefined, "elapsed")],
+      birth: boot.child.birth,
+    })
     const hits = this.s74Events(boot, planned.item, "entered")
     const [entered] = hits
     requireFact(hits.length === 1 && entered && entered.session === planned.recipient && matchesFixtureInput(entered.text, planned.cue),
