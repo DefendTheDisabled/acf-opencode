@@ -3,8 +3,8 @@
 // `notSent`, `unknown` (uncertain) and `deferred` on a message, and a cancel's `notSent` while the worker sleeps
 // toward the minute check (K-H-SMOKE's case). A busy claim of a named row, which commits nothing, bumps the latch
 // directly. Each has a control whose due time existed before the worker's first scan. The worker's own claim that
-// reads busy leaves a short backoff deadline; its control has a later due time already present. Retries every 300 ms
-// here. Synthetic IDs only.
+// reads busy is retried on K's reread steps (1, 2, then 5 s): once, three times in a row, and once with an earlier
+// wake that must not shorten the step. Retries every 300 ms here. Synthetic IDs only.
 import { expect } from "bun:test"
 import { eq } from "drizzle-orm"
 import { Effect } from "effect"
@@ -110,9 +110,9 @@ const until = (ready: () => boolean, ms = 3_000) =>
   })
 
 /** Waits up to 3 s (ten retry intervals) for the row to be accepted. */
-const accepting = (row: Effect.Effect<InterlinkPeerDispatch.OutRow>) =>
+const accepting = (row: Effect.Effect<InterlinkPeerDispatch.OutRow>, ms = 3_000) =>
   Effect.gen(function* () {
-    const end = Date.now() + 3_000
+    const end = Date.now() + ms
     while ((yield* row).delivery !== "accepted" && Date.now() < end) yield* Effect.sleep("25 millis")
   })
 
@@ -188,56 +188,77 @@ routes.live("K-T-RETRYWAKE, the busy claim's control: the row is due before the 
 )
 
 /**
- * The worker's own claim reads busy once, on an idle home with no open relationship: a message's inline attempt
- * gets `notSent`, and the worker's claim at its due time is the one busy read. `later`: a task already owed and due
- * after that read, so a later deadline is present without the backoff.
+ * The worker's own claim reads busy `times` times in a row, on an idle home with no open relationship: a message's
+ * inline attempt gets `notSent`, and the worker's claims from its due time on are the busy reads. Each retry waits
+ * K's reread step (`rereadSteps`: 1, 2, then 5 s), so the gaps between the reads, and from the last one to the claim,
+ * are those steps. `later`: a task in the same group already owed and due after the first busy read, so the worker
+ * wakes before the step; the group still waits for its step, and both rows are claimed then.
  */
-const workerBusy = (later: boolean) =>
+const workerBusy = (times: number, later: boolean) =>
   Effect.gen(function* () {
-    const busy = { armed: false, at: 0 }
+    const busy = { left: 0, at: [] as number[] }
     const a = yield* home(
       (kind, n) => (kind === "message" && n === 1 ? notSent : kind === "task" ? taskAccepted : messageAccepted),
       () => {
-        if (!busy.armed) return valid
-        busy.armed = false
-        busy.at = Date.now()
+        if (busy.left === 0) return valid
+        busy.left--
+        busy.at.push(Date.now())
         return "busy"
       },
     )
     yield* a.idle
     const due = Date.now() + 800
-    if (later) {
-      const task = yield* a.write("task")
+    const task = later ? yield* a.write("task") : undefined
+    if (task !== undefined)
       yield* a.made.base.db
         .update(InterlinkPeerTables.OutboxTable)
         .set({ next_attempt_at: due })
         .where(eq(InterlinkPeerTables.OutboxTable.id, task as never))
         .run()
         .pipe(Effect.orDie)
-    }
     const id = yield* a.write("message")
     yield* a.made.dispatch.attempt(PEER, CONTEXT, [id])
     expect([(yield* a.row(id)).delivery, (yield* a.row(id)).attempts]).toEqual(["owed", 1])
-    // The next read of N is the worker's claim at the row's due time, 300 ms on.
-    busy.armed = true
-    yield* accepting(a.row(id))
+    // The next reads of N are the worker's claims from the row's due time, 300 ms on.
+    busy.left = times
+    const steps = [1_000, 2_000, 5_000].slice(0, times)
+    yield* accepting(
+      a.row(id),
+      steps.reduce((sum, step) => sum + step, 2_000),
+    )
     const row = yield* a.row(id)
-    expect([busy.armed, busy.at > 0, row.delivery, row.attempts, a.sent.get(id)]).toEqual([
-      false,
-      true,
+    expect([busy.left, busy.at.length, row.delivery, row.attempts, a.sent.get(id)]).toEqual([
+      0,
+      times,
       "accepted",
       2,
       2,
     ])
-    // Claimed at the later due time already present, else within the backoff and not at once.
-    if (later) expect(row.last_attempt_at!).toBeGreaterThanOrEqual(due)
-    else expect(row.last_attempt_at! - busy.at).toBeGreaterThanOrEqual(900)
-    if (!later) expect(row.last_attempt_at! - busy.at).toBeLessThan(2_000)
+    // Each gap is its reread step, never shorter and not much longer: from each busy read to the next, and from the
+    // last one to the claim.
+    const gaps = steps.map((_, i) => (busy.at[i + 1] ?? row.last_attempt_at!) - busy.at[i]!)
+    for (const [i, gap] of gaps.entries()) {
+      expect(gap).toBeGreaterThanOrEqual(steps[i]! - 100)
+      expect(gap).toBeLessThan(steps[i]! + 700)
+    }
+    // The worker woke at the task's earlier due time, yet the group waited for its step; both rows were claimed then.
+    if (task !== undefined) {
+      expect(row.last_attempt_at!).toBeGreaterThan(due)
+      expect([(yield* a.row(task)).delivery, (yield* a.row(task)).last_attempt_at]).toEqual([
+        "accepted",
+        row.last_attempt_at,
+      ])
+    }
   })
 
 routes.live("K-T-RETRYWAKE: the worker's own claim that reads busy on an idle home retries after the backoff", () =>
-  workerBusy(false),
+  workerBusy(1, false),
 )
-routes.live("K-T-RETRYWAKE, the worker's busy claim's control: a later due time is already present", () =>
-  workerBusy(true),
+routes.live("K-T-RETRYWAKE, the worker's busy claim's control: an earlier wake does not shorten the step", () =>
+  workerBusy(1, true),
+)
+routes.live(
+  "K-T-RETRYWAKE: the worker's claim reads busy three times in a row; the retries wait 1, 2 and 5 s",
+  () => workerBusy(3, false),
+  15_000,
 )

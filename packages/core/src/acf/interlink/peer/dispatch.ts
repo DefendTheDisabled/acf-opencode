@@ -521,6 +521,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
         // K 2.8.8, a reasoned exception to signalling through the cell: a busy read commits nothing, so there is no
         // cell to mark. The named rows were committed earlier (`enqueue`, `cancelItem`), so this bump cannot run ahead
         // of them, like the bumps after a cancel's commit and owner disposal; the worker claims them in its pass.
+        // Callers with `only` run outside any transaction (`sendNow`: the tool's calls and `withdraw` after its commit);
+        // inside an outer `atomically` this bump would come before that commit, the stall it exists to prevent.
         if (only !== undefined) peer.latch.bump()
         return BUSY
       }
