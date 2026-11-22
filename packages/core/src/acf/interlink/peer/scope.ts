@@ -11,6 +11,7 @@ import type {
   HostID,
   LocalPeerEvent,
   PeerSetupFailure,
+  RegisteredContact,
   ServiceID,
   SessionDescriptor,
   ValidatedSnapshot,
@@ -211,7 +212,7 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
    */
   fatal: undefined as PeerSetupFailure | undefined,
   /** Per scope, the registered endpoint and incarnation its last read saw (R1-M1): a change asks for reconciliation. */
-  contacts: new Map<string, string>(),
+  contacts: new Map<string, RegisteredContact>(),
   /**
    * Per scope, since when its reads have failed verification, on the wall clock, with N's last safe observation
    * (local revision 8.4): set by a busy read that carries a `failure`, kept across reads, cleared by the next read that
@@ -220,6 +221,18 @@ export const make = (input?: { readonly network?: NetworkInput; readonly test?: 
   unverified: new Map<string, { readonly since: number; readonly observation: string }>(),
 })
 export type Peer = ReturnType<typeof make>
+
+/**
+ * Whether the peer's registered contact changed between two reads (K 3.8, R1-M1): only a value present in both that
+ * differs counts, its incarnation, its address version or a non-empty endpoint list. A value appearing (a first
+ * publication) or disappearing (an ended peer reads with no contact) is not a proven restart and asks for nothing.
+ */
+export const contactChanged = (before: RegisteredContact, after: RegisteredContact) =>
+  (before.bootID !== null && after.bootID !== null && before.bootID !== after.bootID) ||
+  (before.addressVersion !== null && after.addressVersion !== null && before.addressVersion !== after.addressVersion) ||
+  (before.endpoints.length > 0 &&
+    after.endpoints.length > 0 &&
+    JSON.stringify(before.endpoints) !== JSON.stringify(after.endpoints))
 
 /**
  * The links go down for the rest of this boot (K 2.8.0, V5-H2): `links-off` from `classified`, `publishing` or

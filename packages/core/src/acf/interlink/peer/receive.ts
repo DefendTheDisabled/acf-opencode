@@ -617,6 +617,8 @@ export const make = (
             from: fromOf(incoming, epoch),
             at,
           })
+          // K 2.8.8: a task held here is an open relationship, the minute check's work (K 3.8): this commit wakes it.
+          if (kind === "task") yield* InterlinkPeerScope.mark
           const result = committed(input.facts, kind)
           yield* InterlinkPeerRecords.putReceipt(db, keyOf(incoming), {
             decision: "accepted",
@@ -1057,6 +1059,8 @@ export const make = (
             digest: incoming.frozen.digest,
             at,
           })
+          // K 2.8.8: the reserved start's row is a task held open here (K 3.8): this commit wakes the worker.
+          yield* InterlinkPeerScope.mark
           return { type: "committed", at } as const
         }),
       )

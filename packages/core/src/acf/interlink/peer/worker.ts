@@ -153,7 +153,7 @@ export const make = (
           Effect.succeed(
             "type" in taken
               ? { busy: taken.failure }
-              : { value: taken.value, contact: JSON.stringify(taken.registeredContact) },
+              : { value: taken.value, contact: structuredClone(taken.registeredContact) },
           ),
         (taken) => ("type" in taken ? Effect.void : Effect.sync(() => taken.release())),
       )
@@ -170,10 +170,12 @@ export const make = (
       }
       peer.unverified.delete(key)
       const value = read.value
-      // ACF: CP-ocp-113 (R1-M1; slice 6): a changed endpoint or incarnation since the last read asks for a round.
+      // ACF: CP-ocp-113 (R1-M1; slice 6): a changed endpoint or incarnation since the last read asks for a round; a
+      // value appearing or disappearing does not (K 3.8).
       const seen = peer.contacts.get(key)
       peer.contacts.set(key, read.contact)
-      if (seen !== undefined && seen !== read.contact) yield* reconcile.mark(service, context, yield* now)
+      if (seen !== undefined && InterlinkPeerScope.contactChanged(seen, read.contact))
+        yield* reconcile.mark(service, context, yield* now)
       const verified =
         (value.type === "valid" &&
           scope.state === "valid" &&
