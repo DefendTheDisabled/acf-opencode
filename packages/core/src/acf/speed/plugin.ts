@@ -6,7 +6,8 @@ import type { Session } from "@opencode/schema/session"
 import { Effect } from "effect"
 import { Config } from "../../config.js"
 
-export const defaults = ["gpt-6.1-sol", "gpt-6-astra"]
+// OpenAI documents Fast (priority) for each of these models. The TUI's acf/speed.tsx keeps the same list.
+export const defaults = ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra"]
 
 export const Plugin = define({
   id: "acf.speed",
