@@ -628,6 +628,8 @@ describe("store repair under the existing lease and guard", () => {
         }
       },
     }
+    // As Store.open does, the backend first holds the vault's own folders (POSIX locks require a held parent).
+    for (const dir of [s.store.path, join(s.store.path, "keys"), join(s.store.path, "leases")]) io.directory(dir, false)
     const vault = new Store.Vault(s.store.path, faulty)
     const lease = held(vault.lease(s.f.pathsA.home, holder(), true))
     try {
