@@ -19,6 +19,7 @@ const fsCuts: {
   openFault?: string
   lstatFault?: string
   beforeOpen?: (file: string) => void
+  beforeRealpath?: (file: string) => void
 } = {}
 const fault = (code: string) => Promise.reject(Object.assign(new Error("Fixture"), { code }))
 mock.module("node:fs/promises", () => ({
@@ -45,6 +46,10 @@ mock.module("node:fs/promises", () => ({
     if (file !== fsCuts.openFault) return (fsReal.open as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
     fsCuts.openFault = undefined
     return fault("EPERM")
+  },
+  realpath: (file: string, ...rest: unknown[]) => {
+    fsCuts.beforeRealpath?.(file)
+    return (fsReal.realpath as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
   },
   lstat: (file: string, ...rest: unknown[]) => {
     if (file !== fsCuts.lstatFault) return (fsReal.lstat as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
@@ -95,6 +100,7 @@ function check(name: string, perform: (root: string) => Promise<void>) {
       peerStore.cut = undefined
       peerStore.stubWalk = false
       fsCuts.barrier = fsCuts.afterLink = fsCuts.openFault = fsCuts.lstatFault = fsCuts.beforeOpen = undefined
+      fsCuts.beforeRealpath = undefined
       if (!windows) await chmod(root, 0o700)
       await rm(root, { recursive: true, force: true })
     }
@@ -576,7 +582,7 @@ check("N-T-HELPER: the store applies the approved existence and location to the 
     link(relocated, approvedVault)
   })
   expect(await refusal(run("enroll", { ...a, vault: approvedVault }))).toBe(
-    "The vault folder changed after it was selected; nothing was written",
+    "The vault folder changed after it was selected; no grant or lease was written",
   )
   expect((await readdir(path.join(relocated, "leases"))).sort()).toEqual(otherBefore)
   // A replacement at the name between the store's first probe and its open of the root.
@@ -597,6 +603,63 @@ check("N-T-HELPER: the store applies the approved existence and location to the 
   )
   peerStore.cut = undefined
   expect([replaced, (await readdir(path.join(first, "leases"))).sort()]).toEqual([true, secondBefore])
+  // A same-named real folder substituted after the store opened, before the helper's locator check: by object.
+  const third = path.join(root, "Fixture-vault-third"),
+    fourth = path.join(root, "Fixture-vault-fourth")
+  await run("enroll", { ...(await home(root, "Fixture-H")), vault: third })
+  await run("enroll", { ...(await home(root, "Fixture-I")), vault: fourth })
+  let opened = false
+  peerStore.cut = (name) => void (name === "vault-resolved" && (opened = true))
+  fsCuts.beforeRealpath = (file) => {
+    if (!opened || file !== third) return
+    fsCuts.beforeRealpath = undefined
+    renameSync(third, `${third}-moved`)
+    renameSync(fourth, third)
+  }
+  expect(await refusal(run("enroll", { ...a, vault: third }))).toBe(
+    "The vault folder changed after it was selected; no grant or lease was written",
+  )
+  peerStore.cut = undefined
+  expect(fsCuts.beforeRealpath).toBeUndefined()
+  expect(await exists(a.lookup)).toBe(false)
+  // Moved after the grant is committed and the reference placed. On Windows the held home lease inside the vault
+  // refuses the move; on Linux the move succeeds and the receipt says the locator no longer reaches the grant.
+  const fifth = path.join(root, "Fixture-vault-fifth")
+  const moves: string[] = []
+  fsCuts.afterLink = (to) => {
+    if (to !== a.lookup) return
+    fsCuts.afterLink = undefined
+    try {
+      renameSync(fifth, `${fifth}-moved`)
+      moves.push("moved")
+    } catch (error) {
+      moves.push((error as NodeJS.ErrnoException).code ?? "unknown")
+    }
+  }
+  const outcome = await run("enroll", { ...a, vault: fifth }).then(
+    () => "enrolled",
+    (error: Error) => error.message,
+  )
+  const placed = JSON.parse(await readFile(a.lookup, "utf8")) as { homeGrantID: string; vault: string }
+  expect(placed.vault).toBe(fifth)
+  if (windows) expect([moves, outcome]).toEqual([[expect.stringMatching(/^(EBUSY|EPERM|EACCES)$/)], "enrolled"])
+  else {
+    expect([moves, outcome.includes(`The grant ${placed.homeGrantID} is committed`)]).toEqual([["moved"], true])
+    expect(outcome).toContain("Do not retry or retire; restore the vault to that path, then inspect.")
+    await fsReal.rename(`${fifth}-moved`, fifth)
+  }
+  expect(await run("inspect", { ...a, vault: fifth })).toMatchObject({
+    reference: "present",
+    homeGrantID: placed.homeGrantID,
+  })
+  await rm(a.lookup)
+  // An unresolvable path names its exact folder; repair keeps the manual-owner remedy.
+  const lost = path.join(root, "Fixture-no-parent", "Fixture-vault")
+  const unresolved = await refusal(run("repair-permissions", { ...a, vault: lost }))
+  expect([unresolved.includes(JSON.stringify(path.dirname(lost))), unresolved.includes("by hand")]).toEqual([
+    true,
+    true,
+  ])
   // A path that exists but is not a directory is not an absent vault; repair keeps its manual-owner remedy.
   const file = path.join(root, "Fixture-not-a-folder")
   await writeFile(file, "")

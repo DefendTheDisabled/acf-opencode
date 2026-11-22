@@ -61,10 +61,10 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
         },
       ),
     )
-  const { vault, existed } = await commissionedVault(target)
+  const { vault, existed } = await commissionedVault(target, action === "repair-permissions")
   // The object approved now is the one the store must open: the vault itself, or the parent a new vault goes in.
   const approved = await Store.identify(vault, { repair: action === "repair-permissions" })
-  const changed = "The vault folder changed after it was selected; nothing was written"
+  const changed = "The vault folder changed after it was selected; no grant or lease was written"
   if (approved.existed !== existed) throw new startup.OperatorError(changed)
   // Before the store opens, a locator is compared by real path; afterwards, with the store actually opened.
   let opening: Store.Vault | undefined
@@ -101,8 +101,9 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     approved,
     outside: [target.home, target.data, target.state],
   }))
-  // The published locator must still be the opened vault's own real path, never a route through a new alias.
-  if (!startup.samePath(await realpath(vault).catch(() => ""), vault)) throw new startup.OperatorError(changed)
+  // The published locator must still be the opened vault's own real path to that very object, never a new alias.
+  if (!startup.samePath(await realpath(vault).catch(() => ""), vault) || store.locates(vault) !== true)
+    throw new startup.OperatorError(changed)
   opening = store
   const lease = store.lease(
     target.home,
@@ -136,6 +137,11 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
         throw new startup.OperatorError(unplaced(error, result.reference))
       }
     }
+    // A receipt claims only a locator that still reaches the vault holding the committed grant.
+    if (store.locates(result.reference.vault) !== true)
+      throw new startup.OperatorError(
+        `The grant ${result.reference.homeGrantID} is committed in the vault this helper opened, and the startup reference names ${Store.display(result.reference.vault)}, but that path no longer leads to the same vault. Do not retry or retire; restore the vault to that path, then inspect.`,
+      )
     return { type: "enrolled" as const, ...result }
   }
   if (action === "retire") {
@@ -177,12 +183,19 @@ async function sameVault(a: string, b: string) {
 }
 
 /** Resolved once, its final alias too, so the location checked, the store opened and the locator are one folder. */
-async function commissionedVault(target: Target) {
+async function commissionedVault(target: Target, repair = false) {
+  // An unresolvable path names its exact folder; repair keeps the manual-owner remedy.
+  const refuse = (folder: string, problem: string) =>
+    repair ? new Store.RepairRefused(folder, problem) : new Store.CustodyRefused(folder, problem)
   let existed = true
   const vault = await realpath(target.vault).catch(async (error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw new Error("Vault path unresolved")
+    if (error.code !== "ENOENT") throw refuse(target.vault, "the vault path could not be resolved")
     existed = false
-    return path.join(await realpath(path.dirname(target.vault)), path.basename(target.vault))
+    const parent = path.dirname(target.vault)
+    const real = await realpath(parent).catch(() => {
+      throw refuse(parent, "the vault's parent folder could not be resolved")
+    })
+    return path.join(real, path.basename(target.vault))
   })
   if (
     startup.samePath(vault, target.home) ||
