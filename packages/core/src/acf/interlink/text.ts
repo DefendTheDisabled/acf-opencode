@@ -214,6 +214,12 @@ export const firstLine = (text: string | undefined) => {
 }
 
 /**
+ * A User Task subject on one line (CP-ocp-121 §4.5, §4.6): whitespace runs collapsed to single spaces, then quoted as
+ * JSON, so its own quotes are escaped.
+ */
+export const quoted = (subject: string) => JSON.stringify(subject.replace(/\s+/g, " ").trim())
+
+/**
  * The harness-written first line of every Interlink input (§2.6): stored text, written once at admission and never
  * rendered per request. A plain message omits the task unless it cites one. A message from the recipient's own
  * subagent says so (CP-ocp-111 §2.2), so the parent knows to reply with the subagent tool.

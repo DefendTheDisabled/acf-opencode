@@ -1,6 +1,6 @@
 export * as InterlinkUserTasks from "./user-tasks.js"
 
-import { and, eq, sql } from "drizzle-orm"
+import { and, desc, eq, sql } from "drizzle-orm"
 import { Effect } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
@@ -51,6 +51,15 @@ export type Closed =
   /** Not open: `answered`, `closed`, or `ended` when its message or session is gone. */
   | { readonly type: "not-open"; readonly state: State | "ended" }
 
+/** A session's open User Tasks whose message exists (C11): the newest few, how many in all, and the oldest's age. */
+export interface Owned {
+  readonly total: number
+  readonly oldest: number | undefined
+  readonly items: readonly Row[]
+  /** The session is archived, which hides its tasks from the user's lists. */
+  readonly archived: boolean
+}
+
 export interface Interface {
   /** Whether the table exists: false until the first User Task commits. Readers outside a send rely on it. */
   readonly ready: () => boolean
@@ -62,8 +71,11 @@ export interface Interface {
     readonly perTurn: number
   }) => Effect.Effect<Sent>
   readonly get: (id: string) => Effect.Effect<Found | undefined>
+  readonly own: (sessionID: SessionID, limit: number) => Effect.Effect<Owned>
   readonly close: (id: ID, sessionID: SessionID) => Effect.Effect<Closed>
 }
+
+const none: Owned = { total: 0, oldest: undefined, items: [], archived: false }
 
 /** The pointed message, in its session: what the insert and every close require. */
 const pointed = sql`EXISTS (SELECT 1 FROM session_message m WHERE m.id = ${Table.sender_message} AND m.session_id = ${Table.sender_session})`
@@ -73,6 +85,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
     const db = base.db
     const state = base.state
     const now = base.now
+    const hooks = base.settings.userTaskHooks
 
     /**
      * One write and its changed event. Only the commit-to-publish span is protected (review R5): the transaction helper
@@ -133,6 +146,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
           Effect.gen(function* () {
             yield* UserTaskSql.ensure(db)
             const turn = yield* gatePart.turnOf(input.ref.sessionID, { userTable: true })
+            if (hooks?.counted) yield* hooks.counted({ callID: input.ref.callID, count: turn.count })
             if (turn.count >= input.perTurn) return { type: "per-turn", limit: input.perTurn } as Sent
             const written = yield* db
               .all<{ id: ID }>(
@@ -151,7 +165,10 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
             return (prior === undefined ? { type: "gone" } : { type: "sent", id: prior.id, repeated: true }) as Sent
           }),
         )
-        if (outcome.type === "sent" && !outcome.repeated) state.userReady = true
+        if (outcome.type === "sent" && !outcome.repeated) {
+          if (hooks?.committed) yield* hooks.committed({ callID: input.ref.callID })
+          state.userReady = true
+        }
         return outcome
       })
 
@@ -209,6 +226,38 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
         : Effect.succeed(undefined)
 
     /**
+     * C11: the session's open User Tasks whose message exists, newest first. One aggregate read, which also carries the
+     * session's archived flag, then the rows only when there are any. Before the first User Task nothing is read.
+     */
+    const own: Interface["own"] = (sessionID, limit) =>
+      Effect.gen(function* () {
+        if (!state.userReady) return none
+        const open = and(eq(Table.sender_session, sessionID), eq(Table.state, "open"), pointed)
+        const totals = yield* db
+          .select({
+            total: sql<number>`count(*)`,
+            oldest: sql<number | null>`min(${Table.time_created})`,
+            archived: sql<
+              number | null
+            >`(SELECT ${SessionTable.time_archived} FROM ${SessionTable} WHERE ${SessionTable.id} = ${sessionID})`,
+          })
+          .from(Table)
+          .where(open)
+          .get()
+          .pipe(Effect.orDie)
+        if (totals === undefined || totals.total === 0) return none
+        const items = yield* db
+          .select()
+          .from(Table)
+          .where(open)
+          .orderBy(desc(Table.time_created))
+          .limit(limit)
+          .all()
+          .pipe(Effect.orDie)
+        return { total: totals.total, oldest: totals.oldest ?? undefined, items, archived: totals.archived !== null }
+      })
+
+    /**
      * The agent's close. An archived task can be closed: the agent may close what the user cannot see. A gone one has
      * nothing to close and reads `ended`.
      */
@@ -239,6 +288,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
       byCall,
       send,
       get,
+      own,
       close,
     } satisfies Interface
   })
@@ -251,5 +301,6 @@ export const disabled: Interface = {
   byCall: () => Effect.succeed(undefined),
   send: () => Effect.die(new Error("Interlink is disabled")),
   get: () => Effect.succeed(undefined),
+  own: () => Effect.succeed(none),
   close: () => Effect.succeed({ type: "not-open", state: "ended" }),
 }

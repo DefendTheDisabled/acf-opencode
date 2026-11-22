@@ -30,6 +30,15 @@ export interface Settings {
   readonly pairLimit: number
   readonly perTurn: number
   readonly bootStageMs: number
+  /**
+   * Seams for CP-ocp-121's witnessed schedules (tests 3 and 18); production never sets them. `counted` runs after a
+   * User Task send's per-turn count and before its insert, inside its transaction; `committed` runs after that
+   * transaction has committed and before `ready` is published.
+   */
+  readonly userTaskHooks?: {
+    readonly counted?: (input: { readonly callID: string; readonly count: number }) => Effect.Effect<void>
+    readonly committed?: (input: { readonly callID: string }) => Effect.Effect<void>
+  }
 }
 
 export const defaults: Settings = { enabled: false, pairLimit: 100, perTurn: 64, bootStageMs: 2_000 }
