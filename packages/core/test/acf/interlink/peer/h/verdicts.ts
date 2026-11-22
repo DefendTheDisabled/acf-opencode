@@ -919,9 +919,32 @@ const toldOnce = (judge: Judge) => {
   )
 }
 
-/** K-FI-R1M1, the restart side: B's new incarnation on the same endpoint marks one round at A. */
+/** B's endpoint before and after, as its child witnessed each boot's issued listener. */
+const endpoints = (judge: Judge) => {
+  const [before, after] = [judge.fact("b.endpoint.before"), judge.fact("b.endpoint.after")]
+  judge.that(
+    typeof before === "string" && before !== "" && typeof after === "string" && after !== "",
+    "B's endpoint witnessed before and after",
+  )
+  return { before, after }
+}
+
+/**
+ * B's restart gave it the ordinary new contact: a new endpoint (and with it a new incarnation). An equal pair is a
+ * chance port reuse, the same-endpoint case, which 1a tests at the D level (`peer/contact.test.ts`): rerun.
+ */
+const newContact = (judge: Judge) => {
+  const { before, after } = endpoints(judge)
+  judge.that(before !== after, "B's restart took a new endpoint (an equal pair is the D-level case: rerun)")
+}
+
+/**
+ * K-FI-R1M1, the restart side: B's restart gives it a new contact, and A's minute check marks one round for it. A's
+ * sampled contact has no read surface in 1a; its one round, told once, is the evidence that A saw the change.
+ */
 export const r1m1 = verdict("K-FI-R1M1 restart", (judge) => {
   judge.that(judge.fact("b.off") === true, "B's dispatch went off (N1)")
+  newContact(judge)
   toldOnce(judge)
 })
 
@@ -931,11 +954,16 @@ const noRound = (judge: Judge) => {
   judge.that(scopesWith(judge.rows("a"), b)[0]?.reconcile_due === null, "A: no round due")
 }
 
-/** R1M1's control: no candidate (A holds no open task), so B's new incarnation marks no round. */
-export const r1m1NoCandidate = verdict("K-FI-R1M1 no candidate", noRound)
+/** R1M1's control: no candidate (A holds no open task), so B's new contact marks no round. */
+export const r1m1NoCandidate = verdict("K-FI-R1M1 no candidate", (judge) => {
+  newContact(judge)
+  noRound(judge)
+})
 
-/** R1M1's control: no change (B the same incarnation), so A's checks mark no round. */
+/** R1M1's control: no change (B never restarted, its endpoint the same), so A's checks mark no round. */
 export const r1m1NoChange = verdict("K-FI-R1M1 no change", (judge) => {
+  const { before, after } = endpoints(judge)
+  judge.that(before === after, "B kept its contact: one boot, one endpoint")
   noRound(judge)
   judge.that(judge.out(judge.rows("a"), judge.id("t"))?.reconciled_at === null, "A: its task never reconciled")
 })
