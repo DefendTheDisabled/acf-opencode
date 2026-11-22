@@ -53,11 +53,21 @@ const callsOf = (pattern: RegExp) =>
   })
 
 describe("K-T-SEAMS, K's ports (CP-ocp-113 2.21)", () => {
-  // CP-ocp-114's carrier (2.9) is the one way a test's controls reach K: `process.ts` forwards its `kernel` part.
-  test("test controls reach the Interlink service from one production site, the carrier's forwarding", () => {
-    const calls = callsOf(/AcfInterlink\.configured\(/g)
-    expect(calls.length).toBeGreaterThan(0)
-    expect(calls.filter((call) => call.arguments.some((argument) => /\btest\b/.test(argument)))).toEqual([
+  // CP-ocp-114's carrier (2.9) is the one way a test's controls reach K: `process.ts` forwards its `kernel` part. A
+  // guard on that wiring: every production call of Interlink's `configured`, with its exact arguments. It is not a
+  // proof about aliases or values built elsewhere; a new site, or a changed argument, fails it for review.
+  test("Interlink's service is configured at two production sites: its default, and the carrier's forwarding", () => {
+    const service = "core/src/acf/interlink/service.ts"
+    const bare = sources
+      .filter(({ file }) => file === service)
+      .flatMap(({ text }) => {
+        const body = code(text)
+        return [...body.matchAll(/(?<![\w.])configured\(/g)]
+          .filter((match) => !/function\s+$/.test(body.slice(Math.max(0, match.index - 12), match.index)))
+          .map((match) => ({ file: service, arguments: argumentsAt(body, match.index + match[0].length - 1) }))
+      })
+    expect([...bare, ...callsOf(/AcfInterlink\.configured\(/g)]).toEqual([
+      { file: service, arguments: [] },
       { file: "server/src/process.ts", arguments: ["{ enabled: true, network, test: lifecycle.test?.kernel }"] },
     ])
   })

@@ -10,7 +10,7 @@ import { mkdtemp, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { eq } from "drizzle-orm"
-import { Deferred, Effect, Exit, Fiber, Scope } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Scope } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import type { ActiveNetwork, KCut } from "@opencode/core/acf/interlink/contract"
@@ -28,6 +28,7 @@ import { addEnd, holder, revoke, storeFixture, type StoreFixture } from "../netw
 import { InterlinkPeerScope, InterlinkPeerTables, parts, peerRow, receipt, routes, scope } from "./harness"
 
 const Scopes = InterlinkPeerTables.ScopeTable
+const Rows = InterlinkPeerTables.PeerInterlinkTable
 
 /** Home A of N's real store, booted through N-07's real bootstrap: its fixed `active` input, N's composed surface. */
 const composed = Effect.gen(function* () {
@@ -303,6 +304,14 @@ enrolled.live(
         }
         const returns = database.db.select().from(InterlinkPeerTables.OutboxTable).all().pipe(Effect.orDie)
         const back = (task: string) => call(b, "interlink", { kind: "return", task, prompt: `done ${task}` })
+        /** The held task's native row: still open with no return when the return did not commit. */
+        const held = (task: string) =>
+          database.db
+            .select({ state: Rows.state, return_id: Rows.return_id })
+            .from(Rows)
+            .where(eq(Rows.id, task as never))
+            .get()
+            .pipe(Effect.orDie)
 
         // A commit: the guard is held from the take, so N's own writer cannot retire the peer meanwhile.
         const during: boolean[] = []
@@ -313,28 +322,35 @@ enrolled.live(
         expect((yield* returns).filter((row) => row.task === tasks[0])).toHaveLength(1)
         expect(committed).not.toContain("not recorded")
 
-        // A failing cut after the take: the transaction exits with the release owed; nothing is written.
+        expect(yield* held(tasks[0]!)).toMatchObject({ state: "returned" })
+
+        // A failing cut after the take: the call fails with the injected defect, the transaction exits with the
+        // release owed, and nothing is written: no return item, and the task still open with no return.
         armed = { name: "k.tx.after-snapshot", act: () => Effect.die(new Error("the cut failed (fixture)")) }
-        yield* back(tasks[1]!).pipe(Effect.exit)
+        const failed = yield* back(tasks[1]!).pipe(Effect.exit)
+        expect(armed).toBeUndefined()
+        expect(Exit.isFailure(failed) && Cause.pretty(failed.cause).includes("the cut failed (fixture)")).toBe(true)
         expect(free(f)).toBe(true)
         expect((yield* returns).filter((row) => row.task === tasks[1])).toHaveLength(0)
+        expect(yield* held(tasks[1]!)).toEqual({ state: "open", return_id: null })
 
         // An interruption in the mask's gap, with N's real guard taken: no body runs, and the guard is released.
         const reached = yield* Deferred.make<void>()
-        const held = yield* Deferred.make<void>()
+        const release = yield* Deferred.make<void>()
         armed = {
           name: "k.tx.after-take",
-          act: () => Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(held))),
+          act: () => Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(release))),
         }
         const fiber = yield* back(tasks[2]!).pipe(Effect.forkChild)
         yield* Deferred.await(reached)
         expect(free(f)).toBe(false)
         const interrupting = yield* Fiber.interrupt(fiber).pipe(Effect.forkChild({ startImmediately: true }))
         yield* Effect.yieldNow
-        yield* Deferred.succeed(held, undefined)
+        yield* Deferred.succeed(release, undefined)
         yield* Fiber.join(interrupting)
         expect(free(f)).toBe(true)
         expect((yield* returns).filter((row) => row.task === tasks[2])).toHaveLength(0)
+        expect(yield* held(tasks[2]!)).toEqual({ state: "open", return_id: null })
         // Control: with the guard free, N's own writer publishes the retirement.
         expect(retirable(f)).toBe(true)
       }),
