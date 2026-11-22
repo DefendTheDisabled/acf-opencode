@@ -611,8 +611,8 @@ export async function open(
     repair?: boolean
     /** Refuse before any write unless only trusted accounts can rename or replace the vault's parent folders. */
     ancestors?: boolean
-    /** The existence the caller observed when it approved this path; a different observation here refuses. */
-    expect?: "new" | "existing"
+    /** The folder the caller approved (`identify`): the same vault object, or a new vault in the same parent object. */
+    approved?: Approval
     /** Folders the resolved vault must lie outside, and not contain, checked before any write. */
     outside?: readonly string[]
     controls?: BackendControls
@@ -622,14 +622,17 @@ export async function open(
   // Repair keeps its own refusal; every other mode reports a custody fault, the service's fixed vault fact.
   const refusal = (error: unknown) =>
     !options.repair && error instanceof RepairRefused ? new CustodyRefused(error.path, error.problem) : error
+  const changed = () => new StoreError("vault", "The vault folder changed after it was selected; nothing was written")
   let hold: Release | undefined
   let held: BoundObject | undefined
   try {
     // The real chain (volume GUID / procfs path), so a drive substitution or junction cannot hide an ancestor.
-    let real = resolved(backend, path)
-    const existed = real !== undefined
-    if (options.expect !== undefined && existed !== (options.expect === "existing"))
-      throw new StoreError("vault", "The vault folder changed after it was selected; nothing was written")
+    const first = resolvedObject(backend, path)
+    let real = first?.canonicalPath
+    const existed = first !== undefined
+    const approved = options.approved
+    if (approved && (approved.existed !== existed || (first && !same(first.platformObjectIdentity, approved.identity))))
+      throw changed()
     if (real === undefined && options.create) {
       // A new vault: hold its real parent first, so the folder walked is the one the vault is created in.
       const parent = resolved(backend, dirname(path))
@@ -641,6 +644,7 @@ export async function open(
         } catch (error) {
           throw refusal(error)
         }
+        if (approved && !same(held.platformObjectIdentity, approved.identity)) throw changed()
         options.controls?.cut?.("vault-parent-held")
         if (resolved(backend, dirname(path)) !== parent) throw refusal(new RepairRefused(parent, "the folder changed"))
         real = join(parent, basename(path))
@@ -703,6 +707,23 @@ export async function open(
   }
 }
 
+/** An approved vault folder: the existing vault's object, or for a new vault the object of the parent it goes in. */
+export type Approval = { readonly existed: boolean; readonly identity: unknown }
+
+/** Read-only: the object a vault path names now, for a caller to approve and then require at `open`. */
+export async function identify(path: string): Promise<Approval> {
+  const backend = await platformBackend(path)
+  try {
+    const vault = resolvedObject(backend, path)
+    if (vault) return { existed: true, identity: vault.platformObjectIdentity }
+    const parent = resolvedObject(backend, dirname(path))
+    if (!parent) throw new StoreError("vault", "The vault's parent folder could not be resolved")
+    return { existed: false, identity: parent.platformObjectIdentity }
+  } finally {
+    backend.close()
+  }
+}
+
 /** Read-only: the same parent-folder walk enroll, renew and start apply, for inspect. Creates and holds nothing. */
 export async function custody(path: string): Promise<Custody> {
   const backend = await platformBackend(path)
@@ -744,12 +765,14 @@ async function platformBackend(path: string, controls?: BackendControls): Promis
 function resolved(backend: Backend, folder: string): string | undefined {
   return resolvedObject(backend, folder)?.canonicalPath
 }
+/** Undefined only when the folder is proved missing; any other failure to open it is not absence. */
 function resolvedObject(backend: Backend, folder: string): BoundObject | undefined {
   let bound: BoundObject
   try {
     bound = backend.canonical(folder)
-  } catch {
-    return undefined
+  } catch (error) {
+    if (error instanceof BackendError && (error.code === 2 || error.code === 3)) return undefined
+    throw new StoreError("vault", `The vault folder ${display(folder)} could not be opened as a qualified directory`)
   }
   let again: BoundObject | undefined
   try {

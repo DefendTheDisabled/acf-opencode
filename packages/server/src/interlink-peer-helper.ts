@@ -53,15 +53,14 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     return await inspectTarget(
       target,
       paths,
-      await commissionedVault(target).then(
-        (located) => located.vault,
-        (error) => {
-          if (error instanceof startup.OperatorError) throw error
-          return undefined // Unresolvable: reported beside the other observations.
-        },
-      ),
+      await commissionedVault(target).catch((error) => {
+        if (error instanceof startup.OperatorError) throw error
+        return undefined // Unresolvable: reported beside the other observations.
+      }),
     )
-  const { vault, existed } = await commissionedVault(target)
+  const vault = await commissionedVault(target)
+  // The object approved now is the one the store must open: the vault itself, or the parent a new vault goes in.
+  const approved = await Store.identify(vault)
   // Before the store opens, a locator is compared by real path; afterwards, with the store actually opened.
   let opening: Store.Vault | undefined
   const isThisVault = async (other: string) => (opening ? opening.locates(other) : await sameVault(vault, other))
@@ -92,9 +91,9 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     repair: action === "repair-permissions",
     // New or extended authority needs a vault no other account can rename or replace; retirement is never blocked.
     ancestors: action === "enroll" || action === "renew",
-    // The folder approved above, as the store itself resolves it before any write: same existence, same location.
-    // The published locator is that approved path, which the store has just resolved to the folder it opened.
-    expect: existed ? "existing" : "new",
+    // The store re-checks that same object and the location rule on its own resolution before any write, so the
+    // published locator, the approved path, names the folder the store opened.
+    approved,
     outside: [target.home, target.data, target.state],
   }))
   opening = store
@@ -172,10 +171,8 @@ async function sameVault(a: string, b: string) {
 
 /** Resolved once, its final alias too, so the location checked, the store opened and the locator are one folder. */
 async function commissionedVault(target: Target) {
-  let existed = true
   const vault = await realpath(target.vault).catch(async (error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw new Error("Vault path unresolved")
-    existed = false
     return path.join(await realpath(path.dirname(target.vault)), path.basename(target.vault))
   })
   if (
@@ -184,7 +181,7 @@ async function commissionedVault(target: Target) {
     startup.beneath(vault, target.home)
   )
     throw new startup.OperatorError("The vault must be outside the commissioned home and its copy roots")
-  return { vault, existed }
+  return vault
 }
 
 const databaseObservation =

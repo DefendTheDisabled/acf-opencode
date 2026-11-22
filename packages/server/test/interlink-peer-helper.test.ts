@@ -2,7 +2,7 @@
 // The real store is wrapped by ./fixture/interlink-peer-store (fixture cuts and the labelled Windows walk stub).
 import { expect, mock, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import * as fsPromises from "node:fs/promises"
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -529,17 +529,50 @@ check("N-T-HELPER: the store applies the approved existence and location to the 
   expect(await refusal(run("enroll", { ...a, vault: fresh }))).toBe(
     "The vault folder changed after it was selected; nothing was written",
   )
-  // Approved as an existing vault outside the home; the name is swapped for a junction into the home.
-  const outer = path.join(root, "Fixture-vault-outer")
+  // Approved as an existing vault outside the home; that same vault is moved into the home behind a junction.
+  const outer = path.join(root, "Fixture-vault-outer"),
+    movedIn = path.join(a.home, "Fixture-moved-in")
   await run("enroll", { ...c, vault: outer })
+  const outerBefore = (await readdir(path.join(outer, "leases"))).sort()
   swapAtConfig(() => {
-    renameSync(outer, `${outer}-moved`)
-    link(inside, outer)
+    renameSync(outer, movedIn)
+    link(movedIn, outer)
   })
   expect(await refusal(run("enroll", { ...a, vault: outer }))).toBe(
     "The private store must stay outside every enrolled copy root",
   )
+  expect((await readdir(path.join(movedIn, "leases"))).sort()).toEqual(outerBefore)
   expect([(await readdir(leases)).sort(), await exists(a.lookup)]).toEqual([before, false])
+  // Approved as one existing vault; another qualified vault outside the home takes its name.
+  const approvedVault = path.join(root, "Fixture-vault-approved"),
+    otherVault = path.join(root, "Fixture-vault-other")
+  await run("enroll", { ...(await home(root, "Fixture-D")), vault: approvedVault })
+  await run("enroll", { ...(await home(root, "Fixture-E")), vault: otherVault })
+  const otherLeases = path.join(otherVault, "leases")
+  const otherBefore = (await readdir(otherLeases)).sort()
+  swapAtConfig(() => {
+    renameSync(approvedVault, `${approvedVault}-moved`)
+    renameSync(otherVault, approvedVault)
+  })
+  expect(await refusal(run("enroll", { ...a, vault: approvedVault }))).toBe(
+    "The vault folder changed after it was selected; nothing was written",
+  )
+  expect((await readdir(path.join(approvedVault, "leases"))).sort()).toEqual(otherBefore)
+  // Approved as a new vault in one parent; another folder takes the parent's name.
+  const parent = path.join(root, "Fixture-parent")
+  await mkdir(parent)
+  swapAtConfig(() => {
+    renameSync(parent, `${parent}-moved`)
+    mkdirSync(parent)
+  })
+  expect(await refusal(run("enroll", { ...a, vault: path.join(parent, "Fixture-vault") }))).toBe(
+    "The vault folder changed after it was selected; nothing was written",
+  )
+  expect([await readdir(parent), await readdir(`${parent}-moved`), await exists(a.lookup)]).toEqual([[], [], false])
+  // A path that exists but is not a directory is not an absent vault.
+  const file = path.join(root, "Fixture-not-a-folder")
+  await writeFile(file, "")
+  expect(await refusal(run("enroll", { ...a, vault: file }))).toContain("could not be opened as a qualified directory")
   expect(fsCuts.beforeOpen).toBeUndefined()
 })
 
