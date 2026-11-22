@@ -1,0 +1,325 @@
+// ACF: CP-ocp-114 §2.2 steps 3-7, §2.2a (N-07). An enrolled start's N half on the real store: the vault's one
+// parent-folder walk and the folder comparison before any lease, the exact home lease with the start's one contender
+// window, and the bootstrap's fixed fact with N's local surface. One discriminating pair per condition. Synthetic IDs.
+import { peerStore } from "./fixture/interlink-peer-store"
+import { afterEach, describe, expect, test } from "bun:test"
+import { chmod, mkdtemp, readdir, rm } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { Deferred, Effect, Exit, Fiber, Scope } from "effect"
+import { InterlinkNetworkBootstrap as Bootstrap } from "@opencode/core/acf/interlink/network/bootstrap"
+import { InterlinkNetworkStore as Store } from "@opencode/core/acf/interlink/network/store"
+import { InterlinkNetworkText as text } from "@opencode/core/acf/interlink/network/text"
+import type { NTestControls } from "@opencode/core/acf/interlink/network/test"
+import { actualValidity } from "../../core/test/acf/interlink/network/identity.fixtures"
+import { addEnd, holder, publish, revoke, storeFixture } from "../../core/test/acf/interlink/network/store.fixtures"
+import type { StoreFixture } from "../../core/test/acf/interlink/network/store.fixtures"
+import { InterlinkPeer } from "../src/interlink-peer"
+
+const windows = process.platform === "win32"
+const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect)
+const opened: StoreFixture[] = []
+afterEach(async () => {
+  peerStore.stubWalk = false
+  for (const f of opened.splice(0)) {
+    try {
+      f.vault.close() // Its remaining fixture leases with it; a vault a test already released is closed already.
+    } catch {}
+    if (!windows) await chmod(f.root, 0o700).catch(() => {})
+    await rm(f.root, { recursive: true, force: true })
+  }
+})
+
+/** A two-home store whose certificates are valid now, so a real transport could open. */
+async function fixture(options: { now?: boolean } = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "n07-start-"))
+  const f = await storeFixture(
+    root,
+    {},
+    options.now === false ? {} : { validity: actualValidity(), clock: () => Date.now() },
+  )
+  opened.push(f)
+  return f
+}
+
+/** Home A as a running start holds it: its fixture helper lease is exchanged for a service lease. */
+function serviceLease(f: StoreFixture, controls: NTestControls = {}) {
+  f.leaseA.release()
+  const lease = f.vault.lease(f.pathsA.home, holder("service"))
+  if ("type" in lease) throw new Error("Fixture lease unexpectedly busy")
+  const prepared: Bootstrap.Prepared = { vault: f.vault, reference: f.referenceA, paths: f.pathsA, controls }
+  return { lease, prepared }
+}
+
+const boot = (handle: Bootstrap.NetworkBootstrap) =>
+  Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const fixed = yield* handle.bootstrap(scope)
+    return { fixed, scope }
+  })
+
+describe("before the lease: the vault's parent folders and the folders the reference names", () => {
+  test.if(windows)("Windows: the real scratch chain is refused as the vault fact, before any lease", async () => {
+    const f = await fixture()
+    const leases = await readdir(path.join(f.root, "vault", "leases"))
+    const prepared = await Bootstrap.prepare(f.referenceA, f.pathsA)
+    expect("vault" in prepared).toBe(false)
+    const fixed = prepared as Bootstrap.Fixed
+    expect(fixed.fact.type).toBe("unavailable")
+    if (fixed.fact.type !== "unavailable") return
+    expect(fixed.fact.failure.cause).toBe("vault")
+    expect(fixed.fact.failure.observation).toContain("The vault's folder chain is not safe at")
+    expect(fixed.fact.failure.observation.startsWith(text.off.vault)).toBe(true)
+    // Never `absent`, never a guessed own ID; nothing written in the vault.
+    expect("ownServiceID" in fixed).toBe(false)
+    expect(await readdir(path.join(f.root, "vault", "leases"))).toEqual(leases)
+    // TEST-ONLY STUB control: the same reference with the walk dropped is prepared.
+    peerStore.stubWalk = true
+    const stubbed = await Bootstrap.prepare(f.referenceA, f.pathsA)
+    expect("vault" in stubbed).toBe(true)
+    if ("vault" in stubbed) Bootstrap.abandon(stubbed)
+  })
+
+  test.if(!windows)("Linux: a parent other accounts can write is refused; the safe chain is prepared", async () => {
+    const f = await fixture()
+    const safe = await Bootstrap.prepare(f.referenceA, f.pathsA)
+    expect("vault" in safe).toBe(true)
+    if ("vault" in safe) Bootstrap.abandon(safe)
+    await chmod(f.root, 0o757)
+    const unsafe = (await Bootstrap.prepare(f.referenceA, f.pathsA)) as Bootstrap.Fixed
+    expect(unsafe.fact).toMatchObject({ type: "unavailable", failure: { cause: "vault" } })
+    if (unsafe.fact.type === "unavailable")
+      expect(unsafe.fact.failure.observation).toContain(`not safe at ${JSON.stringify(f.root)}`)
+  })
+
+  test("a reference naming other folders is links off before any lease; its own folders are prepared", async () => {
+    const f = await fixture()
+    peerStore.stubWalk = true // TEST-ONLY STUB on Windows: the scratch chain is unsafe (see the case above).
+    const copied = (await Bootstrap.prepare(f.referenceA, f.pathsB)) as Bootstrap.Fixed
+    expect(copied.fact).toMatchObject({ type: "unavailable", failure: { cause: "home-mismatch" } })
+    const own = await Bootstrap.prepare(f.referenceA, f.pathsA)
+    expect("vault" in own).toBe(true)
+    if ("vault" in own) Bootstrap.abandon(own)
+  })
+
+  test("a vault inside this home's folders is refused; outside them it is prepared", async () => {
+    const f = await fixture()
+    peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+    const containing = { ...f.pathsA, home: f.root }
+    const inside = (await Bootstrap.prepare({ ...f.referenceA, homeRoot: f.root }, containing)) as Bootstrap.Fixed
+    expect(inside.fact).toMatchObject({ type: "unavailable", failure: { cause: "vault" } })
+    if (inside.fact.type === "unavailable")
+      expect(inside.fact.failure.observation).toContain("outside every enrolled copy root")
+  })
+})
+
+describe("the exact home lease, immediately before start, within the start's one contender window", () => {
+  const options = (window: number, incumbent = Effect.succeed(false), controls?: NTestControls) => {
+    let deadline: number | undefined
+    return { incumbent, window: () => (deadline ??= performance.now() + window), controls }
+  }
+
+  test("a held lease with no usable registration ends the window busy, naming the holder; never a native start", async () => {
+    const f = await fixture()
+    peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+    const scope = await run(Scope.make())
+    const started = performance.now()
+    const result = await run(InterlinkPeer.enrolled(f.referenceA, f.pathsA, options(300)).pipe(Scope.provide(scope)))
+    expect(performance.now() - started).toBeGreaterThanOrEqual(290)
+    expect(result.type).toBe("busy")
+    if (result.type !== "busy") return
+    expect(result.message.startsWith("INTERLINK_ENROLLED_START_BUSY: ")).toBe(true)
+    expect(result.message).toContain(`an enrollment helper, PID ${process.pid}, started fixture-process`)
+    expect(result.message).toContain(JSON.stringify(f.pathsA.home))
+    await run(Scope.close(scope, Exit.void))
+    // The helper's lease is untouched.
+    expect("type" in f.vault.lease(f.pathsA.home, holder())).toBe(true)
+  })
+
+  test("a usable incumbent during contention is the clean result; the window is not waited out", async () => {
+    const f = await fixture()
+    peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+    const started = performance.now()
+    const result = await run(
+      Effect.scoped(InterlinkPeer.enrolled(f.referenceA, f.pathsA, options(5_000, Effect.succeed(true)))),
+    )
+    expect(result).toEqual({ type: "incumbent" })
+    expect(performance.now() - started).toBeLessThan(2_000)
+  })
+
+  test("a lease released within the window is taken, held through the scope and released after it", async () => {
+    const f = await fixture()
+    peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+    let probes = 0
+    const cuts: string[] = []
+    const incumbent = Effect.sync(() => {
+      if (++probes === 2) f.leaseA.release()
+      return false
+    })
+    const controls: NTestControls = { cut: (name) => Effect.sync(() => cuts.push(name)) }
+    const scope = await run(Scope.make())
+    const result = await run(
+      InterlinkPeer.enrolled(f.referenceA, f.pathsA, options(5_000, incumbent, controls)).pipe(Scope.provide(scope)),
+    )
+    expect(result.type).toBe("leased")
+    expect(cuts).toEqual(["n.lease.acquired"])
+    // Held: the helper cannot take it while the start's scope lives.
+    expect("type" in f.vault.lease(f.pathsA.home, holder())).toBe(true)
+    await run(Scope.close(scope, Exit.void))
+    const again = f.vault.lease(f.pathsA.home, holder())
+    expect("type" in again).toBe(false)
+    if (!("type" in again)) again.release()
+  })
+})
+
+describe("the bootstrap: this boot's fixed fact, from a positive proof or a fault before one", () => {
+  test("active: the proved own grant, with N's actual local surface and its own ID", async () => {
+    const f = await fixture()
+    const { lease, prepared } = serviceLease(f)
+    const { fixed, scope } = await run(boot(Bootstrap.handle(prepared, lease)))
+    expect(fixed.fact).toMatchObject({ type: "active", own: { serviceID: f.a.serviceID } })
+    if (fixed.fact.type === "absent") throw new Error("unreachable")
+    const surface = fixed as Exclude<Bootstrap.Fixed, { fact: { type: "absent" } }>
+    for (const seam of [
+      "validity",
+      "labels",
+      "resolve",
+      "deliver",
+      "query",
+      "ownServiceID",
+      "registerHandlers",
+      "openDispatch",
+      "dispatchState",
+      "subscribe",
+    ] as const)
+      expect([seam, typeof surface[seam]]).toEqual([seam, "function"])
+    expect(surface.ownServiceID?.()).toBe(f.a.serviceID)
+    expect(surface.dispatchState?.()).toEqual({ type: "closed" })
+    expect(surface.attemptDeadline).toBe(10_000)
+    await run(Scope.close(scope, Exit.void))
+    await Bootstrap.release(prepared, lease)
+  })
+
+  test("retired: the proved end alone reaches K; no transport, no own-ID seam", async () => {
+    const f = await fixture({ now: false })
+    publish(f, addEnd(f, revoke(f, f.a)))
+    const { lease, prepared } = serviceLease(f, { clock: f.clock })
+    const { fixed, scope } = await run(boot(Bootstrap.handle(prepared, lease)))
+    expect(fixed.fact.type).toBe("retired")
+    expect(Object.keys(fixed)).toEqual(["fact"])
+    await run(Scope.close(scope, Exit.void))
+    await Bootstrap.release(prepared, lease)
+  })
+
+  test("a registry guard busy for the setup wait is store-busy; free, the same boot is active", async () => {
+    const f = await fixture()
+    const { lease, prepared } = serviceLease(f, { settings: { registrySetupWaitMs: 150 } })
+    const other = await Store.open(path.join(f.root, "vault"))
+    const held = other.read()
+    if ("type" in held) throw new Error("Fixture guard unexpectedly busy")
+    const started = performance.now()
+    const busy = await run(boot(Bootstrap.handle(prepared, lease)))
+    expect(performance.now() - started).toBeGreaterThanOrEqual(140)
+    expect(busy.fixed.fact).toMatchObject({ type: "unavailable", failure: { cause: "store-busy" } })
+    expect("ownServiceID" in busy.fixed).toBe(false)
+    held.release()
+    other.close()
+    const free = await run(boot(Bootstrap.handle(prepared, lease)))
+    expect(free.fixed.fact.type).toBe("active")
+    for (const value of [busy, free]) await run(Scope.close(value.scope, Exit.void))
+    await Bootstrap.release(prepared, lease)
+  })
+
+  test("a fault before proof is the fixed unavailable fact, its cause kept and no error text shown; interruption propagates", async () => {
+    const f = await fixture()
+    // A binding that is not these folders' (the other home's): the store's own cause and message.
+    const { lease, prepared } = serviceLease(f)
+    const mismatch = await run(
+      boot(Bootstrap.handle({ ...prepared, reference: { ...f.referenceA, bindingID: f.referenceB.bindingID } }, lease)),
+    )
+    expect(mismatch.fixed.fact).toMatchObject({ type: "unavailable", failure: { cause: "home-mismatch" } })
+    expect("ownServiceID" in mismatch.fixed).toBe(false)
+    // A defect: the key folder's template only, never the defect's text.
+    const defect = await run(
+      boot(
+        Bootstrap.handle({ ...prepared, controls: { cut: () => Effect.die(new Error("secret-fixture-text")) } }, lease),
+      ),
+    )
+    expect(defect.fixed.fact).toMatchObject({
+      type: "unavailable",
+      failure: { cause: "vault", observation: text.off.vault },
+    })
+    // An interruption is not a fault: it is not turned into a fact.
+    const scope = await run(Scope.make())
+    const exit = await Effect.runPromiseExit(
+      Bootstrap.handle({ ...prepared, controls: { cut: () => Effect.interrupt } }, lease).bootstrap(scope),
+    )
+    expect(Exit.hasInterrupts(exit)).toBe(true)
+    for (const value of [mismatch, defect]) await run(Scope.close(value.scope, Exit.void))
+    await run(Scope.close(scope, Exit.void))
+    await Bootstrap.release(prepared, lease)
+  })
+
+  test("a proved active grant whose certificate expired stays active; open is off with the identity cause", async () => {
+    const f = await fixture()
+    const later = () => Date.now() + 2 * 365 * 86_400_000
+    const { lease, prepared } = serviceLease(f, { clock: later })
+    const { fixed, scope } = await run(boot(Bootstrap.handle(prepared, lease)))
+    expect(fixed.fact.type).toBe("active")
+    const surface = fixed as Exclude<Bootstrap.Fixed, { fact: { type: "absent" } }>
+    const handlers = { receive: () => Effect.die("unused"), query: () => Effect.die("unused") }
+    // K registers its handlers before it opens; N's open checks the credential first.
+    surface.registerHandlers!(handlers)
+    const result = await run(surface.openDispatch!(() => Effect.void))
+    expect(result).toMatchObject({ type: "off", failure: { cause: "identity" } })
+    expect(surface.validity).toBeDefined()
+    // Control: the same grant at the real time passes the credential check and reaches the listener's cut.
+    let bound = false
+    const now = await run(
+      boot(
+        Bootstrap.handle(
+          {
+            ...prepared,
+            controls: {
+              transport: {
+                beforeBind: () =>
+                  Effect.suspend(() => {
+                    bound = true
+                    return Effect.fail(new Error("fixture: no listener"))
+                  }),
+              },
+            },
+          },
+          lease,
+        ),
+      ),
+    )
+    const current = now.fixed as Exclude<Bootstrap.Fixed, { fact: { type: "absent" } }>
+    current.registerHandlers!(handlers)
+    expect(await run(current.openDispatch!(() => Effect.void))).toMatchObject({
+      type: "off",
+      failure: { cause: "listener" },
+    })
+    expect(bound).toBe(true)
+    for (const value of [scope, now.scope]) await run(Scope.close(value, Exit.void))
+    await Bootstrap.release(prepared, lease)
+  })
+
+  test("the pre-registry pause holds construction; the guard's two seconds are not a whole-bootstrap deadline", async () => {
+    const f = await fixture()
+    const gate = await run(Deferred.make<void>())
+    const { lease, prepared } = serviceLease(f, {
+      settings: { registrySetupWaitMs: 100 },
+      cut: (name) => (name === "n.bootstrap.before-registry" ? Deferred.await(gate) : Effect.void),
+    })
+    const scope = await run(Scope.make())
+    const fiber = Effect.runFork(Bootstrap.handle(prepared, lease).bootstrap(scope))
+    await Bun.sleep(400)
+    expect(fiber.pollUnsafe()).toBeUndefined()
+    await run(Deferred.succeed(gate, undefined))
+    const fixed = await run(Fiber.join(fiber))
+    expect(fixed.fact.type).toBe("active")
+    await run(Scope.close(scope, Exit.void))
+    await Bootstrap.release(prepared, lease)
+  })
+})

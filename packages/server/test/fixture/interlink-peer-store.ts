@@ -19,6 +19,28 @@ export const peerStore: {
   stubWalk: boolean
 } = { cut: undefined, stubWalk: false }
 
+/**
+ * Takes the exact home lease as a stopped-home helper would, from this test process, for a test that runs a real
+ * service child against the same home. Returns its release, or `busy` when another process holds it.
+ */
+export async function holdHomeLease(vault: string, home: string): Promise<(() => void) | "busy"> {
+  const store = await realOpen(vault)
+  const lease = store.lease(home, {
+    kind: "helper",
+    pid: process.pid,
+    birth: "fixture-process",
+    executable: process.execPath,
+  })
+  if ("type" in lease) {
+    store.close()
+    return "busy"
+  }
+  return () => {
+    lease.release()
+    store.close()
+  }
+}
+
 mock.module("@opencode/core/acf/interlink/network/store", () => ({
   ...real,
   InterlinkNetworkStore: {

@@ -833,15 +833,37 @@ export class Vault {
       throw new StoreError("vault", "The private store must stay outside every enrolled copy root")
     return result
   }
-  /** `describe: false` defers the holder diagnostic, so a caller can recheck its target before writing anything more. */
-  lease(homeRoot: string, holder: LeaseHolder, existingOnly = false, describe = !existingOnly): HomeLease | Busy {
-    if (this.closed) throw new StoreError("vault", "The private store is closed")
+  /** A start's check before its lease (CP-ocp-114 2.2 step 3): the reference names these actual folders and this vault. */
+  matches(reference: Reference, paths: FolderPaths): boolean {
+    return (
+      this.backend.canonical(reference.homeRoot).canonicalPath === this.bind(paths).home.canonicalPath &&
+      this.locates(reference.vault) === true
+    )
+  }
+  private leaseName(homeRoot: string) {
     const home = this.backend.canonical(homeRoot)
     const name = createHash("sha256")
       .update("opencode-interlink-home-lease-v1\0")
       .update(home.canonicalPath)
       .digest("hex")
-    const leasePath = join(this.path, "leases", `${name}.lock`)
+    return { home, base: join(this.path, "leases", name) }
+  }
+  /** The holder diagnostic a lease's owner wrote, for a refused start's message: never ownership or stop authority. */
+  holder(homeRoot: string): (LeaseHolder & { home: string }) | undefined {
+    try {
+      const value = JSON.parse(
+        new TextDecoder().decode(this.backend.read(`${this.leaseName(homeRoot).base}.json`, 4096)),
+      )
+      return typeof value?.kind === "string" && Number.isSafeInteger(value.pid) ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+  /** `describe: false` defers the holder diagnostic, so a caller can recheck its target before writing anything more. */
+  lease(homeRoot: string, holder: LeaseHolder, existingOnly = false, describe = !existingOnly): HomeLease | Busy {
+    if (this.closed) throw new StoreError("vault", "The private store is closed")
+    const { home, base } = this.leaseName(homeRoot)
+    const leasePath = `${base}.lock`
     let releaseHandle: Release | null
     try {
       releaseHandle = this.backend.lock(leasePath, !existingOnly)
@@ -853,7 +875,7 @@ export class Vault {
     const held: HeldLease = {
       home: structuredClone(home),
       released: false,
-      diagnostic: join(this.path, "leases", `${name}.json`),
+      diagnostic: `${base}.json`,
     }
     const lease: HomeLease = Object.freeze({
       home: structuredClone(home),

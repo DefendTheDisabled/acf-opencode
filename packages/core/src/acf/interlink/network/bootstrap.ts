@@ -1,0 +1,171 @@
+// ACF: CP-ocp-114 §2.2 steps 3-7 (N-07). An enrolled start's N half, in its order. `prepare`, before the lease: open
+// the vault, walk its parent folders once, and compare the reference's folders with this home's. `lease`, immediately
+// before `start`: the exact home lease alone. The handle's `bootstrap`, at the top of boot after registration: the
+// registry guard within the setup wait, the attach, and this boot's fixed fact with N's local surface. Every catchable
+// fault becomes a typed fact; an interruption propagates. No issuer, renewal or K storage rule is reached here.
+export * as InterlinkNetworkBootstrap from "./bootstrap.js"
+
+import { Cause, Effect, type Scope } from "effect"
+import type { NetworkInput } from "../contract.js"
+import type { EnrollmentFact, PeerSetupCause, PeerSetupFailure } from "./contract.js"
+import { InterlinkNetworkSettings } from "./settings.js"
+import { InterlinkNetworkSetup } from "./setup.js"
+import { InterlinkNetworkStore as Store } from "./store.js"
+import type { NTestControls } from "./test.js"
+import { InterlinkNetworkText as text } from "./text.js"
+import { InterlinkNetworkTransport } from "./transport.js"
+
+declare const marked: unique symbol
+/** The disable-startup marker's `not-active`. Only the pure startup entry's marker handle builds one. */
+export type MarkerFailure = PeerSetupFailure & { readonly cause: "not-active"; readonly [marked]: true }
+
+/**
+ * This boot's fixed input to K (step 7). An `absent` fact carries an N diagnostic only as the marker's `off`: an
+ * ordinary never-enrolled home passes no handle at all, so K's never-joined lines are unchanged. Every other fact
+ * comes from a positive proof, or from a fault before one (`unavailable`), never a guessed own ID.
+ */
+export type Fixed =
+  | {
+      readonly fact: { readonly type: "absent" }
+      readonly dispatchState: () => { readonly type: "off"; readonly failure: MarkerFailure }
+    }
+  | (NetworkInput & { readonly fact: Exclude<EnrollmentFact, { type: "absent" }> })
+
+/** The opaque handle `Lifecycle.peer` carries (step 5): N's half of boot, given the application scope it owns. */
+export interface NetworkBootstrap {
+  readonly bootstrap: (application: Scope.Scope) => Effect.Effect<Fixed>
+}
+
+export interface Prepared {
+  readonly vault: Store.Vault
+  readonly reference: Store.Reference
+  readonly paths: Store.FolderPaths
+  readonly controls: NTestControls
+}
+
+/** A fault before positive proof: links off, native on. Only a store error's own message is shown. */
+export function unavailable(cause: PeerSetupCause, error?: unknown, clock: () => number = Date.now): Fixed {
+  const known = error instanceof Store.StoreError
+  const failure: PeerSetupFailure = {
+    cause: known ? error.cause : cause,
+    observation: text.failure(known ? error.cause : cause, known && !error.wrapped ? error.message : undefined),
+    since: clock(),
+  }
+  return { fact: { type: "unavailable", failure } }
+}
+
+/** Step 3, before the lease: FFI preparation, the vault's one parent-folder walk, and the folders compared. */
+export async function prepare(
+  reference: Store.Reference,
+  paths: Store.FolderPaths,
+  controls: NTestControls = {},
+): Promise<Prepared | Fixed> {
+  let vault: Store.Vault
+  try {
+    // The vault's parent folders, walked once per boot (lead decision A); a vault inside these folders is refused.
+    vault = await Store.open(reference.vault, {
+      ancestors: true,
+      outside: [paths.home, paths.data, paths.state],
+      controls: controls.store,
+    })
+  } catch (error) {
+    return unavailable("vault", error, controls.clock)
+  }
+  try {
+    // A copy or a move is links off here, before any lease, not false contention.
+    if (!vault.matches(reference, paths))
+      throw new Store.StoreError("home-mismatch", "The enrollment reference does not name these folders and this vault")
+    return { vault, reference, paths, controls }
+  } catch (error) {
+    close(vault)
+    return unavailable("home-mismatch", error, controls.clock)
+  }
+}
+
+/** Step 4, immediately before `start`: the exact home lease alone. Busy is contention; a fault is links off. */
+export function lease(prepared: Prepared, holder: Store.LeaseHolder): Store.HomeLease | { type: "busy" } | Fixed {
+  try {
+    const taken = prepared.vault.lease(prepared.paths.home, holder)
+    return "type" in taken ? { type: "busy" } : taken
+  } catch (error) {
+    close(prepared.vault)
+    return unavailable("vault", error, prepared.controls.clock)
+  }
+}
+
+/** The holder diagnostic of the lease a refused start met: what it names, never authority over it. */
+export const holder = (prepared: Prepared) => prepared.vault.holder(prepared.paths.home)
+
+/** After every other cleanup: join a running address publication, then release the lease and close the vault. */
+export async function release(prepared: Prepared, held?: Store.HomeLease) {
+  if (held) {
+    await prepared.vault.addressSettled(held)
+    held.release()
+  }
+  close(prepared.vault)
+}
+
+/** A vault with no lease left open: its close cannot meet a live read or publication. */
+export function abandon(prepared: Prepared) {
+  close(prepared.vault)
+}
+
+function close(vault: Store.Vault) {
+  try {
+    vault.close()
+  } catch {
+    // Its handles close with the process; nothing more was written.
+  }
+}
+
+/** Steps 6-7: the handle boot runs at its top, before any construction. */
+export function handle(prepared: Prepared, held: Store.HomeLease): NetworkBootstrap {
+  return { bootstrap: (scope) => bootstrap(prepared, held, scope) }
+}
+
+const bootstrap = (prepared: Prepared, held: Store.HomeLease, scope: Scope.Scope): Effect.Effect<Fixed> => {
+  const { controls } = prepared
+  const clock = controls.clock ?? Date.now
+  return Effect.gen(function* () {
+    const settings = InterlinkNetworkSettings.make(controls.settings)
+    yield* controls.cut?.("n.bootstrap.before-registry") ?? Effect.void
+    // The guard's one bounded retry (§2.3's two seconds), not a whole-bootstrap deadline.
+    const attached = yield* InterlinkNetworkSetup.acquire(
+      () => prepared.vault.attach(prepared.reference, prepared.paths, held, clock),
+      { budgetMs: settings.registrySetupWaitMs, stopped: () => scope.state._tag === "Closed" },
+    )
+    if (!(attached instanceof Store.Provider)) return unavailable("store-busy", undefined, clock)
+    yield* controls.cut?.("n.bootstrap.before-attach") ?? Effect.void
+    if (attached.fact.type === "retired") return { fact: attached.fact } satisfies Fixed
+    const services = yield* Effect.context<never>()
+    const transport = InterlinkNetworkTransport.make({
+      provider: attached,
+      scope,
+      services,
+      settings: controls.settings,
+      controls: controls.transport,
+    })
+    return {
+      fact: attached.fact,
+      validity: transport.validity,
+      labels: transport.labelSnapshot,
+      resolve: transport.resolve,
+      deliver: transport.deliver,
+      query: transport.query,
+      attemptDeadline: transport.attemptDeadline,
+      ownServiceID: transport.ownServiceID,
+      registerHandlers: transport.registerHandlers,
+      openDispatch: transport.openDispatch,
+      dispatchState: transport.dispatchState,
+      subscribe: transport.subscribe,
+    } satisfies Fixed
+  }).pipe(
+    // The whole non-interrupt cause, FFI throws and defects included: never boot's registered-failed path. A store
+    // error keeps its own cause; any other fault is the key folder's, inspected by name, never a guessed identity.
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.failCause(cause)
+        : Effect.sync(() => unavailable("vault", Cause.squash(cause), clock)),
+    ),
+  )
+}

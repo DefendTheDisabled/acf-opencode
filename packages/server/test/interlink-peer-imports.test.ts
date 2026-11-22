@@ -32,20 +32,42 @@ describe("issuer reachability", () => {
     }
   })
 
-  test("the disabled-startup entry loads no store, FFI backend, transport or issuer", async () => {
-    const graph = await bundleInputs("packages/server/src/interlink-peer-startup.ts")
-    const runtime = ["store.ts", "store.win32.ts", "store.posix.ts", "transport.ts", "identity.ts"].map(
+  test("the disabled-startup entry and the no-runtime handle load no store, FFI backend, bootstrap, transport or issuer", async () => {
+    const runtime = ["store.ts", "store.win32.ts", "store.posix.ts", "bootstrap.ts", "transport.ts", "identity.ts"].map(
       (name) => `${network}${name}`,
     )
-    expect(graph.filter((file) => runtime.includes(file))).toEqual([])
+    const startup = await bundleInputs("packages/server/src/interlink-peer-startup.ts")
+    // The pure entry: node built-ins and type imports only, not even N's text.
+    expect(startup.filter((file) => file.startsWith("packages/core/"))).toEqual([])
+    expect(reached(startup)).toEqual([])
+    const handle = await bundleInputs("packages/server/src/interlink-peer-handle.ts")
+    expect(handle.filter((file) => runtime.includes(file))).toEqual([])
+    expect(handle).toContain(`${network}text.ts`)
+    expect(reached(handle)).toEqual([])
+  })
+
+  test("the enrolled start's runtime entry reaches N's store, bootstrap and transport, never issuance", async () => {
+    const graph = await bundleInputs("packages/server/src/interlink-peer.ts")
+    for (const name of ["store.ts", "bootstrap.ts", "transport.ts", "identity.ts"])
+      expect(graph).toContain(`${network}${name}`)
     expect(reached(graph)).toEqual([])
   })
 
-  test("the real service entries cannot reach issuance", async () => {
+  test("the real service entries cannot reach issuance; the CLI's managed start does reach N's runtime", async () => {
     for (const entry of ["packages/server/src/process.ts", "packages/cli/src/server-process.ts"]) {
       const graph = await bundleInputs(entry)
       expect(graph.length).toBeGreaterThan(100) // A real graph, not an empty build.
       expect([entry, reached(graph)]).toEqual([entry, []])
+      // The opposite control: the managed start's own N graph is in this build, so the absence above is not vacuous.
+      if (entry === "packages/cli/src/server-process.ts")
+        for (const file of [
+          "packages/server/src/interlink-peer.ts",
+          "packages/server/src/interlink-peer-startup.ts",
+          "packages/server/src/interlink-peer-handle.ts",
+          `${network}bootstrap.ts`,
+          `${network}transport.ts`,
+        ])
+          expect(graph).toContain(file)
     }
   })
 })

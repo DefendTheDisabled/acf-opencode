@@ -16,6 +16,7 @@ import { InterlinkNetworkIdentity } from "./identity.js"
 import { InterlinkNetworkProtocol } from "./protocol.js"
 import { InterlinkNetworkSettings } from "./settings.js"
 import { InterlinkNetworkStore } from "./store.js"
+import { InterlinkNetworkText } from "./text.js"
 import type {
   Attempt,
   AuthenticatedMember,
@@ -141,21 +142,17 @@ const strict = {
   ALPNProtocols: ["h2"],
   rejectUnauthorized: true,
 } as const
-// CP-ocp-114 §2.10 templates, carried here until the single N-07 text renderer exists. The typed cause, never this prose, decides anything.
+// CP-ocp-114 §2.10 templates, from N's single renderer. The typed cause, never this prose, decides anything.
 const text = {
-  off: "Links to other homes are off: the peer listener, its address or the post-open publication failed. Native OpenCode is running.",
-  busy: "Links to other homes are off: the shared record of homes stayed busy for the two-second setup wait. Native OpenCode is running; restart this home when ready.",
-  identity:
-    "Links to other homes are off: this home's key folder or identity could not be verified. Inspect the named component before repairing it.",
-  mismatch:
-    "Links to other homes are off: these folders do not match this enrollment. If this is a copy, stop and enroll the copy under its commission.",
-  attach:
-    "Links to other homes are off: startup's resolved folders do not match the attached provider. Native OpenCode is running.",
-  inactive: "This home's peer connection is not active.",
-  unknown: "No authenticated answer was obtained for this attempt; delivery may be unknown.",
-  // Provisional wording; not in the §2.10 table.
-  transport: "The peer could not be reached or verified; no item bytes were sent for this attempt.",
-  changed: "The admission pair changed before any item bytes were sent for this attempt.",
+  off: InterlinkNetworkText.off.listener,
+  busy: InterlinkNetworkText.off["store-busy"],
+  identity: InterlinkNetworkText.off.identity,
+  mismatch: InterlinkNetworkText.off["home-mismatch"],
+  attach: InterlinkNetworkText.off.attach,
+  inactive: InterlinkNetworkText.off["not-active"],
+  unknown: InterlinkNetworkText.unknown,
+  transport: InterlinkNetworkText.transport,
+  changed: InterlinkNetworkText.changed,
 }
 const quiet = { "cache-control": "no-store" }
 const later = { ...quiet, "retry-after": "1" }
