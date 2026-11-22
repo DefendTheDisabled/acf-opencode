@@ -7,12 +7,16 @@ function session(id: string, parentID?: string) {
   return { id, title: id, parentID, time: { created: 0, updated: 0 } } as unknown as SessionInfo
 }
 
-// A store like the client's: `root` follows parentID even to a session it has not read (resolveRoot), and `sync`
-// reads a session, with its child list when asked.
-function fake(server: SessionInfo[], options: { known?: string[]; fail?: string[] } = {}) {
+// A store like the client's: `root` follows parentID even to a session it has not read (resolveRoot), `sync` reads a
+// session, `children.sync` reads child lists and resolves to those it could not read, and `children.known` says
+// whether a session's child list is already held (`held`, or read here).
+function fake(server: SessionInfo[], options: { known?: string[]; fail?: string[]; held?: string[] } = {}) {
   const known = new Map<string, SessionInfo>()
   for (const id of options.known ?? []) known.set(id, server.find((item) => item.id === id)!)
+  const listed = new Set(options.held ?? [])
+  for (const id of listed) for (const child of server.filter((item) => item.parentID === id)) known.set(child.id, child)
   const reads: string[] = []
+  const waves: number[] = []
   const store = {
     get: (id: string) => known.get(id),
     list: () => [...known.values()],
@@ -27,16 +31,32 @@ function fake(server: SessionInfo[], options: { known?: string[]; fail?: string[
       }
       return current
     },
-    sync: async (id: string, input?: { children?: boolean }) => {
-      reads.push(`${input?.children ? "family" : "session"}:${id}`)
+    sync: async (id: string) => {
+      reads.push(`session:${id}`)
       if (options.fail?.includes(id)) throw new Error("unavailable")
       const found = server.find((item) => item.id === id)
       if (found) known.set(id, found)
-      if (input?.children) for (const child of server.filter((item) => item.parentID === id)) known.set(child.id, child)
+    },
+    children: {
+      sync: async (ids: readonly string[]) => {
+        const unread = ids.filter((id) => !listed.has(id))
+        if (unread.length) waves.push(unread.length)
+        reads.push(...unread.map((id) => `children:${id}`))
+        for (const id of ids) {
+          if (options.fail?.includes(id)) continue
+          listed.add(id)
+          for (const child of server.filter((item) => item.parentID === id)) known.set(child.id, child)
+        }
+        return ids.filter((id) => options.fail?.includes(id))
+      },
+      known: (id: string) => listed.has(id),
     },
   } as unknown as FamilyStore
-  return { store, reads, known }
+  return { store, reads, known, waves }
 }
+
+const leaves = (parentID: string, count: number) =>
+  Array.from({ length: count }, (_, index) => session(`${parentID}-leaf-${index}`, parentID))
 
 describe("loadFamily", () => {
   const family = [
@@ -48,24 +68,63 @@ describe("loadFamily", () => {
   ]
 
   test("cold start: reads the session on screen, its ancestors, then the whole family", async () => {
-    const { store, known } = fake(family)
-    expect(await loadFamily(store, "find")).toEqual({ state: "done", failed: 0, truncated: false })
+    const { store, known, reads } = fake(family)
+    expect(await loadFamily(store, "find")).toEqual({ state: "done", failed: 0 })
     expect([...known.keys()].toSorted()).toEqual(["check", "draft", "find", "review", "root"])
+    // Each member is one child-list read; no member is read again for its own info.
+    expect(reads.filter((value) => !value.startsWith("children:"))).toEqual([
+      "session:find",
+      "session:review",
+      "session:root",
+    ])
   })
 
-  test("a family cut off at the limit is reported, even when the last expanded session is a leaf", async () => {
-    // Root, then its first child (a leaf), are expanded; the second child, which has a child, waits in the queue.
-    const { store, known } = fake(
-      [session("root"), session("leaf", "root"), session("branch", "root"), session("twig", "branch")],
-      {
-        known: ["root"],
-      },
-    )
-    expect(await loadFamily(store, "root", { limit: 2 })).toEqual({ state: "done", failed: 0, truncated: true })
-    expect(known.has("leaf") && known.has("branch")).toBe(true)
-    expect(known.has("twig")).toBe(false)
-    const whole = fake(family, { known: ["root"] })
-    expect(await loadFamily(whole.store, "root", { limit: 5 })).toEqual({ state: "done", failed: 0, truncated: false })
+  test("leaves do not use the limit: a family of 201 leaves is read whole and not reported", async () => {
+    const { store, known, reads } = fake([session("root"), ...leaves("root", 201)], { known: ["root"] })
+    expect(await loadFamily(store, "root", { limit: 2 })).toEqual({ state: "done", failed: 0 })
+    expect(known.size).toBe(202)
+    expect(reads).toHaveLength(202)
+  })
+
+  test("sessions with subagents use the limit; one the limit leaves unexpanded reports the family", async () => {
+    // A chain: each read finds one subagent. The second such read reaches the limit, so the third session waits.
+    const chain = [session("root"), session("one", "root"), session("two", "one"), session("three", "two")]
+    const { store, known, reads } = fake(chain, { known: ["root"] })
+    expect(await loadFamily(store, "root", { limit: 2 })).toEqual({
+      state: "done",
+      failed: 0,
+      stopped: { limit: "family", unchecked: 1 },
+    })
+    expect(reads).toEqual(["children:root", "children:one"])
+    expect(known.has("two")).toBe(true)
+    expect(known.has("three")).toBe(false)
+    // Three sessions have subagents; with a limit above three, the last session is read too and is a leaf.
+    const whole = fake(chain, { known: ["root"] })
+    expect(await loadFamily(whole.store, "root", { limit: 4 })).toEqual({ state: "done", failed: 0 })
+  })
+
+  test("every read counts against the lookup limit", async () => {
+    const { store, reads } = fake([session("root"), ...leaves("root", 5)], { known: ["root"] })
+    expect(await loadFamily(store, "root", { lookups: 3 })).toEqual({
+      state: "done",
+      failed: 0,
+      stopped: { limit: "lookups", unchecked: 3 },
+    })
+    expect(reads).toEqual(["children:root", "children:root-leaf-0", "children:root-leaf-1"])
+  })
+
+  test("at most 200 child lists are read at once", async () => {
+    const { store, known, waves } = fake([session("root"), ...leaves("root", 450)], { known: ["root"] })
+    expect(await loadFamily(store, "root")).toEqual({ state: "done", failed: 0 })
+    expect(known.size).toBe(451)
+    expect(waves).toEqual([1, 200, 200, 50])
+  })
+
+  test("child lists the store holds cost no read and no limit: a warm family loads with no reads", async () => {
+    const chain = [session("root"), session("one", "root"), session("two", "one"), session("three", "two")]
+    const { store, reads } = fake(chain, { known: ["root"], held: ["root", "one", "two", "three"] })
+    expect(await loadFamily(store, "root", { limit: 1, lookups: 1 })).toEqual({ state: "done", failed: 0 })
+    expect(reads).toEqual([])
   })
 
   test("an ancestor that cannot be read counts once, and the family loads from the highest session read", async () => {
@@ -73,24 +132,24 @@ describe("loadFamily", () => {
       known: ["child"],
       fail: ["missing"],
     })
-    expect(await loadFamily(store, "child")).toEqual({ state: "done", failed: 1, truncated: false })
-    expect(reads).toEqual(["session:missing", "family:child", "family:kid"])
+    expect(await loadFamily(store, "child")).toEqual({ state: "done", failed: 1 })
+    expect(reads).toEqual(["session:missing", "children:child", "children:kid"])
     expect(known.has("kid")).toBe(true)
   })
 
-  test("the 200 lookup limit is not a 200-row limit, and a failed read does not hide it", async () => {
-    const records = [session("root"), ...Array.from({ length: 201 }, (_, index) => session(`child-${index}`, "root"))]
-    for (const fail of [[], ["child-0"]]) {
-      const { store, known, reads } = fake(records, { known: ["root"], fail })
-      expect(await loadFamily(store, "root")).toEqual({ state: "done", failed: fail.length, truncated: true })
-      expect(known.size).toBe(202)
-      expect(reads.filter((value) => value.startsWith("family:"))).toHaveLength(200)
-    }
+  test("a child list that cannot be read is reported, and its siblings still load", async () => {
+    const { store, known } = fake(
+      [session("root"), session("a", "root"), session("b", "root"), session("a1", "a"), session("b1", "b")],
+      { known: ["root"], fail: ["a"] },
+    )
+    expect(await loadFamily(store, "root")).toEqual({ state: "done", failed: 1 })
+    expect(known.has("b1")).toBe(true)
+    expect(known.has("a1")).toBe(false)
   })
 
   test("stops reading when the dialog closes", async () => {
     const { store, reads } = fake(family, { known: ["root"] })
     await loadFamily(store, "root", { alive: () => reads.length === 0 })
-    expect(reads).toEqual(["family:root"])
+    expect(reads).toEqual(["children:root"])
   })
 })

@@ -1,0 +1,4 @@
+# Explicit config for this source CLI, its runners, fixture and standalone tests.
+# Do not inherit a project runner's preload, env file or test root.
+[install]
+auto = "disable"

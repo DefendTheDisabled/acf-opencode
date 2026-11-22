@@ -10,6 +10,9 @@ a database and a service port of its own, in this order: `auth login` and `model
 which keeps the settings of the shell that started it until it stops.
 
 These steps assume you have the source and its packages, as the [README](../../README.md) describes.
+The registration command saves the checkout's absolute `acf/skills` directory in the new home's `skills` list.
+It does not start a service or overwrite an existing home. The bundled `/sub-instance-interlink` skill loads
+on demand whether or not native Interlink tools are enabled.
 
 ## Linux (bash)
 
@@ -22,14 +25,19 @@ unset OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT   # settings a
 export XDG_CONFIG_HOME="$ACF_HOME/config" XDG_DATA_HOME="$ACF_HOME/data"
 export XDG_STATE_HOME="$ACF_HOME/state" XDG_CACHE_HOME="$ACF_HOME/cache"
 export OPENCODE_DB="$ACF_HOME/data/acf.db"
-acf() { bun --cwd "$ACF_SRC/packages/cli" --no-env-file --no-install "$ACF_SRC/packages/cli/src/index.ts" "$@"; }
+acf() {
+  local preload
+  preload="$(bun --config="$ACF_SRC/bunfig.toml" --no-env-file -e "process.stdout.write(Bun.resolveSync('@opentui/solid/preload', process.env.ACF_SRC + '/packages/cli'))")" || return
+  bun --config="$ACF_SRC/bunfig.toml" --preload "$preload" --no-env-file --no-install "$ACF_SRC/packages/cli/src/index.ts" "$@"
+}
 
+bun --no-env-file --no-install "$ACF_SRC/acf/skills/register.ts" # stop if registration fails
 acf debug paths              # stop here unless the config, data, state, cache and db lines are under $ACF_HOME
 acf service set port 28911   # any free port, so ACF's service never meets another OpenCode's
 acf service status           # should say "stopped"
 acf auth login               # connect a model provider (starts ACF's service)
 acf models                   # list the models it can use
-acf "$HOME/path/to/project"  # a full path; see below
+acf ~/path/to/project        # or acf . in the project folder
 acf service stop             # stop ACF's service when you are done
 ```
 
@@ -44,24 +52,34 @@ Remove-Item Env:OPENCODE_CONFIG, Env:OPENCODE_CONFIG_DIR, Env:OPENCODE_CONFIG_CO
 $env:XDG_CONFIG_HOME = "$env:ACF_HOME\config"; $env:XDG_DATA_HOME = "$env:ACF_HOME\data"
 $env:XDG_STATE_HOME = "$env:ACF_HOME\state"; $env:XDG_CACHE_HOME = "$env:ACF_HOME\cache"
 $env:OPENCODE_DB = "$env:ACF_HOME\data\acf.db"
-function acf { bun --cwd "$env:ACF_SRC\packages\cli" --no-env-file --no-install "$env:ACF_SRC\packages\cli\src\index.ts" @args }
+function acf {
+  $preload = bun "--config=$env:ACF_SRC\bunfig.toml" --no-env-file -e "process.stdout.write(Bun.resolveSync('@opentui/solid/preload', process.env.ACF_SRC + '/packages/cli'))"
+  if ($LASTEXITCODE) { return }
+  bun "--config=$env:ACF_SRC\bunfig.toml" --preload $preload --no-env-file --no-install "$env:ACF_SRC\packages\cli\src\index.ts" @args
+}
 
+bun --no-env-file --no-install "$env:ACF_SRC\acf\skills\register.ts" # stop if registration fails
 acf debug paths              # stop here unless the config, data, state, cache and db lines are under $env:ACF_HOME
 acf service set port 28911   # any free port, so ACF's service never meets another OpenCode's
 acf service status           # should say "stopped"
 acf auth login               # connect a model provider (starts ACF's service)
 acf models                   # list the models it can use
-acf C:\path\to\project       # a full path; see below
+acf C:\path\to\project       # or acf . in the project folder
 acf service stop             # stop ACF's service when you are done
 ```
 
 ## Notes
 
-Give the project as a full path, for example `acf "$PWD"` for the current folder: `--cwd` runs the command from the
-fork's `packages/cli` folder, so a relative path is read from there.
+For an existing ACF home, add the checkout's absolute `acf/skills` directory to `skills` in its `opencode.json`
+or `opencode.jsonc` instead of rerunning registration. Keep that list when merging other configuration, and
+update it if you move the checkout. This is skill discovery, not a change to native Interlink permissions.
 
-The Bun flags matter: `--cwd` makes Bun use this repository's settings, and `--no-env-file` and `--no-install` stop
-it from loading a project's `.env` file or installing packages. They do not stop OpenCode from reading
-`opencode.json`, `opencode.jsonc` or `.opencode` folders in the project and the folders above it, so start in a
-project you trust. To check without the background service, add `--standalone`, which runs a private server for
-that one command; Interlink needs the background service.
+`acf` runs OpenCode in the folder you are in, so `acf models`, `acf run` and a relative project path work on that
+folder.
+
+The Bun flags matter: `--config` makes Bun use this repository's settings rather than a project's `bunfig.toml`,
+`--preload` loads the terminal interface's Solid support (the function looks it up in the checkout each time), and
+`--no-env-file` and `--no-install` stop it from loading a project's `.env` file or installing packages. They do not stop
+OpenCode from reading `opencode.json`, `opencode.jsonc` or `.opencode` folders in the project and the folders above it,
+so start in a project you trust. To check without the background service, add `--standalone`, which runs a private
+server for that one command; Interlink needs the background service.

@@ -71,6 +71,8 @@
   "experimental": {
     // How deep subagents may nest.
     "subagent_depth": 5,
+    // The to-do list tool (todowrite), which agents use to track multi-step work; OpenCode leaves it off.
+    "todo": true,
     // Optional: replaces the built-in list of OpenAI model IDs eligible for per-conversation Fast requests; [] turns
     // Fast off.
     // "fast_models": ["<OpenAI model id>"],

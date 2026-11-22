@@ -668,6 +668,108 @@ export function createData(config: CreateDataInput) {
     )
   }
 
+  // ACF: shared by session.sync and readChildren. Commits sessions a read returned: those deleted since the
+  // read began are dropped, and a revert or context figure that arrived meanwhile is newer than the snapshot. One store
+  // update for the whole read.
+  function storeSessions(read: SessionInfo[], started: number, since: number) {
+    const sessions = read
+      .filter((session) => (deletedAt.get(session.id) ?? 0) <= started)
+      .map((session) => {
+        const applied = revertApplied.get(session.id)
+        const figure = figureApplied.get(session.id)
+        return {
+          ...session,
+          ...(applied && applied.epoch > since ? { revert: applied.revert } : {}),
+          ...(figureApplied.has(session.id) ? { acfContextFigure: figure } : {}),
+        }
+      })
+    batch(() => {
+      setStore(
+        "session",
+        "info",
+        produce((draft) => {
+          for (const session of sessions) draft[session.id] = session
+        }),
+      )
+      for (const session of sessions) {
+        clearDeleted(session.id)
+        sync.complete(`session:${session.id}`)
+        registerSession(session.id)
+      }
+    })
+  }
+
+  function endSessionRead() {
+    if (--sessionReads > 0) return
+    revertApplied.clear()
+    figureApplied.clear()
+  }
+
+  // ACF: child lists that arrive together, as a level of a large family does, are stored in one update at the next timer
+  // tick: readers see one change for the lot instead of one per list, and no list waits for a slower one.
+  let arrived: { done: Promise<void>; commits: (() => void)[] } | undefined
+  function together(commit: () => void) {
+    const current =
+      arrived ??
+      (arrived = (() => {
+        const done = Promise.withResolvers<void>()
+        const commits: (() => void)[] = []
+        setTimeout(() => {
+          arrived = undefined
+          done.resolve(
+            new Promise<void>((resolve) => {
+              batch(() => commits.forEach((item) => item()))
+              resolve()
+            }),
+          )
+        })
+        return { done: done.promise, commits }
+      })())
+    current.commits.push(commit)
+    return current.done
+  }
+
+  // ACF: one session's child list, stored with the lists that arrive with it. The Sessions window and family reads
+  // (session.sync with children) share it, so a list is read once per connection, whichever asks first. A family read
+  // that starts it passes its session read in `family`: the session is then stored with its children, first, and the
+  // list fails with it, as a family read did before. The session read keeps the deletion and revert marks of when it
+  // began, which can be before this list began (after a reconnect a list waits for the one it replaces). A list does not
+  // carry context figures, so a child keeps the one it holds. Nothing is stored for a session deleted since its list
+  // was asked for.
+  function readChildren(
+    sessionID: string,
+    family?: { info: Promise<SessionInfo>; started: number; since: number; stored: boolean },
+  ) {
+    return sync.run(`session.children:${sessionID}`, async () => {
+      const started = deletionEpoch
+      const since = revertEpoch
+      sessionReads++
+      try {
+        const [info, children] = await Promise.all([
+          family?.info,
+          listChildren({ parentID: sessionID, order: "desc", limit: CHILD_PAGE }),
+        ])
+        await together(() => {
+          if ((deletedAt.get(sessionID) ?? 0) > started) return
+          if (info && family) {
+            storeSessions([info], family.started, family.since)
+            family.stored = true
+          }
+          storeSessions(
+            children.map((child) => {
+              const figure = store.session.info[child.id]?.acfContextFigure
+              return figure && child.acfContextFigure === undefined ? { ...child, acfContextFigure: figure } : child
+            }),
+            started,
+            since,
+          )
+        })
+      } finally {
+        endSessionRead()
+      }
+    })
+  }
+
   function evictSession(sessionID: string) {
     if (sessionOutbox.has(sessionID)) return
     sync.invalidate(`session.pending:${sessionID}`)
@@ -728,6 +830,8 @@ export function createData(config: CreateDataInput) {
     messageIndex.delete(sessionID)
     sync.invalidate(`session:${sessionID}`)
     sync.invalidate(`session.family:${sessionID}`)
+    // ACF: the Sessions window's child-list read (session.children.sync).
+    sync.invalidate(`session.children:${sessionID}`)
     sync.invalidate(`session.pending:${sessionID}`)
     sync.invalidate(`session.message:${sessionID}`)
     sync.invalidate(`session.permission:${sessionID}`)
@@ -1708,6 +1812,12 @@ export function createData(config: CreateDataInput) {
         list(sessionID: string) {
           return store.session.pending[sessionID] ?? []
         },
+        // ACF: the sessions with pending items, so a family-wide check reads these rather than every member.
+        sessions() {
+          return Object.entries(store.session.pending).flatMap(([sessionID, items]) =>
+            items.length > 0 ? [sessionID] : [],
+          )
+        },
         // An execution's idle boundary promotes every pending steer at once, so a steer only waits behind work
         // once the current execution has delivered input.
         status(sessionID: string, inboxID: string): DataPendingStatus | undefined {
@@ -1932,46 +2042,42 @@ export function createData(config: CreateDataInput) {
           const since = revertEpoch
           sessionReads++
           try {
-            const [info, children] = await Promise.all([
-              api().session.get({ sessionID }).catch(evictMissing),
-              options?.children ? listChildren({ parentID: sessionID, order: "desc", limit: CHILD_PAGE }) : [],
-            ])
-            // A revert event that arrived since this read began is newer than the snapshot it returned.
-            const sessions = [info, ...children]
-              .filter((session) => (deletedAt.get(session.id) ?? 0) <= started)
-              .map((session) => {
-                const applied = revertApplied.get(session.id)
-                const figure = figureApplied.get(session.id)
-                return {
-                  ...session,
-                  ...(applied && applied.epoch > since ? { revert: applied.revert } : {}),
-                  ...(figureApplied.has(session.id) ? { acfContextFigure: figure } : {}),
-                }
-              })
-            batch(() => {
-              setStore(
-                "session",
-                "info",
-                produce((draft) => {
-                  for (const session of sessions) draft[session.id] = session
-                }),
-              )
-              for (const session of sessions) {
-                clearDeleted(session.id)
-                sync.complete(`session:${session.id}`)
-                registerSession(session.id)
-              }
-            })
+            const info = api().session.get({ sessionID }).catch(evictMissing)
+            // ACF: the child list is the one the Sessions window reads (readChildren): read once, whichever asks first,
+            // and stored without dropping the context figures that only a session read brings. A list this read starts
+            // stores the session with it; one already read or being read leaves the session to this read.
+            const family = { info, started, since, stored: false }
+            await Promise.all([info, options?.children ? readChildren(sessionID, family) : undefined])
+            // ACF: the shared commit (storeSessions), also used by readChildren.
+            if (!family.stored) storeSessions([await info], started, since)
           } finally {
-            if (--sessionReads === 0) {
-              revertApplied.clear()
-              figureApplied.clear()
-            }
+            endSessionRead()
           }
         })
       },
       invalidate(sessionID: string) {
         sync.invalidate(`session:${sessionID}`)
+      },
+      // ACF: the Sessions window's family load: each session's child list, without re-reading the session itself (its
+      // info came in its parent's list). A list already held, or being read for a family read, is not read again, and
+      // a family read's session read does not decide whether its list was read. Resolves to the sessions whose child
+      // list could not be read.
+      children: {
+        async sync(sessionIDs: readonly string[]) {
+          const results = await Promise.allSettled(
+            sessionIDs.map((sessionID) =>
+              result.session.children.known(sessionID) ? undefined : readChildren(sessionID),
+            ),
+          )
+          return sessionIDs.filter((_, index) => results[index]!.status === "rejected")
+        },
+        // Whether the session's child list is already held, so expanding it needs no read. A new session's family is
+        // marked held when it is created.
+        known(sessionID: string) {
+          return [`session.family:${sessionID}`, `session.children:${sessionID}`].some(
+            (key) => sync.has(key) && !sync.pending(key),
+          )
+        },
       },
       interlink: {
         get(sessionID: string) {
@@ -2174,6 +2280,10 @@ export function createData(config: CreateDataInput) {
                 if (request === undefined) current.delete(id)
                 else current.set(id, request)
               })
+              // ACF: nothing to record over nothing. A large family's members are read at once, almost all with no
+              // request, and each new empty entry notified every reader of the permission map. Readers treat a
+              // missing entry as an empty one.
+              if (current.size === 0 && !store.session.permission[sessionID]?.length) return
               setStore("session", "permission", sessionID, [...current.values()])
             } finally {
               if (permissionUpdates.get(sessionID) === updates) permissionUpdates.delete(sessionID)
@@ -2228,6 +2338,8 @@ export function createData(config: CreateDataInput) {
             const started = deletionEpoch
             const list = await api().session.form.list({ sessionID }).catch(evictMissing)
             if ((deletedAt.get(sessionID) ?? 0) > started) return
+            // ACF: as for permissions, an empty reply over no forms writes nothing.
+            if (list.length === 0 && !store.session.form[sessionID]?.length) return
             setStore("session", "form", sessionID, list)
           })
         },

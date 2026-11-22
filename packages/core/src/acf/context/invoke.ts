@@ -71,7 +71,15 @@ export const call = <A, Hook extends keyof typeof HOOK_BUDGETS>(input: {
       return result
     }
     // Async preRender/prepared/owns overruns leave status unchanged. Throws above still count as failures.
-    if (!work.failed && input.hook !== "preRender" && input.hook !== "prepared" && input.hook !== "owns")
+    // A floor overrun is a missed wait, not a failed owner: the owner's answer is still on its way, and counting it
+    // reported management inactive while every hook still ran.
+    if (
+      !work.failed &&
+      input.hook !== "preRender" &&
+      input.hook !== "prepared" &&
+      input.hook !== "owns" &&
+      input.hook !== "floor"
+    )
       input.failed(input.hook)
     yield* Effect.logWarning("context-owner hook unavailable", {
       sessionID: input.sessionID,

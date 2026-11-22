@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { LanguageModel, Message, type LLMRequest } from "@opencode/ai"
 import { LLMClient } from "@opencode/ai/route"
 import { OpenAIResponses } from "@opencode/ai/protocols"
@@ -96,6 +96,10 @@ const wire = (request: LLMRequest) =>
   })
 
 describe("ACF conversation speed (CP-ocp-082 A)", () => {
+  test("the built-in list holds the OpenAI models documented with Fast", () => {
+    expect([...AcfSpeed.defaults].sort()).toEqual(["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"])
+  })
+
   it.effect("all four hooks are scoped by provider/model and alter only the tier", () =>
     Effect.gen(function* () {
       const current = yield* setup
@@ -104,6 +108,8 @@ describe("ACF conversation speed (CP-ocp-082 A)", () => {
         for (const selected of [
           model(),
           model("openai", "gpt-6-astra"),
+          model("openai", "gpt-6.2-sol"),
+          model("openai", "gpt-6.2-astra"),
           model("anthropic"),
           model("openai", "small"),
         ]) {

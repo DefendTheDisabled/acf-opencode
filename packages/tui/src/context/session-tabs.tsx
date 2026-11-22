@@ -211,6 +211,24 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
       const sessionID = current()
       return sessionID !== undefined && !state().tabs.some((tab) => tab.sessionID === sessionID)
     }, false)
+    // ACF: the sessions that have a permission request, a question, or work. Tab and terminal-title status test the
+    // family's members against these sets instead of reading every member's requests and inbox on each store write;
+    // with none pending, a family is not walked at all. A set changes only when a session enters or leaves it.
+    const pendingSet = (sessions: () => string[]) =>
+      createMemo(() => new Set(sessions()), new Set<string>(), {
+        equals: (before, after) => before.size === after.size && [...before].every((id) => after.has(id)),
+      })
+    const permissionSessions = pendingSet(() => data.session.permission.sessions())
+    const formSessions = pendingSet(() => data.session.form.sessions())
+    // Parked synthetic context (user shells, plan reminders) stays pending without execution; only work counts as busy.
+    const busySessions = pendingSet(() => [
+      ...data.session.active(),
+      ...data.session.pending
+        .sessions()
+        .filter((id) => data.session.pending.list(id).some((item) => item.type !== "synthetic")),
+    ])
+    const pending = (sessions: ReadonlySet<string>, session: string) =>
+      sessions.size > 0 && family(session).some((id) => sessions.has(id))
     const status = (sessionID: string) => {
       if (plugin(sessionID))
         return {
@@ -221,7 +239,6 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
           renaming: false,
         }
       const session = root(sessionID)
-      const members = family(session)
       return {
         // Unread reads the root session only: background subagent completions wake the parent,
         // whose own idle transition then carries the signal.
@@ -231,17 +248,12 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
             ? ("error" as const)
             : ("activity" as const),
         promptPulse: promptPulses()[session] ?? 0,
-        attention: members.some((id) => (data.session.permission.list(id)?.length ?? 0) > 0)
+        attention: pending(permissionSessions(), session)
           ? ("permission" as const)
-          : members.some((id) => (data.session.form.list(id)?.length ?? 0) > 0)
+          : pending(formSessions(), session)
             ? ("question" as const)
             : (false as const),
-        // Parked synthetic context (user shells, plan reminders) stays pending without execution; only work counts as busy.
-        busy: members.some(
-          (id) =>
-            data.session.status(id) === "running" ||
-            data.session.pending.list(id).some((item) => item.type !== "synthetic"),
-        ),
+        busy: pending(busySessions(), session),
         renaming: data.session.title.pending(session),
       }
     }

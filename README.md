@@ -61,6 +61,7 @@ Each feature below has one of five statuses:
 | [MCP boot wait](#mcp-boot-wait) | An existing conversation can wait for slow MCP servers to connect, so missing tools at startup don't needlessly invalidate its cached prompt or preserved thinking | On by default for sessions with recorded model usage |
 | [Delegation cache keep-alive](#delegation-cache-keep-alive) | Re-sending a waiting agent's last eligible request can keep its prompt cache alive while it waits for subagents, so resuming need not write it again | Off unless you turn it on |
 | [Context-management API](#context-management-api) | OpenCode saves and applies a context plugin's decisions for the sessions it manages | For plugins |
+| [Click a path to show it](#click-a-path-to-show-it) | A plain click on a full file path in a reply shows that file selected in your file manager; nothing runs until you click | On by default |
 | [Update and rollback launcher](#update-and-rollback-launcher) | Prepare a release or your own build while you keep working, switch to it with one command, and go back with one | Separate tool |
 
 The incidents and figures below come from ACF's own records of its work; [ACF-CHANGES.md](ACF-CHANGES.md) gives each
@@ -117,6 +118,13 @@ each with its own context and state, hand each other work and get answers back w
 release's preparation was coordinated that way, across ACF's component projects. Stock OpenCode's delegation reaches
 only a session's own subagents. Before Interlink, ACF's leads used an external messaging script that could not see a
 session stop, its work undone or OpenCode restart, and that came with a long written procedure.
+
+The fork also ships the `/sub-instance-interlink` skill with its command-line client, in `acf/skills`. Agents use it to
+reach a session by its ID, on their own service or on another one, and to set up and retire isolated test homes for
+trying a changed build; it works without native Interlink and grants no Interlink permission. The first-run guide's
+registration step lists `acf/skills` in a new home's `skills`; for an existing home, add the checkout's absolute
+`acf/skills` path to `skills` yourself. A home run through the [launcher](#update-and-rollback-launcher) needs neither
+step: the launcher adds the current build's `acf/skills` each time it starts ACF.
 
 _In development: Interlink networking._ Its design is approved, and its first phase is being built: it links separate
 OpenCode homes, each running its own service, on one computer, over loopback with mutual TLS. It is not part of this
@@ -310,6 +318,18 @@ prepares each request. Native compaction stays off while a plugin manages a sess
 OpenCode can hand it back to native compaction if the plugin declines it or OpenCode confirms the plugin was disabled or
 removed; a load failure alone does not hand it back.
 
+### In the terminal interface
+
+#### Click a path to show it
+
+_On by default in the full TUI._ Agents' replies often name files and folders by their full paths. A plain click on such
+a path in a reply or its reasoning, or on a Markdown link to a local file, shows that file or folder selected in your
+file manager: Explorer, Finder, or on Linux a file manager that answers the freedesktop request (otherwise the parent
+folder opens). It never opens or runs the file, and nothing happens until you click. Written network addresses such as
+`\\server\share` are refused, since Windows would connect to that server with your sign-in. Relative paths, tool output
+and your own messages are not handled; ACF-CHANGES.md lists the limits. Stock OpenCode does nothing on a click on a
+plain path, and refuses a link to a local file as not a web link.
+
 ### Running ACF
 
 #### Update and rollback launcher
@@ -355,7 +375,8 @@ acf-rollback                             # only if you need to go back
 On Windows the commands are `.cmd` files, and `acf-rollback.cmd` can be double-clicked; on Linux they are shell
 scripts. TODO(release): Linux was tested on Ubuntu 24.04 under WSL 2; macOS is not supported yet. Run `apply` and
 `acf-rollback` in a terminal of your own, not in a shell inside OpenCode, and close ACF windows you started some other
-way, including the desktop app. [docs/acf/launcher.md](docs/acf/launcher.md) has the details.
+way, including the desktop app. [docs/acf/launcher.md](docs/acf/launcher.md) has the details, including
+[what a switch costs running sessions](docs/acf/launcher.md#what-a-switch-costs-running-sessions).
 
 ## Part of ACF
 
@@ -422,7 +443,7 @@ your clone, giving the release to start with, and add the folder it prints to yo
 bun --no-env-file --no-install acf/launcher/launcher.ts install v2.2.5-acf.1   # creates ~/acf-oc-home, starts ACF's service
 acf auth login                         # connect a model provider
 acf models                             # list the models it can use
-acf /home/you/project                  # a full path; on Windows: acf C:\Users\you\project
+acf /home/you/project                  # on Windows: acf C:\Users\you\project
 acf-update stop                        # stop ACF's service when you are done
 ```
 
@@ -437,15 +458,18 @@ on ACF's features as _Configure_ describes.
 Start from [acf/config/opencode.example.jsonc](acf/config/opencode.example.jsonc). Copy it, fill in the values in angle
 brackets, and save it as `opencode.jsonc` in OpenCode's config folder: `acf-update status` prints it, or, after the
 manual first run, `acf debug paths` does. With the manual route you can instead set `OPENCODE_CONFIG` to its path in the
-shell that starts the background service; the launcher clears that variable and uses its own folder. Save it while
-ACF's service is stopped (`acf-update stop`, or `acf service stop` on the manual route), so the service reads it when it starts. One provider and one model
-profile per agent are enough to begin. The agents' prompts come from the ACF hub: put its prompts folder next to your
-copy of the template, or delete the template's `system` lines to use OpenCode's default prompt. OpenCode logs a warning
-if a referenced prompt file is missing or unreadable; an agent whose `system` resolves to empty uses OpenCode's default
-system prompt. The template's `<OpenCode temp folder>` is the path `acf debug paths` prints as tmp. Six settings moved
-from `experimental.*` to the top level: `interlink`, `permission_timeout`, `continue_loop_on_deny`, `work_dir`,
-`content_filter_fallback` and `cache_hold`. Their old names still work and log a deprecation warning; within one file, a
-valid top-level value replaces its old name. `experimental.acf_role_profiles` is ignored with a warning.
+shell that starts the background service; the launcher clears that variable and uses its own folder. Save it while ACF's
+service is stopped (`acf-update stop`, or `acf service stop` on the manual route), so the service reads it when it
+starts. One provider and one model profile per agent are enough to begin. The launcher adds the skills bundled with the
+build it runs, its `acf/skills`, through `OPENCODE_CONFIG_CONTENT` rather than a file; the skills your own configuration
+lists still load beside them, and for a skill of the same name the bundled copy is normally the one used. The agents'
+prompts come from the ACF hub: put its prompts folder next to your copy of the template, or delete the template's
+`system` lines to use OpenCode's default prompt. OpenCode logs a warning if a referenced prompt file is missing or
+unreadable; an agent whose `system` resolves to empty uses OpenCode's default system prompt. The template's
+`<OpenCode temp folder>` is the path `acf debug paths` prints as tmp. Six settings moved from `experimental.*` to the
+top level: `interlink`, `permission_timeout`, `continue_loop_on_deny`, `work_dir`, `content_filter_fallback` and
+`cache_hold`. Their old names still work and log a deprecation warning; within one file, a valid top-level value
+replaces its old name. `experimental.acf_role_profiles` is ignored with a warning.
 
 By default OpenCode looks for configuration in the project's folder and in every folder above it, up to the root of the
 drive the project is on: `opencode.json` and `opencode.jsonc` files, and `.opencode` folders, which can hold plugins.
@@ -485,6 +509,11 @@ line](https://opencode.ai/v2/docs/cli).
   private. "event loop delayed" warnings are in the main log, `opencode-local.log` for a source run (`opencode.log` for
   a release build), with labels of the work that was recorded as running. The labels are not redacted, so read the log
   before sharing it.
+- **"sqlite lock wait" in the main log**: another process held the database's write lock, and Core waited for it, up to
+  30 seconds, instead of freezing; past that the write fails. A Bun script that exits with a `bun:sqlite` connection to
+  the database still open checkpoints the database on exit, holding the write lock for about a second, even with a
+  read-only connection. To read the database while ACF runs, use Python's `sqlite3` with `mode=ro`, or finalize every
+  statement and call `close(true)` before the script exits.
 
 ## Tests
 

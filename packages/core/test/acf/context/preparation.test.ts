@@ -232,7 +232,7 @@ it.effect("XR-1 before does zero stored-state reads with an empty owner registry
 
 for (const name of ["preRender", "project", "floor", "prepared"] as const)
   for (const status of ["active", "failing"] as const)
-    it.effect(`Q-AN ${name} timeout preserves only observation-hook status from ${status}; throws still fail`, () =>
+    it.effect(`Q-AN ${name} timeout from ${status} counts toward failing only for project; throws still fail`, () =>
       Effect.gen(function* () {
         const f = yield* setup()
         if (status === "failing") {
@@ -255,7 +255,9 @@ for (const name of ["preRender", "project", "floor", "prepared"] as const)
         expect(warning).toContain(name)
         expect(Option.isNone(yield* f.hooks.call(f.state, name, () => Effect.die("throw")))).toBe(true)
         expect(f.owners.status(f.state)).toBe(
-          status === "active" && (name === "preRender" || name === "prepared") ? "active" : "failing",
+          status === "active" && (name === "preRender" || name === "prepared" || name === "floor")
+            ? "active"
+            : "failing",
         )
         expect(Option.isNone(yield* f.hooks.call(f.state, name, () => Effect.die("throw")))).toBe(true)
         expect(f.owners.status(f.state)).toBe("failing")

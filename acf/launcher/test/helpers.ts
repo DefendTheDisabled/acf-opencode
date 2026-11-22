@@ -50,7 +50,7 @@ export function clone(): Clone {
   fs.copyFileSync(CLI, path.join(root, "packages", "cli", "src", "index.ts"))
   fs.mkdirSync(path.join(root, "acf", "launcher"), { recursive: true })
   fs.copyFileSync(SOURCE, path.join(root, "acf", "launcher", "launcher.ts"))
-  fs.writeFileSync(path.join(root, ".gitignore"), "node_modules/\nacf/\n.fixture-records/\n")
+  fs.writeFileSync(path.join(root, ".gitignore"), "node_modules/\nacf/launcher/\n.fixture-records/\n")
   return {
     root,
     build(name, migrations, tag, extra) {

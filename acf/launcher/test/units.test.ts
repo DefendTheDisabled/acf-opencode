@@ -195,3 +195,8 @@ describe("command output", () => {
     expect((await internal.command([process.execPath, "-e", frames], { PATH: process.env.PATH ?? "" }, 20_000)).err).toBe("at ensure (service.ts:49:30)")
   })
 })
+
+test("a home path with the start of an {env:...} or {file:...} reference is refused, closed or not", () => {
+  for (const home of ["/h/x{env:y}", "/h/x{env:y", "/h/x{file:y"]) expect(() => internal.homeReferences(home), home).toThrow(internal.Stop)
+  for (const home of ["/h/x{y}", "/h/x{envy}", "/h/{dir}"]) expect(() => internal.homeReferences(home), home).not.toThrow()
+})

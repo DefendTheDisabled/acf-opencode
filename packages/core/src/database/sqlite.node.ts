@@ -30,7 +30,8 @@ const make = (options: Config) =>
       Effect.withFiber<Array<Record<string, unknown>>, SqlError>((fiber) => {
         const clock = fiber.getRef(Clock.Clock)
         const started = clock.monotonicTimeNanosUnsafe()
-        const statement = native.prepare(query)
+        const statement = Sqlite.prepare(() => native.prepare(query))
+        if (statement instanceof SqlError) return Effect.fail(statement)
         statement.setReadBigInts(Context.get(fiber.context, SqlClient.SafeIntegers))
         const outcome = Sqlite.step(
           () => statement.all(...(params as SQLInputValue[])) as Array<Record<string, unknown>>,
@@ -42,7 +43,8 @@ const make = (options: Config) =>
       Effect.withFiber<ReadonlyArray<ReadonlyArray<unknown>>, SqlError>((fiber) => {
         const clock = fiber.getRef(Clock.Clock)
         const started = clock.monotonicTimeNanosUnsafe()
-        const statement = native.prepare(query)
+        const statement = Sqlite.prepare(() => native.prepare(query))
+        if (statement instanceof SqlError) return Effect.fail(statement)
         statement.setReadBigInts(Context.get(fiber.context, SqlClient.SafeIntegers))
         statement.setReturnArrays(true)
         const outcome = Sqlite.step(

@@ -27,7 +27,7 @@ These are the folders the [first-run guide](first-run.md) uses, so the launcher 
 
 | Command | What it does |
 | --- | --- |
-| `acf [OpenCode arguments]` | Runs the current build. No arguments, or `.`, means the folder you are in; otherwise give a full path. All other arguments go to OpenCode unchanged, including OpenCode's own service commands (`acf service stop`, `restart`, `set`, `pair`, ...): those act on this home's service through OpenCode's own checks, as they would without the launcher. While a switch runs, `acf` waits; while a switch is interrupted, it refuses. |
+| `acf [OpenCode arguments]` | Runs the current build. No arguments, or `.`, means the folder you are in, and a relative path is read from it; a folder given before `--session` (the ISC console's form) must be a full path. All other arguments go to OpenCode unchanged, including OpenCode's own service commands (`acf service stop`, `restart`, `set`, `pair`, ...): those act on this home's service through OpenCode's own checks, as they would without the launcher. While a switch runs, `acf` waits; while a switch is interrupted, it refuses. |
 | `acf-update stop` | Stops ACF's service the way a switch does (below): only a service it identifies as this home's. It also works while a switch is interrupted. It reports "not running" only when no ACF window or OpenCode command of this home is open that could start the service again; otherwise it exits 3 and names them. |
 | `acf-update install <release>` | Sets up the launcher home. Run it from your clone: `bun --no-env-file --no-install acf/launcher/launcher.ts install <release> [--home <folder>] [--fresh]`. |
 | `acf-update prepare <ref> [--note <text>] [--yes]` | Checks a release tag, or any branch or commit of your clone, out into the slot not in use, installs its packages and starts it once in a throwaway folder. You can keep working meanwhile. |
@@ -117,6 +117,26 @@ then.
 | 3 | Held: ACF is stopped, or what runs could not be confirmed. The message says which, and what to do. |
 | 130 | Interrupted before anything changed. |
 
+## What a switch costs running sessions
+
+A provider that caches prompts can reuse a session's cache only for the part of its next request before the first
+change. Tool definitions and system prompt text come first, so a switch that changes them makes each session that
+resumes rebuild nearly all of its cache, once, at its next request. On Claude models that keep earlier thinking, a
+change before a kept thinking block also
+[makes that block unusable](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks).
+Where you can, put nonurgent changes like these into one switch, at a time when fewer sessions are likely to resume
+with warm caches: a session whose cache has expired (at most an hour on Anthropic) rebuilds it anyway.
+
+A switch that leaves the requests as they were (tools, system prompt text, and how earlier messages are sent) costs
+much less. In one Claude Opus restart with unchanged tools and system text, five recently active sessions read back
+everything they had cached; two older ones rebuilt most of their history, as expiry predicts. No other provider was in
+that comparison. An MCP server that is not ready when a session's first request is built can leave its tools out of
+that request ([MCP boot wait](../../README.md#mcp-boot-wait)).
+
+A live edit to an agent's own prompt can have the same cost as a switch that changes system prompt text. Edits to
+`AGENTS.md` files and to skill descriptions do not: they reach existing sessions as a note appended to the
+conversation, not as new leading instructions.
+
 ## The database
 
 OpenCode keeps one database file. A newer build can change its tables (a migration), and an older build should not
@@ -152,6 +172,27 @@ applied. A rollback does not undo files changed on disk or actions taken through
 
 The launcher never writes `isc.jsonc` or your OpenCode configuration.
 
+Each OpenCode process the launcher starts that runs a build also gets that build's bundled skills, the `acf/skills`
+folder of its slot, as one inline configuration document in `OPENCODE_CONFIG_CONTENT`; `status` prints the folder. The
+launcher's own stops get none. OpenCode adds these skills to the ones your configuration lists. A skill name resolves
+once, from the source that loads last: the launcher's document loads after your global and project configuration
+(managed settings load later still), so for a skill of the same name the bundled copy is normally the one used; a
+configuration that itself names the slot's folder keeps that entry's earlier place. After a switch the service starts
+with the new build's copy. An `OPENCODE_CONFIG_CONTENT` you set yourself must be a JSON object whose `skills`, if
+present, is an array of strings; it is kept, with the launcher's entry added to its `skills`. Anything else refuses
+before anything changes, including JSONC and a document with OpenCode's `{env:...}` or `{file:...}` references, which
+the launcher cannot carry through the document it rewrites; put such settings in a configuration file. The launcher
+checks your document the same way whether or not the build bundles skills; with one that bundles none, a document it
+accepts passes on as written. Saved service settings may not set the variable, and a home whose path contains `{env:` or
+`{file:` is refused. The document applies when the service starts; an `acf` command does not reconfigure a service
+already running. Programs started from a shell inside ACF, an agent's included, inherit the whole document, so an
+OpenCode run from there sees the same skills and settings; keep secrets out of it. Interlink's test homes start without
+it. To turn the bundled Interlink skill off, deny it in your configuration: with
+`"permission": { "skill": { "sub-instance-interlink": "deny" } }` in effect, agents' skill guidance leaves it out and
+the skill tool refuses it by name, whichever configuration supplied it; an agent's or session's own rule can allow it
+again. It still appears in the skill list (`/api/skill`), and a deny does not withdraw a skill an agent has already
+loaded.
+
 ## Limits
 
 - One layout: the launcher home. ACF data in OpenCode's default folders is not used or moved. Setting `OPENCODE_CONFIG`
@@ -161,13 +202,19 @@ The launcher never writes `isc.jsonc` or your OpenCode configuration.
 - Windows that were not started through the launcher, including the desktop app, are not seen. A service they start is
   not this home's, so a switch holds and says why; close them first.
 - Through `acf.cmd`, folder names containing `%`, `^`, `&`, `!` or `"` are not supported, because `cmd` reads those
-  characters before the launcher sees them. Use the Bun command the launcher's `.cmd` files contain instead. Where the
+  characters before the launcher sees them. Use the Bun command the launcher's `.cmd` files contain instead, with
+  `ACF_CALLER_CWD` set to the folder as they set it; without it, OpenCode's commands work on your user folder. Where the
   home or Bun's folder is outside your user folder, its whole path must use plain characters: printable ASCII (English
   letters, digits, spaces and punctuation) other than `%`, `^`, `&`, `!` and `"`. Inside your user folder only the part
   below it must, because the `.cmd` files reach your user folder through `%USERPROFILE%`. `install` refuses a path that
   does not.
-- A relative path other than `.` is read from the build's own folder, as with the first-run guide's `acf`; give a full
-  path.
+- The launcher carries only the `preload` setting of a build's `packages/cli/bunfig.toml` into the folder you start
+  `acf` from, and ignores its `[test]` and `[install]` sections, which do not affect a run; a build whose file sets
+  anything else is refused, at `prepare` and at `acf`, with the setting named.
+- `acf` starts OpenCode without `--cwd`, so a service an `acf` window starts gets the launcher's Bun settings from
+  OpenCode itself, which passes them on from v2.2.5-acf.1 (TODO(release): confirm the tag carries it). `prepare` refuses
+  an older build, since its test start fails. Installing this launcher over a home whose builds are older does not check
+  them; set that home up fresh instead.
 - Moving or deleting your clone breaks the slots, which are its worktrees; `git -C <clone> worktree repair` mends them
   after a move.
 - `acf-update stop` runs OpenCode's own stop for the service it identifies, which needs the home's folders to be
