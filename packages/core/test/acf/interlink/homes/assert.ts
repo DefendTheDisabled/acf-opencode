@@ -220,8 +220,18 @@ export function stopFixtureTurn(home: Home, recipient: string) {
   )
 }
 
+/**
+ * Native's two exact interruption texts for a tool still running when its process ended: a graceful stop interrupts
+ * the running step (`session/runner/step.ts` TOOLS_INTERRUPTED); after a kill, the restart settles the stale stored
+ * call (`session/runner/llm.ts` settleStaleTools) with the tool's name.
+ */
+export const interruptedText = {
+  stop: "Tool execution interrupted",
+  kill: "Tool execution interrupted: interlink",
+} as const
+
 /** In a stopped witness, tie the host restart marker to the same authored call, terminalized as interrupted. */
-export async function stoppedRestartReceipt(home: Home, session: string, call: string, reply: string) {
+export async function stoppedRestartReceipt(home: Home, session: string, call: string, reply: string, ended: keyof typeof interruptedText) {
   const native = await rows<{ id: string; seq: number; type: string; data: string }>(home,
     `SELECT id, seq, type, data FROM session_message WHERE session_id = ? AND type IN ('synthetic','assistant') ORDER BY seq`, session)
   const callRows = native.flatMap((row) => {
@@ -234,7 +244,7 @@ export async function stoppedRestartReceipt(home: Home, session: string, call: s
   const { part, row } = callRows[0]!
   const state = object(part.state)
   const error = object(state.error)
-  requireFact(state.status === "error" && error.type === "aborted" && error.message === "Tool execution interrupted: interlink",
+  requireFact(state.status === "error" && error.type === "aborted" && error.message === interruptedText[ended],
     "Native recovery must retain the selected call as interrupted, not successful")
   const markers = native.filter((candidate) => {
     if (candidate.type !== "synthetic" || candidate.seq <= row.seq) return false

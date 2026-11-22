@@ -1309,7 +1309,9 @@ export class TrancheDriver {
     if (wakeBoot(this.caseID) || this.caseID === s74) {
       const restarted = this.#wakeRestart
       requireFact(restarted && !this.boots.has("a"), "Native restart witness is limited to the stopped original source")
-      const proof = await stoppedRestartReceipt(this.home("a"), restarted.session, restarted.call, restarted.reply)
+      // S74's original boot was stopped gracefully with its call held; RK2c's call was killed or stopped by its own plan.
+      const proof = await stoppedRestartReceipt(this.home("a"), restarted.session, restarted.call, restarted.reply,
+        this.caseID === s74 ? "stop" : "kill")
       if (this.caseID === s74) {
         const local = this.#s74Starts.get("local")
         requireFact(local && this.snapshots["a.before"]?.localRows.some((row) => row.id === local.item && row.sender_message === proof.toolMessage),
