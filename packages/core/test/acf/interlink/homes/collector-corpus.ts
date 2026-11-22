@@ -25,7 +25,12 @@ type Side = "a" | "b"
 type Party = { readonly home: Home; readonly service: string }
 type Parties = Readonly<Record<Side, Party>>
 type Boot = { readonly child: Owned; readonly carrier: ReturnType<typeof controlled> }
-type Who = { readonly home: Home; readonly session: string }
+/**
+ * `started`: a session a remote start made. Its stored selection is the start's (`create: {location, agent}`: no model,
+ * so the agent's model without a variant), and native's label omits `:<variant>` (`network/format.ts:116-118`).
+ * Sessions the harness makes through the API keep the `default` variant. Each form is exact; neither accepts the other.
+ */
+type Who = { readonly home: Home; readonly session: string; readonly started?: true }
 type PeerKind = "task" | "message" | "return" | "notice"
 type FixtureInput = Extract<Intent["cue"], { role: "fixture-input" }>
 
@@ -54,8 +59,8 @@ const storedError = "400 FixtureScriptedRejection"
 const nativeFailure = { type: "provider.invalid-request", message: "FixtureScriptedRejection", status: 400, response: { body: wireRejection } }
 
 /** The remote attested sender a fixture session's input header names, on a running home with its project loaded. */
-function sender({ home, session }: Who) {
-  return `fixture:fixture%2Fscripted%3Adefault@FixtureProject:${session}:Local%20device:${home.name}`
+function sender({ home, session, started }: Who) {
+  return `fixture:fixture%2Fscripted${started ? "" : "%3Adefault"}@FixtureProject:${session}:Local%20device:${home.name}`
 }
 
 function peerInput(text: string, kind: PeerKind, from: Who, task?: string): FixtureInput {
@@ -345,7 +350,7 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
     await idle(b, created)
     await firstTurn(b, created, title, firstReply)
     const startBack = "FixtureCorpusStartReturn"
-    model.enqueue("a", { label: "FixtureCorpusStartReturnInput", cue: peerInput(startBack, "return", { home: b, session: created }, startItem.id),
+    model.enqueue("a", { label: "FixtureCorpusStartReturnInput", cue: peerInput(startBack, "return", { home: b, session: created, started: true }, startItem.id),
       reply: { text: "Fixture corpus start return read" } })
     await exactTool(b, "b", created, model, "FixtureCorpusReturnStart", "interlink", { kind: "return", task: startItem.id, prompt: startBack })
     const startReturned = await terminalTask(a, startItem, "returned")
@@ -511,7 +516,7 @@ export async function collectorCorpus(homes: Homes, model: Model, attempt: Attem
   const tiedStart = await attempt(corpusRows.start, async () => {
     const shape = driven.start
     const value = await tiedShape(shape, shape.created, "start",
-      peerInput("FixtureCorpusStartReturn", "return", { home: b, session: shape.created }, shape.item))
+      peerInput("FixtureCorpusStartReturn", "return", { home: b, session: shape.created, started: true }, shape.item))
     requireFact(value.outbox.kind === "start" && one(out(shape.item), "start").peer_session === shape.created,
       "A's start does not name the created session")
     // Stopped B: the reserved, created session from this start, accepted, and its first input from A's caller.
