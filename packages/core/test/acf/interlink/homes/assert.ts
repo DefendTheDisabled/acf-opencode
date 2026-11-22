@@ -30,10 +30,38 @@ export function requireFact(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message)
 }
 
+/**
+ * CP-ocp-115 §28: a home whose file `Homes.offlineDatabase` has just proved stopped. The same checks the drive waits on
+ * live read it once instead: the fact must already hold in the stopped file, so a stopped verdict re-runs the exact
+ * live predicate rather than a weaker copy of it.
+ */
+export type StoppedHome = { readonly home: Home; readonly stopped: string }
+export type Source = Home | StoppedHome
+
+function isStopped(source: Source): source is StoppedHome {
+  return "stopped" in source
+}
+
+function homeOf(source: Source): Home {
+  return isStopped(source) ? source.home : source
+}
+
+/** Live: wait for the fact within `ms`. Stopped: read once; the fact must already hold. */
+function settle<T>(source: Source, read: () => Promise<T | undefined>, ms: number, description: string): Promise<T> {
+  if (!isStopped(source)) return until(read, ms, description)
+  return read().then((value) => {
+    requireFact(value !== undefined, `Not held in the stopped database: ${description}`)
+    return value
+  })
+}
+
 // Only an already-created home's canonical named file. No broad search, writes, or open connection between probes.
-async function fixtureRead<T>(home: Home, read: (database: Database) => T) {
+async function fixtureRead<T>(source: Source, read: (database: Database) => T) {
+  const home = homeOf(source)
   requireFact(beneath(home.roots.home, home.roots.database), "Fixture database path escaped its home")
-  const database = new Database(await canonical(home.roots.database, "file"), {
+  const file = await canonical(home.roots.database, "file")
+  requireFact(!isStopped(source) || source.stopped === file, "A stopped read must use the home's proven stopped file")
+  const database = new Database(file, {
     readonly: true,
     create: false,
     strict: true,
@@ -45,7 +73,7 @@ async function fixtureRead<T>(home: Home, read: (database: Database) => T) {
   }
 }
 
-function rows<T>(home: Home, sql: string, ...args: (string | number | null)[]) {
+function rows<T>(home: Source, sql: string, ...args: (string | number | null)[]) {
   return fixtureRead(home, (database) => {
     const statement = database.query<T, (string | number | null)[]>(sql)
     try {
@@ -56,9 +84,15 @@ function rows<T>(home: Home, sql: string, ...args: (string | number | null)[]) {
   })
 }
 
-// Labelled fixture wait-probes only. K's H verdicts use stopped snapshots, never this live transaction.
-function peerWait(home: Home) {
+// Labelled fixture wait-probes when live. K's H verdicts use stopped snapshots; on a proven stopped file this is the same
+// one-transaction reader as `offline`.
+function peerWait(home: Source) {
   return fixtureRead(home, (db) => db.transaction(() => readKRows(db))())
+}
+
+/** K's typed rows from a proven stopped file, through the same reader. */
+export function stoppedKRows(source: StoppedHome) {
+  return peerWait(source)
 }
 
 /** Advance the held-guard plan only after its first real, counted pre-byte attempt resolved. Not verdict evidence. */
@@ -133,9 +167,10 @@ function post(home: Home, endpoint: `/${string}`, payload?: unknown, directory?:
   })
 }
 
-export async function startedInProject(home: Home, existing: string, started: string) {
+export async function startedInProject(source: Source, existing: string, started: string) {
+  const home = homeOf(source)
   const locations = await rows<{ id: string; project_id: string; directory: string }>(
-    home,
+    source,
     "SELECT id, project_id, directory FROM session_v2 WHERE id IN (?, ?)",
     existing,
     started,
@@ -148,10 +183,13 @@ export async function startedInProject(home: Home, existing: string, started: st
       ),
     "Receiver's persistent native sessions do not share the exact prepared project",
   )
+  const project = locations[0].project_id
+  return { project, directory: path.relative(home.roots.project, locations[0].directory) }
 }
 
-export async function firstTurn(home: Home, started: string, title: string, reply: string) {
-  await until(
+export async function firstTurn(home: Source, started: string, title: string, reply: string) {
+  await settle(
+    home,
     async () => {
       const row = (await rows<{ title: string }>(home, "SELECT title FROM session_v2 WHERE id = ?", started))[0]
       return row?.title === title ? row : undefined
@@ -159,12 +197,13 @@ export async function firstTurn(home: Home, started: string, title: string, repl
     4_000,
     "persisted title of the started fixture session",
   )
-  const assistants = await rows<{ data: string }>(
+  const assistants = await rows<{ id: string; data: string }>(
     home,
-    "SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq",
+    "SELECT id, data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq",
     started,
   )
   requireFact(successfulReply(assistants[0], reply), "The new session did not persist its successful first native reply")
+  return { title, assistant: assistants[0]!.id }
 }
 
 export function nativePeerRecipient(home: Home, item: string, sender: string) {
@@ -198,7 +237,7 @@ export async function nativeReplyBetween(home: Home, session: string, toolMessag
 }
 
 export async function nativeNoticeReceipt(
-  home: Home,
+  home: Source,
   recipient: string,
   task: string,
   cue: string | ((text: string) => boolean),
@@ -223,13 +262,14 @@ export async function nativeNoticeReceipt(
   const { id, seq, time, text } = exact[0]
   requireFact(text !== null, "The selected native notice has no text")
   if (reply !== undefined) {
-    const [assistant] = await rows<{ data: string }>(
+    const [assistant] = await rows<{ id: string; seq: number; time: number; data: string }>(
       home,
-      `SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' AND seq > ? ORDER BY seq LIMIT 1`,
+      `SELECT id, seq, time_created AS time, data FROM session_message WHERE session_id = ? AND type = 'assistant' AND seq > ? ORDER BY seq LIMIT 1`,
       recipient,
       seq,
     )
     requireFact(successfulReply(assistant, reply), "The sender did not persist its successful notice reply")
+    return { id, seq, time, text, reply: { id: assistant!.id, seq: assistant!.seq, time: assistant!.time } }
   }
   return { id, seq, time, text }
 }
@@ -641,8 +681,9 @@ export function launchMetadata(raw: unknown, expected: { id: string; peer_servic
   return { kind, id, task, service, delivery }
 }
 
-export async function item(home: Home, call: Call, kind: "task" | "message" | "start") {
-  return until(
+export async function item(home: Source, call: Pick<Call, "session" | "message" | "call">, kind: "task" | "message" | "start") {
+  return settle(
+    home,
     async () => {
       const found = (await peerWait(home)).outbox.filter(
         (row) => row.local_session === call.session && row.local_message === call.message && row.local_call === call.call && row.kind === kind,
@@ -658,9 +699,11 @@ export async function item(home: Home, call: Call, kind: "task" | "message" | "s
   )
 }
 
-export async function cancellation(caller: Home, receiver: Home, call: Call, task: Item, sourceService: string) {
+export async function cancellation(caller: Source, receiver: Source, call: Pick<Call, "session">, task: Pick<Item, "id" | "peer_service">,
+  sourceService: string) {
   // K keys cancel on (task, notice_key), not on the tool call triple used for task/message/start.
-  return until(
+  return settle(
+    caller,
     async () => {
       const sent = (await peerWait(caller)).outbox.find(
         (row) => row.kind === "cancel" && row.notice_key === "cancel" && row.task === task.id &&
@@ -682,12 +725,13 @@ export async function cancellation(caller: Home, receiver: Home, call: Call, tas
 }
 
 export async function received(
-  home: Home,
+  home: Source,
   id: string,
   from: { service: string; session: string },
   options: { expected?: string; created?: boolean; unread?: boolean } = {},
 ) {
-  return until(
+  return settle(
+    home,
     async () => {
       const { receipts, peerRows } = await peerWait(home)
       const proof = peerRows.find((row) => row.id === id && row.peer_service === from.service)
@@ -717,8 +761,9 @@ export async function received(
   )
 }
 
-export async function terminalTask(home: Home, task: Item, want: "returned" | "cancelled") {
-  return until(
+export async function terminalTask(home: Source, task: Pick<Item, "id">, want: "returned" | "cancelled") {
+  return settle(
+    home,
     async () => {
       const result = (await peerWait(home)).outbox.find((row) => row.id === task.id)
       if (result?.task_state !== want) return
@@ -729,7 +774,7 @@ export async function terminalTask(home: Home, task: Item, want: "returned" | "c
   )
 }
 
-export async function sameService(home: Home, call: Call, holder: string) {
+export async function sameService(home: Source, call: Pick<Call, "session" | "message" | "call">, holder: string) {
   const matches = await rows<{ id: string; sender_session: string; recipient_session: string; admitted: string }>(
     home,
     `SELECT id, sender_session, recipient_session, admitted FROM _acf_interlink

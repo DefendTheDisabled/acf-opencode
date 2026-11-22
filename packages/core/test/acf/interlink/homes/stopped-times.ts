@@ -2,27 +2,121 @@
 // cut's wall time, the row did not exist at the cut. Premise (product source, checked): every durable event's `created`
 // is the writing process's `Clock.currentTimeMillis` at publish (core/src/bus.ts publish/publishAll); session_v2 and
 // session_message rows take that value at insert and are never rewritten to an earlier one; Interlink rows take `at`
-// at insert. Each comparison runs under a wall/monotonic guard from one process that brackets both instants.
+// at insert. A user or synthetic history row's time is its *delivery*, not its enqueue: it bounds when the row reached
+// history, never when the input was first admitted.
+//
+// Every writer and every cut reads the one host wall clock, so an order between two wall readings holds only if that
+// clock did not step between them. Two instruments bound that: each process's own wall/monotonic readings (their
+// offset range), and the controller's continuous ClockWatch, which sees every step, including one that later steps
+// back, at the resolution of its tick. The comparison's band is their sum; past 200 ms it settles nothing.
 import { Database } from "bun:sqlite"
-import type { ClockStamp } from "../../../../../cli/script/interlink-homes-controls"
+import { fixtureClock, type ClockStamp } from "../../../../../cli/script/interlink-homes-controls"
 
 export const STOPPED_TIME_TOLERANCE_MS = 200
 
 export type TimeGuard = {
   readonly kind: string
+  /** The range of the process's wall-minus-monotonic offsets: the most its wall readings can disagree in order. */
   readonly drift: number
   readonly low: number
   readonly high: number
   readonly pairs: number
 }
 
-/** One process's wall/monotonic readings as a guard: the largest drift of any reading from the first. */
+/** One process's wall/monotonic readings as a guard: the full range of their offsets, not distance from the first. */
 export function pairGuard(kind: string, readings: readonly ClockStamp[]): TimeGuard {
   if (readings.length < 2) throw new Error(`${kind}: a guard needs at least two readings from one process`)
-  const sorted = [...readings].sort((left, right) => left.mono - right.mono)
-  const first = sorted[0]!
-  const drift = Math.max(...sorted.map((reading) => Math.abs((reading.at - first.at) - (reading.mono - first.mono))))
-  return { kind, drift, low: first.at, high: sorted.at(-1)!.at, pairs: sorted.length }
+  const offsets = readings.map((reading) => reading.at - reading.mono)
+  const ats = readings.map((reading) => reading.at)
+  return { kind, drift: Math.max(...offsets) - Math.min(...offsets), low: Math.min(...ats), high: Math.max(...ats), pairs: readings.length }
+}
+
+/** A wall step the watch saw between two ticks: it happened somewhere in [from, to] (wall). */
+export type WatchStep = { readonly from: number; readonly to: number; readonly step: number }
+/** A span the watch could not observe (its event loop was held longer than the blind limit). */
+export type WatchGap = { readonly from: number; readonly to: number; readonly gap: number }
+export type WatchRecord = {
+  readonly started: number
+  readonly ended: number | null
+  readonly samples: number
+  readonly everyMs: number
+  readonly recordMs: number
+  readonly blindMs: number
+  readonly maxGapMs: number
+  readonly steps: readonly WatchStep[]
+  readonly blind: readonly WatchGap[]
+}
+
+/**
+ * The controller's continuous wall-clock watch. Between successive ticks the wall and monotonic advances must agree;
+ * any difference of at least `recordMs` is a step and is kept with its interval. An event-loop stall moves both alike
+ * and is not a step, but a stall longer than `blindMs` is a span the watch did not see, so a comparison touching it is
+ * unsettled. Unref'd: it never keeps the controller alive.
+ */
+export class ClockWatch {
+  readonly #steps: WatchStep[] = []
+  readonly #blind: WatchGap[] = []
+  #last: ClockStamp
+  #started: number
+  #ended: number | null = null
+  #samples = 0
+  #maxGap = 0
+  #timer: ReturnType<typeof setInterval> | undefined
+
+  constructor(
+    readonly read: () => ClockStamp = fixtureClock,
+    readonly everyMs = 20,
+    readonly recordMs = 3,
+    readonly blindMs = 1_000,
+  ) {
+    this.#last = read()
+    this.#started = this.#last.at
+  }
+
+  start() {
+    if (this.#timer || this.#ended !== null) throw new Error("A clock watch starts once")
+    this.#timer = setInterval(() => this.tick(), this.everyMs)
+    this.#timer.unref?.()
+    return this
+  }
+
+  tick() {
+    if (this.#ended !== null) return
+    const now = this.read()
+    const gap = now.mono - this.#last.mono
+    const step = (now.at - this.#last.at) - gap
+    this.#maxGap = Math.max(this.#maxGap, gap)
+    if (Math.abs(step) >= this.recordMs) this.#steps.push({ from: this.#last.at, to: now.at, step })
+    if (gap > this.blindMs) this.#blind.push({ from: Math.min(this.#last.at, now.at), to: Math.max(this.#last.at, now.at), gap })
+    this.#last = now
+    this.#samples++
+  }
+
+  /** Ends the watch with one last tick; the record is what it saw. */
+  stop(): WatchRecord {
+    if (this.#ended === null) {
+      if (this.#timer) clearInterval(this.#timer)
+      this.tick()
+      this.#ended = this.#last.at
+    }
+    return this.record()
+  }
+
+  record(): WatchRecord {
+    return {
+      started: this.#started, ended: this.#ended, samples: this.#samples, everyMs: this.everyMs, recordMs: this.recordMs,
+      blindMs: this.blindMs, maxGapMs: this.#maxGap, steps: [...this.#steps], blind: [...this.#blind],
+    }
+  }
+}
+
+/** What the watch says about one wall interval: the steps that may lie inside it, their total, and whether it saw it. */
+export function watchOver(record: WatchRecord, low: number, high: number) {
+  const touches = (from: number, to: number) => from <= high && to >= low
+  const steps = record.steps.filter((step) => touches(Math.min(step.from, step.to), Math.max(step.from, step.to)))
+  const blind = record.blind.filter((gap) => touches(gap.from, gap.to))
+  const covered = record.started <= low && (record.ended === null || record.ended >= high)
+  return { steps, blind, covered, sum: steps.reduce((total, step) => total + Math.abs(step.step), 0) }
 }
 
 export type TimeLabel = "stopped-timed" | "mismatch" | "missing" | "inconclusive"
@@ -30,39 +124,43 @@ export type TimeLabel = "stopped-timed" | "mismatch" | "missing" | "inconclusive
 export type TimedFact = {
   readonly fact: string
   readonly stored: number | null
-  readonly cut: number
+  readonly cut: number | null
   readonly cutLabel: string
   readonly margin: number | null
+  readonly band: number | null
   readonly label: TimeLabel
   readonly why?: string
-  readonly anchor?: { readonly at: number; readonly label: string; readonly tail: number }
+  readonly anchor?: { readonly at: number; readonly label: string }
 }
 
+export type Clocks = { readonly guards: readonly TimeGuard[]; readonly watch: WatchRecord }
+
 /**
- * The stored time must be later than the cut. Inside the guard's span the margin must exceed its drift; a stored time
- * after the span is settled only through a causal anchor (an event the stored row must follow), which must itself be
- * inside the span, later than the cut by more than the drift, and not later than the stored time.
+ * Is `later` after `earlier` on the host wall clock? Both are wall readings (a stored time or a stamp). The band is the
+ * largest guard's offset range plus every step the watch may have seen between them. Settled only outside the band,
+ * in either direction: a margin above it holds, one below its negative contradicts, anything within (an exact tie
+ * included) is inconclusive. An anchor is an event the stored row must follow; a stored time earlier than it means the
+ * clock went back, so nothing is settled.
  */
-export function judgeTime(fact: string, stored: number | undefined, cut: number, cutLabel: string, guard: TimeGuard,
+export function judgeOrder(fact: string, later: number | undefined, earlier: number | undefined, earlierLabel: string, clocks: Clocks,
   anchor?: { readonly at: number; readonly label: string }): TimedFact {
-  const base = { fact, stored: stored ?? null, cut, cutLabel, margin: stored === undefined ? null : stored - cut }
-  if (stored === undefined) return { ...base, label: "missing", why: "stored value absent" }
-  if (guard.drift > STOPPED_TIME_TOLERANCE_MS) return { ...base, label: "inconclusive", why: `clock step: drift ${guard.drift} ms` }
-  const inside = (at: number) => guard.low <= at && at <= guard.high
-  if (!inside(cut)) return { ...base, label: "inconclusive", why: "cut outside the guarded span" }
-  // A stored row that must follow its anchor but reads earlier saw the clock go back between them.
-  if (anchor && stored < anchor.at)
-    return { ...base, anchor: { ...anchor, tail: stored - guard.high }, label: "inconclusive", why: "stored time precedes its causal anchor" }
-  if (inside(stored)) {
-    if (stored > cut && stored - cut > guard.drift) return { ...base, label: "stopped-timed" }
-    if (stored <= cut - guard.drift) return { ...base, label: "mismatch", why: "stored time not after the cut" }
-    return { ...base, label: "inconclusive", why: "margin within the guard's drift or resolution" }
-  }
-  if (!anchor) return { ...base, label: "inconclusive", why: "stored time outside the guarded span, no causal anchor" }
-  const tail = { ...anchor, tail: stored - guard.high }
-  if (!inside(anchor.at)) return { ...base, anchor: tail, label: "inconclusive", why: "anchor outside the guarded span" }
-  if (anchor.at - cut > guard.drift) return { ...base, anchor: tail, label: "stopped-timed" }
-  return { ...base, anchor: tail, label: "inconclusive", why: "anchor margin within the guard's drift" }
+  const base = { fact, stored: later ?? null, cut: earlier ?? null, cutLabel: earlierLabel,
+    margin: later === undefined || earlier === undefined ? null : later - earlier }
+  if (later === undefined || earlier === undefined) return { ...base, band: null, label: "missing", why: "stored value absent" }
+  const low = Math.min(later, earlier, anchor?.at ?? later)
+  const high = Math.max(later, earlier, anchor?.at ?? later)
+  const watched = watchOver(clocks.watch, low, high)
+  const drift = Math.max(0, ...clocks.guards.map((guard) => guard.drift))
+  const band = drift + watched.sum
+  const settled = { ...base, band, ...(anchor ? { anchor } : {}) }
+  if (!watched.covered) return { ...settled, label: "inconclusive", why: "the controller's clock watch did not cover the interval" }
+  if (watched.blind.length) return { ...settled, label: "inconclusive", why: `the clock watch was blind for ${watched.blind[0]!.gap} ms in the interval` }
+  if (band > STOPPED_TIME_TOLERANCE_MS) return { ...settled, label: "inconclusive", why: `clock band ${band} ms (guard ${drift}, watch steps ${watched.sum})` }
+  if (anchor && later < anchor.at) return { ...settled, label: "inconclusive", why: "stored time precedes its causal anchor" }
+  const margin = later - earlier
+  if (margin > band) return { ...settled, label: "stopped-timed" }
+  if (margin < -band) return { ...settled, label: "mismatch", why: "the recorded order is contradicted outside the clock band" }
+  return { ...settled, label: "inconclusive", why: "margin within the clock band or the clock's resolution" }
 }
 
 export type StoredTimes = {
@@ -71,45 +169,97 @@ export type StoredTimes = {
   readonly messages: ReadonlyMap<string, { readonly session: string; readonly type: string; readonly seq: number; readonly time: number; readonly data: string }>
   readonly nextAssistant: ReadonlyMap<string, { readonly id: string; readonly seq: number; readonly time: number; readonly data: string }>
   readonly kernel: ReadonlyMap<string, { readonly created_at: number | null; readonly time_created: number; readonly time_admitted: number | null }>
+  /** For each asked input ID, every native row holding it, in the inbox or history. */
+  readonly inputs: ReadonlyMap<string, readonly { readonly where: "inbox" | "history"; readonly session: string }[]>
 }
 
-/** One read-only pass over a stopped database: statements finalized, connection closed. */
-export function storedTimes(file: string, ask: { readonly sessions?: readonly string[]; readonly messages?: readonly string[]; readonly kernel?: readonly string[] }): StoredTimes {
+type Ask = {
+  readonly sessions?: readonly string[]
+  readonly messages?: readonly string[]
+  readonly kernel?: readonly string[]
+  readonly inputs?: readonly string[]
+}
+
+const storedSQL = {
+  session: "SELECT time_created FROM session_v2 WHERE id = ?",
+  first: "SELECT id, time_created, seq FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq LIMIT 1",
+  message: "SELECT session_id, type, seq, time_created, data FROM session_message WHERE id = ?",
+  next: "SELECT id, seq, time_created, data FROM session_message WHERE session_id = ? AND type = 'assistant' AND seq > ? ORDER BY seq LIMIT 1",
+  kernel: "SELECT created_at, time_created, time_admitted FROM _acf_interlink WHERE id = ?",
+  inputs: `SELECT 'history' AS location, session_id FROM session_message WHERE id = ?
+    UNION ALL SELECT 'inbox' AS location, session_id FROM session_inbox WHERE id = ?`,
+} as const
+
+/** One read-only pass over a stopped database. Only the asked queries are prepared, all inside the closing scope. */
+export function storedTimes(file: string, ask: Ask): StoredTimes {
   const database = new Database(file, { readonly: true, create: false, strict: true })
-  const statements = {
-    session: database.prepare("SELECT time_created FROM session_v2 WHERE id = ?"),
-    first: database.prepare("SELECT id, time_created, seq FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq LIMIT 1"),
-    message: database.prepare("SELECT session_id, type, seq, time_created, data FROM session_message WHERE id = ?"),
-    next: database.prepare("SELECT id, seq, time_created, data FROM session_message WHERE session_id = ? AND type = 'assistant' AND seq > ? ORDER BY seq LIMIT 1"),
-    kernel: database.prepare("SELECT created_at, time_created, time_admitted FROM _acf_interlink WHERE id = ?"),
+  const prepared: { finalize(): void }[] = []
+  const prepare = <T>(sql: string) => {
+    const statement = database.query<T, (string | number)[]>(sql)
+    prepared.push(statement)
+    return statement
   }
   try {
     const sessions = new Map<string, number>()
     const firstUser = new Map<string, { id: string; time: number; seq: number }>()
-    for (const id of ask.sessions ?? []) {
-      const rows = statements.session.all(id) as { time_created: number }[]
-      if (rows.length === 1) sessions.set(id, rows[0]!.time_created)
-      const first = statements.first.all(id) as { id: string; time_created: number; seq: number }[]
-      if (first.length === 1) firstUser.set(id, { id: first[0]!.id, time: first[0]!.time_created, seq: first[0]!.seq })
+    if (ask.sessions?.length) {
+      const session = prepare<{ time_created: number }>(storedSQL.session)
+      const first = prepare<{ id: string; time_created: number; seq: number }>(storedSQL.first)
+      for (const id of ask.sessions) {
+        const rows = session.all(id)
+        if (rows.length === 1) sessions.set(id, rows[0]!.time_created)
+        const found = first.all(id)
+        if (found.length === 1) firstUser.set(id, { id: found[0]!.id, time: found[0]!.time_created, seq: found[0]!.seq })
+      }
     }
     const messages = new Map<string, { session: string; type: string; seq: number; time: number; data: string }>()
     const nextAssistant = new Map<string, { id: string; seq: number; time: number; data: string }>()
-    for (const id of ask.messages ?? []) {
-      const rows = statements.message.all(id) as { session_id: string; type: string; seq: number; time_created: number; data: string }[]
-      if (rows.length !== 1) continue
-      const row = rows[0]!
-      messages.set(id, { session: row.session_id, type: row.type, seq: row.seq, time: row.time_created, data: row.data })
-      const next = statements.next.all(row.session_id, row.seq) as { id: string; seq: number; time_created: number; data: string }[]
-      if (next.length === 1) nextAssistant.set(id, { id: next[0]!.id, seq: next[0]!.seq, time: next[0]!.time_created, data: next[0]!.data })
+    if (ask.messages?.length) {
+      const message = prepare<{ session_id: string; type: string; seq: number; time_created: number; data: string }>(storedSQL.message)
+      const next = prepare<{ id: string; seq: number; time_created: number; data: string }>(storedSQL.next)
+      for (const id of ask.messages) {
+        const rows = message.all(id)
+        if (rows.length !== 1) continue
+        const row = rows[0]!
+        messages.set(id, { session: row.session_id, type: row.type, seq: row.seq, time: row.time_created, data: row.data })
+        const found = next.all(row.session_id, row.seq)
+        if (found.length === 1) nextAssistant.set(id, { id: found[0]!.id, seq: found[0]!.seq, time: found[0]!.time_created, data: found[0]!.data })
+      }
     }
     const kernel = new Map<string, { created_at: number | null; time_created: number; time_admitted: number | null }>()
-    for (const id of ask.kernel ?? []) {
-      const rows = statements.kernel.all(id) as { created_at: number | null; time_created: number; time_admitted: number | null }[]
-      if (rows.length === 1) kernel.set(id, rows[0]!)
+    if (ask.kernel?.length) {
+      const statement = prepare<{ created_at: number | null; time_created: number; time_admitted: number | null }>(storedSQL.kernel)
+      for (const id of ask.kernel) {
+        const rows = statement.all(id)
+        if (rows.length === 1) kernel.set(id, rows[0]!)
+      }
     }
-    return { sessions, firstUser, messages, nextAssistant, kernel }
+    const inputs = new Map<string, { where: "inbox" | "history"; session: string }[]>()
+    if (ask.inputs?.length) {
+      const statement = prepare<{ location: "inbox" | "history"; session_id: string }>(storedSQL.inputs)
+      for (const id of ask.inputs) inputs.set(id, statement.all(id, id).map((row) => ({ where: row.location, session: row.session_id })))
+    }
+    return { sessions, firstUser, messages, nextAssistant, kernel, inputs }
   } finally {
-    for (const statement of Object.values(statements)) statement.finalize()
+    for (const statement of prepared) statement.finalize()
+    database.close(true)
+  }
+}
+
+/** Every native session and input ID a stopped database holds: what existed when it stopped. */
+export type StoredIDs = { readonly sessions: ReadonlySet<string>; readonly inputs: ReadonlySet<string> }
+
+export function storedIDs(file: string): StoredIDs {
+  const database = new Database(file, { readonly: true, create: false, strict: true })
+  const prepared: { finalize(): void }[] = []
+  try {
+    const sessions = database.query<{ id: string }, []>("SELECT id FROM session_v2")
+    prepared.push(sessions)
+    const inputs = database.query<{ id: string }, []>("SELECT id FROM session_message UNION ALL SELECT id FROM session_inbox")
+    prepared.push(inputs)
+    return { sessions: new Set(sessions.all().map((row) => row.id)), inputs: new Set(inputs.all().map((row) => row.id)) }
+  } finally {
+    for (const statement of prepared) statement.finalize()
     database.close(true)
   }
 }
@@ -130,4 +280,18 @@ export function timedOutcome(facts: readonly TimedFact[]) {
   const failed = facts.filter((fact) => fact.label === "mismatch" || fact.label === "missing")
   const unsettled = facts.filter((fact) => fact.label === "inconclusive")
   return { failed, unsettled }
+}
+
+/**
+ * A live boolean K judges, derived again from stopped timed evidence. `holds` names the timed facts that, all settled,
+ * establish `value`. The derived value must equal the live one; a difference is a finding, an unsettled fact makes the
+ * derivation inconclusive.
+ */
+export function derivedFact(name: string, live: unknown, value: boolean, basis: readonly TimedFact[]) {
+  const settled = basis.every((fact) => fact.label === "stopped-timed")
+  const contradicted = basis.some((fact) => fact.label === "mismatch" || fact.label === "missing")
+  return {
+    name, live, derived: settled ? value : null, basis: basis.map((fact) => fact.fact),
+    label: contradicted ? "contradicted" as const : !settled ? "inconclusive" as const : live === value ? "equal" as const : "different" as const,
+  }
 }

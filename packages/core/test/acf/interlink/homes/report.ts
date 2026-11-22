@@ -27,6 +27,20 @@ export function hasNamedFailure(observed: readonly Receipt[], error: unknown) {
     row.result === "invalidated" && row.invalidation === error.message))
 }
 
+/**
+ * CP-ocp-115 §28: live PASS rows stand only once their stopped re-read row passed. If that gate row failed, was
+ * invalidated or never ran, each dependent PASS is invalidated: not a failure (its live check held), not credit (its
+ * stopped equal was never shown). Rows not in `dependents`, and every non-PASS row, are unchanged.
+ */
+export function settleProvisional(observed: readonly Receipt[], gate: string, dependents: ReadonlySet<string>): Receipt[] {
+  const gated = observed.find((row) => row.id === gate)
+  if (gated?.result === "passed") return [...observed]
+  const why = gated ? `the stopped re-read ${gate} ${gated.result}` : `the stopped re-read ${gate} was not reached`
+  return observed.map((row): Receipt => row.result === "passed" && row.id !== gate && dependents.has(row.id)
+    ? { id: row.id, lane: row.lane, result: "invalidated", observation: `Live PASS withdrawn: ${why}`, invalidation: why }
+    : row)
+}
+
 export function digest(value: string | Uint8Array) {
   return createHash("sha256").update(value).digest("hex")
 }

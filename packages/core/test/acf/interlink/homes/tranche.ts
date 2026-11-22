@@ -23,7 +23,10 @@ import { object, writeNew } from "./manifest"
 import { acceptedCancelReply, cancelOutcomeItem, type CancelText, isReconcileNotice, matchesFixtureInput, matchesNotice, matchesReconcileReturn,
   type Intent, type Side, type Tool, type scriptedModel } from "./model"
 import { CaseInconclusive, digest } from "./report"
-import { judgeTime, pairGuard, STOPPED_TIME_TOLERANCE_MS, storedText, storedTimes, timedOutcome, type TimedFact, type TimeGuard } from "./stopped-times"
+import {
+  ClockWatch, type Clocks, derivedFact, judgeOrder, pairGuard, STOPPED_TIME_TOLERANCE_MS, storedIDs, type StoredIDs, storedTimes,
+  timedOutcome, type TimedFact,
+} from "./stopped-times"
 import { failureFact, foundSession, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
   s74LocalProbes, s74PeerProbes, selectedSide, steppedExchange, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
 
@@ -98,6 +101,8 @@ type TaskCloseProof = {
   readonly caller: string
   readonly reply: string
   item?: string
+  /** The live notice receipt in full (ID, sequence, time, text and the reply's identity), re-run stopped. */
+  receipt?: Awaited<ReturnType<typeof nativeNoticeReceipt>>
 }
 type FirstPromptCandidate = { readonly name: "local" | "peer"; readonly recipient: string; readonly item: string;
   readonly cue: Extract<Intent["cue"], { role: "fixture-input" }>
@@ -151,6 +156,12 @@ export class TrancheDriver {
   /** S74's restarted boot's own hook events (its wall/monotonic guard); S75's A beacons around the release and reply. */
   #s74Hook?: { readonly boot: Booted; readonly events: readonly FirstTaskPromptEvent[] }
   #s75Clock?: { readonly begin: ClockBeacon; end?: ClockBeacon }
+  /** S74's native IDs when A stopped after its first boot: no earlier admission of either start, no peer session. */
+  #s74Before?: StoredIDs
+  /** S74's live start project and first-turn results, re-run stopped. */
+  readonly #s74Turns = new Map<FirstPromptCandidate["name"], { readonly project: unknown; readonly turn: unknown }>()
+  /** S74/S75: the controller's continuous wall-clock watch, for every timed comparison (CP-ocp-115 §30). */
+  readonly #watch?: ClockWatch
   #check1?: { readonly item: string; readonly recipient: string; readonly context: string; readonly admission: string; readonly record: string }
   #serial = 0
 
@@ -159,6 +170,7 @@ export class TrancheDriver {
     this.model = model
     this.installed = installed
     this.caseID = caseID
+    if (caseID === s74 || caseID === s75) this.#watch = new ClockWatch().start()
     const { a, b } = installed
     requireFact(a.service !== b.service && a.grant !== b.grant, "K plan requires distinct fresh enrollments")
     for (const side of ["a", "b"] as const) {
@@ -452,8 +464,9 @@ export class TrancheDriver {
       requireFact(reply, "The reserved start's planned first reply is missing")
       await seen(this.model, planned.title)
       await this.settle("a", planned.recipient)
-      await startedInProject(home, foundSession(this.sessions, "a.caller", "a").id, planned.recipient)
-      await firstTurn(home, planned.recipient, s74Title, reply)
+      const project = await startedInProject(home, foundSession(this.sessions, "a.caller", "a").id, planned.recipient)
+      const turn = await firstTurn(home, planned.recipient, s74Title, reply)
+      this.#s74Turns.set(name, { project, turn })
       this.#s74Proved.add(name)
     }
   }
@@ -582,74 +595,139 @@ export class TrancheDriver {
   }
 
   /**
-   * CP-ocp-115 §30: S74's and S75's timed claims from A's stopped rows. A stored creation time later than the cut bounds
-   * the row's absence at the cut; each comparison runs under one process's wall/monotonic guard (drift at most 200 ms).
-   * A contradiction fails; anything the stored times cannot settle makes the run inconclusive.
+   * CP-ocp-115 §30: S74's and S75's timed claims from A's stopped rows. A stored creation time bounds a row's existence
+   * at a cut; a history row's time is its delivery, never its enqueue. Every order is judged on the host wall clock
+   * within the band of each process's offset range plus the controller watch's steps. A contradiction or a derived K
+   * input unequal to its live value fails; anything the stored times cannot settle makes the run inconclusive.
    */
   private async proveStoppedTimes() {
     requireFact(!this.boots.has("a"), "The stopped timing proof reads A stopped")
     const file = await this.homes.offlineDatabase(this.home("a"))
+    const stopped = { home: this.home("a"), stopped: file }
+    requireFact(this.#watch, "The timing proof needs the controller's clock watch")
+    const watch = this.#watch.stop()
     const cut = (name: string) => {
       const value = this.facts[name]
       requireFact(typeof value === "number", `The timing proof needs the recorded ${name}`)
       return value
     }
-    let guard: TimeGuard
+    let clocks: Clocks
     let facts: TimedFact[]
+    let derived: ReturnType<typeof derivedFact>[] = []
+    let replays: { readonly name: string; readonly equal: boolean }[] = []
     if (this.caseID === s74) {
       const hook = this.#s74Hook
       const local = this.#s74Starts.get("local")
       const peer = this.#s74Starts.get("peer")
-      requireFact(hook && local && peer, "S74's timing proof needs both reservations and the restarted boot's hook")
-      guard = pairGuard("A's restarted-boot hook events", hook.events)
-      const end = (item: string, label: string) => {
-        const ends = hook.events.filter((event) => event.phase === "elapsed" && event.item === item)
-        requireFact(ends.length === 1, `S74's ${label} hook must have ended once`)
-        return { at: ends[0]!.at, label }
+      const before = this.#s74Before
+      requireFact(hook && local && peer && before, "S74's timing proof needs both reservations, the first stop's IDs and the restarted boot's hook")
+      // First admission is on the restarted boot: when A stopped after its first boot neither start had an inbox or
+      // history row and the peer start had no session. Native's prompt hook runs inside preparation, before admission
+      // (session/session.ts prompt → SessionPrompt.prepare → admission.admit); only a reconciled earlier admission skips it.
+      requireFact(!before.inputs.has(local.item) && !before.inputs.has(peer.item) && !before.sessions.has(peer.recipient),
+        "FINDING: an S74 start was already admitted, or its session made, before A's restarted boot")
+      const one = (item: string, phase: "entered" | "elapsed", label: string) => {
+        const found = hook.events.filter((event) => event.phase === phase && event.item === item)
+        requireFact(found.length === 1, `S74's ${label} hook must have one ${phase} event on the restarted boot`)
+        return found[0]!
       }
-      const stored = storedTimes(file, { sessions: [peer.recipient, local.recipient], kernel: [peer.item, local.item] })
+      const localEnd = one(local.item, "elapsed", "native start's")
+      one(local.item, "entered", "native start's")
+      one(peer.item, "entered", "peer start's")
+      one(peer.item, "elapsed", "peer start's")
+      clocks = {
+        guards: [pairGuard("A's restarted-boot hook events", hook.events),
+          pairGuard("controller release and linked stamps", [
+            { at: cut("release"), mono: cut("release.mono") }, { at: cut("linked.at"), mono: cut("linked.at.mono") }])],
+        watch,
+      }
+      const stored = storedTimes(file, { sessions: [peer.recipient, local.recipient], kernel: [peer.item, local.item], inputs: [peer.item, local.item] })
       const peerFirst = stored.firstUser.get(peer.recipient)
       const localFirst = stored.firstUser.get(local.recipient)
-      requireFact(peerFirst?.id === peer.item && localFirst?.id === local.item, "S74's first stored prompts must be the reserved start items")
-      const [release, held, linked] = [cut("release"), cut("peer.held.at"), cut("local.linked.at")]
-      const peerEnd = end(peer.item, "peer hook elapsed")
-      const localEnd = end(local.item, "local hook elapsed")
+      requireFact(peerFirst?.id === peer.item && localFirst?.id === local.item &&
+        stored.inputs.get(peer.item)?.length === 1 && stored.inputs.get(local.item)?.length === 1,
+        "S74's first stored prompts must be the reserved start items, each held once")
+      const peerSession = stored.sessions.get(peer.recipient)
       const peerRow = stored.kernel.get(peer.item)
       const localRow = stored.kernel.get(local.item)
-      facts = [
-        judgeTime("peer session created after the release", stored.sessions.get(peer.recipient), release, "release", guard),
-        judgeTime("peer session absent at peer.held", stored.sessions.get(peer.recipient), held, "peer.held.at", guard),
-        judgeTime("peer start's K row created after the release", peerRow?.created_at ?? undefined, release, "release", guard),
-        judgeTime("peer first prompt stored after the release", peerFirst.time, release, "release", guard, peerEnd),
-        judgeTime("peer start admitted after the release", peerRow?.time_admitted ?? undefined, release, "release", guard, peerEnd),
-        judgeTime("native first prompt stored after local.linked", localFirst.time, linked, "local.linked.at", guard, localEnd),
-        judgeTime("native start admitted after local.linked", localRow?.time_admitted ?? undefined, linked, "local.linked.at", guard, localEnd),
+      const at = {
+        release: cut("release"), peerHeld: cut("peer.held.at"), localHeld: cut("local.held.at"), localLinked: cut("local.linked.at"),
+        localAfter: cut("local.after.at"), peerAfter: cut("peer.after.at"),
+      }
+      const order = {
+        peerAfterRelease: judgeOrder("peer session created after the release", peerSession, at.release, "release", clocks),
+        peerAfterHeld: judgeOrder("peer session created after peer.held", peerSession, at.peerHeld, "peer.held.at", clocks),
+        peerRowAfterRelease: judgeOrder("peer start's K row created after the release", peerRow?.created_at ?? undefined, at.release, "release", clocks),
+        peerRowBeforeAdmission: judgeOrder("native start admitted after the peer start's K row", localRow?.time_admitted ?? undefined,
+          peerRow?.created_at ?? undefined, "peer K row created_at", clocks),
+        hookAfterHeld: judgeOrder("native start's hook ended after local.held", localEnd.at, at.localHeld, "local.held.at", clocks),
+        hookAfterLinked: judgeOrder("native start's hook ended after local.linked", localEnd.at, at.localLinked, "local.linked.at", clocks),
+        localDelivered: judgeOrder("native first prompt delivered before local.after", at.localAfter, localFirst.time, "native first prompt's history time", clocks),
+        peerMade: judgeOrder("peer session created before peer.after", at.peerAfter, peerSession, "peer session created", clocks),
+        peerDelivered: judgeOrder("peer first prompt delivered before peer.after", at.peerAfter, peerFirst.time, "peer first prompt's history time", clocks),
+      }
+      facts = Object.values(order)
+      // K's live booleans, derived again: absence of a prompt from its admission's position after the hook's end
+      // (first admission above), presence from a delivered history row before the probe.
+      derived = [
+        derivedFact("local.held.prompted", this.facts["local.held.prompted"], false, [order.hookAfterHeld]),
+        derivedFact("local.linked.prompted", this.facts["local.linked.prompted"], false, [order.hookAfterLinked]),
+        derivedFact("peer.held.exists", this.facts["peer.held.exists"], false, [order.peerAfterHeld]),
+        derivedFact("local.after.prompted", this.facts["local.after.prompted"], true, [order.localDelivered]),
+        derivedFact("peer.after.exists", this.facts["peer.after.exists"], true, [order.peerMade]),
+        derivedFact("peer.after.prompted", this.facts["peer.after.prompted"], true, [order.peerDelivered]),
       ]
+      // The harness's own first-turn facts, re-run unchanged on the stopped file and equal to their live results.
+      replays = await Promise.all(([local, peer] as const).map(async (start) => {
+        const live = this.#s74Turns.get(start.name)
+        requireFact(live, `S74's ${start.name} start's live first turn was not recorded`)
+        const project = await startedInProject(stopped, foundSession(this.sessions, "a.caller", "a").id, start.recipient)
+        const turn = await firstTurn(stopped, start.recipient, s74Title, start.response.text ?? "")
+        return { name: `${start.name} start project and first turn`,
+          equal: canonicalJSON({ project, turn }) === canonicalJSON({ project: live.project, turn: live.turn }) }
+      }))
     } else {
       const proof = this.#taskClose
       const clock = this.#s75Clock
-      requireFact(proof?.item && clock?.end, "S75's timing proof needs A's notice and both A beacons")
-      guard = pairGuard("A's beacons around the release and reply", [clock.begin, clock.end])
-      const stored = storedTimes(file, { messages: [proof.item], kernel: [proof.item] })
-      const notice = stored.messages.get(proof.item)
-      const reply = stored.nextAssistant.get(proof.item)
-      requireFact(notice?.session === proof.caller && notice.type === "synthetic" && reply && storedText(reply.data) === proof.reply,
-        "S75's stopped notice and its reply must be A's attested rows")
+      requireFact(proof?.item && proof.receipt && clock?.end, "S75's timing proof needs A's notice receipt and both A beacons")
+      clocks = { guards: [pairGuard("A's beacons around the release and reply", [clock.begin, clock.end])], watch }
+      // The live selector, re-run unchanged: exact cue, caller and task, B's attested service and holder, and the next
+      // assistant's successful exact reply. Its whole receipt must equal the live one.
+      const service = this.installed.b.service
+      const notice = await nativeNoticeReceipt(stopped, proof.caller, proof.task, (text) => matchesFixtureInput(text, proof.cue),
+        proof.reply, { service, session: proof.holder })
+      replays = [{ name: "S75 notice receipt and reply", equal: canonicalJSON(notice) === canonicalJSON(proof.receipt) }]
+      const reply = "reply" in notice ? notice.reply : undefined
+      requireFact(reply, "S75's stopped notice receipt must carry its reply")
+      // K's typed close row at A, joined by ID to its caller, task and authenticated peer.
+      const row = offline(file).peerRows.filter((candidate) => candidate.id === notice.id)
+      requireFact(row.length === 1 && row[0]!.kind === "notice" && row[0]!.task === proof.task &&
+        row[0]!.recipient_session === proof.caller && row[0]!.peer_service === service && row[0]!.peer_session === proof.holder,
+        "FINDING: S75's stopped K notice row does not tie to the caller, task and B's holder")
+      const stored = storedTimes(file, { kernel: [notice.id] })
       const release = cut("b.release.at")
       facts = [
-        judgeTime("A's K notice row created after B's release", stored.kernel.get(proof.item)?.time_created, release, "b.release.at", guard),
-        judgeTime("A's stored notice after B's release", notice.time, release, "b.release.at", guard),
-        judgeTime("A's stored reply after its notice", reply.time, notice.time, "stored notice", guard),
+        judgeOrder("A's K notice row created after B's release", stored.kernel.get(notice.id)?.time_created, release, "b.release.at", clocks),
+        judgeOrder("A's notice delivered after B's release", notice.time, release, "b.release.at", clocks),
+        judgeOrder("A's reply after its notice", reply.time, notice.time, "notice's history time", clocks),
       ]
     }
     const { failed, unsettled } = timedOutcome(facts)
+    const unequal = derived.filter((fact) => fact.label === "different" || fact.label === "contradicted")
+    const undecided = derived.filter((fact) => fact.label === "inconclusive")
+    const replayed = replays.filter((replay) => !replay.equal)
     await writeNew(path.join(this.homes.run.privateDir, "stopped-times.json"), {
-      scope: "Timed claims bounded by A's stopped stored creation times", tolerance: STOPPED_TIME_TOLERANCE_MS, guard, facts,
+      scope: "Timed claims and K's live inputs from A's stopped rows, under each process's offset range and the controller's clock watch",
+      tolerance: STOPPED_TIME_TOLERANCE_MS, guards: clocks.guards, watch: { ...watch, steps: watch.steps.length, blind: watch.blind.length,
+        stepDetail: watch.steps, blindDetail: watch.blind }, facts, derived, replays,
     })
-    requireFact(!failed.length, `A stored time contradicts the recorded order: ${failed.map((fact) => fact.fact).join("; ")}`)
-    if (unsettled.length) throw new CaseInconclusive(`Stored times cannot settle: ${unsettled.map((fact) => `${fact.fact} (${fact.why})`).join("; ")}`)
+    requireFact(!failed.length && !unequal.length && !replayed.length, `FINDING: ${[
+      ...failed.map((fact) => `${fact.fact} (${fact.label})`), ...unequal.map((fact) => `${fact.name} ${fact.label}`),
+      ...replayed.map((replay) => `${replay.name} differs stopped`)].join("; ")}`)
+    if (unsettled.length || undecided.length)
+      throw new CaseInconclusive(`Stored times cannot settle: ${[...unsettled.map((fact) => `${fact.fact} (${fact.why})`),
+        ...undecided.map((fact) => `${fact.name}`)].join("; ")}`)
   }
-
   reply(side: Side, step: Extract<Step, { step: "reply" }>) {
     const label = this.#label()
     const strict = strictCue(this.caseID)
@@ -927,6 +1005,7 @@ export class TrancheDriver {
     const notice = await nativeNoticeReceipt(this.home("a"), proof.caller, proof.task,
       (text) => matchesFixtureInput(text, proof.cue), proof.reply, { service: this.installed.b.service, session: proof.holder })
     proof.item = notice.id
+    proof.receipt = notice
     const clock = this.#s75Clock
     requireFact(clock && !clock.end, "S75's A beacon must precede the release and close once after the reply")
     clock.end = await this.running("a").carrier.clockBeacon()
@@ -1564,7 +1643,10 @@ export class TrancheDriver {
       }
       case "read": {
         requireFact(!this.boots.has(side) && !Object.hasOwn(this.snapshots, step.as), "Duplicate or live K verdict snapshot")
-        this.snapshots[step.as] = offline(await this.homes.offlineDatabase(home))
+        const file = await this.homes.offlineDatabase(home)
+        this.snapshots[step.as] = offline(file)
+        // S74: which native inputs and sessions existed when A stopped after its first boot (first-admission witness).
+        if (this.caseID === s74 && step.as === "a.before") this.#s74Before = storedIDs(file)
         return
       }
       default: throw new Error(`Uncommissioned plan operation ${step.step}`)

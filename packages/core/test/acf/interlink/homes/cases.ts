@@ -9,11 +9,12 @@ import { controlled, enrolledReference, holdRegistry, liveIncarnation, loadRun, 
 import { type Home, Homes, type Owned, until } from "./home"
 import { entry, fingerprint, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
-import { digest, CaseInconclusive, type Case, type CaseArtifact, hasNamedFailure, type Receipt, publish } from "./report"
+import { digest, CaseInconclusive, type Case, type CaseArtifact, hasNamedFailure, type Receipt, publish, settleProvisional } from "./report"
 import {
   canonicalSmoke, listenerOffControl, projectPolicyControl, remoteStatusControl, sameServiceControl, smokeCases,
-  smokeComparisons,
+  smokeComparisons, smokeStoppedGate,
 } from "./smoke"
+import { StoppedInputs } from "./stopped-inputs"
 import { TrancheDriver, runInitialPlan } from "./tranche"
 import { foundSession, initialCases, initialSuite, outcomeItem, selectedPlan, type InitialSuite } from "./tranche-operands"
 
@@ -22,6 +23,8 @@ export type Pass = Pick<Receipt, "observation" | "control" | "facts">
 export type Attempt = <A>(row: Case, perform: () => Promise<{ value: A; proof: Pass }>) => Promise<A>
 export type Enrolled = { readonly home: Home; readonly service: string; readonly grant: string; child: Owned }
 export type Pair = { readonly a: Enrolled; readonly b: Enrolled; readonly plan: ReturnType<typeof bootPlan> }
+/** The same-service control on the unenrolled homes; it may return a read to run once both are stopped again. */
+type Plain = (a: Home, b: Home) => Promise<void | (() => Promise<void>)>
 const windows = process.platform === "win32"
 
 const rows = {
@@ -78,7 +81,7 @@ async function provision(
   homes: Homes,
   attempt: Attempt,
   model: Model | undefined,
-  plain: (a: Home, b: Home) => Promise<void>,
+  plain: Plain,
   s74Project?: true,
 ) {
   const { a, b, first, second } = await attempt(rows.provision, async () => {
@@ -109,9 +112,11 @@ async function provision(
     }
   })
   // Same-service controls, when requested, use the real still-unenrolled processes, not a substitute for paired exchange.
-  await plain(a, b)
+  const stoppedRead = await plain(a, b)
   await homes.stop(second)
   await homes.stop(first)
+  // Facts true only before enrollment are re-read here, from the two still-unenrolled homes, now stopped.
+  if (stoppedRead) await stoppedRead()
   if (windows)
     await attempt(rows.refusal, async () => {
       const refusal = await peerHelper(homes, a, "enroll")
@@ -143,7 +148,7 @@ async function enrollPair(homes: Homes, a: Home, b: Home, plan: ReturnType<typeo
   return { a: left, b: right } satisfies Record<"a" | "b", Installed>
 }
 
-async function pair(homes: Homes, attempt: Attempt, model: Model | undefined, plain: (a: Home, b: Home) => Promise<void>) {
+async function pair(homes: Homes, attempt: Attempt, model: Model | undefined, plain: Plain) {
   const plan = bootPlan(homes)
   const { a, b } = await provision(homes, attempt, model, plain)
   return attempt(windows ? rows.instrumented : rows.ordinaryLinux, async () => {
@@ -389,6 +394,8 @@ async function execute(suite: Suite, file: string) {
     }
   }
   let unresolved = 0
+  // The canonical smoke's live rows are provisional on its stopped re-read row (CP-ocp-115 §28).
+  let smokeInputs: StoppedInputs | undefined
   try {
     await writeNew(path.join(run.privateDir, "manifest.json"), {
       ...run,
@@ -405,7 +412,7 @@ async function execute(suite: Suite, file: string) {
       else if (corpusSuite(suite)) artifacts = await corpusRun(homes, model, attempt, suite)
       else if (suite === "n-registry-control") await registryControl(homes, model, attempt)
       else if (suite === "n-address-control") await addressControl(homes, model, attempt)
-      else await canonicalSmoke(homes, model, attempt, (plain) => pair(homes, attempt, model, plain))
+      else await canonicalSmoke(homes, model, attempt, (plain) => pair(homes, attempt, model, plain), smokeInputs = new StoppedInputs())
       model.assertConsumed()
     }
   } catch (error) {
@@ -431,7 +438,8 @@ async function execute(suite: Suite, file: string) {
     process.off("SIGTERM", interrupt)
   }
   const end = await fingerprint(run).catch(() => undefined)
-  const report = await publish(run, schedule, observed, end, unresolved + Number(interrupted), [
+  const scored = smokeInputs ? settleProvisional(observed, smokeStoppedGate, smokeInputs.dependents()) : observed
+  const report = await publish(run, schedule, scored, end, unresolved + Number(interrupted), [
     ...homes.passwords(),
     ...(model ? [{ kind: "text" as const, bytes: model.password }] : []),
     ...(await vaultCredentials(run)),
