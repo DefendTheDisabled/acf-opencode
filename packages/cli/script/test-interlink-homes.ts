@@ -3,7 +3,7 @@ import path from "node:path"
 
 if (import.meta.main) {
   const args = process.argv.slice(2)
-  const suites = ["pilot", "pair", "smoke", "h-smoke", "h-nh1-held", "h-nh1-failed", "h-nh1-recovered"]
+  const suites = ["pilot", "pair", "smoke", "n-registry-control", "h-smoke", "h-nh1-held", "h-nh1-failed", "h-nh1-recovered"]
   if (args.length !== 2 || !suites.includes(args[0]) || !path.isAbsolute(args[1])) {
     console.error(
       `Usage: bun --no-env-file --no-install test-interlink-homes.ts <${suites.join("|")}> <absolute private input JSON>`,

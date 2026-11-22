@@ -222,6 +222,7 @@ export class Homes {
   #homes = new Set<Home>()
   #passwords = new Set<string>()
   #children: Owned[] = []
+  #auxiliary = new Set<Owned>()
   constructor(readonly run: Run) {}
 
   async create(name: string, port: number, config: unknown, options?: { readonly projectControl?: boolean }) {
@@ -343,6 +344,29 @@ export class Homes {
     const code = await deadline(child.process.exited, 40_000)
     if (code === undefined) throw new Error("Stopped-home helper did not exit within its bound")
     return { code, stdout: await Bun.file(child.log.stdout).text(), stderr: await Bun.file(child.log.stderr).text() }
+  }
+
+  /** A live fixture's distinct programmatic auxiliary child; never used to run a stopped-home helper. */
+  async auxiliary(anchor: Owned, launch: Launch) {
+    const entry = path.join(this.run.build, "packages", "cli", "script", "interlink-homes-child.ts")
+    const binding = anchor.binding
+    const birth = anchor.birth
+    if (!this.#children.includes(anchor) || !binding || !birth || !alive(anchor) || launch.entry !== entry || !launch.begin || !launch.ipc)
+      throw new Error("Auxiliary child requires an owned, live and bound fixture and its test entry")
+    const current = await readBirth(birth.pid, this.run.systemRoot)
+    const registered = await readRegistration(anchor.home.registration)
+    if (!current || !sameBirth(birth, current) || !(await runToken(current, this.run.id)) ||
+        !matchesRegistration(registered, binding.pid, binding.url, anchor.home.password) || registered.id !== binding.id)
+      throw new Error("Auxiliary fixture lost its exact live anchor")
+    const child = await this.#spawn(anchor.home, launch)
+    this.#auxiliary.add(child)
+    return child
+  }
+
+  async joinAuxiliary(child: Owned) {
+    if (!this.#auxiliary.has(child)) throw new Error("Not an auxiliary fixture child")
+    if ((await deadline(child.process.exited, 8_000)) !== 0 || child.process.signalCode !== null)
+      throw new Error("Auxiliary fixture did not exit cleanly; see private logs")
   }
 
   /** The stopped snapshot lane is not available to an arbitrary path or to a live fixture. */

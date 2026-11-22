@@ -48,6 +48,7 @@ export function controlled(homes: Homes, plan: ControlPlan) {
   ]
   const events: Record<string, unknown>[] = []
   const acted = new Set<number>()
+  let sender: Bun.Subprocess | undefined
   let created: Owned | undefined
   const wait = <T>(find: () => T | undefined, description: string) =>
     until(
@@ -67,18 +68,30 @@ export function controlled(homes: Homes, plan: ControlPlan) {
     acted.add(cut.sequence)
     return created
   }
+  const registry = async (type: "registry-held" | "registry-released" | "registry-probe") => {
+    if (plan.type !== "registry-guard") throw new Error("Not the registry guard child")
+    const result = await wait(() => events.find((event) => event.type === type), type)
+    if (plan.fixtureAncestry && !events.some((event) => event.type === "fixture-ancestry"))
+      throw new Error("Registry child did not acknowledge the Windows fixture ancestry wrapper")
+    return result
+  }
   const launch: Launch = {
     entry: script,
     argv,
     ipc(message: unknown, subprocess: Bun.Subprocess) {
+      if (subprocess !== (created?.process ?? sender ?? subprocess)) return
+      sender ??= subprocess
       if (!message || typeof message !== "object" || Array.isArray(message)) return
       const event = object(message)
       events.push(event)
-      if (subprocess === created?.process && event.type === "helper-result")
-        subprocess.send({ type: "received-helper-result" })
+      if (subprocess === created?.process) {
+        if (event.type === "helper-result" && plan.type === "helper") subprocess.send({ type: "received-helper-result" })
+        if ((event.type === "registry-released" || event.type === "registry-probe") && plan.type === "registry-guard")
+          subprocess.send({ type: "received-registry-result" })
+      }
     },
     async begin(child) {
-      if (created) throw new Error("This fixture launch can be used only once")
+      if (created || (sender && sender !== child.process)) throw new Error("This fixture launch can be used only once")
       created = child
       await until(
         async () => {
@@ -95,6 +108,7 @@ export function controlled(homes: Homes, plan: ControlPlan) {
   return {
     ...launch,
     events,
+    registry,
     cut(name: string, from = 0) {
       return wait(
         () =>
@@ -116,11 +130,71 @@ export function controlled(homes: Homes, plan: ControlPlan) {
         throw new Error("Fixture exited before the owned kill could be proved")
       return { cut, child, exit, signal }
     },
+    async closeListener(open: CutEvent) {
+      const child = created
+      if (!child || plan.type !== "boot" || plan.listenerFault !== true ||
+          open.name !== "n.listener.after-open" || open.action !== "observe" || !events.includes(open) || acted.has(open.sequence))
+        throw new Error("No unconsumed issued listener from that exact owned child")
+      const birth = await liveIncarnation(homes, child)
+      if (acted.has(open.sequence)) throw new Error("Listener close was already requested")
+      acted.add(open.sequence)
+      child.process.send({ type: "close-listener", sequence: open.sequence })
+      const received = await wait(() => {
+        const event = events.find((value) => value.sequence === open.sequence &&
+          (value.type === "listener-closed" || value.type === "listener-close-failed" ||
+            value.type === "listener-capture-failed" || value.type === "listener-close-refused"))
+        if (event && event.type !== "listener-closed") throw new Error("Owned listener close did not occur")
+        return event
+      }, "owned peer listener close event")
+      const requested = events.find((value) => value.type === "listener-close-requested" && value.sequence === open.sequence)
+      const at = receiptTime(requested?.at)
+      const closedAt = receiptTime(received.at)
+      const openSessions = requested?.openSessions
+      if (typeof openSessions !== "number" || !Number.isSafeInteger(openSessions) || openSessions < 0 ||
+          openSessions !== received.openSessions || closedAt < at)
+        throw new Error("Owned listener close receipt is inconsistent")
+      await liveIncarnation(homes, child)
+      return { pid: birth.pid, born: birth.born, at, closedAt, openSessions }
+    },
     async helperResult() {
       const event = await wait(() => events.find((event) => event.type === "helper-result"), "helper completion")
       return object(event.result)
     },
   }
+}
+
+function receiptTime(value: unknown) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) throw new Error("Missing fixture receipt time")
+  return value
+}
+
+/** Real nonblocking registry contention control; Busy differs from a failed or unavailable read. */
+export async function probeRegistry(homes: Homes, anchor: Owned, fixtureAncestry: boolean) {
+  const launch = controlled(homes, { type: "registry-guard", mode: "probe", fixtureAncestry })
+  const child = await homes.auxiliary(anchor, launch)
+  const observed = await launch.registry("registry-probe")
+  await homes.joinAuxiliary(child)
+  if (observed.result !== "available" && observed.result !== "busy") throw new Error("No real registry probe result")
+  return { result: observed.result, at: receiptTime(observed.at) }
+}
+
+/** Hold until the plan's explicit release. A child timeout/disconnect releases but cannot produce a passing receipt. */
+export async function holdRegistry(homes: Homes, anchor: Owned, fixtureAncestry: boolean, maxHoldMs: number) {
+  const launch = controlled(homes, { type: "registry-guard", mode: "hold", fixtureAncestry, maxHoldMs })
+  const child = await homes.auxiliary(anchor, launch)
+  const heldAt = receiptTime((await launch.registry("registry-held")).at)
+  const identity = await liveIncarnation(homes, child)
+  let released: Promise<{ heldAt: number; releasedAt: number; pid: number; born: string }> | undefined
+  const release = async () => {
+    await liveIncarnation(homes, child)
+    child.process.send({ type: "release-registry-guard" })
+    const event = await launch.registry("registry-released")
+    await homes.joinAuxiliary(child)
+    const releasedAt = receiptTime(event.at)
+    if (event.heldAt !== heldAt || releasedAt < heldAt) throw new Error("Registry hold and release are not from one window")
+    return { heldAt, releasedAt, pid: identity.pid, born: identity.born }
+  }
+  return { heldAt, pid: identity.pid, born: identity.born, release: () => released ??= release() }
 }
 
 /** The test cannot call the stopped-home helper until the matching home is stopped. */

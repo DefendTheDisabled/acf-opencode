@@ -3,7 +3,7 @@ import type { InterlinkTestComposition } from "@opencode/server/interlink-test"
 import { Effect } from "effect"
 import { lstat, readFile, realpath } from "node:fs/promises"
 import path from "node:path"
-import { type ControlPlan, fixtureCuts } from "./interlink-homes-controls"
+import { type ControlPlan, fixtureCuts, listenerLoss } from "./interlink-homes-controls"
 
 async function ownedFixture() {
   const home = process.env.OPENCODE_TEST_HOME
@@ -56,10 +56,65 @@ function receive() {
   })
 }
 
+function exchange(event: Record<string, unknown>, expected: string, within: number) {
+  return new Promise<void>((resolve, reject) => {
+    const finish = (error?: Error) => {
+      clearTimeout(timer)
+      process.off("message", message)
+      process.off("disconnect", disconnect)
+      if (error) reject(error)
+      else resolve()
+    }
+    const message = (answer: { type?: string }) => {
+      if (answer?.type === expected) finish()
+    }
+    const disconnect = () => finish(new Error("Owned fixture controller disconnected"))
+    const timer = setTimeout(() => finish(new Error(`No owned fixture ${expected} within its bound`)), within)
+    process.on("message", message)
+    process.once("disconnect", disconnect)
+    if (!process.connected || !process.send) return disconnect()
+    try {
+      process.send(event)
+    } catch {
+      disconnect()
+    }
+  })
+}
+
+async function registryRole(home: string, plan: Extract<ControlPlan, { type: "registry-guard" }>) {
+  if (plan.fixtureAncestry !== (process.platform === "win32") || !(plan.mode === "probe" || plan.mode === "hold"))
+    throw new Error("Invalid fixture registry plan")
+  if (plan.mode === "hold" && (!Number.isSafeInteger(plan.maxHoldMs) || plan.maxHoldMs < 1 || plan.maxHoldMs > 120_000))
+    throw new Error("Registry hold must have an explicit finite bound")
+  const vault = path.join(path.dirname(home), "Vault")
+  if (!(await lstat(vault)).isDirectory() || path.relative(vault, await realpath(vault)) !== "")
+    throw new Error("Registry role needs the exact established fixture vault")
+  for (const file of ["registry.json", "registry.lock"]) {
+    const stat = await lstat(path.join(vault, file))
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Registry role needs the existing fixture store files")
+  }
+  const { takeFixtureRegistryGuard } = await import("../../server/test/fixture/interlink-homes-registry")
+  const release = await takeFixtureRegistryGuard(vault, plan.fixtureAncestry)
+  if (plan.mode === "probe") {
+    release?.()
+    await exchange({ type: "registry-probe", result: release ? "available" : "busy", at: Date.now() }, "received-registry-result", 5_000)
+    return
+  }
+  if (!release) throw new Error("The real fixture registry guard was already busy")
+  const heldAt = Date.now()
+  try {
+    await exchange({ type: "registry-held", at: heldAt }, "release-registry-guard", plan.maxHoldMs)
+  } finally {
+    release()
+  }
+  await exchange({ type: "registry-released", at: Date.now(), heldAt }, "received-registry-result", 5_000)
+}
+
 export async function driveFixtureChild() {
   const home = await ownedFixture()
   const plan = await receive()
-  if (!(plan?.type === "boot" || plan?.type === "helper")) throw new Error("Invalid fixture child plan")
+  if (!(plan?.type === "boot" || plan?.type === "helper" || plan?.type === "registry-guard"))
+    throw new Error("Invalid fixture child plan")
   if (plan.fixtureAncestry) {
     if (process.platform !== "win32") throw new Error("Fixture ancestry wrapper is Windows only")
     const { peerStore } = await import("../../server/test/fixture/interlink-peer-store")
@@ -93,10 +148,15 @@ export async function driveFixtureChild() {
     })
     return
   }
+  if (plan.type === "registry-guard") return registryRole(home, plan)
 
   const { cut, observe, resume } = fixtureCuts(plan.cuts ?? [], (event) => process.send?.(event))
+  const listener = plan.listenerFault === true ? listenerLoss((event) => process.send?.(event)) : undefined
   const release = (reply: { readonly type?: string; readonly sequence?: number }) => {
-    if (reply?.type === "resume" && typeof reply.sequence === "number") resume(reply.sequence)
+    if (typeof reply?.sequence !== "number") return
+    if (reply.type === "resume") resume(reply.sequence)
+    if (reply.type === "close-listener" && listener && !listener.close(reply.sequence))
+      process.send?.({ type: "listener-close-refused", sequence: reply.sequence })
   }
   process.on("message", release)
   const carrier: InterlinkTestComposition = {
@@ -116,8 +176,14 @@ export async function driveFixtureChild() {
             ),
           ),
         beforePublish: () => cut("n.address.before-publish"),
-        afterOpen: () => {
-          observe("n.listener.after-open")
+        afterOpen: (server) => {
+          const sequence = observe("n.listener.after-open")
+          try {
+            listener?.capture(server, sequence)
+          } catch {
+            // A missing fixture handle fails the test control, not the real N setup.
+            process.send?.({ type: "listener-capture-failed", sequence })
+          }
         },
         beforeOpen: () => cut("n.dispatch.before-open"),
         afterHello: () => cut("n.transport.after-hello"),

@@ -1,8 +1,9 @@
 // CP-ocp-115: explicit functional lanes. H failure cases belong to their owning case adapters.
 import path from "node:path"
-import { session } from "./assert"
-import { controlled, enrolledReference, loadRun, peerHelper, pilot, pilotCase, vaultCredentials, workerObservations } from "./control"
-import { type Home, Homes, type Owned } from "./home"
+import { meets } from "../peer/h/verdicts"
+import { requireFact, session, tool } from "./assert"
+import { controlled, enrolledReference, holdRegistry, loadRun, peerHelper, pilot, pilotCase, probeRegistry, vaultCredentials, workerObservations } from "./control"
+import { type Home, Homes, type Owned, until } from "./home"
 import { entry, fingerprint, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
 import { digest, type Case, type Receipt, publish } from "./report"
@@ -13,7 +14,7 @@ import {
 import { TrancheDriver, runInitialPlan } from "./tranche"
 import { foundSession, initialCases, initialSuite, selectedPlan, type InitialSuite } from "./tranche-operands"
 
-type Suite = "pilot" | "pair" | "smoke" | InitialSuite
+type Suite = "pilot" | "pair" | "smoke" | "n-registry-control" | InitialSuite
 type Model = ReturnType<typeof scriptedModel>
 export type Pass = Pick<Receipt, "observation" | "control" | "facts">
 export type Attempt = <A>(row: Case, perform: () => Promise<{ value: A; proof: Pass }>) => Promise<A>
@@ -162,6 +163,39 @@ async function pair(homes: Homes, attempt: Attempt, model: Model | undefined, pl
   })
 }
 
+const registryControlCase: Case = { id: "Fixture-Registry-Guard-Control", lane: "instrumented" }
+
+async function registryControl(homes: Homes, model: Model, attempt: Attempt) {
+  const linked = await pair(homes, attempt, model, async () => {})
+  await attempt(registryControlCase, async () => {
+    for (const side of ["a", "b"] as const) {
+      const { home } = linked[side]
+      const caller = await session(home, `Fixture Registry ${side}`)
+      let call = 0
+      await until(async () => {
+        const status = await tool(home, side, caller, model, `FixtureRegistry${side}-${++call}`, "session_status", { mode: "peers" }, true)
+        return meets({ links: "on" }, status.output) || undefined
+      }, 30_000, `actual linked setup at ${side}`)
+    }
+    const anchor = linked.a.child
+    const before = await probeRegistry(homes, anchor, windows)
+    requireFact(before.result === "available", "The control registry was not free before the held window")
+    const guard = await holdRegistry(homes, anchor, windows, 30_000)
+    const during = await probeRegistry(homes, anchor, windows).finally(guard.release)
+    const released = await guard.release()
+    const after = await probeRegistry(homes, anchor, windows)
+    await writeNew(path.join(homes.run.privateDir, "registry-guard-control.json"), { before, during, released, after })
+    requireFact(during.result === "busy" && after.result === "available" && before.at <= released.heldAt &&
+        released.heldAt <= during.at && during.at <= released.releasedAt && released.releasedAt <= after.at,
+      "Actual native registry read did not distinguish the ordered free/held/free windows")
+    return { value: undefined, proof: {
+      observation: "A distinct owned fixture child acquired the real registry guard after both links were active and released it on IPC",
+      control: "Separate native store probes saw available → Busy → available. No K attempt-count, H verdict or timing claim",
+      facts: { before: before.result, during: during.result, after: after.result },
+    } }
+  })
+}
+
 const hEnrolled: Case = { id: "Fixture-H-Enrolled-Stopped", lane: windows ? "instrumented" : "ordinary" }
 const hCase = (suite: InitialSuite): Case => ({
   id: initialCases[suite], lane: "instrumented",
@@ -218,7 +252,8 @@ async function execute(suite: Suite, file: string) {
   const plan = initialSuite(suite) ? selectedPlan(suite) : undefined
   const run = await loadRun(file)
   const schedule = initialSuite(suite) ? trancheCases(suite)
-    : suite === "pilot" ? [pilotCase] : [...pairCases(), ...(suite === "smoke" ? smokeCases(windows) : [])]
+    : suite === "pilot" ? [pilotCase] : [...pairCases(), ...(suite === "smoke" ? smokeCases(windows) :
+      suite === "n-registry-control" ? [registryControlCase] : [])]
   const homes = new Homes(run)
   const observed: Receipt[] = []
   let model: Model | undefined
@@ -265,6 +300,7 @@ async function execute(suite: Suite, file: string) {
     else {
       model = scriptedModel(run.ports.model)
       if (initialSuite(suite) && plan) await trancheRun(homes, model, attempt, suite, plan)
+      else if (suite === "n-registry-control") await registryControl(homes, model, attempt)
       else await canonicalSmoke(homes, model, attempt, (plain) => pair(homes, attempt, model, plain))
       model.assertConsumed()
     }
@@ -309,7 +345,7 @@ async function execute(suite: Suite, file: string) {
 
 if (import.meta.main) {
   const [suite, file] = process.argv.slice(2)
-  if ((suite !== "pilot" && suite !== "pair" && suite !== "smoke" && !initialSuite(suite)) || !file)
+  if ((suite !== "pilot" && suite !== "pair" && suite !== "smoke" && suite !== "n-registry-control" && !initialSuite(suite)) || !file)
     throw new Error("Expected a commissioned test suite and an explicit private fixture manifest")
   await execute(suite, file)
 }

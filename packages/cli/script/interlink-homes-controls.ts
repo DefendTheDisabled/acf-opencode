@@ -1,6 +1,7 @@
 // CP-ocp-115: the test-only IPC contract and Effect cut actions; no service imports or process effects at import.
 import type { InterlinkTestComposition } from "@opencode/server/interlink-test"
 import { Effect } from "effect"
+import type { Http2SecureServer, ServerHttp2Session } from "node:http2"
 
 export type CutInstruction = {
   readonly name: string
@@ -19,9 +20,60 @@ type Boot = {
   readonly cuts?: readonly CutInstruction[]
   readonly kernelSettings?: NonNullable<InterlinkTestComposition["kernel"]>["settings"]
   readonly listenerOff?: true
+  readonly listenerFault?: true
 }
 type Helper = { readonly type: "helper"; readonly args: string[]; readonly fixtureAncestry: boolean }
-export type ControlPlan = Boot | Helper
+type Registry = { readonly type: "registry-guard"; readonly fixtureAncestry: boolean } & (
+  | { readonly mode: "probe" }
+  | { readonly mode: "hold"; readonly maxHoldMs: number }
+)
+export type ControlPlan = Boot | Helper | Registry
+
+type ListenerEvent = {
+  readonly type: "listener-close-requested" | "listener-closed" | "listener-close-failed"
+  readonly sequence: number
+  readonly at: number
+  readonly openSessions: number
+}
+
+/** Only this N afterOpen listener and its later accepted sessions, not a count of active HTTP/2 requests. */
+export function listenerLoss(send: (event: ListenerEvent) => void) {
+  let issued: { server: Http2SecureServer; sequence: number } | undefined
+  let requested: number | undefined
+  const sessions = new Set<ServerHttp2Session>()
+  const accept = (session: ServerHttp2Session) => {
+    sessions.add(session)
+    session.once("close", () => sessions.delete(session))
+  }
+  return {
+    capture(server: Http2SecureServer, sequence: number) {
+      if (issued || !server.listening) throw new Error("Expected one live listener from the fixture's afterOpen")
+      issued = { server, sequence }
+      server.on("session", accept)
+      server.once("close", () => {
+        server.off("session", accept)
+        sessions.clear()
+        if (requested !== undefined)
+          send({ type: "listener-closed", sequence, at: Date.now(), openSessions: requested })
+      })
+    },
+    close(sequence: number) {
+      const owned = issued
+      if (!owned || owned.sequence !== sequence || requested !== undefined || !owned.server.listening) return false
+      // close() stops accepts, but an open HTTP/2 session can otherwise keep it from reaching the real close event.
+      const active = [...sessions].filter((session) => !session.destroyed)
+      requested = active.length
+      send({ type: "listener-close-requested", sequence, at: Date.now(), openSessions: requested })
+      try {
+        owned.server.close()
+        for (const session of active) if (!session.destroyed) session.destroy()
+      } catch {
+        send({ type: "listener-close-failed", sequence, at: Date.now(), openSessions: requested })
+      }
+      return true
+    },
+  }
+}
 
 /** Effects run at the owned composition's named cuts, never on product configuration or a timer. */
 export function fixtureCuts(plan: readonly CutInstruction[], send: (event: CutEvent) => void) {
@@ -41,7 +93,11 @@ export function fixtureCuts(plan: readonly CutInstruction[], send: (event: CutEv
   let sequence = 0
   return {
     // A synchronous port may report a cut but must never pretend to wait or inject an Effect cause.
-    observe: (name: string) => send({ type: "cut", name, sequence: ++sequence, action: "observe" }),
+    observe(name: string) {
+      const event = { type: "cut", name, sequence: ++sequence, action: "observe" } as const
+      send(event)
+      return event.sequence
+    },
     cut: (name: string) =>
       Effect.suspend(() => {
         const rule = rules.get(name)
