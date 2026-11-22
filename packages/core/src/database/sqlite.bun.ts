@@ -28,7 +28,8 @@ const make = (options: Config) =>
       Effect.withFiber<Array<Record<string, unknown>>, SqlError>((fiber) => {
         const clock = fiber.getRef(Clock.Clock)
         const started = clock.monotonicTimeNanosUnsafe()
-        const statement = native.query<Record<string, unknown>, SQLQueryBindings[]>(query)
+        const statement = Sqlite.prepare(() => native.query<Record<string, unknown>, SQLQueryBindings[]>(query))
+        if (statement instanceof SqlError) return Effect.fail(statement)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
         statement.safeIntegers(Context.get(fiber.context, SqlClient.SafeIntegers))
         const outcome = Sqlite.step(() => statement.all(...(params as SQLQueryBindings[])) ?? [])
@@ -39,7 +40,8 @@ const make = (options: Config) =>
       Effect.withFiber<Array<unknown[]>, SqlError>((fiber) => {
         const clock = fiber.getRef(Clock.Clock)
         const started = clock.monotonicTimeNanosUnsafe()
-        const statement = native.query<unknown, SQLQueryBindings[]>(query)
+        const statement = Sqlite.prepare(() => native.query<unknown, SQLQueryBindings[]>(query))
+        if (statement instanceof SqlError) return Effect.fail(statement)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
         statement.safeIntegers(Context.get(fiber.context, SqlClient.SafeIntegers))
         const outcome = Sqlite.step(() => statement.values(...(params as SQLQueryBindings[])) ?? [])

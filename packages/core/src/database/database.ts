@@ -38,11 +38,15 @@ const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>) =>
       const db = yield* makeDatabase
 
       if (supportsTuningPragmas) {
-        yield* db.run("PRAGMA journal_mode = WAL")
+        const journal = yield* db.get<{ journal_mode?: unknown }>("PRAGMA journal_mode = WAL")
         yield* db.run("PRAGMA synchronous = NORMAL")
-        // ACF: CP-ocp-120 — SQLite's own busy wait holds the JavaScript thread, so it stays short;
-        // the database session waits out the rest of a lock asynchronously (LockWait).
-        yield* db.run(`PRAGMA busy_timeout = ${LockWait.ATTEMPT_MS}`)
+        // ACF: CP-ocp-120 - SQLite's own busy wait holds the JavaScript thread, so in WAL mode it
+        // stays short and the database session waits out the rest of a lock asynchronously
+        // (LockWait). SQLite can stay in another journal mode, where a reader can hold up a COMMIT,
+        // which is not retried; such a database keeps the 5 s wait and no retry.
+        const wal = journal?.journal_mode === "wal"
+        yield* db.run(`PRAGMA busy_timeout = ${wal ? LockWait.ATTEMPT_MS : 5000}`)
+        if (wal) LockWait.enable(db.$client)
         yield* db.run("PRAGMA cache_size = -64000")
         yield* db.run("PRAGMA wal_checkpoint(PASSIVE)")
       }

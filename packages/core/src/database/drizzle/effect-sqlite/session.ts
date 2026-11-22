@@ -181,23 +181,26 @@ export class EffectSQLiteSession<TRelations extends AnyRelations> extends SQLite
           )
 
         if (connectionOption._tag === "Some") {
-          const [connection, parent] = connectionOption.value
-          return this.executeTransactionStatement(connection, `savepoint effect_sql_${parent + 1}`).pipe(
-            Effect.flatMap(() => run(connection, parent + 1)),
+          const connection = connectionOption.value[0]
+          const id = connectionOption.value[1] + 1
+          return this.executeTransactionStatement(connection, `savepoint effect_sql_${id}`).pipe(
+            Effect.flatMap(() => run(connection, id)),
           )
         }
 
-        // ACF: CP-ocp-120 — reserving the connection and BEGIN are one attempt. While another
+        // ACF: CP-ocp-120 - reserving the connection and BEGIN are one attempt. While another
         // connection holds the database lock, a failed attempt closes its own scope, returning the
         // connection so Core's other statements proceed, and the attempt runs again after an
-        // asynchronous pause. Only the pauses can be interrupted: an interruption between BEGIN and
-        // the transaction's own finalizer would leave a transaction open on the shared connection.
+        // asynchronous pause. Only the pauses and the wait for Core's own connection can be
+        // interrupted (the reserve registers its release before it returns): an interruption between
+        // BEGIN and the transaction's own finalizer would leave a transaction open on the shared
+        // connection.
         const begin = `begin ${config?.behavior ?? "deferred"}`
         return Scope.make().pipe(
           Effect.flatMap((outer) => {
             const attempt = Scope.fork(outer).pipe(
               Effect.flatMap((scope) =>
-                Scope.provide(this.client.reserve, scope).pipe(
+                restore(Scope.provide(this.client.reserve, scope)).pipe(
                   Effect.tap((connection) => this.executeTransactionStatement(connection, begin)),
                   Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
                 ),

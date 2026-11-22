@@ -4,7 +4,7 @@ import { basename } from "path"
 import { Clock, Context, Effect, Fiber, Scope, Semaphore, Stream } from "effect"
 import { identity } from "effect/Function"
 import { SqlClient, Statement } from "effect/sql"
-import type { Connection } from "effect/sql/SqlConnection"
+import type { Borrower, Connection } from "effect/sql/SqlConnection"
 import { classifySqliteError, SqlError } from "effect/sql/SqlError"
 
 export class Native extends Context.Service<Native, unknown>()("@opencode/core/database/SqliteNative") {}
@@ -21,6 +21,36 @@ const SLOW_STATEMENT_NANOS = BigInt(SLOW_STATEMENT_MS) * 1_000_000n
 
 /** Characters of the statement a slow-statement warning keeps, after collapsing whitespace. */
 export const SLOW_STATEMENT_SQL_LENGTH = 200
+
+const SQLITE_BUSY = 5
+const SQLITE_BUSY_SNAPSHOT = 517
+
+/**
+ * Whether a native SQLite error is BUSY, with any extended code except BUSY_SNAPSHOT: another
+ * connection holds a lock that waiting can clear. A stale read snapshot never clears by waiting.
+ * bun:sqlite gives the extended code as `errno`, node:sqlite as `errcode`.
+ */
+export function busy(cause: unknown): boolean {
+  if (typeof cause !== "object" || cause === null) return false
+  const code = "errno" in cause ? cause.errno : "errcode" in cause ? cause.errcode : undefined
+  return typeof code === "number" && (code & 0xff) === SQLITE_BUSY && code !== SQLITE_BUSY_SNAPSHOT
+}
+
+/**
+ * Prepares a statement. Preparing can meet another connection's lock while it reads the schema;
+ * only that refusal becomes a SqlError, so the caller can wait and try again. Any other prepare
+ * failure still throws, as before.
+ */
+export function prepare<A>(make: () => A): A | SqlError {
+  try {
+    return make()
+  } catch (cause) {
+    if (!busy(cause)) throw cause
+    return new SqlError({
+      reason: classifySqliteError(cause, { message: "Failed to prepare statement", operation: "prepare" }),
+    })
+  }
+}
 
 /** Steps a prepared statement, turning only the step's own failure into a SqlError. */
 export function step<A>(execute: () => A): A | SqlError {
@@ -47,7 +77,8 @@ export function step<A>(execute: () => A): A | SqlError {
  * enqueued once the statement returns and reaches the log file on the logger's next flush, so
  * a statement still running, or a warning still buffered, when the process is killed is never
  * reported. Only completed statements through these drivers are measured: a prepare that
- * throws escapes untimed, as before, and the native open-time WAL pragma is not covered.
+ * throws for anything but a lock escapes untimed, as before, and the native open-time WAL
+ * pragma is not covered.
  */
 export function settle<A extends ReadonlyArray<unknown>>(
   filename: string,
@@ -126,6 +157,11 @@ export const makeClient = <
   Effect.gen(function* () {
     const semaphore = yield* Semaphore.make(1)
     const acquirer = semaphore.withPermits(1)(Effect.succeed(connection))
+    // ACF: CP-ocp-120 - a statement holds the connection until it has run. The acquirer returns the
+    // permit as soon as it hands out the connection, so another fiber could BEGIN on this shared
+    // connection first, and an autocommit write would land inside that transaction and share its
+    // fate. Effect's own SQLite acquirers (makeSqliteAcquirers) lend the connection the same way.
+    const borrower: Borrower = (use) => semaphore.withPermit(use(connection))
     const transactionAcquirer = Effect.uninterruptibleMask((restore) => {
       const fiber = Fiber.getCurrent()!
       const scope = Context.getUnsafe(fiber.context, Scope.Scope)
@@ -141,6 +177,7 @@ export const makeClient = <
     return Object.assign(
       yield* SqlClient.make({
         acquirer,
+        borrower,
         compiler: Statement.makeCompilerSqlite(options.transformQueryNames),
         transactionAcquirer,
         driver: "sqlite",
