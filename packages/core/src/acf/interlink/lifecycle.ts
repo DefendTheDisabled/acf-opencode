@@ -24,6 +24,9 @@ import type { InterlinkRows } from "./rows.js"
 import type { InterlinkReads } from "./reads.js"
 import type { InterlinkSend } from "./send.js"
 import type { InterlinkGates } from "./gates.js"
+import { InterlinkPeerInputs } from "./peer/inputs.js"
+import { InterlinkPeerScope } from "./peer/scope.js"
+import { InterlinkPeerTables } from "./peer/tables.js"
 
 // Lifecycle: the reply tool withdrawn, the presence reconcile, deletion, Stop capture and boot. One of the
 // AcfInterlink service's parts (CP-ocp-103); service.ts composes them.
@@ -34,6 +37,8 @@ export const make = (
   readPart: InterlinkReads.Part,
   sendPart: InterlinkSend.Part,
   gatePart: InterlinkGates.Part,
+  /** ACF: CP-ocp-113 (slice 6). K's repair after storage, up to `classified` (`il/peer/boot.ts`); absent, it stops at `stored`. */
+  classify?: Effect.Effect<void>,
 ) =>
   Effect.gen(function* () {
     const settings = base.settings
@@ -62,7 +67,7 @@ export const make = (
     const ruledModel = readPart.ruledModel
     const finishCancel = sendPart.finishCancel
     const unfinishedCancel = sendPart.unfinishedCancel
-    const withdrawIn = sendPart.withdrawIn
+    const cancelEntry = sendPart.cancelEntry
     const finishFirst = sendPart.finishFirst
     const limits = gatePart.limits
     // ---- §2.7 reply tool withdrawn -----------------------------------------------------------------------------
@@ -117,39 +122,36 @@ export const make = (
       // In the holder's gate, so no admission of these inputs falls between the decision and the withdrawal.
       const decided = yield* SessionInbox.serialized(
         sessionID,
-        db
-          .transaction(
-            () =>
-              Effect.gen(function* () {
-                const closed = yield* closeTasks(
-                  { state: "closed", reason: "no return tool", time_closed: at },
-                  and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
-                )
-                if (closed.length === 0) return []
-                // Withdraw only what Interlink alone would still admit: an ordinary input still `pending`, whose
-                // admission re-reads this row in this gate. A new session's first task is admitted by native
-                // `Session.prompt`, which never reads it, so while its input is `pending` no closer writes its input
-                // fact; the first-task step settles it from native presence, honouring this close: delivered, with no
-                // wake, as after a Stop (§2.4a, §2.7; OE-01).
-                yield* withdraw(
-                  closed.filter((item) => !item.created).map((item) => item.id),
-                  ["pending"],
-                )
-                return yield* Effect.forEach(closed, (item) =>
-                  item.caller === null
-                    ? Effect.succeed(undefined)
-                    : tellOnce({
-                        kind: "unanswerable",
-                        recipient: item.caller,
-                        task: item.id,
-                        text: InterlinkText.notice.noReturnTool(item.id, session?.agent, model),
-                        passive: false,
-                      }),
-                )
-              }),
-            { behavior: "immediate" },
-          )
-          .pipe(Effect.orDie),
+        // ACF: CP-ocp-113 (C22): `atomically`, the same transaction, so a peer close signals K after its commit.
+        atomically(
+          Effect.gen(function* () {
+            const closed = yield* closeTasks(
+              { state: "closed", reason: "no return tool", time_closed: at },
+              and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
+            )
+            if (closed.length === 0) return []
+            // Withdraw only what Interlink alone would still admit: an ordinary input still `pending`, whose
+            // admission re-reads this row in this gate. A new session's first task is admitted by native
+            // `Session.prompt`, which never reads it, so while its input is `pending` no closer writes its input
+            // fact; the first-task step settles it from native presence, honouring this close: delivered, with no
+            // wake, as after a Stop (§2.4a, §2.7; OE-01).
+            yield* withdraw(
+              closed.filter((item) => !item.created).map((item) => item.id),
+              ["pending"],
+            )
+            return yield* Effect.forEach(closed, (item) =>
+              item.caller === null
+                ? Effect.succeed(undefined)
+                : tellOnce({
+                    kind: "unanswerable",
+                    recipient: item.caller,
+                    task: item.id,
+                    text: InterlinkText.notice.noReturnTool(item.id, session?.agent, model),
+                    passive: false,
+                  }),
+            )
+          }),
+        ),
       )
       yield* admitAll(decided)
     })
@@ -198,6 +200,19 @@ export const make = (
             .pipe(Effect.orDie)
           for (const current of admitted) {
             if ((yield* presence(sessionID, current.id)).type !== "absent") continue
+            // ACF: CP-ocp-113 (C23, K 2.8.5): the undo site, for a peer input absent after a revert: wait, withdraw
+            // ('relationship ended'), or let native re-admit it.
+            if (InterlinkPeerScope.peerInput(current)) {
+              const verdict = yield* InterlinkPeerInputs.admission(db, base.peer, settings.peer.sampleAgeMs, {
+                id: current.id,
+                kind: current.kind === "task" ? "task" : "message",
+              })
+              if (verdict === "wait") continue
+              if (verdict === "withdraw") {
+                yield* InterlinkPeerInputs.withdrawEnded(db, current.id)
+                continue
+              }
+            }
             const payload = current.payload
             if (payload === null) {
               yield* undeliverable(current.id, "no stored input")
@@ -262,26 +277,23 @@ export const make = (
           for (const current of reads) {
             if ((yield* presence(sessionID, current.id)).type !== "absent") continue
             const at = yield* now
-            const told = yield* db
-              .transaction(
-                () =>
-                  Effect.gen(function* () {
-                    const closed = yield* closeTasks(
-                      { state: "closed", reason: "undo", time_closed: at },
-                      eq(Table.id, current.id),
-                    )
-                    if (closed.length === 0 || current.sender_session === null) return undefined
-                    return yield* tellOnce({
-                      kind: "closed",
-                      recipient: current.sender_session,
-                      task: current.id,
-                      text: InterlinkText.notice.undone(current.id),
-                      passive: false,
-                    })
-                  }),
-                { behavior: "immediate" },
-              )
-              .pipe(Effect.orDie)
+            // ACF: CP-ocp-113 (C22): `atomically`, the same transaction, so a peer close signals K after its commit.
+            const told = yield* atomically(
+              Effect.gen(function* () {
+                const closed = yield* closeTasks(
+                  { state: "closed", reason: "undo", time_closed: at },
+                  eq(Table.id, current.id),
+                )
+                if (closed.length === 0 || current.sender_session === null) return undefined
+                return yield* tellOnce({
+                  kind: "closed",
+                  recipient: current.sender_session,
+                  task: current.id,
+                  text: InterlinkText.notice.undone(current.id),
+                  passive: false,
+                })
+              }),
+            )
             if (told !== undefined) decided.push(told)
           }
           return { readmitted, decided }
@@ -303,50 +315,53 @@ export const make = (
       const at = yield* now
       // A recipient deleted: its open tasks close `closed (deleted)`, unread inputs become undeliverable with the
       // payload cleared, and the callers are told.
+      // ACF: CP-ocp-113 (C22): `atomically`, the same transaction, so a peer close signals K after its commit.
       const decided = !recipient
         ? []
-        : yield* db
-            .transaction(
-              () =>
-                Effect.gen(function* () {
-                  // The deleted session's rows are gone, so its window is empty and its tasks' models unknown.
-                  const closed = yield* closeTasks(
-                    { state: "closed", reason: "deleted", time_closed: at },
-                    and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
-                  )
-                  yield* db
-                    .update(Table)
-                    .set({ admitted: "undeliverable", admitted_reason: "deleted", payload: null })
-                    .where(and(eq(Table.recipient_session, sessionID), inArray(Table.admitted, live)))
-                    .run()
-                    .pipe(Effect.orDie)
-                  // A cancel's owed recipient side ends with its recipient; what a caller is owed stays (§2.4a).
-                  yield* db
-                    .update(Table)
-                    .set({ owed: null })
-                    .where(
-                      and(
-                        eq(Table.recipient_session, sessionID),
-                        sql`json_extract(${Table.owed}, '$.type') = 'cancel'`,
-                      ),
-                    )
-                    .run()
-                    .pipe(Effect.orDie)
-                  return yield* Effect.forEach(closed, (item) =>
-                    item.caller === null || item.caller === sessionID
-                      ? Effect.succeed(undefined)
-                      : tellOnce({
-                          kind: "closed",
-                          recipient: item.caller,
-                          task: item.id,
-                          text: InterlinkText.notice.recipientDeleted(item.id),
-                          passive: false,
-                        }),
-                  )
-                }),
-              { behavior: "immediate" },
-            )
-            .pipe(Effect.orDie)
+        : yield* atomically(
+            Effect.gen(function* () {
+              // The deleted session's rows are gone, so its window is empty and its tasks' models unknown.
+              const closed = yield* closeTasks(
+                { state: "closed", reason: "deleted", time_closed: at },
+                and(eq(Table.recipient_session, sessionID), eq(Table.kind, "task")),
+              )
+              // ACF: CP-ocp-113 (K 2.8.3): from `stored`, a peer message's report is marked owed, as `undeliverable`
+              // marks it; a task's by `closeTasks` above.
+              const marked = InterlinkPeerScope.stored(base.peer.readiness)
+              yield* db
+                .update(Table)
+                .set({
+                  admitted: "undeliverable",
+                  admitted_reason: "deleted",
+                  payload: null,
+                  ...(marked ? { owed: rowPart.messageReportMarker } : {}),
+                })
+                .where(and(eq(Table.recipient_session, sessionID), inArray(Table.admitted, live)))
+                .run()
+                .pipe(Effect.orDie)
+              if (marked) yield* InterlinkPeerScope.mark
+              // A cancel's owed recipient side ends with its recipient; what a caller is owed stays (§2.4a).
+              yield* db
+                .update(Table)
+                .set({ owed: null })
+                .where(
+                  and(eq(Table.recipient_session, sessionID), sql`json_extract(${Table.owed}, '$.type') = 'cancel'`),
+                )
+                .run()
+                .pipe(Effect.orDie)
+              return yield* Effect.forEach(closed, (item) =>
+                item.caller === null || item.caller === sessionID
+                  ? Effect.succeed(undefined)
+                  : tellOnce({
+                      kind: "closed",
+                      recipient: item.caller,
+                      task: item.id,
+                      text: InterlinkText.notice.recipientDeleted(item.id),
+                      passive: false,
+                    }),
+              )
+            }),
+          )
       // A caller deleted: its open tasks are cancelled as by a cancel; a recipient that already read one is told.
       const sent = yield* db
         .select({ id: Table.id })
@@ -354,12 +369,16 @@ export const make = (
         .where(and(eq(Table.sender_session, sessionID), eq(Table.kind, "task"), eq(Table.state, OPEN)))
         .all()
         .pipe(Effect.orDie)
-      const withdrawn = yield* Effect.forEach(sent, (item) =>
-        Effect.uninterruptible(
-          withdrawIn(item.id, { reason: "caller deleted" }, InterlinkText.notice.callerDeleted(item.id)),
-        ).pipe(Effect.map((result) => result.decided)),
+      yield* admitAll(decided)
+      // ACF: CP-ocp-113 (C10, narrowed): each through the shared cancel entry, which admits what it decided, then
+      // finishes a first task whose cancel was already owed (a cancel that closed it before this select) when no
+      // finisher runs. A close this deletion wins itself is unchanged.
+      yield* Effect.forEach(
+        sent,
+        (item) =>
+          cancelEntry(item.id, { reason: "caller deleted" }, InterlinkText.notice.callerDeleted(item.id), false),
+        { discard: true },
       )
-      yield* admitAll([...decided, ...withdrawn])
     })
 
     // ---- §2.8 withdrawal by the user ---------------------------------------------------------------------------
@@ -392,7 +411,18 @@ export const make = (
                   text: InterlinkText.notice.withdrawn(id),
                   passive: false,
                 })
-          yield* discharge(id, "withdrawal")
+          // ACF: CP-ocp-113 (K 2.8.3 item 5, C22): from `stored`, a peer row's withdrawal debt becomes its report duty
+          // in this transaction, which signals K after its commit. Below `stored` it is discharged as before; the
+          // duty is derived from the row's facts (`reportDue`), so the backstop still finds it.
+          if (InterlinkPeerScope.peerInput(current) && InterlinkPeerScope.stored(base.peer.readiness)) {
+            yield* db
+              .update(Table)
+              .set({ owed: { type: "report" } })
+              .where(and(eq(Table.id, id), sql`json_extract(${Table.owed}, '$.type') = 'withdrawal'`))
+              .run()
+              .pipe(Effect.orDie)
+            yield* InterlinkPeerScope.mark
+          } else yield* discharge(id, "withdrawal")
           return told
         }),
       )
@@ -481,6 +511,20 @@ export const make = (
         decided.push({ recipient: sender, id })
       }
       yield* admitAll(decided)
+      // ACF: CP-ocp-113 (K 3.7): remote senders, after native's loop, in K's own transactions under K's own catch.
+      const remote = items.filter((item) => item.sender === null)
+      if (remote.length > 0)
+        yield* sendPart.outbox
+          .failureNotices(sessionID, { seq: failure.seq, error }, remote)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause)
+                : Effect.logWarning("Interlink failure notices to remote senders were not written").pipe(
+                    Effect.annotateLogs({ sessionID, cause: Cause.pretty(cause) }),
+                  ),
+            ),
+          )
     })
 
     const captureStop: Interface["captureStop"] = Effect.fn("AcfInterlink.captureStop")(function* (sessionID) {
@@ -498,38 +542,35 @@ export const make = (
       if (held.length === 0) return undefined
       const commit = Effect.gen(function* () {
         const at = yield* now
-        return yield* db
-          .transaction(
-            () =>
-              Effect.gen(function* () {
-                const decided: Notified[] = []
-                const closed = yield* closeTasks({ state: "stopped", time_closed: at }, inArray(Table.id, held))
-                for (const item of closed) {
-                  if (item.caller === null) continue
-                  const id = yield* notice({
-                    kind: "stopped",
-                    recipient: item.caller,
-                    task: item.id,
-                    text: InterlinkText.notice.stopped(item.id, at),
-                    passive: false,
-                  })
-                  decided.push({ recipient: item.caller, id })
-                }
-                if (closed.length > 0) {
-                  const id = yield* notice({
-                    kind: "stopped-tasks",
-                    recipient: sessionID,
-                    task: closed[0].id,
-                    text: InterlinkText.notice.stoppedTasks(closed.map((item) => item.id)),
-                    passive: true,
-                  })
-                  decided.push({ recipient: sessionID, id })
-                }
-                return decided
-              }),
-            { behavior: "immediate" },
-          )
-          .pipe(Effect.orDie)
+        // ACF: CP-ocp-113 (C22): `atomically`, the same transaction, so a peer close signals K after its commit.
+        return yield* atomically(
+          Effect.gen(function* () {
+            const decided: Notified[] = []
+            const closed = yield* closeTasks({ state: "stopped", time_closed: at }, inArray(Table.id, held))
+            for (const item of closed) {
+              if (item.caller === null) continue
+              const id = yield* notice({
+                kind: "stopped",
+                recipient: item.caller,
+                task: item.id,
+                text: InterlinkText.notice.stopped(item.id, at),
+                passive: false,
+              })
+              decided.push({ recipient: item.caller, id })
+            }
+            if (closed.length > 0) {
+              const id = yield* notice({
+                kind: "stopped-tasks",
+                recipient: sessionID,
+                task: closed[0].id,
+                text: InterlinkText.notice.stoppedTasks(closed.map((item) => item.id)),
+                passive: true,
+              })
+              decided.push({ recipient: sessionID, id })
+            }
+            return decided
+          }),
+        )
       })
       return { held, commit, notify: (decided) => admitAll(decided) } satisfies StopClosure
     })
@@ -606,6 +647,92 @@ export const make = (
       wakes: Set<SessionID>
     } = { at: 0, wakes: new Set() }
 
+    // ACF: CP-ocp-113 (K 2.8.1 step 2; slice 1). K's branch, forked by `detect` below, in this service's scope, beside
+    // the stage and never joining native work. This slice's branch runs storage and stops at `stored`: native
+    // `ensure` when the table is absent, the base step, then the peer tables. A failed step leaves K where it was,
+    // flagged with its cause, while native runs.
+    // Slice 6: after storage the branch runs K's private repair to `classified` (`classify`, from `il/peer/boot.ts`).
+    // Each phase is skipped once done, so peer resume's one rerun starts at the step that failed.
+    const peer = base.peer
+    const branch = Effect.gen(function* () {
+      if (peer.readiness === "storing") {
+        yield* base.ensure
+        yield* InterlinkPeerTables.baseStep(db)
+        yield* InterlinkPeerTables.peerTables(db)
+        yield* InterlinkPeerScope.advance(peer, "stored")
+        yield* InterlinkPeerScope.cut(peer, "k.branch.after-storage")
+      }
+      if (classify !== undefined) yield* classify
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.failCause(cause)
+          : Effect.gen(function* () {
+              const step = peer.readiness === "storing" ? "storage" : "classification"
+              peer.failed = { step, cause: Cause.pretty(cause), since: yield* now }
+              yield* Effect.logError(`Interlink peer ${step} failed; native work continues`).pipe(
+                Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+              )
+            }),
+      ),
+    )
+    /**
+     * Peer resume's first step (K 2.8.2): wait for the branch, then rerun it once from the step that failed. A
+     * second failure leaves K where it stopped, its cause kept for the own view, until a restart.
+     */
+    const peerReady = Effect.gen(function* () {
+      if (peer.branch !== undefined) yield* Fiber.join(peer.branch)
+      if (peer.readiness === "off" || InterlinkPeerScope.classified(peer.readiness) || peer.failed === undefined) return
+      peer.failed = undefined
+      yield* branch
+    })
+    /** K's footprint: any of its peer tables. One catalog read. */
+    const footprint = db
+      .all<{
+        name: string
+      }>(
+        sql.raw(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('_acf_interlink_out', '_acf_interlink_in', '_acf_interlink_scope')",
+        ),
+      )
+      .pipe(
+        Effect.orDie,
+        Effect.map((tables) => tables.length > 0),
+      )
+    /**
+     * K's detection (K 2.8.1 step 2), contained, before native's `!state.ready` return, so it runs whether or not the
+     * native table exists. It forks K's branch on N's `active` or `retired` fact, which proves this home is or was
+     * enrolled, or on K's footprint, found by one catalog read when native's table exists (a failed read is logged and
+     * K stays `off`). An `unavailable` fact alone migrates nothing: K stays `off` and keeps N's cause in memory.
+     * `storing` is set synchronously before the fork, so every transaction that starts after it owns a signal cell.
+     */
+    const detect = Effect.gen(function* () {
+      if (peer.readiness !== "off") return
+      const fact = peer.fact
+      if (fact.type === "unavailable") peer.unavailable = fact.failure
+      const proved = fact.type === "active" || fact.type === "retired"
+      const found =
+        !proved && state.ready
+          ? yield* footprint.pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.failCause(cause)
+                  : Effect.gen(function* () {
+                      // K's tables may exist, unread: a tool call meeting its work says so (the C1 amendment).
+                      peer.failed = { step: "detection", cause: Cause.pretty(cause), since: yield* now }
+                      yield* Effect.logError("Interlink peer detection failed; links stay off this boot").pipe(
+                        Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                      )
+                      return false
+                    }),
+              ),
+            )
+          : false
+      if (!proved && !found) return
+      yield* InterlinkPeerScope.advance(peer, "storing")
+      peer.branch = yield* branch.pipe(Effect.forkIn(scope, { startImmediately: true }))
+    })
+
     /**
      * §2.14: the stage runs in its own fiber, in this service's scope, and boot waits for it at most `bootStageMs`
      * (MF-02). The bound is on the whole stage, including waits on a held gate or a first preparation inside it: at the
@@ -617,6 +744,7 @@ export const make = (
       started.at = yield* now
       started.wakes = wakes
       started.stage = undefined
+      yield* detect
       if (!state.ready) return { complete: true, wakes }
       const fiber = yield* stage(wakes, started.at).pipe(
         Effect.catchCause((cause) =>
@@ -692,6 +820,7 @@ export const make = (
       boot,
       loadedHolders,
       afterRecovery,
+      peerReady,
     }
   })
 

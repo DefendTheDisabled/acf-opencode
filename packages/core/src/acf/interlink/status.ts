@@ -55,7 +55,8 @@ const reach = Effect.fnUntraced(function* (service: AcfInterlink.Interface, call
 })
 
 export interface Input {
-  readonly mode?: "session" | "active" | "task" | "report"
+  // ACF: CP-ocp-113 (CP 2.11): `peers`, on a home whose enrolment fact is present (C-1).
+  readonly mode?: "session" | "active" | "task" | "report" | "peers"
   readonly sessionIDs?: readonly string[]
   readonly project?: string
   readonly task?: string
@@ -123,15 +124,27 @@ const finished = Effect.fnUntraced(function* (
     : [`Recently finished (the ${FINISHED_LIMIT} most recent at most):`, ...merged.map((item) => item.text)]
 })
 
+/** ACF: CP-ocp-113 (CP 2.16): the other party of each held task from another service, shown and never linked. */
+const remoteParties = Effect.fnUntraced(function* (service: AcfInterlink.Interface, list: AcfInterlink.Counted) {
+  const parties = new Map<string, string>()
+  for (const task of list.items) {
+    if (task.caller !== undefined) continue
+    const from = yield* service.remoteHeldFrom(task.id)
+    if (from !== undefined) parties.set(task.id, from)
+  }
+  return parties
+})
+
 const own = Effect.fnUntraced(function* (service: AcfInterlink.Interface, sessionID: SessionSchema.ID, now: number) {
   const view = yield* service.view(sessionID, { limit: OPEN_LIMIT })
+  const parties = yield* remoteParties(service, view.held)
   return [
     ...tasks(
       "Open tasks you hold",
       view.held,
       now,
       (task) =>
-        `- ${task.id} from ${task.callerIdentity ? InterlinkIdentity.label(task.callerIdentity) : (task.caller ?? "unknown")} · opened ${ago(now, task.created)} · input ${task.admitted}${task.followups > 0 ? ` · ${task.followups} follow-up(s)` : ""}${task.description ? ` · ${task.description}` : ""}`,
+        `- ${task.id} from ${task.callerIdentity ? InterlinkIdentity.label(task.callerIdentity) : (parties.get(task.id) ?? task.caller ?? "unknown")} · opened ${ago(now, task.created)} · input ${task.admitted}${task.followups > 0 ? ` · ${task.followups} follow-up(s)` : ""}${task.description ? ` · ${task.description}` : ""}`,
     ),
     ...tasks(
       "Open tasks you sent",
@@ -140,6 +153,8 @@ const own = Effect.fnUntraced(function* (service: AcfInterlink.Interface, sessio
       (task) =>
         `- ${task.id} to ${task.recipient} · opened ${ago(now, task.created)} · input ${task.admitted}${task.description ? ` · ${task.description}` : ""}`,
     ),
+    // ACF: CP-ocp-113 (K 8.1): tasks sent to other services, the links line and revision 8.4's summary.
+    ...(yield* service.remoteOwn(sessionID)),
     ...work(yield* service.work(sessionID), now),
     ...(yield* finished(service, sessionID, now)),
   ]
@@ -264,6 +279,23 @@ const task = Effect.fnUntraced(function* (service: AcfInterlink.Interface, calle
   const found = yield* service.row(id as AcfInterlink.ID)
   const row = found?.kind === "return" && found.task !== null ? yield* service.row(found.task) : found
   if (row === undefined || row.kind !== "task") {
+    // ACF: CP-ocp-113 (C15): a task sent to another service, by its ID or its return's, before native's fallback.
+    const remote = yield* service.remoteTask(
+      caller.sessionID,
+      found?.kind === "return" && found.task !== null ? found.task : id,
+      false,
+    )
+    if (remote !== undefined)
+      return [
+        ...remote.lines,
+        ...(remote.returnID === undefined
+          ? []
+          : [
+              "",
+              `Return ${remote.returnID}:`,
+              (yield* service.text(remote.returnID)) ?? "original text removed (undo or deletion)",
+            ]),
+      ]
     // A native subagent call of the caller's own session, by its call ID or notification ID (§2.7).
     const call = yield* service.native(caller.sessionID, id)
     if (call === undefined) return [`No Interlink task or subagent call ${id} in this session.`]
@@ -382,6 +414,9 @@ export const render = Effect.fnUntraced(function* (service: AcfInterlink.Interfa
             ? input.task === undefined
               ? ['"task" needs a task ID.']
               : yield* task(service, caller, input.task, now)
-            : yield* report(service)
+            : input.mode === "peers"
+              ? // ACF: CP-ocp-113 (CP 2.11): the home's inventory.
+                yield* service.remotePeers
+              : [...(yield* report(service)), ...(yield* service.remoteReport)]
   return lines.join("\n").trimEnd()
 })

@@ -25,6 +25,17 @@ import {
   type Notified,
 } from "./contract.js"
 import type { InterlinkBase } from "./base.js"
+import { InterlinkPeerInputs } from "./peer/inputs.js"
+import { InterlinkPeerScope } from "./peer/scope.js"
+
+// ACF: CP-ocp-113 (K 2.8.3). The marker's `SET` terms: a peer row (with `peer_service`) owing nothing yet is marked as
+// owing its close report; native debt (`cancel`, `withdrawal`) is never overwritten. Used only from `stored`, when
+// the peer columns exist.
+const REPORT = JSON.stringify({ type: "report" } satisfies InterlinkSql.Owed)
+const reportMarker = sql.raw(`CASE WHEN peer_service IS NOT NULL AND owed IS NULL THEN '${REPORT}' ELSE owed END`)
+const messageReportMarker = sql.raw(
+  `CASE WHEN peer_service IS NOT NULL AND kind = 'message' AND owed IS NULL THEN '${REPORT}' ELSE owed END`,
+)
 
 // Rows and admission: row reads, native presence and monotone settling, admission into a recipient's inbox
 // gate, notices, and the §2.12 measurement every close records. One of the AcfInterlink service's parts
@@ -104,12 +115,20 @@ export const make = (base: InterlinkBase.Part) =>
       const at = yield* now
       yield* atomically(
         Effect.gen(function* () {
+          // ACF: CP-ocp-113 (K 2.8.3): from `stored`, a peer message's report is marked owed; a task's by `closeTasks`.
+          const marked = InterlinkPeerScope.stored(base.peer.readiness)
           yield* db
             .update(Table)
-            .set({ admitted: "undeliverable", admitted_reason: reason, payload: null })
+            .set({
+              admitted: "undeliverable",
+              admitted_reason: reason,
+              payload: null,
+              ...(marked ? { owed: messageReportMarker } : {}),
+            })
             .where(and(eq(Table.id, id), inArray(Table.admitted, live)))
             .run()
             .pipe(Effect.orDie)
+          if (marked) yield* InterlinkPeerScope.mark
           yield* closeTasks(
             { state: "closed", reason: "undeliverable", time_closed: at },
             and(eq(Table.id, id), eq(Table.kind, "task")),
@@ -175,6 +194,32 @@ export const make = (base: InterlinkBase.Part) =>
             if (found.type !== "absent") yield* settle(id, found)
             return yield* row(id)
           }
+          // ACF: CP-ocp-113 (C23, K 2.8.5): a peer input's admission guard, here in the gate, in native's order. Below
+          // `classified` it waits. Its own entry already stored means the admission began, and native's path below
+          // finishes it (no second enqueue, native's wake rule); another entry under its ID is native's conflict; with
+          // none, the guard decides.
+          if (InterlinkPeerScope.peerInput(current)) {
+            if (!InterlinkPeerScope.classified(base.peer.readiness)) return current
+            const own = yield* InterlinkPeerInputs.ownInput(db, inbox, presence, recipient, current, {
+              type: "synthetic",
+              delivery: marker === undefined ? payload.delivery : "steer",
+            })
+            if (own.type === "conflict") {
+              yield* undeliverable(id, "conflicting input")
+              return yield* row(id)
+            }
+            if (own.type === "none") {
+              const verdict = yield* InterlinkPeerInputs.admission(db, base.peer, base.settings.peer.sampleAgeMs, {
+                id,
+                kind: current.kind === "task" ? "task" : "message",
+              })
+              if (verdict === "wait") return current
+              if (verdict === "withdraw") {
+                yield* InterlinkPeerInputs.withdrawEnded(db, id)
+                return yield* row(id)
+              }
+            }
+          }
           const admitted = yield* inbox
             .admit({
               id,
@@ -198,6 +243,8 @@ export const make = (base: InterlinkBase.Part) =>
             yield* undeliverable(id, "conflicting input")
             return yield* row(id)
           }
+          // ACF: CP-ocp-113 (C27): a test cut between the enqueue and Interlink's settle; nothing in production.
+          yield* InterlinkPeerScope.cut(base.peer, "il.admit.after-enqueue")
           const after = yield* presence(recipient, id)
           if (after.type !== "absent") yield* settle(id, after)
           // The wake rule (§2.5): taken in the admission's own section, never deferred. A passive notice never wakes.
@@ -273,6 +320,54 @@ export const make = (base: InterlinkBase.Part) =>
         metadata: metadata(origin(input.sender, relation, input.at)),
         delivery: input.delivery,
         wake: true,
+      }
+    }
+
+    /**
+     * ACF: CP-ocp-113 (K 6.1-6.2; CP-ocp-113 4 item 12): a remote input's payload. K writes the whole origin: channel
+     * `interlink-peer` with `attested` (its service, host and context from N's authenticated connection, its session
+     * and identity as the sender reported them, the label written once from this service's verified view), never
+     * `sender`. A peer item carries no metadata of its own, so nothing a member sends can name a sender, a relation or
+     * a passive-notice marker: K 3.2's strict strip holds by construction.
+     */
+    const peerPayload = (input: {
+      readonly kind: "task" | "return" | "message" | "notice"
+      readonly attested: AcfOrigin.Attested
+      readonly task?: ID
+      readonly prompt: string
+      readonly delivery: SessionInbox.Delivery
+      readonly at: number
+      /** The sender's own sending time, epoch milliseconds, when it parses. */
+      readonly sentAt?: number
+      /** The sending server's label, for the "sent … (its clock)" note. */
+      readonly server: string
+      /** At A (K 5.3): false for a passive return or notice, which is stored and never wakes. */
+      readonly wake?: boolean
+      /** At A (K 5.3): where the item falls in its task's history, said on the label's line. */
+      readonly history?: string
+    }): InterlinkSql.Payload => {
+      const relation = { kind: input.kind, ...(input.task === undefined ? {} : { task: input.task }) }
+      const label = InterlinkText.peer.label({
+        kind: input.kind,
+        from: input.attested.label,
+        task: input.task,
+        at: input.at,
+        sentAt: input.sentAt,
+        server: input.server,
+      })
+      return {
+        type: "synthetic",
+        text: `${label}${input.history === undefined ? "" : ` ${input.history}`}\n${input.prompt}`,
+        description: `Interlink: ${input.kind} ${input.attested.label}`,
+        metadata: metadata({
+          kind: "agent",
+          channel: AcfOrigin.channels.peer,
+          at: input.at,
+          relation,
+          attested: input.attested,
+        }),
+        delivery: input.delivery,
+        wake: input.wake ?? true,
       }
     }
 
@@ -405,7 +500,9 @@ export const make = (base: InterlinkBase.Part) =>
     /**
      * Closes the open tasks `where` selects and stores their measurements: the shape of every closure but a return.
      * `where` selects one recipient's tasks; `state = open` is added here, so a closure that lost a race writes nothing.
-     * Every caller runs it inside one transaction (`atomically`), so the measurement read ends at the close (MF-04).
+     * Every caller runs it inside one transaction, so the measurement read ends at the close (MF-04).
+     * ACF: CP-ocp-113 (C22): that transaction is `atomically`'s, the four lifecycle closes included, so a peer close
+     * signals K's latch after its commit.
      */
     const closeTasks = (
       set: {
@@ -416,17 +513,29 @@ export const make = (base: InterlinkBase.Part) =>
         readonly owed?: InterlinkSql.Owed
       },
       where: ReturnType<typeof and>,
-    ) =>
-      db
+    ) => {
+      // ACF: CP-ocp-113 (K 2.8.3, C14). From `stored`, a peer row's close is marked as owing its report, never over
+      // native debt; a cancel only when it is K's relationship end. Below `stored`, today's statement.
+      const stored = InterlinkPeerScope.stored(base.peer.readiness)
+      const marked =
+        stored &&
+        set.owed === undefined &&
+        (set.state !== "cancelled" || set.reason === InterlinkPeerScope.RELATIONSHIP_ENDED)
+      return db
         .update(Table)
-        .set(set)
+        .set(marked ? { ...set, owed: reportMarker } : set)
         .where(and(where, eq(Table.state, OPEN)))
         .returning(closing)
         .all()
         .pipe(
           Effect.orDie,
           Effect.tap((closed) => (closed.length === 0 ? Effect.void : record(closed[0].recipient, closed))),
+          // ACF: CP-ocp-113 (K 2.8.8): closing a peer row (no caller) marks the transaction's signal cell.
+          Effect.tap((closed) =>
+            stored && closed.some((item) => item.caller === null) ? InterlinkPeerScope.mark : Effect.void,
+          ),
         )
+    }
 
     /** Withdraws inputs not yet read (or only those in `from`), with their payload. */
     const withdraw = (ids: ID | readonly ID[], from: readonly InterlinkSql.Admitted[] = live) =>
@@ -548,6 +657,7 @@ export const make = (base: InterlinkBase.Part) =>
       origin,
       metadata,
       inputPayload,
+      peerPayload,
       insert,
       inserted,
       timeline,
@@ -558,6 +668,8 @@ export const make = (base: InterlinkBase.Part) =>
       measured,
       record,
       closeTasks,
+      // ACF: CP-ocp-113 (K 2.8.3): deletion's bulk update marks a peer message with the same term.
+      messageReportMarker,
       withdraw,
       discharge,
       cancelInbox,

@@ -13,7 +13,9 @@ import {
   interlinkSender,
   interlinkTask,
   interlinkOn,
+  peerHeading,
   type InterlinkInput,
+  type PeerInput,
 } from "../../util/interlink"
 import { Locale } from "../../util/locale"
 import { interlinkPeerLabel } from "../../util/interlink-sent"
@@ -44,6 +46,57 @@ export function InterlinkSessionLink(props: { sessionID: string; label: string; 
         {props.prefix}
         {props.label}
       </text>
+    </box>
+  )
+}
+
+/**
+ * ACF: CP-ocp-113 (CP 2.16). A peer input: the same one-line row, opened to its task, time and text, with its other
+ * party named as its service reported it and no link, since that session is on another service.
+ */
+export function PeerInterlinkRow(props: { input: PeerInput; text: string }) {
+  const ctx = use()
+  const theme = useTheme()
+  const renderer = useRenderer()
+  const [hover, setHover] = createSignal(false)
+  const [expanded, setExpanded] = createSignal(false)
+  const always = () => ctx.config.session?.notices === "show"
+  const open = () => always() || expanded()
+  const width = () => Math.max(0, ctx.width - 3 - INLINE_TOOL_ICON_WIDTH - (ctx.config.session?.scrollbar ? 3 : 0))
+  const summary = () =>
+    always()
+      ? peerHeading(props.input)
+      : open()
+        ? `- ${peerHeading(props.input)}`
+        : Locale.truncateWidth(`+ ${peerHeading(props.input)}`, width())
+  const facts = () =>
+    [interlinkTask(props.input), Locale.datetime(props.input.at)].filter((item) => item !== undefined).join(" · ")
+  const body = () => interlinkBody(props.text).trimEnd()
+  return (
+    <box flexDirection="column">
+      <InlineToolRow
+        icon={INTERLINK_ICON}
+        color={hover() && !always() ? theme.text.base : theme.text.muted}
+        pending="Interlink"
+        complete={true}
+        onMouseOver={() => setHover(true)}
+        onMouseOut={() => setHover(false)}
+        onMouseUp={() => {
+          if (renderer.getSelection()?.getSelectedText()) return
+          if (!always()) setExpanded((value) => !value)
+        }}
+      >
+        {summary()}
+      </InlineToolRow>
+      <Show when={open()}>
+        <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH} flexDirection="column">
+          <text fg={theme.text.muted}>{`From ${props.input.label}, as reported by it`}</text>
+          <text fg={theme.text.muted}>{facts()}</text>
+          <Show when={body() !== ""}>
+            <text fg={theme.text.muted}>{body()}</text>
+          </Show>
+        </box>
+      </Show>
     </box>
   )
 }

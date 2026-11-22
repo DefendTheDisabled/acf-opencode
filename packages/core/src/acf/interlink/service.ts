@@ -1,6 +1,6 @@
 export * as AcfInterlink from "./service.js"
 
-import { Cause, Context, Effect, Layer, Stream } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Stream } from "effect"
 import { makeGlobalNode, Node } from "@opencode/util/effect/app-node"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
@@ -19,7 +19,7 @@ import { SessionStore } from "../../session/store.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 import { InterlinkIdentity } from "./identity.js"
 import { InterlinkText } from "./text.js"
-import { defaults, Refused, type Settings, type Interface } from "./contract.js"
+import { defaults, Refused, type Settings, type Interface, type KTestControls, type NetworkInput } from "./contract.js"
 import { InterlinkBase } from "./base.js"
 import { InterlinkContacts } from "./contacts.js"
 import { InterlinkRows } from "./rows.js"
@@ -27,6 +27,18 @@ import { InterlinkReads } from "./reads.js"
 import { InterlinkSend } from "./send.js"
 import { InterlinkGates } from "./gates.js"
 import { InterlinkLifecycle } from "./lifecycle.js"
+import { InterlinkPeerFacts } from "./peer/facts.js"
+import { InterlinkPeerQuery } from "./peer/query.js"
+import { InterlinkPeerDispatch } from "./peer/dispatch.js"
+import { InterlinkPeerTool } from "./peer/tool.js"
+import { InterlinkPeerReceive } from "./peer/receive.js"
+import { InterlinkPeerBoot } from "./peer/boot.js"
+import { InterlinkPeerItems } from "./peer/items.js"
+import { InterlinkPeerLife } from "./peer/life.js"
+import { InterlinkPeerReconcile } from "./peer/reconcile.js"
+import { InterlinkPeerScope } from "./peer/scope.js"
+import { InterlinkPeerStatus } from "./peer/status.js"
+import { InterlinkPeerWorker } from "./peer/worker.js"
 
 // Native multi-caller Interlink, the home-global service (CP-ocp-103 §2.1). It owns the `_acf_interlink` rows, their
 // monotone transitions and every admission into a recipient. Location hooks (the tools, the catalog hook and the
@@ -48,6 +60,11 @@ export type {
   Settings,
   Ordering,
   SenderRef,
+  RemoteParty,
+  RemoteSent,
+  RemoteTarget,
+  RemoteAddress,
+  RemoteReach,
   DeliverInput,
   Receipt,
   TaskView,
@@ -63,6 +80,11 @@ export type {
   StopClosure,
   Notified,
   Boot,
+  PeerSettings,
+  KCut,
+  KTestControls,
+  NetworkInput,
+  PeerState,
 } from "./contract.js"
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/acf/Interlink") {}
@@ -78,14 +100,47 @@ const watched = [
   SessionEvent.Execution.Failed,
 ] as const
 
-const make = (settings: Settings) =>
+const make = (settings: Settings, peerInput: { readonly network?: NetworkInput; readonly test?: KTestControls }) =>
   Effect.gen(function* () {
-    const base = yield* InterlinkBase.make(settings)
+    const base = yield* InterlinkBase.make(settings, peerInput)
     const rowPart = yield* InterlinkRows.make(base)
     const readPart = yield* InterlinkReads.make(base, rowPart)
     const sendPart = yield* InterlinkSend.make(base, rowPart)
     const gatePart = yield* InterlinkGates.make(base, readPart)
-    const lifePart = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart)
+    // ACF: CP-ocp-113 (K 3.2, 8.2): B's `receive` and `query`, which N calls once peer resume registers them.
+    const receivePart = yield* InterlinkPeerReceive.make(base, rowPart, readPart, sendPart, gatePart.limits)
+    const factsPart = yield* InterlinkPeerFacts.make(base, readPart)
+    const queryPart = yield* InterlinkPeerQuery.make(base, readPart, receivePart, factsPart)
+    // ACF: CP-ocp-113 (K 2.5, 3.1, 3.6, 2.8.4): A's outbox dispatch and the tool's remote paths.
+    const dispatchPart = yield* InterlinkPeerDispatch.make(base, rowPart, gatePart.limits)
+    const toolPart = yield* InterlinkPeerTool.make(base, sendPart, dispatchPart)
+    const statusPart = yield* InterlinkPeerStatus.make(base, sendPart.outbox)
+    // ACF: CP-ocp-113 (K 2.8, 3.8, 4.4; slice 6): reconciliation, the relationship's lifetime, the worker, and K's
+    // half of startup; the item port from this service's own facts (its timestamp form is N-02's).
+    const reconcilePart = yield* InterlinkPeerReconcile.make(base, rowPart, dispatchPart)
+    const lifetimePart = yield* InterlinkPeerLife.make(
+      base,
+      rowPart,
+      sendPart,
+      dispatchPart,
+      receivePart,
+      reconcilePart,
+    )
+    const workerPart = yield* InterlinkPeerWorker.make(
+      base,
+      rowPart,
+      dispatchPart,
+      sendPart.outbox,
+      reconcilePart,
+      receivePart,
+      lifetimePart,
+    )
+    const bootPart = yield* InterlinkPeerBoot.make(base, dispatchPart, lifetimePart, workerPart, reconcilePart, {
+      receive: receivePart.receive,
+      query: queryPart.query,
+    })
+    base.peer.items = { stamp: InterlinkPeerItems.stamp, attest: factsPart.attest, describe: factsPart.describe }
+    const lifePart = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart, bootPart.classify)
     const bus = base.bus
     const store = base.store
     const projectService = base.projectService
@@ -131,7 +186,30 @@ const make = (settings: Settings) =>
     const captureStop = lifePart.captureStop
     const boot = lifePart.boot
     const loadedHolders = lifePart.loadedHolders
-    const afterRecovery = lifePart.afterRecovery
+    /**
+     * ACF: CP-ocp-113 (C12, the co-owner's amendments; K 2.8.2). Interlink's own `afterRecovery` runs native recovery
+     * and peer resume concurrently, each under `Effect.exit`, so neither half's end can cut the other short: not a
+     * failure, and not an interrupt-only cause either, which peer resume can meet without being interrupted itself
+     * (joining K's branch, or a fiber inside N's opening, that a third party interrupted). Peer resume's failure is
+     * logged, whatever its cause; native's own exit is returned once both have finished, so its caller sees exactly
+     * what it saw before. The parent's own interruption still stops both. Peer resume waits for K's branch
+     * (rerunning it once), then starts the worker and the link.
+     */
+    const afterRecovery: Interface["afterRecovery"] = (result) =>
+      Effect.gen(function* () {
+        const [native, resumed] = yield* Effect.all(
+          [
+            Effect.exit(lifePart.afterRecovery(result)),
+            Effect.exit(Effect.andThen(lifePart.peerReady, bootPart.resume)),
+          ],
+          { concurrency: 2 },
+        )
+        if (Exit.isFailure(resumed))
+          yield* Effect.logError("Interlink peer resume failed; native recovery continued").pipe(
+            Effect.annotateLogs({ cause: Cause.pretty(resumed.cause) }),
+          )
+        if (Exit.isFailure(native)) return yield* Effect.failCause(native.cause)
+      })
     // ---- The committed-stream subscriber ----------------------------------------------------------------------
 
     /** Steps taken after a native event commits; each failure is logged and isolated, never stalling the stream. */
@@ -144,8 +222,12 @@ const make = (settings: Settings) =>
           const item = event.data.item
           if (item.type !== "user") return
           const origin = AcfOrigin.read(item.payload.metadata)
-          if (origin?.kind === "user" && origin.channel === AcfOrigin.channels.tui)
-            limits.reset(event.data.sessionID, yield* now)
+          if (origin?.kind === "user" && origin.channel === AcfOrigin.channels.tui) {
+            const at = yield* now
+            limits.reset(event.data.sessionID, at)
+            // ACF: CP-ocp-113 (K 7.2 point 4): carried to remote pairs as `pairReset` on their next item.
+            if (base.peer.readiness !== "off") base.peer.resets.set(event.data.sessionID, at)
+          }
           return
         }
         if (event.type === SessionEvent.InboxCancelled.type) {
@@ -153,7 +235,21 @@ const make = (settings: Settings) =>
           // finished here, with the measurements up to the withdrawal itself (2.8, 2.4a).
           return yield* withdrawn(event.data.inboxID)
         }
-        if (event.type === SessionEvent.Deleted.type) return yield* deleted(event.data.sessionID)
+        if (event.type === SessionEvent.Deleted.type) {
+          // ACF: CP-ocp-113 (K 2.8.4): K's own step for the session's outbox items, isolated from native's.
+          yield* dispatchPart
+            .deletedOwner(event.data.sessionID)
+            .pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.failCause(cause)
+                  : Effect.logError("Interlink peer deletion step failed").pipe(
+                      Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+                    ),
+              ),
+            )
+          return yield* deleted(event.data.sessionID)
+        }
         if (event.type === SessionEvent.RevertEvent.Committed.type) {
           yield* reconcile(event.data.sessionID)
           return
@@ -241,8 +337,44 @@ const make = (settings: Settings) =>
       captureStop,
       boot,
       afterRecovery,
+      peerState: Effect.sync(() => {
+        const peer = base.peer
+        return {
+          readiness: peer.readiness,
+          ...(peer.unavailable === undefined ? {} : { unavailable: peer.unavailable }),
+          ...(peer.failed === undefined ? {} : { failed: { ...peer.failed } }),
+        }
+      }),
+      receive: receivePart.receive,
+      query: queryPart.query,
+      remoteByCall: toolPart.byCall,
+      remoteParty: toolPart.party,
+      remoteCite: toolPart.cite,
+      remoteAttempt: toolPart.attempt,
+      remoteCancel: toolPart.cancel,
+      // ACF: CP-ocp-113 (C-1): fixed per boot by whether the enrolment fact is present; never `active` alone.
+      remoteSchema: settings.enabled && base.peer.fact.type !== "absent",
+      remoteState: Effect.sync(() => InterlinkPeerScope.linkState(base.peer)),
+      remoteAddress: toolPart.address,
+      remoteLookup: toolPart.lookup,
+      remoteReach: toolPart.reach,
+      remoteHeldFrom: statusPart.heldFrom,
+      remoteOwn: statusPart.own,
+      remoteSession: statusPart.session,
+      remoteActive: statusPart.active,
+      remoteTask: statusPart.task,
+      remoteReport: statusPart.report(),
+      remotePeers: statusPart.peers(),
+      remoteView: statusPart.view,
     })
   })
+
+/** ACF: CP-ocp-113: a disabled service's answer to N, which never reaches one: retryable, nothing written. */
+const offPeer = {
+  type: "deferred",
+  observation: InterlinkText.peer.starting,
+  decidedBy: { serviceID: "", component: "interlink" },
+} as const
 
 /** The disabled service: registers nothing, writes nothing, reads nothing. */
 const disabled = Effect.gen(function* () {
@@ -292,6 +424,28 @@ const disabled = Effect.gen(function* () {
     captureStop: () => none(undefined),
     boot: none({ complete: true, wakes: new Set() }),
     afterRecovery: () => Effect.void,
+    peerState: none({ readiness: "off" }),
+    // ACF: CP-ocp-113: Interlink off, so no link; N never reaches a disabled service, and nothing is written.
+    receive: () => none(offPeer),
+    query: () => none(offPeer),
+    remoteByCall: () => none(undefined),
+    remoteParty: () => none(undefined),
+    remoteCite: () => refuse,
+    remoteAttempt: () => none(undefined),
+    remoteCancel: () => none(undefined),
+    remoteSchema: false,
+    remoteState: none({ type: "not-joined" }),
+    remoteAddress: () => none({ type: "local" }),
+    remoteLookup: () => refuse,
+    remoteReach: () => refuse,
+    remoteHeldFrom: () => none(undefined),
+    remoteOwn: () => none([]),
+    remoteSession: () => none([]),
+    remoteActive: () => none([]),
+    remoteTask: () => none(undefined),
+    remoteReport: none([]),
+    remotePeers: none([]),
+    remoteView: () => none([]),
   })
 })
 
@@ -310,15 +464,24 @@ const deps = [
 ] as const
 
 /** The managed service path supplies the enabling settings (§2.1); every other entrypoint gets the disabled node. */
-export function configured(
-  input?: Partial<Settings>,
-): LayerNode.Provider<Service, never, typeof Node.tags.values.global> {
-  const settings = { ...defaults, ...input }
+export function configured(input?: Input): LayerNode.Provider<Service, never, typeof Node.tags.values.global> {
+  const { peer, network, test, ...rest } = input ?? {}
+  const settings: Settings = { ...defaults, ...rest, peer: { ...defaults.peer, ...peer } }
   return makeGlobalNode({
     service: Service,
-    layer: Layer.effect(Service, settings.enabled ? make(settings) : disabled),
+    layer: Layer.effect(Service, settings.enabled ? make(settings, { network, test }) : disabled),
     deps,
   })
+}
+
+/**
+ * What `configured` takes: settings, partly overridden (K's constants one by one), and, ACF: CP-ocp-113, N's fixed
+ * fact (2.8; CP-ocp-114 2.2 step 7) and the test controls (2.21), which only a programmatic test composition passes.
+ */
+export type Input = Partial<Omit<Settings, "peer">> & {
+  readonly peer?: Partial<Settings["peer"]>
+  readonly network?: NetworkInput
+  readonly test?: KTestControls
 }
 
 export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.global> = configured()

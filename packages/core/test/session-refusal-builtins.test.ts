@@ -64,7 +64,10 @@ import { ShellTool } from "@opencode/core/tool/plugin/shell"
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
 import { WebSearchTool } from "@opencode/core/tool/plugin/websearch"
 import { WebSearch } from "@opencode/core/websearch"
-import { DateTime, Duration, Effect, FileSystem, Layer, Stream, Types } from "effect"
+import { DateTime, Duration, Effect, FileSystem, Layer, Schema, Stream, Types } from "effect"
+import { readFileSync, realpathSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { TestClock } from "effect/testing"
 import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
@@ -283,7 +286,8 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     Layer.mock(Provider.Service, { get: () => Effect.undefined }),
     // CP-ocp-103: the plugin registers only when the service is enabled; its hook never reads the service (CP-ocp-111's
     // subagent check reads the session through the host, counted in `gets`).
-    Layer.mock(AcfInterlink.Service, { enabled: true, settings: AcfInterlink.defaults }),
+    // ACF: CP-ocp-113 (C-1): a never-joined home, whose tools keep today's schemas.
+    Layer.mock(AcfInterlink.Service, { enabled: true, settings: AcfInterlink.defaults, remoteSchema: false }),
     Layer.mock(SubagentJob.Service, {
       zero: (id) =>
         Effect.sync(() => {
@@ -912,3 +916,58 @@ describe("CP-ocp-103 T-17: a Location with Interlink off sends the request a bui
     }),
   )
 })
+
+// ACF: CP-ocp-113 K-T-T17 (a), (b): a never-joined Location (Interlink on, no enrolment fact) and an off one send the
+// request bytes this file captured at the base, acf-main-v2 7881876820 (before K), committed beside it as
+// `session-refusal-builtins.t17-base.json`. The capture ran this file there with only this block selected
+// (`-t "K-T-T17"`) and ACF_CAPTURE_T17_REQUESTS=<absolute file>. The machine's temporary root is masked (it names
+// the user's folder and differs between machines); the bytes are the capturing platform's (a tool's description
+// names its shell), so the comparison runs there and is skipped elsewhere until that platform's bytes are
+// captured. The assembled stage still re-checks it on the real composition (CP-ocp-113 15.1).
+const t17Capture = process.env.ACF_CAPTURE_T17_REQUESTS
+const t17Root = realpathSync(os.tmpdir())
+const t17Mask = (bytes: string) =>
+  [JSON.stringify(t17Root).slice(1, -1), t17Root, t17Root.replaceAll("\\", "/")].reduce(
+    (text, root) => text.split(root).join("<tmp>"),
+    bytes,
+  )
+const decodeT17 = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      base: Schema.String,
+      platform: Schema.String,
+      on: Schema.Array(Schema.String),
+      off: Schema.Array(Schema.String),
+    }),
+  ),
+)
+const t17Base =
+  t17Capture === undefined
+    ? decodeT17(readFileSync(path.join(import.meta.dir, "session-refusal-builtins.t17-base.json"), "utf8"))
+    : undefined
+describe.skipIf(t17Base !== undefined && t17Base.platform !== process.platform)(
+  "CP-ocp-113 K-T-T17: a never-joined and an off Location send the base's request bytes",
+  () => {
+    it.effect("K-T-T17 (a), (b): byte-equal to the base's; the linked paragraph in one request is a difference", () =>
+      Effect.gen(function* () {
+        const on = (yield* recordRequests("on")).map(t17Mask)
+        const off = (yield* recordRequests("off")).map(t17Mask)
+        if (t17Capture !== undefined) {
+          const captured = { base: "7881876820", platform: process.platform, on, off }
+          writeFileSync(t17Capture, JSON.stringify(captured, null, 2) + "\n", "utf8")
+          return
+        }
+        const base = t17Base!
+        expect(on).toEqual([...base.on])
+        expect(off).toEqual([...base.off])
+        // The comparison covers the interlink tool's own description, and sees the linked paragraph added to it.
+        const plain = JSON.stringify(InterlinkText.description).slice(1, -1)
+        const at = on.findIndex((bytes) => bytes.includes(plain))
+        expect(at).toBeGreaterThanOrEqual(0)
+        const joined = JSON.stringify([InterlinkText.description, "", InterlinkText.remoteParagraph].join("\n"))
+        const changed = on.map((bytes, index) => (index === at ? bytes.replace(plain, joined.slice(1, -1)) : bytes))
+        expect(changed).not.toEqual([...base.on])
+      }),
+    )
+  },
+)

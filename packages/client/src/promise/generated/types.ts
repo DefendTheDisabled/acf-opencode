@@ -636,6 +636,28 @@ export type AcfContextTransferSnapshot = {
   labels: Array<{ message_id: SessionMessageID; ordinal: number; seq: number }>
 }
 
+export type AcfInterlinkViewPeerTask = {
+  id: SessionMessageID
+  direction: "held" | "sent"
+  kind: "task" | "start"
+  sessionID: SessionID
+  service: string
+  label: string
+  holder?: string
+  reference?: string
+  delivery?: "owed" | "uncertain" | "accepted" | "refused" | "expired" | "withdrawn" | "ended"
+  admission?:
+    | "unknown"
+    | "accepted"
+    | "refused"
+    | "tombstoned"
+    | "reserved"
+    | "closed-before-input"
+    | "closed-input-unconfirmed"
+  created: number
+  age: number
+}
+
 export type UsageLimitsBudgetModel = { providerID: ProviderID; modelID: string; name: string; spent?: MoneyUSD }
 
 export type FileSystemEntry = { path: RelativePath; type: "file" | "directory" }
@@ -3101,6 +3123,7 @@ export type AcfInterlinkView = {
   root: SessionID
   counts: { [x: string]: { open: number } }
   tasks: Array<AcfInterlinkViewTask>
+  peerTasks?: Array<AcfInterlinkViewPeerTask>
 }
 
 export type SessionTransferData = {
