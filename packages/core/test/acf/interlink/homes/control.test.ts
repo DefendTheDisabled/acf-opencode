@@ -1,0 +1,83 @@
+import { expect, test } from "bun:test"
+import { Cause, Effect, Exit, Fiber } from "effect"
+import { type CutEvent, fixtureCuts } from "../../../../../cli/script/interlink-homes-controls"
+
+test("an armed cut distinguishes a defect, interruption, an adjacent observer and an exhausted once", async () => {
+  const events: CutEvent[] = []
+  const plan = fixtureCuts(
+    [
+      { name: "k.tx.before-commit", action: "fail", repeat: "once" },
+      { name: "k.resume.before-gate", action: "interrupt", repeat: "every" },
+    ],
+    (event) => events.push(event),
+  )
+  const run = (name: string) => Effect.runPromiseExit(plan.cut(name))
+  expect(Exit.isSuccess(await run("k.tx.after-snapshot"))).toBe(true)
+  const defect = await run("k.tx.before-commit")
+  expect(Exit.isFailure(defect) && Cause.hasDies(defect.cause) && !Cause.hasInterrupts(defect.cause)).toBe(true)
+  expect(Exit.isSuccess(await run("k.tx.before-commit"))).toBe(true)
+  for (let count = 0; count < 2; count++) {
+    const stopped = await run("k.resume.before-gate")
+    expect(Exit.isFailure(stopped) && Cause.hasInterruptsOnly(stopped.cause)).toBe(true)
+  }
+  expect(events.map((event) => event.action)).toEqual(["observe", "fail", "observe", "interrupt", "interrupt"])
+})
+
+test("only the exact one-time hold can resume; a kill cut stays blocked for the controller", async () => {
+  const hold = Promise.withResolvers<CutEvent>()
+  const kill = Promise.withResolvers<CutEvent>()
+  const plan = fixtureCuts(
+    [
+      { name: "k.branch.after-storage", action: "hold", repeat: "once" },
+      { name: "k.claim.after-commit", action: "kill", repeat: "once" },
+    ],
+    (event) => {
+      if (event.action === "hold") hold.resolve(event)
+      if (event.action === "kill") kill.resolve(event)
+    },
+  )
+  const held = Effect.runFork(plan.cut("k.branch.after-storage"))
+  const killed = Effect.runFork(plan.cut("k.claim.after-commit"))
+  try {
+    const [waiting, crashing] = await Promise.all([hold.promise, kill.promise])
+    expect(waiting.sequence).not.toBe(crashing.sequence)
+    expect(plan.resume(crashing.sequence)).toBe(false)
+    expect(plan.resume(waiting.sequence)).toBe(true)
+    expect(plan.resume(waiting.sequence)).toBe(false)
+    expect(Exit.isSuccess(await Effect.runPromise(Fiber.await(held)))).toBe(true)
+    expect(Exit.isSuccess(await Effect.runPromiseExit(plan.cut("k.branch.after-storage")))).toBe(true)
+  } finally {
+    await Effect.runPromise(Fiber.interrupt(held))
+    await Effect.runPromise(Fiber.interrupt(killed))
+  }
+  const exit = await Effect.runPromise(Fiber.await(killed))
+  expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+})
+
+test("interruption inside a mask waits through release registration and stops the restored body", async () => {
+  const marks: string[] = []
+  const plan = fixtureCuts([{ name: "k.tx.after-take", action: "interrupt", repeat: "once" }], () => {})
+  const exit = await Effect.runPromiseExit(
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        yield* Effect.exit(plan.cut("k.tx.after-take"))
+        marks.push("Release registered")
+        yield* restore(Effect.sync(() => void marks.push("Body entered")))
+      }),
+    ),
+  )
+  expect(marks).toEqual(["Release registered"])
+  expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+})
+
+test("competing actions at one named cut fail before any effect runs", () => {
+  expect(() =>
+    fixtureCuts(
+      [
+        { name: "k.tx.before-commit", action: "hold", repeat: "once" },
+        { name: "k.tx.before-commit", action: "fail", repeat: "once" },
+      ],
+      () => {},
+    ),
+  ).toThrow("duplicate fixture cut instruction")
+})

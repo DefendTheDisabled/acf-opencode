@@ -3,15 +3,7 @@ import type { InterlinkTestComposition } from "@opencode/server/interlink-test"
 import { Effect } from "effect"
 import { lstat, readFile, realpath } from "node:fs/promises"
 import path from "node:path"
-
-type Boot = {
-  readonly type: "boot"
-  readonly fixtureAncestry: boolean
-  readonly pause: readonly string[]
-  readonly listenerOff?: true
-}
-type Helper = { readonly type: "helper"; readonly args: string[]; readonly fixtureAncestry: boolean }
-type Plan = Boot | Helper
+import { type ControlPlan, fixtureCuts } from "./interlink-homes-controls"
 
 async function ownedFixture() {
   const home = process.env.OPENCODE_TEST_HOME
@@ -54,9 +46,9 @@ async function ownedFixture() {
 }
 
 function receive() {
-  return new Promise<Plan>((resolve, reject) => {
+  return new Promise<ControlPlan>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("No fixture child plan")), 25_000)
-    process.once("message", (input: Plan) => {
+    process.once("message", (input: ControlPlan) => {
       clearTimeout(timer)
       resolve(input)
     })
@@ -102,31 +94,13 @@ export async function driveFixtureChild() {
     return
   }
 
-  // Effect cuts only; synchronous store cuts may observe but do not become waiting hooks.
-  const pending = new Map<number, () => void>()
-  let sequence = 0
+  const { cut, observe, resume } = fixtureCuts(plan.cuts ?? [], (event) => process.send?.(event))
   const release = (reply: { readonly type?: string; readonly sequence?: number }) => {
-    if (reply?.type === "resume" && reply.sequence !== undefined) pending.get(reply.sequence)?.()
+    if (reply?.type === "resume" && typeof reply.sequence === "number") resume(reply.sequence)
   }
   process.on("message", release)
-  const observe = (name: string) => process.send?.({ type: "cut", name, held: false })
-  const cut = (name: string) =>
-    Effect.callback<void>((resume) => {
-      const held = plan.pause.includes(name)
-      const id = ++sequence
-      if (held)
-        pending.set(id, () => {
-          pending.delete(id)
-          resume(Effect.void)
-        })
-      process.send?.({ type: "cut", name, held, sequence: id })
-      if (!held) resume(Effect.void)
-      return Effect.sync(() => {
-        pending.delete(id)
-      })
-    })
   const carrier: InterlinkTestComposition = {
-    kernel: { cut },
+    kernel: { cut, settings: plan.kernelSettings },
     network: {
       cut,
       store: {

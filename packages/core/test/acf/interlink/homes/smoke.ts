@@ -10,6 +10,7 @@ import {
   sameService,
   seen,
   session,
+  startedInProject,
   terminalTask,
   tool,
 } from "./assert"
@@ -232,10 +233,11 @@ export async function canonicalSmoke(
       "Remote start did not return the new native recipient session",
     )
     await idle(b.home, inbound.recipient_session)
+    await startedInProject(b.home, holder, inbound.recipient_session)
     return finished(
       { call: sent, task: started },
       "Remote start produced and reached a different real session in B's prepared project",
-      "Recipient matches B's created/input row and A's receipt; the earlier send reused the holder",
+      "B's created/input row matches A's receipt; the new session and the existing holder share B's persisted project ID and exact directory",
       { created: digest(inbound.recipient_session), task: digest(started.id) },
     )
   })
@@ -346,25 +348,25 @@ export async function canonicalSmoke(
     )
     b.child = after
     const checked = await tool(b.home, "b", holder, model, "FixtureRetiredStatus", "session_status", { mode: "peers" })
+    const swept = checked.output.match(/local completion done \(([1-9]\d*) scopes? ended and swept;/)
     requireFact(
-      checked.output.includes("local completion done") && !checked.output.includes("local completion NOT done"),
+      swept && !checked.output.includes("local completion NOT done"),
       "K's own completion status did not establish retirement completion",
     )
     return finished(
       undefined,
       "Exact stopped-helper retirement then new K-aware boot reached K's local completion proof",
       "The helper returned only retirement, not completion; pre-retirement status was linked in both homes",
-      { end: digest(retired.result.endRecordID) },
+      { end: digest(retired.result.endRecordID), swept: Number(swept[1]) },
     )
   })
 
   await attempt(rows.off, async () => {
     // One smoke comparison, not H-PUBLISH or boot-fault matrix credit. Use the already-commissioned test carrier only.
     await homes.stop(a.child)
-    const prepared = controlled(homes.run, {
+    const prepared = controlled(homes, {
       type: "boot",
       fixtureAncestry: process.platform === "win32",
-      pause: [],
       listenerOff: true,
     })
     a.child = await homes.start(a.home, prepared)

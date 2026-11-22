@@ -44,7 +44,7 @@ function bootPlan(homes: Homes) {
   return {
     async boot(home: Home) {
       if (!windows) return homes.start(home)
-      const instrument = controlled(homes.run, { type: "boot", fixtureAncestry: true, pause: [] })
+      const instrument = controlled(homes, { type: "boot", fixtureAncestry: true })
       const child = await homes.start(home, instrument)
       if (!instrument.events.some((event) => event.type === "fixture-ancestry"))
         throw new Error("Windows boot did not acknowledge the existing fixture ancestry wrapper")
@@ -80,7 +80,9 @@ async function enrolledReference(homes: Homes, home: Home, result: unknown) {
   if (
     stored.serviceID !== ref.serviceID ||
     stored.homeGrantID !== ref.homeGrantID ||
-    stored.bindingID !== ref.bindingID
+    stored.bindingID !== ref.bindingID ||
+    stored.homeRoot !== ref.homeRoot ||
+    stored.vault !== ref.vault
   )
     throw new Error("Helper answer does not match the actual reference")
   return { home, service: ref.serviceID, grant: ref.homeGrantID }
@@ -159,7 +161,7 @@ async function pair(
           ? "Two real helper grants, native boots and early lease/bootstrap observations through separate bun test children; the helper and composition both use fixture ancestry"
           : "Two real Linux helper grants and ordinary managed CLI native boots",
         control:
-          "Exact stored references and different service/grant/native registration IDs. The N/K link outcome is separately checked by smoke status and receipt cases",
+          "Matched stored root/vault/binding/service/grant and distinct service/grant/native registration IDs. Link outcome requires separate status and receipt cases",
         facts: { serviceA: digest(left.service), serviceB: digest(right.service) },
       },
     }

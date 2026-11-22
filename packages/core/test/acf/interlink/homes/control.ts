@@ -1,21 +1,13 @@
 import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
+import type { ControlPlan, CutEvent } from "../../../../../cli/script/interlink-homes-controls"
 import { readBirth } from "../../../../../cli/test/fixture/owned-process"
 import { cliArgv, helperArgs, Homes, type Home, type Launch, type Owned, until } from "./home"
 import { absolute, allocate, canonical, entry, object, parseInput, type Run } from "./manifest"
 import { type OwnedCredential, type Receipt } from "./report"
 
-export type Cut = { readonly type: "cut"; readonly name: string; readonly held: boolean; readonly sequence?: number }
-export type ControlPlan =
-  | {
-      readonly type: "boot"
-      readonly fixtureAncestry: boolean
-      readonly pause: readonly string[]
-      readonly listenerOff?: true
-    }
-  | { readonly type: "helper"; readonly fixtureAncestry: boolean; readonly args: string[] }
-
-export function controlled(run: Run, plan: ControlPlan) {
+export function controlled(homes: Homes, plan: ControlPlan) {
+  const { run } = homes
   const script = path.join(run.build, "packages", "cli", "script", "interlink-homes-child.ts")
   const argv = [
     run.bun,
@@ -29,8 +21,26 @@ export function controlled(run: Run, plan: ControlPlan) {
     script,
   ]
   const events: Record<string, unknown>[] = []
+  const acted = new Set<number>()
   let created: Owned | undefined
-  const wait = <T>(find: () => T | undefined, description: string) => until(async () => find(), 30_000, description)
+  const wait = <T>(find: () => T | undefined, description: string) =>
+    until(
+      async () => {
+        const value = find()
+        if (value !== undefined) return value
+        const child = created?.process
+        if (child && (child.exitCode !== null || child.signalCode !== null))
+          throw new Error(`Fixture child exited before ${description}`)
+      },
+      30_000,
+      description,
+    )
+  function assertAction(cut: CutEvent, action: "hold" | "kill") {
+    if (!created || cut.action !== action || !events.includes(cut) || acted.has(cut.sequence))
+      throw new Error(`No unconsumed ${action} at that cut of this owned child`)
+    acted.add(cut.sequence)
+    return created
+  }
   const launch: Launch = {
     entry: script,
     argv,
@@ -61,14 +71,24 @@ export function controlled(run: Run, plan: ControlPlan) {
     events,
     cut(name: string, from = 0) {
       return wait(
-        () => events.slice(from).find((event) => event.type === "cut" && event.name === name) as Cut | undefined,
+        () =>
+          events.find((event, index) => index >= from && event.type === "cut" && event.name === name) as
+            | CutEvent
+            | undefined,
         name,
       )
     },
-    resume(child: Owned, cut: Cut) {
-      if (child !== created || !cut.held || cut.sequence === undefined || !events.includes(cut))
-        throw new Error("That owned cut did not hold")
-      child.process.send({ type: "resume", sequence: cut.sequence })
+    resume(cut: CutEvent) {
+      assertAction(cut, "hold").process.send({ type: "resume", sequence: cut.sequence })
+    },
+    async crash(cut: CutEvent) {
+      const child = assertAction(cut, "kill")
+      await homes.stop(child, "crash")
+      const exit = await child.process.exited
+      const signal = child.process.signalCode
+      if (!child.intendedCrash || (exit === 0 && signal === null))
+        throw new Error("Fixture exited before the owned kill could be proved")
+      return { cut, child, exit, signal }
     },
     async helperResult() {
       const event = await wait(() => events.find((event) => event.type === "helper-result"), "helper completion")
@@ -87,7 +107,7 @@ export async function peerHelper(
   const run = homes.run
   const args = helperArgs(run, home, action, options?.grant)
   if (options?.fixtureAncestry) {
-    const fixture = controlled(run, { type: "helper", fixtureAncestry: true, args })
+    const fixture = controlled(homes, { type: "helper", fixtureAncestry: true, args })
     const child = await homes.helper(home, fixture)
     if (!fixture.events.some((event) => event.type === "fixture-ancestry"))
       throw new Error("Instrumented helper did not acknowledge the existing Windows fixture wrapper")

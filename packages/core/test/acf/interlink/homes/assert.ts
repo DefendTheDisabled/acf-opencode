@@ -1,5 +1,6 @@
 // CP-ocp-115: read actual fixture facts, not a second copy of K's state machine.
 import { Database } from "bun:sqlite"
+import path from "node:path"
 import { type Home, request, until } from "./home"
 import { beneath, canonical, object } from "./manifest"
 import { fixtureAgent, fixtureModel, type Intent, type Side, type Tool, type scriptedModel } from "./model"
@@ -64,6 +65,23 @@ function post(home: Home, endpoint: `/${string}`, payload?: unknown, directory?:
     if (!response.ok) throw new Error(`Fixture native request ${response.status} at ${endpoint}`)
     return response
   })
+}
+
+export async function startedInProject(home: Home, existing: string, started: string) {
+  const locations = await rows<{ id: string; project_id: string; directory: string }>(
+    home,
+    "SELECT id, project_id, directory FROM session_v2 WHERE id IN (?, ?)",
+    existing,
+    started,
+  )
+  requireFact(
+    locations.length === 2 &&
+      locations[0].project_id === locations[1].project_id &&
+      locations.every(
+        ({ directory }) => path.isAbsolute(directory) && path.relative(home.roots.project, directory) === "",
+      ),
+    "Receiver's persistent native sessions do not share the exact prepared project",
+  )
 }
 
 export async function session(home: Home, label: string, mode: "normal" | "project-off" = "normal") {
