@@ -1,6 +1,6 @@
 import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
-import type { ControlPlan, CutEvent } from "../../../../../cli/script/interlink-homes-controls"
+import type { ControlPlan, CutEvent, CutInstruction } from "../../../../../cli/script/interlink-homes-controls"
 import type { AddressPlan, AddressReceipt } from "../../../../../server/test/fixture/interlink-homes-address"
 import { readBirth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
 import { isServiceID } from "../../../../src/acf/interlink/network/format"
@@ -51,6 +51,7 @@ export function controlled(homes: Homes, plan: ControlPlan) {
   const acted = new Set<number>()
   let sender: Bun.Subprocess | undefined
   let created: Owned | undefined
+  let armRequest = 0
   const wait = <T>(find: () => T | undefined, description: string) =>
     until(
       async () => {
@@ -112,14 +113,29 @@ export function controlled(homes: Homes, plan: ControlPlan) {
     ...launch,
     events,
     registry,
-    cut(name: string, from = 0) {
+    cut(name: string, from = 0, action?: CutEvent["action"]) {
       return wait(
         () =>
-          events.find((event, index) => index >= from && event.type === "cut" && event.name === name) as
+          events.find((event, index) => index >= from && event.type === "cut" && event.name === name &&
+            (action === undefined || event.action === action)) as
             | CutEvent
             | undefined,
         name,
       )
+    },
+    async arm(instruction: CutInstruction) {
+      if (!created || plan.type !== "boot") throw new Error("No owned carrier to arm")
+      const child = created
+      await liveIncarnation(homes, child)
+      const sequence = ++armRequest
+      const cursor = events.length
+      child.process.send({ type: "arm-cut", sequence, instruction })
+      const observed = await wait(() => events.find((event, index) => index >= cursor && event.sequence === sequence &&
+        (event.type === "arm-cut-accepted" || event.type === "arm-cut-refused")), "owned cut arm acknowledgement")
+      const echoed = observed.type === "arm-cut-accepted" ? object(observed.instruction) : undefined
+      if (!echoed || echoed.name !== instruction.name || echoed.action !== instruction.action || echoed.repeat !== instruction.repeat)
+        throw new Error("Owned child did not acknowledge the exact requested arm")
+      return cursor
     },
     resume(cut: CutEvent) {
       assertAction(cut, "hold").process.send({ type: "resume", sequence: cut.sequence })

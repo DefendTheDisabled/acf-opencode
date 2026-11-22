@@ -1,13 +1,14 @@
 import { expect, test } from "bun:test"
 import { failureFact, foundSession, initialCases, initialSuite, outcomeItem, resolvePlanArgs, selectedPlan, selectedSide } from "./tranche-operands"
 
-test("the first H proof can select only smoke and the commissioned NH1 variants", () => {
+test("the H carrier selects only wired plans and rejects unwired case surfaces", () => {
   for (const name of Object.keys(initialCases)) {
     expect(initialSuite(name)).toBe(true)
     if (!initialSuite(name)) throw new Error("Expected the commissioned suite")
     expect(selectedPlan(name).case).toBe(initialCases[name])
   }
   expect(initialSuite("K-T-COLLECTOR")).toBe(false)
+  expect(initialSuite("K-FI-S74")).toBe(false)
   expect(initialSuite("copy")).toBe(false)
   expect(() => selectedSide("copy")).toThrow("does not commission")
 })

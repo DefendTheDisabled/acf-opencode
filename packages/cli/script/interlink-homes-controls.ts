@@ -80,10 +80,11 @@ export function listenerLoss(send: (event: ListenerEvent) => void) {
 /** Effects run at the owned composition's named cuts, never on product configuration or a timer. */
 export function fixtureCuts(plan: readonly CutInstruction[], send: (event: CutEvent) => void) {
   const rules = new Map<string, CutInstruction>()
-  for (const rule of plan) {
+  function arm(rule: CutInstruction) {
     if (
+      !rule ||
       typeof rule.name !== "string" ||
-      !rule.name ||
+      !/^(k|n|il)\.[a-z][a-z0-9.-]*$/.test(rule.name) ||
       rules.has(rule.name) ||
       !["hold", "fail", "interrupt", "kill"].includes(rule.action) ||
       !["once", "every"].includes(rule.repeat)
@@ -91,9 +92,11 @@ export function fixtureCuts(plan: readonly CutInstruction[], send: (event: CutEv
       throw new Error("Invalid or duplicate fixture cut instruction")
     rules.set(rule.name, rule)
   }
+  for (const rule of plan) arm(rule)
   const held = new Map<number, () => void>()
   let sequence = 0
   return {
+    arm,
     // A synchronous port may report a cut but must never pretend to wait or inject an Effect cause.
     observe(name: string) {
       const event = { type: "cut", name, sequence: ++sequence, action: "observe" } as const

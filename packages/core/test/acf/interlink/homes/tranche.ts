@@ -1,4 +1,4 @@
-// CP-ocp-115: execute only K-H-SMOKE and NH1(d) through the same owned homes and native model loop.
+// CP-ocp-115: execute commissioned K plans through the same owned homes and native model loop.
 import path from "node:path"
 import { peerDefaults } from "../../../../src/acf/interlink/contract"
 import { defaults as networkDefaults } from "../../../../src/acf/interlink/network/settings"
@@ -6,8 +6,11 @@ import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { offline, type KRows } from "../peer/h/read"
 import type { Boot, Cut, Plan, Step } from "../peer/h/plans"
 import { meets, verdicts, type Observation } from "../peer/h/verdicts"
-import { armTool, firstTurn, idle, nativeNotice, nativePeerRecipient, nativeReplyBetween, prompt, requireFact, seen, session, settleTool, startedInProject } from "./assert"
-import { controlled, type enrolledReference, peerHelper } from "./control"
+import {
+  armTool, firstTurn, idle, nativeNotice, nativeNoticeCandidates, nativeNoticeReceipt, nativePeerRecipient, nativeReplyBetween,
+  nativeStoredNotices, prompt, requireFact, seen, session, settleTool, startedInProject, waitForFirstNoSend,
+} from "./assert"
+import { controlled, type enrolledReference, holdRegistry, peerHelper } from "./control"
 import { type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
 import { acceptedCancelReply, cancelOutcomeItem, type CancelText, matchesNotice, type Intent, type Side, type Tool, type scriptedModel } from "./model"
@@ -17,8 +20,17 @@ type Model = ReturnType<typeof scriptedModel>
 type Carrier = ReturnType<typeof controlled>
 type ToolResult = Awaited<ReturnType<typeof settleTool>>
 type Installed = Awaited<ReturnType<typeof enrolledReference>>
+const exactCohort = new Set<Plan["case"]>(["K-H-RETRY", "K-H-RETRY control", "K-H-PASSIVE", "K-H-PASSIVE control"])
 type Session = { readonly side: Side; readonly id: string }
 type Booted = { readonly child: Owned; readonly carrier: Carrier; readonly cuts: readonly Cut[] }
+type CancelProof = {
+  readonly side: Side
+  readonly caller: string
+  readonly label: string
+  readonly expected: CancelText
+  readonly shape: "inline" | "pending"
+  readonly result: ToolResult
+}
 // One scheduled retry and its normal complete attempt; includes K's transport margin and local model/receipt overhead.
 const cancelRetryWindow = peerDefaults.retrySteps[0]! + networkDefaults.attemptMs + 5_000
 type Response = {
@@ -36,6 +48,7 @@ export class TrancheDriver {
   readonly homes: Homes
   readonly model: Model
   readonly installed: Readonly<Record<Side, Installed>>
+  readonly caseID: Plan["case"]
   readonly sessions = new Map<string, Session>()
   readonly boots = new Map<Side, Booted>()
   readonly calls = new Map<string, { readonly side: Side; readonly result: ToolResult }>()
@@ -45,16 +58,21 @@ export class TrancheDriver {
   readonly snapshots: Record<string, KRows> = Object.create(null)
   readonly #replies: Response[] = []
   readonly #held = new Map<Side, Awaited<ReturnType<Carrier["cut"]>>>()
+  readonly #guards = new Map<string, Awaited<ReturnType<typeof holdRegistry>>>()
+  readonly #armCursors = new Map<string, number>()
   #failureFact?: ReturnType<typeof failureFact>
   #startRecipient?: string
   #cancelOutcomeItem?: string
+  #cancel?: CancelProof
+  #cancelNotice?: string
   #retirementNotices: Array<{ label: string; recipient: string; cue: Extract<Intent["cue"], { role: "notice" }>; reply: string }> = []
   #serial = 0
 
-  constructor(homes: Homes, model: Model, installed: Readonly<Record<Side, Installed>>) {
+  constructor(homes: Homes, model: Model, installed: Readonly<Record<Side, Installed>>, caseID: Plan["case"]) {
     this.homes = homes
     this.model = model
     this.installed = installed
+    this.caseID = caseID
     const { a, b } = installed
     requireFact(a.service !== b.service && a.grant !== b.grant, "K plan requires distinct fresh enrollments")
     for (const side of ["a", "b"] as const) {
@@ -113,6 +131,7 @@ export class TrancheDriver {
     }
     await this.homes.stop(boot.child)
     this.boots.delete(side)
+    for (const key of this.#armCursors.keys()) if (key.startsWith(`${side}:`)) this.#armCursors.delete(key)
   }
 
   #label() {
@@ -148,7 +167,15 @@ export class TrancheDriver {
 
   reply(side: Side, step: Extract<Step, { step: "reply" }>) {
     const label = this.#label()
-    const cue = { role: "user" as const, text: step.to }
+    const retry = this.caseID === "K-H-RETRY" || this.caseID === "K-H-RETRY control"
+    const cue: Intent["cue"] = exactCohort.has(this.caseID) ? {
+      role: "fixture-input", text: step.to,
+      ...(side === "b" ? { peer: {
+         kind: retry ? "task" as const : "message" as const,
+         from: `fixture:fixture%2Fscripted%3Adefault@FixtureProject:${foundSession(this.sessions, "a.caller", "a").id}:Local%20device:${this.home("a").name}`,
+         clockLabel: this.home("a").name,
+      } } : {}),
+    } : { role: "user", text: step.to }
     const reply = step.with
     if ("tool" in reply) {
       requireFact(!step.hold, "The first tranche does not hold a deferred tool response")
@@ -225,7 +252,8 @@ export class TrancheDriver {
           pending: InterlinkText.peer.withdrawn.requested(args.cancel, this.home("b").name),
         }
       : undefined
-    armTool(this.model, side, label, { role: "user", text: label }, { tool, args }, { cancelRetry, remoteField })
+    armTool(this.model, side, label, { role: exactCohort.has(this.caseID) ? "fixture-input" : "user", text: label },
+      { tool, args }, { cancelRetry, remoteField })
     await prompt(this.home(side), id, label)
     const result = cancelRetry ? await this.settleCancel(id, label, side, cancelRetry)
       : await settleTool(this.home(side), id, this.model, label, tool)
@@ -251,24 +279,81 @@ export class TrancheDriver {
     const shape = complete.cancelShape
     requireFact(shape, "No observed exact native cancel continuation shape")
     this.facts["cancel.shape"] = shape
-    // Do not release B's planned model hold or send another A prompt before the real accepted notice.
-    const outcome = shape === "inline" ? complete
-      : await seen(this.model, `${label}-Complete-Accepted`, cancelRetryWindow)
-    const item = outcome.noticeItem
-    requireFact(item, "The real cancel case did not name its accepted native notice item")
-    const home = this.home(side)
-    const result = await settleTool(home, id, this.model, label, "interlink")
+    if (this.caseID === "K-H-RETRY")
+      requireFact(shape === "pending" && this.#guards.has("guard"), "Expected the exact pending cancel reply while the registry guard is held")
+    if (this.caseID === "K-H-RETRY control")
+      requireFact(shape === "inline" && !this.#guards.size, "Expected the free-guard inline cancel control")
+    const result = await settleTool(this.home(side), id, this.model, label, "interlink")
     requireFact(result.state === "completed" && result.output === expected[shape === "inline" ? "accepted" : "pending"],
       "Persisted cancel tool result disagrees with the exact scripted continuation")
-    const notice = await nativeNotice(home, id, item,
-      (text) => cancelOutcomeItem(text, expected.task, expected.accepted) === item,
-      shape === "inline" ? "Fixture completed" : acceptedCancelReply)
-    if (shape === "pending") await nativeReplyBetween(home, id, result.message, notice.seq, "Fixture completed")
-    this.#cancelOutcomeItem = item
+    requireFact(!this.#cancel, "This plan permits only one native cancellation proof")
+    this.#cancel = { side, caller: id, label, expected, shape, result }
+    // The held-guard plan now executes its real release step. Other cases keep the original inline/pending behaviour.
+    if (this.caseID !== "K-H-RETRY") await this.cancelNotice(cancelRetryWindow)
     return result
   }
 
+  private async cancelNotice(within: number) {
+    const proof = this.#cancel
+    requireFact(proof, "The notice is not tied to a recorded actual native cancel")
+    if (this.#cancelNotice !== undefined) return this.#cancelNotice
+    requireFact(!this.#guards.size, "The retry notice must be observed after releasing the real registry guard")
+    const { side, caller, label, expected, shape, result } = proof
+    const outcome = await seen(this.model, shape === "inline" ? `${label}-Complete` : `${label}-Complete-Accepted`, within)
+    const item = outcome.noticeItem
+    requireFact(item, "The real cancel case did not name its accepted native notice item")
+    const home = this.home(side)
+    await idle(home, caller)
+    const notice = await nativeNoticeReceipt(home, caller, item,
+      (text) => cancelOutcomeItem(text, expected.task, expected.accepted) === item,
+      shape === "inline" ? "Fixture completed" : acceptedCancelReply)
+    if (shape === "pending") await nativeReplyBetween(home, caller, result.message, notice.seq, "Fixture completed")
+    this.#cancelOutcomeItem = item
+    this.facts["cancel.notice.seq"] = notice.seq
+    this.facts["cancel.notice.at"] = notice.time
+    return this.#cancelNotice = notice.text
+  }
+
+  private passiveMatcher(id: string) {
+    // This one real retry is bounded below 90 seconds, so the native rounded minute count is exactly one.
+    const [before, after, ...extra] = InterlinkText.peer.outcome.delivered(id, this.home("b").name, 0, 0).split(InterlinkText.localTime(0))
+    requireFact(before && after && !extra.length, "Unknown exact passive delivery notice format")
+    return (text: string) => matchesNotice(text, { role: "notice", task: id, before, after })
+  }
+
   async execute(step: Step) {
+    if (step.step === "elapse") {
+      requireFact(Number.isSafeInteger(step.ms) && step.ms >= 1 && step.ms <= 240_000, "Missing finite commissioned plan window")
+      await Bun.sleep(step.ms)
+      return
+    }
+    if (step.step === "store-hold") {
+      requireFact(!this.#guards.size && !Object.hasOwn(this.facts, `${step.as}.held.at`), "Registry guard already held or recorded")
+      const anchor = this.boots.get("a") ?? this.boots.get("b")
+      requireFact(anchor, "Guard hold needs an exact already-started fixture home")
+      const guard = await holdRegistry(this.homes, anchor.child, process.platform === "win32", 60_000)
+      this.facts[`${step.as}.held.at`] = guard.heldAt
+      this.#guards.set(step.as, guard)
+      return
+    }
+    if (step.step === "store-release") {
+      const guard = this.#guards.get(step.as)
+      requireFact(guard, "No matching owned registry hold to release")
+      if (this.caseID === "K-H-PASSIVE") {
+        const attempt = this.calls.get("note")
+        requireFact(attempt?.side === "a" && attempt.result.state === "completed" && this.metadata.note.delivery === "owed",
+          "Expected the real pending first delivery result under the held guard")
+        const wait = await waitForFirstNoSend(this.home("a"), outcomeItem(this.metadata, "note"), attempt.result)
+        await writeNew(path.join(this.homes.run.privateDir, "passive-first-wait-probe.json"), {
+          scope: "Live typed fixture read used only to release after the first counted pre-byte outcome; not verdict evidence", ...wait,
+        })
+      }
+      const released = await guard.release()
+      this.#guards.delete(step.as)
+      this.facts[`${step.as}.released.at`] = released.releasedAt
+      await writeNew(path.join(this.homes.run.privateDir, `registry-window-${step.as}.json`), released)
+      return
+    }
     if (step.step === "fact") {
       requireFact(!this.#failureFact, "At most one failure-count fact may be pending")
       // The declaration precedes the K status poll. Count the exact child's events at its later stop,
@@ -298,6 +383,15 @@ export class TrancheDriver {
         return
       }
       case "reply": return this.reply(side, step)
+      case "prompt": {
+        const responder = this.#pending(side, step.text)
+        requireFact(responder, "An exact planned reply must precede the native prompt")
+        const id = prepared(step.session)
+        requireFact(!responder.recipient || responder.recipient === id, "The native prompt conflicts with its planned recipient")
+        responder.recipient = id
+        await prompt(home, id, step.text)
+        return
+      }
       case "unhold": {
         const responder = this.#pending(side, step.to)
         requireFact(responder?.unhold, "No exact planned model hold to release")
@@ -322,11 +416,46 @@ export class TrancheDriver {
         if (step.as) this.status[step.as] = output
         return
       }
+      case "arm": {
+        const { cut, action, fire } = step.cut
+        const { carrier } = this.running(side)
+        const start = await carrier.arm({ name: cut, action, repeat: fire })
+        this.#armCursors.set(`${side}:${cut}:${action}`, start)
+        return
+      }
       case "reached": {
         const { carrier } = this.running(side)
-        const cut = await carrier.cut(step.cut)
+        const cut = await carrier.cut(step.cut, this.#armCursors.get(`${side}:${step.cut}:hold`) ?? 0, "hold")
         requireFact(cut.action === "hold" && !this.#held.has(side), "Expected exactly one reached hold for this proof")
         this.#held.set(side, cut)
+        return
+      }
+      case "notice": {
+        const item = outcomeItem(this.metadata, step.item)
+        const id = prepared(step.session)
+        if (this.#cancel?.expected.task === item && this.#cancel.caller === id) {
+          requireFact(step.contains === "Cancel of", "The cancel's plan expects a different native notice")
+          this.status[step.as] = await this.cancelNotice(step.within)
+        } else {
+           requireFact(step.item === "note" && step.contains === "was delivered to", "No exact native notice selector for this plan")
+           const [notice] = await until(async () => {
+             const candidates = await nativeNoticeCandidates(home, id, item, (text) => text.includes(step.contains))
+             requireFact(candidates.length <= 1, "Duplicate native delivery notice")
+             if (!candidates.length) return
+             const matches = await nativeStoredNotices(home, id, item, this.passiveMatcher(item))
+             requireFact(matches.length === 1 && matches[0].id === candidates[0].id,
+               "Native delivery notice lacks the exact held-case text or stored-notice marker")
+             return matches
+          }, step.within, "native marked passive notice")
+          this.status[step.as] = notice.text
+        }
+        return
+      }
+      case "notices": {
+        requireFact(step.item === "note" && step.contains === "was delivered to", "No exact native stored-notice selector for this plan")
+        const item = outcomeItem(this.metadata, step.item)
+        this.facts[step.as] = (await nativeNoticeCandidates(home, prepared(step.session), item,
+          (text) => text.includes(step.contains))).length
         return
       }
       case "release": {
@@ -365,8 +494,12 @@ export class TrancheDriver {
     }
   }
 
-  releaseInFlight() {
+  async releaseInFlight() {
     const failures: string[] = []
+    for (const [name, guard] of this.#guards) {
+      try { await guard.release() } catch { failures.push(name) }
+    }
+    this.#guards.clear()
     for (const reply of this.#replies) reply.unhold?.()
     for (const [side, cut] of this.#held) {
       try { this.running(side).carrier.resume(cut) } catch { failures.push(side) }
@@ -379,20 +512,25 @@ export class TrancheDriver {
     requireFact(!this.#failureFact, "A requested post-rerun failure count was not observed")
     if (plan.case === "K-H-SMOKE") {
       const a = this.snapshots.a
-      const b = this.snapshots.b
       const start = outcomeItem(this.metadata, "start")
-      const queued = outcomeItem(this.metadata, "queued")
       requireFact(a?.outbox.some((row) => row.id === start && row.kind === "start" && row.peer_session === this.#startRecipient),
         "Stopped A must name the same started B session that gave the native first reply")
+    }
+    if (plan.case === "K-H-SMOKE" || plan.case === "K-H-RETRY" || plan.case === "K-H-RETRY control") {
+      const b = this.snapshots.b
+      const queued = outcomeItem(this.metadata, "queued")
       const from = this.installed.a.service
       const to = this.installed.b.service
       const cancelled = b?.receipts.find((row) => row.id === this.#cancelOutcomeItem && row.kind === "cancel" &&
         row.target === queued && row.peer_service === from && row.decision === "accepted")
-      requireFact(a.outbox.some((row) => row.id === this.#cancelOutcomeItem && row.kind === "cancel" && row.task === queued &&
-        row.peer_service === to && row.delivery === "accepted") && cancelled?.result?.kind === "cancelled" &&
+      const sent = this.snapshots.a?.outbox.find((row) => row.id === this.#cancelOutcomeItem && row.kind === "cancel" && row.task === queued &&
+        row.peer_service === to && row.delivery === "accepted")
+      requireFact(sent && cancelled?.result?.kind === "cancelled" &&
         object(cancelled.result.input).kind === "withdrawn-before-read" &&
         b?.peerRows.some((row) => row.id === queued && row.peer_service === from && row.state === "cancelled" && row.read_seq === null),
         "The exact native continuation must identify the accepted cancel and B's still-unread target")
+      this.facts["cancel.attempts"] = sent.attempts
+      this.facts["cancel.claimed.at"] = sent.last_attempt_at
     }
     const verdict = verdicts[plan.case](this.observation)
     await writeNew(path.join(this.homes.run.privateDir, "tranche-evidence.json"), {
@@ -441,7 +579,7 @@ export async function runInitialPlan(
     driver.model.assertConsumed()
     return await driver.evidence(plan)
   } finally {
-    const unreleased = driver.releaseInFlight()
+    const unreleased = await driver.releaseInFlight()
     // Secondary diagnostic only; preserve the primary case failure and let Homes.close prove or report final teardown.
     await writeNew(path.join(driver.homes.run.privateDir, "tranche-progress.json"), {
       case: plan.case, completed, next: plan.steps[completed]?.step, status: driver.status, facts: driver.facts, unreleased,

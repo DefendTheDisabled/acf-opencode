@@ -10,6 +10,11 @@ export const fixtureAgent = "fixture"
 type ResolvedReply = { readonly text: string } | { readonly tool: Tool; readonly args: unknown }
 type Reply = ResolvedReply | { readonly tool: Tool; readonly resolve: () => Promise<unknown> }
 type NoticeCue = { readonly role: "notice"; readonly task: string; readonly before: string; readonly after: string }
+type FixtureInputCue = {
+  readonly role: "fixture-input"
+  readonly text: string
+  readonly peer?: { readonly kind: "task" | "message"; readonly from: string; readonly clockLabel: string }
+}
 export type CancelText = { readonly task: string; readonly accepted: string; readonly pending: string }
 type CancelShape = "inline" | "pending"
 type CancelContinuation = CancelText & { readonly role: "cancel-continuation"; readonly after: string }
@@ -25,6 +30,7 @@ export type Intent = {
     | CancelContinuation
     | AcceptedCancelNotice
     | NoticeCue
+    | FixtureInputCue
   readonly reply: Reply
   readonly expectRemoteField?: boolean
   readonly expectInterlink?: boolean
@@ -87,6 +93,7 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
     switch (cue.role) {
       case "title": return title && (title[1] === cue.text || title[1]?.endsWith(`\n${cue.text}`))
       case "user": return !title && text.includes(cue.text)
+      case "fixture-input": return !title && matchesFixtureInput(exactToolText(tail?.content) ?? "", cue) && tail?.role === "user"
       case "tool": return matchedCall(tail)
       case "notice": return matchesNotice(text, cue)
       case "cancel-continuation": return cancelShape !== undefined
@@ -116,6 +123,28 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
 const noticeHeader =
   /^\[Interlink notice · task (msg_[A-Za-z0-9_-]+) · \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}\]$/
 const timeText = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2}$/
+
+/** Full native input, not a substring cue. Only the producer's fresh item and clock fields vary. */
+function matchesFixtureInput(input: string, cue: FixtureInputCue) {
+  const peer = cue.peer
+  if (!peer) return input === cue.text
+  const newline = input.indexOf("\n")
+  if (newline < 0 || input.slice(newline + 1) !== cue.text) return false
+  const prefix = `[Interlink ${peer.kind} · from ${peer.from} · `
+  const header = input.slice(0, newline)
+  if (!header.startsWith(prefix) || !header.endsWith("]")) return false
+  const field = header.slice(prefix.length, -1)
+  const nativeClock = (value: string) => {
+    const [received, sent, ...extra] = value.split(" · sent ")
+    if (extra.length || !timeText.test(received)) return false
+    if (sent === undefined) return true
+    const suffix = ` (${peer.clockLabel}'s clock)`
+    return sent.endsWith(suffix) && timeText.test(sent.slice(0, -suffix.length))
+  }
+  if (peer.kind === "message") return nativeClock(field)
+  const task = /^task msg_[A-Za-z0-9_-]+ · (.+)$/.exec(field)
+  return task !== null && nativeClock(task[1])
+}
 
 export function matchesNotice(input: string, cue: NoticeCue) {
   const [header, body, ...extra] = input.split("\n")

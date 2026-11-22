@@ -373,16 +373,39 @@ describe("qualification scoring and export", () => {
       const credentials = [{ kind: "text", bytes: secret }] as const
       await expect(publish(run, [a], [pass], start, 0, [])).rejects.toThrow("Missing owned password inventory")
       await expect(
-        publish(run, [a], [pass], start, 0, credentials, { "Fixture-Proof.json": { value: secret } }),
+        publish(run, [a], [pass], start, 0, credentials, { "Fixture-Proof.json": { caseID: a.id, data: { value: secret } } }),
       ).rejects.toThrow("no result written")
       expect(await readdir(results)).toEqual([])
       const report = await publish(run, [a], [pass], start, 0, credentials, {
-        "Fixture-Proof.json": { value: "FixtureNonsecret" },
+        "Fixture-Proof.json": { caseID: a.id, data: { value: "FixtureNonsecret" } },
       })
       const bytes = await Bun.file(path.join(results, "Fixture-Proof.json")).bytes()
       expect(report.artifacts["Fixture-Proof.json"]).toBe(digest(bytes))
       expect((await Bun.file(path.join(results, "report.json")).json()).complete).toBe(true)
       await expect(writeFile(path.join(results, "report.json"), "other", { flag: "wx" })).rejects.toThrow()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("only the artifact's own final passing producer can publish it", async () => {
+    const dir = await mkdtemp(path.join(await canonical(os.tmpdir(), "folder"), "Fixture-"))
+    try {
+      const results = path.join(dir, "results")
+      await mkdir(results)
+      const run = { root: dir, results, start }
+      const credentials = [{ kind: "text", bytes: "FixtureSecretAtLeastSixteen" }] as const
+      const missing = { ...a, id: "Fixture-Missing" }
+      const candidate = (caseID: string) => ({ "Fixture-Proof.json": { caseID, data: { value: "FixtureNonsecret" } } })
+      await expect(publish(run, [a], [pass], start, 0, credentials, candidate(missing.id))).rejects.toThrow("scheduled producing case")
+      expect(await readdir(results)).toEqual([])
+      const report = await publish(run, [a, missing], [pass], start, 1, credentials, {
+        ...candidate(a.id),
+        "Fixture-Missing-Proof.json": { caseID: missing.id, data: { value: "FixtureOther" } },
+      })
+      expect(report.result.map((row) => row.result)).toEqual(["invalidated", "not-run"])
+      expect(report.artifacts).toEqual({})
+      expect(await readdir(results)).toEqual(["report.json"])
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

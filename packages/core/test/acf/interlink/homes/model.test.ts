@@ -25,6 +25,23 @@ test("old cue, wrong tool or absent remote field cannot select the send response
   expect(() => matchIntent(body, { ...task, expectRemoteField: false })).toThrow("remote service field")
 })
 
+test("an exact planned prompt and peer input reject a different sender, kind or any extra text", () => {
+  const from = "fixture:fixture%2Fscripted%3Adefault@FixtureProject:ses_000000:Local%20device:FixtureA"
+  const text = "Fixture payload"
+  const request = (content: string) => ({ ...body, messages: [{ role: "user", content }] })
+  const intent: Intent = { label: "FixtureExactPeer", cue: { role: "fixture-input", text }, reply: { text: "Fixture reply" } }
+  const peer: Intent = { ...intent, cue: { role: "fixture-input", text, peer: { kind: "message", from, clockLabel: "FixtureA" } } }
+  const native = `[Interlink message · from ${from} · 2000-01-01 00:00 +00:00]\n${text}`
+  const later = native.replace("]\n", " · sent 1999-12-31 23:58 +00:00 (FixtureA's clock)]\n")
+  expect(matchIntent(request(text), intent).remoteField).toBe(true)
+  expect(matchIntent(request(native), peer).remoteField).toBe(true)
+  expect(matchIntent(request(later), peer).remoteField).toBe(true)
+  for (const confusable of [text, native + "\nExtra", native.replace("FixtureA", "FixtureB"), native.replace("Interlink message", "Interlink task"),
+    later.replace("FixtureA's clock", "FixtureB's clock"), later.replace("1999-12-31", "unknown")])
+    expect(() => matchIntent(request(confusable), peer)).toThrow("Latest native input")
+  expect(() => matchIntent(request("Old text " + text), intent)).toThrow("Latest native input")
+})
+
 test("tool follow-up accepts the latest matching tool call, not a lookalike result", () => {
   const finish: Intent = {
     label: "FixtureFinish",

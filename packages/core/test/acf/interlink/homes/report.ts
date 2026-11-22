@@ -16,6 +16,8 @@ export type Receipt = {
   readonly invalidation?: string
 }
 
+export type CaseArtifact = { readonly caseID: string; readonly data: unknown }
+
 export function digest(value: string | Uint8Array) {
   return createHash("sha256").update(value).digest("hex")
 }
@@ -100,7 +102,7 @@ export async function publish(
   end: Fingerprint | undefined,
   unresolved: number,
   credentials: readonly OwnedCredential[],
-  artifacts: Readonly<Record<string, unknown>> = {},
+  artifacts: Readonly<Record<string, CaseArtifact>> = {},
 ) {
   const scorecard = score(schedule, observed, { start: run.start, end, unresolved })
   if (observed.some((row) => row.result === "passed") && !credentials.some((item) => item.kind === "text"))
@@ -120,9 +122,12 @@ export async function publish(
   )
     throw new Error("Credential scan calibration failed")
   const serialized = new Map(
-    Object.entries(artifacts).map(([name, data]) => {
+    Object.entries(artifacts).flatMap(([name, { caseID, data }]) => {
       if (!/^Fixture-[a-zA-Z0-9-]+\.json$/.test(name)) throw new Error("Invalid public evidence name")
-      return [name, `${JSON.stringify(data, null, 2)}\n`] as const
+      const producer = scorecard.result.find((row) => row.id === caseID)
+      if (!producer) throw new Error("Public evidence must name a scheduled producing case")
+      // An invalidated, unsupported or missing row can leave private diagnostics, not a native corpus export.
+      return producer.result === "passed" ? [[name, `${JSON.stringify(data, null, 2)}\n`] as const] : []
     }),
   )
   const report = {

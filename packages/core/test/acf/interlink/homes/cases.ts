@@ -2,17 +2,18 @@
 import path from "node:path"
 import { meets } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
+import { passiveCorpusEvidence } from "./collector-passive"
 import { controlled, enrolledReference, holdRegistry, liveIncarnation, loadRun, peerHelper, pilot, pilotCase, probeRegistry, signedFixtureAddress, vaultCredentials, workerObservations } from "./control"
 import { type Home, Homes, type Owned, until } from "./home"
 import { entry, fingerprint, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
-import { digest, type Case, type Receipt, publish } from "./report"
+import { digest, type Case, type CaseArtifact, type Receipt, publish } from "./report"
 import {
   canonicalSmoke, listenerOffControl, projectPolicyControl, remoteStatusControl, sameServiceControl, smokeCases,
   smokeComparisons,
 } from "./smoke"
 import { TrancheDriver, runInitialPlan } from "./tranche"
-import { foundSession, initialCases, initialSuite, selectedPlan, type InitialSuite } from "./tranche-operands"
+import { foundSession, initialCases, initialSuite, outcomeItem, selectedPlan, type InitialSuite } from "./tranche-operands"
 
 type Suite = "pilot" | "pair" | "smoke" | "n-registry-control" | "n-address-control" | InitialSuite
 type Model = ReturnType<typeof scriptedModel>
@@ -250,13 +251,14 @@ const hCase = (suite: InitialSuite): Case => ({
   id: initialCases[suite], lane: "instrumented",
   qualification: windows ? "Windows, instrumented (fixture ancestry and owned carrier)" : "ELF Linux, instrumented (owned carrier)",
 })
+const passiveExportCase: Case = { ...hCase("h-passive"), id: "Fixture-Collector-Passive-Fact" }
 
 function trancheCases(suite: InitialSuite): readonly Case[] {
   return [rows.provision, ...(windows ? [rows.refusal, rows.ordinaryWindows, rows.wrongOwner] : []), hEnrolled,
-    ...(suite === "h-smoke" ? smokeComparisons(windows) : []), hCase(suite)]
+    ...(suite === "h-smoke" ? smokeComparisons(windows) : []), hCase(suite), ...(suite === "h-passive" ? [passiveExportCase] : [])]
 }
 
-async function trancheRun(homes: Homes, model: Model, attempt: Attempt, suite: InitialSuite, plan: ReturnType<typeof selectedPlan>) {
+async function trancheRun(homes: Homes, model: Model, attempt: Attempt, suite: InitialSuite, plan: ReturnType<typeof selectedPlan>): Promise<Readonly<Record<string, CaseArtifact>>> {
   const boot = bootPlan(homes)
   const { a, b } = await provision(homes, attempt, model, suite === "h-smoke"
     ? (home) => sameServiceControl(home, model, attempt) : async () => {})
@@ -268,7 +270,7 @@ async function trancheRun(homes: Homes, model: Model, attempt: Attempt, suite: I
       facts: { a: digest(value.a.service), b: digest(value.b.service) },
     } }
   })
-  const driver = new TrancheDriver(homes, model, installed)
+  const driver = new TrancheDriver(homes, model, installed, plan.case)
   await attempt(hCase(suite), async () => {
     const verdict = await runInitialPlan(driver, plan, suite === "h-smoke" ? {
       async atLinkedPair() {
@@ -291,9 +293,27 @@ async function trancheRun(homes: Homes, model: Model, attempt: Attempt, suite: I
     return { value: undefined, proof: {
       observation: "The real managed-home plan, native tool turns and K's stopped-state verdict passed",
       control: "Exact owned cut actions and actual input/results, judged by K's separate plan and verdict; no offline seeds",
-      facts: { checks: verdict.checks.length, ...(suite === "h-smoke" ? { cancelShape: driver.facts["cancel.shape"] } : {}) },
+      facts: { checks: verdict.checks.length, ...(driver.facts["cancel.shape"] ? { cancelShape: driver.facts["cancel.shape"] } : {}) },
     } }
   })
+  if (suite !== "h-passive") return {}
+  const data = await attempt(passiveExportCase, async () => {
+    const stopped = driver.snapshots.a
+    const text = driver.status.delivered
+    requireFact(stopped && typeof text === "string", "Missing the same H run's stopped passive observation")
+    const evidence = await passiveCorpusEvidence(homes, a, stopped, {
+      item: outcomeItem(driver.metadata, "note"), caller: foundSession(driver.sessions, "a.caller", "a").id, text,
+    })
+    return {
+      value: { platform: process.platform, qualification: passiveExportCase.qualification, source: homes.run.start, ...evidence },
+      proof: {
+        observation: "Exported the genuine native stored notice from this stopped fixture",
+        control: "The actual accepted second-attempt outbox named exactly this unwaking native row. No new producer or collector verdict",
+        facts: { storedNoticeSha256: evidence.storedNotice.dataSha256 },
+      },
+    }
+  })
+  return { "Fixture-Collector-Passive.json": { caseID: passiveExportCase.id, data } }
 }
 
 async function execute(suite: Suite, file: string) {
@@ -305,6 +325,7 @@ async function execute(suite: Suite, file: string) {
       suite === "n-registry-control" ? [registryControlCase] : suite === "n-address-control" ? [addressControlCase] : [])]
   const homes = new Homes(run)
   const observed: Receipt[] = []
+  let artifacts: Readonly<Record<string, CaseArtifact>> = {}
   let model: Model | undefined
   let interrupted = false
   const checked = () => {
@@ -348,7 +369,7 @@ async function execute(suite: Suite, file: string) {
     else if (suite === "pair") await pair(homes, attempt, undefined, async () => {})
     else {
       model = scriptedModel(run.ports.model)
-      if (initialSuite(suite) && plan) await trancheRun(homes, model, attempt, suite, plan)
+      if (initialSuite(suite) && plan) artifacts = await trancheRun(homes, model, attempt, suite, plan)
       else if (suite === "n-registry-control") await registryControl(homes, model, attempt)
       else if (suite === "n-address-control") await addressControl(homes, model, attempt)
       else await canonicalSmoke(homes, model, attempt, (plain) => pair(homes, attempt, model, plain))
@@ -381,7 +402,7 @@ async function execute(suite: Suite, file: string) {
     ...homes.passwords(),
     ...(model ? [{ kind: "text" as const, bytes: model.password }] : []),
     ...(await vaultCredentials(run)),
-  ])
+  ], artifacts)
   console.log(
     JSON.stringify({
       suite,

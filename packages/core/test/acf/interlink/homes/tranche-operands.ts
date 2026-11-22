@@ -8,6 +8,10 @@ export const initialCases = {
   "h-nh1-held": "K-FI-NH1 (d) held",
   "h-nh1-failed": "K-FI-NH1 (d) failed",
   "h-nh1-recovered": "K-FI-NH1 (d) recovered",
+  "h-retry": "K-H-RETRY",
+  "h-retry-control": "K-H-RETRY control",
+  "h-passive": "K-H-PASSIVE",
+  "h-passive-control": "K-H-PASSIVE control",
 } as const
 export type InitialSuite = keyof typeof initialCases
 type FixtureSession = { readonly side: Side; readonly id: string }
@@ -38,6 +42,10 @@ export function selectedPlan(suite: InitialSuite): Plan {
   const allowed = new Set<Step["step"]>([
     "start", "stop", "helper", "session", "reply", "unhold", "call", "settle", "until", "reached", "release", "read", "fact",
   ])
+  if (suite === "h-retry" || suite === "h-retry-control") allowed.add("notice")
+  if (suite === "h-retry") for (const step of ["store-hold", "store-release", "elapse"] as const) allowed.add(step)
+  if (suite === "h-passive" || suite === "h-passive-control") for (const step of ["prompt", "notices"] as const) allowed.add(step)
+  if (suite === "h-passive") for (const step of ["arm", "store-hold", "store-release", "notice"] as const) allowed.add(step)
   const plan = plans[initialCases[suite]]
   if (!plan.setup.a || !plan.setup.b || plan.setup.copy || plan.judgedOn)
     throw new Error("Expected the separately executed two-home plan")
@@ -48,6 +56,14 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if (step.step === "helper" && (step.action !== "retire" || step.background || step.when))
       throw new Error("Only the synchronous stopped smoke retirement is commissioned")
     if (step.step === "fact") facts.push(failureFact(step.name))
+    if ((step.step === "store-hold" || step.step === "store-release") && step.as !== "guard")
+      throw new Error("No commissioned guard with that name")
+    if (step.step === "arm" && (step.home !== "a" || step.cut.cut !== "k.claim.after-commit" ||
+        step.cut.action !== "hold" || step.cut.fire !== "once"))
+      throw new Error("Expected only the commissioned first-claim hold")
+    if ((step.step === "notice" || step.step === "notices") && (step.home !== "a" ||
+        step.session !== "a.caller" || (step.item !== "note" && step.item !== "queued")))
+      throw new Error("No exact native notice proof for this plan operand")
   }
   const bootCuts = plan.steps.flatMap((step) => step.step === "start" && step.home === "a" ? step.boot?.cuts ?? [] : [])
   const rule = bootCuts[0]

@@ -97,3 +97,29 @@ test("competing actions at one named cut fail before any effect runs", () => {
     ),
   ).toThrow("duplicate fixture cut instruction")
 })
+
+test("a running carrier can re-arm a consumed once rule but not an unconsumed one", async () => {
+  const name = "k.claim.after-commit"
+  const events: CutEvent[] = []
+  const reached = Promise.withResolvers<CutEvent>()
+  const rule = { name, action: "hold", repeat: "once" } as const
+  const plan = fixtureCuts([rule], (event) => {
+    events.push(event)
+    if (event.action === "hold") reached.resolve(event)
+  })
+  expect(() => plan.arm({ name, action: "kill", repeat: "once" })).toThrow("duplicate")
+  const held = Effect.runFork(plan.cut(name))
+  try {
+    const hold = await reached.promise
+    expect(hold.action).toBe("hold")
+    plan.arm({ name, action: "fail", repeat: "once" })
+    expect(plan.resume(hold.sequence + 1)).toBe(false)
+    expect(plan.resume(hold.sequence)).toBe(true)
+    expect(Exit.isSuccess(await Effect.runPromise(Fiber.await(held)))).toBe(true)
+    const second = await Effect.runPromiseExit(plan.cut(name))
+    expect(Exit.isFailure(second) && Cause.hasDies(second.cause)).toBe(true)
+    expect(events.map((event) => [event.sequence, event.action])).toEqual([[1, "hold"], [2, "fail"]])
+  } finally {
+    await Effect.runPromise(Fiber.interrupt(held))
+  }
+})

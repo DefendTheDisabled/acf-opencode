@@ -168,10 +168,22 @@ export async function driveFixtureChild() {
   if (plan.type === "registry-guard") return registryRole(home, plan)
   if (plan.type === "fixture-address") return addressRole(home, plan)
 
-  const { cut, observe, resume } = fixtureCuts(plan.cuts ?? [], (event) => process.send?.(event))
+  const { arm, cut, observe, resume } = fixtureCuts(plan.cuts ?? [], (event) => process.send?.(event))
   const listener = plan.listenerFault === true ? listenerLoss((event) => process.send?.(event)) : undefined
-  const release = (reply: { readonly type?: string; readonly sequence?: number }) => {
+  let lastArm = 0
+  const release = (reply: { readonly type?: string; readonly sequence?: number; readonly instruction?: Parameters<typeof arm>[0] }) => {
     if (typeof reply?.sequence !== "number") return
+    if (reply.type === "arm-cut") {
+      const sequence = reply.sequence
+      try {
+        if (sequence !== ++lastArm || !reply.instruction) throw new Error("Unexpected fixture arm request")
+        arm(reply.instruction)
+        process.send?.({ type: "arm-cut-accepted", sequence, instruction: reply.instruction })
+      } catch {
+        process.send?.({ type: "arm-cut-refused", sequence })
+      }
+      return
+    }
     if (reply.type === "resume") resume(reply.sequence)
     if (reply.type === "close-listener" && listener && !listener.close(reply.sequence))
       process.send?.({ type: "listener-close-refused", sequence: reply.sequence })

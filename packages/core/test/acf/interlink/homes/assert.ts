@@ -56,9 +56,20 @@ function rows<T>(home: Home, sql: string, ...args: (string | number)[]) {
   })
 }
 
-// Legacy canonical waits only. K's H verdicts use stopped snapshots, never this live transaction.
+// Labelled fixture wait-probes only. K's H verdicts use stopped snapshots, never this live transaction.
 function peerWait(home: Home) {
   return fixtureRead(home, (db) => db.transaction(() => readKRows(db))())
+}
+
+/** Advance the held-guard plan only after its first real, counted pre-byte attempt resolved. Not verdict evidence. */
+export function waitForFirstNoSend(home: Home, id: string, call: { session: string; message: string; call: string }) {
+  return until(async () => {
+    const { outbox } = await peerWait(home)
+    const row = outbox.find((entry) => entry.id === id && entry.local_session === call.session &&
+      entry.local_message === call.message && entry.local_call === call.call)
+    if (row?.attempts === 1 && row.delivery === "owed" && row.in_flight === null && row.last_observation?.type === "notSent")
+      return { attempts: row.attempts, nextAttempt: row.next_attempt_at, observation: row.last_observation.observation }
+  }, 5_000, "live typed wait-probe of the first counted pre-byte attempt")
 }
 
 function post(home: Home, endpoint: `/${string}`, payload?: unknown, directory?: string) {
@@ -146,7 +157,7 @@ export async function nativeReplyBetween(home: Home, session: string, toolMessag
     "The pending acknowledgement must succeed separately before admission of the accepted cancel notice")
 }
 
-export async function nativeNotice(
+export async function nativeNoticeReceipt(
   home: Home,
   recipient: string,
   task: string,
@@ -164,7 +175,8 @@ export async function nativeNotice(
   )
   const exact = records.filter(({ text }) => text !== null && (typeof cue === "string" ? text.includes(cue) : cue(text)))
   requireFact(exact.length === 1, "The sweep's active notice does not tie to the exact session and task")
-  const { seq, time } = exact[0]
+  const { seq, time, text } = exact[0]
+  requireFact(text !== null, "The selected native notice has no text")
   if (reply !== undefined) {
     const [assistant] = await rows<{ data: string }>(
       home,
@@ -174,7 +186,39 @@ export async function nativeNotice(
     )
     requireFact(successfulReply(assistant, reply), "The sender did not persist its successful notice reply")
   }
+  return { seq, time, text }
+}
+
+export async function nativeNotice(...args: Parameters<typeof nativeNoticeReceipt>) {
+  const { seq, time } = await nativeNoticeReceipt(...args)
   return { seq, time }
+}
+
+/** Count native notices in both locations. A differently worded or unmarked delivery is still a notice. */
+export async function nativeNoticeCandidates(home: Home, session: string, task: string, match: (text: string) => boolean) {
+  const rowsFound = await rows<{ id: string; data: string; source: "pending" | "history" }>(home,
+    `SELECT id, payload AS data, 'pending' AS source FROM session_inbox WHERE session_id = ? AND type = 'synthetic'
+       AND json_extract(payload, '$.metadata.acf.interlink.kind') = 'notice'
+       AND json_extract(payload, '$.metadata.acf.interlink.task') = ?
+     UNION ALL
+     SELECT id, data, 'history' AS source FROM session_message WHERE session_id = ? AND type = 'synthetic'
+       AND json_extract(data, '$.metadata.acf.interlink.kind') = 'notice'
+        AND json_extract(data, '$.metadata.acf.interlink.task') = ?`, session, task, session, task)
+  return rowsFound.flatMap((row) => {
+    const data = object(JSON.parse(row.data))
+    return typeof data.text === "string" && match(data.text) ? [{ ...row, text: data.text }] : []
+  })
+}
+
+/** A passive receipt additionally requires the exact persisted, native stored-notice marker. */
+export async function nativeStoredNotices(home: Home, session: string, task: string, match: (text: string) => boolean) {
+  return (await nativeNoticeCandidates(home, session, task, match)).filter((row) => {
+    const data = object(JSON.parse(row.data))
+    const meta = object(data.metadata)
+    if (!meta.stored_notice) return false
+    const marker = object(meta.stored_notice)
+    return marker.producer === "interlink" && marker.key === row.id && marker.kind === "event"
+  })
 }
 
 export async function session(home: Home, label: string, mode: "normal" | "project-off" = "normal") {
