@@ -7,13 +7,16 @@ export type Tool = "interlink" | "session_status"
 export const fixtureModel = { providerID: "fixture", id: "scripted" } as const
 export const fixtureAgent = "fixture"
 
+type ResolvedReply = { readonly text: string } | { readonly tool: Tool; readonly args: unknown }
+type Reply = ResolvedReply | { readonly tool: Tool; readonly resolve: () => Promise<unknown> }
+
 export type Intent = {
   readonly label: string
   readonly cue:
     | { readonly role: "user" | "title"; readonly text: string }
     | { readonly role: "tool"; readonly after: string }
     | { readonly role: "cancel-outcome"; readonly after: string; readonly task: string; readonly text: string }
-  readonly reply: { readonly text: string } | { readonly tool: Tool; readonly args: unknown }
+  readonly reply: Reply
   readonly expectRemoteField?: boolean
   readonly expectInterlink?: boolean
   readonly hold?: Promise<void>
@@ -92,7 +95,13 @@ function cancelOutcomeItem(text: string, task: string, outcome: string) {
   return item !== task ? item : undefined
 }
 
-export function streamResponse(reply: Intent["reply"], call: number) {
+export async function resolveReply(reply: Reply): Promise<ResolvedReply> {
+  // A receiver can read the task before the sender records the tool success that supplies its item ID.
+  // Resolve these arguments only for a matched real input, never guess the ID or synthesize a receipt.
+  return "resolve" in reply ? { tool: reply.tool, args: await reply.resolve() } : reply
+}
+
+export function streamResponse(reply: ResolvedReply, call: number) {
   // Ordered exactly as a chat-completions streaming provider: arguments before tool finish, usage after finish.
   const choices = (delta: object, finish_reason: string | null = null) => ({
     choices: [{ index: 0, delta, finish_reason }],
@@ -206,7 +215,7 @@ export function scriptedModel(modelPort: number) {
         })
         if (step.hold) await releaseOrClose(step.hold, closing.signal)
         if (closing.signal.aborted) return new Response(null, { status: 503 })
-        return streamResponse(step.reply, call)
+        return streamResponse(await resolveReply(step.reply), call)
       } catch (error) {
         // Never copy request bodies or provider headers into errors. Parse errors may quote the actual input.
         failures.push({

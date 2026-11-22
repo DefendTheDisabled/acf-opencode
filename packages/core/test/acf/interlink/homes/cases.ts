@@ -1,10 +1,8 @@
 // CP-ocp-115: explicit functional lanes. H failure cases belong to their owning case adapters.
-import { readFile } from "node:fs/promises"
 import path from "node:path"
-import { isServiceID } from "../../../../src/acf/interlink/network/format"
-import { controlled, loadRun, peerHelper, pilot, pilotCase, vaultCredentials } from "./control"
+import { controlled, enrolledReference, loadRun, peerHelper, pilot, pilotCase, vaultCredentials } from "./control"
 import { type Home, Homes, type Owned } from "./home"
-import { canonical, entry, fingerprint, object, writeNew } from "./manifest"
+import { entry, fingerprint, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
 import { digest, type Case, type Receipt, publish } from "./report"
 import { canonicalSmoke, smokeCases } from "./smoke"
@@ -59,33 +57,6 @@ function bootPlan(homes: Homes) {
       return peerHelper(homes, home, "retire", { fixtureAncestry: windows, grant })
     },
   }
-}
-
-async function enrolledReference(homes: Homes, home: Home, result: unknown) {
-  const reply = object(result)
-  const ref = object(reply.reference)
-  if (
-    reply.type !== "enrolled" ||
-    reply.reused !== false ||
-    !isServiceID(ref.serviceID) ||
-    typeof ref.homeGrantID !== "string" ||
-    !/^grt_[A-Za-z0-9_-]{22}$/.test(ref.homeGrantID) ||
-    typeof ref.homeRoot !== "string" ||
-    path.relative(home.roots.home, ref.homeRoot) !== "" ||
-    typeof ref.vault !== "string" ||
-    path.relative(homes.run.vault, ref.vault) !== ""
-  )
-    throw new Error("Stopped helper did not return a fresh exact fixture reference")
-  const stored = object(JSON.parse(await readFile(await canonical(home.reference, "file"), "utf8")))
-  if (
-    stored.serviceID !== ref.serviceID ||
-    stored.homeGrantID !== ref.homeGrantID ||
-    stored.bindingID !== ref.bindingID ||
-    stored.homeRoot !== ref.homeRoot ||
-    stored.vault !== ref.vault
-  )
-    throw new Error("Helper answer does not match the actual reference")
-  return { home, service: ref.serviceID, grant: ref.homeGrantID }
 }
 
 async function pair(

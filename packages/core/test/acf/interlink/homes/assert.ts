@@ -13,6 +13,9 @@ type Call = {
   readonly output: string
   readonly metadata: unknown
 }
+type ToolTerminal =
+  | (Call & { readonly state: "completed" })
+  | (Omit<Call, "metadata"> & { readonly state: "error" })
 type Item = {
   readonly id: string
   readonly delivery: string
@@ -181,21 +184,41 @@ export async function tool(
   remoteField?: boolean,
   cancelOutcome?: { readonly task: string; readonly text: string },
 ): Promise<Call> {
+  armTool(model, side, label, { role: "user", text: label }, { tool: name, args }, { remoteField, cancelOutcome })
+  await prompt(home, session, label)
+  const result = await settleTool(home, session, model, label, name)
+  requireFact(result.state === "completed", "Scripted invocation did not complete as the real tool")
+  return result
+}
+
+export function armTool(
+  model: Model,
+  side: Side,
+  label: string,
+  cue: Intent["cue"],
+  reply: Extract<Intent["reply"], { readonly tool: Tool }>,
+  options?: { remoteField?: boolean; cancelOutcome?: { readonly task: string; readonly text: string } },
+) {
   model.enqueue(
     side,
     {
       label,
-      cue: { role: "user", text: label },
-      reply: { tool: name, args },
-      expectRemoteField: remoteField,
+      cue,
+      reply,
+      expectRemoteField: options?.remoteField,
     },
     {
       label: `${label}-Complete`,
-      cue: cancelOutcome ? { role: "cancel-outcome", after: label, ...cancelOutcome } : { role: "tool", after: label },
+      cue: options?.cancelOutcome
+        ? { role: "cancel-outcome", after: label, ...options.cancelOutcome }
+        : { role: "tool", after: label },
       reply: { text: "Fixture completed" },
     },
   )
-  await prompt(home, session, label)
+}
+
+/** A planned refusal is terminal evidence too, but never supplies success metadata. */
+export async function settleTool(home: Home, session: string, model: Model, label: string, name: Tool): Promise<ToolTerminal> {
   const started = await seen(model, label)
   await seen(model, `${label}-Complete`)
   await idle(home, session)
@@ -217,8 +240,20 @@ export async function tool(
   requireFact(matches.length === 1, "No unique persisted native tool part for the scripted call")
   const part = object(JSON.parse(matches[0].data))
   const state = object(part.state)
+  requireFact(part.name === name, "Persisted native tool is not the named invocation")
+  const identity = { session, call, message: matches[0].message_id }
+  const terminal = toolOutput(state)
+  return { ...identity, ...terminal }
+}
+
+export function toolOutput(state: Record<string, unknown>) {
+  if (state.status === "error") {
+    const message = object(state.error).message
+    requireFact(typeof message === "string" && message.length > 0, "No persisted native tool refusal text")
+    return { state: "error" as const, output: message }
+  }
   requireFact(
-    part.name === name && state.status === "completed" && Array.isArray(state.content),
+    state.status === "completed" && Array.isArray(state.content),
     "Scripted invocation did not complete as the real tool",
   )
   const output = state.content
@@ -226,7 +261,7 @@ export async function tool(
     .flatMap((part) => (part.type === "text" && typeof part.text === "string" ? [part.text] : []))
     .join("\n")
   requireFact(output !== "", "No persisted native tool output text")
-  return { session, call, message: matches[0].message_id, output, metadata: state.metadata }
+  return { state: "completed" as const, output, metadata: state.metadata }
 }
 
 export function launchMetadata(raw: unknown, expected: { id: string; peer_service: string }) {

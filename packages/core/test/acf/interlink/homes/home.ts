@@ -338,13 +338,24 @@ export class Homes {
   }
 
   async helper(home: Home, launch: Launch) {
-    if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
-    if (this.#children.some((child) => child.home === home && alive(child)) || (await entry(home.registration)))
-      throw new Error("Stopped-home action refused: target not proved stopped")
+    await this.assertStopped(home)
     const child = await this.#spawn(home, launch)
     const code = await deadline(child.process.exited, 40_000)
     if (code === undefined) throw new Error("Stopped-home helper did not exit within its bound")
     return { code, stdout: await Bun.file(child.log.stdout).text(), stderr: await Bun.file(child.log.stderr).text() }
+  }
+
+  /** The stopped snapshot lane is not available to an arbitrary path or to a live fixture. */
+  async offlineDatabase(home: Home) {
+    await this.assertStopped(home)
+    await verifyHome(this.run, home)
+    return canonical(home.roots.database, "file")
+  }
+
+  private async assertStopped(home: Home) {
+    if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
+    if (this.#children.some((child) => child.home === home && alive(child)) || (await entry(home.registration)))
+      throw new Error("Stopped-home action refused: target not proved stopped")
   }
 
   async stop(child: Owned, mode: "graceful" | "crash" = "graceful") {

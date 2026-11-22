@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import type { ControlPlan, CutEvent } from "../../../../../cli/script/interlink-homes-controls"
 import { readBirth } from "../../../../../cli/test/fixture/owned-process"
+import { isServiceID } from "../../../../src/acf/interlink/network/format"
 import { cliArgv, helperArgs, Homes, type Home, type Launch, type Owned, until } from "./home"
 import { absolute, allocate, canonical, entry, object, parseInput, type Run } from "./manifest"
 import { type OwnedCredential, type Receipt } from "./report"
@@ -119,6 +120,33 @@ export async function peerHelper(
     entry: path.join(run.build, "packages", "cli", script),
   })
   return { ...child, result: child.code === 0 ? object(JSON.parse(child.stdout)) : undefined }
+}
+
+export async function enrolledReference(homes: Homes, home: Home, result: unknown) {
+  const reply = object(result)
+  const ref = object(reply.reference)
+  if (
+    reply.type !== "enrolled" ||
+    reply.reused !== false ||
+    !isServiceID(ref.serviceID) ||
+    typeof ref.homeGrantID !== "string" ||
+    !/^grt_[A-Za-z0-9_-]{22}$/.test(ref.homeGrantID) ||
+    typeof ref.homeRoot !== "string" ||
+    path.relative(home.roots.home, ref.homeRoot) !== "" ||
+    typeof ref.vault !== "string" ||
+    path.relative(homes.run.vault, ref.vault) !== ""
+  )
+    throw new Error("Stopped helper did not return a fresh exact fixture reference")
+  const stored = object(JSON.parse(await readFile(await canonical(home.reference, "file"), "utf8")))
+  if (
+    stored.serviceID !== ref.serviceID ||
+    stored.homeGrantID !== ref.homeGrantID ||
+    stored.bindingID !== ref.bindingID ||
+    stored.homeRoot !== ref.homeRoot ||
+    stored.vault !== ref.vault
+  )
+    throw new Error("Helper answer does not match the actual reference")
+  return { home, service: ref.serviceID, grant: ref.homeGrantID }
 }
 
 // N stores these owned PKCS#8 keys in the private vault. Scan only those generated for this run, never another vault.

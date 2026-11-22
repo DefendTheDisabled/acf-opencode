@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { type Intent, matchIntent, modelConfig, streamResponse } from "./model"
+import { type Intent, matchIntent, modelConfig, resolveReply, streamResponse } from "./model"
 
 const body = {
   model: "scripted",
@@ -106,6 +106,32 @@ test("stream has arguments before finish and usage before DONE, with a separate 
   expect(events[3]).toContain('"total_tokens":11')
   expect(events[4]).toBe("[DONE]")
   expect(await streamResponse({ text: "Fixture only" }, 8).text()).not.toContain("tool_calls")
+})
+
+test("a matched receiver can defer its return arguments until the actual sender result supplies an item", async () => {
+  const source = Promise.withResolvers<string>()
+  let calls = 0
+  let finished = false
+  const reply = {
+    tool: "interlink" as const,
+    resolve: async () => {
+      calls++
+      return { task: await source.promise }
+    },
+  }
+  const intent = { ...task, reply }
+  expect(() => matchIntent({ ...body, messages: [{ role: "user", content: "FixtureUnrelated" }] }, intent)).toThrow()
+  expect(calls).toBe(0)
+  expect(matchIntent(body, intent).remoteField).toBe(true)
+  const encoded = resolveReply(reply).then((resolved) => {
+    finished = true
+    return streamResponse(resolved, 7).text()
+  })
+  expect(calls).toBe(1)
+  expect(finished).toBe(false)
+  source.resolve("msg_000000FixtureObserved")
+  expect(await encoded).toContain("msg_000000FixtureObserved")
+  expect(calls).toBe(1)
 })
 
 test("model config uses built-in provider at the one explicit loopback route", () => {
