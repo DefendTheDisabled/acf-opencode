@@ -453,6 +453,31 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
     }
   })
 
+  test.skipIf(!windows)("Windows: a locator names the opened vault by object, never by folded spelling", async () => {
+    await using root = await tmpdir("peer-locates-fold-")
+    const io = await backend()
+    try {
+      const real = join(root.path, "STRASSE"),
+        lookalike = join(root.path, "Straße")
+      await mkdir(real)
+      const store = await Store.open(join(real, "vault"), { create: true })
+      try {
+        // Created after the open: JavaScript folds both names to STRASSE, NTFS keeps two folders.
+        await mkdir(lookalike)
+        io.directory(join(lookalike, "vault"), true)
+        expect([
+          store.locates(join(real, "vault")),
+          store.locates(join(lookalike, "vault")),
+          store.locates(join(root.path, "Fixture-missing")),
+        ]).toEqual([true, false, false])
+      } finally {
+        store.close()
+      }
+    } finally {
+      io.close()
+    }
+  })
+
   test("an existing vault that disappears after it was resolved is refused, never recreated", async () => {
     await using root = await tmpdir("peer-custody-gone-")
     const io = await backend()

@@ -53,12 +53,15 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     return await inspectTarget(
       target,
       paths,
-      await commissionedVault(target).catch((error) => {
-        if (error instanceof startup.OperatorError) throw error
-        return undefined // Unresolvable: reported beside the other observations.
-      }),
+      await commissionedVault(target).then(
+        (located) => located.vault,
+        (error) => {
+          if (error instanceof startup.OperatorError) throw error
+          return undefined // Unresolvable: reported beside the other observations.
+        },
+      ),
     )
-  const vault = await commissionedVault(target)
+  const { vault, existed } = await commissionedVault(target)
   // Before the store opens, a locator is compared by real path; afterwards, with the store actually opened.
   let opening: Store.Vault | undefined
   const isThisVault = async (other: string) => (opening ? opening.locates(other) : await sameVault(vault, other))
@@ -89,6 +92,10 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     repair: action === "repair-permissions",
     // New or extended authority needs a vault no other account can rename or replace; retirement is never blocked.
     ancestors: action === "enroll" || action === "renew",
+    // The folder approved above, as the store itself resolves it before any write: same existence, same location.
+    // The published locator is that approved path, which the store has just resolved to the folder it opened.
+    expect: existed ? "existing" : "new",
+    outside: [target.home, target.data, target.state],
   }))
   opening = store
   const lease = store.lease(
@@ -165,8 +172,10 @@ async function sameVault(a: string, b: string) {
 
 /** Resolved once, its final alias too, so the location checked, the store opened and the locator are one folder. */
 async function commissionedVault(target: Target) {
+  let existed = true
   const vault = await realpath(target.vault).catch(async (error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw new Error("Vault path unresolved")
+    existed = false
     return path.join(await realpath(path.dirname(target.vault)), path.basename(target.vault))
   })
   if (
@@ -175,7 +184,7 @@ async function commissionedVault(target: Target) {
     startup.beneath(vault, target.home)
   )
     throw new startup.OperatorError("The vault must be outside the commissioned home and its copy roots")
-  return vault
+  return { vault, existed }
 }
 
 const databaseObservation =
@@ -275,6 +284,15 @@ async function inspectTarget(
     if (prior !== null && identity === true) return result(identity, inspect(store, paths, prior.reference))
     const found = unreferenced(store, paths)
     if (found.type === "none") return result(identity, { unreferenced: found })
+    // A reference naming this very grant through a locator that no longer leads here is not a lost enrollment.
+    if (prior !== null && found.homeGrantID === prior.reference.homeGrantID)
+      return result(identity, {
+        authority: {
+          type: "unavailable" as const,
+          observation:
+            "The reference names this vault's grant, but its vault locator does not lead to this vault. Do not retire the grant as unreferenced; restore the recorded vault path or inspect the vault it names.",
+        },
+      })
     // Retirement is advised only if the reference read before the vault is still the one there.
     const again = await read()
     const unchanged =

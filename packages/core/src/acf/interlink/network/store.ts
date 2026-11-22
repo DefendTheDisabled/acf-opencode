@@ -611,6 +611,10 @@ export async function open(
     repair?: boolean
     /** Refuse before any write unless only trusted accounts can rename or replace the vault's parent folders. */
     ancestors?: boolean
+    /** The existence the caller observed when it approved this path; a different observation here refuses. */
+    expect?: "new" | "existing"
+    /** Folders the resolved vault must lie outside, and not contain, checked before any write. */
+    outside?: readonly string[]
     controls?: BackendControls
   } = {},
 ): Promise<Vault> {
@@ -624,6 +628,8 @@ export async function open(
     // The real chain (volume GUID / procfs path), so a drive substitution or junction cannot hide an ancestor.
     let real = resolved(backend, path)
     const existed = real !== undefined
+    if (options.expect !== undefined && existed !== (options.expect === "existing"))
+      throw new StoreError("vault", "The vault folder changed after it was selected; nothing was written")
     if (real === undefined && options.create) {
       // A new vault: hold its real parent first, so the folder walked is the one the vault is created in.
       const parent = resolved(backend, dirname(path))
@@ -642,11 +648,12 @@ export async function open(
     }
     // The parent the vault is created in must be the very folder that was held and walked, before and after creation.
     const stable = (folder: string) => {
+      if (!held) return
       let now: BoundObject | undefined
       try {
         now = backend.canonical(folder)
       } catch {}
-      if (held && (!now || !same(now.platformObjectIdentity, held.platformObjectIdentity)))
+      if (!now || !same(now.platformObjectIdentity, held.platformObjectIdentity))
         throw refusal(new RepairRefused(held.canonicalPath, "the folder changed"))
     }
     if (options.repair || options.ancestors) {
@@ -666,19 +673,28 @@ export async function open(
         throw error
       }
     }
+    // Location policy applies to the folder actually resolved here, before anything is written.
+    if (options.outside?.length) {
+      if (real === undefined) throw new StoreError("vault", "The private store folder could not be resolved")
+      for (const folder of options.outside) {
+        const other = backend.canonical(folder).canonicalPath
+        if (!outside(real, other) || !outside(other, real))
+          throw new StoreError("vault", "The private store must stay outside every enrolled copy root")
+      }
+    }
     // All I/O goes to the object that was resolved and walked, never back through the operand's name, which an
     // unsafe parent could repoint or empty after the walk. An existing vault that has gone is not recreated.
     if (real !== undefined) stable(dirname(real))
     directory(real ?? path, options.create === true && !existed)
-    const root = resolved(backend, real ?? path)
+    const root = resolvedObject(backend, real ?? path)
     if (root === undefined) throw new StoreError("vault", "The private store folder could not be resolved")
-    if (real !== undefined && dirname(root) !== dirname(real))
+    if (real !== undefined && dirname(root.canonicalPath) !== dirname(real))
       throw refusal(new RepairRefused(path, "the folder changed after its parent folders were checked"))
-    stable(dirname(root))
-    directory(root, false)
-    if (!options.leaseOnly) directory(join(root, "keys"), options.create === true)
-    directory(join(root, "leases"), options.create === true)
-    return new Vault(root, backend, options.controls)
+    stable(dirname(root.canonicalPath))
+    directory(root.canonicalPath, false)
+    if (!options.leaseOnly) directory(join(root.canonicalPath, "keys"), options.create === true)
+    directory(join(root.canonicalPath, "leases"), options.create === true)
+    return new Vault(root.canonicalPath, backend, options.controls, root.platformObjectIdentity)
   } catch (cause) {
     backend.close()
     throw refusal(cause)
@@ -726,6 +742,9 @@ async function platformBackend(path: string, controls?: BackendControls): Promis
  * expand ß to SS, so the folded spelling must name the very same object before it is used for a walk or I/O.
  */
 function resolved(backend: Backend, folder: string): string | undefined {
+  return resolvedObject(backend, folder)?.canonicalPath
+}
+function resolvedObject(backend: Backend, folder: string): BoundObject | undefined {
   let bound: BoundObject
   try {
     bound = backend.canonical(folder)
@@ -738,7 +757,7 @@ function resolved(backend: Backend, folder: string): string | undefined {
   } catch {}
   if (!again || !same(again.platformObjectIdentity, bound.platformObjectIdentity))
     throw new RepairRefused(folder, "its case-folded path names another folder or none")
-  return bound.canonicalPath
+  return bound
 }
 
 export class Vault {
@@ -749,6 +768,8 @@ export class Vault {
     readonly path: string,
     private readonly backend: Backend,
     private readonly controls: BackendControls = {},
+    /** The opened root's object identity, so a locator is matched by object, never by folded spelling. */
+    private readonly identity?: unknown,
   ) {}
 
   close(): void {
@@ -760,10 +781,11 @@ export class Vault {
     this.backend.close()
     this.closed = true
   }
-  /** Whether a locator names this opened vault: true or false, or undefined when its folder could not be read. */
+  /** Whether a locator names this opened vault, by object: true or false, or undefined when that is unproved. */
   locates(path: string): boolean | undefined {
+    if (this.identity === undefined) return undefined
     try {
-      return this.backend.canonical(path).canonicalPath === this.path
+      return same(this.backend.canonical(path).platformObjectIdentity, this.identity)
     } catch (error) {
       return error instanceof BackendError && (error.code === 2 || error.code === 3) ? false : undefined
     }

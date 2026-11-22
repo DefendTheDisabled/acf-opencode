@@ -2,7 +2,7 @@
 // The real store is wrapped by ./fixture/interlink-peer-store (fixture cuts and the labelled Windows walk stub).
 import { expect, mock, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import * as fsPromises from "node:fs/promises"
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -492,6 +492,55 @@ check("N-T-HELPER: the vault's location, opened store and locator are one resolv
   await fsReal.rename(first, moved)
   link(moved, first)
   expect(await run("renew", { ...b, vault: moved })).toMatchObject({ type: "renewed" })
+  // Moved without an alias, the reference names this very grant through a stale locator: not an orphan.
+  const c = await home(root, "Fixture-C")
+  const old = path.join(root, "Fixture-vault-c"),
+    relocated = path.join(root, "Fixture-vault-c-moved")
+  await run("enroll", { ...c, vault: old })
+  await fsReal.rename(old, relocated)
+  expect(await run("inspect", { ...c, vault: relocated })).toMatchObject({
+    reference: "names-another-vault",
+    authority: { type: "unavailable", observation: expect.stringContaining("Do not retire the grant as unreferenced") },
+  })
+})
+
+check("N-T-HELPER: the store applies the approved existence and location to the folder it resolves", async (root) => {
+  const a = await home(root, "Fixture-A"),
+    b = await home(root, "Fixture-B"),
+    c = await home(root, "Fixture-C")
+  const link = (target: string, name: string) => symlinkSync(target, name, windows ? "junction" : "dir")
+  // A private vault inside A's home, enrolled by another home for which it lies outside.
+  const inside = path.join(a.home, "Fixture-inside-vault")
+  await run("enroll", { ...b, vault: inside })
+  const leases = path.join(await realpath(inside), "leases")
+  const before = (await readdir(leases)).sort()
+  const config = path.join(a.config, "service-local.json")
+  // Each swap lands between the helper's approval and the store's own resolution (at the saved-config read).
+  const swapAtConfig = (swap: () => void) => {
+    fsCuts.beforeOpen = (file) => {
+      if (file !== config) return
+      fsCuts.beforeOpen = undefined
+      swap()
+    }
+  }
+  // Approved as a new vault; a junction to that folder appears at the name.
+  const fresh = path.join(root, "Fixture-vault-new")
+  swapAtConfig(() => link(inside, fresh))
+  expect(await refusal(run("enroll", { ...a, vault: fresh }))).toBe(
+    "The vault folder changed after it was selected; nothing was written",
+  )
+  // Approved as an existing vault outside the home; the name is swapped for a junction into the home.
+  const outer = path.join(root, "Fixture-vault-outer")
+  await run("enroll", { ...c, vault: outer })
+  swapAtConfig(() => {
+    renameSync(outer, `${outer}-moved`)
+    link(inside, outer)
+  })
+  expect(await refusal(run("enroll", { ...a, vault: outer }))).toBe(
+    "The private store must stay outside every enrolled copy root",
+  )
+  expect([(await readdir(leases)).sort(), await exists(a.lookup)]).toEqual([before, false])
+  expect(fsCuts.beforeOpen).toBeUndefined()
 })
 
 check("N-T-PUBLISH: an unreadable visible generation is reported unknown, never guessed", async (root) => {
