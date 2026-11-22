@@ -48,6 +48,8 @@ test("the new Interlink reads have experimental paths, not invented pre-namespac
   for (const client of [promise, effect]) {
     expect(client.experimental.interlink.view).toBeFunction()
     expect(client.experimental.interlink.contacts).toBeFunction()
+    expect(client.experimental.interlink.userTasks).toBeFunction()
+    expect(client.experimental.interlink.userTaskFollow).toBeFunction()
     expect("headers" in client.experimental.interlink).toBe(false)
     expect("interlink" in client).toBe(false)
   }

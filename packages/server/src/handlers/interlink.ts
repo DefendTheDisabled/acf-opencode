@@ -23,7 +23,8 @@ export const InterlinkHandler = HttpApiBuilder.group(Api, "server.interlink", (h
       handlers
         .handle("interlink.view", ({ params }) => provide(InterlinkWindow.read(params.sessionID)))
         .handle("interlink.contacts", ({ params }) => provide(InterlinkWindow.contacts(params.sessionID)))
-        // CP-ocp-121 C15: the disabled service answers `disabled`; the enabled one writes in one transaction.
+        // CP-ocp-121 C15: the disabled service answers an empty, disabled list and `disabled` follows.
+        .handle("interlink.userTasks", () => interlink.userTasks.list())
         .handle("interlink.userTaskFollow", ({ params }) => interlink.userTasks.follow(params.id))
     )
   }),

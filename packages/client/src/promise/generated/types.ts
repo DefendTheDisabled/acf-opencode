@@ -2749,6 +2749,18 @@ export type ScheduleInfo = {
 
 export type AcfInterlinkViewParty = { sessionID: SessionID; projectID?: ProjectID; identity?: AcfAgentIdentityInfo }
 
+export type AcfUserTasksTask = {
+  id: SessionMessageID
+  sessionID: SessionID
+  projectID: ProjectID
+  title?: string
+  sender?: AcfAgentIdentityInfo
+  messageID: SessionMessageID
+  subject: string
+  created: number
+  followed?: number
+}
+
 export type AgentInfo = {
   id: AgentID
   name: string
@@ -2875,6 +2887,8 @@ export type AcfInterlinkViewTask = {
   created: number
   age: number
 }
+
+export type AcfUserTasksList = { enabled: boolean; tasks: Array<AcfUserTasksTask> }
 
 export type ConfigEntry =
   | {
@@ -4783,6 +4797,8 @@ export type ExperimentalInterlinkContactsInput = { readonly sessionID: string }
 
 export type ExperimentalInterlinkContactsOutput = AcfInterlinkContacts
 
+export type ExperimentalInterlinkUserTasksOutput = AcfUserTasksList
+
 export type ExperimentalInterlinkUserTaskFollowInput = { readonly id: string }
 
 export type ExperimentalInterlinkUserTaskFollowOutput = AcfUserTasksFollow
@@ -5566,12 +5582,6 @@ export type McpClientTokenInput = ExperimentalMcpClientTokenInput
 
 /** @deprecated Use `ExperimentalMcpClientTokenOutput`. Removed in the next minor. */
 export type McpClientTokenOutput = ExperimentalMcpClientTokenOutput
-
-/** @deprecated Use `ExperimentalInterlinkUserTaskFollowInput`. Removed in the next minor. */
-export type InterlinkUserTaskFollowInput = ExperimentalInterlinkUserTaskFollowInput
-
-/** @deprecated Use `ExperimentalInterlinkUserTaskFollowOutput`. Removed in the next minor. */
-export type InterlinkUserTaskFollowOutput = ExperimentalInterlinkUserTaskFollowOutput
 
 /** @deprecated Use `ExperimentalPermissionTemporaryListInput`. Removed in the next minor. */
 export type PermissionTemporaryListInput = ExperimentalPermissionTemporaryListInput

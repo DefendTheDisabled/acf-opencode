@@ -7,6 +7,7 @@ import path from "node:path"
 import { expect } from "bun:test"
 import { Database as Native } from "bun:sqlite"
 import { OpenCode } from "@opencode/client"
+import { isOpenCodeEvent } from "@opencode/protocol/groups/event"
 import { UserTaskSql } from "@opencode/core/acf/interlink/user-tasks/tables"
 import { SessionMessage } from "@opencode/core/session/message"
 import { Effect, Exit, Scope } from "effect"
@@ -189,11 +190,11 @@ it.live("a refused follow over HTTP says why and clears the session's follow; st
       await fs.writeFile(path.join(root, "project", "opencode.json"), JSON.stringify(on))
     })
     const project = path.join(root, "project")
-    const session = yield* serve(
-      root,
-      "managed",
-      async (client) => (await client().session.create({ location: { directory: project } })).id,
-    )
+    const session = yield* serve(root, "managed", async (client) => {
+      // No User Task has been sent on this service yet: the list offers nothing (C13).
+      expect(await client().experimental.interlink.userTasks()).toEqual({ enabled: false, tasks: [] })
+      return (await client().session.create({ location: { directory: project } })).id
+    })
     const seeded = sqlite(root, (db) => {
       for (const statement of UserTaskSql.statements) db.run(statement)
       const a = seed(db, session, 1, "Task A")
@@ -202,6 +203,12 @@ it.live("a refused follow over HTTP says why and clears the session's follow; st
       return { a, b }
     })
     yield* serve(root, "managed", async (client) => {
+      // The list over HTTP: the open task only, with its session and pointer; the closed one is left out.
+      const listed = await client().experimental.interlink.userTasks()
+      expect(listed.enabled).toBe(true)
+      expect(listed.tasks.map((item) => [item.id, item.sessionID, item.subject])).toEqual([
+        [seeded.b, session, "Task B"],
+      ])
       expect(await client().experimental.interlink.userTaskFollow({ id: seeded.b as SessionMessage.ID })).toEqual({
         followed: true,
       })
@@ -217,6 +224,15 @@ it.live("a refused follow over HTTP says why and clears the session's follow; st
         followed: false,
         reason: "disabled",
       })
+      expect(await client().experimental.interlink.userTasks()).toEqual({ enabled: false, tasks: [] })
     })
+  }),
+)
+
+// Test 21: the changed event is a registered server event, so the event feed passes it to clients.
+it.effect("interlink.user_tasks.changed reaches the event feed", () =>
+  Effect.sync(() => {
+    expect(isOpenCodeEvent({ type: "interlink.user_tasks.changed" })).toBe(true)
+    expect(isOpenCodeEvent({ type: "interlink.user_tasks.unknown" })).toBe(false)
   }),
 )

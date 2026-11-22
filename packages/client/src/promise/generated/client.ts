@@ -181,6 +181,7 @@ import type {
   ExperimentalInterlinkViewOutput,
   ExperimentalInterlinkContactsInput,
   ExperimentalInterlinkContactsOutput,
+  ExperimentalInterlinkUserTasksOutput,
   ExperimentalInterlinkUserTaskFollowInput,
   ExperimentalInterlinkUserTaskFollowOutput,
   FormListInput,
@@ -1379,6 +1380,17 @@ export function make(options: ClientOptions) {
               path: `/api/experimental/interlink/session/${encodeURIComponent(input.sessionID)}/contacts`,
               successStatus: 200,
               declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        userTasks: (requestOptions?: RequestOptions) =>
+          request<ExperimentalInterlinkUserTasksOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/interlink/user-tasks`,
+              successStatus: 200,
+              declaredStatuses: [400, 401],
               empty: false,
             },
             requestOptions,
@@ -2862,11 +2874,6 @@ export function make(options: ClientOptions) {
         /** @deprecated Use `client.experimental.mcp.client.token`. Removed in the next minor. */
         token: client.experimental.mcp.client.token,
       },
-    },
-    /** @deprecated Use `client.experimental.interlink`. Removed in the next minor. */
-    interlink: {
-      /** @deprecated Use `client.experimental.interlink.userTaskFollow`. Removed in the next minor. */
-      userTaskFollow: client.experimental.interlink.userTaskFollow,
     },
     permission: {
       ...client.permission,

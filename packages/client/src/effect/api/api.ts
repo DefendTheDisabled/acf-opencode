@@ -33,6 +33,7 @@ import type { Mcp } from "@opencode/schema/mcp"
 import type { PtyTicket } from "@opencode/schema/pty-ticket"
 import type { Credential } from "@opencode/schema/credential"
 import type { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
+import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import type { PermissionSaved } from "@opencode/schema/permission-saved"
 import type { FileSystem } from "@opencode/schema/filesystem"
 import type { Command } from "@opencode/schema/command"
@@ -2311,11 +2312,14 @@ export type ExperimentalInterlinkContactsOperation<E = never> = (
   input: ExperimentalInterlinkContactsInput,
 ) => Effect.Effect<ExperimentalInterlinkContactsOutput, E>
 
+export type ExperimentalInterlinkUserTasksOutput = AcfUserTasks.List
+export type ExperimentalInterlinkUserTasksOperation<E = never> = () => Effect.Effect<
+  ExperimentalInterlinkUserTasksOutput,
+  E
+>
+
 export type ExperimentalInterlinkUserTaskFollowInput = { readonly id: SessionMessage.ID }
-export type ExperimentalInterlinkUserTaskFollowOutput = {
-  readonly followed: boolean
-  readonly reason?: "disabled" | "not-open" | "archived" | "gone" | undefined
-}
+export type ExperimentalInterlinkUserTaskFollowOutput = AcfUserTasks.Follow
 export type ExperimentalInterlinkUserTaskFollowOperation<E = never> = (
   input: ExperimentalInterlinkUserTaskFollowInput,
 ) => Effect.Effect<ExperimentalInterlinkUserTaskFollowOutput, E>
@@ -2323,6 +2327,7 @@ export type ExperimentalInterlinkUserTaskFollowOperation<E = never> = (
 export interface ExperimentalInterlinkApi<E = never> {
   readonly view: ExperimentalInterlinkViewOperation<E>
   readonly contacts: ExperimentalInterlinkContactsOperation<E>
+  readonly userTasks: ExperimentalInterlinkUserTasksOperation<E>
   readonly userTaskFollow: ExperimentalInterlinkUserTaskFollowOperation<E>
 }
 
@@ -3466,15 +3471,6 @@ export type McpClientTokenOutput = ExperimentalMcpClientTokenOutput
 /** @deprecated Use `ExperimentalMcpClientTokenOperation`. Removed in the next minor. */
 export type McpClientTokenOperation<E = never> = ExperimentalMcpClientTokenOperation<E>
 
-/** @deprecated Use `ExperimentalInterlinkUserTaskFollowInput`. Removed in the next minor. */
-export type InterlinkUserTaskFollowInput = ExperimentalInterlinkUserTaskFollowInput
-
-/** @deprecated Use `ExperimentalInterlinkUserTaskFollowOutput`. Removed in the next minor. */
-export type InterlinkUserTaskFollowOutput = ExperimentalInterlinkUserTaskFollowOutput
-
-/** @deprecated Use `ExperimentalInterlinkUserTaskFollowOperation`. Removed in the next minor. */
-export type InterlinkUserTaskFollowOperation<E = never> = ExperimentalInterlinkUserTaskFollowOperation<E>
-
 /** @deprecated Use `ExperimentalPermissionTemporaryListInput`. Removed in the next minor. */
 export type PermissionTemporaryListInput = ExperimentalPermissionTemporaryListInput
 
@@ -3617,12 +3613,6 @@ export interface AppApi<E = never> {
 
     /** @deprecated Use `client.experimental.voice.session`. Removed in the next minor. */
     readonly session: ExperimentalVoiceSessionOperation<E>
-  }
-
-  /** @deprecated Use `client.experimental.interlink`. Removed in the next minor. */
-  readonly interlink: {
-    /** @deprecated Use `client.experimental.interlink.userTaskFollow`. Removed in the next minor. */
-    readonly userTaskFollow: ExperimentalInterlinkUserTaskFollowOperation<E>
   }
 
   /** @deprecated Use `client.experimental.migration`. Removed in the next minor. */

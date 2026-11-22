@@ -9269,6 +9269,48 @@
         "summary": "List a family's Interlink contacts"
       }
     },
+    "/api/experimental/interlink/user-tasks": {
+      "get": {
+        "tags": ["server.interlink"],
+        "operationId": "experimental.interlink.userTasks",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcfUserTasks.List",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcfUserTasks.List"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Open User Tasks across this service's sessions, newest first. A task whose session is archived, or whose session or message is gone, is left out. This read never activates a project.",
+        "summary": "List open User Tasks"
+      }
+    },
     "/api/experimental/interlink/user-tasks/{id}/follow": {
       "post": {
         "tags": ["server.interlink"],
@@ -18543,6 +18585,60 @@
           }
         },
         "required": ["followed"],
+        "additionalProperties": false
+      },
+      "AcfUserTasks.List": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcfUserTasks.Task"
+            }
+          }
+        },
+        "required": ["enabled", "tasks"],
+        "additionalProperties": false
+      },
+      "AcfUserTasks.Task": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "title": {
+            "type": "string"
+          },
+          "sender": {
+            "$ref": "#/components/schemas/AcfAgentIdentity.Info"
+          },
+          "messageID": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "created": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "followed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": ["id", "sessionID", "projectID", "messageID", "subject", "created"],
         "additionalProperties": false
       },
       "Agent.Color": {

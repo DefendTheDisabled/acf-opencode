@@ -35,6 +35,18 @@ export const InterlinkGroup = HttpApiGroup.make("server.interlink")
     ),
   )
   .add(
+    HttpApiEndpoint.get("interlink.userTasks", "/api/experimental/interlink/user-tasks", {
+      success: AcfUserTasks.List,
+    }).annotateMerge(
+      OpenApi.annotations({
+        identifier: "experimental.interlink.userTasks",
+        summary: "List open User Tasks",
+        description:
+          "Experimental: may change without compatibility guarantees. Open User Tasks across this service's sessions, newest first. A task whose session is archived, or whose session or message is gone, is left out. This read never activates a project.",
+      }),
+    ),
+  )
+  .add(
     HttpApiEndpoint.post("interlink.userTaskFollow", "/api/experimental/interlink/user-tasks/:id/follow", {
       params: { id: SessionMessage.ID },
       success: AcfUserTasks.Follow,

@@ -1,6 +1,6 @@
 export * as InterlinkUserTasks from "./user-tasks.js"
 
-import { and, desc, eq, isNotNull, sql } from "drizzle-orm"
+import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm"
 import { Effect } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
@@ -74,6 +74,8 @@ export interface Interface {
   }) => Effect.Effect<Sent>
   readonly get: (id: string) => Effect.Effect<Found | undefined>
   readonly own: (sessionID: SessionID, limit: number) => Effect.Effect<Owned>
+  /** C13: the user's list across the service. */
+  readonly list: () => Effect.Effect<AcfUserTasks.List>
   readonly close: (id: ID, sessionID: SessionID) => Effect.Effect<Closed>
   /**
    * The user followed this task (C2). Clears the follow on every row of its session, then sets this one's only if it is
@@ -94,6 +96,8 @@ export interface Interface {
 }
 
 const none: Owned = { total: 0, oldest: undefined, items: [], archived: false }
+/** The list while Interlink is disabled or no User Task has been sent on this service: offer nothing. */
+const closedList: AcfUserTasks.List = { enabled: false, tasks: [] }
 
 /** The stored notice's key, which is also the reply's binding (C9, C10): `user-task:<inbox ID>:<task ID>`. */
 export const key = (inboxID: string, taskID: string) => `user-task:${inboxID}:${taskID}`
@@ -420,12 +424,46 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
           ),
       )
 
+    /**
+     * C13: open User Tasks across the service whose session exists unarchived and whose message exists, newest first,
+     * with each session's title and project. One read; none before the first User Task. A task whose source is archived
+     * or gone is left out without any write.
+     */
+    const list: Interface["list"] = () =>
+      state.userReady
+        ? db
+            .select({ row: Table, title: SessionTable.title, projectID: SessionTable.project_id })
+            .from(Table)
+            .innerJoin(SessionTable, and(eq(SessionTable.id, Table.sender_session), isNull(SessionTable.time_archived)))
+            .where(and(eq(Table.state, "open"), pointed))
+            .orderBy(desc(Table.time_created))
+            .all()
+            .pipe(
+              Effect.orDie,
+              Effect.map((rows) => ({
+                enabled: true,
+                tasks: rows.map((found) => ({
+                  id: found.row.id,
+                  sessionID: found.row.sender_session,
+                  projectID: found.projectID,
+                  title: found.title ?? undefined,
+                  sender: found.row.sender_identity ?? undefined,
+                  messageID: found.row.sender_message,
+                  subject: found.row.subject,
+                  created: found.row.time_created,
+                  followed: found.row.followed_at ?? undefined,
+                })),
+              })),
+            )
+        : Effect.succeed(closedList)
+
     return {
       ready: () => state.userReady,
       byCall,
       send,
       get,
       own,
+      list,
       close,
       follow,
       bound,
@@ -443,6 +481,7 @@ export const disabled: Interface = {
   send: () => Effect.die(new Error("Interlink is disabled")),
   get: () => Effect.succeed(undefined),
   own: () => Effect.succeed(none),
+  list: () => Effect.succeed(closedList),
   close: () => Effect.succeed({ type: "not-open", state: "ended" }),
   follow: () => Effect.succeed({ followed: false, reason: "disabled" }),
   bound: () => Effect.succeed(undefined),
