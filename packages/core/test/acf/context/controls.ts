@@ -1286,6 +1286,7 @@ export async function runControls() {
       readonly steps: readonly (readonly [keyof promise.OwnerHooks | "owns", "active" | "failing"])[]
       readonly reconcile?: true
       readonly floorCalls?: number
+      readonly projection?: promise.Projection
     }[] = [
       {
         name: "Q-AW single project timeout stays active",
@@ -1469,6 +1470,25 @@ export async function runControls() {
         ],
         floorCalls: 2,
       },
+      ...(["preRender", "prepared"] as const).map((hook) => ({
+        name: `F1 under-trigger project preserves ${hook}'s standing throws until its own success`,
+        owner: {
+          [hook]: [
+            { kind: "throw" as const },
+            { kind: "throw" as const },
+            { kind: "return" as const, value: undefined },
+          ],
+          project: [{ kind: "return" as const, value: { figure: 1, overTrigger: false } }],
+        },
+        steps: [
+          [hook, "active"],
+          [hook, "failing"],
+          ["project", "failing"],
+          [hook, "active"],
+        ] as const,
+        floorCalls: 0,
+        projection: { figure: 1, overTrigger: false },
+      })),
     ]
     for (const fixture of cases) {
       const host = createFake(rows, { sessionID: SESSION, budgets: { project: 2, floor: 2, lifecycle: 2 } })
@@ -1484,7 +1504,9 @@ export async function runControls() {
       await host.drive.enroll(facts())
       const before = await host.domain.view(SESSION, { presented: false, bodies: true })
       for (const [hook, status] of fixture.steps) {
-        await invoke(host, hook)
+        const answer = await invoke(host, hook)
+        if (hook === "project" && fixture.projection)
+          equal(answer, fixture.projection, `${fixture.name}: explicit under-trigger answer`)
         equal(host.drive.status().status, status, `${fixture.name}: ${hook}`)
         equal(host.drive.status().mode, "managed", `${fixture.name}: failure never hands over`)
       }
