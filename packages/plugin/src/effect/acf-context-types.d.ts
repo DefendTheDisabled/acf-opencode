@@ -20,9 +20,12 @@ export interface ContextStatus {
   readonly enrolled: boolean
   readonly owner?: string
   /** In-memory, per-session OwnerHooks status: failing while any hook has two consecutive failures.
-   * Only that hook's success resets its count; reconcile is lifecycle. An owns throw still makes status failing
+   * Normally only that hook's success resets its count; reconcile is lifecycle. An owns throw still makes status failing
    * immediately, outside these counts. As before, the next successful owns or OwnerHooks call clears that owns
-   * failure. An OwnerHooks success also resets its own count, never another hook's. Owns keeps its separate gate.
+   * failure. An OwnerHooks success also resets its own count. Owns keeps its separate gate.
+   * A project answer with overTrigger:false resets only the floor's count, so an earlier floor failure no longer counts once requests no longer need the floor.
+   * No answer, or an over-trigger re-render with floor disabled, does not reset it. This reset is not a floor success
+   * and adds no owns-bit settlement; the answered project's own success settles owns as before.
    * The existing active, absent and incompatible rules still apply; failure alone never hands over. */
   readonly status: "active" | "absent" | "incompatible" | "failing"
   readonly mode: "managed" | "native"
@@ -491,7 +494,10 @@ export type LifecycleEvent =
   | { readonly type: "reconcile"; readonly sessionID: Session.ID }
 /** Shared mechanism: owner policy runs at host-controlled preparation and lifecycle seams.
  * Failures are counted per hook in this session. Two consecutive failures of a hook make it stand failed;
- * only a success of that same hook resets its count. Any standing failed hook makes status failing.
+ * normally only a success of that same hook resets its count. Any standing failed hook makes status failing.
+ * A project answer with overTrigger:false resets only the floor's count, so an earlier floor failure no longer counts once requests no longer need the floor.
+ * No answer, or an over-trigger re-render with floor disabled, does not reset it. This reset is not a floor success
+ * and adds no owns-bit settlement; the answered project's own success settles owns as before.
  * Warn-only timeouts leave counts unchanged; a returned success past budget still resets its hook's count.
  * A returned success won the wait, possibly after synchronous work past budget; a value arriving after an
  * asynchronous timeout has already won is ignored for status and cannot reset any count.
@@ -519,8 +525,15 @@ export interface OwnerHooks {
    * A throw or timeout counts as a project failure. Two consecutive failures stand failed until project succeeds;
    * another hook's success cannot clear them, and a returned over-budget success does clear project's count. */
   readonly project: (input: ProjectInput) => Effect.Effect<Projection>
-  /** A throw or timeout counts as a floor failure. Two consecutive failures stand failed until floor succeeds,
-   * even if project or another hook succeeds between them. A returned over-budget success resets floor's count. */
+  /** A throw or timeout counts as a floor failure. Two consecutive failures stand failed until floor succeeds
+   * or an under-trigger project answer resets the count; over-trigger project and other hook successes do not reset it.
+   * A returned over-budget floor success resets floor's count.
+   * A project answer with overTrigger:false resets only the floor's count, so an earlier floor failure no longer counts once requests no longer need the floor.
+   * No answer, or an over-trigger re-render with floor disabled, does not reset it.
+   * The reset adds no floor-success or owns settlement; the answered project's own success settles owns as before.
+   * Disclosed: if each turn's under-trigger claim is followed by provider overflow and a late-round floor throw,
+   * each later under-trigger answer resets that late-floor failure, so no two-strike degraded notice appears.
+   * The provider's overflow errors and the hook warnings or throws remain visible. */
   readonly floor: (input: FloorInput) => Effect.Effect<FloorResult>
   /** The prepared wait budget is 25 ms. A throw counts as a prepared failure; two consecutive throws stand failed
    * until prepared succeeds. A timeout only warns and leaves its count/status unchanged.
@@ -568,7 +581,8 @@ export interface RegisterInput {
    * The owns wait budget is 50 ms. Its separate per-registration gate/failure policy is unchanged: a throw
    * immediately makes status failing, outside OwnerHooks' two-failure counts; a timeout warns without changing
    * status. As before, the next successful owns or OwnerHooks call clears that owns failure. Separately, an
-   * OwnerHooks success resets its own count, never another hook's. The two-failure counting does not apply to owns.
+   * OwnerHooks success resets its own count; the separate under-trigger floor-count reset adds no floor-success or owns settlement.
+   * The two-failure counting does not apply to owns.
    * In the enrollment path (no context row, no owner, or handed over), a late answer is used and cached with a warning
    * while its registration and enrollment are current. In an enrolled session, a late answer is no answer:
    * warning only, unchanged status, uncached; the session stays under its owner and a late decline never hands it over.

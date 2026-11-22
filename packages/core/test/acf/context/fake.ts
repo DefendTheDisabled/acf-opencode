@@ -480,9 +480,13 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     },
     async project(input: ProjectInput) {
       const owner = active()
-      return owner && state.handoverID === undefined && readable()
-        ? call("project", () => owner.hooks.project({ ...input, revision: state.revision }))
-        : undefined
+      const result =
+        owner && state.handoverID === undefined && readable()
+          ? await call("project", () => owner.hooks.project({ ...input, revision: state.revision }))
+          : undefined
+      // The floor is no longer needed: reset only its count, without recording a floor success.
+      if (result?.overTrigger === false) failures.delete("floor")
+      return result
     },
     async floor(input: FloorInput) {
       const owner = active()
