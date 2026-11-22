@@ -456,7 +456,7 @@ describe("the bootstrap: this boot's fixed fact, from a positive proof or a faul
     )
     expect(atAttach.fixed.fact).toMatchObject({ type: "unavailable", failure: { cause: "attach" } })
     await run(Scope.close(atAttach.scope, Exit.void))
-    // A defect: the key folder's template only, never the defect's text.
+    // A defect, not a store error: `vault` with its template only, never the defect's text.
     const defect = await run(
       boot(
         Bootstrap.handle({ ...prepared, controls: { cut: () => Effect.die(new Error("secret-fixture-text")) } }, lease),

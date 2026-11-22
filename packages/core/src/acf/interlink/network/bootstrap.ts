@@ -196,7 +196,8 @@ const bootstrap = (prepared: Prepared, held: Store.HomeLease, scope: Scope.Scope
     } satisfies Fixed
   }).pipe(
     // The whole non-interrupt cause, FFI throws and defects included: never boot's registered-failed path. A store
-    // error keeps its own cause; any other fault is the key folder's, inspected by name, never a guessed identity.
+    // error keeps its own cause and message; every other fault is reported as `vault` with that template alone. No
+    // further classification is made, and no identity is guessed.
     Effect.catchCause((cause) =>
       Cause.hasInterruptsOnly(cause)
         ? Effect.failCause(cause)
