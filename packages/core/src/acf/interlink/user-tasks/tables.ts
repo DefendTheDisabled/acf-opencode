@@ -49,7 +49,8 @@ export const UserTaskTable = sqliteTable(
 )
 export type Row = typeof UserTaskTable.$inferSelect
 
-const statements = [
+/** The table and its indexes, as `ensure` runs them; tests that seed a database file use the same statements. */
+export const statements: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS _acf_user_task (id TEXT NOT NULL PRIMARY KEY, schema_version INTEGER NOT NULL, sender_session TEXT NOT NULL, sender_message TEXT NOT NULL, sender_call TEXT NOT NULL, sender_identity TEXT, subject TEXT NOT NULL, state TEXT NOT NULL, followed_at INTEGER, answered_by TEXT, time_created INTEGER NOT NULL, time_closed INTEGER)",
   "CREATE UNIQUE INDEX IF NOT EXISTS _acf_user_task_sender_call_idx ON _acf_user_task(sender_session, sender_message, sender_call)",
   "CREATE INDEX IF NOT EXISTS _acf_user_task_sender_state_idx ON _acf_user_task(sender_session, state)",

@@ -5,16 +5,12 @@ import path from "path"
 import { beforeEach, describe, expect } from "bun:test"
 import { sql } from "drizzle-orm"
 import { Effect, Fiber, Stream } from "effect"
-import { Info } from "@opencode/schema/config"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
-import { Config } from "@opencode/core/config"
-import { ConfigIntegration } from "@opencode/core/config/integration"
 import { Database } from "@opencode/core/database/database"
-import { Integration } from "@opencode/core/integration"
 import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
 import { it } from "../../lib/effect"
@@ -36,7 +32,7 @@ import {
   withSettings,
   type Party,
 } from "./harness"
-import { config, nativeTable, on, rows, userTask } from "./user-tasks-harness"
+import { config, nativeTable, on, reload, rows, userTask } from "./user-tasks-harness"
 
 beforeEach(() => {
   execution.running.clear()
@@ -44,22 +40,6 @@ beforeEach(() => {
   execution.wakes.length = 0
   execution.interrupts.length = 0
 })
-
-/** Forces the Location to reload its configuration files, as a file watch would. */
-const reload = (scoped: Party["scoped"]) =>
-  Config.Service.use((config) => {
-    if (!config.integration) return Effect.die("native integration reload is absent")
-    const id = Integration.ID.make("user-tasks-test-reload")
-    return config.integration(
-      id,
-      new ConfigIntegration.Document({
-        type: "document",
-        integrationID: id,
-        connection: { type: "env", name: "USER_TASKS_TEST_NO_CREDENTIALS" },
-        info: new Info({}),
-      }),
-    )
-  }).pipe(Effect.provide(scoped))
 
 /** The tool definitions a request of this party is offered, as the native snapshot emits them. */
 const definitions = (from: Party) =>

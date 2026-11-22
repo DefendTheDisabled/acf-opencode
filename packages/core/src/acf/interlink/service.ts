@@ -137,9 +137,47 @@ const make = (settings: Settings) =>
     const afterRecovery = lifePart.afterRecovery
     // ---- The committed-stream subscriber ----------------------------------------------------------------------
 
+    /**
+     * CP-ocp-121 C9: a terminal reply closes exactly the User Task it was bound to at preparation (C10), read from the
+     * admitted item itself; a withdrawn reply reopens what it answered. Inert until the User Task table exists, and
+     * isolated: a failure here is logged and the native steps after it still run.
+     */
+    const userTaskStep = (event: Bus.SubscribePayload<typeof watched>) =>
+      Effect.gen(function* () {
+        if (!userTasks.ready()) return
+        if (event.type === SessionEvent.InboxEnqueued.type) {
+          const item = event.data.item
+          if (item.type !== "user") return
+          const origin = AcfOrigin.read(item.payload.metadata)
+          if (origin?.kind !== "user" || origin.channel !== AcfOrigin.channels.tui) return
+          const admitted = settings.userTaskHooks?.admitted
+          if (admitted) yield* admitted({ inboxID: event.data.inboxID })
+          const taskID = InterlinkUserTasks.boundTo(item.payload.metadata, event.data.inboxID)
+          if (taskID === undefined) return
+          yield* userTasks.answer({
+            sessionID: event.data.sessionID,
+            inboxID: event.data.inboxID,
+            taskID,
+            at: yield* now,
+          })
+          return
+        }
+        if (event.type === SessionEvent.InboxCancelled.type)
+          yield* userTasks.reopen(event.data.sessionID, event.data.inboxID)
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause)
+            : Effect.logError("Interlink User Task step failed", { type: event.type }).pipe(
+                Effect.annotateLogs({ cause: Cause.pretty(cause) }),
+              ),
+        ),
+      )
+
     /** Steps taken after a native event commits; each failure is logged and isolated, never stalling the stream. */
     const handle = (event: Bus.SubscribePayload<typeof watched>) =>
       Effect.gen(function* () {
+        yield* userTaskStep(event)
         // Inert until the table exists, the first send anywhere: no read and no per-event work (2.1).
         if (!state.ready) return
         if (event.type === SessionEvent.InboxEnqueued.type) {

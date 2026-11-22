@@ -187,6 +187,8 @@ import type {
   ExperimentalInterlinkViewOutput,
   ExperimentalInterlinkContactsInput,
   ExperimentalInterlinkContactsOutput,
+  ExperimentalInterlinkUserTaskFollowInput,
+  ExperimentalInterlinkUserTaskFollowOutput,
   FormListInput,
   FormListOutput,
   PermissionRequestListInput,
@@ -1312,9 +1314,16 @@ const EndpointExperimentalInterlinkContacts =
       raw["interlink.contacts"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError)),
     )
 
+const EndpointExperimentalInterlinkUserTaskFollow =
+  (raw: RawClient["server.interlink"]) => (input: ExperimentalInterlinkUserTaskFollowInput) =>
+    preserveEffect<ExperimentalInterlinkUserTaskFollowOutput>()(
+      raw["interlink.userTaskFollow"]({ params: { id: input["id"] } }).pipe(Effect.mapError(mapClientError)),
+    )
+
 const adaptGroupExperimentalInterlink = (raw: RawClient["server.interlink"]) => ({
   view: EndpointExperimentalInterlinkView(raw),
   contacts: EndpointExperimentalInterlinkContacts(raw),
+  userTaskFollow: EndpointExperimentalInterlinkUserTaskFollow(raw),
 })
 
 const EndpointFormList = (raw: RawClient["server.form"]) => (input?: FormListInput) =>
@@ -2152,6 +2161,11 @@ const adaptClient = (raw: RawClient) => {
         /** @deprecated Use `client.experimental.mcp.client.token`. Removed in the next minor. */
         token: client.experimental.mcp.client.token,
       },
+    },
+    /** @deprecated Use `client.experimental.interlink`. Removed in the next minor. */
+    interlink: {
+      /** @deprecated Use `client.experimental.interlink.userTaskFollow`. Removed in the next minor. */
+      userTaskFollow: client.experimental.interlink.userTaskFollow,
     },
     permission: {
       ...client.permission,

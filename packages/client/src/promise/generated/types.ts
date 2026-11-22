@@ -316,6 +316,8 @@ export type AcfAgentIdentityProfile =
   | { state: "known"; alias: string }
   | { state: "unknown"; reason: "catalog-unavailable" | "selection-unavailable" | "unlisted" | "ambiguous" }
 
+export type AcfUserTasksFollow = { followed: boolean; reason?: "disabled" | "not-open" | "archived" | "gone" }
+
 export type PermissionID = string
 
 export type PermissionSource = { type: "tool"; messageID: string; id: string }
@@ -4781,6 +4783,10 @@ export type ExperimentalInterlinkContactsInput = { readonly sessionID: string }
 
 export type ExperimentalInterlinkContactsOutput = AcfInterlinkContacts
 
+export type ExperimentalInterlinkUserTaskFollowInput = { readonly id: string }
+
+export type ExperimentalInterlinkUserTaskFollowOutput = AcfUserTasksFollow
+
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 
 export type FormListOutput = { location: LocationPublicRef; data: Array<FormInfo> }
@@ -5560,6 +5566,12 @@ export type McpClientTokenInput = ExperimentalMcpClientTokenInput
 
 /** @deprecated Use `ExperimentalMcpClientTokenOutput`. Removed in the next minor. */
 export type McpClientTokenOutput = ExperimentalMcpClientTokenOutput
+
+/** @deprecated Use `ExperimentalInterlinkUserTaskFollowInput`. Removed in the next minor. */
+export type InterlinkUserTaskFollowInput = ExperimentalInterlinkUserTaskFollowInput
+
+/** @deprecated Use `ExperimentalInterlinkUserTaskFollowOutput`. Removed in the next minor. */
+export type InterlinkUserTaskFollowOutput = ExperimentalInterlinkUserTaskFollowOutput
 
 /** @deprecated Use `ExperimentalPermissionTemporaryListInput`. Removed in the next minor. */
 export type PermissionTemporaryListInput = ExperimentalPermissionTemporaryListInput

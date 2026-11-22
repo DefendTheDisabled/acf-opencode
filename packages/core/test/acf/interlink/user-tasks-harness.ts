@@ -1,7 +1,11 @@
 // CP-ocp-121: helpers the User Task tests share, over the Interlink harness's real graph.
 import { sql } from "drizzle-orm"
 import { Effect } from "effect"
+import { Info } from "@opencode/schema/config"
+import { Config } from "@opencode/core/config"
+import { ConfigIntegration } from "@opencode/core/config/integration"
 import { Database } from "@opencode/core/database/database"
+import { Integration } from "@opencode/core/integration"
 import { call, configuration, type Party } from "./harness"
 
 export const on = { enabled: true, user_tasks: true }
@@ -49,3 +53,19 @@ export const tableExists = (name: string) =>
   })
 
 export const nativeTable = tableExists("_acf_interlink")
+
+/** Forces the Location to reload its configuration files, as a file watch would. */
+export const reload = (scoped: Party["scoped"]) =>
+  Config.Service.use((config) => {
+    if (!config.integration) return Effect.die("native integration reload is absent")
+    const id = Integration.ID.make("user-tasks-test-reload")
+    return config.integration(
+      id,
+      new ConfigIntegration.Document({
+        type: "document",
+        integrationID: id,
+        connection: { type: "env", name: "USER_TASKS_TEST_NO_CREDENTIALS" },
+        info: new Info({}),
+      }),
+    )
+  }).pipe(Effect.provide(scoped))

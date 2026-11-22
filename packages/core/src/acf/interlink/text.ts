@@ -277,6 +277,12 @@ export const notice = {
           ? [`Your message ${input.messages[0]} reached that turn or is waiting for it.`]
           : [`Your messages ${input.messages.join(", ")} reached that turn or are waiting for it.`]),
     ].join(" "),
+  /**
+   * CP-ocp-121 §4.6: the stored line before the user's terminal message that follows a User Task he went to. It says
+   * the message follows the task, not that the task closed: the agent's own close can win.
+   */
+  userTask: (id: string, subject: string) =>
+    `[User Task ${id} ${quoted(subject)}: the user's message below follows it]`,
 }
 
 /** A stored provider error as shown to a model: its status and message on one line, cut to 300 characters. */

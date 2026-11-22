@@ -1,14 +1,16 @@
 export * as InterlinkUserTasks from "./user-tasks.js"
 
-import { and, desc, eq, sql } from "drizzle-orm"
+import { and, desc, eq, isNotNull, sql } from "drizzle-orm"
 import { Effect } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { SessionMessage } from "../../../session/message.js"
+import { SessionNotice } from "../../../session/notice.js"
 import type { SessionSchema } from "../../../session/schema.js"
 import { SessionMessageTable, SessionTable } from "../../../session/sql.js"
 import type { InterlinkBase } from "../base.js"
 import type { InterlinkGates } from "../gates.js"
+import { InterlinkMarker } from "../marker.js"
 import { UserTaskSql } from "./tables.js"
 
 // CP-ocp-121 C2: User Tasks, Interlink tasks whose recipient is the user. One row each in their own table; no inbox,
@@ -73,12 +75,47 @@ export interface Interface {
   readonly get: (id: string) => Effect.Effect<Found | undefined>
   readonly own: (sessionID: SessionID, limit: number) => Effect.Effect<Owned>
   readonly close: (id: ID, sessionID: SessionID) => Effect.Effect<Closed>
+  /**
+   * The user followed this task (C2). Clears the follow on every row of its session, then sets this one's only if it is
+   * open with a live, unarchived source: a refused follow leaves no follow in that session.
+   */
+  readonly follow: (id: string) => Effect.Effect<AcfUserTasks.Follow>
+  /** The session's followed, open and live task: the one a terminal reply prepared now binds to (C10). */
+  readonly bound: (sessionID: SessionID) => Effect.Effect<{ readonly id: ID; readonly subject: string } | undefined>
+  /** Closes the task a reply was bound to, if it is still open and its message exists (C9). */
+  readonly answer: (input: {
+    readonly sessionID: SessionID
+    readonly inboxID: ID
+    readonly taskID: string
+    readonly at: number
+  }) => Effect.Effect<boolean>
+  /** Reopens the task a withdrawn reply had answered, while its session and message exist (C9). */
+  readonly reopen: (sessionID: SessionID, inboxID: ID) => Effect.Effect<boolean>
 }
 
 const none: Owned = { total: 0, oldest: undefined, items: [], archived: false }
 
+/** The stored notice's key, which is also the reply's binding (C9, C10): `user-task:<inbox ID>:<task ID>`. */
+export const key = (inboxID: string, taskID: string) => `user-task:${inboxID}:${taskID}`
+
+/**
+ * The task an admitted input is bound to: its admission notice from Interlink whose key starts with exactly this
+ * input's prefix. Not a split on `:`: a client-supplied message ID may contain one, and a task ID never does.
+ */
+export const boundTo = (metadata: Readonly<Record<string, unknown>> | undefined, inboxID: string) => {
+  const prefix = key(inboxID, "")
+  const found = SessionNotice.admissions(metadata?.[SessionNotice.ADMISSION_KEY]).valid.find(
+    (entry) => entry.stored_notice.producer === InterlinkMarker.PRODUCER && entry.stored_notice.key.startsWith(prefix),
+  )
+  return found?.stored_notice.key.slice(prefix.length)
+}
+
 /** The pointed message, in its session: what the insert and every close require. */
 const pointed = sql`EXISTS (SELECT 1 FROM session_message m WHERE m.id = ${Table.sender_message} AND m.session_id = ${Table.sender_session})`
+/** Its session exists and is not archived. */
+const unarchived = sql`EXISTS (SELECT 1 FROM ${SessionTable} WHERE ${SessionTable.id} = ${Table.sender_session} AND ${SessionTable.time_archived} IS NULL)`
+/** Its session exists, archived or not. */
+const sessionExists = sql`EXISTS (SELECT 1 FROM ${SessionTable} WHERE ${SessionTable.id} = ${Table.sender_session})`
 
 export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
   Effect.gen(function* () {
@@ -283,6 +320,106 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
         return { type: "not-open", state: found.row.state } as Closed
       })
 
+    /**
+     * One transaction: every row of the task's session gets the target's follow time or none, by one statement whose
+     * eligibility check is inside it, then a by-ID read gives the result. Only rows whose value differs are written, so
+     * the changed event follows a real change. An unknown ID matches no session and changes nothing.
+     */
+    const follow: Interface["follow"] = (id) =>
+      Effect.gen(function* () {
+        if (!state.userReady) return { followed: false, reason: "gone" }
+        const at = yield* now
+        return yield* write((mark) =>
+          Effect.gen(function* () {
+            const target = sql`CASE WHEN ${Table.id} = ${id} AND ${Table.state} = 'open' AND ${unarchived} AND ${pointed} THEN ${at} ELSE NULL END`
+            const changed = yield* db
+              .all<{ session: SessionID }>(
+                sql`UPDATE _acf_user_task SET followed_at = ${target}
+                    WHERE sender_session = (SELECT sender_session FROM _acf_user_task WHERE id = ${id})
+                      AND followed_at IS NOT ${target}
+                    RETURNING sender_session AS session`,
+              )
+              .pipe(Effect.orDie)
+            if (changed.length > 0) mark(changed[0]!.session)
+            const found = yield* get(id)
+            if (found === undefined || found.source === "gone") return { followed: false, reason: "gone" } as const
+            if (found.row.state !== "open") return { followed: false, reason: "not-open" } as const
+            if (found.source === "archived") return { followed: false, reason: "archived" } as const
+            return { followed: true }
+          }),
+        )
+      })
+
+    const bound: Interface["bound"] = (sessionID) =>
+      state.userReady
+        ? db
+            .select({ id: Table.id, subject: Table.subject })
+            .from(Table)
+            .where(
+              and(
+                eq(Table.sender_session, sessionID),
+                eq(Table.state, "open"),
+                isNotNull(Table.followed_at),
+                unarchived,
+                pointed,
+              ),
+            )
+            .limit(1)
+            .get()
+            .pipe(Effect.orDie)
+        : Effect.succeed(undefined)
+
+    /**
+     * Closes exactly the task the reply was bound to; nothing selects a task here. `followed_at` stays as it is, so a
+     * withdrawn reply's task reopens as the active follow unless a newer follow cleared it (review R2). The message
+     * check makes a reply that committed a staged undo removing the task's message close nothing.
+     */
+    const answer: Interface["answer"] = (input) =>
+      write((mark) =>
+        db
+          .update(Table)
+          .set({ state: "answered", answered_by: input.inboxID, time_closed: input.at })
+          .where(
+            and(
+              eq(Table.id, input.taskID as ID),
+              eq(Table.sender_session, input.sessionID),
+              eq(Table.state, "open"),
+              pointed,
+            ),
+          )
+          .returning({ id: Table.id })
+          .all()
+          .pipe(
+            Effect.orDie,
+            Effect.tap((rows) => Effect.sync(() => rows.length > 0 && mark(input.sessionID))),
+            Effect.map((rows) => rows.length > 0),
+          ),
+      )
+
+    /** Archived still counts: a reopened task in an archived session stays hidden until it is unarchived. */
+    const reopen: Interface["reopen"] = (sessionID, inboxID) =>
+      write((mark) =>
+        db
+          .update(Table)
+          .set({ state: "open", answered_by: null, time_closed: null })
+          .where(
+            and(
+              eq(Table.answered_by, inboxID),
+              eq(Table.sender_session, sessionID),
+              eq(Table.state, "answered"),
+              sessionExists,
+              pointed,
+            ),
+          )
+          .returning({ id: Table.id })
+          .all()
+          .pipe(
+            Effect.orDie,
+            Effect.tap((rows) => Effect.sync(() => rows.length > 0 && mark(sessionID))),
+            Effect.map((rows) => rows.length > 0),
+          ),
+      )
+
     return {
       ready: () => state.userReady,
       byCall,
@@ -290,6 +427,10 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
       get,
       own,
       close,
+      follow,
+      bound,
+      answer,
+      reopen,
     } satisfies Interface
   })
 
@@ -303,4 +444,8 @@ export const disabled: Interface = {
   get: () => Effect.succeed(undefined),
   own: () => Effect.succeed(none),
   close: () => Effect.succeed({ type: "not-open", state: "ended" }),
+  follow: () => Effect.succeed({ followed: false, reason: "disabled" }),
+  bound: () => Effect.succeed(undefined),
+  answer: () => Effect.succeed(false),
+  reopen: () => Effect.succeed(false),
 }

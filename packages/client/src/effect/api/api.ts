@@ -2311,9 +2311,19 @@ export type ExperimentalInterlinkContactsOperation<E = never> = (
   input: ExperimentalInterlinkContactsInput,
 ) => Effect.Effect<ExperimentalInterlinkContactsOutput, E>
 
+export type ExperimentalInterlinkUserTaskFollowInput = { readonly id: SessionMessage.ID }
+export type ExperimentalInterlinkUserTaskFollowOutput = {
+  readonly followed: boolean
+  readonly reason?: "disabled" | "not-open" | "archived" | "gone" | undefined
+}
+export type ExperimentalInterlinkUserTaskFollowOperation<E = never> = (
+  input: ExperimentalInterlinkUserTaskFollowInput,
+) => Effect.Effect<ExperimentalInterlinkUserTaskFollowOutput, E>
+
 export interface ExperimentalInterlinkApi<E = never> {
   readonly view: ExperimentalInterlinkViewOperation<E>
   readonly contacts: ExperimentalInterlinkContactsOperation<E>
+  readonly userTaskFollow: ExperimentalInterlinkUserTaskFollowOperation<E>
 }
 
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
@@ -3456,6 +3466,15 @@ export type McpClientTokenOutput = ExperimentalMcpClientTokenOutput
 /** @deprecated Use `ExperimentalMcpClientTokenOperation`. Removed in the next minor. */
 export type McpClientTokenOperation<E = never> = ExperimentalMcpClientTokenOperation<E>
 
+/** @deprecated Use `ExperimentalInterlinkUserTaskFollowInput`. Removed in the next minor. */
+export type InterlinkUserTaskFollowInput = ExperimentalInterlinkUserTaskFollowInput
+
+/** @deprecated Use `ExperimentalInterlinkUserTaskFollowOutput`. Removed in the next minor. */
+export type InterlinkUserTaskFollowOutput = ExperimentalInterlinkUserTaskFollowOutput
+
+/** @deprecated Use `ExperimentalInterlinkUserTaskFollowOperation`. Removed in the next minor. */
+export type InterlinkUserTaskFollowOperation<E = never> = ExperimentalInterlinkUserTaskFollowOperation<E>
+
 /** @deprecated Use `ExperimentalPermissionTemporaryListInput`. Removed in the next minor. */
 export type PermissionTemporaryListInput = ExperimentalPermissionTemporaryListInput
 
@@ -3598,6 +3617,12 @@ export interface AppApi<E = never> {
 
     /** @deprecated Use `client.experimental.voice.session`. Removed in the next minor. */
     readonly session: ExperimentalVoiceSessionOperation<E>
+  }
+
+  /** @deprecated Use `client.experimental.interlink`. Removed in the next minor. */
+  readonly interlink: {
+    /** @deprecated Use `client.experimental.interlink.userTaskFollow`. Removed in the next minor. */
+    readonly userTaskFollow: ExperimentalInterlinkUserTaskFollowOperation<E>
   }
 
   /** @deprecated Use `client.experimental.migration`. Removed in the next minor. */

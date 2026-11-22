@@ -9269,6 +9269,57 @@
         "summary": "List a family's Interlink contacts"
       }
     },
+    "/api/experimental/interlink/user-tasks/{id}/follow": {
+      "post": {
+        "tags": ["server.interlink"],
+        "operationId": "experimental.interlink.userTaskFollow",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.Message.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcfUserTasks.Follow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcfUserTasks.Follow"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Record that the user followed this open User Task, so the user's next terminal message in its session closes it. Any authorized client may call it; it is not proof of a human click. When Interlink is disabled, or the task is not open, is archived or is gone, it returns followed false with that reason. Except when disabled, the attempt has still cleared the session's previous follow, so the user's next terminal message there closes nothing.",
+        "summary": "Follow a User Task"
+      }
+    },
     "/api/form": {
       "get": {
         "tags": ["form"],
@@ -18478,6 +18529,20 @@
           }
         },
         "required": ["id", "state", "admitted", "holder", "created", "age"],
+        "additionalProperties": false
+      },
+      "AcfUserTasks.Follow": {
+        "type": "object",
+        "properties": {
+          "followed": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "enum": ["disabled", "not-open", "archived", "gone"]
+          }
+        },
+        "required": ["followed"],
         "additionalProperties": false
       },
       "Agent.Color": {
