@@ -1,7 +1,7 @@
 # Agentic Collaboration Framework for OpenCode
 
-**An independent fork of [OpenCode](https://github.com/anomalyco/opencode). It is not affiliated with or endorsed
-by Anomaly, the maker of OpenCode.**
+**An independent fork of [OpenCode](https://github.com/anomalyco/opencode). It is not built by the OpenCode team and is
+not affiliated with it.**
 
 <a href="https://opencode.ai">
   <picture>
@@ -11,12 +11,12 @@ by Anomaly, the maker of OpenCode.**
 </a>
 
 Agentic Collaboration Framework for OpenCode (ACF-OC, repository `acf-opencode`) is the version of OpenCode, the open
-source AI coding agent, that the Agentic Collaboration Framework (ACF) runs on: OpenCode v2.2.5 with the changes ACF's
-work needed. ACF runs teams of AI agents on long-horizon, multi-step work. A lead agent plans the work and delegates
-parts of it to subagents that research, review and build, often several at once and several levels deep. Lead agents in
-other sessions and projects hand each other work, and the work goes on for hours, including while the user is away.
-ACF's other parts, its agent roles, protocols and plugins, live in their own repositories (see _Part of ACF_); this
-repository is the OpenCode they run on, and it also runs without them.
+source AI coding agent, that the Agentic Collaboration Framework (ACF) runs on: OpenCode v2 with the changes ACF's work
+needed. ACF runs teams of AI agents on long-horizon, multi-step work. A lead agent plans the work and delegates parts of
+it to subagents that research, review and build, often several at once and several levels deep. Lead agents in other
+sessions and projects hand each other work, and the work goes on for hours, including while the user is away. ACF's
+other parts, its agent roles, protocols and plugins, live in their own repositories (see _Part of ACF_); this repository
+is the OpenCode they run on, and it also runs without them.
 
 That kind of work exposed limits in OpenCode. A subagent's final answer might never reach the agent that asked for it.
 An unanswered permission request left every agent depending on it waiting until someone came back. A short provider
@@ -74,17 +74,17 @@ with the change it prompted. Its _Plugin API_ section lists what ACF adds for pl
 
 _Always on; there is no switch._ ACF's subagents often start subagents of their own in the background and keep working
 while those run; in a 14-day sample on ACF's OpenCode 1.x build, subagents made 1,792 asynchronous delegation calls. In
-OpenCode v2.2.5, which this fork is based on, when such a subagent ends its turn to wait for its background subagents,
-its caller receives that waiting message as the subagent's answer, and the answer the subagent writes once their results
-arrive is not forwarded (upstream issue [#48826](https://github.com/anomalyco/opencode/issues/48826)). Upstream fixed
-that lost answer in v2.3.0 with a different design: a subagent reports to its caller each time it goes idle, and an
-interim report is labelled as still running. With ACF's protocol, a turn that ends while the subagent's background
-subagents still owe results is a _yield_, not a reply: the call does not complete, the run stays open while those
-results are owed, and the answer the subagent writes after they arrive is the one returned. Stop is a separate
-difference: upstream's interrupt stops only the session it is given and, by design, leaves its background subagents
-running; in this fork, stopping a session also stops the subagents running under it. The subagent tool explains the
-yield rule to the agents, and a status line tells a subagent when every async subagent of its current run has reported.
-A background shell command that a subagent starts with `attach: true` holds it the same way.
+upstream OpenCode v2.2.5, when such a subagent ends its turn to wait for its background subagents, its caller receives
+that waiting message as the subagent's answer, and the answer the subagent writes once their results arrive is not
+forwarded (upstream issue [#48826](https://github.com/anomalyco/opencode/issues/48826)). Upstream fixed that lost answer
+in v2.3.0 with a different design: a subagent reports to its caller each time it goes idle, and an interim report is
+labelled as still running. With ACF's protocol, a turn that ends while the subagent's background subagents still owe
+results is a _yield_, not a reply: the call does not complete, the run stays open while those results are owed, and the
+answer the subagent writes after they arrive is the one returned. Stop is a separate difference: upstream's interrupt
+stops only the session it is given and, by design, leaves its background subagents running; in this fork, stopping a
+session also stops the subagents running under it. The subagent tool explains the yield rule to the agents, and a status
+line tells a subagent when every async subagent of its current run has reported. A background shell command that a
+subagent starts with `attach: true` holds it the same way.
 
 #### Model profiles
 
@@ -102,16 +102,17 @@ anywhere; then every agent, including one that declares none, gets role semantic
 #### Interlink
 
 _On in ACF's configuration (`interlink.enabled`)._ Interlink makes the top-level sessions on one OpenCode service peers
-when it is on for both; a `--standalone` run is outside the service. A lead agent tasks or messages another
-session's lead with one tool call. A task expects an answer, which comes back through Interlink as a tracked reply; a
-message informs and needs none. OpenCode stamps each delivery with its sender and time, keeps the list of tasks still
-owed, and reconciles it after Stop, undo or a restart. By default a message can reach a busy agent between its model
-requests and a task waits until the agent's current turn ends; the sender can choose either delivery. `session_status`
-shows an agent the sessions it may contact and its open tasks; per-turn and per-pair limits keep an exchange from
-running away, the pair limit by asking you before it goes on; and permission rules decide which agents may reach which.
-A subagent that can delegate can message its own parent (`interlink_parent`). While Interlink is on, input from your
-terminal, a script or another client carries a label naming the origin it states, so agents can tell it from each
-other's messages; the label marks origin, it does not authenticate it (`interlink.marker: false` turns it off).
+when it is on for both; a `--standalone` run is outside the service. A lead agent tasks or messages another session's
+lead with one call to the Interlink tool (`interlink`). A task expects an answer, which comes back through the Interlink
+tool as a tracked reply; a message informs and needs none. OpenCode stamps each delivery with its sender and time, keeps
+the list of tasks still owed, and reconciles it after Stop, undo or a restart. By default a message can reach a busy
+agent between its model requests and a task waits until the agent's current turn ends; the sender can choose either
+delivery. The `session_status` tool shows an agent the sessions it may contact and its open tasks; per-turn and per-pair
+limits keep an exchange from running away, the pair limit by asking you before it goes on; and permission rules decide
+which agents may reach which. A subagent that can delegate can message its own parent with the `interlink_parent` tool.
+While Interlink is on, input from your terminal, a script or another client carries a label naming the origin it states,
+so agents can tell it from each other's messages; the label marks origin, it does not authenticate it
+(`interlink.marker: false` turns it off).
 
 _Off by default (`interlink.user_tasks`); ACF's example configuration turns it on._ An agent can send you a **User
 Task** when it needs a decision that is yours or input it cannot continue without. It explains in its own message, then
@@ -404,16 +405,17 @@ premise. ACF's plugins have their own repositories:
   log and a queue for work that needs to reserve machine time:
   <https://github.com/DefendTheDisabled/intersession-coordination>
 
-ISC and Interlink do different jobs. Interlink, part of this fork, sends messages or tasks to another top-level session
-on the same OpenCode service and tracks task returns. ISC gives the sessions in a job a shared plan and message log they
-can consult, and a queue for work that needs to reserve machine time.
+ISC and Interlink do different jobs. The Interlink tool, part of this fork, sends messages or tasks to another top-level
+session on the same OpenCode service and tracks task returns. ISC gives the sessions in a job a shared plan and message
+log they can consult, and a queue for work that needs to reserve machine time.
 
 When you install one of ACF's plugins, use the acf-opencode release its README names as tested; see _Releases_.
 
 ## Status
 
-- **Upstream base:** OpenCode v2.2.5, plus the upstream fixes listed in ACF-CHANGES.md under
-  [Upstream fixes applied ahead of the base](ACF-CHANGES.md#upstream-fixes-applied-ahead-of-the-base).
+- **Upstream base:** OpenCode v2. Each release names the upstream release it builds on (see
+  [Releases](https://github.com/DefendTheDisabled/acf-opencode/releases)); ACF-CHANGES.md states the current base and
+  lists the [upstream fixes applied ahead of it](ACF-CHANGES.md#upstream-fixes-applied-ahead-of-the-base).
 - **Windows:** ACF's daily platform.
 - **Linux:** tested on Ubuntu 24.04 (WSL); see _Platform status_.
 - **macOS:** untested.
@@ -437,7 +439,7 @@ existing one.
 git clone https://github.com/DefendTheDisabled/acf-opencode.git
 cd acf-opencode
 git tag --list '*-acf.*'        # ACF's releases
-git checkout v2.2.5-acf.1       # use the release your plugins name
+git checkout <release>          # one of those tags: the release your plugins name
 bun install --frozen-lockfile   # for the tests and the manual first run; the launcher installs each build it prepares
 ```
 
@@ -450,7 +452,7 @@ the default database for source runs open the same `opencode-local.db` file. The
 your clone, giving the release to start with, and add the folder it prints to your `PATH`:
 
 ```bash
-bun --no-env-file --no-install acf/launcher/launcher.ts install v2.2.5-acf.1   # creates ~/acf-oc-home, starts ACF's service
+bun --no-env-file --no-install acf/launcher/launcher.ts install <release>   # creates ~/acf-oc-home, starts ACF's service
 acf auth login                         # connect a model provider
 acf models                             # list the models it can use
 acf /home/you/project                  # on Windows: acf C:\Users\you\project
@@ -588,9 +590,9 @@ macOS has not been tested.
 
 ## Releases
 
-Use a tagged release of this repository, not the tip of a branch. ACF's plugins each name the acf-opencode release
-they were tested against, and that release is the one to run them with. Release notes list what changed and how it
-was tested.
+Use a tagged release of this repository ([Releases](https://github.com/DefendTheDisabled/acf-opencode/releases)), not
+the tip of a branch. ACF's plugins each name the acf-opencode release they were tested against, and that release is the
+one to run them with. Release notes list what changed and how it was tested.
 
 Releases are named after the upstream OpenCode release they build on, for example `v2.2.5-acf.1` for a first
 release on OpenCode v2.2.5. When ACF moves to a newer upstream release, each change is checked again on the new

@@ -150,12 +150,12 @@ migration files in that build's slot, read from disk.
   check prevents.
 
 `apply --migrate` is one way. Before anything stops, the launcher names the migrations and says that `acf-rollback`
-cannot return to the build you have afterwards. **The launcher makes no copy of the database and does not restore
-one.** If you want a way back, close every ACF window, stop ACF (`acf-update stop`), copy the launcher home's `data`
-folder yourself while nothing uses it, and then apply. After the migration, `acf-rollback` refuses before it stops
-anything, naming the migration and the build it cannot return to. If the new build migrates the database and then
-fails to start, the build you had cannot open it: ACF stays stopped, and the way on is a build that carries those
-migrations: `apply --migrate` again retries the same build, or prepare a corrected one first (above).
+cannot return to the build you have afterwards. **The launcher makes no copy of the database and does not restore one.**
+If you want a way back, close every ACF window, stop ACF (`acf-update stop`), copy the launcher home's `data` folder
+yourself while nothing uses it, and then apply. After the migration, `acf-rollback` refuses before it stops anything,
+naming the migration and the build it cannot return to. If the new build migrates the database and then fails to start,
+the build you had cannot open it: ACF stays stopped, and the way on is a build that carries those migrations:
+`apply --migrate` again retries the same build, or prepare a corrected one first (see _Interrupted switches_).
 
 Going back to an older build runs it on your current configuration; settings only the newer build knows are not
 applied. A rollback does not undo files changed on disk or actions taken through tools or providers.
