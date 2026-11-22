@@ -97,8 +97,9 @@ export interface OwnerHooks {
    * A throw or timeout counts as a project failure. Two consecutive failures stand failed until project succeeds;
    * another hook's success cannot clear them, and a returned over-budget success does clear project's count. */
   readonly project: (input: Contract.ProjectInput) => Contract.Projection | Promise<Contract.Projection>
-  /** A throw or timeout counts as a floor failure. Two consecutive failures stand failed until floor succeeds,
-   * even if project or another hook succeeds between them. A returned over-budget success resets floor's count. */
+  /** A throw counts as a floor failure. Two consecutive throws stand failed until floor succeeds,
+   * even if project or another hook succeeds between them. A timeout only warns and leaves its count/status unchanged;
+   * its late answer is discarded. A returned over-budget success resets floor's count. */
   readonly floor: (input: Contract.FloorInput) => Contract.FloorResult | Promise<Contract.FloorResult>
   /** The prepared wait budget is 25 ms. A throw counts as a prepared failure; two consecutive throws stand failed
    * until prepared succeeds. A timeout only warns and leaves its count/status unchanged.

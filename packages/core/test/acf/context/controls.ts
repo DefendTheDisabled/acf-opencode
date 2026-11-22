@@ -1188,12 +1188,17 @@ export async function runControls() {
     const unavailable = scripted({ [hook]: [{ kind: "timeout" }, { kind: "timeout" }] })
     await protection.domain.register(unavailable.registration)
     await protection.drive.enroll(facts())
-    for (const status of ["active", "failing"]) {
+    // A floor timeout is a missed wait, not an owner failure: it warns and never stands failed.
+    for (const status of hook === "floor" ? ["active", "active"] : ["active", "failing"]) {
       if (hook === "project") await protection.drive.project(project)
       if (hook === "floor")
         await protection.drive.floor({ mode: "prepare", sessionID: SESSION, revision: 0, projected: 0, tailSeq: 24 })
       if (hook === "lifecycle") await protection.drive.lifecycle({ type: "reconcile", sessionID: SESSION })
-      equal(protection.drive.status().status, status, `${hook}: only the second timeout stands failed`)
+      equal(
+        protection.drive.status().status,
+        status,
+        hook === "floor" ? "floor: two timeouts stay active" : `${hook}: only the second timeout stands failed`,
+      )
     }
     equal(
       protection.drive.warnings(),
@@ -1335,8 +1340,8 @@ export async function runControls() {
         ],
       },
       {
-        name: "Q-AW persistent floor timeouts survive project successes",
-        owner: { floor: [{ kind: "timeout" }, { kind: "timeout" }] },
+        name: "Q-AW persistent floor throws survive project successes",
+        owner: { floor: [{ kind: "throw" }, { kind: "throw" }] },
         steps: [
           ["floor", "active"],
           ["project", "active"],
@@ -1446,7 +1451,7 @@ export async function runControls() {
       equal(state.calls, 3, `${hook}: all three returns/throws were actually invoked`)
       equal(clock.value, shared.HOOK_BUDGETS[hook] + 1, `${hook}: the return actually advances past the mock budget`)
     }
-    for (const hook of ["preRender", "prepared"] as const) {
+    for (const hook of ["preRender", "prepared", "floor"] as const) {
       const host = createFake(rows, { sessionID: SESSION, budgets: { [hook]: 2 } })
       await host.domain.register(
         scripted({
@@ -1455,7 +1460,7 @@ export async function runControls() {
             { kind: "timeout" },
             { kind: "throw" },
             { kind: "timeout" },
-            { kind: "return", value: undefined },
+            { kind: "return", value: hook === "floor" ? {} : undefined },
           ],
         }).registration,
       )

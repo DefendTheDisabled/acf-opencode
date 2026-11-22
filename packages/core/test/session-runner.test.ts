@@ -31,7 +31,7 @@ import { AnthropicMessages, OpenAIResponses } from "@opencode/ai/protocols"
 import { TestLLM, compileRequest } from "@opencode/ai/testing"
 import { RequestExecutor } from "@opencode/ai/route"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
-import type { PresentedMessage } from "@opencode/plugin/effect/acf-context"
+import type { PresentedMessage, Reading } from "@opencode/plugin/effect/acf-context"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
 import { ContextLabelMap } from "@opencode/core/acf/context/label-map"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
@@ -66,6 +66,7 @@ import { SessionRetrySettings } from "@opencode/core/session/retry-settings"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionNotice } from "@opencode/core/session/notice"
 import { SessionContentFilter } from "@opencode/core/session/content-filter"
+import { SessionRecentText } from "@opencode/core/session/recent-text"
 import { TuiEvent } from "@opencode/schema/tui-event"
 import { SessionRevert } from "@opencode/core/session/revert"
 import { SessionSnapshot } from "@opencode/core/session/snapshot-coverage"
@@ -11214,6 +11215,77 @@ describe("content-filter recovery (CP-ocp-053)", () => {
       "retry",
     ])
   })
+
+  // ACF: CP-ocp-097 C1. A refused response is never sent again, so a reading taken from it anchors no row of the next
+  // request. An owner that adds what follows its reading then counts the whole request on top of the refused
+  // attempt's own size, and Core fits the output limit to that figure (ICM trace 2026-11-21, max_tokens 1024 on
+  // 1M-window retries).
+  for (const next of ["retry", "fallback"] as const)
+    scenario(
+      `C1 the ${next} after a refusal reads the last kept response, so its output limit follows the real context`,
+      function* (s) {
+        yield* configure(next === "retry" ? PAIR : { ...PAIR, repeat: 1 })
+        const owners = yield* ContextOwners.Service
+        const readings: Array<Reading | undefined> = []
+        const anchored: boolean[] = []
+        const GROWTH = 160_000
+        yield* owners.register(
+          "icm",
+          ContextFixture.registration({
+            hooks: {
+              ...ContextFixture.hooks,
+              preRender: (facts) => Effect.sync(() => void readings.push(facts.reading)),
+              // An owner's arithmetic: its reading's measured size plus what was added after that row.
+              project: (input) =>
+                Effect.sync(() => {
+                  const reading = readings.at(-1)
+                  if (reading)
+                    anchored.push([...input.sources.values()].some((item) => item.row === reading.assistantMessageID))
+                  const tokens = reading?.tokens
+                  const measured = tokens ? tokens.input + tokens.cache.read + tokens.cache.write + tokens.output : 0
+                  return { figure: measured + GROWTH, overTrigger: false }
+                }),
+            },
+          }),
+        )
+        const id = "text-refused-measured"
+        yield* s.llm.push(
+          TestLLM.textWithUsage("Kept answer", "text-kept", 20_000),
+          // The refused attempt measured a near-full window: 190,000 of the 200,000-token context.
+          TestLLM.complete(
+            {
+              reason: { normalized: "content-filter", category: "cyber" },
+              usage: { inputTokens: 190_000, nonCachedInputTokens: 190_000 },
+            },
+            LLMEvent.textStart({ id }),
+            LLMEvent.textDelta({ id, text: "Refused text" }),
+            LLMEvent.textEnd({ id }),
+          ),
+          TestLLM.text("Recovered", "text-recovered"),
+        )
+        yield* s.runPrompt("First")
+        yield* s.runPrompt("Second")
+
+        expect(requestedModels(s)).toEqual([
+          "fake-model",
+          "fake-model",
+          next === "retry" ? "fake-model" : "replacement",
+        ])
+        const assistants = (yield* s.context).filter((message) => message.type === "assistant")
+        expect(assistants).toHaveLength(3)
+        const [kept, refused] = assistants
+        // The stimulus took effect: the refused row is stored with its own usage, and the retry request leaves it out.
+        expect(SessionRecentText.refused(refused!)).toBe(true)
+        expect(refused!.tokens?.input).toBe(190_000)
+        expect(s.requests[2]!.messages.some((message) => message.id === refused!.id)).toBe(false)
+        expect(readings.map((reading) => reading?.assistantMessageID)).toEqual([undefined, kept!.id, kept!.id])
+        // Each reading's row is in the request the owner projected.
+        expect(anchored).toEqual([true, true])
+        // 200,000 × 0.99 − (20,000 + 160,000) = 18,000, under the 32,000 default; with no reading yet the first
+        // request keeps 32,000. The refused reading gave 190,000 + 160,000, past the window: 1,024.
+        expect(s.requests.map((request) => request.generation?.maxTokens)).toEqual([32_000, 18_000, 18_000])
+      },
+    )
 
   scenario("R-2: the next real prompt returns a first fallback to the selected model", function* (s) {
     yield* configure({ ...PAIR, repeat: 1 })

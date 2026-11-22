@@ -379,6 +379,10 @@ export interface PreRenderFacts {
     /** Tokens, computed by Core with upstream ceiling(model.limit, buffer); Number.POSITIVE_INFINITY when unknown. */
     readonly ceiling: number
   }
+  /** The newest reading on a stored assistant row that is not refused. A refused (content-filtered) response is
+   * never sent again, so its reading is skipped; after a refusal it is the last kept response's, possibly measured
+   * by another model when a fallback serves. The row can still be absent from this load's request, for example an
+   * errored response whose content converts to nothing, or a row the owner's view omits. */
   readonly reading?: Reading
 }
 export interface Source {
@@ -521,8 +525,9 @@ export interface OwnerHooks {
    * A throw or timeout counts as a project failure. Two consecutive failures stand failed until project succeeds;
    * another hook's success cannot clear them, and a returned over-budget success does clear project's count. */
   readonly project: (input: ProjectInput) => Effect.Effect<Projection>
-  /** A throw or timeout counts as a floor failure. Two consecutive failures stand failed until floor succeeds,
-   * even if project or another hook succeeds between them. A returned over-budget success resets floor's count. */
+  /** A throw counts as a floor failure. Two consecutive throws stand failed until floor succeeds,
+   * even if project or another hook succeeds between them. A timeout only warns and leaves its count/status unchanged;
+   * its late answer is discarded. A returned over-budget success resets floor's count. */
   readonly floor: (input: FloorInput) => Effect.Effect<FloorResult>
   /** The prepared wait budget is 25 ms. A throw counts as a prepared failure; two consecutive throws stand failed
    * until prepared succeeds. A timeout only warns and leaves its count/status unchanged.

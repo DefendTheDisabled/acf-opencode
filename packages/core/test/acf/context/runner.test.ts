@@ -1941,7 +1941,7 @@ it.effect("Q-AW a project throw on every request fails the owner at the second r
   }),
 )
 
-it.effect("Q-AW a floor timeout on every request fails the owner at the second request despite a project success", () =>
+it.effect("a floor timeout on every request never fails the owner or stores the inactive notice", () =>
   Effect.gen(function* () {
     const f = yield* setup()
     yield* managed(f)
@@ -1949,10 +1949,26 @@ it.effect("Q-AW a floor timeout on every request fails the owner at the second r
     const seen = yield* loads(f, HOOK_BUDGETS.floor, ["timeout", "timeout", "timeout"], (started) => {
       f.overrides.floor = () => hang(started)
     })
+    // A missed floor wait is not an owner failure: counting it stored a false "inactive" notice at the third load.
+    expect(seen).toEqual(Array.from({ length: 3 }, () => ({ status: "active", notices: 0 })))
+    expect(JSON.stringify(f.run.requests)).not.toContain("Context management is inactive")
+    // The stimulus took effect: every request ran project, really timed out in floor, then ran prepared.
+    expect(f.projects).toHaveLength(3)
+    expect(f.floors).toHaveLength(3)
+    expect(f.prepared).toHaveLength(3)
+  }),
+)
+
+it.effect("a floor throw on every request still fails the owner at the second request despite a project success", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+    const seen = yield* loads(f, HOOK_BUDGETS.floor, ["throw", "throw", "throw"], () => {
+      f.overrides.floor = () => Effect.die(new Error("floor threw"))
+    })
     expect(seen.map((item) => item.notices)).toEqual([0, 0, 1])
     expect(seen.map((item) => item.status)).toEqual(["active", "failing", "failing"])
-    // Every request ran project (its success is not a floor success), timed out in floor, then ran prepared.
-    expect(f.projects).toHaveLength(3)
     expect(f.floors).toHaveLength(3)
     expect(f.prepared).toHaveLength(3)
   }),

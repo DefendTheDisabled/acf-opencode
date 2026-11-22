@@ -156,7 +156,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       runtime.warnings.push({ hook: name, budget })
     }
     if (result.kind === "timeout" || (expired && !late)) {
-      if (name !== "owns" && name !== "preRender" && name !== "prepared") return failure()
+      if (name !== "owns" && name !== "preRender" && name !== "prepared" && name !== "floor") return failure()
       return undefined
     }
     if (result.kind === "failed") return failure()
