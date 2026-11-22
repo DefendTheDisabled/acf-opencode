@@ -11216,9 +11216,10 @@ describe("content-filter recovery (CP-ocp-053)", () => {
     ])
   })
 
-  // A refused response is never sent again, so a reading taken from it anchors no row of the next request. An owner
-  // that adds what follows its reading then counts the whole request on top of the refused attempt's own size, and
-  // Core fits the output limit to that figure (ICM trace 2026-11-21, max_tokens 1024 on 1M-window retries).
+  // ACF: CP-ocp-097 C1. A refused response is never sent again, so a reading taken from it anchors no row of the next
+  // request. An owner that adds what follows its reading then counts the whole request on top of the refused
+  // attempt's own size, and Core fits the output limit to that figure (ICM trace 2026-11-21, max_tokens 1024 on
+  // 1M-window retries).
   for (const next of ["retry", "fallback"] as const)
     scenario(
       `C1 the ${next} after a refusal reads the last kept response, so its output limit follows the real context`,
@@ -11226,7 +11227,8 @@ describe("content-filter recovery (CP-ocp-053)", () => {
         yield* configure(next === "retry" ? PAIR : { ...PAIR, repeat: 1 })
         const owners = yield* ContextOwners.Service
         const readings: Array<Reading | undefined> = []
-        const GROWTH = 10_000
+        const anchored: boolean[] = []
+        const GROWTH = 160_000
         yield* owners.register(
           "icm",
           ContextFixture.registration({
@@ -11234,9 +11236,12 @@ describe("content-filter recovery (CP-ocp-053)", () => {
               ...ContextFixture.hooks,
               preRender: (facts) => Effect.sync(() => void readings.push(facts.reading)),
               // An owner's arithmetic: its reading's measured size plus what was added after that row.
-              project: () =>
+              project: (input) =>
                 Effect.sync(() => {
-                  const tokens = readings.at(-1)?.tokens
+                  const reading = readings.at(-1)
+                  if (reading)
+                    anchored.push([...input.sources.values()].some((item) => item.row === reading.assistantMessageID))
+                  const tokens = reading?.tokens
                   const measured = tokens ? tokens.input + tokens.cache.read + tokens.cache.write + tokens.output : 0
                   return { figure: measured + GROWTH, overTrigger: false }
                 }),
@@ -11274,8 +11279,11 @@ describe("content-filter recovery (CP-ocp-053)", () => {
         expect(refused!.tokens?.input).toBe(190_000)
         expect(s.requests[2]!.messages.some((message) => message.id === refused!.id)).toBe(false)
         expect(readings.map((reading) => reading?.assistantMessageID)).toEqual([undefined, kept!.id, kept!.id])
-        // 200,000 × 0.99 − (20,000 + 10,000) leaves room for the full 32,000. The refused reading gave 200,000: 1,024.
-        expect(s.requests.map((request) => request.generation?.maxTokens)).toEqual([32_000, 32_000, 32_000])
+        // Each reading's row is in the request the owner projected.
+        expect(anchored).toEqual([true, true])
+        // 200,000 × 0.99 − (20,000 + 160,000) = 18,000, under the 32,000 default; with no reading yet the first
+        // request keeps 32,000. The refused reading gave 190,000 + 160,000, past the window: 1,024.
+        expect(s.requests.map((request) => request.generation?.maxTokens)).toEqual([32_000, 18_000, 18_000])
       },
     )
 

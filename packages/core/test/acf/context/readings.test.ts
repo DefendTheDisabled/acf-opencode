@@ -1,4 +1,4 @@
-// The reading Core offers a context owner before a load is the newest one on a row that load still presents.
+// The reading Core offers a context owner before a load is the newest one on a stored row that is not refused.
 // Request conversion never sends a refused response again (SessionRecentText.refused), so its usage is skipped.
 import { expect } from "bun:test"
 import { Effect } from "effect"

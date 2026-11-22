@@ -34,16 +34,19 @@ const refused = (row: Candidate) =>
   })
 
 /**
- * Indexed newest-first assistant read; ordinary preparation never reads the whole readings history.
+ * Indexed newest-first assistant read; ordinary preparation reads one row, never the whole readings history.
  * A refused assistant is skipped: request conversion never sends it again, so its usage measures no row the next
- * request contains. The reading is then the newest row that request still presents.
+ * request contains. The reading is then the newest stored row that is not refused. It can still be absent from the
+ * request (an errored row whose content converts to nothing, or one the owner's view omits); owners handle that.
+ * Only after a refusal are older rows read, a page at a time.
  */
 export const latest = Effect.fn("ContextReadings.latest")(function* (
   db: Database.Interface["db"],
   sessionID: Session.ID,
 ) {
-  const page = (before: number | undefined): Effect.Effect<Reading | undefined> =>
-    db
+  const page = (before: number | undefined): Effect.Effect<Reading | undefined> => {
+    const size = before === undefined ? 1 : PAGE
+    return db
       .all<Candidate>(
         sql`
     SELECT m.id, m.seq, json_extract(m.data, '$.tokens') AS tokens, r.revision, r.attempt,
@@ -52,7 +55,7 @@ export const latest = Effect.fn("ContextReadings.latest")(function* (
       ON r.session_id = m.session_id AND r.assistant_message_id = m.id
     WHERE m.session_id = ${sessionID} AND m.type = 'assistant' AND json_type(m.data, '$.tokens') = 'object'
       ${before === undefined ? sql`` : sql`AND m.seq < ${before}`}
-    ORDER BY m.seq DESC LIMIT ${PAGE}
+    ORDER BY m.seq DESC LIMIT ${size}
   `,
       )
       .pipe(
@@ -60,10 +63,11 @@ export const latest = Effect.fn("ContextReadings.latest")(function* (
         Effect.flatMap((rows) => {
           const kept = rows.find((row) => !refused(row))
           if (kept) return Effect.succeed(reading(kept))
-          if (rows.length < PAGE) return Effect.succeed(undefined)
+          if (rows.length < size) return Effect.succeed(undefined)
           return page(rows[rows.length - 1]!.seq)
         }),
       )
+  }
   return yield* page(undefined)
 })
 

@@ -379,9 +379,10 @@ export interface PreRenderFacts {
     /** Tokens, computed by Core with upstream ceiling(model.limit, buffer); Number.POSITIVE_INFINITY when unknown. */
     readonly ceiling: number
   }
-  /** The newest reading on an assistant row this load still presents. A refused (content-filtered) response is
+  /** The newest reading on a stored assistant row that is not refused. A refused (content-filtered) response is
    * never sent again, so its reading is skipped; after a refusal it is the last kept response's, possibly measured
-   * by another model when a fallback serves. */
+   * by another model when a fallback serves. The row can still be absent from this load's request, for example an
+   * errored response whose content converts to nothing, or a row the owner's view omits. */
   readonly reading?: Reading
 }
 export interface Source {
