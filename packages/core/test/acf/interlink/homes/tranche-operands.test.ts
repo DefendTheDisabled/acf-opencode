@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
-import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, outcomeItem, receiverCrashCut, resolvePlanArgs,
-  selectedPlan, selectedSide, stoppedReservation } from "./tranche-operands"
+import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
+  selectedPlan, selectedSide, stoppedReservation, wakeBoot } from "./tranche-operands"
 
 test("the H carrier selects only wired plans and rejects unwired case surfaces", () => {
   for (const name of Object.keys(initialCases)) {
@@ -60,6 +60,26 @@ test("an exact stopped start reservation cannot be confused with a completed sta
   }
   expect(() => stoppedReservation({ peerRows: [row], receipts: [{ ...receipt, decision: "accepted" }] }, id, String(sender))).toThrow("Invalid reservation fixture")
   expect(() => stoppedReservation({ peerRows: [row], receipts: [receipt] }, id, "srv_000001")).toThrow("Invalid reservation fixture")
+})
+
+test("close-report and native recovery cases arm only their own cuts, and only shutdown stops held", () => {
+  const stopped = selectedPlan("h-s75")
+  expect(plannedCrash(stopped.case)).toEqual({ home: "b", cut: "k.report.before-write" })
+  expect(stopped.steps.filter((step) => step.step === "stop-session")).toEqual([{ step: "stop-session", home: "b", session: "b.h" }])
+  for (const [suite, cut, action, fire, hits] of [
+    ["h-rk2c", "k.branch.after-prepass", "fail", "once", 1],
+    ["h-rk2c-every", "k.branch.after-prepass", "fail", "every", 2],
+    ["h-rk2c-resume", "k.resume.before-gate", "fail", "once", 1],
+    ["h-rk2c-shutdown", "k.branch.after-prepass", "hold", "once", 1],
+  ] as const) {
+    const wake = selectedPlan(suite)
+    expect(plannedCrash(wake.case)).toEqual({ home: "a", cut: "il.admit.after-enqueue" })
+    expect(wakeBoot(wake.case)).toEqual({ cut, action, fire, hits })
+    expect(wake.steps.some((step) => step.step === "stop" && step.whileHeld === true)).toBe(action === "hold")
+    expect(wake.steps.some((step) => step.step === "stop-session")).toBe(false)
+  }
+  expect(wakeBoot(stopped.case)).toBeUndefined()
+  expect(plannedCrash(selectedPlan("h-h2d-off").case)).toBeUndefined()
 })
 
 test("plan arguments bind only to recorded metadata, exact sessions and established facts", () => {

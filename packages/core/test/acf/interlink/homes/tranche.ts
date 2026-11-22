@@ -10,17 +10,18 @@ import { seeds } from "../peer/h/seeds"
 import { meets, verdicts, type Observation } from "../peer/h/verdicts"
 import {
   armTool, firstTurn, idle, nativeNotice, nativeNoticeCandidates, nativeNoticeReceipt, nativePeerRecipient, nativeReplyBetween,
-  nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool, startedInProject, waitForFirstNoSend,
+  nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool, startedInProject, stopFixtureTurn,
+  waitForFirstNoSend,
 } from "./assert"
 import { type ClockBeacon, controlled, countedCuts, type enrolledReference, holdRegistry, liveIncarnation, peerHelper,
   signedFixtureAddress, windowCuts } from "./control"
-import { type Home, type Homes, type Owned, until } from "./home"
+import { ForcedFixtureStop, type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
-import { acceptedCancelReply, cancelOutcomeItem, type CancelText, isReconcileNotice, matchesNotice, matchesReconcileReturn,
+import { acceptedCancelReply, cancelOutcomeItem, type CancelText, isReconcileNotice, matchesFixtureInput, matchesNotice, matchesReconcileReturn,
   type Intent, type Side, type Tool, type scriptedModel } from "./model"
 import { CaseInconclusive } from "./report"
-import { failureFact, foundSession, isH2b, isH2d, isR1m1, listenerLossSide, outcomeItem, receiverCrashCut, resolvePlanArgs,
-  selectedSide, stoppedReservation } from "./tranche-operands"
+import { failureFact, foundSession, isH2b, isH2d, isR1m1, listenerLossSide, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
+  selectedSide, stoppedReservation, wakeBoot } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
 type Carrier = ReturnType<typeof controlled>
@@ -30,8 +31,9 @@ const exactCohort = new Set<Plan["case"]>(["K-H-RETRY", "K-H-RETRY control", "K-
 const knownEnd = "K-FI-END-RESTART-GRACE"
 const r1m1Restart = "K-FI-R1M1 restart"
 const s72Control = "K-FI-S72 control"
+const s75 = "K-FI-S75"
 const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossSide(name) !== undefined || isH2d(name) ||
-  isR1m1(name) || receiverCrashCut(name) !== undefined || name === knownEnd
+  isR1m1(name) || plannedCrash(name) !== undefined || name === knownEnd
 type Session = { readonly side: Side; readonly id: string }
 type Booted = { readonly child: Owned; readonly carrier: Carrier; readonly cuts: readonly Cut[] }
 type QuietWindow = {
@@ -64,6 +66,17 @@ type Response = {
   consumed?: true
 }
 
+type StopOutcome = Awaited<ReturnType<typeof stopFixtureTurn>>
+type TaskCloseProof = {
+  readonly label: string
+  readonly cue: Extract<Intent["cue"], { role: "fixture-input" }>
+  readonly task: string
+  readonly holder: string
+  readonly caller: string
+  readonly reply: string
+  item?: string
+}
+
 export class TrancheDriver {
   readonly homes: Homes
   readonly model: Model
@@ -94,6 +107,8 @@ export class TrancheDriver {
   #returnExpiry?: RetirementNotice
   #reconcile?: ReconcileProof
   #resumedStart?: { reply: Response; title: string }
+  #fixtureStop?: { boot: Booted; held: Response; requestedAt: number; answer: Promise<{ value: StopOutcome } | { error: unknown }> }
+  #taskClose?: TaskCloseProof
   #serial = 0
 
   constructor(homes: Homes, model: Model, installed: Readonly<Record<Side, Installed>>, caseID: Plan["case"]) {
@@ -152,21 +167,39 @@ export class TrancheDriver {
     this.#crashDatabase.delete(side)
   }
 
-  async stop(side: Side) {
-    requireFact(!this.#held.has(side), "Release the exact armed hold before graceful stop")
+  async stop(side: Side, whileHeld = false) {
+    const held = this.#held.get(side)
+    const wake = wakeBoot(this.caseID)
+    if (whileHeld) requireFact(side === "a" && wake?.action === "hold" && held?.name === wake.cut,
+      "Only RK2c shutdown permits graceful stop with its exact reached hold")
+    else requireFact(!held, "Release the exact armed hold before graceful stop")
     const boot = this.running(side)
     for (const rule of boot.cuts) {
       const hits = boot.carrier.events.filter((event) => event.type === "cut" && event.name === rule.cut && event.action === rule.action).length
       requireFact(hits >= 1 && (rule.fire !== "once" || hits === 1), "Expected actual action at the exact commissioned cut")
       this.facts[`${side}.${rule.cut}.${rule.action}`] = hits
       if (rule.action === "fail") {
+        if (wake) {
+          requireFact(side === "a" && rule.cut === wake.cut && hits === wake.hits, "RK2c did not reach its exact planned failure count")
+          continue
+        }
         const fact = this.#failureFact
         requireFact(side === "a" && fact?.cut === rule.cut && hits === fact.hits, "Actual post-rerun cut count disagrees with the requested K failure fact")
         this.facts[fact.name] = hits
         this.#failureFact = undefined
       }
     }
-    await this.homes.stop(boot.child)
+    if (whileHeld) {
+      const birth = await liveIncarnation(this.homes, boot.child)
+      let result = "graceful"
+      try { await this.homes.stop(boot.child) } catch (error) {
+        if (!(error instanceof ForcedFixtureStop)) throw error
+        result = "forced"
+      }
+      this.facts[`${side}.stop`] = result
+      this.#held.delete(side) // There is no live hold to release after the owned exit.
+      await writeNew(path.join(this.homes.run.privateDir, "rk2c-stop-held.json"), { birth, held, result, exitedAt: Date.now() })
+    } else await this.homes.stop(boot.child)
     this.#forgetBoot(side, boot)
   }
 
@@ -178,6 +211,12 @@ export class TrancheDriver {
 
   #label() {
     return `FixtureH${++this.#serial}`
+  }
+
+  private fixtureSender(session: string, side: Side, remote = true) {
+    const id = foundSession(this.sessions, session, side).id
+    const local = `fixture:fixture%2Fscripted%3Adefault@FixtureProject:${id}`
+    return remote ? `${local}:Local%20device:${this.home(side).name}` : local
   }
 
   async proveSetupLinked(side: Side, phase: "initial" | "after-controls") {
@@ -215,12 +254,16 @@ export class TrancheDriver {
     const message = this.caseID === "K-H-PASSIVE" || this.caseID === "K-H-PASSIVE control" ||
       this.caseID === "K-FI-R1M1 no candidate" || (resumed && step.to === "Fixture S72 message")
     const returned = side === "a" && this.caseID === "K-FI-H2d control"
+    const closeMessage = this.caseID === s75 && side === "a" && step.to === "Fixture S75 note"
+    const localWake = side === "a" && wakeBoot(this.caseID) && step.to === "Fixture RK2c wake"
     const peer = strict && (side === "b" || returned) ? {
       kind: returned ? "return" as const : message ? "message" as const : "task" as const,
       ...(returned ? { task: outcomeItem(this.metadata, "t") } : start ? { task: outcomeItem(this.metadata, "s") } : {}),
-      from: `fixture:fixture%2Fscripted%3Adefault@FixtureProject:${foundSession(this.sessions, returned ? "b.h" : "a.caller", returned ? "b" : "a").id}:Local%20device:${this.home(returned ? "b" : "a").name}`,
+      from: this.fixtureSender(returned ? "b.h" : "a.caller", returned ? "b" : "a"),
       clockLabel: this.home(returned ? "b" : "a").name,
-    } : undefined
+    } : closeMessage ? {
+      kind: "message" as const, from: this.fixtureSender("b.s", "b"), clockLabel: this.home("b").name,
+    } : localWake ? { kind: "message" as const, from: this.fixtureSender("a.x", "a", false) } : undefined
     const cue: Intent["cue"] = strict ? {
       role: "fixture-input", text: step.to,
       ...(peer ? { peer } : {}),
@@ -248,6 +291,7 @@ export class TrancheDriver {
       const held = step.hold ? Promise.withResolvers<void>() : undefined
       this.model.enqueue(side, { label, cue, reply, hold: held?.promise })
       const response: Response = { side, label, cue: step.to, text: reply.text, unhold: held?.resolve }
+      if (localWake) response.recipient = foundSession(this.sessions, "a.y", "a").id
       if (resumed) {
         requireFact(peer && !held && (start || message), "Expected exactly the pending B message or reserved start reply")
         response.recipient = start ? this.reservedB() : foundSession(this.sessions, "b.r", "b").id
@@ -436,6 +480,44 @@ export class TrancheDriver {
     this.model.enqueue("a", { label: proof.label, cue: { role: "reconcile-return", spans: proof.spans }, reply: { text: proof.reply } })
   }
 
+  private armTaskClose() {
+    requireFact(!this.#taskClose && this.caseID === s75, "Only S75 commissions the native peer Stop report")
+    const task = outcomeItem(this.metadata, "t")
+    const proof: TaskCloseProof = {
+      label: this.#label(),
+      cue: { role: "fixture-input", text: InterlinkText.peer.closed(task, this.home("b").name, "stopped"),
+        peer: { kind: "notice", from: this.fixtureSender("b.h", "b"), task, clockLabel: this.home("b").name } },
+      task, caller: foundSession(this.sessions, "a.caller", "a").id, holder: foundSession(this.sessions, "b.h", "b").id,
+      reply: "Fixture S75 close read",
+    }
+    this.#taskClose = proof
+    this.model.enqueue("a", { label: proof.label, cue: proof.cue, reply: { text: proof.reply } })
+  }
+
+  private async settleTaskClose() {
+    const proof = this.#taskClose
+    requireFact(proof && !proof.item, "Expected the one separate peer Stop notice")
+    await seen(this.model, proof.label)
+    await idle(this.home("a"), proof.caller)
+    const notice = await nativeNoticeReceipt(this.home("a"), proof.caller, proof.task,
+      (text) => matchesFixtureInput(text, proof.cue), proof.reply, { service: this.installed.b.service, session: proof.holder })
+    proof.item = notice.id
+    await writeNew(path.join(this.homes.run.privateDir, "s75-native-close-notice.json"), { notice, task: proof.task, caller: proof.caller })
+  }
+
+  private async beginFixtureStop(recipient: string) {
+    const boot = this.running("b")
+    const held = this.#pending("b", "Fixture S75 task")
+    requireFact(this.caseID === s75 && !this.#fixtureStop && this.#taskClose?.holder === recipient &&
+      held?.recipient === recipient && held.unhold && this.#armCursors.has("b:k.report.before-write:kill"),
+      "Only S75's exact owned held turn may be interrupted")
+    await seen(this.model, held.label)
+    await liveIncarnation(this.homes, boot.child)
+    this.#fixtureStop = { boot, held, requestedAt: Date.now(), answer: stopFixtureTurn(this.home("b"), recipient).then(
+      (value) => ({ value }), (error: unknown) => ({ error }),
+    ) }
+  }
+
   private async retireB(as: string) {
     const smoke = this.caseID === "K-H-SMOKE"
     const h2d = isH2d(this.caseID) && this.caseID !== "K-FI-H2d control"
@@ -614,7 +696,10 @@ export class TrancheDriver {
     }
     if (step.step === "clock") {
       if (isH2d(this.caseID)) return this.endQuietWindow(step.as)
-      requireFact(this.caseID === knownEnd && step.as === "a.restart.at" && !this.boots.has("a") &&
+      const grace = this.caseID === knownEnd && step.as === "a.restart.at" && !this.boots.has("a")
+      const release = this.caseID === s75 && step.as === "b.release.at" &&
+        this.#held.get("b")?.name === "k.resume.before-gate" && this.calls.has("pre")
+      requireFact((grace || release) &&
         !Object.hasOwn(this.facts, step.as), "Expected only the stopped pre-restart grace clock")
       const stamp = fixtureClock()
       this.facts[step.as] = stamp.at
@@ -643,7 +728,11 @@ export class TrancheDriver {
           this.#returnExpiry = undefined
         }
         if (this.caseID === s72Control && side === "b") await this.proveResumedStart()
-        return this.stop(side)
+        return this.stop(side, step.whileHeld)
+      }
+      case "stop-session": {
+        requireFact(side === "b" && step.session === "b.h", "Native Stop is limited to S75's held fixture turn")
+        return this.beginFixtureStop(prepared(step.session))
       }
       case "session": {
         this.running(side)
@@ -678,6 +767,7 @@ export class TrancheDriver {
         }
         const { result } = await this.call(side, prepared(step.session), step.tool, args)
         this.#record(side, step.as, result, step.tool)
+        if (this.caseID === s75 && step.as === "t") this.armTaskClose()
         if (this.caseID === r1m1Restart && step.as === "back") {
           requireFact(side === "b" && step.session === "b.h" && step.tool === "interlink" && args.kind === "return", "Wrong R1M1 holder return")
           this.armR1m1Notices(prepared(step.session))
@@ -697,9 +787,12 @@ export class TrancheDriver {
       case "arm": {
         const { cut, action, fire } = step.cut
         const { carrier } = this.running(side)
-        if (action === "kill") requireFact(side === "b" && receiverCrashCut(this.caseID) === cut &&
-          (cut === "k.end.after-fence" ? !this.#held.has(side) : this.#held.get(side)?.name === cut),
-          "The named receiver kill cannot be armed before the preceding hold fired")
+        if (action === "kill") {
+          const planned = plannedCrash(this.caseID)
+          requireFact(planned?.home === side && planned.cut === cut &&
+            (cut === "k.tx.before-commit" ? this.#held.get(side)?.name === cut : !this.#held.has(side)),
+            "Only the commissioned kill may be armed, after its preceding hold if any")
+        }
         const start = await carrier.arm({ name: cut, action, repeat: fire })
         this.#armCursors.set(`${side}:${cut}:${action}`, start)
         return
@@ -744,8 +837,15 @@ export class TrancheDriver {
       case "killed": {
         const boot = this.running(side)
         const cursor = this.#armCursors.get(`${side}:${step.cut}:kill`)
-        requireFact(side === "b" && receiverCrashCut(this.caseID) === step.cut && cursor !== undefined && !this.#held.has(side),
-          "Only the exact armed receiver kill after release is commissioned")
+        const planned = plannedCrash(this.caseID)
+        requireFact(planned?.home === side && planned.cut === step.cut && cursor !== undefined && !this.#held.has(side) && !boot.cuts.length,
+          "Only the exact commissioned armed kill is allowed on its initial boot")
+        const stop = this.#fixtureStop
+        const wake = wakeBoot(this.caseID)
+        if (this.caseID === s75) requireFact(stop?.boot === boot, "The close-report kill must follow the commissioned native Stop")
+        const unserved = wake && this.#pending("a", "Fixture go")
+        if (wake) requireFact(unserved && unserved.call?.name === "wake" && unserved.recipient === prepared("a.x"),
+          "The exact native wake call must be in turn on the killed boot")
         const cut = await boot.carrier.cut(step.cut, cursor, "kill")
         const killed = await boot.carrier.crash(cut)
         requireFact(killed.child === boot.child, "The cut did not exit its own exact boot")
@@ -753,6 +853,25 @@ export class TrancheDriver {
         this.#crashDatabase.set(side, retired.database)
         this.#forgetBoot(side, boot)
         await writeNew(path.join(this.homes.run.privateDir, `killed-${side}-${step.cut}.json`), { cut, ...retired })
+        if (this.caseID === s75 || wake)
+          requireFact(retired.registration === "removed", "Planned crash did not leave its exact still-matching registration")
+        if (unserved) {
+          this.model.abandonCompletion(side, unserved.label)
+          unserved.consumed = true
+        }
+        if (stop) {
+          const response = await stop.answer
+          if ("error" in response) throw response.error
+          const stopped = this.snapshots["b.crash"] = offline(await this.homes.offlineDatabase(home))
+          const target = outcomeItem(this.metadata, "t")
+          requireFact(stopped.peerRows.some((row) => row.id === target && row.peer_service === this.installed.a.service &&
+            row.state === "stopped") && !stopped.outbox.some((row) => row.task === target && row.kind === "notice"),
+            "The exact native Stop must have closed T before the killed report write")
+          await writeNew(path.join(this.homes.run.privateDir, "s75-interrupt.json"), { target, cut, requestedAt: stop.requestedAt, ...response.value })
+          stop.held.unhold!()
+          stop.held.consumed = true
+          this.#fixtureStop = undefined
+        }
         return
       }
       case "probe": {
@@ -891,6 +1010,7 @@ export class TrancheDriver {
         requireFact(cut?.name === step.cut, "Expected this home's exact reached hold")
         this.running(side).carrier.resume(cut)
         this.#held.delete(side)
+        if (this.caseID === s75 && cut.name === "k.resume.before-gate") await this.settleTaskClose()
         return
       }
       case "helper": {
@@ -923,6 +1043,11 @@ export class TrancheDriver {
   async evidence(plan: Plan) {
     requireFact(!this.#failureFact, "A requested post-rerun failure count was not observed")
     requireFact(!this.#retirementNotices.length, "A commissioned native retirement reply was not witnessed")
+    if (this.caseID === s75) {
+      const notice = this.#taskClose
+      requireFact(notice?.item && !this.#fixtureStop && this.snapshots.b?.outbox.some((row) => row.id === notice.item &&
+        row.task === notice.task && row.kind === "notice"), "Stopped B's actual close report must match A's attested peer notice")
+    }
     requireFact(!this.#resumedStart && this.#seeded.length === (plan.case === "K-FI-H2b closed" ? 1 : 0),
       "A reserved start or labelled seed did not match the commissioned plan")
     if (plan.case === "K-H-SMOKE") {

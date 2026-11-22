@@ -15,7 +15,7 @@ type ReconcileCue = { readonly role: "reconcile-return"; readonly spans: readonl
 type FixtureInputCue = {
   readonly role: "fixture-input"
   readonly text: string
-  readonly peer?: { readonly kind: "task" | "message" | "return"; readonly from: string; readonly clockLabel: string; readonly task?: string }
+  readonly peer?: { readonly kind: "task" | "message" | "return" | "notice"; readonly from: string; readonly clockLabel?: string; readonly task?: string }
 }
 export type CancelText = { readonly task: string; readonly accepted: string; readonly pending: string }
 type CancelShape = "inline" | "pending"
@@ -163,7 +163,7 @@ export function matchesReconcileReturn(input: string, [before, between, after]: 
 }
 
 /** Full native input, not a substring cue. Only the producer's fresh item and clock fields vary. */
-function matchesFixtureInput(input: string, cue: Pick<FixtureInputCue, "text" | "peer">) {
+export function matchesFixtureInput(input: string, cue: Pick<FixtureInputCue, "text" | "peer">) {
   const peer = cue.peer
   if (!peer) return input === cue.text
   const newline = input.indexOf("\n")
@@ -176,6 +176,7 @@ function matchesFixtureInput(input: string, cue: Pick<FixtureInputCue, "text" | 
     const [received, sent, ...extra] = value.split(" · sent ")
     if (extra.length || !timeText.test(received)) return false
     if (sent === undefined) return true
+    if (peer.clockLabel === undefined) return false
     const suffix = ` (${peer.clockLabel}'s clock)`
     return sent.endsWith(suffix) && timeText.test(sent.slice(0, -suffix.length))
   }
@@ -379,6 +380,14 @@ export function scriptedModel(modelPort: number) {
     password,
     config: (side: Side, enabled = true) => modelConfig(origin, side, password, enabled),
     enqueue,
+    abandonCompletion(side: Side, label: string) {
+      // The driver calls this only after its exact owning process stopped at the planned cut.
+      // Never hide a request that arrived, a distinct cue, or a not-yet-issued tool call.
+      const index = queue[side].findIndex((step) => step.label === `${label}-Complete` && step.cue.role === "tool" && step.cue.after === label)
+      if (index < 0 || !observations.some((step) => step.side === side && step.label === label))
+        throw new Error("The interrupted native call has no exact unserved tool continuation")
+      queue[side].splice(index, 1)
+    },
     observations: () => observations.slice(),
     assertConsumed() {
       if (failures.length || queue.a.length || queue.b.length)

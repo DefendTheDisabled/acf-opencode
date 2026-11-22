@@ -1,6 +1,6 @@
 // CP-ocp-115: bounded operands for the commissioned K plan runs. No I/O or launch on import.
 import { initialCases, type InitialSuite } from "../../../../../cli/script/interlink-homes-suites"
-import { plans, type Arg, type Args, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
+import { plans, type Arg, type Args, type Cut, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
 import type { Observation } from "../peer/h/verdicts"
 import type { Side } from "./model"
 
@@ -50,6 +50,23 @@ export function receiverCrashCut(name: Plan["case"]) {
   if (name === "K-FI-S72" || name === "K-FI-S72 control" || isH2b(name)) return "k.tx.before-commit"
 }
 
+export function wakeBoot(name: Plan["case"]): (Cut & { readonly hits: number }) | undefined {
+  switch (name) {
+    case "K-FI-RK2c": return { cut: "k.branch.after-prepass", action: "fail", fire: "once", hits: 1 }
+    case "K-FI-RK2c every": return { cut: "k.branch.after-prepass", action: "fail", fire: "every", hits: 2 }
+    case "K-FI-RK2c resume step": return { cut: "k.resume.before-gate", action: "fail", fire: "once", hits: 1 }
+    case "K-FI-RK2c shutdown": return { cut: "k.branch.after-prepass", action: "hold", fire: "once", hits: 1 }
+  }
+}
+
+/** Exact fixture/cut identities, not a general kill capability. */
+export function plannedCrash(name: Plan["case"]) {
+  const receiver = receiverCrashCut(name)
+  if (receiver) return { home: "b", cut: receiver } as const
+  if (name === "K-FI-S75") return { home: "b", cut: "k.report.before-write" } as const
+  if (wakeBoot(name)) return { home: "a", cut: "il.admit.after-enqueue" } as const
+}
+
 /** Resolve the intended uncreated session from K's stopped reservation, not a live typed read or title search. */
 type KSnapshot = Observation["rows"][string]
 type ReservationRows = {
@@ -76,8 +93,10 @@ export function selectedPlan(suite: InitialSuite): Plan {
   if (suite === "h-passive" || suite === "h-passive-control") for (const step of ["prompt", "notices"] as const) allowed.add(step)
   if (suite === "h-passive") for (const step of ["arm", "store-hold", "store-release", "notice"] as const) allowed.add(step)
   const plan = plans[initialCases[suite]]
-  const crash = receiverCrashCut(plan.case)
+  const crash = plannedCrash(plan.case)
+  const wake = wakeBoot(plan.case)
   if (crash) for (const step of ["arm", "prompt", "killed"] as const) allowed.add(step)
+  if (suite === "h-s75") for (const step of ["stop-session", "clock"] as const) allowed.add(step)
   if (isH2b(plan.case)) for (const step of ["elapse", "store-hold", "store-release", "probe"] as const) allowed.add(step)
   if (suite === "h-h2b-closed") allowed.add("seed")
   const loss = listenerLossSide(plan.case)
@@ -106,8 +125,8 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if (!allowed.has(step.step)) throw new Error(`Step ${step.step} is outside this tranche proof`)
     if ("home" in step) selectedSide(step.home)
     if (step.step === "helper") {
-      const side = crash ? "a" : "b"
-      if (step.action !== "retire" || step.background || step.when || step.home !== side || suite === "h-s72-control")
+      const side = receiverCrashCut(plan.case) ? "a" : "b"
+      if (step.action !== "retire" || step.background || step.when || step.home !== side || suite === "h-s72-control" || wake || suite === "h-s75")
         throw new Error("Only the assigned synchronous stopped fixture retirement is commissioned")
     }
     if (step.step === "fact") facts.push(failureFact(step.name))
@@ -116,16 +135,20 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if (step.step === "arm") {
       const claim = suite === "h-passive" && step.home === "a" && step.cut.cut === "k.claim.after-commit"
       const decision = loss === "b" && step.home === "b" && step.cut.cut === "k.decision.before-gate"
-      const reserved = crash && step.home === "b" && step.cut.cut === crash &&
-        step.cut.action === (crash === "k.tx.before-commit" && arms === 0 ? "hold" : "kill")
+      const reserved = crash && step.home === crash.home && step.cut.cut === crash.cut &&
+        step.cut.action === (crash.cut === "k.tx.before-commit" && arms === 0 ? "hold" : "kill")
       const permitted = ((claim || decision) && step.cut.action === "hold") || reserved
       if (!permitted || step.cut.fire !== "once")
         throw new Error("Expected only a named once cut on its commissioned fixture")
       arms++
     }
     if (step.step === "killed") {
-      if (step.home !== "b" || step.cut !== crash || ++kills !== 1) throw new Error("Unexpected receiver kill step")
+      if (step.home !== crash?.home || step.cut !== crash.cut || ++kills !== 1) throw new Error("Unexpected planned kill step")
     }
+    if (step.step === "stop-session" && (step.home !== "b" || step.session !== "b.h"))
+      throw new Error("Only S75's held fixture session can receive the native Stop")
+    if (step.step === "stop" && step.whileHeld && (suite !== "h-rk2c-shutdown" || step.home !== "a"))
+      throw new Error("Only RK2c's named graceful shutdown may stop with an unreleased hold")
     if (step.step === "probe" && (step.home !== "b" || step.item !== "s" || step.prompt !== undefined || step.as !== "s.held"))
       throw new Error("Only H2b's exact reserved recipient is commissioned")
     if (step.step === "seed" && (step.home !== "b" || step.item !== "s" || step.seed !== "close-reserved-start"))
@@ -144,8 +167,17 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if (step.step === "conflict" && (step.home !== "b" || step.action !== "equivocate" || step.as !== "held"))
       throw new Error("Expected only H2d's stopped B top address conflict")
   }
-  if (crash && (kills !== 1 || arms !== (crash === "k.tx.before-commit" ? 2 : 1)))
-    throw new Error("A receiver crash must name its one ordered cut sequence")
+  if (crash && (kills !== 1 || arms !== (crash.cut === "k.tx.before-commit" ? 2 : 1)))
+    throw new Error("A fixture crash must name its one ordered cut sequence")
+  if (wake || suite === "h-s75") {
+    const boot = plan.steps.flatMap((step) => step.step === "start" ? [step] : [])
+    const expected: Cut = wake ?? { cut: "k.resume.before-gate", action: "hold", fire: "once" }
+    const rules = boot[0]?.boot?.cuts
+    const rule = rules?.[0]
+    if (boot.length !== 1 || boot[0]?.home !== crash?.home || rules?.length !== 1 || rule?.cut !== expected.cut ||
+        rule.action !== expected.action || rule.fire !== expected.fire)
+      throw new Error("Expected the exact post-crash boot rule on the killed fixture")
+  }
   if (isH2d(plan.case)) {
     const name = suite === "h-h2d-control" ? "idle" : "after"
     const index = plan.steps.findIndex((step) => step.step === "mark" && step.home === "a" && step.as === name)

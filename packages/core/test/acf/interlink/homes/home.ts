@@ -227,6 +227,8 @@ export type Launch = {
   readonly begin?: (child: Owned) => Promise<void>
 }
 
+export class ForcedFixtureStop extends Error {}
+
 export class Homes {
   #homes = new Set<Home>()
   #passwords = new Set<string>()
@@ -474,7 +476,7 @@ export class Homes {
       `${JSON.stringify({ pid: child.process.pid, mode })}\n`,
     )
     if ((await deadline(child.process.exited, 8_000)) === undefined) throw new Error("Owned child exit not established")
-    if (mode === "graceful") throw new Error("Graceful teardown failed; child exited after forced termination")
+    if (mode === "graceful") throw new ForcedFixtureStop("Graceful teardown failed; child exited after forced termination")
     child.intendedCrash = true
     this.#unretiredCrashes.add(child)
   }

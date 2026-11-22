@@ -75,6 +75,27 @@ test("a planned remote return must carry the exact original task and holder", ()
     expect(() => matchIntent(request(wrong), step)).toThrow("Latest native input")
 })
 
+test("a local recovery input cannot impersonate the attested close report or carry a peer clock", () => {
+  const local = "fixture:fixture%2Fscripted%3Adefault@FixtureProject:ses_000000"
+  const peer = `${local}:Local%20device:FixtureB`
+  const at = "2000-01-01 00:00 +00:00"
+  const task = "msg_000000"
+  const request = (content: string) => ({ ...body, messages: [{ role: "user", content }] })
+  const exact = `[Interlink notice · from ${peer} · task ${task} · ${at}]\nFixture exact close`
+  const closed: Intent = { label: "FixtureClosed", reply: { text: "Fixture read" },
+    cue: { role: "fixture-input", text: "Fixture exact close", peer: { kind: "notice", task, from: peer, clockLabel: "FixtureB" } } }
+  expect(matchIntent(request(exact), closed).remoteField).toBe(true)
+  for (const bad of [exact.replace(peer, local), exact.replace(task, "msg_000001"), exact.replace("notice", "message"), `${exact}\nextra`])
+    expect(() => matchIntent(request(bad), closed)).toThrow("Latest native input")
+
+  const wake: Intent = { label: "FixtureWake", reply: { text: "Fixture read" },
+    cue: { role: "fixture-input", text: "Fixture wake", peer: { kind: "message", from: local } } }
+  const wakeInput = `[Interlink message · from ${local} · ${at}]\nFixture wake`
+  expect(matchIntent(request(wakeInput), wake).remoteField).toBe(true)
+  expect(() => matchIntent(request(wakeInput.replace("]", ` · sent ${at} (FixtureB's clock)]`)), wake)).toThrow("Latest native input")
+  expect(() => matchIntent(request(wakeInput.replace(local, peer)), wake)).toThrow("Latest native input")
+})
+
 test("a recovered peer start's title requires its full native header, not the same trailing text", () => {
   const text = "Fixture S72 start"
   const from = "fixture:fixture%2Fscripted%3Adefault@FixtureProject:ses_000000:Local%20device:FixtureA"

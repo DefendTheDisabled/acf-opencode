@@ -163,19 +163,24 @@ export async function nativeNoticeReceipt(
   task: string,
   cue: string | ((text: string) => boolean),
   reply?: string,
+  attested?: { readonly service: string; readonly session: string },
 ) {
-  const records = await rows<{ seq: number; time: number; text: string | null }>(
+  const records = await rows<{ id: string; seq: number; time: number; text: string | null }>(
     home,
-    `SELECT seq, time_created AS time, json_extract(data, '$.text') AS text FROM session_message
+    `SELECT id, seq, time_created AS time, json_extract(data, '$.text') AS text FROM session_message
      WHERE session_id = ? AND type = 'synthetic'
        AND json_extract(data, '$.metadata.acf.interlink.kind') = 'notice'
-       AND json_extract(data, '$.metadata.acf.interlink.task') = ?`,
+       AND json_extract(data, '$.metadata.acf.interlink.task') = ?${attested ? `
+       AND json_extract(data, '$.metadata.acf.origin.channel') = 'interlink-peer'
+       AND json_extract(data, '$.metadata.acf.origin.attested.service') = ?
+       AND json_extract(data, '$.metadata.acf.origin.attested.sessionID') = ?` : ""}`,
     recipient,
     task,
+    ...(attested ? [attested.service, attested.session] : []),
   )
   const exact = records.filter(({ text }) => text !== null && (typeof cue === "string" ? text.includes(cue) : cue(text)))
-  requireFact(exact.length === 1, "The sweep's active notice does not tie to the exact session and task")
-  const { seq, time, text } = exact[0]
+  requireFact(exact.length === 1, "The native notice does not tie to the exact session and task")
+  const { id, seq, time, text } = exact[0]
   requireFact(text !== null, "The selected native notice has no text")
   if (reply !== undefined) {
     const [assistant] = await rows<{ data: string }>(
@@ -186,7 +191,24 @@ export async function nativeNoticeReceipt(
     )
     requireFact(successfulReply(assistant, reply), "The sender did not persist its successful notice reply")
   }
-  return { seq, time, text }
+  return { id, seq, time, text }
+}
+
+/** Native user Stop on the already validated fixture session, not the operational Interlink interrupt command. */
+export function stopFixtureTurn(home: Home, recipient: string) {
+  requireFact(/^ses_[A-Za-z0-9_-]+$/.test(recipient), "Not an exact owned fixture session ID")
+  return request(home, `/api/session/${recipient}/interrupt`, { method: "POST", signal: AbortSignal.timeout(25_000) }).then(
+    async (response) => {
+      requireFact(response.ok && object(await response.json()).interrupted === true, `Fixture native Stop did not interrupt (${response.status})`)
+      return { result: "interrupted", at: Date.now() } as const
+    },
+    (error: unknown) => {
+      // The exercise can cut the connection before the native reply. A timeout/refusal is not that proof.
+      const code = error !== null && typeof error === "object" && "code" in error ? error.code : undefined
+      if (code !== "ConnectionClosed" && code !== "ECONNRESET" && code !== "EPIPE") throw error
+      return { result: "connection-lost", at: Date.now() } as const
+    },
+  )
 }
 
 /** A native 404 must name the exact intended session; an auth, routing, transport or parse error is not absence. */
