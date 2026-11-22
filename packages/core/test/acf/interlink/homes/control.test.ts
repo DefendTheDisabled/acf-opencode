@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { Cause, Effect, Exit, Fiber } from "effect"
-import { type CutEvent, fixtureCuts, issuedLoopbackPort } from "../../../../../cli/script/interlink-homes-controls"
-import { countedCuts, workerObservations } from "./control"
+import { type CutEvent, fixtureClock, fixtureCuts, issuedLoopbackPort } from "../../../../../cli/script/interlink-homes-controls"
+import { countedCuts, windowCuts, workerObservations } from "./control"
 
 test("retirement counters keep only observed wait-boundary cuts and successful validity returns", () => {
   const observed = (name: string) => ({ type: "cut", action: "observe", name })
@@ -19,7 +19,7 @@ test("retirement counters keep only observed wait-boundary cuts and successful v
 })
 
 test("an armed cut distinguishes a defect, interruption, an adjacent observer and an exhausted once", async () => {
-  const before = Date.now()
+  const before = fixtureClock()
   const events: CutEvent[] = []
   const plan = fixtureCuts(
     [
@@ -38,7 +38,9 @@ test("an armed cut distinguishes a defect, interruption, an adjacent observer an
     expect(Exit.isFailure(stopped) && Cause.hasInterruptsOnly(stopped.cause)).toBe(true)
   }
   expect(events.map((event) => event.action)).toEqual(["observe", "fail", "observe", "interrupt", "interrupt"])
-  expect(events.every(({ at }) => Number.isSafeInteger(at) && at >= before && at <= Date.now())).toBe(true)
+  const after = fixtureClock()
+  expect(events.every(({ at, mono }) => Number.isSafeInteger(at) && at >= before.at && at <= after.at &&
+    Number.isSafeInteger(mono) && mono >= before.mono && mono <= after.mono)).toBe(true)
 })
 
 test("only the exact one-time hold can resume; a kill cut stays blocked for the controller", async () => {
@@ -102,16 +104,28 @@ test("competing actions at one named cut fail before any effect runs", () => {
   ).toThrow("duplicate fixture cut instruction")
 })
 
-test("the latest named cut uses the emitted epoch time, never arrival, uncounted history or a missing stamp", () => {
+test("the full child window cannot silently lose a cut, including store and transport events", () => {
   const name = "k.worker.after-scan"
-  const hit = (at: unknown) => ({ type: "cut", name, action: "observe", at })
-  const latest = hit(5_000)
-  const older = hit(3_000)
-  const sequence = [hit(2_000), latest, { ...hit(6_000), name: "n.store.validity-return" }, older]
-  expect(countedCuts(sequence, name, 1, 8_000)).toEqual({ hits: [latest, older], last: 5_000 })
-  expect(countedCuts(sequence, name, sequence.length, 8_000)).toEqual({ hits: [], last: null })
-  expect(() => countedCuts([...sequence, hit(undefined)], name, 1, 8_000)).toThrow("Missing fixture receipt time")
-  expect(() => countedCuts([...sequence, hit(8_001)], name, 1, 8_000)).toThrow("ahead")
+  const hit = (sequence: number, at: number, mono: number, cut = name): CutEvent => ({
+    type: "cut", name: cut, action: "observe", at, mono, sequence,
+  })
+  const first = { type: "clock-beacon", cursor: 1, cutSequence: 10, at: 4_000, mono: 2_000 }
+  const end = { type: "clock-beacon", cursor: 7, cutSequence: 15, at: 5_001, mono: 6_000 }
+  const firstScan = hit(12, 5_000, 3_000)
+  // The latest emission's wall clock is now earlier; do not substitute max(wall) or count a later arrival.
+  const laterScan = hit(14, 4_000, 5_000)
+  const between = [hit(11, 4_010, 2_010), firstScan, hit(13, 5_005, 3_005, "n.transport.after-hello"), laterScan,
+    hit(15, 4_999, 5_999, "n.store.after-read")]
+  const stream: Record<string, unknown>[] = [hit(10, 3_999, 1_999), first, ...between, end, hit(16, 5_010, 6_010)]
+  const captured = windowCuts(stream, first, end)
+  expect(captured).toEqual(between)
+  expect(countedCuts(captured, name, { at: 4_100, mono: 2_100 }, { at: 4_500, mono: 5_500 }))
+    .toEqual({ hits: [firstScan, laterScan], last: 4_000, lastMono: 5_000 })
+  expect(countedCuts(captured, "n.store.validity-return", first, end)).toEqual({ hits: [], last: null, lastMono: null })
+  expect(() => windowCuts(stream.with(4, { type: "other" }), first, end)).toThrow("incomplete")
+  expect(() => windowCuts(stream.with(4, { ...between[2], sequence: 12 }), first, end)).toThrow("emission order")
+  expect(() => windowCuts(stream.with(4, { ...between[2], mono: undefined }), first, end)).toThrow("Missing fixture receipt time")
+  expect(() => windowCuts(stream.with(4, { ...between[2], mono: 6_001 }), first, end)).toThrow("emission order")
 })
 
 test("the issued-listener observation records wall time and its TCP port, never a closed or other interface", () => {
@@ -121,7 +135,7 @@ test("the issued-listener observation records wall time and its TCP port, never 
   const cuts = fixtureCuts([], (event) => events.push(event))
   const before = Date.now()
   cuts.observe("n.listener.after-open", issuedLoopbackPort({ listening: true, address: address("127.0.0.1") }))
-  expect(events).toEqual([{ type: "cut", name: "n.listener.after-open", action: "observe", sequence: 1, at: expect.any(Number), listenerPort: port }])
+  expect(events).toEqual([{ type: "cut", name: "n.listener.after-open", action: "observe", sequence: 1, at: expect.any(Number), mono: expect.any(Number), listenerPort: port }])
   expect(events[0]!.at).toBeGreaterThanOrEqual(before)
   expect(events[0]!.at).toBeLessThanOrEqual(Date.now())
   expect(() => issuedLoopbackPort({ listening: false, address: address("127.0.0.1") })).toThrow("live issued")

@@ -1,6 +1,6 @@
 import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
-import type { ControlPlan, CutEvent, CutInstruction } from "../../../../../cli/script/interlink-homes-controls"
+import { fixtureClock, type ClockStamp, type ControlPlan, type CutEvent, type CutInstruction } from "../../../../../cli/script/interlink-homes-controls"
 import type { AddressPlan, AddressReceipt } from "../../../../../server/test/fixture/interlink-homes-address"
 import { readBirth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
 import { isServiceID } from "../../../../src/acf/interlink/network/format"
@@ -33,6 +33,8 @@ export async function liveIncarnation(homes: Homes, child: Owned) {
   return { pid: current.pid, born: current.born, at: Date.now() }
 }
 
+export type ClockBeacon = ClockStamp & { readonly cursor: number; readonly cutSequence: number }
+
 export function controlled(homes: Homes, plan: ControlPlan) {
   const { run } = homes
   const script = path.join(run.build, "packages", "cli", "script", "interlink-homes-child.ts")
@@ -52,6 +54,7 @@ export function controlled(homes: Homes, plan: ControlPlan) {
   let sender: Bun.Subprocess | undefined
   let created: Owned | undefined
   let armRequest = 0
+  let clockRequest = 0
   const wait = <T>(find: () => T | undefined, description: string) =>
     until(
       async () => {
@@ -137,6 +140,25 @@ export function controlled(homes: Homes, plan: ControlPlan) {
         throw new Error("Owned child did not acknowledge the exact requested arm")
       return cursor
     },
+    async clockBeacon(): Promise<ClockBeacon> {
+      const child = created
+      if (!child || plan.type !== "boot") throw new Error("Clock beacon requires this owned boot")
+      await liveIncarnation(homes, child)
+      const sequence = ++clockRequest
+      const sent = fixtureClock()
+      const cursor = events.length
+      child.process.send({ type: "clock-beacon", sequence })
+      return wait(() => {
+        const index = events.findIndex((event, i) => i >= cursor && event.type === "clock-beacon" && event.sequence === sequence)
+        if (index < 0) return
+        const event = events[index]!
+        const sample = readClock(event)
+        const cutSequence = sequenceNumber(event.cutSequence)
+        if (sample.mono < sent.mono || sample.mono > fixtureClock().mono)
+          throw new Error("Fixture child monotonic clock is not in the controller's send/receive interval")
+        return { ...sample, cursor: index, cutSequence }
+      }, "owned fixture child clock beacon")
+    },
     resume(cut: CutEvent) {
       assertAction(cut, "hold").process.send({ type: "resume", sequence: cut.sequence })
     },
@@ -196,16 +218,40 @@ function receiptTime(value: unknown) {
   return value
 }
 
-/** Count this boot's received cut events after the saved cursor; compare child emission times, not IPC arrival. */
-export function countedCuts(events: readonly Record<string, unknown>[], cut: string, cursor: number, until: number) {
-  const hits = events.slice(cursor).filter((event) => event.type === "cut" && event.name === cut)
-  let last: number | null = null
-  for (const event of hits) {
-    const at = receiptTime(event.at)
-    if (at > until) throw new Error("Child cut time is ahead of the controller's observation clock")
-    last = last === null ? at : Math.max(last, at)
-  }
-  return { hits, last }
+const sequenceNumber = (value: unknown) => {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new Error("Missing fixture cut sequence")
+  return value
+}
+
+function readClock(event: Readonly<Record<string, unknown>>): ClockStamp {
+  return { at: receiptTime(event.at), mono: receiptTime(event.mono) }
+}
+
+/** Both fences and all cuts are from the same child IPC stream; a gap is not a quiet window. */
+export function windowCuts(events: readonly Record<string, unknown>[], first: ClockBeacon, end: ClockBeacon) {
+  if (first.cursor >= end.cursor || first.mono > end.mono || first.cutSequence > end.cutSequence)
+    throw new Error("Fixture clock fences are not ordered")
+  const cuts = events.slice(first.cursor + 1, end.cursor).filter((event) => event.type === "cut")
+  if (cuts.length !== end.cutSequence - first.cutSequence) throw new Error("Fixture cut stream is incomplete")
+  let mono = first.mono
+  return cuts.map((cut, index): CutEvent => {
+    const stamp = readClock(cut)
+    const { sequence, name, action, listenerPort } = cut
+    if (sequence !== first.cutSequence + index + 1 || stamp.mono < mono || stamp.mono > end.mono ||
+        typeof name !== "string" || !/^(k|n|il)\.[a-z][a-z0-9.-]*$/.test(name) ||
+        (action !== "observe" && action !== "hold" && action !== "fail" && action !== "interrupt" && action !== "kill") ||
+        (listenerPort !== undefined && (typeof listenerPort !== "number" || !Number.isInteger(listenerPort) || listenerPort < 1 || listenerPort > 65535)))
+      throw new Error("Fixture cut stream is not in child emission order")
+    mono = stamp.mono
+    return { type: "cut", sequence, name, action, ...stamp, ...(listenerPort === undefined ? {} : { listenerPort }) }
+  })
+}
+
+/** Count only inside the controller's monotonic window, using the last emission even if wall time stepped. */
+export function countedCuts(events: readonly CutEvent[], cut: string, mark: ClockStamp, end: ClockStamp) {
+  const hits = events.filter((event) => event.name === cut && event.mono >= mark.mono && event.mono <= end.mono)
+  const recent = hits.at(-1)
+  return { hits, last: recent?.at ?? null, lastMono: recent?.mono ?? null }
 }
 
 /** Real nonblocking registry contention control; Busy differs from a failed or unavailable read. */

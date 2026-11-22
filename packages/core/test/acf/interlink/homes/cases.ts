@@ -8,7 +8,7 @@ import { controlled, enrolledReference, holdRegistry, liveIncarnation, loadRun, 
 import { type Home, Homes, type Owned, until } from "./home"
 import { entry, fingerprint, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
-import { digest, type Case, type CaseArtifact, type Receipt, publish } from "./report"
+import { digest, CaseInconclusive, type Case, type CaseArtifact, type Receipt, publish } from "./report"
 import {
   canonicalSmoke, listenerOffControl, projectPolicyControl, remoteStatusControl, sameServiceControl, smokeCases,
   smokeComparisons,
@@ -289,6 +289,7 @@ async function trancheRun(homes: Homes, model: Model, attempt: Attempt, suite: I
           { service: installed.b.service, session: foundSession(driver.sessions, "b.holder", "b").id })
       },
     } : undefined)
+    if (verdict.inconclusive) throw new CaseInconclusive(verdict.inconclusive)
     if (!verdict.pass) throw new Error(verdict.reason ?? "K's stopped-state verdict failed")
     return { value: undefined, proof: {
       observation: "The real managed-home plan, native tool turns and K's stopped-state verdict passed",
@@ -346,13 +347,15 @@ async function execute(suite: Suite, file: string) {
       observed.push({ id: row.id, lane: row.lane, result: "passed", ...proof })
       return value
     } catch (error) {
+      const inconclusive = error instanceof CaseInconclusive ? error.message : undefined
       observed.push({
         id: row.id,
         lane: row.lane,
-        result: interrupted ? "invalidated" : "failed",
-        observation: interrupted ? "Run interrupted" : "Assertion failed; see private case diagnostics",
+        result: interrupted || inconclusive ? "invalidated" : "failed",
+        observation: interrupted ? "Run interrupted" : inconclusive ?? "Assertion failed; see private case diagnostics",
+        ...(inconclusive ? { invalidation: inconclusive } : {}),
       })
-      await writeNew(path.join(run.privateDir, `${row.id}-failure.json`), {
+      await writeNew(path.join(run.privateDir, `${row.id}-${inconclusive ? "inconclusive" : "failure"}.json`), {
         error: error instanceof Error ? error.stack : String(error),
       })
       throw error

@@ -9,13 +9,20 @@ export type CutInstruction = {
   readonly action: "hold" | "fail" | "interrupt" | "kill"
   readonly repeat: "once" | "every"
 }
-export type CutEvent = {
+export type ClockStamp = {
+  /** Epoch milliseconds on the fixture host's wall clock. */
+  readonly at: number
+  /** Host monotonic milliseconds: process.hrtime, not process-relative performance.now(). */
+  readonly mono: number
+}
+
+export const fixtureClock = (): ClockStamp => ({ at: Date.now(), mono: Number(process.hrtime.bigint() / 1_000_000n) })
+
+export type CutEvent = ClockStamp & {
   readonly type: "cut"
   readonly name: string
   readonly sequence: number
   readonly action: CutInstruction["action"] | "observe"
-  /** Epoch milliseconds on the fixture child's wall clock, when the cut is emitted. */
-  readonly at: number
   readonly listenerPort?: number
 }
 type Boot = {
@@ -107,22 +114,25 @@ export function fixtureCuts(plan: readonly CutInstruction[], send: (event: CutEv
   for (const rule of plan) arm(rule)
   const held = new Map<number, () => void>()
   let sequence = 0
+  const event = (name: string, action: CutEvent["action"], listenerPort?: number): CutEvent => ({
+    type: "cut", name, sequence: ++sequence, action, ...fixtureClock(),
+    ...(listenerPort === undefined ? {} : { listenerPort }),
+  })
   return {
     arm,
+    get sequence() { return sequence },
     // A synchronous port may report a cut but must never pretend to wait or inject an Effect cause.
     observe(name: string, listenerPort?: number) {
-      const event = { type: "cut", name, sequence: ++sequence, action: "observe", at: Date.now(),
-        ...(listenerPort === undefined ? {} : { listenerPort }) } as const
-      send(event)
-      return event.sequence
+      const observed = event(name, "observe", listenerPort)
+      send(observed)
+      return observed.sequence
     },
     cut: (name: string) =>
       Effect.suspend(() => {
         const rule = rules.get(name)
         if (rule?.repeat === "once") rules.delete(name)
         const action = rule?.action ?? "observe"
-        const id = ++sequence
-        const publish = () => send({ type: "cut", name, sequence: id, action, at: Date.now() })
+        const publish = () => send(event(name, action))
         if (action === "observe") return Effect.sync(publish)
         if (action === "fail")
           return Effect.sync(publish).pipe(Effect.andThen(Effect.die(new Error(`Fixture failure at ${name}`))))
@@ -135,9 +145,11 @@ export function fixtureCuts(plan: readonly CutInstruction[], send: (event: CutEv
             }),
           )
         return Effect.callback<void>((resume) => {
+          const reached = event(name, action)
+          const id = reached.sequence
           if (action === "hold") held.set(id, () => resume(Effect.void))
           // A kill cannot be resumed. The controller confirms the exact child and terminates through its handle.
-          publish()
+          send(reached)
           return Effect.sync(() => {
             held.delete(id)
           })

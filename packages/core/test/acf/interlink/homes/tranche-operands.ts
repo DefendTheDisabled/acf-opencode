@@ -83,7 +83,7 @@ export function selectedPlan(suite: InitialSuite): Plan {
   const loss = listenerLossSide(plan.case)
   if (loss) allowed.add("n-off")
   if (loss === "b" && !isR1m1(plan.case)) for (const step of ["arm", "prompt"] as const) allowed.add(step)
-  if (isH2d(plan.case)) for (const step of ["mark", "count", "elapse"] as const) allowed.add(step)
+  if (isH2d(plan.case)) for (const step of ["mark", "clock", "count", "elapse"] as const) allowed.add(step)
   if (suite === "h-h2d-held") allowed.add("conflict")
   if (suite === "h-end-restart-grace") for (const step of ["clock", "elapse"] as const) allowed.add(step)
   if (isR1m1(plan.case)) {
@@ -146,6 +146,18 @@ export function selectedPlan(suite: InitialSuite): Plan {
   }
   if (crash && (kills !== 1 || arms !== (crash === "k.tx.before-commit" ? 2 : 1)))
     throw new Error("A receiver crash must name its one ordered cut sequence")
+  if (isH2d(plan.case)) {
+    const name = suite === "h-h2d-control" ? "idle" : "after"
+    const index = plan.steps.findIndex((step) => step.step === "mark" && step.home === "a" && step.as === name)
+    const [mark, elapse, end, wakes, reads, own, stop] = plan.steps.slice(index, index + 7)
+    if (index < 0 || mark?.step !== "mark" || elapse?.step !== "elapse" || elapse.ms !== 15_000 ||
+        end?.step !== "clock" || end.as !== `${name}.end` || wakes?.step !== "count" || wakes.as !== `${name}.wakes` ||
+        wakes.cut !== "k.worker.after-scan" || wakes.since !== name || reads?.step !== "count" || reads.as !== `${name}.reads` ||
+        reads.cut !== "n.store.validity-return" || reads.since !== name || own?.step !== "call" || own.as !== `${name}.own` ||
+        own.home !== "a" || own.session !== "a.caller" || own.tool !== "session_status" || Object.keys(own.args).length ||
+        stop?.step !== "stop" || stop.home !== "a")
+      throw new Error("H2d requires the exact monotonic window, two counters and end-of-window links view")
+  }
   if (isH2b(plan.case)) {
     const bBoot = plan.steps.flatMap((step) => step.step === "start" && step.home === "b" ? [step] : [])
     const cuts = bBoot[0]?.boot?.cuts

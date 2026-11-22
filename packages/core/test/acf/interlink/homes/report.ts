@@ -18,6 +18,9 @@ export type Receipt = {
 
 export type CaseArtifact = { readonly caseID: string; readonly data: unknown }
 
+/** No verdict can be drawn from this run; the scorecard may not call it a failure or promote any artifact. */
+export class CaseInconclusive extends Error {}
+
 export function digest(value: string | Uint8Array) {
   return createHash("sha256").update(value).digest("hex")
 }

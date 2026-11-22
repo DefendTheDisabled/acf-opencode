@@ -3,7 +3,7 @@ import type { InterlinkTestComposition } from "@opencode/server/interlink-test"
 import { Effect } from "effect"
 import { lstat, readFile, realpath } from "node:fs/promises"
 import path from "node:path"
-import { type ControlPlan, fixtureCuts, issuedLoopbackPort, listenerLoss } from "./interlink-homes-controls"
+import { type ControlPlan, fixtureClock, fixtureCuts, issuedLoopbackPort, listenerLoss } from "./interlink-homes-controls"
 
 async function ownedFixture() {
   const home = process.env.OPENCODE_TEST_HOME
@@ -168,11 +168,17 @@ export async function driveFixtureChild() {
   if (plan.type === "registry-guard") return registryRole(home, plan)
   if (plan.type === "fixture-address") return addressRole(home, plan)
 
-  const { arm, cut, observe, resume } = fixtureCuts(plan.cuts ?? [], (event) => process.send?.(event))
+  const cuts = fixtureCuts(plan.cuts ?? [], (event) => process.send?.(event))
+  const { arm, cut, observe, resume } = cuts
   const listener = plan.listenerFault === true ? listenerLoss((event) => process.send?.(event)) : undefined
   let lastArm = 0
+  let lastClock = 0
   const release = (reply: { readonly type?: string; readonly sequence?: number; readonly instruction?: Parameters<typeof arm>[0] }) => {
     if (typeof reply?.sequence !== "number") return
+    if (reply.type === "clock-beacon" && reply.sequence === lastClock + 1) {
+      process.send?.({ type: "clock-beacon", sequence: ++lastClock, cutSequence: cuts.sequence, ...fixtureClock() })
+      return
+    }
     if (reply.type === "arm-cut") {
       const sequence = reply.sequence
       try {

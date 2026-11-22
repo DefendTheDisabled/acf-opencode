@@ -1,5 +1,6 @@
 // CP-ocp-115: execute commissioned K plans through the same owned homes and native model loop.
 import path from "node:path"
+import { fixtureClock, type ClockStamp, type CutEvent } from "../../../../../cli/script/interlink-homes-controls"
 import { peerDefaults } from "../../../../src/acf/interlink/contract"
 import { defaults as networkDefaults } from "../../../../src/acf/interlink/network/settings"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
@@ -11,11 +12,13 @@ import {
   armTool, firstTurn, idle, nativeNotice, nativeNoticeCandidates, nativeNoticeReceipt, nativePeerRecipient, nativeReplyBetween,
   nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool, startedInProject, waitForFirstNoSend,
 } from "./assert"
-import { controlled, countedCuts, type enrolledReference, holdRegistry, liveIncarnation, peerHelper, signedFixtureAddress } from "./control"
+import { type ClockBeacon, controlled, countedCuts, type enrolledReference, holdRegistry, liveIncarnation, peerHelper,
+  signedFixtureAddress, windowCuts } from "./control"
 import { type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
 import { acceptedCancelReply, cancelOutcomeItem, type CancelText, isReconcileNotice, matchesNotice, matchesReconcileReturn,
   type Intent, type Side, type Tool, type scriptedModel } from "./model"
+import { CaseInconclusive } from "./report"
 import { failureFact, foundSession, isH2b, isH2d, isR1m1, listenerLossSide, outcomeItem, receiverCrashCut, resolvePlanArgs,
   selectedSide, stoppedReservation } from "./tranche-operands"
 
@@ -31,6 +34,13 @@ const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossS
   isR1m1(name) || receiverCrashCut(name) !== undefined || name === knownEnd
 type Session = { readonly side: Side; readonly id: string }
 type Booted = { readonly child: Owned; readonly carrier: Carrier; readonly cuts: readonly Cut[] }
+type QuietWindow = {
+  readonly boot: Booted
+  readonly begin: ClockBeacon
+  mark?: { readonly as: string; readonly clock: ClockStamp; readonly child: ClockBeacon }
+  sleep?: { readonly requested: number; readonly before: ClockStamp; readonly firstWake: ClockStamp; readonly after: ClockStamp }
+  finish?: { readonly end: ClockStamp; readonly events: readonly CutEvent[] }
+}
 type RetirementNotice = { side: Side; label: string; recipient: string; cue: Extract<Intent["cue"], { role: "notice" }>; reply: string }
 type ReconcileProof = { label: string; spans: Extract<Intent["cue"], { role: "reconcile-return" }>["spans"]; reply: string }
 type CancelProof = {
@@ -73,7 +83,7 @@ export class TrancheDriver {
   readonly #stopped = new Map<Side, Owned>()
   readonly #crashDatabase = new Map<Side, string>()
   readonly #seeded: string[] = []
-  readonly #marks = new Map<string, { boot: Booted; cursor: number; at: number }>()
+  #quietWindow?: QuietWindow
   #failureFact?: ReturnType<typeof failureFact>
   #startRecipient?: string
   #cancelOutcomeItem?: string
@@ -432,6 +442,7 @@ export class TrancheDriver {
     const grace = this.caseID === knownEnd
     requireFact((smoke || h2d || grace) && !this.boots.has("b") && this.boots.has("a") === h2d,
       "Unexpected fixture side running at this retirement")
+    if (h2d) await this.beginQuietWindow()
     const { home, grant, service } = this.installed.b
     const a = this.boots.get("a")?.child
     const before = a && await liveIncarnation(this.homes, a)
@@ -507,9 +518,59 @@ export class TrancheDriver {
     await writeNew(path.join(this.homes.run.privateDir, "crash-plan-retirement.json"), { service, grant, revokedAt: result.result.revokedAt })
   }
 
+  private async beginQuietWindow() {
+    requireFact(isH2d(this.caseID) && !this.#quietWindow, "Expected one H2d witness before the close or return")
+    const boot = this.running("a")
+    this.#quietWindow = { boot, begin: await boot.carrier.clockBeacon() }
+  }
+
+  private async endQuietWindow(as: string) {
+    const window = this.#quietWindow
+    const mark = window?.mark
+    const sleep = window?.sleep
+    requireFact(window && mark && sleep && !window.finish && window.boot === this.running("a") && as === `${mark.as}.end`,
+      "Expected the end of the exact A quiet window")
+    const end = fixtureClock()
+    // A round-trip on the same IPC stream fences in-flight observations without moving the controller's end.
+    const childEnd = await window.boot.carrier.clockBeacon()
+    const carrierEvents = window.boot.carrier.events
+    const bracketed = windowCuts(carrierEvents, window.begin, childEnd)
+    const events = bracketed.filter((event) => event.mono <= end.mono)
+    requireFact(window.begin.cursor < mark.child.cursor && mark.child.cursor < childEnd.cursor &&
+      mark.child.mono <= mark.clock.mono && mark.clock.mono <= sleep.before.mono && sleep.after.mono <= end.mono &&
+      end.mono <= childEnd.mono, "Quiet window crosses an unordered child or controller clock")
+    const elapsed = (before: ClockStamp, after: ClockStamp) => ({ wall: after.at - before.at, mono: after.mono - before.mono })
+    const storeCutsBeforeClose = [...new Set(carrierEvents.slice(0, window.begin.cursor).flatMap((event) =>
+      event.type === "cut" && typeof event.name === "string" && event.name.startsWith("n.store.") ? [event.name] : []))].sort()
+    await writeNew(path.join(this.homes.run.privateDir, "h2d-clock-window.json"), {
+      case: this.caseID, mark: mark.as, source: "Date.now() and Number(process.hrtime.bigint() / 1_000_000n), milliseconds",
+      birth: window.boot.child.birth,
+      controller: { mark: mark.clock, end, elapsed: elapsed(mark.clock, end) },
+      child: { begin: window.begin, mark: mark.child, end: childEnd, elapsed: elapsed(mark.child, childEnd) },
+      sleep: { ...sleep, firstElapsed: elapsed(sleep.before, sleep.firstWake), elapsed: elapsed(sleep.before, sleep.after) },
+      storeCutsBeforeClose, cuts: events, afterEnd: bracketed.slice(events.length),
+    })
+    if (sleep.after.mono - sleep.before.mono < sleep.requested)
+      throw new CaseInconclusive("Monotonic wait instrument did not observe the complete H2d window: inconclusive, rerun")
+    this.facts[as] = end.at
+    this.facts[`${as}.mono`] = end.mono
+    window.finish = { end, events }
+  }
+
   async execute(step: Step) {
     if (step.step === "elapse") {
       requireFact(Number.isSafeInteger(step.ms) && step.ms >= 1 && step.ms <= 240_000, "Missing finite commissioned plan window")
+      const window = this.#quietWindow
+      if (window?.mark && !window.finish) {
+        requireFact(!window.sleep && step.ms === 15_000, "Expected H2d's single commissioned quiet interval")
+        const before = fixtureClock()
+        await Bun.sleep(step.ms)
+        const firstWake = fixtureClock()
+        const remaining = step.ms - (firstWake.mono - before.mono)
+        if (remaining > 0) await Bun.sleep(remaining)
+        window.sleep = { requested: step.ms, before, firstWake, after: fixtureClock() }
+        return
+      }
       await Bun.sleep(step.ms)
       return
     }
@@ -550,9 +611,12 @@ export class TrancheDriver {
       return
     }
     if (step.step === "clock") {
+      if (isH2d(this.caseID)) return this.endQuietWindow(step.as)
       requireFact(this.caseID === knownEnd && step.as === "a.restart.at" && !this.boots.has("a") &&
         !Object.hasOwn(this.facts, step.as), "Expected only the stopped pre-restart grace clock")
-      this.facts[step.as] = Date.now()
+      const stamp = fixtureClock()
+      this.facts[step.as] = stamp.at
+      this.facts[`${step.as}.mono`] = stamp.mono
       return
     }
     const side = "home" in step ? selectedSide(step.home) : undefined
@@ -605,6 +669,11 @@ export class TrancheDriver {
       case "settle": return this.settle(side, prepared(step.session))
       case "call": {
         const args = resolvePlanArgs(step.args, this.observation, this.sessions)
+        if (this.caseID === "K-FI-H2d control" && step.as === "back") {
+          requireFact(side === "b" && step.session === "b.h" && step.tool === "interlink" && args.kind === "return",
+            "Expected the control's real holder return before the quiet window")
+          await this.beginQuietWindow()
+        }
         const { result } = await this.call(side, prepared(step.session), step.tool, args)
         this.#record(side, step.as, result, step.tool)
         if (this.caseID === r1m1Restart && step.as === "back") {
@@ -755,23 +824,30 @@ export class TrancheDriver {
         return
       }
       case "mark": {
-        requireFact(!this.#marks.has(step.as), "Unexpected duplicate named fixture mark")
-        const boot = this.running(side)
-        this.#marks.set(step.as, { boot, cursor: boot.carrier.events.length, at: Date.now() })
+        const window = this.#quietWindow
+        requireFact(window && !window.mark && side === "a" && window.boot === this.running(side),
+          "Quiet mark must name the exact A boot that observed the close or return")
+        const child = await window.boot.carrier.clockBeacon()
+        const clock = fixtureClock()
+        window.mark = { as: step.as, child, clock }
+        this.facts[`${step.as}.at`] = clock.at
+        this.facts[`${step.as}.mono`] = clock.mono
         return
       }
       case "count": {
-        const boot = this.running(side)
-        const mark = step.since && this.#marks.get(step.since)
-        requireFact(mark && mark.boot === boot && !Object.hasOwn(this.facts, step.as), "Counter mark must name this exact boot")
-        const until = Date.now()
-        requireFact(until >= mark.at, "Controller wall clock moved past its mark")
-        const { hits, last } = countedCuts(boot.carrier.events, step.cut, mark.cursor, until)
+        const window = this.#quietWindow
+        const mark = window?.mark
+        const finish = window?.finish
+        requireFact(window && mark && finish && step.since === mark.as && window.boot === this.running(side) &&
+          !Object.hasOwn(this.facts, step.as), "Counter must name this exact fenced quiet window")
+        const { hits, last, lastMono } = countedCuts(finish.events, step.cut, mark.clock, finish.end)
         await writeNew(path.join(this.homes.run.privateDir, `cuts-${step.as}.json`), {
-          cut: step.cut, from: mark.at, until, cursor: mark.cursor, events: hits, birth: boot.child.birth,
+          cut: step.cut, from: mark.clock.at, fromMono: mark.clock.mono, until: finish.end.at, untilMono: finish.end.mono,
+          cursor: mark.child.cursor, events: hits, birth: window.boot.child.birth,
         })
         this.facts[step.as] = hits.length
         this.facts[`${step.as}.last`] = last
+        this.facts[`${step.as}.last.mono`] = lastMono
         return
       }
       case "conflict": {
