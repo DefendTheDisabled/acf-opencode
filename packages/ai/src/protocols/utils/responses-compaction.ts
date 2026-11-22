@@ -75,6 +75,8 @@ const Response = Schema.Struct({
         role: Schema.Literal("assistant"),
         content: Schema.Array(Text).check(Schema.isMinLength(1)),
       }),
+      // The system prompt sent as a developer message, echoed back; the next request leads with its own.
+      Schema.Struct({ ...MessageFields, role: Schema.Literal("developer"), content: Schema.Unknown }),
     ]),
   ),
   usage: Schema.optional(Schema.StructWithRest(OpenResponses.OpenResponsesUsage, [JsonObject])),
@@ -87,6 +89,8 @@ export const make = (
   Effect.fn("ResponsesCompaction.execute")(function* (request, executor, options) {
     const route = request.model.route
     // The standalone compaction endpoint rejects histories containing configuration updates.
+    // The system prompt leads `input` as a developer message, as every step's request does, so `/compact` reads the
+    // prefix those requests cached.
     const native = yield* OpenResponses.lowerConversation(stripEffortUpdates(request), adapter)
     const generation = OpenResponses.lowerGeneration(request)
     const tools = request.tools.length === 0 ? undefined : yield* lowerTools(request)
@@ -148,12 +152,16 @@ export const make = (
     if (!result.output.some((item) => item.type === "compaction"))
       return yield* invalid("Compaction response did not contain a checkpoint")
     return new CompactionResponse({
-      replacement: result.output.map((item) => toMessage(item, request.model)),
+      replacement: result.output
+        .filter((item): item is Output => item.type !== "message" || item.role !== "developer")
+        .map((item) => toMessage(item, request.model)),
       usage: OpenResponses.mapUsage(result.usage, OpenResponses.metadataKey(request.model)),
     })
   })
 
-function toMessage(item: (typeof Response.Type.output)[number], model: LLMRequest["model"]): Message {
+type Output = Exclude<(typeof Response.Type.output)[number], { readonly role: "developer" }>
+
+function toMessage(item: Output, model: LLMRequest["model"]): Message {
   if (item.type === "compaction")
     return Message.assistant(
       CompactionPart.make({ provider: model.provider, id: item.id ?? undefined, encrypted: item.encrypted_content }),
