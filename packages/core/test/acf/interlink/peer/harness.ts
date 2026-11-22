@@ -8,7 +8,12 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import { InterlinkBase } from "@opencode/core/acf/interlink/base"
-import { defaults, type NetworkInput, type PeerSettings } from "@opencode/core/acf/interlink/contract"
+import {
+  defaults,
+  type NetworkInput,
+  type NetworkSurface,
+  type PeerSettings,
+} from "@opencode/core/acf/interlink/contract"
 import { InterlinkPeerReceive } from "@opencode/core/acf/interlink/peer/receive"
 import { InterlinkPeerFacts } from "@opencode/core/acf/interlink/peer/facts"
 import { InterlinkPeerQuery } from "@opencode/core/acf/interlink/peer/query"
@@ -20,7 +25,7 @@ import { InterlinkPeerWorker } from "@opencode/core/acf/interlink/peer/worker"
 import { InterlinkPeerBoot } from "@opencode/core/acf/interlink/peer/boot"
 import { InterlinkGates } from "@opencode/core/acf/interlink/gates"
 import { InterlinkLifecycle } from "@opencode/core/acf/interlink/lifecycle"
-import type { Busy, ValidatedSnapshot, Validity } from "@opencode/core/acf/interlink/network/contract"
+import type { Busy, EnrollmentFact, ValidatedSnapshot, Validity } from "@opencode/core/acf/interlink/network/contract"
 import type { InterlinkPeerItems } from "@opencode/core/acf/interlink/peer/items"
 import { InterlinkPeerScope } from "@opencode/core/acf/interlink/peer/scope"
 import { InterlinkPeerTables } from "@opencode/core/acf/interlink/peer/tables"
@@ -93,12 +98,20 @@ const active = {
     admission: "admission-own-fixture",
     profile: "local-1a-v1",
   },
-} as NetworkInput["fact"]
+} as EnrollmentFact
+
+/**
+ * A test's N input (E2 S3). Production's type requires N's whole surface with an `active` fact, and none of it with
+ * another. K's tests drive part of N: a member a test leaves out is absent at run time, as it is for a retired,
+ * unavailable or absent home, and each path's own guard for that decides.
+ */
+export const partial = (input: { readonly fact: EnrollmentFact } & Partial<NetworkSurface>) =>
+  input as unknown as NetworkInput
 
 /** N's validity read, as a test controls it: one value per call, `busy` included; each release counted. */
 export const validityDouble = (value: () => Validity | "busy") => {
   const calls = { reads: 0, released: 0 }
-  const read: NonNullable<NetworkInput["validity"]> = () =>
+  const read: NetworkSurface["validity"] = () =>
     Effect.sync((): ValidatedSnapshot | Busy => {
       calls.reads++
       const next = value()
@@ -151,18 +164,20 @@ export const portDouble: InterlinkPeerItems.Port = {
 export const parts = (
   readiness: InterlinkPeerScope.Readiness,
   input: {
-    validity?: NetworkInput["validity"]
-    labels?: NetworkInput["labels"]
-    fact?: NetworkInput["fact"]
+    validity?: NetworkSurface["validity"]
+    labels?: NetworkSurface["labels"]
+    fact?: EnrollmentFact
     cut?: (name: string) => Effect.Effect<void>
     peer?: Partial<PeerSettings>
-    deliver?: NetworkInput["deliver"]
-    query?: NetworkInput["query"]
+    deliver?: NetworkSurface["deliver"]
+    query?: NetworkSurface["query"]
     attemptDeadline?: number
     /** Slice 6: the rest of N's local surface, for peer resume. */
-    surface?: Pick<
-      NetworkInput,
-      "ownServiceID" | "registerHandlers" | "openDispatch" | "dispatchState" | "subscribe" | "resolve"
+    surface?: Partial<
+      Pick<
+        NetworkSurface,
+        "ownServiceID" | "registerHandlers" | "openDispatch" | "dispatchState" | "subscribe" | "resolve"
+      >
     >
   } = {},
 ) =>
@@ -170,7 +185,7 @@ export const parts = (
     const base = yield* InterlinkBase.make(
       { ...defaults, enabled: true, peer: { ...defaults.peer, ...input.peer } },
       {
-        network: {
+        network: partial({
           fact: input.fact ?? active,
           ...(input.validity === undefined ? {} : { validity: input.validity }),
           ...(input.labels === undefined ? {} : { labels: input.labels }),
@@ -178,7 +193,7 @@ export const parts = (
           ...(input.query === undefined ? {} : { query: input.query }),
           ...(input.attemptDeadline === undefined ? {} : { attemptDeadline: input.attemptDeadline }),
           ...input.surface,
-        },
+        }),
         ...(input.cut === undefined ? {} : { test: { cut: input.cut } }),
       },
     )

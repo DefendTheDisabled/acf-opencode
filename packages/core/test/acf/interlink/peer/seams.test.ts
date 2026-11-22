@@ -1,11 +1,14 @@
-// ACF: CP-ocp-113 slice 1, source checks: K-T-SEAMS' K-port part (2.21), K-T-MIGRATE's import check (C7) and K-T-LIVE
-// (C14), the last against committed fixture bytes of native's table at dd5a, never a Git lookup.
+// ACF: CP-ocp-113 slice 1, source checks: K-T-SEAMS' K-port part (2.21) and, from slice 8, its carrier part (CP-ocp-114
+// 2.9); E2 S3's required surface, as types; K-T-MIGRATE's import check (C7) and K-T-LIVE (C14), the last against
+// committed fixture bytes of native's table at dd5a, never a Git lookup.
 import { describe, expect, test } from "bun:test"
 import path from "node:path"
 import Sqlite from "bun:sqlite"
 import { getTableConfig } from "drizzle-orm/sqlite-core"
+import type { NetworkInput } from "@opencode/core/acf/interlink/contract"
 import { InterlinkPeerTables } from "@opencode/core/acf/interlink/peer/tables"
 import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
+import { doubles } from "./remote.fixtures"
 
 const packages = path.resolve(import.meta.dir, "../../../../..")
 const sources = await Promise.all(
@@ -15,14 +18,68 @@ const sources = await Promise.all(
   })),
 )
 const own = (file: string) => file.startsWith("core/src/acf/interlink/")
+/** A source's code with its block comments and whole-line comments removed: a comment names a call, it makes none. */
+const code = (text: string) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "")
+/** The top-level arguments of the call whose `(` is at `open`, split at commas outside brackets and strings. */
+const argumentsAt = (text: string, open: number) => {
+  const found: string[] = []
+  let depth = 0
+  let quote: string | undefined
+  let start = open + 1
+  for (let at = open; at < text.length; at++) {
+    const char = text[at]
+    if (quote !== undefined) {
+      if (char === "\\") at++
+      else if (char === quote) quote = undefined
+    } else if (char === '"' || char === "'" || char === "`") quote = char
+    else if ("([{".includes(char)) depth++
+    else if (")]}".includes(char) && --depth === 0) {
+      if (text.slice(start, at).trim() !== "") found.push(text.slice(start, at).trim())
+      return found
+    } else if (char === "," && depth === 1) {
+      found.push(text.slice(start, at).trim())
+      start = at + 1
+    }
+  }
+  return found
+}
+const callsOf = (pattern: RegExp) =>
+  sources.flatMap(({ file, text }) => {
+    const body = code(text)
+    return [...body.matchAll(pattern)].map((match) => ({
+      file,
+      arguments: argumentsAt(body, match.index + match[0].length - 1),
+    }))
+  })
 
 describe("K-T-SEAMS, K's ports (CP-ocp-113 2.21)", () => {
-  test("no production source passes test controls to the Interlink service", () => {
-    const calls = sources.flatMap(({ file, text }) =>
-      [...text.matchAll(/AcfInterlink\.configured\(([^)]*)\)/g)].map((match) => ({ file, argument: match[1] })),
-    )
+  // CP-ocp-114's carrier (2.9) is the one way a test's controls reach K: `process.ts` forwards its `kernel` part.
+  test("test controls reach the Interlink service from one production site, the carrier's forwarding", () => {
+    const calls = callsOf(/AcfInterlink\.configured\(/g)
     expect(calls.length).toBeGreaterThan(0)
-    for (const call of calls) expect(call.argument).not.toMatch(/\btest\b/)
+    expect(calls.filter((call) => call.arguments.some((argument) => /\btest\b/.test(argument)))).toEqual([
+      { file: "server/src/process.ts", arguments: ["{ enabled: true, network, test: lifecycle.test?.kernel }"] },
+    ])
+  })
+
+  test("no production source fills the carrier: the command line starts the server with no test composition", () => {
+    const naming = (pattern: RegExp) =>
+      sources
+        .filter(({ text }) => pattern.test(code(text)))
+        .map(({ file }) => file)
+        .sort()
+    // The carrier's type and its two forwarders are the only production sources that name it, and the CLI's start is
+    // the one that hands a lifecycle its `test`: the argument its own `run` was given.
+    expect(naming(/\bInterlinkTestComposition\b/)).toEqual([
+      "cli/src/server-process.ts",
+      "server/src/interlink-test.ts",
+      "server/src/process.ts",
+    ])
+    expect(naming(/\{\s*test\s*\}/)).toEqual(["cli/src/server-process.ts"])
+    // Every production start passes `run` its options alone; the carrier is a programmatic test entry's argument.
+    const runs = callsOf(/ServerProcess\.run\(/g)
+    expect(runs.map((call) => call.file)).toEqual(["cli/src/commands/handlers/serve.ts"])
+    for (const call of runs) expect(call.arguments).toHaveLength(1)
   })
 
   test("the cut names are read only inside Interlink's own files: no configuration, route or tool input names one", () => {
@@ -31,6 +88,30 @@ describe("K-T-SEAMS, K's ports (CP-ocp-113 2.21)", () => {
     )
     expect(naming.length).toBeGreaterThan(0)
     for (const { file } of naming) expect(own(file)).toBe(true)
+  })
+})
+
+describe("E2 S3: N's surface is required with an `active` fact, and refused with any other", () => {
+  test("an active input missing a member does not type-check; the three fixed forms do", () => {
+    const { network } = doubles()
+    const { subscribe: _subscribe, ...incomplete } = network
+    // @ts-expect-error: an `active` fact comes with N's whole surface.
+    const missing: NetworkInput = incomplete
+    const retired = { type: "retired", own: network.fact.own, endRecordID: "record-fixture", revokedAt: 0 } as const
+    const failure = { cause: "not-active", observation: "disabled at startup (fixture)", since: 0 } as const
+    const forms: NetworkInput[] = [
+      network,
+      { fact: retired },
+      { fact: { type: "unavailable", failure: { ...failure, cause: "vault" } } },
+      { fact: { type: "absent" }, dispatchState: () => ({ type: "off", failure }) },
+    ]
+    // @ts-expect-error: a proved end carries no surface.
+    const seamed: NetworkInput = { fact: retired, ownServiceID: () => null }
+    // @ts-expect-error: the marker's `absent` fact carries `dispatchState` alone.
+    const marked: NetworkInput = { fact: { type: "absent" }, subscribe: () => () => {} }
+    expect(Object.keys(missing)).not.toContain("subscribe")
+    expect(forms.map((form) => form.fact.type)).toEqual(["active", "retired", "unavailable", "absent"])
+    expect([seamed, marked].map((form) => Object.keys(form).length)).toEqual([2, 2])
   })
 })
 

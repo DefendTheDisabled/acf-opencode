@@ -26,6 +26,7 @@ import {
   InterlinkPeerTables,
   OWN,
   PEER,
+  partial,
   parts,
   peerRow,
   routes,
@@ -380,7 +381,7 @@ home(linked.network).live(
     ),
 )
 
-home({ fact, validity: validityDouble(() => valid).read }).live(
+home(partial({ fact, validity: validityDouble(() => valid).read })).live(
   "K-T-STATUS-GRAMMAR, by state: links still starting refuse a remote read, saying nothing was read",
   () =>
     withDir((dir) =>

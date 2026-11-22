@@ -33,6 +33,7 @@ import { SessionStore } from "@opencode/core/session/store"
 import { tempGlobalLayer } from "../../../fixture/global"
 import { offlineModels } from "../../../fixture/models"
 import { testEffect } from "../../../lib/effect"
+import { partial } from "./harness"
 
 const it = testEffect(
   AppNodeBuilder.build(
@@ -128,7 +129,7 @@ const boot = (input: {
     const version = yield* schemaVersion(db)
     const base = yield* InterlinkBase.make(
       { ...defaults, enabled: true },
-      { network: input.fact === undefined ? undefined : { fact: input.fact }, test: { cut: input.cut } },
+      { network: input.fact === undefined ? undefined : partial({ fact: input.fact }), test: { cut: input.cut } },
     )
     const rowPart = yield* InterlinkRows.make(base)
     const readPart = yield* InterlinkReads.make(base, rowPart)

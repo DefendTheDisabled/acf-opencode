@@ -92,7 +92,15 @@ export const make = (base: InterlinkBase.Part, sendPart: InterlinkSend.Part, dis
           )
         return `Interlink ${row.kind} ${row.id} to ${peerLabel}: ${row.delivery}. Its notice says what became of it.`
       })()
-      return { id: row.id as ID, kind: row.kind, text, repeated }
+      return {
+        id: row.id as ID,
+        kind: row.kind,
+        text,
+        repeated,
+        service: row.peer_service as ServiceID,
+        ...(row.task === null ? {} : { task: row.task as ID }),
+        delivery: row.delivery,
+      }
     }
 
     /** The first attempt's result, or the call's refusal when B refused it with no effect (the slot is refunded). */
@@ -288,11 +296,12 @@ export const make = (base: InterlinkBase.Part, sendPart: InterlinkSend.Part, dis
      * bypass it. From here on the ServiceID is the identity. This service, however named, is the local path.
      */
     const address = Effect.fnUntraced(function* (input: { readonly service?: string; readonly sessionID?: string }) {
-      const self = InterlinkPeerScope.own(peer)
-      if (self === undefined)
+      const n = InterlinkPeerScope.surface(peer)
+      if (n === undefined)
         return yield* new Refused({
           message: InterlinkText.peer.unready(InterlinkPeerScope.linkState(peer) ?? { type: "not-joined" }, false),
         })
+      const self = n.fact.own
       const words = InterlinkText.peer.address
       const fromSession = input.sessionID?.startsWith(REFERENCE)
         ? InterlinkNetworkFormat.parseReference(input.sessionID)
@@ -316,8 +325,7 @@ export const make = (base: InterlinkBase.Part, sendPart: InterlinkSend.Part, dis
         else {
           // N defines a label's normalization: K passes the label exactly as given and shows it trimmed.
           label = named
-          if (peer.resolve === undefined) return yield* new Refused({ message: words.unresolvable(named) })
-          const found = [...new Set(peer.resolve(input.service, context))]
+          const found = [...new Set(n.resolve(input.service, context))]
           if (found.length === 0) return yield* new Refused({ message: words.noService(named) })
           if (found.length > 1)
             return yield* new Refused({

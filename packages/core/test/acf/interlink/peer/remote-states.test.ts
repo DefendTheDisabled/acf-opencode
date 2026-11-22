@@ -8,7 +8,7 @@ import { expect, test } from "bun:test"
 import { Deferred, Effect, Exit, Fiber } from "effect"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { AcfInterlinkPlugin } from "@opencode/core/acf/interlink/plugin"
-import type { NetworkInput } from "@opencode/core/acf/interlink/contract"
+import type { ActiveNetwork } from "@opencode/core/acf/interlink/contract"
 import type { LocalPeerEvent } from "@opencode/core/acf/interlink/network/contract"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Database } from "@opencode/core/database/database"
@@ -20,7 +20,7 @@ import { REMOTE, doubles, home, linkedUp, outbox } from "./remote.fixtures"
 // ---- K-FI-NH11 (f), (g): while `publishing`, then `linked`, on one Location ------------------------------------
 const held = Deferred.makeUnsafe<void>()
 const publishing = doubles()
-const slow: NetworkInput = {
+const slow: ActiveNetwork = {
   ...publishing.network,
   openDispatch: (publish) => publish().pipe(Effect.andThen(Deferred.await(held)), Effect.as({ type: "open" } as const)),
 }
@@ -52,7 +52,7 @@ home(slow).live(
 const eventful = () => {
   const made = doubles()
   const sinks: ((event: LocalPeerEvent) => void)[] = []
-  const network: NetworkInput = {
+  const network: ActiveNetwork = {
     ...made.network,
     subscribe: (handler) => {
       sinks.push(handler)

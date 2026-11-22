@@ -466,7 +466,14 @@ const deps = [
 /** The managed service path supplies the enabling settings (§2.1); every other entrypoint gets the disabled node. */
 export function configured(input?: Input): LayerNode.Provider<Service, never, typeof Node.tags.values.global> {
   const { peer, network, test, ...rest } = input ?? {}
-  const settings: Settings = { ...defaults, ...rest, peer: { ...defaults.peer, ...peer } }
+  // ACF: CP-ocp-113 (2.21): an instrumented server's shortened constants come only through the carrier's `kernel` part.
+  const shortened = test?.settings
+  const settings: Settings = {
+    ...defaults,
+    ...rest,
+    ...(shortened?.bootStageMs === undefined ? {} : { bootStageMs: shortened.bootStageMs }),
+    peer: { ...defaults.peer, ...peer, ...shortened?.peer },
+  }
   return makeGlobalNode({
     service: Service,
     layer: Layer.effect(Service, settings.enabled ? make(settings, { network, test }) : disabled),

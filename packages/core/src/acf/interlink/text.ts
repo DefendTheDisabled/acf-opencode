@@ -475,8 +475,6 @@ export const peer = {
       `No service named "${label}" is known here. Nothing was sent. Run session_status with mode "peers" to see the services this one works with, or name the service by its reference (interlink://…). A colon inside a name is written %3A.`,
     manyServices: (label: string, references: readonly string[]) =>
       `"${label}" names ${references.length} services here: ${references.join(", ")}. Nothing was sent; name one by its reference.`,
-    unresolvable: (label: string) =>
-      `This service cannot look up a service by its label yet, so "${label}" could not be resolved. Nothing was sent; name the service by its reference (interlink://srv_…) or its srv_ ID.`,
     notService: (value: string) => `${value} names a host, not a service. Nothing was sent.`,
     notSession: (value: string) =>
       `${value} is not a session ID. Nothing was sent; name the session by its ID with \`service\`, or by its reference as sessionID.`,

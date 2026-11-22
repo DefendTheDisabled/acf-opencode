@@ -161,6 +161,16 @@ async function firstInput(directory: string) {
   )
 }
 
+/**
+ * After construction, the handler's call-through has seen the graph's Location map. It has not only when another file
+ * in this process imported the routes before this file installed it: run this file in its own process (alone, or with
+ * `bun test --isolate`), so its catalog checks are never read from a map they cannot see.
+ */
+function located() {
+  if (constructedLocations.length === 0)
+    throw new Error("the routes were imported before this file's call-through: run it in its own process (--isolate)")
+}
+
 const configured = () => seen.flatMap((item) => (item.entry === "configured" ? [item.input] : []))
 const constructed = () => seen.flatMap((item) => (item.entry === "constructed" ? [item.remoteSchema] : []))
 
@@ -220,10 +230,28 @@ describe("C-1: N's fact is fixed after registration and before any construction"
       // Exactly one construction, on the proved fact; the schema every Location's tools read is the present one.
       expect(seen.map((item) => item.entry)).toEqual(["configured", "routes", "constructed"])
       expect(constructed()).toEqual([true])
+      located()
       // The selected Location's first tool catalog has the remote input.
       expect(await firstInput(server.root)).toBe(AcfInterlinkPlugin.RemoteInput)
       const input = configured()[0]!
       expect(input.network?.fact).toMatchObject({ type: "active", own: { serviceID: home.f.a.serviceID } })
+      // ACF: CP-ocp-113 E2 S3. The proved active fact arrives with N's whole surface, every member present at run time.
+      const members = [
+        "attemptDeadline",
+        "deliver",
+        "dispatchState",
+        "fact",
+        "labels",
+        "openDispatch",
+        "ownServiceID",
+        "query",
+        "registerHandlers",
+        "resolve",
+        "subscribe",
+        "validity",
+      ]
+      expect(Object.keys(input.network!).sort()).toEqual(members)
+      expect(members.filter((member) => (input.network as Record<string, unknown>)[member] === undefined)).toEqual([])
       // K's carrier part, passed once, reaches K's own cuts.
       expect(input.test).toBe(kernel)
       await until(() => kernelCuts.length > 0)
@@ -251,6 +279,7 @@ describe("C-1: N's fact is fixed after registration and before any construction"
       await run(Fiber.join(server.fiber))
       expect(seen.map((item) => item.entry)).toEqual(["configured", "routes", "constructed"])
       expect(constructed()).toEqual([true])
+      located()
       expect(await firstInput(server.root)).toBe(AcfInterlinkPlugin.RemoteInput)
       const input = configured()[0]!
       expect(input.network?.fact).toMatchObject({ type: "unavailable", failure: { cause: "vault" } })
@@ -272,6 +301,7 @@ describe("C-1: N's fact is fixed after registration and before any construction"
       expect(seen.map((item) => item.entry)).toEqual(["configured", "routes", "constructed"])
       expect(configured()[0]).toEqual({ enabled: true, network: undefined, test: undefined })
       expect(constructed()).toEqual([false])
+      located()
       expect(await firstInput(server.root)).toBe(AcfInterlinkPlugin.Input)
     } finally {
       await server.close()

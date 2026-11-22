@@ -6,10 +6,11 @@ import { Effect } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
-import type { NetworkInput } from "@opencode/core/acf/interlink/contract"
+import type { ActiveNetwork, NetworkInput } from "@opencode/core/acf/interlink/contract"
 import type {
   DispatchOpenResult,
   Item,
+  LabelFact,
   QueryAnswer,
   QueryRequest,
   ServiceID,
@@ -49,6 +50,8 @@ export const descriptor = (agentID: string | null = "principal"): SessionDescrip
 })
 export const at = new Date(0).toISOString()
 
+const unknown: LabelFact = { value: null, source: "unknown", revision: null }
+
 /** B's answer to a read other than `lookup`, when a test gives one. */
 export type Reader = (request: QueryRequest) => QueryAnswer | undefined
 
@@ -59,9 +62,17 @@ export const doubles = (
   reader: Reader = () => undefined,
 ) => {
   const log = { lookups: 0, delivered: [] as Item[], resolved: [] as string[], reads: [] as QueryRequest[] }
-  const network: NetworkInput = {
+  const network: ActiveNetwork = {
     fact,
     validity: validityDouble(() => valid).read,
+    // N's unknown label, as K shows a peer N has no label for: its service ID.
+    labels: (_host, _service, context) => ({
+      device: unknown,
+      server: unknown,
+      contextAlias: context,
+      ownContext: false,
+    }),
+    attemptDeadline: 10_000,
     ownServiceID: () => B,
     registerHandlers: () => () => {},
     subscribe: () => () => {},

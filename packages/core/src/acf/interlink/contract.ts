@@ -154,44 +154,46 @@ export type KCut =
 
 /**
  * ACF: CP-ocp-113 (2.21). The `kernel` part of CP-ocp-114's `Lifecycle.test` carrier, passed only through
- * `configured`'s `test` argument. Settings overrides travel in `Settings`; tests replace Effect's `Clock`.
+ * `configured`'s `test` argument. D tests replace Effect's `Clock`; an instrumented server takes shortened constants.
  */
 export interface KTestControls {
   /** Called at each named cut, when present. */
   readonly cut?: (name: KCut) => Effect.Effect<void>
+  /**
+   * Slice 8: overrides of K's constants (2.13) and native's `bootStageMs` (K-FI-S74), for an instrumented server, whose
+   * only K input is this carrier part. `configured`'s own settings come first; these replace them field by field.
+   */
+  readonly settings?: { readonly bootStageMs?: number; readonly peer?: Partial<PeerSettings> }
 }
 
 /**
- * ACF: CP-ocp-113 (2.8; CP-ocp-114 2.2 step 7). What N hands K at construction: this boot's fixed enrolment fact,
- * read from memory. Absent on a home that never enrolled. Later slices add N's local surface here.
+ * ACF: CP-ocp-113 (2.8; CP-ocp-114 2.2 step 7; E2 S3). N's whole local surface, every member required: N hands it to
+ * K whole with a proved `active` fact. With any other fact it hands none of it, except the marker's `dispatchState`.
  */
-export interface NetworkInput {
-  readonly fact: EnrollmentFact
+export interface NetworkSurface {
   /**
    * N's `validity(service, context)` (N 16.2): a validated snapshot held until K's transaction exits, or `busy`. Only
-   * `peerTx` calls it (K 2.8.7). Absent, no fresh preparation of a peer row is authorized: it waits (slice 3).
+   * `peerTx` calls it (K 2.8.7).
    */
-  readonly validity?: (service: ServiceID, context: ContextID) => Effect.Effect<ValidatedSnapshot | Busy>
+  readonly validity: (service: ServiceID, context: ContextID) => Effect.Effect<ValidatedSnapshot | Busy>
   /**
    * N's `labelSnapshot(hostID, serviceID, contextID)` (N 16.2 revision 8.2, local, never on the wire): the device and
    * server labels of N's verified view, read with no async wait. B writes the attested label once, at admission, and
-   * never repaints it (K 6.2). Absent, the label shows N's own unknown-device/unknown-server form.
+   * never repaints it (K 6.2).
    */
-  readonly labels?: (hostID: HostID, serviceID: ServiceID, contextID: ContextID) => LabelSnapshot
+  readonly labels: (hostID: HostID, serviceID: ServiceID, contextID: ContextID) => LabelSnapshot
   /**
    * N's `Provider.resolve(label, context?)` (N 16.2 revision 8.5, local, never on the wire; the lead's decision): the
    * services N's verified label view knows by that label, canonical and sorted, with no async wait and no guard.
    * The label's normalization is N's alone; K passes the label as written. K never guesses among several, and never
-   * resolves a label any other way. N-07's composition passes the provider's member here; until it does, a label is
-   * refused and only a reference or `srv_` ID reaches a peer.
+   * resolves a label any other way.
    */
-  readonly resolve?: (label: string, context?: ContextID) => ServiceMatches
+  readonly resolve: (label: string, context?: ContextID) => ServiceMatches
   /**
    * N's `deliver(context, target, frozen, binding, claim)` (N 16.2.2): one attempt of one claimed item, answered by its
-   * per-item observation. Absent, nothing is claimed and owed items wait (slice 5). A claim with no observation by
-   * `attemptDeadline` plus K's margin resolves `unknown` (K 2.5).
+   * per-item observation. A claim with no observation by `attemptDeadline` plus K's margin resolves `unknown` (K 2.5).
    */
-  readonly deliver?: (
+  readonly deliver: (
     context: ContextID,
     target: ServiceID,
     frozen: FrozenItem,
@@ -199,21 +201,42 @@ export interface NetworkInput {
     claim: PositiveDecimal,
   ) => Effect.Effect<TransportObservation>
   /** N's `query(context, target, request)` (N 16.2.2): non-durable, never queued; reconciliation's probe (slice 5). */
-  readonly query?: (context: ContextID, target: ServiceID, request: QueryRequest) => Effect.Effect<QueryObservation>
-  /** N's `attemptDeadline` (N 16.2.2): 10,000 ms total, when N gives none. */
-  readonly attemptDeadline?: number
+  readonly query: (context: ContextID, target: ServiceID, request: QueryRequest) => Effect.Effect<QueryObservation>
+  /** N's `attemptDeadline` (N 16.2.2): 10,000 ms total. */
+  readonly attemptDeadline: number
   /**
    * Slice 6 (N 16.2 local table): N's `ownServiceID()`, null when N cannot say (null never triggers the copy rule);
    * `registerHandlers`, once, before opening; `openDispatch(publish)`, after K is `classified`, calling K's `publish`
    * once inside its opening; `dispatchState()`, read at K's completion cut; `subscribe`, N's local events, delivered
-   * after its guard is released to a handler that must not throw. Absent, K's links stay off this boot.
+   * after its guard is released to a handler that must not throw.
    */
-  readonly ownServiceID?: () => ServiceID | null
-  readonly registerHandlers?: (handlers: PeerHandlers) => () => void
-  readonly openDispatch?: (publish: () => Effect.Effect<void>) => Effect.Effect<DispatchOpenResult>
-  readonly dispatchState?: () => DispatchState
-  readonly subscribe?: (handler: (event: LocalPeerEvent) => void) => () => void
+  readonly ownServiceID: () => ServiceID | null
+  readonly registerHandlers: (handlers: PeerHandlers) => () => void
+  readonly openDispatch: (publish: () => Effect.Effect<void>) => Effect.Effect<DispatchOpenResult>
+  readonly dispatchState: () => DispatchState
+  readonly subscribe: (handler: (event: LocalPeerEvent) => void) => () => void
 }
+
+/** No member of N's surface named `K`: each is declared, so `keyof NetworkInput` still names every member. */
+type Without<K extends keyof NetworkSurface> = { readonly [M in K]?: never }
+
+/**
+ * ACF: CP-ocp-113 (2.8; CP-ocp-114 2.2 step 7, 2.9; E2 S3). What N hands K at construction: this boot's fixed
+ * enrolment fact, read from memory, in one of three forms. A home that never enrolled passes no input at all.
+ */
+export type NetworkInput =
+  /** A proved active grant: N's whole surface. */
+  | ({ readonly fact: Extract<EnrollmentFact, { type: "active" }> } & NetworkSurface)
+  /** A fault before proof, or a proved end: the fact alone, with no surface (K's links stay off this boot). */
+  | ({ readonly fact: Extract<EnrollmentFact, { type: "unavailable" | "retired" }> } & Without<keyof NetworkSurface>)
+  /** The disable-startup marker's `absent` fact: N's memory-only `dispatchState` alone, for K's views (K 2.8.2a). */
+  | ({
+      readonly fact: Extract<EnrollmentFact, { type: "absent" }>
+      readonly dispatchState?: () => DispatchState
+    } & Without<Exclude<keyof NetworkSurface, "dispatchState">>)
+
+/** The active form: the one that carries N's surface. */
+export type ActiveNetwork = Extract<NetworkInput, { readonly fact: { readonly type: "active" } }>
 
 /** What K gives N to call (N 16.2.2): B's `receive` and `query`. */
 export interface PeerHandlers {
@@ -318,6 +341,10 @@ export interface RemoteSent {
   readonly text: string
   /** The call found the row an earlier execution wrote (L-076). */
   readonly repeated: boolean
+  /** CP 2.20: the recipient's ServiceID, the task a message cites or a return closes, and the row's delivery state. */
+  readonly service: ServiceID
+  readonly task?: ID
+  readonly delivery: string
 }
 
 export interface DeliverInput {

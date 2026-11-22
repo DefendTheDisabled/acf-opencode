@@ -125,21 +125,22 @@ export const make = (
 
     /**
      * Peer resume (K 2.8.2), once K is `classified`: the worker starts for local safety work in every state. A
-     * retired home is `retired`. Otherwise, with N's `active` fact and its surface: N's events, K's handlers, the
-     * rounds due at resume, then N's dispatch with K's `publish`; `linked` only at the completion cut (still
-     * `publishing`, no fatal event latched, N's dispatch open), `links-off` with the first cause otherwise.
+     * retired home is `retired`. Otherwise, with N's `active` fact and the whole surface that comes with it (E2 S3):
+     * N's events, K's handlers, the rounds due at resume, then N's dispatch with K's `publish`; `linked` only at the
+     * completion cut (still `publishing`, no fatal event latched, N's dispatch open), `links-off` with the first cause
+     * otherwise.
      */
     const resume = Effect.gen(function* () {
       if (peer.readiness !== "classified") return
       yield* worker.start
       if (peer.fact.type === "retired") return yield* InterlinkPeerScope.advance(peer, "retired")
-      const n = peer.network
-      if (peer.fact.type !== "active" || n?.openDispatch === undefined || n.registerHandlers === undefined) {
+      const n = InterlinkPeerScope.surface(peer)
+      if (n === undefined) {
         const down =
           peer.unavailable ?? (yield* failure("this service holds cross-service records but has no current enrolment"))
         return InterlinkPeerScope.linkDown(peer, down)
       }
-      const stop = n.subscribe?.((event) => {
+      const stop = n.subscribe((event) => {
         if (event.type === "dispatch-off") {
           if (peer.fatal === undefined) peer.fatal = event.failure
           InterlinkPeerScope.linkDown(peer, event.failure)
@@ -152,11 +153,13 @@ export const make = (
       yield* Scope.addFinalizer(
         base.scope,
         Effect.sync(() => {
-          stop?.()
+          stop()
           unregister()
         }),
       )
       yield* reconcile.resume()
+      // K's handlers and the rounds due at resume are in place; N's dispatch gate has not been asked (K-FI-NH8).
+      yield* InterlinkPeerScope.cut(peer, "k.resume.before-gate")
       const opened = yield* n.openDispatch(publish)
       yield* InterlinkPeerScope.cut(peer, "k.open.before-cut")
       // Read afresh: N's opening ran K's `publish`, and an event may have taken the links down since.
@@ -164,7 +167,7 @@ export const make = (
         opened.type === "open" &&
         readiness() === "publishing" &&
         peer.fatal === undefined &&
-        n.dispatchState?.().type === "open"
+        n.dispatchState().type === "open"
       ) {
         yield* InterlinkPeerScope.advance(peer, "linked")
         peer.latch.bump()
