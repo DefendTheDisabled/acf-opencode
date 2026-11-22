@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { Cause, Effect, Exit, Fiber } from "effect"
 import { type CutEvent, fixtureCuts, issuedLoopbackPort } from "../../../../../cli/script/interlink-homes-controls"
-import { workerObservations } from "./control"
+import { countedCuts, workerObservations } from "./control"
 
 test("retirement counters keep only observed wait-boundary cuts and successful validity returns", () => {
   const observed = (name: string) => ({ type: "cut", action: "observe", name })
@@ -100,6 +100,18 @@ test("competing actions at one named cut fail before any effect runs", () => {
       () => {},
     ),
   ).toThrow("duplicate fixture cut instruction")
+})
+
+test("the latest named cut uses the emitted epoch time, never arrival, uncounted history or a missing stamp", () => {
+  const name = "k.worker.after-scan"
+  const hit = (at: unknown) => ({ type: "cut", name, action: "observe", at })
+  const latest = hit(5_000)
+  const older = hit(3_000)
+  const sequence = [hit(2_000), latest, { ...hit(6_000), name: "n.store.validity-return" }, older]
+  expect(countedCuts(sequence, name, 1, 8_000)).toEqual({ hits: [latest, older], last: 5_000 })
+  expect(countedCuts(sequence, name, sequence.length, 8_000)).toEqual({ hits: [], last: null })
+  expect(() => countedCuts([...sequence, hit(undefined)], name, 1, 8_000)).toThrow("Missing fixture receipt time")
+  expect(() => countedCuts([...sequence, hit(8_001)], name, 1, 8_000)).toThrow("ahead")
 })
 
 test("the issued-listener observation records wall time and its TCP port, never a closed or other interface", () => {

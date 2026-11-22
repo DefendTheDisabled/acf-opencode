@@ -196,6 +196,18 @@ function receiptTime(value: unknown) {
   return value
 }
 
+/** Count this boot's received cut events after the saved cursor; compare child emission times, not IPC arrival. */
+export function countedCuts(events: readonly Record<string, unknown>[], cut: string, cursor: number, until: number) {
+  const hits = events.slice(cursor).filter((event) => event.type === "cut" && event.name === cut)
+  let last: number | null = null
+  for (const event of hits) {
+    const at = receiptTime(event.at)
+    if (at > until) throw new Error("Child cut time is ahead of the controller's observation clock")
+    last = last === null ? at : Math.max(last, at)
+  }
+  return { hits, last }
+}
+
 /** Real nonblocking registry contention control; Busy differs from a failed or unavailable read. */
 export async function probeRegistry(homes: Homes, anchor: Owned, fixtureAncestry: boolean) {
   const launch = controlled(homes, { type: "registry-guard", mode: "probe", fixtureAncestry })

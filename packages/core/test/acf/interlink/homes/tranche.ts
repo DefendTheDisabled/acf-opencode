@@ -10,7 +10,7 @@ import {
   armTool, firstTurn, idle, nativeNotice, nativeNoticeCandidates, nativeNoticeReceipt, nativePeerRecipient, nativeReplyBetween,
   nativeStoredNotices, prompt, requireFact, seen, session, settleTool, startedInProject, waitForFirstNoSend,
 } from "./assert"
-import { controlled, type enrolledReference, holdRegistry, liveIncarnation, peerHelper, signedFixtureAddress } from "./control"
+import { controlled, countedCuts, type enrolledReference, holdRegistry, liveIncarnation, peerHelper, signedFixtureAddress } from "./control"
 import { type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
 import { acceptedCancelReply, cancelOutcomeItem, type CancelText, isReconcileNotice, matchesNotice, matchesReconcileReturn,
@@ -658,11 +658,14 @@ export class TrancheDriver {
         const boot = this.running(side)
         const mark = step.since && this.#marks.get(step.since)
         requireFact(mark && mark.boot === boot && !Object.hasOwn(this.facts, step.as), "Counter mark must name this exact boot")
-        const events = boot.carrier.events.slice(mark.cursor).filter((event) => event.type === "cut" && event.name === step.cut)
+        const until = Date.now()
+        requireFact(until >= mark.at, "Controller wall clock moved past its mark")
+        const { hits, last } = countedCuts(boot.carrier.events, step.cut, mark.cursor, until)
         await writeNew(path.join(this.homes.run.privateDir, `cuts-${step.as}.json`), {
-          cut: step.cut, from: mark.at, until: Date.now(), cursor: mark.cursor, events, birth: boot.child.birth,
+          cut: step.cut, from: mark.at, until, cursor: mark.cursor, events: hits, birth: boot.child.birth,
         })
-        this.facts[step.as] = events.length
+        this.facts[step.as] = hits.length
+        this.facts[`${step.as}.last`] = last
         return
       }
       case "conflict": {
