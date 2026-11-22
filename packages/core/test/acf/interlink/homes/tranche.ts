@@ -120,7 +120,7 @@ export class TrancheDriver {
     this.running(side)
     const caller = await session(home, this.#label())
     this.status[`${side}.setup.${phase}`] = await until(async () => {
-      const { result } = await this.call(side, caller, "session_status", { mode: "peers" })
+      const { result } = await this.call(side, caller, "session_status", { mode: "peers" }, true)
       requireFact(result.state === "completed", "Native setup status did not complete")
       return meets({ links: "on" }, result.output) ? result.output : undefined
     }, 60_000, `actual linked setup at ${side}`)
@@ -203,7 +203,7 @@ export class TrancheDriver {
     await idle(this.home(side), id)
   }
 
-  async call(side: Side, id: string, tool: Tool, args: ReturnType<typeof resolvePlanArgs>) {
+  async call(side: Side, id: string, tool: Tool, args: ReturnType<typeof resolvePlanArgs>, remoteField?: boolean) {
     const label = this.#label()
     const reply = this.#bind(side, args)
     const start = typeof args.target_project === "string" && typeof args.service === "string"
@@ -220,7 +220,7 @@ export class TrancheDriver {
           }),
         }
       : undefined
-    armTool(this.model, side, label, { role: "user", text: label }, { tool, args }, { cancelOutcome })
+    armTool(this.model, side, label, { role: "user", text: label }, { tool, args }, { cancelOutcome, remoteField })
     await prompt(this.home(side), id, label)
     const result = await settleTool(this.home(side), id, this.model, label, tool)
     if (cancelOutcome) {
