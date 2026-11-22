@@ -52,7 +52,9 @@ export const store = Effect.fn("ContextNotice.store")(function* (
       key: `${state?.enrolledSeq ?? "pending"}:${status}:${state?.revision ?? 0}:${reason}`,
       kind: "context",
     },
-    `Context management is inactive (${reason}). ${effect} ${WARNING}`,
+    state?.owner && status === "failing"
+      ? `Context management is degraded (${reason}): Core still runs the owner's steps where they apply, but a request whose step fails is sent without that step's result, which can mean no overflow protection for that request. If new notices like this appear, tell the user.`
+      : `Context management is inactive (${reason}). ${effect} ${WARNING}`,
     options,
   )
 })
