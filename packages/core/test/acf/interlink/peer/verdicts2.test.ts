@@ -29,7 +29,7 @@ import {
   valid,
   validityDouble,
 } from "./harness"
-import { H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Step } from "./h/plans"
+import { H2D_CHECK_MS, H2D_CLOCK_STEP_TOLERANCE_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Step } from "./h/plans"
 import { offline, type KRows } from "./h/read"
 import { closeReservedStart } from "./h/seeds"
 import { downgradeAllowed, meets, verdicts, type CaseName, type Observation } from "./h/verdicts"
@@ -70,7 +70,14 @@ const expectPass = (name: CaseName, observation: Observation) => {
 const expectFail = (name: CaseName, observation: Observation, at: string) => {
   const verdict = verdicts[name](observation)
   expect(verdict.pass).toBe(false)
+  expect(verdict.inconclusive).toBeUndefined()
   expect(verdict.reason).toContain(at)
+}
+const expectInconclusive = (name: CaseName, observation: Observation, why: string) => {
+  const verdict = verdicts[name](observation)
+  expect(verdict.pass).toBe(false)
+  expect(verdict.reason).toBeUndefined()
+  expect(verdict.inconclusive).toContain(why)
 }
 const swap = (o: Observation, part: Partial<Observation>) => observe({ ...o, ...part })
 const withFacts = (o: Observation, facts: Observation["facts"]) => swap(o, { facts: { ...o.facts, ...facts } })
@@ -715,6 +722,13 @@ routes.live(
       // A's real close time; the run's one final scan lands just inside the check period after it, as observed.
       const closed = atA.outbox.find((row) => row.id === T)!.time_closed!
       const bound = closed + H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS
+      // The window on both clocks: no step (wall and monotonic both 15 s).
+      const clocks = (mark: string, at: number, wall = 15_000, mono = 15_000) => ({
+        [`${mark}.at`]: at,
+        [`${mark}.mono`]: 1_000_000,
+        [`${mark}.end`]: at + wall,
+        [`${mark}.end.mono`]: 1_000_000 + mono,
+      })
       const base = {
         rows: { a: atA, b: atB },
         metadata: { t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" } },
@@ -723,12 +737,12 @@ routes.live(
           "after.wakes": 1,
           "after.wakes.last": closed + H2D_CHECK_MS - 40,
           "after.reads": 0,
+          ...clocks("after", closed + 126),
         },
       }
-      const off = observe({
-        ...base,
-        status: { "off.own": words.links({ type: "links-off", since: NOW, cause: "x" }) },
-      })
+      const on = words.links(undefined)
+      const offLine = words.links({ type: "links-off", since: NOW, cause: "x" })
+      const off = observe({ ...base, status: { "off.own": offLine, "after.own": offLine } })
       expectPass("K-FI-H2d off", off)
       expectPass("K-FI-H2d off", withFacts(off, { "after.wakes": 0, "after.wakes.last": null }))
       // A worker that never stops: a second scan inside the window, or its one counted scan after the bound.
@@ -751,22 +765,70 @@ routes.live(
         const mark = steps.findIndex((step) => step.step === "mark")
         const window = steps[mark + 1]
         expect(window?.step === "elapse" && window.ms >= 2 * H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS).toBe(true)
+        // The window's end is read on both clocks right after it, for the step guard.
+        const marked = steps[mark]
+        const end = steps[mark + 2]
+        expect(marked?.step === "mark" && end?.step === "clock" && end.as === `${marked.as}.end`).toBe(true)
         const boots = [
           plans[name].setup.a?.boot,
           ...steps.flatMap((step) => (step.step === "start" && step.home === "a" ? [step.boot] : [])),
         ]
         expect(boots.at(-1)?.settings?.peer?.openCheckMs).toBe(H2D_CHECK_MS)
+        // A's own links line is read at the window's end, after its counts and before A stops.
+        const own = steps.findIndex(
+          (step) => step.step === "call" && step.as.endsWith(".own") && step.as !== "linked.own",
+        )
+        const counts = steps.findLastIndex((step) => step.step === "count")
+        const stop = steps.findIndex((step, at) => at > mark && step.step === "stop" && step.home === "a")
+        expect(counts < own && own < stop).toBe(true)
       }
       expectFail("K-FI-H2d off", withRows(off, { a: open }), "T closed")
-      const linked = observe({ ...base, status: { "linked.own": words.links(undefined) } })
+      // The off variant's links stay off for the cause they started with.
+      expectFail("K-FI-H2d off", withStatus(off, { "after.own": on }), "still off at the window's end")
+      expectFail(
+        "K-FI-H2d off",
+        withStatus(off, { "after.own": words.links({ type: "links-off", since: NOW, cause: "y" }) }),
+        "for the same cause",
+      )
+      const linked = observe({ ...base, status: { "linked.own": on, "after.own": on } })
       expectPass("K-FI-H2d linked", linked)
       expectFail("K-FI-H2d linked", withRows(linked, { b: open }), "is cancelled")
+      expectFail("K-FI-H2d linked", withStatus(linked, { "after.own": offLine }), "links went off during the window")
       const held = observe({
         ...base,
-        status: { "a.held": `- ${"laptop:daily"} (${CONTEXT}): held` },
+        status: { "a.held": `- ${"laptop:daily"} (${CONTEXT}): held`, "after.own": on },
       })
       expectPass("K-FI-H2d held", held)
       expectFail("K-FI-H2d held", withStatus(held, { "a.held": `- laptop:daily (${CONTEXT}): valid` }), "read held")
+      // The discriminator for the held run's extra scan: N's dispatch went off during the window.
+      expectFail("K-FI-H2d held", withStatus(held, { "after.own": offLine }), "A's links went off during the window")
+      expectFail("K-FI-H2d held", withStatus(held, { "after.own": undefined as never }), 'status "after.own"')
+      // The ELF held run's shape: two scans, at the close plus 3,519 and 4,998 ms. With the wall clock stepped back
+      // about 1.47 s in the window it cannot be judged; the same counts with no step fail the one-scan rule, and so
+      // does a disagreement inside the tolerance.
+      const twoScans = { "after.wakes": 2, "after.wakes.last": closed + 4_998 }
+      expectInconclusive(
+        "K-FI-H2d held",
+        withFacts(held, { ...twoScans, ...clocks("after", closed + 126, 13_531) }),
+        "wall clock stepped in the window",
+      )
+      expectFail("K-FI-H2d held", withFacts(held, twoScans), "at most one worker scan")
+      expectFail(
+        "K-FI-H2d held",
+        withFacts(held, { ...twoScans, ...clocks("after", closed + 126, 15_000 - H2D_CLOCK_STEP_TOLERANCE_MS) }),
+        "at most one worker scan",
+      )
+      // A forward step is caught the same way, and the clocks must be recorded at all.
+      expectInconclusive(
+        "K-FI-H2d linked",
+        withFacts(linked, clocks("after", closed + 126, 16_500)),
+        "wall clock stepped in the window",
+      )
+      expectFail(
+        "K-FI-H2d linked",
+        withFacts(linked, { "after.end.mono": undefined as never }),
+        'fact "after.end.mono"',
+      )
       // The confusable side and the idle-valid control: valid, T returned, then quiet.
       yield* reset(made)
       yield* scope(made.base)
@@ -775,9 +837,17 @@ routes.live(
       const kept = observe({
         ...base,
         rows: { a: returned },
-        facts: { "b.service": PEER, "idle.wakes": 1, "idle.wakes.last": NOW + H2D_CHECK_MS - 40, "idle.reads": 0 },
+        status: { "idle.own": on },
+        facts: {
+          "b.service": PEER,
+          "idle.wakes": 1,
+          "idle.wakes.last": NOW + H2D_CHECK_MS - 40,
+          "idle.reads": 0,
+          ...clocks("idle", NOW + 194),
+        },
       })
       expectPass("K-FI-H2d control", kept)
+      expectFail("K-FI-H2d control", withStatus(kept, { "idle.own": offLine }), "links went off during the window")
       expectFail(
         "K-FI-H2d control",
         withFacts(kept, { "idle.wakes": 2, "idle.wakes.last": NOW + 2 * H2D_CHECK_MS }),

@@ -10,7 +10,7 @@ import { defaults, peerDefaults } from "@opencode/core/acf/interlink/contract"
 import { InterlinkNetworkSettings } from "@opencode/core/acf/interlink/network/settings"
 import { InterlinkPeerScope } from "@opencode/core/acf/interlink/peer/scope"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
-import { H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS } from "./plans"
+import { H2D_CHECK_MS, H2D_CLOCK_STEP_TOLERANCE_MS, H2D_FINAL_SCAN_MARGIN_MS } from "./plans"
 import type { KRows, Outbox, PeerRow, Receipt, Scope } from "./read"
 
 const words = InterlinkText.peer.status
@@ -35,6 +35,11 @@ export interface Verdict {
   /** The conditions checked, in order; on a failure the last is the one not met. */
   readonly checks: readonly string[]
   readonly reason?: string
+  /**
+   * Set when the run cannot judge the case, with the reason: report it inconclusive and rerun, neither a pass nor a
+   * failure. `pass` is then false and no condition was found unmet.
+   */
+  readonly inconclusive?: string
   /** The seeded rows this verdict read (CP-ocp-115 reports each case's). */
   readonly seeded: readonly string[]
 }
@@ -220,10 +225,13 @@ export const meets = (until: Until, text: string) => {
 // --- Judging --------------------------------------------------------------------------------------------------------
 
 class Unmet extends Error {}
+class Unjudgeable extends Error {}
 
 interface Judge {
   /** One condition, recorded; the verdict fails here when it does not hold. */
   that(condition: boolean, what: string): void
+  /** When `cannot` holds, the run cannot judge what follows: the verdict is inconclusive for `why`. */
+  unless(cannot: boolean, why: string): void
   status(name: string): string
   rows(name: string): KRows
   metadata(name: string): Readonly<Record<string, unknown>>
@@ -255,6 +263,9 @@ const verdict =
         checks.push(what)
         if (!condition) throw new Unmet(`not met: ${what}`)
       },
+      unless: (cannot, why) => {
+        if (cannot) throw new Unjudgeable(why)
+      },
       status: (key) => need(observation.status[key], `status "${key}"`),
       rows: (key) => need(observation.rows[key], `rows "${key}"`),
       metadata: (key) => need(observation.metadata[key], `metadata "${key}"`),
@@ -274,6 +285,8 @@ const verdict =
       body(judge)
       return { case: name, pass: true, checks, seeded: seeded() }
     } catch (error) {
+      if (error instanceof Unjudgeable)
+        return { case: name, pass: false, checks, inconclusive: error.message, seeded: seeded() }
       if (!(error instanceof Unmet)) throw error
       return { case: name, pass: false, checks, reason: error.message, seeded: seeded() }
     }
@@ -1120,6 +1133,21 @@ export const h2c = verdict("K-FI-H2c", (judge) => {
  * re-arms its check scans again by the close plus two periods. Hit times are the child's `at`, taken at the cut.
  */
 const quietAfter = (judge: Judge, mark: string, noRead: boolean) => {
+  // The scan rule reads wall times, and the worker sleeps relative times against wall deadlines: a wall step inside
+  // the window moves its scans without any change in K. Such a run is inconclusive, and is rerun.
+  const [wallFrom, monoFrom, wallTo, monoTo] = [`${mark}.at`, `${mark}.mono`, `${mark}.end`, `${mark}.end.mono`].map(
+    (name) => judge.fact(name),
+  )
+  judge.that(
+    [wallFrom, monoFrom, wallTo, monoTo].every((value) => typeof value === "number"),
+    "the window's wall and monotonic clocks recorded at the mark and at its end",
+  )
+  const wall = (wallTo as number) - (wallFrom as number)
+  const mono = (monoTo as number) - (monoFrom as number)
+  judge.unless(
+    Math.abs(wall - mono) > H2D_CLOCK_STEP_TOLERANCE_MS,
+    `wall clock stepped in the window (wall ${wall} ms, monotonic ${mono} ms): inconclusive, rerun`,
+  )
   const closed = judge.out(judge.rows("a"), judge.id("t"))?.time_closed ?? null
   judge.that(closed !== null, "A: T's close time recorded")
   const bound = closed! + H2D_CHECK_MS + H2D_FINAL_SCAN_MARGIN_MS
@@ -1138,6 +1166,26 @@ const quietAfter = (judge: Judge, mark: string, noRead: boolean) => {
   const read = last(`${mark}.reads`)
   judge.that(read === undefined || (typeof read === "number" && read <= bound), "A: no validity read after that bound")
   if (noRead) judge.that(judge.fact(`${mark}.reads`) === 0, "A: no validity read in that window")
+}
+/**
+ * A's own links line at the window's end (`<mark>.own`). N's fatal listener path emits `dispatch-off` with no cut
+ * (`network/transport.ts:404-409`); K takes the links off and wakes its worker (`peer/scope.ts:241-248`), and the line
+ * is where that shows. Linked runs must still read on; a links-off run must still read off, for its own cause.
+ */
+const linksAtEnd = (judge: Judge, mark: string, off?: string) => {
+  const end = links(judge.status(`${mark}.own`))
+  if (off === undefined) {
+    judge.that(
+      end?.type === "on",
+      "A's links stayed on through the window (a links-off line here means A's links went off during the window)",
+    )
+    return
+  }
+  const start = links(judge.status(off))
+  judge.that(
+    end?.type === "links-off" && start?.type === "links-off" && end.cause === start.cause,
+    "A's links still off at the window's end, for the same cause",
+  )
 }
 /** H2d at A: T closed by A's own reading of the store, the scope ended and swept, and nothing else to B. */
 const closedByCheck = (judge: Judge) => {
@@ -1172,6 +1220,7 @@ const holderSide = (judge: Judge) => {
 export const h2dOff = verdict("K-FI-H2d off", (judge) => {
   judge.that(links(judge.status("off.own"))?.type === "links-off", "A's links line reads off")
   closedByCheck(judge)
+  linksAtEnd(judge, "after", "off.own")
   holderSide(judge)
 })
 
@@ -1179,6 +1228,7 @@ export const h2dOff = verdict("K-FI-H2d off", (judge) => {
 export const h2dLinked = verdict("K-FI-H2d linked", (judge) => {
   judge.that(links(judge.status("linked.own"))?.type === "on", "A's links line reads on")
   closedByCheck(judge)
+  linksAtEnd(judge, "after")
   holderSide(judge)
 })
 
@@ -1190,6 +1240,8 @@ export const h2dKept = verdict("K-FI-H2d control", (judge) => {
   const task = judge.out(atA, judge.id("t"))
   judge.that(task?.task_state === "returned" && task.return_id !== null, "A: T returned by B, not closed")
   quietAfter(judge, "idle", true)
+  // A stays linked throughout the control: B only restarted, then returned T.
+  linksAtEnd(judge, "idle")
 })
 
 /** K-FI-H2d, the held side (N4a): the check reads the held scope, finds the end and closes T. */
@@ -1197,6 +1249,7 @@ export const h2dHeld = verdict("K-FI-H2d held", (judge) => {
   const listed = scopes(judge.status("a.held"))
   judge.that(listed.length > 0 && listed.every((line) => line.state === "held"), "A's scope with B read held")
   closedByCheck(judge)
+  linksAtEnd(judge, "after")
 })
 
 /**
