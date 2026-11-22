@@ -14,7 +14,10 @@ import { Sqlite } from "./sqlite.js"
 /** How long one statement waits inside SQLite, holding the thread, for another connection's lock. */
 export const ATTEMPT_MS = 25
 
-/** How long one database operation waits for another connection's lock in total before it fails with the lock error. */
+/**
+ * How long one database operation waits for another connection's lock in total before it fails
+ * with the lock error. Nonnegative; `Duration.infinity` waits without limit.
+ */
 export const Budget = Context.Reference<Duration.Duration>("@opencode/core/database/LockWaitBudget", {
   defaultValue: () => Duration.seconds(30),
 })

@@ -426,6 +426,9 @@ describe("database lock waits", () => {
     // here). Padding the write by 0-127 operations moves that yield across the first 128
     // operations of the transaction, including the point between taking the connection's permit
     // and registering its release. After each Stop an independent read must still get the connection.
+    // Where that yield lands depends on Effect's internals: when Effect or the reserve path changes,
+    // check that making the reserve interruptible again still fails this test, or establish from
+    // source that the window is gone. The sweep stops at the first stranded read; later ones are fallout.
     const pad = <A, E, R>(steps: number, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
       steps === 0 ? effect : Effect.suspend(() => pad(steps - 1, effect))
     const result = await driver(":memory:", (db, native) =>
@@ -446,6 +449,7 @@ describe("database lock waits", () => {
           if (Option.isNone(answered)) {
             report.stranded.push(steps)
             yield* Fiber.interrupt(read)
+            break
           }
         }
         return { ...report, open: native.inTransaction }
