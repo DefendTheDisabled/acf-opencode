@@ -203,6 +203,24 @@ export function validateH2c(plan: Plan) {
       milestones(plan) !== "stop:b,start:b:free,clock:free.start,clock:free.end,stop:b,store-hold:guard,start:b:held," +
         "clock:held.start,clock:held.end,store-release:guard,stop:b,read:b:b")
     throw new Error("Expected H2c's two timed B boots, the guard across the held one, and four ordered exchange clocks")
+  // Each scored duration covers the whole exchange: the task, both settles, the message and its settle, all inside
+  // that phase's own pair of clocks, with nothing else between them.
+  for (const phase of ["free", "held"] as const)
+    if (h2cExchange(plan, phase) !== `call:b:b.${phase}.x:interlink:task:${phase}.task,settle:b:b.${phase}.y,settle:b:b.${phase}.x,` +
+        `call:b:b.${phase}.x:interlink:message:${phase}.message,settle:b:b.${phase}.y`)
+      throw new Error(`Expected H2c's ${phase} task, message and their settles inside the ${phase} clocks`)
+}
+
+/** Every step strictly between a phase's start and end clocks, projected with its home, session, tool, kind and alias. */
+export function h2cExchange(plan: Plan, phase: "free" | "held") {
+  const start = plan.steps.findIndex((step) => step.step === "clock" && step.as === `${phase}.start`)
+  const end = plan.steps.findIndex((step) => step.step === "clock" && step.as === `${phase}.end`)
+  if (start < 0 || end <= start) return ""
+  return plan.steps.slice(start + 1, end).map((step) => {
+    if (step.step === "call") return `call:${step.home}:${step.session}:${step.tool}:${String((step.args as { kind?: unknown }).kind)}:${step.as}`
+    if (step.step === "settle") return `settle:${step.home}:${step.session}`
+    return step.step
+  }).join(",")
 }
 
 /** Check 1: the reserved start killed at B, A stopped, the one profile end, then B's one plain boot (the control's under the guard). */

@@ -189,8 +189,10 @@ export function controlled(homes: Homes, plan: ControlPlan) {
       const cursor = events.length
       assertAction(cut, "hold").process.send({ type: "resume", sequence: cut.sequence })
       return wait(() => {
-        const index = events.findIndex((event, i) => i >= cursor && event.type === "resumed" && event.sequence === cut.sequence)
+        const index = events.findIndex((event, i) => i >= cursor && (event.type === "resumed" || event.type === "resume-refused") &&
+          event.sequence === cut.sequence)
         if (index < 0) return
+        if (events[index]!.type === "resume-refused") throw new Error("The child had no registered hold for this release")
         const event = events[index]!
         return { ...readClock(event), cursor: index, cutSequence: sequenceNumber(event.cutSequence) }
       }, "owned fixture child release fence")

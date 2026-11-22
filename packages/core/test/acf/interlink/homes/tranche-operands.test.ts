@@ -47,6 +47,16 @@ test("timing and fence validators accept K's plans and refuse near misses", () =
     const index = at(steps, (step) => step.step === "start" && step.as === "free")
     steps[index] = { ...steps[index], boot: { settings: { bootStageMs: 2_000 } } } as Step
   }))).toThrow()
+  // H2c's end clock moved before the held phase's final settle, or the free message moved outside its clocks: the
+  // milestones alone are unchanged, the exchange projection is not.
+  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
+    const [end] = steps.splice(at(steps, (step) => step.step === "clock" && step.as === "held.end"), 1)
+    steps.splice(at(steps, (step) => step.step === "store-release") - 1, 0, end!)
+  }))).toThrow("inside the held clocks")
+  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
+    const [message] = steps.splice(at(steps, (step) => step.step === "call" && step.as === "free.message"), 1)
+    steps.splice(at(steps, (step) => step.step === "clock" && step.as === "free.start"), 0, message!)
+  }))).toThrow("inside the free clocks")
 })
 
 test("check 1's N fixture is routed by `of` alone", () => {

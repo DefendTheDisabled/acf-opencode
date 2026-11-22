@@ -317,21 +317,29 @@ export async function nativeNotice(...args: Parameters<typeof nativeNoticeReceip
   return { seq, time }
 }
 
-/** Count native notices in both locations. A differently worded or unmarked delivery is still a notice. */
-export async function nativeNoticeCandidates(home: Home, session: string, task: string | undefined, match: (text: string) => boolean) {
-  const target = task ?? null
-  const rowsFound = await rows<{ id: string; data: string; source: "pending" | "history" }>(home,
-    `SELECT id, payload AS data, 'pending' AS source FROM session_inbox WHERE session_id = ? AND type = 'synthetic'
+/** One selector for native notices in both locations, used live and against a stopped file. */
+const noticeCandidatesSQL = `SELECT id, payload AS data, 'pending' AS source FROM session_inbox WHERE session_id = ? AND type = 'synthetic'
        AND json_extract(payload, '$.metadata.acf.interlink.kind') = 'notice'
        AND (? IS NULL OR json_extract(payload, '$.metadata.acf.interlink.task') = ?)
      UNION ALL
      SELECT id, data, 'history' AS source FROM session_message WHERE session_id = ? AND type = 'synthetic'
        AND json_extract(data, '$.metadata.acf.interlink.kind') = 'notice'
-       AND (? IS NULL OR json_extract(data, '$.metadata.acf.interlink.task') = ?)`, session, target, target, session, target, target)
-  return rowsFound.flatMap((row) => {
+       AND (? IS NULL OR json_extract(data, '$.metadata.acf.interlink.task') = ?)`
+type CandidateRow = { id: string; data: string; source: "pending" | "history" }
+const candidateArgs = (session: string, task: string | undefined) => {
+  const target = task ?? null
+  return [session, target, target, session, target, target] as const
+}
+function candidatesFrom(found: readonly CandidateRow[], match: (text: string) => boolean) {
+  return found.flatMap((row) => {
     const data = object(JSON.parse(row.data))
     return typeof data.text === "string" && match(data.text) ? [{ ...row, text: data.text }] : []
   })
+}
+
+/** Count native notices in both locations. A differently worded or unmarked delivery is still a notice. */
+export async function nativeNoticeCandidates(home: Home, session: string, task: string | undefined, match: (text: string) => boolean) {
+  return candidatesFrom(await rows<CandidateRow>(home, noticeCandidatesSQL, ...candidateArgs(session, task)), match)
 }
 
 /** A passive receipt additionally requires the exact persisted, native stored-notice marker. */
@@ -466,11 +474,52 @@ export async function settleTool(home: Home, session: string, model: Model, labe
   return { ...identity, ...terminal }
 }
 
-/** A live-read verdict input, by its native identity, for the stopped re-read before scoring. */
+/**
+ * A live-read verdict input, by its native identity, for the stopped re-read before scoring. `name` is the verdict's
+ * alias; `tool` is the native tool name the live selector required. A notice carries the qualifiers its live selector
+ * checked; a count carries its selector and the exact matched row IDs.
+ */
 export type Attested =
-  | { readonly kind: "tool"; readonly name: string; readonly session: string; readonly call: string; readonly message: string;
-      readonly state: "completed" | "error"; readonly output: string; readonly metadata?: unknown }
-  | { readonly kind: "notice"; readonly name: string; readonly session: string; readonly id: string; readonly text: string }
+  | { readonly kind: "tool"; readonly name: string; readonly tool: string; readonly session: string; readonly call: string;
+      readonly message: string; readonly state: "completed" | "error"; readonly output: string; readonly metadata?: unknown }
+  | { readonly kind: "notice"; readonly name: string; readonly session: string; readonly id: string; readonly text: string;
+      readonly facts: NoticeFacts }
+  | { readonly kind: "count"; readonly name: string; readonly session: string; readonly task: string | null;
+      readonly selector: string; readonly match: (text: string) => boolean; readonly ids: readonly string[] }
+
+/** The qualifiers a notice selector checks, shared by the live and stopped reads; its location may move inbox→history. */
+export type NoticeFacts = {
+  readonly type: string
+  readonly interlink: { readonly kind: unknown; readonly task: unknown }
+  readonly stored: unknown
+}
+export function noticeFacts(type: string, data: string): NoticeFacts {
+  const meta = object(object(JSON.parse(data)).metadata)
+  const interlink = object(object(meta.acf).interlink)
+  return { type, interlink: { kind: interlink.kind, task: interlink.task }, stored: meta.stored_notice ?? null }
+}
+const noticeRowSQL = `SELECT session_id AS session, type, data, 'history' AS source FROM session_message WHERE id = ?
+       UNION ALL SELECT session_id, type, payload, 'pending' FROM session_inbox WHERE id = ?`
+type NoticeRow = { session: string; type: string; data: string; source: "history" | "pending" }
+
+/** The live notice row's qualifiers, through the stopped reader's own selector; a labelled wait input only. */
+export async function liveNoticeFacts(home: Home, id: string) {
+  const found = await rows<NoticeRow>(home, noticeRowSQL, id, id)
+  requireFact(found.length === 1, "The live notice is not one native row")
+  return noticeFacts(found[0]!.type, found[0]!.data)
+}
+
+/** A count's exact matched row IDs, sorted, from the shared candidate selector. */
+export async function countedNotices(home: Home, session: string, task: string | undefined, match: (text: string) => boolean) {
+  return (await nativeNoticeCandidates(home, session, task, match)).map((row) => row.id).sort()
+}
+
+/** The digestible form of an entry: a count's predicate is named by its selector, not serialized. */
+export function attestedRecord(entry: Attested) {
+  if (entry.kind !== "count") return entry
+  const { match: _match, ...rest } = entry
+  return rest
+}
 
 /** Key-order-independent JSON, for comparing a stored value read twice. */
 export function canonicalJSON(value: unknown): string {
@@ -480,10 +529,18 @@ export function canonicalJSON(value: unknown): string {
   return JSON.stringify(value) ?? "undefined"
 }
 
+type StoppedValue =
+  | { readonly message: string; readonly tool: unknown; readonly state: "completed" | "error"; readonly output: string; readonly metadata?: unknown }
+  | { readonly message: string; readonly tool: unknown; readonly invalid: string }
+  | { readonly session: string; readonly text: unknown; readonly facts: NoticeFacts; readonly source: string }
+  | { readonly ids: readonly string[] }
+
 /**
  * Re-read live verdict inputs from a stopped fixture's database (the path its `offlineDatabase` returned): each tool part
- * by (session, call), each notice by its row ID, through the same split/inline precedence. Returns the stopped values
- * and every difference; the caller reports a difference as a finding and never reconciles it. Read-only; finalized.
+ * by (session, call) through the same split/inline precedence, with its native name; each notice by its row ID with the
+ * qualifiers its live selector checked; each count through the same candidate selector. Returns the stopped values and
+ * every difference, one per input, including a stopped part that is not terminal; the caller reports a difference as a
+ * finding and never reconciles it. Read-only; finalized.
  */
 export function stoppedAttestation(file: string, entries: readonly Attested[]) {
   const database = new Database(file, { readonly: true, create: false, strict: true })
@@ -495,30 +552,45 @@ export function stoppedAttestation(file: string, entries: readonly Attested[]) {
        WHERE m.session_id = ? AND m.type = 'assistant' AND json_extract(p.value, '$.type') = 'tool'
          AND json_extract(p.value, '$.id') = ?
          AND NOT EXISTS (SELECT 1 FROM session_part s WHERE s.message_id = m.id)`)
-    const row = database.query<{ session: string; data: string }, [string, string]>(
-      `SELECT session_id AS session, data FROM session_message WHERE id = ?
-       UNION ALL SELECT session_id, payload FROM session_inbox WHERE id = ?`)
+    const row = database.query<NoticeRow, [string, string]>(noticeRowSQL)
+    const candidates = database.query<CandidateRow, [string, string | null, string | null, string, string | null, string | null]>(noticeCandidatesSQL)
     try {
-      return entries.map((entry) => {
+      return entries.map((entry): { entry: Attested; stopped: StoppedValue | undefined; difference: string | undefined } => {
         if (entry.kind === "tool") {
           const found = part.all(entry.session, entry.call, entry.session, entry.call)
           if (found.length !== 1) return { entry, stopped: undefined, difference: `${found.length} stopped parts for ${entry.call}` }
-          const terminal = toolOutput(object(object(JSON.parse(found[0]!.data)).state))
-          const stopped = { message: found[0]!.message_id, ...terminal }
-          const same = stopped.message === entry.message && stopped.state === entry.state && stopped.output === entry.output &&
+          const data = object(JSON.parse(found[0]!.data))
+          const state = object(data.state)
+          let terminal: ReturnType<typeof toolOutput>
+          try {
+            terminal = toolOutput(state)
+          } catch (error) {
+            const invalid = `stopped part is not a terminal tool state (${String(state.status)}): ${error instanceof Error ? error.message : String(error)}`
+            return { entry, stopped: { message: found[0]!.message_id, tool: data.name, invalid }, difference: invalid }
+          }
+          const stopped = { message: found[0]!.message_id, tool: data.name, ...terminal }
+          const same = stopped.tool === entry.tool && stopped.message === entry.message && stopped.state === entry.state &&
+            stopped.output === entry.output &&
             canonicalJSON(stopped.state === "completed" ? stopped.metadata : undefined) === canonicalJSON(entry.metadata)
           return { entry, stopped, difference: same ? undefined : "live and stopped tool part differ" }
+        }
+        if (entry.kind === "count") {
+          const ids = candidatesFrom(candidates.all(...candidateArgs(entry.session, entry.task ?? undefined)), entry.match)
+            .map((value) => value.id).sort()
+          const same = canonicalJSON(ids) === canonicalJSON([...entry.ids].sort())
+          return { entry, stopped: { ids }, difference: same ? undefined : "live and stopped counted notices differ" }
         }
         const found = row.all(entry.id, entry.id)
         if (found.length !== 1) return { entry, stopped: undefined, difference: `${found.length} stopped rows for ${entry.id}` }
         const text = object(JSON.parse(found[0]!.data)).text
-        const stopped = { session: found[0]!.session, text }
-        const same = stopped.session === entry.session && text === entry.text
+        const stopped = { session: found[0]!.session, text, facts: noticeFacts(found[0]!.type, found[0]!.data), source: found[0]!.source }
+        const same = stopped.session === entry.session && text === entry.text && canonicalJSON(stopped.facts) === canonicalJSON(entry.facts)
         return { entry, stopped, difference: same ? undefined : "live and stopped notice differ" }
       })
     } finally {
       part.finalize()
       row.finalize()
+      candidates.finalize()
     }
   } finally {
     database.close(true)

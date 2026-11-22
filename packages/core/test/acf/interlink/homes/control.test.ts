@@ -159,8 +159,12 @@ test("a running carrier can re-arm a consumed once rule but not an unconsumed on
     const hold = await reached.promise
     expect(hold.action).toBe("hold")
     plan.arm({ name, action: "fail", repeat: "once" })
-    expect(plan.resume(hold.sequence + 1)).toBe(false)
-    expect(plan.resume(hold.sequence)).toBe(true)
+    // The release fence runs only for the registered hold, immediately before its resolver; never for a wrong or used one.
+    const fenced: number[] = []
+    expect(plan.resume(hold.sequence + 1, () => fenced.push(hold.sequence + 1))).toBe(false)
+    expect(plan.resume(hold.sequence, () => fenced.push(hold.sequence))).toBe(true)
+    expect(plan.resume(hold.sequence, () => fenced.push(-1))).toBe(false)
+    expect(fenced).toEqual([hold.sequence])
     expect(Exit.isSuccess(await Effect.runPromise(Fiber.await(held)))).toBe(true)
     const second = await Effect.runPromiseExit(plan.cut(name))
     expect(Exit.isFailure(second) && Cause.hasDies(second.cause)).toBe(true)

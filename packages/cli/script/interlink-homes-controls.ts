@@ -200,10 +200,12 @@ export function fixtureCuts(plan: readonly CutInstruction[], send: (event: CutEv
           })
         })
       }),
-    resume(sequence: number) {
+    /** `before` runs only once the registered hold is found, immediately before its resolver: the release fence. */
+    resume(sequence: number, before?: () => void) {
       const release = held.get(sequence)
       if (!release) return false
       held.delete(sequence)
+      before?.()
       release()
       return true
     },

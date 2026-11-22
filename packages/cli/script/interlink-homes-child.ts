@@ -214,9 +214,12 @@ export async function driveFixtureChild() {
       return
     }
     if (reply.type === "resume") {
-      // The release fence: every cut this child emitted before the held work continues has a sequence at most this one.
-      process.send?.({ type: "resumed", sequence: reply.sequence, cutSequence: cuts.sequence, ...fixtureClock() })
-      resume(reply.sequence)
+      // The release fence, sent only for a registered hold and immediately before its resolver: every cut this child
+      // emitted before the held work continues has a sequence at most this one. A missing or used hold is refused.
+      const sequence = reply.sequence
+      const released = resume(sequence, () =>
+        process.send?.({ type: "resumed", sequence, cutSequence: cuts.sequence, ...fixtureClock() }))
+      if (!released) process.send?.({ type: "resume-refused", sequence })
     }
     if (reply.type === "close-listener" && listener && !listener.close(reply.sequence))
       process.send?.({ type: "listener-close-refused", sequence: reply.sequence })

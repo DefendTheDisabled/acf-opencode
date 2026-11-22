@@ -11,7 +11,8 @@ import { H2C_STAGE_MS, H2D_CLOCK_STEP_TOLERANCE_MS, type Boot, type Cut, type Pl
 import { seeds } from "../peer/h/seeds"
 import { links, meets, verdicts, type Observation } from "../peer/h/verdicts"
 import {
-  armTool, type Attested, canonicalJSON, firstTurn, fixtureProjectID, idle, nativeNotice, nativeNoticeCandidates, nativeNoticeReceipt,
+  armTool, type Attested, attestedRecord, canonicalJSON, countedNotices, firstTurn, fixtureProjectID, idle, liveNoticeFacts, nativeNotice,
+  nativeNoticeCandidates, nativeNoticeReceipt,
   nativePeerRecipient, nativeReplyBetween, nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool,
   startedInProject, stopFixtureTurn, stoppedAttestation, stoppedRestartReceipt, waitForFirstNoSend,
 } from "./assert"
@@ -461,7 +462,7 @@ export class TrancheDriver {
       return meets({ links: "on" }, result.output) ? result : undefined
     }, 60_000, `actual linked setup at ${side}`)
     this.status[name] = result.output
-    this.#attestTool(side, name, result)
+    this.#attestTool(side, name, result, "session_status")
   }
 
   async proveFreshEnrolled(side: Side) {
@@ -476,13 +477,13 @@ export class TrancheDriver {
     requireFact(!this.calls.has(name), "Duplicate recorded planned call")
     this.calls.set(name, { side, result })
     this.status[name] = result.output
-    this.#attestTool(side, name, result)
+    this.#attestTool(side, name, result, tool)
     if (tool === "interlink" && result.state === "completed" && typeof result.metadata === "object" && result.metadata !== null)
       this.metadata[name] = object(result.metadata)
   }
 
-  #attestTool(side: Side, name: string, result: ToolResult) {
-    this.#attested.push({ kind: "tool", side, name, session: result.session, call: result.call, message: result.message,
+  #attestTool(side: Side, name: string, result: ToolResult, tool: Tool) {
+    this.#attested.push({ kind: "tool", side, name, tool, session: result.session, call: result.call, message: result.message,
       state: result.state, output: result.output, ...(result.state === "completed" ? { metadata: result.metadata } : {}) })
   }
 
@@ -528,8 +529,18 @@ export class TrancheDriver {
     }
   }
 
-  #attestNotice(side: Side, name: string, session: string, notice: { readonly id: string; readonly text: string }) {
-    this.#attested.push({ kind: "notice", side, name, session, id: notice.id, text: notice.text })
+  /** The live notice's qualifiers come from the stopped reader's own row selector, so both reads check the same things. */
+  async #attestNotice(side: Side, name: string, session: string, notice: { readonly id: string; readonly text: string }) {
+    const facts = await liveNoticeFacts(this.home(side), notice.id)
+    this.#attested.push({ kind: "notice", side, name, session, id: notice.id, text: notice.text, facts })
+  }
+
+  /** A live count of native notices: its selector and exact matched IDs, re-counted from the stopped home before scoring. */
+  async #countNotices(side: Side, name: string, session: string, task: string | undefined, selector: string,
+    match: (text: string) => boolean) {
+    const ids = await countedNotices(this.home(side), session, task, match)
+    this.#attested.push({ kind: "count", side, name, session, task: task ?? null, selector, match, ids })
+    this.facts[name] = ids.length
   }
 
   /**
@@ -549,7 +560,8 @@ export class TrancheDriver {
       scope: "Each live-read verdict input re-read from its stopped home before scoring; the verdict scores the stopped values",
       count: results.length, differences: differences.length,
       entries: results.map(({ side, entry, stopped, difference }) => ({ side, kind: entry.kind, name: entry.name, difference,
-        live: digest(canonicalJSON(entry)), stopped: stopped === undefined ? null : digest(canonicalJSON(stopped)), ...(difference ? { entry, stopped } : {}) })),
+        live: digest(canonicalJSON(attestedRecord(entry))), stopped: stopped === undefined ? null : digest(canonicalJSON(stopped)),
+        ...(difference ? { entry: attestedRecord(entry), stopped } : {}) })),
     })
     requireFact(!differences.length, `FINDING: ${differences.length} live verdict input(s) differ from the stopped database; see stopped-attestation.json`)
     for (const { entry, stopped } of results) {
@@ -557,6 +569,7 @@ export class TrancheDriver {
         this.status[entry.name] = stopped.output
         if (entry.name in this.metadata && stopped.state === "completed") this.metadata[entry.name] = object(stopped.metadata)
       } else if (entry.kind === "notice" && stopped && "text" in stopped && typeof stopped.text === "string") this.status[entry.name] = stopped.text
+      else if (entry.kind === "count" && stopped && "ids" in stopped) this.facts[entry.name] = stopped.ids.length
     }
     return results.length
   }
@@ -1203,7 +1216,7 @@ export class TrancheDriver {
         }, step.within, "K's status predicate")
         if (step.as) {
           this.status[step.as] = result.output
-          this.#attestTool(side, step.as, result)
+          this.#attestTool(side, step.as, result, "session_status")
         }
         return
       }
@@ -1238,13 +1251,13 @@ export class TrancheDriver {
           await idle(home, id)
           const notice = await nativeNoticeReceipt(home, id, item, (text) => matchesReconcileReturn(text, proof.spans), proof.reply)
           this.status[step.as] = notice.text
-          this.#attestNotice(side, step.as, id, notice)
+          await this.#attestNotice(side, step.as, id, notice)
           await writeNew(path.join(this.homes.run.privateDir, "r1m1-a-reconcile.json"), { seq: notice.seq, at: notice.time })
         } else if (this.#cancel?.expected.task === item && this.#cancel.caller === id) {
           requireFact(step.contains === "Cancel of", "The cancel's plan expects a different native notice")
           const notice = await this.cancelNotice(step.within)
           this.status[step.as] = notice.text
-          this.#attestNotice(side, step.as, id, notice)
+          await this.#attestNotice(side, step.as, id, notice)
         } else {
            requireFact(step.item === "note" && step.contains === "was delivered to", "No exact native notice selector for this plan")
            const [notice] = await until(async () => {
@@ -1257,7 +1270,7 @@ export class TrancheDriver {
              return matches
           }, step.within, "native marked passive notice")
           this.status[step.as] = notice.text
-          this.#attestNotice(side, step.as, id, notice)
+          await this.#attestNotice(side, step.as, id, notice)
         }
         return
       }
@@ -1435,14 +1448,13 @@ export class TrancheDriver {
           requireFact(side === "a" && (restart ? proof && step.item === "t" && step.as === "told.count" :
             step.item === undefined && step.as === "rounds"), "Unexpected R1M1 notice count")
           const task = step.item === undefined ? undefined : outcomeItem(this.metadata, step.item)
-          this.facts[step.as] = (await nativeNoticeCandidates(home, id, task, isReconcileNotice)).length
-          return
+          return this.#countNotices(side, step.as, id, task, "reconcile notice", isReconcileNotice)
         }
         requireFact(step.item === "note" && step.contains === "was delivered to", "No exact native stored-notice selector for this plan")
         const item = outcomeItem(this.metadata, step.item)
-        this.facts[step.as] = (await nativeNoticeCandidates(home, prepared(step.session), item,
-          (text) => text.includes(step.contains))).length
-        return
+        const contains = step.contains
+        return this.#countNotices(side, step.as, prepared(step.session), item, `text contains ${JSON.stringify(contains)}`,
+          (text) => text.includes(contains))
       }
       case "release": {
         const cut = this.#held.get(side)
