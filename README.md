@@ -112,11 +112,12 @@ way, across ACF's component projects. Stock OpenCode's delegation reaches only a
 Interlink, ACF's leads used an external messaging script that could not see a session stop, its work undone or OpenCode
 restart.
 
-_User Tasks: off unless you turn it on (`interlink.user_tasks`); it also needs Interlink on. It is new and has not yet
-been through ACF's daily use._ An agent can send you a User Task when it needs a decision that is yours or input it
-cannot continue without: it explains in its own message, then sends a short subject pointing at that message. The full
-TUI's *User Tasks* palette entry lists open tasks across the service. Choosing one opens its session at that message;
-while User Tasks are on in that session's project, your next reply there in the full TUI closes that task.
+_User Tasks: off unless `interlink.user_tasks` is `true`, and they need Interlink on._
+ACF's example configuration turns them on.
+An agent can send you a User Task when it needs a decision that is yours or input it cannot continue without: it
+explains in its own message, then sends a short subject pointing at that message. The full TUI's *User Tasks* palette
+entry lists open tasks across the service. Choosing one opens its session at that message; while User Tasks are on in
+that session's project, your next reply there in the full TUI closes that task.
 
 _In development: Interlink networking._ Its design is approved, and its first phase is being built: it links separate
 OpenCode homes, each running its own service, on one computer, over loopback with mutual TLS. It is not part of this
