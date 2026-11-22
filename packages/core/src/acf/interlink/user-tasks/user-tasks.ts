@@ -1,7 +1,7 @@
 export * as InterlinkUserTasks from "./user-tasks.js"
 
 import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm"
-import { Effect } from "effect"
+import { Effect, Exit } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { SessionMessage } from "../../../session/message.js"
@@ -128,12 +128,19 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
     const now = base.now
     const hooks = base.settings.userTaskHooks
 
+    /** The changed event, home-wide: the client handles it for every session at once. */
+    const publish = (sessionID: SessionID) =>
+      base.bus.publish(AcfUserTasks.Changed, { sessionID }, { global: true }).pipe(Effect.ignore)
+
     /**
-     * One write and its changed event. Only the commit-to-publish span is protected (review R5): the transaction helper
-     * masks BEGIN through COMMIT and leaves its lock waits cancellable, so this adds no uninterruptible region of its own.
-     * The body marks the session it changed as its last step; the event is published from the write's exit finalizer,
-     * which runs uninterruptibly, so an interrupt arriving during the commit cannot drop it. A failed commit after the
-     * mark publishes a needless event, which costs each client one re-read.
+     * One write and its changed event; this adds no uninterruptible region of its own (review R5). The transaction helper
+     * masks reserving the connection, BEGIN, COMMIT and ROLLBACK, and runs the body, and its pauses between attempts on
+     * another connection's lock, at the caller's interruptibility (`database/drizzle/effect-sqlite/session.ts:148-212`).
+     * An interrupt in the body or in such a pause writes nothing. One that arrives while this process's only connection
+     * is held by another transaction takes effect once that releases it, still before anything is written; one that
+     * arrives during COMMIT is deferred past it (review S1). The body marks the session it changed as its last step, and
+     * the write's exit finalizer, which runs uninterruptibly, publishes the event, so an interrupt deferred past the
+     * commit cannot drop it. A commit that fails after the mark publishes a needless event: each client re-reads once.
      */
     const write = <A>(body: (mark: (sessionID: SessionID) => void) => Effect.Effect<A>) =>
       Effect.suspend(() => {
@@ -146,15 +153,36 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
           )
           .pipe(
             Effect.ensuring(
-              Effect.suspend(() =>
-                changed.sessionID === undefined
-                  ? Effect.void
-                  : base.bus
-                      .publish(AcfUserTasks.Changed, { sessionID: changed.sessionID }, { global: true })
-                      .pipe(Effect.ignore),
-              ),
+              Effect.suspend(() => (changed.sessionID === undefined ? Effect.void : publish(changed.sessionID))),
             ),
           )
+      })
+
+    /** Whether the task's row committed. A failed read counts as not committed. */
+    const stored = (id: ID) =>
+      db
+        .select({ id: Table.id })
+        .from(Table)
+        .where(eq(Table.id, id))
+        .get()
+        .pipe(
+          Effect.exit,
+          Effect.map((read) => Exit.isSuccess(read) && read.value !== undefined),
+        )
+
+    /**
+     * The send's handoff after an insert (review A1). Once the transaction has committed, the table is ready and then
+     * the event is published, so a reader the event wakes finds the task listed. It runs as the send's exit finalizer,
+     * uninterruptibly, so a Stop of the sender arriving now cannot skip it. An interrupt deferred past COMMIT makes the
+     * exit a failure though the task committed, so a failed exit is settled by reading the task's row; a successful one
+     * needs no read.
+     */
+    const committed = (exit: Exit.Exit<unknown, unknown>, id: ID, ref: Ref) =>
+      Effect.gen(function* () {
+        if (!Exit.isSuccess(exit) && !(yield* stored(id))) return
+        if (hooks?.committed) yield* hooks.committed({ callID: ref.callID })
+        state.userReady = true
+        yield* publish(ref.sessionID)
       })
 
     const byCall = (ref: Ref) =>
@@ -176,41 +204,52 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
     /**
      * One transaction: the table, the per-turn count and the insert (C2, C7). The check and the insert share it on the
      * single writer, so the cap is strict among User Task inserts. The count is taken whatever `ready` says, after this
-     * transaction's own `ensure` (review S7). `ready` is published only once the transaction has committed, so a
-     * rolled-back first insert, whose DDL rolled back too, leaves it false.
+     * transaction's own `ensure` (review S7). It commits only when it inserted (review A1): a send that inserts nothing
+     * ends the transaction with its outcome as a failure, so it rolls back, and a refused first send leaves no table.
+     * The table therefore exists only once a User Task has been sent. Before refusing, the call's own row answers with
+     * its receipt, so a repeat of a committed call is never refused at the cap (review S2).
      */
     const send: Interface["send"] = (input) =>
       Effect.gen(function* () {
         const at = yield* now
         const id = SessionMessage.ID.create()
-        const outcome = yield* write((mark) =>
-          Effect.gen(function* () {
-            yield* UserTaskSql.ensure(db)
-            const turn = yield* gatePart.turnOf(input.ref.sessionID, { userTable: true })
-            if (hooks?.counted) yield* hooks.counted({ callID: input.ref.callID, count: turn.count })
-            if (turn.count >= input.perTurn) return { type: "per-turn", limit: input.perTurn } as Sent
-            const written = yield* db
-              .all<{ id: ID }>(
-                sql`INSERT INTO _acf_user_task (id, schema_version, sender_session, sender_message, sender_call, sender_identity, subject, state, time_created)
-                    SELECT ${id}, ${UserTaskSql.SCHEMA_VERSION}, ${input.ref.sessionID}, ${input.ref.messageID}, ${input.ref.callID}, ${JSON.stringify(input.identity)}, ${input.subject}, 'open', ${at}
-                    WHERE EXISTS (SELECT 1 FROM session_message m WHERE m.id = ${input.ref.messageID} AND m.session_id = ${input.ref.sessionID})
-                    ON CONFLICT DO NOTHING RETURNING id`,
-              )
-              .pipe(Effect.orDie)
-            if (written.length > 0) {
-              mark(input.ref.sessionID)
-              return { type: "sent", id, repeated: false } as Sent
-            }
-            // The same call, executed twice concurrently, or the pointed message gone.
-            const prior = yield* byCallIn(input.ref)
-            return (prior === undefined ? { type: "gone" } : { type: "sent", id: prior.id, repeated: true }) as Sent
-          }),
-        )
-        if (outcome.type === "sent" && !outcome.repeated) {
-          if (hooks?.committed) yield* hooks.committed({ callID: input.ref.callID })
-          state.userReady = true
-        }
-        return outcome
+        const inserted = { done: false }
+        const kept = (refusal: Sent) =>
+          byCallIn(input.ref).pipe(
+            Effect.flatMap((prior) =>
+              Effect.fail({
+                kept: prior === undefined ? refusal : ({ type: "sent", id: prior.id, repeated: true } as Sent),
+              }),
+            ),
+          )
+        return yield* db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                yield* UserTaskSql.ensure(db)
+                const turn = yield* gatePart.turnOf(input.ref.sessionID, { userTable: true })
+                if (hooks?.counted) yield* hooks.counted({ callID: input.ref.callID, count: turn.count })
+                if (turn.count >= input.perTurn) return yield* kept({ type: "per-turn", limit: input.perTurn })
+                const written = yield* db
+                  .all<{ id: ID }>(
+                    sql`INSERT INTO _acf_user_task (id, schema_version, sender_session, sender_message, sender_call, sender_identity, subject, state, time_created)
+                        SELECT ${id}, ${UserTaskSql.SCHEMA_VERSION}, ${input.ref.sessionID}, ${input.ref.messageID}, ${input.ref.callID}, ${JSON.stringify(input.identity)}, ${input.subject}, 'open', ${at}
+                        WHERE EXISTS (SELECT 1 FROM session_message m WHERE m.id = ${input.ref.messageID} AND m.session_id = ${input.ref.sessionID})
+                        ON CONFLICT DO NOTHING RETURNING id`,
+                  )
+                  .pipe(Effect.orDie)
+                // Nothing inserted: the same call, executed twice concurrently, or the pointed message gone.
+                if (written.length === 0) return yield* kept({ type: "gone" })
+                inserted.done = true
+                return { type: "sent", id, repeated: false } as Sent
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(
+            Effect.onExit((exit) => (inserted.done ? committed(exit, id, input.ref) : Effect.void)),
+            Effect.catchTag("SqlError", Effect.die),
+            Effect.catch((failed) => Effect.succeed(failed.kept)),
+          )
       })
 
     /** The replay read inside the send's own transaction, where the table certainly exists. */
@@ -327,7 +366,8 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
     /**
      * One transaction: every row of the task's session gets the target's follow time or none, by one statement whose
      * eligibility check is inside it, then a by-ID read gives the result. Only rows whose value differs are written, so
-     * the changed event follows a real change. An unknown ID matches no session and changes nothing.
+     * the changed event follows a real change, and the mark is the body's last step (review S1). An unknown ID matches
+     * no session and changes nothing.
      */
     const follow: Interface["follow"] = (id) =>
       Effect.gen(function* () {
@@ -344,12 +384,17 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
                     RETURNING sender_session AS session`,
               )
               .pipe(Effect.orDie)
-            if (changed.length > 0) mark(changed[0]!.session)
             const found = yield* get(id)
-            if (found === undefined || found.source === "gone") return { followed: false, reason: "gone" } as const
-            if (found.row.state !== "open") return { followed: false, reason: "not-open" } as const
-            if (found.source === "archived") return { followed: false, reason: "archived" } as const
-            return { followed: true }
+            const result: AcfUserTasks.Follow =
+              found === undefined || found.source === "gone"
+                ? { followed: false, reason: "gone" }
+                : found.row.state !== "open"
+                  ? { followed: false, reason: "not-open" }
+                  : found.source === "archived"
+                    ? { followed: false, reason: "archived" }
+                    : { followed: true }
+            if (changed.length > 0) mark(changed[0]!.session)
+            return result
           }),
         )
       })

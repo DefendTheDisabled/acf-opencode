@@ -185,8 +185,8 @@ describe("CP-ocp-121 U3: the send's write and cancellation (test 16, review R5)"
   // An interrupt inside the transaction's body: the helper masks BEGIN, COMMIT and ROLLBACK but runs the body with the
   // caller's interruptibility (`database/drizzle/effect-sqlite/session.ts:148-157`), so the body ends and the
   // transaction rolls back: no task and no event, and the next send works. (An interrupt arriving during COMMIT is
-  // deferred past it and the write's exit finalizer publishes; no seam holds a send at COMMIT, so that branch rests on
-  // the helper's source.)
+  // deferred past it; the send's exit finalizer then reads the row, finds it committed, sets readiness and publishes.
+  // No seam holds a send at COMMIT, so that branch rests on the helper's source: audit A1's CONFIRM mutant survives.)
   hooked.live("an interrupt inside the send's transaction rolls it back: no task, no event; the next send works", () =>
     withDir((dir) =>
       Effect.gen(function* () {

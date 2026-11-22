@@ -34,7 +34,8 @@ export const make = (settings: Settings) =>
     const sessions = yield* Session.Service
     const locations = yield* LocationServiceMap.Service
     const scope = yield* Scope.Scope
-    // `userReady`: CP-ocp-121 C2's flag for the User Task table, set here or after the first User Task commits.
+    // `userReady`: CP-ocp-121 C2's flag for the User Task table, set here or when the first User Task commits. The table
+    // exists only once one has been sent: a send that inserts nothing rolls its `ensure` back with it.
     const state = { ordering: unordered, ready: false, userReady: false }
     // Until the table exists no reader or projector issues SQL against it (§2.3, §2.10).
     if (settings.enabled) state.ready = yield* InterlinkSql.exists(db)
