@@ -1,0 +1,858 @@
+// ACF: CP-ocp-113 slice 8 (CP-ocp-115's H cases), tranche 2: K's verdicts at D level, each with a positive and a
+// confusable negative over K's real outputs. Texts are K's producers'. Rows come from K's real end handler and sweep
+// where one call makes the state, and otherwise, standing for the other home's or a later step's outcome, through K's
+// own table declarations (native's own rows through native's declaration); all are read back through `h/read.ts`
+// from a snapshot of the database. Synthetic IDs only.
+import { expect } from "bun:test"
+import path from "node:path"
+import { eq, sql } from "drizzle-orm"
+import { Effect } from "effect"
+import { peerDefaults } from "@opencode/core/acf/interlink/contract"
+import type { EndEvidence, Validity } from "@opencode/core/acf/interlink/network/contract"
+import { InterlinkText } from "@opencode/core/acf/interlink/text"
+import { tmpdir } from "../../../fixture/tmpdir"
+import {
+  CONTEXT,
+  HOST,
+  InterlinkPeerTables,
+  PEER,
+  parts,
+  peerRow,
+  receipt,
+  routes,
+  scope,
+  session,
+  valid,
+  validityDouble,
+} from "./harness"
+import { plans, type Step } from "./h/plans"
+import { offline, type KRows } from "./h/read"
+import { closeReservedStart } from "./h/seeds"
+import { meets, verdicts, type CaseName, type Observation } from "./h/verdicts"
+
+type Made = Effect.Success<ReturnType<typeof parts>>
+const words = InterlinkText.peer.status
+const Out = InterlinkPeerTables.OutboxTable
+const Rows = InterlinkPeerTables.PeerInterlinkTable
+const NOW = Date.now()
+const A = "service-fixture-a"
+const id = (name: string) => `msg_000000000000FixtureH${name.padEnd(6, "0")}`
+const [T, U, S, M, Q, C, N] = ["T2", "U2", "S2", "M2", "Q2", "C2", "N2"].map(id) as [
+  string,
+  string,
+  string,
+  string,
+  string,
+  string,
+  string,
+]
+const LOCAL = "ses_000000000000FixtureHLocal1" as Parameters<typeof peerRow>[1]["recipient"]
+const LOCAL2 = "ses_000000000000FixtureHLocal2" as Parameters<typeof peerRow>[1]["recipient"]
+
+const observe = (part: Partial<Observation>): Observation => ({
+  status: {},
+  rows: {},
+  metadata: {},
+  facts: {},
+  seeded: [],
+  ...part,
+})
+const expectPass = (name: CaseName, observation: Observation) => {
+  const verdict = verdicts[name](observation)
+  expect(verdict.reason).toBeUndefined()
+  expect(verdict.pass).toBe(true)
+  return verdict
+}
+const expectFail = (name: CaseName, observation: Observation, at: string) => {
+  const verdict = verdicts[name](observation)
+  expect(verdict.pass).toBe(false)
+  expect(verdict.reason).toContain(at)
+}
+const swap = (o: Observation, part: Partial<Observation>) => observe({ ...o, ...part })
+const withFacts = (o: Observation, facts: Observation["facts"]) => swap(o, { facts: { ...o.facts, ...facts } })
+const withRows = (o: Observation, rows: Record<string, KRows>) => swap(o, { rows: { ...o.rows, ...rows } })
+const withStatus = (o: Observation, status: Record<string, string>) => swap(o, { status: { ...o.status, ...status } })
+
+let taken = 0
+const snapshot = (made: Made) =>
+  Effect.gen(function* () {
+    const dir = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (made) => Effect.promise(() => made[Symbol.asyncDispose]()),
+    )
+    const file = path.join(dir.path, `k2-${++taken}.db`)
+    yield* made.base.db.run(sql`VACUUM INTO ${file}`).pipe(Effect.orDie)
+    return { rows: offline(file), file }
+  })
+const rowsNow = (made: Made) => snapshot(made).pipe(Effect.map((taken) => taken.rows))
+const reset = (made: Made) =>
+  Effect.gen(function* () {
+    for (const table of [InterlinkPeerTables.ScopeTable, InterlinkPeerTables.ReceiptTable, Out, Rows])
+      yield* made.base.db.delete(table).run().pipe(Effect.orDie)
+  })
+const outItem = (
+  made: Made,
+  value: { readonly id: string; readonly kind: string } & Readonly<Record<string, unknown>>,
+) =>
+  made.base.db
+    .insert(Out)
+    .values({
+      schema_version: 1,
+      context: CONTEXT,
+      epoch: 1,
+      peer_service: PEER,
+      local_session: LOCAL,
+      delivery: "accepted",
+      attempts: 1,
+      expires_at: NOW + 3_600_000,
+      time_created: NOW,
+      ...value,
+    } as typeof Out.$inferInsert)
+    .run()
+    .pipe(Effect.orDie)
+/** A native row of this home's own (no peer party), through native's declaration of the table. */
+const local = (
+  made: Made,
+  value: { readonly id: string; readonly kind: "task" | "message" | "notice" } & Readonly<Record<string, unknown>>,
+) =>
+  made.base.db
+    .insert(Rows)
+    .values({
+      schema_version: 1,
+      sender_session: LOCAL,
+      recipient_session: LOCAL2,
+      created: false,
+      payload: {
+        type: "synthetic",
+        text: "local (fixture)",
+        description: "Interlink: fixture",
+        metadata: {},
+        delivery: "steer",
+        wake: true,
+      },
+      admitted: "read",
+      followups: 0,
+      time_created: NOW,
+      ...value,
+    } as typeof Rows.$inferInsert)
+    .run()
+    .pipe(Effect.orDie)
+const setRow = (made: Made, row: string, value: Partial<typeof Rows.$inferInsert>) =>
+  made.base.db
+    .update(Rows)
+    .set(value)
+    .where(eq(Rows.id, row as never))
+    .run()
+    .pipe(Effect.orDie)
+const setOut = (made: Made, row: string, value: Partial<typeof Out.$inferInsert>) =>
+  made.base.db
+    .update(Out)
+    .set(value)
+    .where(eq(Out.id, row as never))
+    .run()
+    .pipe(Effect.orDie)
+const setReceipt = (made: Made, row: string, value: Partial<typeof InterlinkPeerTables.ReceiptTable.$inferInsert>) =>
+  made.base.db
+    .update(InterlinkPeerTables.ReceiptTable)
+    .set(value)
+    .where(eq(InterlinkPeerTables.ReceiptTable.id, row as never))
+    .run()
+    .pipe(Effect.orDie)
+const setScope = (made: Made, value: Partial<typeof InterlinkPeerTables.ScopeTable.$inferInsert>) =>
+  made.base.db.update(InterlinkPeerTables.ScopeTable).set(value).run().pipe(Effect.orDie)
+
+const evidence = {
+  contextID: CONTEXT,
+  affectedAdmissionIDs: ["admission-peer-fixture"],
+  endRecordIDs: ["record-fixture-end"],
+  decidedBy: { hostID: HOST, keyRole: "enroll", operation: "revoke" },
+  peerDecided: false,
+  observedAt: new Date(0).toISOString(),
+} as unknown as EndEvidence
+const ENDED: Validity = { type: "ended", stable: true, evidence }
+/** K's real end handler on this home: N's 1a end (`other`), its fence and sweep. */
+const endNow = (made: Made) =>
+  Effect.gen(function* () {
+    expect(yield* made.lifetime.apply(PEER, CONTEXT, ENDED)).toBe("ended")
+  })
+const home = parts("linked", { validity: validityDouble(() => valid).read })
+const ZERO = { scopes: 1, unswept: 0, receipts: 0, pending: 0, open: 0, due: 0, copies: 0 }
+
+routes.live("tranche 2's plans: every killed, reached or released cut was armed, counts name marks, guards pair", () =>
+  Effect.sync(() => {
+    for (const plan of Object.values(plans)) {
+      const armed = new Map<string, string[]>()
+      const marks = new Set<string>()
+      const guards: string[] = []
+      const arm = (cut: string, action: string) => armed.set(cut, [...(armed.get(cut) ?? []), action])
+      for (const step of plan.steps as readonly Step[]) {
+        if (step.step === "start") for (const cut of step.boot?.cuts ?? []) arm(cut.cut, cut.action)
+        if (step.step === "arm") arm(step.cut.cut, step.cut.action)
+        if (step.step === "killed") expect(armed.get(step.cut)).toContain("kill")
+        if (step.step === "reached" || step.step === "release") expect(armed.has(step.cut)).toBe(true)
+        if (step.step === "mark") marks.add(step.as)
+        if (step.step === "count" && step.since !== undefined) expect(marks.has(step.since)).toBe(true)
+        if (step.step === "store-hold") guards.push(step.as)
+        if (step.step === "store-release") expect(guards.pop()).toBe(step.as)
+      }
+      expect(guards).toEqual([])
+    }
+    // The held wait: every listed scope held (no sweep asked of it); a valid one is not.
+    expect(meets({ scopes: "held" }, `- laptop:daily (${CONTEXT}): held`)).toBe(true)
+    expect(meets({ scopes: "held" }, `- laptop:daily (${CONTEXT}): valid`)).toBe(false)
+    expect(meets({ scopes: "ended" }, `- laptop:daily (${CONTEXT}): held`)).toBe(false)
+  }),
+)
+
+routes.live(
+  "K-H-RETRY and its control: the pending cancel claimed after the release within one step; inline otherwise",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* home
+      const released = NOW - 30_000
+      const atA = (attempts: number, claimed: number, delivery = "accepted") =>
+        Effect.gen(function* () {
+          yield* reset(made)
+          yield* outItem(made, { id: Q, kind: "task", task_state: "cancelled" })
+          yield* outItem(made, { id: C, kind: "cancel", task: Q, delivery, attempts, last_attempt_at: claimed })
+          return yield* rowsNow(made)
+        })
+      const landed = yield* atA(1, released + 7_000)
+      const late = yield* atA(1, released + peerDefaults.rereadEveryMs + 5_000)
+      const twice = yield* atA(2, released + 7_000)
+      const owed = yield* atA(0, 0, "owed")
+      yield* reset(made)
+      yield* receipt(made.base, { id: C, kind: "cancel", decision: "accepted", target: Q })
+      yield* setReceipt(made, C, { result: { kind: "cancelled", input: { kind: "withdrawn-before-read" } } })
+      yield* peerRow(made.base, { id: Q, kind: "task", recipient: LOCAL2, state: "cancelled" })
+      const atB = yield* rowsNow(made)
+      const outcome = { kind: "cancelled", at: new Date(NOW).toISOString(), input: { kind: "withdrawn-before-read" } }
+      const notice = InterlinkText.peer.outcome.cancelled(Q, "laptop:daily", outcome as never)
+      const pending = observe({
+        status: { cancel: InterlinkText.peer.withdrawn.requested(Q, "laptop:daily"), "cancel.notice": notice },
+        rows: { a: landed, b: atB },
+        metadata: { queued: { id: Q, kind: "task", task: Q, service: PEER, delivery: "accepted" } },
+        facts: { "guard.held.at": released - 10_000, "guard.released.at": released },
+      })
+      expectPass("K-H-RETRY", pending)
+      expectFail("K-H-RETRY", withRows(pending, { a: late }), "within one reread step")
+      expectFail("K-H-RETRY", withRows(pending, { a: twice }), "one attempt")
+      // The worker's busy backoff dropped (mutant RW4's shape): the cancel never claimed again, still owed.
+      expectFail("K-H-RETRY", withRows(pending, { a: owed }), "the cancel accepted")
+      expectFail("K-H-RETRY", withStatus(pending, { cancel: notice }), "pending acknowledgement")
+      expectFail(
+        "K-H-RETRY",
+        withRows(pending, { a: yield* atA(1, released - 5_000) }),
+        "claimed only after the guard was released",
+      )
+      const inline = withStatus(pending, { cancel: notice })
+      expectPass("K-H-RETRY control", inline)
+      expectFail("K-H-RETRY control", pending, "its outcome (inline)")
+    }),
+)
+
+routes.live("K-H-PASSIVE and its control: one passive delivery notice after a retry, none after a first success", () =>
+  Effect.gen(function* () {
+    const made = yield* home
+    const atA = (attempts: number, wake: boolean | undefined) =>
+      Effect.gen(function* () {
+        yield* reset(made)
+        yield* outItem(made, { id: M, kind: "message", attempts, ...(wake === undefined ? {} : { told: N }) })
+        if (wake !== undefined)
+          yield* local(made, {
+            id: N,
+            kind: "notice",
+            notice: "delivery",
+            task: M,
+            recipient_session: LOCAL,
+            admitted: "admitted",
+            payload: {
+              type: "synthetic",
+              text: "x",
+              description: "Interlink: delivery",
+              metadata: {},
+              delivery: "steer",
+              wake,
+            },
+          })
+        return yield* rowsNow(made)
+      })
+    yield* reset(made)
+    yield* receipt(made.base, { id: M, kind: "message", decision: "accepted" })
+    const atB = yield* rowsNow(made)
+    const retried = observe({
+      rows: { a: yield* atA(2, false), b: atB },
+      metadata: { note: { id: M, kind: "message", service: PEER, delivery: "owed" } },
+      facts: { "delivered.count": 1 },
+    })
+    expectPass("K-H-PASSIVE", retried)
+    expectFail("K-H-PASSIVE", withRows(retried, { a: yield* atA(2, true) }), "passive (no wake)")
+    expectFail("K-H-PASSIVE", withRows(retried, { a: yield* atA(1, false) }), "second attempt")
+    const first = observe({ ...retried, rows: { a: yield* atA(1, undefined) }, facts: { "delivered.count": 0 } })
+    expectPass("K-H-PASSIVE control", first)
+    expectFail("K-H-PASSIVE control", withRows(first, { a: yield* atA(1, false) }), "no delivery notice")
+  }),
+)
+
+/** B's waiting message and reserved start (R-PENDING-START's state), through K's declarations. */
+const waitingAndReserved = (made: Made) =>
+  Effect.gen(function* () {
+    yield* scope(made.base)
+    yield* peerRow(made.base, { id: M, kind: "message", recipient: LOCAL2, admitted: "pending" })
+    yield* receipt(made.base, { id: M, kind: "message", decision: "accepted" })
+    yield* peerRow(made.base, { id: S, kind: "task", recipient: LOCAL, created: true, admitted: "pending" })
+    yield* receipt(made.base, { id: S, kind: "start", decision: "pending" })
+  })
+
+routes.live("K-FI-S72 over K's real end and sweep; its fenced variant and its control; each fails the others", () =>
+  Effect.gen(function* () {
+    const made = yield* parts("classified", { validity: validityDouble(() => valid).read })
+    yield* waitingAndReserved(made)
+    const before = yield* rowsNow(made)
+    // A run whose start was created before the crash is not R-PENDING-START's state: invalid, not passed.
+    yield* setRow(made, S, { created_at: NOW })
+    const createdBefore = yield* rowsNow(made)
+    yield* setRow(made, S, { created_at: null })
+    yield* endNow(made)
+    const after = yield* rowsNow(made)
+    const meta = {
+      m: { id: M, kind: "message", service: PEER, delivery: "accepted" },
+      s: { id: S, kind: "task", task: S, service: PEER, delivery: "uncertain" },
+    }
+    const run = observe({
+      rows: { "b.before": before, b: after },
+      metadata: meta,
+      facts: { "a.service": PEER, "retirement.result": "retired" },
+    })
+    expectPass("K-FI-S72", run)
+    // The state before the end, read again: nothing withdrawn, nothing settled.
+    expectFail("K-FI-S72", withRows(run, { b: before }), '"relationship ended"')
+    expectFail("K-FI-S72", withRows(run, { "b.before": createdBefore }), "no session, its input pending")
+    // Fenced: ended, not swept, the message still pending; then swept.
+    yield* setRow(made, M, { admitted: "pending", admitted_reason: null })
+    yield* setScope(made, { swept: false })
+    const fenced = yield* rowsNow(made)
+    const fencedRun = observe({ rows: { "b.fenced": fenced, b: after }, metadata: meta, facts: { "a.service": PEER } })
+    expectPass("K-FI-S72 fenced", fencedRun)
+    expectFail("K-FI-S72 fenced", withRows(fencedRun, { "b.fenced": after }), "the message waits, pending")
+    expectFail("K-FI-S72 fenced", withRows(fencedRun, { b: fenced }), '"relationship ended"')
+    // The control: no end; the message admitted and the start prepared (declaration rows for the later boot).
+    yield* reset(made)
+    yield* waitingAndReserved(made)
+    yield* setRow(made, M, { admitted: "read" })
+    yield* setRow(made, S, { created_at: NOW })
+    yield* setReceipt(made, S, { decision: "accepted" })
+    const kept = observe({ ...run, rows: { "b.before": before, b: yield* rowsNow(made) } })
+    expectPass("K-FI-S72 control", kept)
+    expectFail("K-FI-S72 control", run, "the message admitted")
+    expectFail("K-FI-S72", kept, '"relationship ended"')
+  }),
+)
+
+routes.live(
+  "K-FI-S74: linked while the native prompt is held; a prompt landed by then, or a late peer session, fails",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* parts("classified", { validity: validityDouble(() => valid).read })
+      yield* scope(made.base)
+      yield* peerRow(made.base, { id: S, kind: "task", recipient: LOCAL, created: true, admitted: "pending" })
+      yield* receipt(made.base, { id: S, kind: "start", decision: "pending" })
+      yield* local(made, { id: T, kind: "task", created: true, admitted: "pending", state: "open" })
+      const before = yield* rowsNow(made)
+      yield* setRow(made, S, { created_at: NOW + 1_000, admitted: "read" })
+      yield* setReceipt(made, S, { decision: "accepted" })
+      yield* setRow(made, T, { admitted: "read", created_at: NOW, time_admitted: NOW + 20_000 })
+      const after = yield* rowsNow(made)
+      const run = observe({
+        status: { "linked.own": words.links(undefined) },
+        rows: { "a.before": before, a: after },
+        metadata: { peer: { id: S, kind: "task", task: S, service: A, delivery: "uncertain" } },
+        facts: {
+          "local.linked.prompted": false,
+          "local.after.prompted": true,
+          "peer.after.exists": true,
+          "peer.after.prompted": true,
+        },
+      })
+      expectPass("K-FI-S74", run)
+      expectFail("K-FI-S74", withFacts(run, { "local.linked.prompted": true }), "still held")
+      yield* setRow(made, S, { created_at: NOW + 30_000 })
+      expectFail("K-FI-S74", withRows(run, { a: yield* rowsNow(made) }), "before the native start's first prompt")
+    }),
+)
+
+routes.live(
+  "K-FI-S75: report before linked, sent after; a refused send that wrote a row, or a late report, fails",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* home
+      const release = NOW + 10_000
+      const atB = (created: number, extra: boolean) =>
+        Effect.gen(function* () {
+          yield* reset(made)
+          yield* outItem(made, {
+            id: N,
+            kind: "notice",
+            notice_key: "close",
+            task: T,
+            peer_service: A,
+            time_created: created,
+          })
+          yield* outItem(made, { id: M, kind: "message", peer_service: A })
+          if (extra) yield* outItem(made, { id: U, kind: "message", peer_service: A, delivery: "owed", attempts: 0 })
+          return yield* rowsNow(made)
+        })
+      yield* reset(made)
+      yield* outItem(made, { id: T, kind: "task", task_state: "stopped" })
+      const atA = yield* rowsNow(made)
+      const run = observe({
+        status: { pre: InterlinkText.peer.unready({ type: "starting", since: NOW }, false) },
+        rows: { a: atA, b: yield* atB(NOW, false) },
+        metadata: {
+          t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" },
+          post: { id: M, kind: "message", service: A, delivery: "accepted" },
+        },
+        facts: { "a.service": A, "b.release.at": release },
+      })
+      expectPass("K-FI-S75", run)
+      expectFail("K-FI-S75", withRows(run, { b: yield* atB(NOW, true) }), "the refused send wrote nothing")
+      expectFail("K-FI-S75", withRows(run, { b: yield* atB(release + 1, false) }), "written before linked")
+      expectFail(
+        "K-FI-S75",
+        withStatus(run, { pre: InterlinkText.peer.unready({ type: "links-off", since: NOW, cause: "x" }, false) }),
+        "still starting",
+      )
+    }),
+)
+
+routes.live(
+  "K-FI-RK2c: the wake runs whatever K's branch does; an unread wake, or the wrong failure count, fails",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* home
+      yield* local(made, { id: M, kind: "message", admitted: "read" })
+      const read = yield* rowsNow(made)
+      yield* setRow(made, M, { admitted: "pending" })
+      const unread = yield* rowsNow(made)
+      const once = observe({
+        status: { "linked.own": words.links(undefined) },
+        rows: { a: read },
+        facts: { "a.k.branch.after-prepass.fail": 1 },
+      })
+      expectPass("K-FI-RK2c", once)
+      expectFail("K-FI-RK2c", withRows(once, { a: unread }), "its wake ran")
+      expectFail("K-FI-RK2c", withFacts(once, { "a.k.branch.after-prepass.fail": 2 }), "failed once")
+      const every = observe({
+        status: { "failed.own": words.links({ type: "failed", cause: "fixture" }) },
+        rows: { a: read },
+        facts: { "a.k.branch.after-prepass.fail": 2 },
+      })
+      expectPass("K-FI-RK2c every", every)
+      expectFail("K-FI-RK2c every", withStatus(every, { "failed.own": words.links(undefined) }), "did not start")
+      const cause = InterlinkText.peer.resumeFailed
+      const resume = observe({
+        status: {
+          "off.own": words.links({ type: "links-off", since: NOW, cause }),
+          send: InterlinkText.peer.unready({ type: "links-off", since: NOW, cause }, false),
+        },
+        rows: { a: read },
+        facts: { "a.k.resume.before-gate.fail": 1 },
+      })
+      expectPass("K-FI-RK2c resume step", resume)
+      // Today's build before slice 8's fix: the resume failure left K `starting` for good.
+      expectFail(
+        "K-FI-RK2c resume step",
+        withStatus(resume, { "off.own": words.links({ type: "starting", since: NOW }) }),
+        "the links line reads off",
+      )
+      // Links off for another cause (N's listener) is not the resume step's safe cause.
+      expectFail(
+        "K-FI-RK2c resume step",
+        withStatus(resume, {
+          "off.own": words.links({ type: "links-off", since: NOW, cause: "the listener (fixture)" }),
+        }),
+        "the links line reads off",
+      )
+      const shutdown = observe({ rows: { a: read }, facts: { "a.stop": "graceful" } })
+      expectPass("K-FI-RK2c shutdown", shutdown)
+      expectFail("K-FI-RK2c shutdown", withFacts(shutdown, { "a.stop": "forced" }), "graceful bound")
+    }),
+)
+
+routes.live("K-FI-R1M1: told once, nothing re-sent; its controls mark no round; a second notice or round fails", () =>
+  Effect.gen(function* () {
+    const made = yield* home
+    yield* scope(made.base)
+    yield* outItem(made, { id: T, kind: "task", task_state: "returned", reconciled_at: NOW })
+    const atA = yield* rowsNow(made)
+    yield* setOut(made, T, { task_state: "open", reconciled_at: null })
+    const open = yield* rowsNow(made)
+    yield* setScope(made, { reconcile_due: NOW })
+    const due = yield* rowsNow(made)
+    yield* reset(made)
+    yield* outItem(made, { id: U, kind: "return", task: T, peer_service: A, delivery: "expired", attempts: 0 })
+    const atB = yield* rowsNow(made)
+    const told = InterlinkText.peer.reconcile.returnNotDelivered(T, "laptop:daily", NOW)
+    const run = observe({
+      status: { told },
+      rows: { a: atA, b: atB },
+      metadata: { t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" }, back: { id: U } },
+      facts: { "b.off": true, "told.count": 1, "b.service": PEER },
+    })
+    expectPass("K-FI-R1M1 restart", run)
+    expectFail("K-FI-R1M1 restart", withFacts(run, { "told.count": 2 }), "told exactly once")
+    expectFail("K-FI-R1M1 restart", withRows(run, { a: open }), "by one reconcile")
+    const none = observe({ rows: { a: open }, metadata: run.metadata, facts: { rounds: 0, "b.service": PEER } })
+    expectPass("K-FI-R1M1 no candidate", none)
+    expectPass("K-FI-R1M1 no change", none)
+    expectFail("K-FI-R1M1 no change", withRows(none, { a: due }), "no round due")
+    expectFail("K-FI-R1M1 no candidate", withFacts(none, { rounds: 1 }), "no reconcile notice")
+  }),
+)
+
+routes.live("K-FI-END-RESTART-GRACE over K's real end at A: U ended unclaimed, T closed; a grace attempt fails", () =>
+  Effect.gen(function* () {
+    const made = yield* home
+    yield* scope(made.base)
+    yield* outItem(made, { id: T, kind: "task", task_state: "open", delivery: "accepted" })
+    yield* outItem(made, { id: U, kind: "message", delivery: "owed", attempts: 1, expires_at: NOW - 60_000 })
+    const before = yield* rowsNow(made)
+    yield* endNow(made)
+    const after = yield* rowsNow(made)
+    const run = observe({
+      rows: { "a.before": before, a: after },
+      metadata: {
+        t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" },
+        u: { id: U, kind: "message", service: PEER, delivery: "owed" },
+      },
+      facts: { "b.service": PEER, "a.restart.at": NOW },
+    })
+    expectPass("K-FI-END-RESTART-GRACE", run)
+    yield* setOut(made, U, { grace_attempt: 1 })
+    expectFail("K-FI-END-RESTART-GRACE", withRows(run, { a: yield* rowsNow(made) }), "never claimed again")
+    expectFail(
+      "K-FI-END-RESTART-GRACE",
+      withFacts(run, { "a.restart.at": NOW + peerDefaults.restartGraceMs }),
+      "inside the grace",
+    )
+    expectFail("K-FI-END-RESTART-GRACE", withRows(run, { a: before }), "U ended")
+  }),
+)
+
+routes.live("K-FI-NH11 (h), (i) and (i)'s control: nothing written at the lost cut; a decision written fails", () =>
+  Effect.gen(function* () {
+    const made = yield* home
+    const empty = yield* rowsNow(made)
+    yield* outItem(made, { id: T, kind: "task", delivery: "owed", attempts: 1 })
+    const owed = yield* rowsNow(made)
+    const h = observe({
+      status: {
+        "held.own": words.links({ type: "starting", since: NOW }),
+        "off.own": words.links({ type: "links-off", since: NOW, cause: "the listener closed (fixture)" }),
+        send: InterlinkText.peer.unready({ type: "links-off", since: NOW, cause: "x" }, false),
+      },
+      rows: { a: empty },
+      facts: { "a.off": true },
+    })
+    expectPass("K-FI-NH11 (h)", h)
+    expectFail("K-FI-NH11 (h)", withStatus(h, { "held.own": words.links(undefined) }), "starting, not on")
+    expectFail("K-FI-NH11 (h)", withRows(h, { a: owed }), "nothing written")
+    yield* reset(made)
+    yield* peerRow(made.base, { id: T, kind: "task", recipient: LOCAL2 })
+    yield* receipt(made.base, { id: T, kind: "task", decision: "accepted" })
+    const decided = yield* rowsNow(made)
+    const i = observe({
+      rows: { a: owed, b: empty },
+      metadata: { t: { id: T, kind: "task", task: T, service: PEER, delivery: "owed" } },
+      facts: { "b.off": true },
+    })
+    expectPass("K-FI-NH11 (i)", i)
+    expectFail("K-FI-NH11 (i)", withRows(i, { b: decided }), "wrote nothing")
+    yield* reset(made)
+    yield* outItem(made, { id: T, kind: "task" })
+    const kept = withRows(i, { a: yield* rowsNow(made), b: decided })
+    expectPass("K-FI-NH11 (i) control", kept)
+    expectFail("K-FI-NH11 (i) control", i, "stands")
+  }),
+)
+
+routes.live("K-FI-H2b over K's real end; the closed side through the labelled seed; a created session fails", () =>
+  Effect.gen(function* () {
+    const made = yield* parts("classified", { validity: validityDouble(() => valid).read })
+    yield* waitingAndReserved(made)
+    const before = yield* snapshot(made)
+    yield* endNow(made)
+    const run = observe({
+      rows: { "b.before": before.rows, b: yield* rowsNow(made) },
+      metadata: { s: { id: S, kind: "task", task: S, service: PEER, delivery: "uncertain" } },
+      facts: {
+        "a.service": PEER,
+        "retirement.result": "retired",
+        "guard.held.at": NOW,
+        "guard.released.at": NOW + 5_000,
+        "s.held.exists": false,
+      },
+    })
+    expectPass("K-FI-H2b open", run)
+    expectFail("K-FI-H2b open", withFacts(run, { "s.held.exists": true }), "no session for the start")
+    expectFail("K-FI-H2b open", withRows(run, { b: before.rows }), "settled tombstone")
+    // The seed refuses anything but the reservation, then closes it; a native settle withdraws its input.
+    expect(closeReservedStart(before.file, S, NOW)).toEqual([S])
+    expect(() => closeReservedStart(before.file, S, NOW)).toThrow("not an uncreated reserved start")
+    const seeded = offline(before.file)
+    expect(seeded.peerRows.find((row) => row.id === S)).toMatchObject({ state: "stopped", created_at: null })
+    yield* reset(made)
+    yield* waitingAndReserved(made)
+    yield* setRow(made, S, { state: "stopped", admitted: "withdrawn", time_closed: NOW })
+    const closed = observe({ ...run, rows: { "b.before": before.rows, b: yield* rowsNow(made) }, seeded: [S] })
+    const verdict = expectPass("K-FI-H2b closed", closed)
+    expect(verdict.seeded).toEqual([S])
+    expectFail("K-FI-H2b closed", withRows(closed, { b: before.rows }), "settled natively")
+  }),
+)
+
+routes.live("K-FI-H2c: the same native outcome and time with the guard held; a deferral, or another row, fails", () =>
+  Effect.gen(function* () {
+    const made = yield* home
+    const [fs, hs] = [NOW, NOW + 100_000]
+    const exchange = (from: number, prefix: string, admitted: "read" | "pending") =>
+      Effect.gen(function* () {
+        yield* local(made, { id: id(`${prefix}1`), kind: "task", state: "returned", time_created: from + 10 })
+        yield* local(made, {
+          id: id(`${prefix}2`),
+          kind: "return",
+          task: id(`${prefix}1`),
+          time_created: from + 20,
+        } as never)
+        yield* local(made, { id: id(`${prefix}3`), kind: "message", admitted, time_created: from + 30 })
+      })
+    yield* exchange(fs, "F", "read")
+    yield* exchange(hs, "H", "read")
+    const same = yield* rowsNow(made)
+    yield* setRow(made, id("H3"), { admitted: "pending" })
+    const differ = yield* rowsNow(made)
+    const run = observe({
+      status: { "held.task": "Interlink task sent.", "held.return": "Returned.", "held.message": "Delivered." },
+      rows: { b: same },
+      facts: {
+        "free.start": fs,
+        "free.end": fs + 1_000,
+        "held.start": hs,
+        "held.end": hs + 1_500,
+        "guard.held.at": hs - 5_000,
+        "guard.released.at": hs + 5_000,
+        "free.stage.ms": 300,
+        "held.stage.ms": 400,
+        "held.lag.ms": 120,
+      },
+    })
+    expectPass("K-FI-H2c", run)
+    expectFail("K-FI-H2c", withRows(run, { b: differ }), "the same native rows")
+    expectFail("K-FI-H2c", withStatus(run, { "held.message": "deferred: the store is busy" }), "no deferred or busy")
+    expectFail(
+      "K-FI-H2c",
+      withFacts(run, { "held.end": hs + 10_000, "guard.released.at": hs + 20_000 }),
+      "within the free one's range",
+    )
+    expectFail("K-FI-H2c", withFacts(run, { "held.lag.ms": 1_200 }), "no synchronous span")
+    yield* setRow(made, id("H3"), { admitted: "read" })
+    yield* outItem(made, { id: id("K1"), kind: "message", time_created: hs + 15 })
+    expectFail("K-FI-H2c", withRows(run, { b: yield* rowsNow(made) }), "no K receipt or outbox row")
+  }),
+)
+
+routes.live(
+  "K-FI-H2d over K's real ends at A and B: closed by the check, quiet after; a wake or a valid scope fails",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* home
+      yield* scope(made.base)
+      yield* outItem(made, { id: T, kind: "task", task_state: "open", delivery: "accepted" })
+      const open = yield* rowsNow(made)
+      yield* endNow(made)
+      const atA = yield* rowsNow(made)
+      yield* reset(made)
+      // B's side: its K-aware boot's real end and sweep of the open inbound task.
+      const holder = yield* session
+      yield* scope(made.base)
+      yield* peerRow(made.base, { id: T, kind: "task", recipient: holder, admitted: "read" })
+      yield* receipt(made.base, { id: T, kind: "task", decision: "accepted", sessionID: holder })
+      yield* endNow(made)
+      const atB = yield* rowsNow(made)
+      const base = {
+        rows: { a: atA, b: atB },
+        metadata: { t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" } },
+        facts: { "b.service": PEER, "after.wakes": 0 },
+      }
+      const off = observe({
+        ...base,
+        status: { "off.own": words.links({ type: "links-off", since: NOW, cause: "x" }) },
+      })
+      expectPass("K-FI-H2d off", off)
+      expectFail("K-FI-H2d off", withFacts(off, { "after.wakes": 3 }), "no worker wake-up")
+      expectFail("K-FI-H2d off", withRows(off, { a: open }), "T closed")
+      const linked = observe({ ...base, status: { "linked.own": words.links(undefined) } })
+      expectPass("K-FI-H2d linked", linked)
+      expectFail("K-FI-H2d linked", withRows(linked, { b: open }), "is cancelled")
+      const held = observe({
+        ...base,
+        status: { "a.held": `- ${"laptop:daily"} (${CONTEXT}): held` },
+      })
+      expectPass("K-FI-H2d held", held)
+      expectFail("K-FI-H2d held", withStatus(held, { "a.held": `- laptop:daily (${CONTEXT}): valid` }), "read held")
+      // The confusable side and the idle-valid control: valid, T returned, then quiet.
+      yield* reset(made)
+      yield* scope(made.base)
+      yield* outItem(made, { id: T, kind: "task", task_state: "returned", return_id: U })
+      const returned = yield* rowsNow(made)
+      const kept = observe({
+        ...base,
+        rows: { a: returned },
+        facts: { "b.service": PEER, "idle.wakes": 0, "idle.reads": 0 },
+      })
+      expectPass("K-FI-H2d control", kept)
+      expectFail("K-FI-H2d control", withFacts(kept, { "idle.reads": 1 }), "no validity read")
+      expectFail("K-FI-H2d control", withRows(kept, { a: atA }), "still valid")
+      expectFail("K-FI-H2d off", withRows(off, { a: returned }), "T closed")
+    }),
+)
+
+routes.live(
+  "K-FI-R1H2, its hazard and done side, NH4 (p) and K-CTL-6 over K's real end; each fails the other's state",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* parts("classified", { validity: validityDouble(() => valid).read })
+      yield* waitingAndReserved(made)
+      const before = yield* rowsNow(made)
+      yield* endNow(made)
+      const swept = yield* rowsNow(made)
+      yield* reset(made)
+      yield* waitingAndReserved(made)
+      yield* setRow(made, S, { created_at: NOW, admitted: "read" })
+      const created = yield* rowsNow(made)
+      const done = [words.links({ type: "retired", at: NOW }), words.completion(NOW, true, ZERO)].join("\n")
+      const crash = observe({
+        status: { "b.done": done },
+        rows: { "b.before": before, "b.k": swept, "b.prek": swept },
+        metadata: { s: { id: S, kind: "task", task: S, service: PEER, delivery: "uncertain" } },
+        facts: { "downgrade.allowed": false },
+      })
+      expectPass("K-FI-R1H2", crash)
+      expectFail("K-FI-R1H2", withRows(crash, { "b.prek": created }), "no session created for the start")
+      expectFail("K-FI-R1H2", withFacts(crash, { "downgrade.allowed": true }), "the downgrade check refused")
+      const hazard = withRows(crash, { "b.prek": created })
+      expectPass("K-FI-R1H2 hazard", hazard)
+      expectFail("K-FI-R1H2 hazard", crash, "created the start's session")
+      // Done: an accepted, prepared start swept by the real end.
+      yield* reset(made)
+      const holder = yield* session
+      yield* scope(made.base)
+      yield* peerRow(made.base, {
+        id: S,
+        kind: "task",
+        recipient: holder,
+        created: true,
+        created_at: NOW,
+        admitted: "read",
+      })
+      yield* receipt(made.base, { id: S, kind: "start", decision: "accepted", sessionID: holder })
+      yield* endNow(made)
+      const doneRun = observe({ ...crash, rows: { b: yield* rowsNow(made) }, facts: { "a.service": PEER } })
+      expectPass("K-FI-R1H2 done", doneRun)
+      expectFail(
+        "K-FI-R1H2 done",
+        withStatus(doneRun, { "b.done": words.completion(NOW, false, { ...ZERO, unswept: 1 }) }),
+        "completion line reads done",
+      )
+      // NH4 (p): an admitted message, swept by the real end; the pre-K boot leaves it withdrawn.
+      yield* reset(made)
+      yield* scope(made.base)
+      yield* peerRow(made.base, { id: M, kind: "message", recipient: holder, admitted: "admitted" })
+      yield* receipt(made.base, { id: M, kind: "message", decision: "accepted" })
+      const admitted = yield* rowsNow(made)
+      yield* endNow(made)
+      const k = yield* rowsNow(made)
+      const p = observe({
+        status: { "b.done": done },
+        rows: { "b.before": admitted, "b.k": k, "b.prek": k },
+        metadata: { m: { id: M, kind: "message", service: PEER, delivery: "accepted" } },
+      })
+      expectPass("K-FI-NH4 (p)", p)
+      expectFail("K-FI-NH4 (p)", withRows(p, { "b.prek": admitted }), "after the pre-K boot")
+      // K-CTL-6: T stopped natively on pre-K with no report; the re-upgraded backstop's one report sent.
+      yield* reset(made)
+      yield* peerRow(made.base, { id: T, kind: "task", recipient: holder, state: "stopped", admitted: "read" })
+      const prek = yield* rowsNow(made)
+      yield* outItem(made, { id: N, kind: "notice", notice_key: "close", task: T, peer_service: A })
+      const reported = yield* rowsNow(made)
+      yield* reset(made)
+      yield* outItem(made, { id: T, kind: "task", task_state: "stopped" })
+      const atA = yield* rowsNow(made)
+      const ctl = observe({
+        rows: { "b.prek": prek, b: reported, a: atA },
+        metadata: { t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" } },
+      })
+      expectPass("K-CTL-6", ctl)
+      expectFail("K-CTL-6", withRows(ctl, { b: prek }), "the one missing report")
+      expectFail("K-CTL-6", withRows(ctl, { "b.prek": reported }), "no report written")
+    }),
+)
+
+routes.live("K-FI-NH10 exposed: may-have-reached, never not-delivered; a never-exposed item or two notices fails", () =>
+  Effect.gen(function* () {
+    const made = yield* home
+    yield* scope(made.base)
+    yield* outItem(made, {
+      id: S,
+      kind: "start",
+      delivery: "expired",
+      admission: "reserved",
+      first_sent_at: NOW - 60_000,
+    })
+    yield* outItem(made, { id: T, kind: "task", delivery: "expired", first_sent_at: NOW - 60_000 })
+    const off = yield* rowsNow(made)
+    yield* setOut(made, T, { first_sent_at: null, attempts: 0 })
+    const never = yield* rowsNow(made)
+    yield* setOut(made, T, { first_sent_at: NOW - 60_000, attempts: 1 })
+    yield* setScope(made, { state: "ended", end_cause: "copy", swept: true })
+    const enrolled = yield* rowsNow(made)
+    const run = observe({
+      status: { "copy.off.own": words.links({ type: "links-off", since: NOW, cause: "home-mismatch (fixture)" }) },
+      rows: { "copy.off": off, copy: enrolled },
+      metadata: { r: { id: S, kind: "task", task: S, service: PEER, delivery: "accepted" } },
+      facts: { unknown: 1, reserved: 1, not: 0, copied: 1 },
+    })
+    expectPass("K-FI-NH10 exposed", run)
+    expectFail("K-FI-NH10 exposed", withRows(run, { "copy.off": never }), "the task found in flight expired, exposed")
+    expectFail("K-FI-NH10 exposed", withFacts(run, { not: 1 }), 'never "not delivered"')
+    expectFail("K-FI-NH10 exposed", withFacts(run, { copied: 2 }), "one notice for the session")
+  }),
+)
+
+routes.live(
+  "co-owner checks 1 and 2: the reader ends the scope; without it nothing ends; storage waits for the lease",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* parts("classified", { validity: validityDouble(() => valid).read })
+      yield* waitingAndReserved(made)
+      const waitingRows = yield* rowsNow(made)
+      yield* endNow(made)
+      const endedRows = yield* rowsNow(made)
+      const meta = { s: { id: S, kind: "task", task: S, service: PEER, delivery: "uncertain" } }
+      const reader = observe({ rows: { b: endedRows }, metadata: meta, facts: { "a.service": PEER } })
+      expectPass("K-H-CHECK-1", reader)
+      expectFail("K-H-CHECK-1", withRows(reader, { b: waitingRows }), "ended and swept")
+      const without = withStatus(withRows(reader, { b: waitingRows }), {
+        "b.off": words.links({ type: "links-off", since: NOW, cause: "x" }),
+      })
+      expectPass("K-H-CHECK-1 control", without)
+      expectFail("K-H-CHECK-1 control", withRows(without, { b: endedRows }), "not ended")
+      const lease = observe({
+        status: { "linked.own": words.links(undefined) },
+        rows: { a: waitingRows },
+        facts: { "held.storage": 0, "after.storage": 1 },
+      })
+      expectPass("K-H-CHECK-2", lease)
+      expectFail("K-H-CHECK-2", withFacts(lease, { "held.storage": 1 }), "did not store")
+    }),
+)

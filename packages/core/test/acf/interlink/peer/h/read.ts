@@ -2,14 +2,16 @@
 // returns K's rows through K's own declarations (`peer/tables.ts`), so K's columns are declared once and the harness
 // keeps raw SQL for native tables only. Only on a stopped home: a running service is that database's writer.
 import { Database } from "bun:sqlite"
-import { isNotNull } from "drizzle-orm"
+import { isNotNull, isNull } from "drizzle-orm"
 import { drizzle } from "drizzle-orm/bun-sqlite"
 import { InterlinkPeerTables } from "@opencode/core/acf/interlink/peer/tables"
+import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
 
 export type Scope = typeof InterlinkPeerTables.ScopeTable.$inferSelect
 export type Receipt = typeof InterlinkPeerTables.ReceiptTable.$inferSelect
 export type Outbox = typeof InterlinkPeerTables.OutboxTable.$inferSelect
 export type PeerRow = InterlinkPeerTables.PeerRow
+export type LocalRow = InterlinkSql.Row
 
 export interface KRows {
   /** Which of K's structures exist: its three tables, and its six columns on native's `_acf_interlink`. */
@@ -24,6 +26,8 @@ export interface KRows {
   readonly outbox: readonly Outbox[]
   /** Native's rows with a peer party (`peer_service` set), read through K's declaration of that table. */
   readonly peerRows: readonly PeerRow[]
+  /** Native's own rows (no peer party: local tasks, messages, returns and notices), through native's declaration. */
+  readonly localRows: readonly LocalRow[]
 }
 
 /** K's rows from an open connection. Every statement is K's declaration; nothing is written. */
@@ -50,12 +54,18 @@ export function rows(client: Database): KRows {
   }
   const db = drizzle({ client })
   const table = InterlinkPeerTables.PeerInterlinkTable
+  const native = InterlinkSql.InterlinkTable
   return {
     present,
     scopes: present.scope ? db.select().from(InterlinkPeerTables.ScopeTable).all() : [],
     receipts: present.receipts ? db.select().from(InterlinkPeerTables.ReceiptTable).all() : [],
     outbox: present.outbox ? db.select().from(InterlinkPeerTables.OutboxTable).all() : [],
     peerRows: present.peerColumns ? db.select().from(table).where(isNotNull(table.peer_service)).all() : [],
+    localRows: !tables.has("_acf_interlink")
+      ? []
+      : present.peerColumns
+        ? db.select().from(table).where(isNull(table.peer_service)).all()
+        : db.select().from(native).all(),
   }
 }
 

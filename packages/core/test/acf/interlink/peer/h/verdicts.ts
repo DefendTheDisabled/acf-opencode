@@ -3,7 +3,10 @@
 // these semantics; CP-ocp-115 owns the processes, roots, turns and reports (CP-ocp-115 §3, rows 175 and 200). Every
 // text shape below is built from K's own producers (`InterlinkText`), so a wording change moves the verdict with it.
 // Tranche 1: K-H-SMOKE's K part, K-T-COLLECTOR, K-FI-NH1 (d), NH12 (c) and (f), NH7 with BARRIER and H2a, S83,
-// END-COPY-OWNER and NH10. Synthetic IDs only.
+// END-COPY-OWNER and NH10. Tranche 2: K-H-RETRY, K-H-PASSIVE, S72, S74, S75, RK2c, R1M1's restart side,
+// END-RESTART-GRACE's known side, NH11 (h) and (i), H2b-d, R1H2, NH4 (p), K-CTL-6, NH10's exposed items and the
+// co-owner's checks 1 and 2. Synthetic IDs only.
+import { defaults, peerDefaults } from "@opencode/core/acf/interlink/contract"
 import { InterlinkPeerScope } from "@opencode/core/acf/interlink/peer/scope"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import type { KRows, Outbox, PeerRow, Receipt, Scope } from "./read"
@@ -187,7 +190,8 @@ export const record = (text: string): { readonly state?: TaskState; readonly del
 export type Until =
   | { readonly links: Links["type"] }
   | { readonly completion: "done" }
-  | { readonly scopes: "ended"; readonly cause?: "peer" | "copy" | "other" }
+  /** Every listed scope in that state (an ended one also swept), and, when given, with that cause. */
+  | { readonly scopes: "ended" | "held"; readonly cause?: "peer" | "copy" | "other" }
   | { readonly items: number }
   | { readonly task: TaskState }
   | { readonly delivery: Delivery }
@@ -203,7 +207,10 @@ export const meets = (until: Until, text: string) => {
   return (
     listed.length > 0 &&
     listed.every(
-      (line) => line.state === "ended" && line.swept && (until.cause === undefined || line.cause === until.cause),
+      (line) =>
+        line.state === until.scopes &&
+        (until.scopes === "held" || line.swept) &&
+        (until.cause === undefined || line.cause === until.cause),
     )
   )
 }
@@ -619,7 +626,641 @@ export const copyHeld = verdict("K-FI-NH10", (judge) => {
   judge.that(judge.peerRow(atA, held)?.state === "open", "the original A: the inbound task still open")
 })
 
-/** Tranche 1's verdicts, by K's case name. */
+// --- Tranche 2 -------------------------------------------------------------------------------------------------------
+
+/** K-H-RETRY's tolerance: the harness's receipt of the guard's release against K's claim time, both epoch ms. */
+export const RETRY_SLACK_MS = 1_500
+const PENDING_CANCEL = shape(InterlinkText.peer.withdrawn.requested(HOLE, HOLE))
+const pendingCancel = (text: string) => lines(text).some((line) => PENDING_CANCEL.test(line))
+const kindOf = (value: unknown) => (value as { readonly kind?: unknown } | null)?.kind
+const reportsFor = (rows: KRows, task: string) =>
+  rows.outbox.filter((row) => row.kind === "notice" && row.notice_key === "close" && row.task === task)
+
+/** A cancel of the queued task, answered: A's one cancel item accepted, B's receipt and row cancelled, A told. */
+const cancelLanded = (judge: Judge) => {
+  const queued = judge.id("queued")
+  const atA = judge.rows("a")
+  const items = atA.outbox.filter((row) => row.kind === "cancel" && row.task === queued)
+  judge.that(items.length === 1, "A: one cancel item for the queued task")
+  const cancel = judge.out(atA, items[0]!.id)!
+  judge.that(cancel.delivery === "accepted", "A: the cancel accepted")
+  judge.that(judge.out(atA, queued)?.task_state === "cancelled", "A: the queued task reads cancelled")
+  const atB = judge.rows("b")
+  const receipt = judge.receipt(atB, cancel.id)
+  judge.that(
+    receipt?.decision === "accepted" && kindOf(receipt.result) === "cancelled",
+    "B: the cancel's receipt accepted, cancelled",
+  )
+  judge.that(judge.peerRow(atB, queued)?.state === "cancelled", "B: the queued task cancelled")
+  judge.that(judge.status("cancel.notice").includes(queued), "A: the separate notice names the queued task")
+  return cancel
+}
+
+/**
+ * K-H-RETRY: with N's guard held, the cancel's inline claim reads busy and commits no attempt, so the tool answers
+ * with the pending acknowledgement; after the release the worker's next reread step claims it, within one step
+ * (`rereadEveryMs`), and it lands as the inline one does.
+ */
+export const retryPending = verdict("K-H-RETRY", (judge) => {
+  const [held, released] = [Number(judge.fact("guard.held.at")), Number(judge.fact("guard.released.at"))]
+  judge.that(held < released, "the guard's receipts: held, then released")
+  judge.that(pendingCancel(judge.status("cancel")), "the cancel's own answer is the pending acknowledgement")
+  const cancel = cancelLanded(judge)
+  judge.that(cancel.attempts === 1, "A: one attempt; the inline claim read busy and committed none")
+  const claimed = cancel.last_attempt_at ?? 0
+  judge.that(claimed >= released - RETRY_SLACK_MS, "A: claimed only after the guard was released")
+  judge.that(
+    claimed - released <= peerDefaults.rereadEveryMs + RETRY_SLACK_MS,
+    `A: the retry landed within one reread step (${peerDefaults.rereadEveryMs} ms, +${RETRY_SLACK_MS} ms) of the release`,
+  )
+})
+
+/** K-H-RETRY's control: no holder, so the inline claim takes the cancel and the tool answers with its outcome. */
+export const retryInline = verdict("K-H-RETRY control", (judge) => {
+  const answer = judge.status("cancel")
+  judge.that(!pendingCancel(answer) && answer.includes("Cancel of"), "the cancel's own answer is its outcome (inline)")
+  judge.that(cancelLanded(judge).attempts === 1, "A: the inline attempt was the one attempt")
+})
+
+const deliveryNotices = (rows: KRows, item: string) =>
+  rows.localRows.filter((row) => row.kind === "notice" && row.notice === "delivery" && row.task === item)
+
+/**
+ * K-H-PASSIVE: a message whose first counted attempt was answered `notSent` before any byte and whose retry was
+ * accepted: A stores one passive delivery notice (`wake` false) that the message's row names (`told`).
+ */
+export const passiveHeld = verdict("K-H-PASSIVE", (judge) => {
+  const id = judge.id("note")
+  const atA = judge.rows("a")
+  const note = judge.out(atA, id)
+  judge.that(
+    note?.kind === "message" && note.delivery === "accepted" && note.attempts === 2,
+    "A: the message accepted on its second attempt",
+  )
+  const stored = deliveryNotices(atA, id)
+  judge.that(stored.length === 1 && stored[0]!.admitted !== "withdrawn", "A: one delivery notice for it")
+  judge.that(
+    stored[0]!.payload?.wake === false && note!.told === stored[0]!.id,
+    "A: the notice is passive (no wake), and the message's row names it (told)",
+  )
+  judge.that(judge.fact("delivered.count") === 1, "the session holds that one notice")
+  judge.that(judge.receipt(judge.rows("b"), id)?.decision === "accepted", "B: the message's receipt accepted")
+})
+
+/** K-H-PASSIVE's control: accepted at its first attempt, so no passive notice is written. */
+export const passiveFirst = verdict("K-H-PASSIVE control", (judge) => {
+  const id = judge.id("note")
+  const atA = judge.rows("a")
+  const note = judge.out(atA, id)
+  judge.that(note?.delivery === "accepted" && note.attempts === 1, "A: the message accepted at its first attempt")
+  judge.that(deliveryNotices(atA, id).length === 0 && note!.told === null, "A: no delivery notice")
+  judge.that(judge.fact("delivered.count") === 0, "the session holds no such notice")
+})
+
+/** R-PENDING-START's state at the recipient: the start's receipt `pending`, its row reserved, never created. */
+const reservedStart = (judge: Judge, rows: KRows, id: string, where: string) => {
+  const receipt = judge.receipt(rows, id)
+  const row = judge.peerRow(rows, id)
+  judge.that(receipt?.decision === "pending" && receipt.kind === "start", `${where}: the start's receipt pending`)
+  judge.that(
+    row?.created === true && row.created_at === null && row.admitted === "pending" && row.state === "open",
+    `${where}: the start reserved, no session, its input pending`,
+  )
+}
+const waiting = (judge: Judge, rows: KRows, id: string, where: string) => {
+  judge.that(judge.receipt(rows, id)?.decision === "accepted", `${where}: the message's receipt accepted`)
+  judge.that(judge.peerRow(rows, id)?.admitted === "pending", `${where}: the message waits, pending`)
+}
+const withdrawnByEnd = (judge: Judge, rows: KRows, id: string, where: string) => {
+  const row = judge.peerRow(rows, id)
+  judge.that(
+    row?.admitted === "withdrawn" && row.admitted_reason === InterlinkPeerScope.RELATIONSHIP_ENDED,
+    `${where}: ${id} withdrawn, "${InterlinkPeerScope.RELATIONSHIP_ENDED}"`,
+  )
+}
+const tombstoned = (judge: Judge, rows: KRows, id: string, where: string) =>
+  judge.that(
+    judge.receipt(rows, id)?.decision === "tombstone" && judge.peerRow(rows, id)?.created_at === null,
+    `${where}: the start settled tombstone; no session was ever created`,
+  )
+const sweptWith = (judge: Judge, rows: KRows, service: string, where: string, cause?: "other" | "copy") => {
+  const scope = scopesWith(rows, service)
+  judge.that(
+    scope.length === 1 && endedAndSwept(scope[0]!) && (cause === undefined || scope[0]!.end_cause === cause),
+    `${where}: its scope ended${cause === undefined ? "" : ` (${cause})`} and swept`,
+  )
+}
+
+/**
+ * K-FI-S72: A's retirement persisted while B was down, with an accepted message waiting and a reserved start at B.
+ * B's boot ends the scope before anything waiting runs: the message withdrawn, the start a tombstone, no session.
+ */
+export const s72 = verdict("K-FI-S72", (judge) => {
+  const a = String(judge.fact("a.service"))
+  const [m, s] = [judge.id("m"), judge.id("s")]
+  const before = judge.rows("b.before")
+  waiting(judge, before, m, "B, before")
+  reservedStart(judge, before, s, "B, before")
+  judge.that(judge.fact("retirement.result") === "retired", "the helper retired A while B was down")
+  const atB = judge.rows("b")
+  withdrawnByEnd(judge, atB, m, "B")
+  tombstoned(judge, atB, s, "B")
+  sweptWith(judge, atB, a, "B")
+})
+
+/** K-FI-S72, the fence committed before a crash: the next boot sweeps the ended scope. */
+export const s72Fenced = verdict("K-FI-S72 fenced", (judge) => {
+  const a = String(judge.fact("a.service"))
+  const m = judge.id("m")
+  const fenced = judge.rows("b.fenced")
+  waiting(judge, fenced, m, "B, killed after the fence")
+  const scope = scopesWith(fenced, a)
+  judge.that(
+    scope.length === 1 && scope[0]!.state === "ended" && scope[0]!.swept !== true,
+    "B, killed after the fence: its scope ended, not swept",
+  )
+  const atB = judge.rows("b")
+  withdrawnByEnd(judge, atB, m, "B")
+  sweptWith(judge, atB, a, "B")
+})
+
+/** K-FI-S72's control: no retirement, so B's boot admits the message and prepares the start. */
+export const s72Kept = verdict("K-FI-S72 control", (judge) => {
+  const a = String(judge.fact("a.service"))
+  const [m, s] = [judge.id("m"), judge.id("s")]
+  const before = judge.rows("b.before")
+  waiting(judge, before, m, "B, before")
+  reservedStart(judge, before, s, "B, before")
+  const atB = judge.rows("b")
+  const message = judge.peerRow(atB, m)
+  judge.that(message?.admitted === "admitted" || message?.admitted === "read", "B: the message admitted")
+  judge.that(
+    judge.receipt(atB, s)?.decision === "accepted" && judge.peerRow(atB, s)?.created_at !== null,
+    "B: the start prepared: its session created, its receipt accepted",
+  )
+  judge.that(scopesWith(atB, a)[0]?.state === "valid", "B: its scope still valid")
+})
+
+/**
+ * K-FI-S74: A links while a native first preparation is still held past the shortened stage bound; the peer start
+ * pending at the same boot is prepared from `classified`, its session made before the native prompt lands.
+ */
+export const s74 = verdict("K-FI-S74", (judge) => {
+  const peer = judge.id("peer")
+  const before = judge.rows("a.before")
+  reservedStart(judge, before, peer, "A, before")
+  const local = before.localRows.filter(
+    (row) => row.kind === "task" && row.created && row.admitted === "pending" && row.state === "open",
+  )
+  judge.that(local.length === 1, "A, before: the native local start reserved, its first prompt not admitted")
+  judge.that(links(judge.status("linked.own"))?.type === "on", "A linked")
+  judge.that(judge.fact("local.linked.prompted") === false, "when A linked, the native start's prompt was still held")
+  judge.that(
+    judge.fact("local.after.prompted") === true &&
+      judge.fact("peer.after.exists") === true &&
+      judge.fact("peer.after.prompted") === true,
+    "afterwards both first prompts landed",
+  )
+  const atA = judge.rows("a")
+  judge.that(judge.receipt(atA, peer)?.decision === "accepted", "A: the peer start's receipt accepted")
+  const created = judge.peerRow(atA, peer)?.created_at ?? null
+  const admitted = atA.localRows.find((row) => row.id === local[0]!.id)?.time_admitted ?? null
+  judge.that(
+    created !== null && admitted !== null && created < admitted,
+    "A: the peer start's session made before the native start's first prompt landed",
+  )
+})
+
+/**
+ * K-FI-S75: a Stop's close committed before a crash; at the next boot its report is written before `linked` and sent
+ * after, a remote send before `linked` is refused and writes nothing, and the same send then succeeds.
+ */
+export const s75 = verdict("K-FI-S75", (judge) => {
+  const a = String(judge.fact("a.service"))
+  const t = judge.id("t")
+  judge.that(refusal(judge.status("pre")) === "starting", "before linked: the remote send refused, still starting")
+  const post = judge.metadata("post")
+  judge.that(post["kind"] === "message" && post["service"] === a, "after linked: the same send made")
+  const atB = judge.rows("b")
+  const reports = reportsFor(atB, t)
+  judge.that(reports.length === 1, "B: exactly one close report for the stopped task")
+  judge.that(
+    reports[0]!.time_created < Number(judge.fact("b.release.at")),
+    "B: the report written before linked (from classified)",
+  )
+  judge.that(
+    reports[0]!.delivery === "accepted" && reports[0]!.attempts === 1,
+    "B: the report sent once after linked, accepted",
+  )
+  const messages = atB.outbox.filter((row) => row.kind === "message" && row.peer_service === a)
+  judge.that(
+    messages.length === 1 && messages[0]!.id === post["id"],
+    "B: the refused send wrote nothing; the later one its one row",
+  )
+  judge.that(judge.out(judge.rows("a"), t)?.task_state === "stopped", "A: its task reads stopped")
+})
+
+/** The native message killed after its enqueue, settled by the stage, its wake run (a.y read it). */
+const wakeRan = (judge: Judge) => {
+  const wake = judge.rows("a").localRows.filter((row) => row.kind === "message")
+  judge.that(
+    wake.length === 1 && wake[0]!.admitted === "read",
+    "A: the native message settled at boot and its wake ran (read)",
+  )
+}
+
+/** K-FI-RK2c: K's branch fails once at the prepass's cut beside native recovery; the rerun links; the wake runs. */
+export const rk2cOnce = verdict("K-FI-RK2c", (judge) => {
+  judge.that(judge.fact("a.k.branch.after-prepass.fail") === 1, "K's branch failed once")
+  judge.that(links(judge.status("linked.own"))?.type === "on", "the rerun linked")
+  wakeRan(judge)
+})
+
+/** K-FI-RK2c, failing every time: K stays failed; the native wake runs all the same. */
+export const rk2cEvery = verdict("K-FI-RK2c every", (judge) => {
+  judge.that(judge.fact("a.k.branch.after-prepass.fail") === 2, "K's branch and its rerun both failed")
+  judge.that(links(judge.status("failed.own"))?.type === "failed", "the links line reads did not start")
+  wakeRan(judge)
+})
+
+/** K-FI-RK2c's resume step (CP-ocp-113 slice 8's F1): links off for the boot with a safe cause; the wake runs. */
+export const rk2cResume = verdict("K-FI-RK2c resume step", (judge) => {
+  judge.that(judge.fact("a.k.resume.before-gate.fail") === 1, "peer resume failed once")
+  const off = links(judge.status("off.own"))
+  judge.that(
+    off?.type === "links-off" && off.cause === InterlinkText.peer.resumeFailed,
+    `the links line reads off: "${InterlinkText.peer.resumeFailed}"`,
+  )
+  judge.that(refusal(judge.status("send")) === "links-off", "a remote send is refused: links off")
+  wakeRan(judge)
+})
+
+/** K-FI-RK2c, shutdown with K's branch held: the stop interrupts both, gracefully; the wake ran first. */
+export const rk2cShutdown = verdict("K-FI-RK2c shutdown", (judge) => {
+  judge.that(judge.fact("a.stop") === "graceful", "the stop with K's branch held exited within the graceful bound")
+  wakeRan(judge)
+})
+
+/** R1M1: A told once that its task returned and the return was not delivered; nothing re-sent, B's return expired. */
+const toldOnce = (judge: Judge) => {
+  const t = judge.id("t")
+  const told = judge.status("told")
+  judge.that(told.includes(t) && told.includes("but its return was not delivered"), "A told: returned, return lost")
+  judge.that(judge.fact("told.count") === 1, "A told exactly once")
+  const atA = judge.rows("a")
+  const row = judge.out(atA, t)
+  judge.that(row?.task_state === "returned" && row.reconciled_at !== null, "A: its task returned, by one reconcile")
+  judge.that(row!.attempts === 1 && atA.outbox.length === 1, "A: nothing re-sent and no new item")
+  const back = judge.out(judge.rows("b"), judge.id("back"))
+  judge.that(
+    back?.kind === "return" && back.delivery === "expired" && back.attempts === 0,
+    "B: its return expired, never sent",
+  )
+}
+
+/** K-FI-R1M1, the restart side: B's new incarnation on the same endpoint marks one round at A. */
+export const r1m1 = verdict("K-FI-R1M1 restart", (judge) => {
+  judge.that(judge.fact("b.off") === true, "B's dispatch went off (N1)")
+  toldOnce(judge)
+})
+
+const noRound = (judge: Judge) => {
+  const b = String(judge.fact("b.service"))
+  judge.that(judge.fact("rounds") === 0, "A: no reconcile notice")
+  judge.that(scopesWith(judge.rows("a"), b)[0]?.reconcile_due === null, "A: no round due")
+}
+
+/** R1M1's control: no candidate (A holds no open task), so B's new incarnation marks no round. */
+export const r1m1NoCandidate = verdict("K-FI-R1M1 no candidate", noRound)
+
+/** R1M1's control: no change (B the same incarnation), so A's checks mark no round. */
+export const r1m1NoChange = verdict("K-FI-R1M1 no change", (judge) => {
+  noRound(judge)
+  judge.that(judge.out(judge.rows("a"), judge.id("t"))?.reconciled_at === null, "A: its task never reconciled")
+})
+
+/**
+ * K-FI-END-RESTART-GRACE, the known side: A restarts inside the grace with U's period ended and B's end in the store.
+ * A's own reading ends the scope first, so U is never claimed again; T closes `relationship ended`; the cause is A's
+ * own N's end (`other`).
+ */
+export const grace = verdict("K-FI-END-RESTART-GRACE", (judge) => {
+  const b = String(judge.fact("b.service"))
+  const [t, u] = [judge.id("t"), judge.id("u")]
+  const restart = Number(judge.fact("a.restart.at"))
+  const before = judge.out(judge.rows("a.before"), u)
+  judge.that(before?.delivery === "owed", "A, before: U owed")
+  judge.that(
+    before!.expires_at < restart && restart - before!.expires_at < peerDefaults.restartGraceMs,
+    "U's period ended while A was down, and A restarted inside the grace",
+  )
+  const atA = judge.rows("a")
+  const after = judge.out(atA, u)
+  judge.that(
+    after?.delivery === "ended" && after.attempts === before!.attempts && after.grace_attempt === null,
+    "A: U ended, never claimed again (no grace attempt)",
+  )
+  const task = judge.out(atA, t)
+  judge.that(
+    task?.task_state === "closed" && task.task_local === "relationship-ended",
+    "A: T closed, relationship ended",
+  )
+  sweptWith(judge, atA, b, "A", "other")
+})
+
+/** K-FI-NH11 (h): N's dispatch lost at `k.open.before-cut`: K never links; links off with N's cause; nothing written. */
+export const nh11h = verdict("K-FI-NH11 (h)", (judge) => {
+  judge.that(judge.fact("a.off") === true, "A's dispatch went off while K was held at its last cut (N1)")
+  judge.that(links(judge.status("held.own"))?.type === "starting", "while held: starting, not on")
+  const off = links(judge.status("off.own"))
+  judge.that(off?.type === "links-off" && off.cause !== "", "after the release: links off, with N's cause")
+  judge.that(refusal(judge.status("send")) === "links-off", "a remote send is refused: links off")
+  judge.that(judge.rows("a").outbox.length === 0, "A: nothing written or claimed")
+})
+
+/** K-FI-NH11 (i): a decision held at its gate while B's dispatch goes off writes nothing. */
+export const nh11i = verdict("K-FI-NH11 (i)", (judge) => {
+  judge.that(judge.fact("b.off") === true, "B's dispatch went off while its decision was held (N1)")
+  const t = judge.id("t")
+  const atB = judge.rows("b")
+  judge.that(
+    judge.receipt(atB, t) === undefined && judge.peerRow(atB, t) === undefined,
+    "B: the held decision wrote nothing (no receipt, no row)",
+  )
+  const row = judge.out(judge.rows("a"), t)
+  judge.that(
+    row?.delivery === "owed" || row?.delivery === "uncertain",
+    "A: its task not taken there (owed, or uncertain if the answer was lost)",
+  )
+})
+
+/** K-FI-NH11 (i)'s control: the decision released before the loss stands. */
+export const nh11iKept = verdict("K-FI-NH11 (i) control", (judge) => {
+  const t = judge.id("t")
+  const atB = judge.rows("b")
+  judge.that(
+    judge.receipt(atB, t)?.decision === "accepted" && judge.peerRow(atB, t) !== undefined,
+    "B: the decision committed before the loss stands",
+  )
+  judge.that(judge.out(judge.rows("a"), t)?.delivery === "accepted", "A: its task accepted")
+})
+
+const guarded = (judge: Judge) => {
+  const s = judge.id("s")
+  reservedStart(judge, judge.rows("b.before"), s, "B, before")
+  judge.that(judge.fact("retirement.result") === "retired", "the helper retired A while B was down")
+  judge.that(
+    Number(judge.fact("guard.held.at")) < Number(judge.fact("guard.released.at")),
+    "the guard's receipts: held, then released",
+  )
+  judge.that(judge.fact("s.held.exists") === false, "while the guard was held: no session for the start")
+  return s
+}
+
+/** K-FI-H2b, the open side: the start waits while the guard is held; after its release the end settles it. */
+export const h2bOpen = verdict("K-FI-H2b open", (judge) => {
+  const s = guarded(judge)
+  const atB = judge.rows("b")
+  tombstoned(judge, atB, s, "B, after the release")
+  sweptWith(judge, atB, String(judge.fact("a.service")), "B")
+})
+
+/** K-FI-H2b, the closed side (seeded): the closed start's input settles natively; no create, no prompt. */
+export const h2bClosed = verdict("K-FI-H2b closed", (judge) => {
+  const s = guarded(judge)
+  const row = judge.peerRow(judge.rows("b"), s)
+  judge.that(
+    row?.state === "stopped" && row.admitted === "withdrawn" && row.created_at === null,
+    "B: the closed start's input settled natively (withdrawn); no session, no prompt",
+  )
+})
+
+const nativeOf = (rows: KRows, from: number, to: number) =>
+  rows.localRows
+    .filter((row) => row.time_created >= from && row.time_created <= to)
+    .sort((x, y) => x.time_created - y.time_created)
+    .map((row) => [row.kind, row.notice, row.state, row.reason, row.admitted, row.created, row.followups])
+const within = (time: number, from: number, to: number) => time >= from && time <= to
+
+/**
+ * K-FI-H2c (the co-owner's C20 (c) condition): with the registry's guard held throughout the peer home's boot, its
+ * native exchange (task, return, message) has the same outcome as with the guard free, within the free one's time.
+ */
+export const h2c = verdict("K-FI-H2c", (judge) => {
+  const [fs, fe, hs, he] = ["free.start", "free.end", "held.start", "held.end"].map((name) => Number(judge.fact(name)))
+  judge.that(
+    Number(judge.fact("guard.held.at")) < hs && he < Number(judge.fact("guard.released.at")),
+    "the guard held through the held boot's exchange",
+  )
+  for (const phase of ["free", "held"])
+    judge.that(
+      Number(judge.fact(`${phase}.stage.ms`)) <= defaults.bootStageMs,
+      `${phase} boot: the native stage within bootStageMs`,
+    )
+  judge.that(Number(judge.fact("held.lag.ms")) < 1_000, "held boot: no synchronous span of 1 s")
+  const [free, held] = [fe - fs, he - hs]
+  judge.that(
+    held <= Math.max(2 * free, free + 2_000),
+    `the held exchange within the free one's range (${held} ms against ${free} ms)`,
+  )
+  for (const name of ["held.task", "held.return", "held.message"])
+    judge.that(!/deferred|busy/i.test(judge.status(name)), `${name}: no deferred or busy text`)
+  const atB = judge.rows("b")
+  const [freeRows, heldRows] = [nativeOf(atB, fs, fe), nativeOf(atB, hs, he)]
+  judge.that(
+    freeRows.length > 0 && JSON.stringify(freeRows) === JSON.stringify(heldRows),
+    "the same native rows in both exchanges (kind, state, admitted)",
+  )
+  judge.that(
+    ![...atB.receipts, ...atB.outbox].some(
+      (row) => within(row.time_created, fs, fe) || within(row.time_created, hs, he),
+    ),
+    "no K receipt or outbox row in either exchange",
+  )
+})
+
+const quietAfter = (judge: Judge, mark: string, reads: boolean) => {
+  judge.that(
+    judge.fact(`${mark}.wakes`) === 0,
+    "A: no worker wake-up over three check periods with no open relationship",
+  )
+  if (reads) judge.that(judge.fact(`${mark}.reads`) === 0, "A: no validity read in that window")
+}
+/** H2d at A: T closed by A's own reading of the store, the scope ended and swept, and nothing else to B. */
+const closedByCheck = (judge: Judge) => {
+  const b = String(judge.fact("b.service"))
+  const t = judge.id("t")
+  const atA = judge.rows("a")
+  const task = judge.out(atA, t)
+  judge.that(
+    task?.task_state === "closed" && task.task_local === "relationship-ended",
+    "A: T closed, relationship ended, by A's own reading of the store",
+  )
+  sweptWith(judge, atA, b, "A", "other")
+  judge.that(
+    atA.outbox.every((row) => row.peer_service !== b || row.id === t),
+    "A: no other item for B and no call toward it (no hint produced, by construction)",
+  )
+  quietAfter(judge, "after", false)
+}
+/** H2d at B: its K-aware boot cancels T, records exactly one close report `ended`, never sent. */
+const holderSide = (judge: Judge) => {
+  const t = judge.id("t")
+  const atB = judge.rows("b")
+  cancelledByEnd(judge, atB, t, "B")
+  const reports = reportsFor(atB, t)
+  judge.that(
+    reports.length === 1 && reports[0]!.delivery === "ended" && reports[0]!.attempts === 0,
+    "B: exactly one close report, ended, never sent",
+  )
+}
+
+/** K-FI-H2d, A's links off: the check ends the scope with no hint. */
+export const h2dOff = verdict("K-FI-H2d off", (judge) => {
+  judge.that(links(judge.status("off.own"))?.type === "links-off", "A's links line reads off")
+  closedByCheck(judge)
+  holderSide(judge)
+})
+
+/** K-FI-H2d, A linked: the same, with no exchange with B. */
+export const h2dLinked = verdict("K-FI-H2d linked", (judge) => {
+  judge.that(links(judge.status("linked.own"))?.type === "on", "A's links line reads on")
+  closedByCheck(judge)
+  holderSide(judge)
+})
+
+/** K-FI-H2d's confusable side and idle-valid control: nothing ended closes nothing; idle, no wake and no read. */
+export const h2dKept = verdict("K-FI-H2d control", (judge) => {
+  const b = String(judge.fact("b.service"))
+  const atA = judge.rows("a")
+  judge.that(scopesWith(atA, b)[0]?.state === "valid", "A: its scope with B still valid")
+  const task = judge.out(atA, judge.id("t"))
+  judge.that(task?.task_state === "returned" && task.return_id !== null, "A: T returned by B, not closed")
+  quietAfter(judge, "idle", true)
+})
+
+/** K-FI-H2d, the held side (N4a): the check reads the held scope, finds the end and closes T. */
+export const h2dHeld = verdict("K-FI-H2d held", (judge) => {
+  const listed = scopes(judge.status("a.held"))
+  judge.that(listed.length > 0 && listed.every((line) => line.state === "held"), "A's scope with B read held")
+  closedByCheck(judge)
+})
+
+/** K-FI-R1H2, the crash side: refused downgrade; the K-aware boot settles the start; pre-K then creates nothing. */
+export const r1h2 = verdict("K-FI-R1H2", (judge) => {
+  const s = judge.id("s")
+  reservedStart(judge, judge.rows("b.before"), s, "B, before")
+  judge.that(judge.fact("downgrade.allowed") === false, "the downgrade check refused while B's sweep was unproven")
+  judge.that(completion(judge.status("b.done")) === "done", "after B's K-aware boot its completion line reads done")
+  tombstoned(judge, judge.rows("b.k"), s, "B, K-aware")
+  const prek = judge.peerRow(judge.rows("b.prek"), s)
+  judge.that(
+    prek?.created_at === null && prek.admitted === "withdrawn",
+    "B, pre-K: no session created for the start, nothing re-admitted",
+  )
+})
+
+/** K-FI-R1H2's hazard: the pre-K build on the unswept crash state creates the start's session (the cut is real). */
+export const r1h2Hazard = verdict("K-FI-R1H2 hazard", (judge) => {
+  const s = judge.id("s")
+  reservedStart(judge, judge.rows("b.before"), s, "B, before")
+  judge.that(
+    judge.peerRow(judge.rows("b.prek"), s)?.created_at !== null,
+    "the pre-K build created the start's session on the unswept state",
+  )
+})
+
+/** K-FI-R1H2, the done side: no crash; B's completion reads done at once, with A stopped. */
+export const r1h2Done = verdict("K-FI-R1H2 done", (judge) => {
+  const atB = judge.rows("b")
+  judge.that(completion(judge.status("b.done")) === "done", "B's completion line reads done")
+  cancelledByEnd(judge, atB, judge.id("s"), "B")
+  sweptWith(judge, atB, String(judge.fact("a.service")), "B")
+})
+
+/** K-FI-NH4 (p): an admitted message reverted unread, then the end: withdrawn by the sweep; pre-K re-admits nothing. */
+export const nh4p = verdict("K-FI-NH4 (p)", (judge) => {
+  const m = judge.id("m")
+  judge.that(judge.peerRow(judge.rows("b.before"), m)?.admitted === "admitted", "B, before: the message admitted")
+  judge.that(completion(judge.status("b.done")) === "done", "B's completion line reads done")
+  withdrawnByEnd(judge, judge.rows("b.k"), m, "B, K-aware")
+  withdrawnByEnd(judge, judge.rows("b.prek"), m, "B, after the pre-K boot")
+})
+
+/** K-CTL-6 (a labelled unsafe bypass): a Stop on the pre-K build; the re-upgraded K's backstop writes the one report. */
+export const ctl6 = verdict("K-CTL-6", (judge) => {
+  const t = judge.id("t")
+  const prek = judge.rows("b.prek")
+  judge.that(judge.peerRow(prek, t)?.state === "stopped", "B, pre-K: the user's Stop closed T natively")
+  judge.that(reportsFor(prek, t).length === 0, "B, pre-K: no report written")
+  const reports = reportsFor(judge.rows("b"), t)
+  judge.that(
+    reports.length === 1 && reports[0]!.delivery === "accepted" && reports[0]!.attempts === 1,
+    "B, re-upgraded: the backstop wrote the one missing report, sent once",
+  )
+  judge.that(judge.out(judge.rows("a"), t)?.task_state === "stopped", "A: T reads stopped")
+})
+
+/**
+ * K-FI-NH10's remaining checks: a copy's inherited uncertain and reserved items expire as "may have reached", never
+ * "not delivered"; after its fresh enrolment one notice per session holding inherited work.
+ */
+export const nh10Exposed = verdict("K-FI-NH10 exposed", (judge) => {
+  judge.that(links(judge.status("copy.off.own"))?.type === "links-off", "the copy's links line reads off")
+  const off = judge.rows("copy.off")
+  const start = judge.out(off, judge.id("r"))
+  judge.that(
+    start?.kind === "start" &&
+      start.delivery === "expired" &&
+      start.admission === "reserved" &&
+      start.first_sent_at !== null,
+    "the copy: the reserved start expired, exposed",
+  )
+  const tasks = off.outbox.filter((row) => row.kind === "task")
+  judge.that(
+    tasks.length === 1 && tasks[0]!.delivery === "expired" && tasks[0]!.first_sent_at !== null,
+    "the copy: the task found in flight expired, exposed",
+  )
+  judge.that(judge.fact("unknown") === 1 && judge.fact("reserved") === 1, "one 'may have reached' notice for each")
+  judge.that(judge.fact("not") === 0, 'never "not delivered"')
+  judge.that(judge.fact("copied") === 1, "after the enrolment: one notice for the session holding inherited work")
+  const atCopy = judge.rows("copy")
+  judge.that(
+    atCopy.scopes.length > 0 && atCopy.scopes.every((scope) => endedAndSwept(scope) && scope.end_cause === "copy"),
+    "the enrolled copy: every inherited scope ended (copy) and swept",
+  )
+  judge.that(
+    atCopy.outbox.every((row) => row.attempts === off.outbox.find((was) => was.id === row.id)?.attempts),
+    "the enrolled copy: nothing sent",
+  )
+})
+
+/** Co-owner check 1: N's old-profile reader lets K end the scope positively; the start never prepared. */
+export const check1 = verdict("K-H-CHECK-1", (judge) => {
+  const atB = judge.rows("b")
+  sweptWith(judge, atB, String(judge.fact("a.service")), "B")
+  tombstoned(judge, atB, judge.id("s"), "B")
+})
+
+/** Co-owner check 1's control: without the reader N's fact is unavailable; nothing ends and the start waits. */
+export const check1Kept = verdict("K-H-CHECK-1 control", (judge) => {
+  const s = judge.id("s")
+  const atB = judge.rows("b")
+  judge.that(links(judge.status("b.off"))?.type === "links-off", "B's links line reads off")
+  judge.that(scopesWith(atB, String(judge.fact("a.service")))[0]?.state !== "ended", "B: its scope not ended")
+  reservedStart(judge, atB, s, "B")
+})
+
+/** Co-owner check 2: no K storage while N's home lease is held; after its release K stores and links. */
+export const check2 = verdict("K-H-CHECK-2", (judge) => {
+  judge.that(judge.fact("held.storage") === 0, "while the lease was held: K's branch did not store")
+  judge.that(judge.fact("after.storage") === 1, "after the release: K's branch stored once")
+  judge.that(links(judge.status("linked.own"))?.type === "on", "A linked")
+  const present = judge.rows("a").present
+  judge.that(present.scope && present.receipts && present.outbox && present.peerColumns, "A: K's storage complete")
+})
+
+/** K's verdicts, by K's case name. */
 export const verdicts = {
   "K-H-SMOKE": smoke,
   "K-T-COLLECTOR": collector,
@@ -634,6 +1275,42 @@ export const verdicts = {
   "K-FI-S83": leaveOffline,
   "K-FI-END-COPY-OWNER": copyOwner,
   "K-FI-NH10": copyHeld,
+  "K-H-RETRY": retryPending,
+  "K-H-RETRY control": retryInline,
+  "K-H-PASSIVE": passiveHeld,
+  "K-H-PASSIVE control": passiveFirst,
+  "K-FI-S72": s72,
+  "K-FI-S72 fenced": s72Fenced,
+  "K-FI-S72 control": s72Kept,
+  "K-FI-S74": s74,
+  "K-FI-S75": s75,
+  "K-FI-RK2c": rk2cOnce,
+  "K-FI-RK2c every": rk2cEvery,
+  "K-FI-RK2c resume step": rk2cResume,
+  "K-FI-RK2c shutdown": rk2cShutdown,
+  "K-FI-R1M1 restart": r1m1,
+  "K-FI-R1M1 no candidate": r1m1NoCandidate,
+  "K-FI-R1M1 no change": r1m1NoChange,
+  "K-FI-END-RESTART-GRACE": grace,
+  "K-FI-NH11 (h)": nh11h,
+  "K-FI-NH11 (i)": nh11i,
+  "K-FI-NH11 (i) control": nh11iKept,
+  "K-FI-H2b open": h2bOpen,
+  "K-FI-H2b closed": h2bClosed,
+  "K-FI-H2c": h2c,
+  "K-FI-H2d off": h2dOff,
+  "K-FI-H2d linked": h2dLinked,
+  "K-FI-H2d control": h2dKept,
+  "K-FI-H2d held": h2dHeld,
+  "K-FI-R1H2": r1h2,
+  "K-FI-R1H2 hazard": r1h2Hazard,
+  "K-FI-R1H2 done": r1h2Done,
+  "K-FI-NH4 (p)": nh4p,
+  "K-CTL-6": ctl6,
+  "K-FI-NH10 exposed": nh10Exposed,
+  "K-H-CHECK-1": check1,
+  "K-H-CHECK-1 control": check1Kept,
+  "K-H-CHECK-2": check2,
 } as const
 
 export type CaseName = keyof typeof verdicts

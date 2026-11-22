@@ -1,11 +1,13 @@
 // ACF: CP-ocp-113 slice 8 (CP-ocp-115's H cases). K's case plans: for each of K's H cases, its homes and the steps
 // in order (which home, which session, which tool and arguments, what to wait for), and the names under which the
 // harness records what K's verdict reads (`verdicts.ts`). CP-ocp-115 runs the steps: the processes, roots, turns and
-// the child's hold, fail, interrupt and kill actions are its own (CP-ocp-115 §3). Tranche 1. Synthetic texts only.
+// the child's hold, fail, interrupt and kill actions are its own (CP-ocp-115 §3). Tranches 1 and 2. Synthetic texts.
 import type { KCut, KTestControls } from "@opencode/core/acf/interlink/contract"
 import type { CaseName, Until } from "./verdicts"
 
 export type Home = "a" | "b" | "copy"
+/** One of N's cuts on the same carrier (`n.lease.acquired`, `n.store.validity-return`, ...): N's names, N's port. */
+export type NCut = `n.${string}`
 
 /**
  * A value resolved when its step runs: a fact the harness recorded (`<home>.service`, `<home>.project`), a session a
@@ -16,9 +18,13 @@ export type Ref = { readonly fact: string } | { readonly session: string } | { r
 export type Arg = string | number | boolean | Ref
 export type Args = Readonly<Record<string, Arg | readonly Arg[]>>
 
-/** One of K's cuts, at a boot or armed on a running home: hold until released, fail, interrupt, or kill the process. */
+/**
+ * One of K's cuts (or N's, by its name), at a boot or armed on a running home: hold until released, fail, interrupt,
+ * or kill the process. A cut with no rule is still reported to the harness as passed (`observe`); `count` reads those.
+ * A `once` rule is spent when it fires, so a second rule may be armed on the same cut while its hold is outstanding.
+ */
 export interface Cut {
-  readonly cut: KCut
+  readonly cut: KCut | NCut
   readonly action: "hold" | "fail" | "interrupt" | "kill"
   readonly fire: "once" | "every"
 }
@@ -27,16 +33,30 @@ export interface Boot {
   readonly cuts?: readonly Cut[]
   readonly settings?: KTestControls["settings"]
   readonly listenerOff?: true
+  /**
+   * The build the home runs: the product under test by default; `pre-K`, the native line before K (acf-main-v2
+   * `7871ef6294`, CP-ocp-113 §15.1); `stale-reader` and `stale-no-reader`, N's 1a-local-only reader build and the same
+   * without the reader (CP-ocp-115 H-CUTOVER, CP-ocp-114 N-H-OFFLINE-PROFILE).
+   */
+  readonly build?: "pre-K" | "stale-reader" | "stale-no-reader"
+  /** CP-ocp-115's slow native preparation (S74): each native first prompt on this boot waits this long in a hook. */
+  readonly slowPromptMs?: number
 }
 
 /** What a session's scripted model does when the named input arrives (its text contains `to`). */
 export type Reply = { readonly text: string } | { readonly tool: "interlink"; readonly args: Args; readonly as: string }
 
 export type Step =
-  /** Start a stopped home. */
-  | { readonly step: "start"; readonly home: Home; readonly boot?: Boot }
-  /** Stop a running home, gracefully. */
-  | { readonly step: "stop"; readonly home: Home }
+  /**
+   * Start a stopped home, on its own port again. `as` records `<as>.ready.ms` (launch to the authenticated `/api/info`),
+   * `<as>.stage.ms` (the native boot stage's own duration, from the child) and `<as>.lag.ms` (the longest synchronous
+   * span the harness observed in the child during that boot).
+   */
+  | { readonly step: "start"; readonly home: Home; readonly boot?: Boot; readonly as?: string }
+  /** Stop a running home, gracefully; `whileHeld` stops it with a reached hold still held (the stop interrupts it). */
+  | { readonly step: "stop"; readonly home: Home; readonly whileHeld?: true }
+  /** Wait until the home's child carried out the armed `kill` at the cut, and confirm the process ended. */
+  | { readonly step: "killed"; readonly home: Home; readonly cut: KCut | NCut }
   /**
    * CP-ocp-114's helper on a stopped home. Records `<as>.result` (the reply's type) and, for `enroll`, the home's
    * new `<home>.service`. `background` starts it and goes on (`helper-done` waits); `when` runs it only if a fact
@@ -85,8 +105,78 @@ export type Step =
   /** Arm a cut on a running home. */
   | { readonly step: "arm"; readonly home: Home; readonly cut: Cut }
   /** Wait until the home reports the cut reached; `release` lets a held cut go on. */
-  | { readonly step: "reached"; readonly home: Home; readonly cut: KCut }
-  | { readonly step: "release"; readonly home: Home; readonly cut: KCut }
+  | { readonly step: "reached"; readonly home: Home; readonly cut: KCut | NCut }
+  | { readonly step: "release"; readonly home: Home; readonly cut: KCut | NCut }
+  /** Remember where the home's reported cuts stand now, for a later `count`. */
+  | { readonly step: "mark"; readonly home: Home; readonly as: string }
+  /** How many times the running home's child passed the cut (any action) since the mark (or its start): `facts[as]`. */
+  | {
+      readonly step: "count"
+      readonly home: Home
+      readonly cut: KCut | NCut
+      readonly since?: string
+      readonly as: string
+    }
+  /** The harness's own clock now, in epoch milliseconds: `facts[as]`. */
+  | { readonly step: "clock"; readonly as: string }
+  /**
+   * N1 (CP-ocp-115, the F5 assessment): close the running home's own issued N listener after N opened it, witnessed
+   * (`facts[<as>]` true once the loss is observed). N's dispatch goes off; native keeps answering.
+   */
+  | { readonly step: "n-off"; readonly home: Home; readonly as: string }
+  /**
+   * N2: a short-lived owned holder takes the shared registry's real guard (`Vault.read()`) and keeps it until
+   * `store-release`. Records `<as>.held.at` and `<as>.released.at`, the harness's receipts of each, in epoch ms.
+   */
+  | { readonly step: "store-hold"; readonly as: string }
+  | { readonly step: "store-release"; readonly as: string }
+  /**
+   * N4a, N's signed fixture through N's own writer: `equivocate` publishes a conflicting equal-highest address version
+   * for the home (every peer's view of it reads `held`); `resolve` publishes a clean higher version (valid again, the
+   * same admission pair). Records `<as>.at`.
+   */
+  | { readonly step: "conflict"; readonly home: Home; readonly action: "equivocate" | "resolve"; readonly as: string }
+  /**
+   * The separate native notice (a stored notice in the session) that names the recorded call's item, waited for
+   * within `within` ms; its text is recorded as `status[as]`. A `call` followed by this step for the same item
+   * returns at the tool's own output and does not wait for the notice itself.
+   */
+  | {
+      readonly step: "notice"
+      readonly home: Home
+      readonly session: string
+      readonly item: string
+      readonly contains: string
+      readonly within: number
+      readonly as: string
+    }
+  /** How many of the session's stored notices contain `contains` (and name the item, when given): `facts[as]`. */
+  | {
+      readonly step: "notices"
+      readonly home: Home
+      readonly session: string
+      readonly item?: string
+      readonly contains: string
+      readonly as: string
+    }
+  /**
+   * Native's own account of the session a first task made: the recorded call's item (a start's session at its
+   * recipient), or the local start whose first prompt is `prompt`. Records `<as>.exists`, `<as>.prompted` (its first
+   * prompt is a user message there) and `<as>.at` (epoch ms), read through native's API on the running home.
+   */
+  | {
+      readonly step: "probe"
+      readonly home: Home
+      readonly as: string
+      readonly item?: string
+      readonly prompt?: string
+    }
+  /** Native's revert of the session to before the recorded item's message (a user's revert). */
+  | { readonly step: "revert"; readonly home: Home; readonly session: string; readonly item: string }
+  /** A labelled seed (`seeds.ts`) on a stopped home: what no real turn reaches; the rows it wrote are reported. */
+  | { readonly step: "seed"; readonly home: Home; readonly seed: "close-reserved-start"; readonly item: string }
+  /** N's fixture for co-owner check 1: the store's later profile, in which `of`'s admission is ended (N's stub). */
+  | { readonly step: "n-fixture"; readonly name: "later-profile-end"; readonly of: Home }
   /** The user's Stop of the session's running turn. */
   | { readonly step: "stop-session"; readonly home: Home; readonly session: string }
   /** K's rows from a stopped home's database (`read.ts`), recorded as `rows[as]`. */
@@ -534,7 +624,924 @@ const copied: Plan = {
     "The owed item expires before the copy's enrolment, so its one-notice-per-session check and the uncertain/reserved 'may have reached' negative are tranche 2's.",
 }
 
-/** Tranche 1's plans, by K's case name. */
+// --- Tranche 2 -------------------------------------------------------------------------------------------------------
+
+const start = (to: Home, prompt: string): Args => ({
+  kind: "task",
+  service: service(to),
+  target_project: { fact: `${to}.project` },
+  agent: "fixture",
+  prompt,
+})
+const message = (to: Home, session: string, prompt: string): Args => ({
+  kind: "message",
+  service: service(to),
+  sessionID: at(session),
+  prompt,
+})
+const own = (home: Home, session: string, until: Until, as?: string, within?: number) =>
+  status(home, session, until, as, {}, within)
+/** A call the session's scripted model makes in a turn the harness only starts, so the plan goes on while it runs. */
+const inTurn = (home: Home, session: string, args: Args, as: string, cue: string): readonly Step[] => [
+  { step: "reply", home, to: cue, with: { tool: "interlink", args, as } },
+  { step: "prompt", home, session, text: cue },
+]
+/**
+ * R-PENDING-START (tranche-2 research §2.1): `from`'s start to `to`, whose reservation commits at `to`, which then dies
+ * at its finisher's authorization, before any session exists. `to` passes its `k.tx.before-commit` twice, the
+ * reservation's decision and then the authorization, and runs no other K transaction between them (it holds no owed
+ * item, and re-driving a waiting input takes none). The verdicts check the state this leaves; a run without it is
+ * invalid, not passed.
+ */
+const pendingStart = (from: Home, caller: string, to: Home, prompt: string, as: string): readonly Step[] => [
+  { step: "arm", home: to, cut: { cut: "k.tx.before-commit", action: "hold", fire: "once" } },
+  ...inTurn(from, caller, start(to, prompt), as, `Fixture begin ${as}`),
+  { step: "reached", home: to, cut: "k.tx.before-commit" },
+  { step: "arm", home: to, cut: { cut: "k.tx.before-commit", action: "kill", fire: "once" } },
+  { step: "release", home: to, cut: "k.tx.before-commit" },
+  { step: "killed", home: to, cut: "k.tx.before-commit" },
+  { step: "settle", home: from, session: caller },
+]
+const swept = (home: Home, session: string, as?: string) => peers(home, session, { scopes: "ended" }, as)
+
+/**
+ * K-H-RETRY: the pending shape of a cancel, live. N's registry guard is held across A's cancel, so its inline claim
+ * reads busy and the item stays owed; the tool answers with the pending acknowledgement. The worker's own claims read
+ * busy on K's reread steps while the guard is held; after its release the next step claims and the cancel lands, with
+ * B's receipt and A's separate notice as in the inline case. A's minute check is set to ten minutes, so nothing but
+ * the busy backoff can wake A's worker for the cancel.
+ */
+const queuedAtB: readonly Step[] = [
+  { step: "session", home: "a", as: "a.caller" },
+  { step: "session", home: "b", as: "b.queue" },
+  { step: "reply", home: "b", to: "Fixture retry busy", with: { text: "Fixture retry busy done" }, hold: true },
+  send("a", "a.caller", task("b", "b.queue", "Fixture retry busy"), "busy"),
+  send("a", "a.caller", { ...task("b", "b.queue", "Fixture retry queued"), delivery: "queue" }, "queued"),
+  record("a", "a.caller", "queued", { delivery: "accepted" }),
+]
+const retryEnd: readonly Step[] = [
+  {
+    step: "notice",
+    home: "a",
+    session: "a.caller",
+    item: "queued",
+    contains: "Cancel of",
+    within: 30_000,
+    as: "cancel.notice",
+  },
+  { step: "unhold", home: "b", to: "Fixture retry busy" },
+  { step: "settle", home: "b", session: "b.queue" },
+  record("a", "a.caller", "queued", { task: "cancelled" }),
+  { step: "stop", home: "a" },
+  { step: "read", home: "a", as: "a" },
+  { step: "stop", home: "b" },
+  { step: "read", home: "b", as: "b" },
+]
+const RETRY_SETUP = {
+  a: { state: "linked", boot: { settings: { peer: { openCheckMs: 10 * MINUTE } } } },
+  b: linked,
+} as const
+
+const retry: Plan = {
+  case: "K-H-RETRY",
+  setup: RETRY_SETUP,
+  steps: [
+    ...queuedAtB,
+    { step: "store-hold", as: "guard" },
+    send("a", "a.caller", { cancel: item("queued") }, "cancel"),
+    {
+      step: "elapse",
+      ms: 4_000,
+      why: "the worker's own claims of the cancel read busy on K's reread steps (1 s, 2 s)",
+    },
+    { step: "store-release", as: "guard" },
+    ...retryEnd,
+  ],
+  notes:
+    "The cancel step takes A's exact pending acknowledgement while the guard and B's reply are held; then the guard is released; then the separate accepted notice and the stopped receipts; then B is unheld. The bound is read from the released-guard receipt to the landed attempt's claim time in A's stopped snapshot (`verdicts.ts`, RETRY_SLACK_MS).",
+}
+
+const retryInline: Plan = {
+  case: "K-H-RETRY control",
+  setup: RETRY_SETUP,
+  steps: [...queuedAtB, send("a", "a.caller", { cancel: item("queued") }, "cancel"), ...retryEnd],
+  notes: "No holder: the inline claim takes the cancel at once (the inline shape K-H-SMOKE sampled).",
+}
+
+/**
+ * K-H-PASSIVE: a retried accepted delivery's passive stored notice (`dispatch.ts:612-616`, written by `tell` as a
+ * native `notice` row, `notice` `delivery`, `wake` false). Its first claim commits (attempt 1) and is held at
+ * `k.claim.after-commit`; N's guard is taken; released, N's pre-send sample reads busy and answers `notSent` before any
+ * byte (`transport.ts:891-892`); the guard is released and the worker's retry (attempt 2, K's first retry step) is
+ * accepted. The control's first attempt is accepted: no passive notice.
+ */
+const passive = (held: boolean): Plan => ({
+  case: held ? "K-H-PASSIVE" : "K-H-PASSIVE control",
+  setup: { a: linked, b: linked },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    { step: "session", home: "b", as: "b.r" },
+    { step: "reply", home: "b", to: "Fixture passive note", with: { text: "Fixture passive note read" } },
+    ...(held
+      ? [{ step: "arm", home: "a", cut: { cut: "k.claim.after-commit", action: "hold", fire: "once" } } as Step]
+      : []),
+    ...inTurn("a", "a.caller", message("b", "b.r", "Fixture passive note"), "note", "Fixture begin note"),
+    ...(held
+      ? ([
+          { step: "reached", home: "a", cut: "k.claim.after-commit" },
+          { step: "store-hold", as: "guard" },
+          { step: "release", home: "a", cut: "k.claim.after-commit" },
+        ] as Step[])
+      : []),
+    { step: "settle", home: "a", session: "a.caller" },
+    ...(held
+      ? ([
+          { step: "store-release", as: "guard" },
+          {
+            step: "notice",
+            home: "a",
+            session: "a.caller",
+            item: "note",
+            contains: "was delivered to",
+            within: 45_000,
+            as: "delivered",
+          },
+        ] as Step[])
+      : []),
+    { step: "settle", home: "b", session: "b.r" },
+    {
+      step: "notices",
+      home: "a",
+      session: "a.caller",
+      item: "note",
+      contains: "was delivered to",
+      as: "delivered.count",
+    },
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+  ],
+  notes:
+    "Read point: A's stopped snapshot, the native row (`localRows`) with kind `notice`, `notice` `delivery`, `task` = the message's ID and `wake` false, which the message's outbox row names in `told`; CP-ocp-115's collector corpus takes it from here.",
+})
+const passiveHeld = passive(true)
+const passiveFirst = passive(false)
+
+/** S72: an accepted message waiting and a reserved start at B, A's retirement persisted while B was down. */
+const S72_B = { state: "linked", boot: { settings: { peer: { sampleAgeMs: -1 } } } } as const
+const waitingAtB: readonly Step[] = [
+  { step: "session", home: "a", as: "a.caller" },
+  { step: "session", home: "b", as: "b.r" },
+  send("a", "a.caller", message("b", "b.r", "Fixture S72 message"), "m"),
+]
+const S72_NOTE =
+  "At B every sample is stale (`sampleAgeMs: -1`, the guard's test being now - at > sampleAgeMs), so the accepted message waits, pending. No reply is armed at B for the message or the start until the plan says, so any turn there fails the run."
+
+const s72: Plan = {
+  case: "K-FI-S72",
+  setup: { a: linked, b: S72_B },
+  steps: [
+    ...waitingAtB,
+    ...pendingStart("a", "a.caller", "b", "Fixture S72 start", "s"),
+    { step: "read", home: "b", as: "b.before" },
+    { step: "stop", home: "a" },
+    { step: "helper", home: "a", action: "retire", as: "retirement" },
+    { step: "start", home: "b" },
+    { step: "session", home: "b", as: "b.view" },
+    swept("b", "b.view"),
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+  ],
+  notes: `${S72_NOTE} B restarts with defaults: its worker's reread applies the end before anything waiting is admitted or prepared (F3).`,
+}
+
+const s72Fenced: Plan = {
+  case: "K-FI-S72 fenced",
+  setup: { a: linked, b: S72_B },
+  steps: [
+    ...waitingAtB,
+    { step: "arm", home: "b", cut: { cut: "k.end.after-fence", action: "kill", fire: "once" } },
+    { step: "stop", home: "a" },
+    { step: "helper", home: "a", action: "retire", as: "retirement" },
+    { step: "killed", home: "b", cut: "k.end.after-fence" },
+    { step: "read", home: "b", as: "b.fenced" },
+    { step: "start", home: "b" },
+    { step: "session", home: "b", as: "b.view" },
+    swept("b", "b.view"),
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+  ],
+  notes: `${S72_NOTE} B's reread of the waiting message's scope reads the end and commits the fence, and B dies there, before the sweep; its next boot sweeps the ended scope before \`classified\` (\`classify\`'s \`sweepEnded\`).`,
+}
+
+const s72Kept: Plan = {
+  case: "K-FI-S72 control",
+  setup: { a: linked, b: S72_B },
+  steps: [
+    ...waitingAtB,
+    ...pendingStart("a", "a.caller", "b", "Fixture S72 start", "s"),
+    { step: "read", home: "b", as: "b.before" },
+    { step: "reply", home: "b", to: "Fixture S72 message", with: { text: "Fixture S72 message read" } },
+    { step: "reply", home: "b", to: "Fixture S72 start", with: { text: "Fixture S72 start read" } },
+    { step: "start", home: "b" },
+    { step: "settle", home: "b", session: "b.r" },
+    record("a", "a.caller", "s", { delivery: "accepted" }),
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+  ],
+  notes: `${S72_NOTE} No retirement: B restarts with defaults, admits the message and prepares the start; the start's session title is the harness's to answer.`,
+}
+
+/** S74: a native first preparation held past K's shortened `bootStageMs`, with a peer start pending at the same boot. */
+const SLOW = 20_000
+const s74: Plan = {
+  case: "K-FI-S74",
+  setup: { a: linked, b: linked },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    { step: "session", home: "b", as: "b.caller" },
+    ...pendingStart("b", "b.caller", "a", "Fixture S74 peer", "peer"),
+    // A boot on which K's branch fails every time, so nothing prepares the peer start, while a native local start is
+    // made and held in the slow hook; the stop leaves it reserved, its first prompt not admitted.
+    {
+      step: "start",
+      home: "a",
+      boot: { cuts: [{ cut: "k.branch.after-prepass", action: "fail", fire: "every" }], slowPromptMs: SLOW },
+    },
+    ...inTurn(
+      "a",
+      "a.caller",
+      { kind: "task", target_project: { fact: "a.project" }, agent: "fixture", prompt: "Fixture S74 local" },
+      "local",
+      "Fixture begin local",
+    ),
+    { step: "elapse", ms: 3_000, why: "the local start's first prompt is held in the fixture's hook" },
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a.before" },
+    { step: "reply", home: "a", to: "Fixture S74 local", with: { text: "Fixture S74 local read" } },
+    { step: "reply", home: "a", to: "Fixture S74 peer", with: { text: "Fixture S74 peer read" } },
+    { step: "start", home: "a", boot: { settings: { bootStageMs: 1_000 }, slowPromptMs: SLOW } },
+    { step: "session", home: "a", as: "a.view" },
+    own("a", "a.view", { links: "on" }, "linked.own"),
+    { step: "clock", as: "linked.at" },
+    { step: "probe", home: "a", prompt: "Fixture S74 local", as: "local.linked" },
+    { step: "elapse", ms: SLOW + 5_000, why: "both held first prompts land" },
+    { step: "probe", home: "a", prompt: "Fixture S74 local", as: "local.after" },
+    { step: "probe", home: "a", item: "peer", as: "peer.after" },
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+  ],
+  notes:
+    "CP-ocp-115 chooses the slow native preparation (a fixture prompt hook); every first prompt on those boots waits in it, the peer start's included. Shutdown during both stays at its D test (LS-M02). The start sessions' titles are the harness's to answer.",
+}
+
+/** S75: a close committed before a crash, its report due; a remote send before `linked` refused, then made. */
+const s75: Plan = {
+  case: "K-FI-S75",
+  setup: { a: linked, b: linked },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    { step: "session", home: "a", as: "a.r" },
+    { step: "session", home: "b", as: "b.h" },
+    { step: "session", home: "b", as: "b.s" },
+    { step: "reply", home: "b", to: "Fixture S75 task", with: { text: "Fixture S75 task read" }, hold: true },
+    send("a", "a.caller", task("b", "b.h", "Fixture S75 task"), "t"),
+    { step: "arm", home: "b", cut: { cut: "k.report.before-write", action: "kill", fire: "once" } },
+    // The user's Stop closes T natively (and marks its report due); B dies before K writes the report.
+    { step: "stop-session", home: "b", session: "b.h" },
+    { step: "killed", home: "b", cut: "k.report.before-write" },
+    { step: "start", home: "b", boot: { cuts: [{ cut: "k.resume.before-gate", action: "hold", fire: "once" }] } },
+    { step: "reached", home: "b", cut: "k.resume.before-gate" },
+    send("b", "b.s", message("a", "a.r", "Fixture S75 note"), "pre"),
+    { step: "clock", as: "b.release.at" },
+    { step: "release", home: "b", cut: "k.resume.before-gate" },
+    own("b", "b.s", { links: "on" }),
+    record("a", "a.caller", "t", { task: "stopped" }),
+    { step: "reply", home: "a", to: "Fixture S75 note", with: { text: "Fixture S75 note read" } },
+    send("b", "b.s", message("a", "a.r", "Fixture S75 note"), "post"),
+    { step: "settle", home: "a", session: "a.r" },
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+  ],
+  notes:
+    "K's row has the stage close the row; here the close commits before the crash with its report due, K's own alternative ('marked, or found by the backstop'). A's notice for the stopped task is the harness's to answer.",
+}
+
+/** RK2c: a native wake owed at boot (a local message killed after its enqueue) beside K's failing branch. */
+const wakeAtBoot: readonly Step[] = [
+  { step: "session", home: "a", as: "a.x" },
+  { step: "session", home: "a", as: "a.y" },
+  { step: "arm", home: "a", cut: { cut: "il.admit.after-enqueue", action: "kill", fire: "once" } },
+  ...inTurn("a", "a.x", { kind: "message", sessionID: at("a.y"), prompt: "Fixture RK2c wake" }, "wake", "Fixture go"),
+  { step: "killed", home: "a", cut: "il.admit.after-enqueue" },
+  { step: "reply", home: "a", to: "Fixture RK2c wake", with: { text: "Fixture RK2c wake read" } },
+]
+const rk2c = (name: CaseName, cut: Cut, links: Until, as: string, extra: readonly Step[] = []): Plan => ({
+  case: name,
+  setup: { a: linked, b: linked },
+  steps: [
+    { step: "session", home: "b", as: "b.holder" },
+    ...wakeAtBoot,
+    { step: "start", home: "a", boot: { cuts: [cut] } },
+    { step: "settle", home: "a", session: "a.y" },
+    own("a", "a.x", links, as),
+    ...extra,
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+  ],
+  notes:
+    "The wake is native's: the stage's reconcile settles the killed message and afterRecovery wakes a.y. The harness records each boot cut's hits at the stop as `<home>.<cut>.<action>`.",
+})
+const rk2cOnce = rk2c(
+  "K-FI-RK2c",
+  { cut: "k.branch.after-prepass", action: "fail", fire: "once" },
+  { links: "on" },
+  "linked.own",
+)
+const rk2cEvery = rk2c(
+  "K-FI-RK2c every",
+  { cut: "k.branch.after-prepass", action: "fail", fire: "every" },
+  { links: "failed" },
+  "failed.own",
+)
+const rk2cResume = rk2c(
+  "K-FI-RK2c resume step",
+  { cut: "k.resume.before-gate", action: "fail", fire: "once" },
+  { links: "links-off" },
+  "off.own",
+  [send("a", "a.x", task("b", "b.holder", "Fixture RK2c refused"), "send")],
+)
+const rk2cShutdown: Plan = {
+  case: "K-FI-RK2c shutdown",
+  setup: { a: linked, b: linked },
+  steps: [
+    ...wakeAtBoot,
+    { step: "start", home: "a", boot: { cuts: [{ cut: "k.branch.after-prepass", action: "hold", fire: "once" }] } },
+    { step: "reached", home: "a", cut: "k.branch.after-prepass" },
+    { step: "settle", home: "a", session: "a.y" },
+    { step: "stop", home: "a", whileHeld: true },
+    { step: "read", home: "a", as: "a" },
+  ],
+  notes:
+    "The stop with K's branch held interrupts both halves; the harness records `a.stop` as `graceful` when the process exits within its graceful bound, `forced` otherwise.",
+}
+
+/** R1M1's restart side: B's new incarnation on the same endpoint, sampled by A's minute check, marks one round. */
+const R1M1_A = { state: "linked", boot: { settings: { peer: { openCheckMs: 5_000 } } } } as const
+const R1M1_B = {
+  state: "linked",
+  boot: { settings: { peer: { settlementPeriodMs: 20_000, restartGraceMs: 0 } } },
+} as const
+const heldTask = (name: string): readonly Step[] => [
+  { step: "session", home: "a", as: "a.caller" },
+  { step: "session", home: "b", as: "b.h" },
+  { step: "reply", home: "b", to: `Fixture ${name} task`, with: { text: `Fixture ${name} task read` } },
+  send("a", "a.caller", task("b", "b.h", `Fixture ${name} task`), "t"),
+  { step: "settle", home: "b", session: "b.h" },
+  record("a", "a.caller", "t", { delivery: "accepted" }),
+]
+const told: readonly Step[] = [
+  {
+    step: "notice",
+    home: "a",
+    session: "a.caller",
+    item: "t",
+    contains: "but its return was not delivered",
+    within: MINUTE,
+    as: "told",
+  },
+  record("a", "a.caller", "t", { task: "returned" }),
+  { step: "elapse", ms: 15_000, why: "three more check periods: no second round" },
+  {
+    step: "notices",
+    home: "a",
+    session: "a.caller",
+    item: "t",
+    contains: "but its return was not delivered",
+    as: "told.count",
+  },
+  { step: "stop", home: "a" },
+  { step: "read", home: "a", as: "a" },
+  { step: "stop", home: "b" },
+  { step: "read", home: "b", as: "b" },
+]
+const r1m1: Plan = {
+  case: "K-FI-R1M1 restart",
+  setup: { a: R1M1_A, b: R1M1_B },
+  steps: [
+    ...heldTask("R1M1"),
+    { step: "n-off", home: "b", as: "b.off" },
+    own("b", "b.h", { links: "links-off" }),
+    send("b", "b.h", { kind: "return", task: item("t"), prompt: "Fixture R1M1 back" }, "back"),
+    { step: "elapse", ms: 25_000, why: "B's return, written owed while its links are off, expires at B (20 s)" },
+    { step: "stop", home: "b" },
+    { step: "start", home: "b" },
+    ...told,
+  ],
+  notes:
+    "A runs and stays linked throughout, so its own resume never marks a round: only B's new incarnation, seen by A's minute sample (`worker.ts:173-176`), does. B's expiry notice to its holder is the harness's to answer.",
+}
+
+const r1m1NoCandidate: Plan = {
+  case: "K-FI-R1M1 no candidate",
+  setup: { a: R1M1_A, b: R1M1_B },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    { step: "session", home: "b", as: "b.r" },
+    { step: "reply", home: "b", to: "Fixture R1M1 note", with: { text: "Fixture R1M1 note read" } },
+    send("a", "a.caller", message("b", "b.r", "Fixture R1M1 note"), "note"),
+    { step: "settle", home: "b", session: "b.r" },
+    { step: "stop", home: "b" },
+    { step: "start", home: "b" },
+    { step: "elapse", ms: 20_000, why: "four check periods after B's new incarnation" },
+    { step: "notices", home: "a", session: "a.caller", contains: "Reconciled with", as: "rounds" },
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+  ],
+  notes: "A holds no open task: no candidate, so B's new incarnation marks no round and nothing is queried.",
+}
+
+const r1m1NoChange: Plan = {
+  case: "K-FI-R1M1 no change",
+  setup: { a: R1M1_A, b: R1M1_B },
+  steps: [
+    ...heldTask("R1M1"),
+    { step: "elapse", ms: 20_000, why: "four check periods with B unchanged" },
+    { step: "notices", home: "a", session: "a.caller", contains: "Reconciled with", as: "rounds" },
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+  ],
+}
+
+/** END-RESTART-GRACE, the known side: A's own N recorded the end; A restarts inside the grace. */
+const grace: Plan = {
+  case: "K-FI-END-RESTART-GRACE",
+  setup: { a: { state: "linked", boot: { settings: { peer: { ordinaryPeriodMs: 30_000 } } } }, b: linked },
+  steps: [
+    ...heldTask("grace"),
+    { step: "stop", home: "b" },
+    send("a", "a.caller", message("b", "b.h", "Fixture grace note"), "u"),
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a.before" },
+    { step: "helper", home: "b", action: "retire", as: "retirement" },
+    { step: "elapse", ms: 35_000, why: "U's 30 s period ends while A is down; A restarts inside the 15-minute grace" },
+    { step: "clock", as: "a.restart.at" },
+    { step: "start", home: "a" },
+    { step: "session", home: "a", as: "a.view" },
+    swept("a", "a.view"),
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+  ],
+  notes:
+    "The missed side stays a unit-level 1a limit (`dispatch.test.ts`, CP-ocp-113 §15.1). A's notice for the closed task is the harness's to answer.",
+}
+
+/** NH11 (h) and (i), the co-owner's check 12: N's dispatch lost at K's last cuts before an irreversible step. */
+const nh11h: Plan = {
+  case: "K-FI-NH11 (h)",
+  setup: { a: linked, b: linked },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    { step: "session", home: "b", as: "b.h" },
+    { step: "stop", home: "a" },
+    { step: "start", home: "a", boot: { cuts: [{ cut: "k.open.before-cut", action: "hold", fire: "once" }] } },
+    { step: "reached", home: "a", cut: "k.open.before-cut" },
+    { step: "call", home: "a", session: "a.caller", tool: "session_status", args: {}, as: "held.own" },
+    { step: "n-off", home: "a", as: "a.off" },
+    { step: "release", home: "a", cut: "k.open.before-cut" },
+    own("a", "a.caller", { links: "links-off" }, "off.own"),
+    send("a", "a.caller", task("b", "b.h", "Fixture NH11 refused"), "send"),
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+  ],
+  notes: "(h2), N's state no longer open with no event, needs an N-owned control and stays at D.",
+}
+
+const decisionHeld = (offBeforeRelease: boolean): readonly Step[] => [
+  { step: "session", home: "a", as: "a.caller" },
+  { step: "session", home: "b", as: "b.h" },
+  ...(offBeforeRelease
+    ? []
+    : [{ step: "reply", home: "b", to: "Fixture NH11 task", with: { text: "Fixture NH11 task read" } } as Step]),
+  { step: "arm", home: "b", cut: { cut: "k.decision.before-gate", action: "hold", fire: "once" } },
+  ...inTurn("a", "a.caller", task("b", "b.h", "Fixture NH11 task"), "t", "Fixture begin t"),
+  { step: "reached", home: "b", cut: "k.decision.before-gate" },
+  ...(offBeforeRelease ? [{ step: "n-off", home: "b", as: "b.off" } as Step] : []),
+  { step: "release", home: "b", cut: "k.decision.before-gate" },
+  { step: "settle", home: "a", session: "a.caller" },
+  ...(offBeforeRelease ? [] : [{ step: "n-off", home: "b", as: "b.off" } as Step]),
+  { step: "stop", home: "b" },
+  { step: "read", home: "b", as: "b" },
+  { step: "stop", home: "a" },
+  { step: "read", home: "a", as: "a" },
+]
+const nh11i: Plan = {
+  case: "K-FI-NH11 (i)",
+  setup: { a: linked, b: linked },
+  steps: decisionHeld(true),
+  notes:
+    "B's decision is held at its gate (`receive.ts:606`) while its dispatch goes off; B's first decision gate after arming is this task's. If N's close cannot complete with the request held, CP-ocp-115 closes that listener's own accepted session (its F5 note).",
+}
+const nh11iKept: Plan = {
+  case: "K-FI-NH11 (i) control",
+  setup: { a: linked, b: linked },
+  steps: decisionHeld(false),
+  notes: "The same held decision released before the loss: committed before the event, it stands.",
+}
+
+/** H2b: a reserved start at B, and the registry's guard held while B boots after A's retirement. */
+const stagedBoot: readonly Step[] = [
+  { step: "start", home: "b", boot: { cuts: [{ cut: "k.branch.after-storage", action: "hold", fire: "once" }] } },
+  { step: "reached", home: "b", cut: "k.branch.after-storage" },
+  { step: "store-hold", as: "guard" },
+  { step: "release", home: "b", cut: "k.branch.after-storage" },
+  { step: "elapse", ms: 5_000, why: "B classifies; its finisher's authorization reads busy and the start waits" },
+  { step: "probe", home: "b", item: "s", as: "s.held" },
+  { step: "store-release", as: "guard" },
+  { step: "session", home: "b", as: "b.view" },
+  swept("b", "b.view"),
+  { step: "stop", home: "b" },
+  { step: "read", home: "b", as: "b" },
+]
+const H2B_NOTE =
+  "The guard is taken after N's attach is active (at K's post-attach cut), never across it: held across the attach it would latch N's fact `unavailable (store-busy)`, the wrong case (CP-ocp-115's F5 note)."
+const h2bOpen: Plan = {
+  case: "K-FI-H2b open",
+  setup: { a: linked, b: linked },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    ...pendingStart("a", "a.caller", "b", "Fixture H2b start", "s"),
+    { step: "read", home: "b", as: "b.before" },
+    { step: "stop", home: "a" },
+    { step: "helper", home: "a", action: "retire", as: "retirement" },
+    ...stagedBoot,
+  ],
+  notes: H2B_NOTE,
+}
+const h2bClosed: Plan = {
+  case: "K-FI-H2b closed",
+  setup: { a: linked, b: linked },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    ...pendingStart("a", "a.caller", "b", "Fixture H2b start", "s"),
+    { step: "read", home: "b", as: "b.before" },
+    { step: "seed", home: "b", seed: "close-reserved-start", item: "s" },
+    { step: "stop", home: "a" },
+    { step: "helper", home: "a", action: "retire", as: "retirement" },
+    ...stagedBoot,
+  ],
+  notes: `${H2B_NOTE} The start's row is closed by a labelled seed (no real turn closes an uncreated reserved start: tranche-2 research §2.9).`,
+}
+
+/** H2c: native exchanges on the peer home, booted with the registry's guard free, then held throughout. */
+const exchange = (phase: "free" | "held"): readonly Step[] => [
+  { step: "session", home: "b", as: `b.${phase}.x` },
+  { step: "session", home: "b", as: `b.${phase}.y` },
+  {
+    step: "reply",
+    home: "b",
+    to: `Fixture H2c ${phase} task`,
+    with: {
+      tool: "interlink",
+      args: { kind: "return", task: item(`${phase}.task`), prompt: `Fixture H2c ${phase} back` },
+      as: `${phase}.return`,
+    },
+  },
+  { step: "reply", home: "b", to: `Fixture H2c ${phase} back`, with: { text: `Fixture H2c ${phase} back read` } },
+  { step: "reply", home: "b", to: `Fixture H2c ${phase} note`, with: { text: `Fixture H2c ${phase} note read` } },
+  { step: "clock", as: `${phase}.start` },
+  send(
+    "b",
+    `b.${phase}.x`,
+    { kind: "task", sessionID: at(`b.${phase}.y`), prompt: `Fixture H2c ${phase} task` },
+    `${phase}.task`,
+  ),
+  { step: "settle", home: "b", session: `b.${phase}.y` },
+  { step: "settle", home: "b", session: `b.${phase}.x` },
+  send(
+    "b",
+    `b.${phase}.x`,
+    { kind: "message", sessionID: at(`b.${phase}.y`), prompt: `Fixture H2c ${phase} note` },
+    `${phase}.message`,
+  ),
+  { step: "settle", home: "b", session: `b.${phase}.y` },
+  { step: "clock", as: `${phase}.end` },
+]
+const h2c: Plan = {
+  case: "K-FI-H2c",
+  setup: { a: linked, b: linked },
+  steps: [
+    { step: "stop", home: "b" },
+    { step: "start", home: "b", as: "free" },
+    ...exchange("free"),
+    { step: "stop", home: "b" },
+    { step: "store-hold", as: "guard" },
+    { step: "start", home: "b", as: "held" },
+    ...exchange("held"),
+    { step: "store-release", as: "guard" },
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+  ],
+  notes:
+    "The co-owner's C20 (c) condition: the same native exchange (task, return, message between two local sessions) on the peer home with the guard free and then held throughout boot; same normalized rows, no deferred or busy text; the boot stage within bootStageMs, no synchronous span of 1 s, the held exchange within the free one's range. Both durations are reported. With the guard held across the attach N's fact may latch unavailable (store-busy): native work is judged either way.",
+}
+
+/** H2d: no end hint produced, by construction; A's open-relationship check ends the scope from the store. */
+const CHECK_5S = { settings: { peer: { openCheckMs: 5_000 } } } as const
+const quiet = (as: string): readonly Step[] => [
+  { step: "settle", home: "a", session: "a.caller" },
+  { step: "mark", home: "a", as },
+  { step: "elapse", ms: 15_000, why: "three check periods with no open relationship" },
+  { step: "count", home: "a", cut: "k.worker.after-scan", since: as, as: `${as}.wakes` },
+  { step: "count", home: "a", cut: "n.store.validity-return", since: as, as: `${as}.reads` },
+]
+const h2dEnd: readonly Step[] = [
+  { step: "stop", home: "b" },
+  { step: "helper", home: "b", action: "retire", as: "retirement" },
+  status("a", "a.caller", { task: "closed" }, undefined, { mode: "task", task: item("t") }, MINUTE),
+  ...quiet("after"),
+  { step: "stop", home: "a" },
+  { step: "read", home: "a", as: "a" },
+  { step: "start", home: "b" },
+  { step: "session", home: "b", as: "b.view" },
+  swept("b", "b.view"),
+  { step: "stop", home: "b" },
+  { step: "read", home: "b", as: "b" },
+]
+const H2D_NOTE =
+  "No hint produced, by construction: N produces `membership-changed` only from a transport sample of B (an inbound request or A's own dial); B is stopped, and A holds no owed item for B and makes no call toward B after B stops. K cannot tell a withheld hint from one never produced. A's and B's notices are the harness's to answer."
+const h2dOff: Plan = {
+  case: "K-FI-H2d off",
+  setup: { a: linked, b: linked },
+  steps: [
+    ...heldTask("H2d"),
+    { step: "stop", home: "a" },
+    { step: "start", home: "a", boot: { listenerOff: true, ...CHECK_5S } },
+    own("a", "a.caller", { links: "links-off" }, "off.own"),
+    ...h2dEnd,
+  ],
+  notes: `${H2D_NOTE} A's links are off: no listener, and the dial refuses before its sample.`,
+}
+const h2dLinked: Plan = {
+  case: "K-FI-H2d linked",
+  setup: { a: { state: "linked", boot: CHECK_5S }, b: linked },
+  steps: [
+    ...heldTask("H2d"),
+    { step: "call", home: "a", session: "a.caller", tool: "session_status", args: {}, as: "linked.own" },
+    ...h2dEnd,
+  ],
+  notes: `${H2D_NOTE} A stays linked; the stop-when-empty mutant is caught on A's worker wake-ups here.`,
+}
+const h2dKept: Plan = {
+  case: "K-FI-H2d control",
+  setup: { a: { state: "linked", boot: CHECK_5S }, b: linked },
+  steps: [
+    ...heldTask("H2d"),
+    { step: "stop", home: "b" },
+    { step: "start", home: "b" },
+    { step: "elapse", ms: 20_000, why: "four check periods; nothing ended" },
+    { step: "reply", home: "a", to: "Fixture H2d back", with: { text: "Fixture H2d back read" } },
+    send("b", "b.h", { kind: "return", task: item("t"), prompt: "Fixture H2d back" }, "back"),
+    record("a", "a.caller", "t", { task: "returned" }),
+    ...quiet("idle"),
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+    { step: "stop", home: "b" },
+  ],
+  notes:
+    "The confusable side (B only restarted; the store says valid with the stored pair) and the idle-valid control: once T returns, no open relationship, so no wake-up and no validity read at A.",
+}
+const h2dHeld: Plan = {
+  case: "K-FI-H2d held",
+  setup: { a: { state: "linked", boot: CHECK_5S }, b: linked },
+  steps: [
+    ...heldTask("H2d"),
+    // N4a's order: B published normally and is stopped before the signed write; A stays live and reads held.
+    { step: "stop", home: "b" },
+    { step: "conflict", home: "b", action: "equivocate", as: "held" },
+    { step: "session", home: "a", as: "a.view" },
+    peers("a", "a.view", { scopes: "held" }, "a.held", MINUTE),
+    { step: "helper", home: "b", action: "retire", as: "retirement" },
+    status("a", "a.caller", { task: "closed" }, undefined, { mode: "task", task: item("t") }, MINUTE),
+    ...quiet("after"),
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+  ],
+  notes: `Needs N4a, in its order: B stopped for the signed write, A live. A's scope with B is durably held, with T open in it, when the stopped B retires; B is not restarted (its own side is the off and linked variants'). ${H2D_NOTE}`,
+}
+
+/** R1H2, NH4 (p) and K-CTL-6: the pre-K build on a K-migrated home. */
+const crashed: readonly Step[] = [
+  { step: "session", home: "a", as: "a.caller" },
+  ...pendingStart("a", "a.caller", "b", "Fixture R1H2 start", "s"),
+  { step: "read", home: "b", as: "b.before" },
+  { step: "helper", home: "b", action: "retire", as: "retirement" },
+]
+const r1h2: Plan = {
+  case: "K-FI-R1H2",
+  setup: { a: linked, b: linked },
+  steps: [
+    ...crashed,
+    {
+      step: "fact",
+      name: "downgrade.allowed",
+      what: "whether CP-ocp-113 §16 step 3's downgrade check lets the pre-K build start on B now, from B's own completion line (none while B is stopped): false",
+    },
+    { step: "start", home: "b" },
+    { step: "session", home: "b", as: "b.view" },
+    peers("b", "b.view", { completion: "done" }, "b.done"),
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b.k" },
+    { step: "start", home: "b", boot: { build: "pre-K" } },
+    {
+      step: "elapse",
+      ms: 10_000,
+      why: "the pre-K build's first boot; no reply is armed for the start, so a turn fails the run",
+    },
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b.prek" },
+  ],
+}
+const r1h2Hazard: Plan = {
+  case: "K-FI-R1H2 hazard",
+  setup: { a: linked, b: linked },
+  steps: [
+    ...crashed,
+    { step: "reply", home: "b", to: "Fixture R1H2 start", with: { text: "Fixture R1H2 start read" } },
+    { step: "start", home: "b", boot: { build: "pre-K" } },
+    { step: "elapse", ms: 10_000, why: "the pre-K build's first boot on the unswept crash state" },
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b.prek" },
+  ],
+  notes:
+    "Passes when the bad effect is observed: the pre-K build creates the start's session. It proves the crash state is real, and K-FI-R1H2's verdict must fail on it.",
+}
+const r1h2Done: Plan = {
+  case: "K-FI-R1H2 done",
+  setup: { a: linked, b: linked },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    { step: "reply", home: "b", to: "Fixture R1H2 done start", with: { text: "Fixture R1H2 done start read" } },
+    send("a", "a.caller", start("b", "Fixture R1H2 done start"), "s"),
+    record("a", "a.caller", "s", { delivery: "accepted" }),
+    { step: "stop", home: "a" },
+    { step: "stop", home: "b" },
+    { step: "helper", home: "b", action: "retire", as: "retirement" },
+    { step: "start", home: "b" },
+    { step: "session", home: "b", as: "b.view" },
+    peers("b", "b.view", { completion: "done" }, "b.done"),
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+  ],
+  notes: "No crash: B's completion reads done at once, with A stopped; no acknowledgment from A is awaited.",
+}
+
+const nh4p: Plan = {
+  case: "K-FI-NH4 (p)",
+  setup: { a: linked, b: linked },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    { step: "session", home: "b", as: "b.r" },
+    { step: "reply", home: "b", to: "Fixture NH4 busy", with: { text: "Fixture NH4 busy done" }, hold: true },
+    { step: "prompt", home: "b", session: "b.r", text: "Fixture NH4 busy" },
+    send("a", "a.caller", message("b", "b.r", "Fixture NH4 message"), "m"),
+    { step: "revert", home: "b", session: "b.r", item: "m" },
+    { step: "unhold", home: "b", to: "Fixture NH4 busy" },
+    { step: "settle", home: "b", session: "b.r" },
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b.before" },
+    { step: "helper", home: "b", action: "retire", as: "retirement" },
+    { step: "start", home: "b" },
+    { step: "session", home: "b", as: "b.view" },
+    peers("b", "b.view", { completion: "done" }, "b.done"),
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b.k" },
+    { step: "start", home: "b", boot: { build: "pre-K" } },
+    {
+      step: "elapse",
+      ms: 10_000,
+      why: "the pre-K build's first boot; no reply is armed for the message, so a turn fails the run",
+    },
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b.prek" },
+  ],
+  notes:
+    "The message is admitted while B's turn runs, then the user's revert removes it before it is read; the retirement follows. (x) stays at unit level, a named 1a limit (no cut before the revert subscriber's repair).",
+}
+
+const ctl6: Plan = {
+  case: "K-CTL-6",
+  setup: { a: linked, b: linked },
+  steps: [
+    ...heldTask("CTL6"),
+    { step: "stop", home: "b" },
+    // The labelled unsafe bypass: B downgraded with T open, past the downgrade check.
+    { step: "start", home: "b", boot: { build: "pre-K" } },
+    { step: "reply", home: "b", to: "Fixture CTL6 busy", with: { text: "Fixture CTL6 busy done" }, hold: true },
+    { step: "prompt", home: "b", session: "b.h", text: "Fixture CTL6 busy" },
+    { step: "stop-session", home: "b", session: "b.h" },
+    { step: "unhold", home: "b", to: "Fixture CTL6 busy" },
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b.prek" },
+    { step: "start", home: "b" },
+    record("a", "a.caller", "t", { task: "stopped" }),
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+  ],
+  notes:
+    "A labelled unsafe bypass (CP-ocp-115 §5): on the pre-K build the user's Stop closes T natively with no peer notice; the re-upgraded K's backstop writes the one missing report.",
+}
+
+/** NH10's remaining checks: an uncertain and a reserved item inherited by a copy, then its fresh enrolment. */
+const nh10Exposed: Plan = {
+  case: "K-FI-NH10 exposed",
+  setup: {
+    a: { state: "linked", boot: { settings: { peer: { ordinaryPeriodMs: MINUTE } } } },
+    b: { state: "linked", boot: { settings: { peer: { coldLoadWaitMs: 0 } } } },
+  },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    { step: "session", home: "b", as: "b.h" },
+    { step: "reply", home: "b", to: "Fixture NH10 start", with: { text: "Fixture NH10 start read" } },
+    send("a", "a.caller", start("b", "Fixture NH10 start"), "r"),
+    { step: "reply", home: "b", to: "Fixture NH10 task", with: { text: "Fixture NH10 task read" } },
+    { step: "arm", home: "a", cut: { cut: "k.claim.after-commit", action: "kill", fire: "once" } },
+    ...inTurn("a", "a.caller", task("b", "b.h", "Fixture NH10 task"), "u", "Fixture begin u"),
+    { step: "killed", home: "a", cut: "k.claim.after-commit" },
+    { step: "copy", from: "a", to: "copy" },
+    { step: "start", home: "copy" },
+    { step: "session", home: "copy", as: "copy.view" },
+    own("copy", "copy.view", { links: "links-off" }, "copy.off.own"),
+    peers("copy", "copy.view", { items: 0 }, undefined, 4 * MINUTE),
+    { step: "notices", home: "copy", session: "a.caller", contains: "delivery unknown", as: "unknown" },
+    {
+      step: "notices",
+      home: "copy",
+      session: "a.caller",
+      contains: "reserved it and had not finished",
+      as: "reserved",
+    },
+    { step: "notices", home: "copy", session: "a.caller", contains: "was not delivered", as: "not" },
+    { step: "stop", home: "copy" },
+    { step: "read", home: "copy", as: "copy.off" },
+    { step: "helper", home: "copy", action: "enroll", as: "enrolment" },
+    { step: "start", home: "copy" },
+    peers("copy", "copy.view", { scopes: "ended", cause: "copy" }),
+    { step: "notices", home: "copy", session: "a.caller", contains: "This home is a copy of another", as: "copied" },
+    { step: "stop", home: "copy" },
+    { step: "read", home: "copy", as: "copy" },
+  ],
+  notes:
+    "B answers the start `reserved` at once (`coldLoadWaitMs: 0`); A dies after the task's claim commits, so the copy's prepass finds it in flight and it becomes uncertain. A stays down. The copy's notices are the harness's to answer.",
+}
+
+/** Co-owner check 1 (CP-ocp-115 H-CUTOVER): N's old-profile reader must let K end the scope positively. */
+const check1 = (build: "stale-reader" | "stale-no-reader", name: CaseName): Plan => ({
+  case: name,
+  setup: { a: linked, b: linked },
+  steps: [
+    { step: "session", home: "a", as: "a.caller" },
+    ...pendingStart("a", "a.caller", "b", "Fixture check start", "s"),
+    { step: "stop", home: "a" },
+    { step: "n-fixture", name: "later-profile-end", of: "a" },
+    { step: "start", home: "b", boot: { build } },
+    { step: "session", home: "b", as: "b.view" },
+    ...(build === "stale-reader"
+      ? [swept("b", "b.view")]
+      : [
+          own("b", "b.view", { links: "links-off" }, "b.off"),
+          { step: "elapse", ms: 10_000, why: "nothing may end the scope without the reader" } as Step,
+        ]),
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
+  ],
+  notes: "N and CP-ocp-115 own the stale builds and the later-profile stub (CP-ocp-115 row H-CUTOVER).",
+})
+
+/** Co-owner check 2 (with H-LEASE): K's storage waits for N's home lease, then links. */
+const check2: Plan = {
+  case: "K-H-CHECK-2",
+  setup: { a: { state: "enrolled-stopped" }, b: linked },
+  steps: [
+    { step: "start", home: "a", boot: { cuts: [{ cut: "n.lease.acquired", action: "hold", fire: "once" }] } },
+    { step: "reached", home: "a", cut: "n.lease.acquired" },
+    { step: "elapse", ms: 3_000, why: "K's branch would have stored by now if it did not wait for the lease" },
+    { step: "count", home: "a", cut: "k.branch.after-storage", as: "held.storage" },
+    { step: "release", home: "a", cut: "n.lease.acquired" },
+    { step: "session", home: "a", as: "a.caller" },
+    own("a", "a.caller", { links: "on" }, "linked.own"),
+    { step: "count", home: "a", cut: "k.branch.after-storage", as: "after.storage" },
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
+  ],
+}
+
+/** K's plans, by K's case name. */
 export const plans: Readonly<Record<CaseName, Plan>> = {
   "K-H-SMOKE": smoke,
   "K-T-COLLECTOR": collector,
@@ -549,4 +1556,40 @@ export const plans: Readonly<Record<CaseName, Plan>> = {
   "K-FI-S83": leave,
   "K-FI-END-COPY-OWNER": owner,
   "K-FI-NH10": copied,
+  "K-H-RETRY": retry,
+  "K-H-RETRY control": retryInline,
+  "K-H-PASSIVE": passiveHeld,
+  "K-H-PASSIVE control": passiveFirst,
+  "K-FI-S72": s72,
+  "K-FI-S72 fenced": s72Fenced,
+  "K-FI-S72 control": s72Kept,
+  "K-FI-S74": s74,
+  "K-FI-S75": s75,
+  "K-FI-RK2c": rk2cOnce,
+  "K-FI-RK2c every": rk2cEvery,
+  "K-FI-RK2c resume step": rk2cResume,
+  "K-FI-RK2c shutdown": rk2cShutdown,
+  "K-FI-R1M1 restart": r1m1,
+  "K-FI-R1M1 no candidate": r1m1NoCandidate,
+  "K-FI-R1M1 no change": r1m1NoChange,
+  "K-FI-END-RESTART-GRACE": grace,
+  "K-FI-NH11 (h)": nh11h,
+  "K-FI-NH11 (i)": nh11i,
+  "K-FI-NH11 (i) control": nh11iKept,
+  "K-FI-H2b open": h2bOpen,
+  "K-FI-H2b closed": h2bClosed,
+  "K-FI-H2c": h2c,
+  "K-FI-H2d off": h2dOff,
+  "K-FI-H2d linked": h2dLinked,
+  "K-FI-H2d control": h2dKept,
+  "K-FI-H2d held": h2dHeld,
+  "K-FI-R1H2": r1h2,
+  "K-FI-R1H2 hazard": r1h2Hazard,
+  "K-FI-R1H2 done": r1h2Done,
+  "K-FI-NH4 (p)": nh4p,
+  "K-CTL-6": ctl6,
+  "K-FI-NH10 exposed": nh10Exposed,
+  "K-H-CHECK-1": check1("stale-reader", "K-H-CHECK-1"),
+  "K-H-CHECK-1 control": check1("stale-no-reader", "K-H-CHECK-1 control"),
+  "K-H-CHECK-2": check2,
 }
