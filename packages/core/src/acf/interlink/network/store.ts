@@ -631,8 +631,8 @@ export async function open(
     let real = first?.canonicalPath
     const existed = first !== undefined
     const approved = options.approved
-    if (approved && (approved.existed !== existed || (first && !same(first.platformObjectIdentity, approved.identity))))
-      throw changed()
+    // An existing vault's object is compared once its root is opened, still before any write.
+    if (approved && approved.existed !== existed) throw changed()
     if (real === undefined && options.create) {
       // A new vault: hold its real parent first, so the folder walked is the one the vault is created in.
       const parent = resolved(backend, dirname(path))
@@ -694,6 +694,8 @@ export async function open(
     if (root === undefined) throw new StoreError("vault", "The private store folder could not be resolved")
     if (real !== undefined && dirname(root.canonicalPath) !== dirname(real))
       throw refusal(new RepairRefused(path, "the folder changed after its parent folders were checked"))
+    // The root actually opened is the approved vault object, not a replacement at the same path.
+    if (approved?.existed && !same(root.platformObjectIdentity, approved.identity)) throw changed()
     stable(dirname(root.canonicalPath))
     directory(root.canonicalPath, false)
     if (!options.leaseOnly) directory(join(root.canonicalPath, "keys"), options.create === true)
@@ -711,14 +713,17 @@ export async function open(
 export type Approval = { readonly existed: boolean; readonly identity: unknown }
 
 /** Read-only: the object a vault path names now, for a caller to approve and then require at `open`. */
-export async function identify(path: string): Promise<Approval> {
+export async function identify(path: string, options: { repair?: boolean } = {}): Promise<Approval> {
   const backend = await platformBackend(path)
   try {
     const vault = resolvedObject(backend, path)
     if (vault) return { existed: true, identity: vault.platformObjectIdentity }
     const parent = resolvedObject(backend, dirname(path))
-    if (!parent) throw new StoreError("vault", "The vault's parent folder could not be resolved")
+    if (!parent) throw new StoreError("vault", `The vault's parent folder ${display(dirname(path))} does not exist`)
     return { existed: false, identity: parent.platformObjectIdentity }
+  } catch (error) {
+    // As in `open`: repair keeps the manual-owner refusal; other actions report the custody fault.
+    throw !options.repair && error instanceof RepairRefused ? new CustodyRefused(error.path, error.problem) : error
   } finally {
     backend.close()
   }
@@ -765,14 +770,19 @@ async function platformBackend(path: string, controls?: BackendControls): Promis
 function resolved(backend: Backend, folder: string): string | undefined {
   return resolvedObject(backend, folder)?.canonicalPath
 }
+/** Not-found from the adapter's initial path open itself (Windows `open`, Linux `binding-open`), never a later query. */
+const missing = (error: unknown) =>
+  error instanceof BackendError &&
+  ((error.operation === "open" && (error.code === 2 || error.code === 3)) ||
+    (error.operation === "binding-open" && error.code === 2))
 /** Undefined only when the folder is proved missing; any other failure to open it is not absence. */
 function resolvedObject(backend: Backend, folder: string): BoundObject | undefined {
   let bound: BoundObject
   try {
     bound = backend.canonical(folder)
   } catch (error) {
-    if (error instanceof BackendError && (error.code === 2 || error.code === 3)) return undefined
-    throw new StoreError("vault", `The vault folder ${display(folder)} could not be opened as a qualified directory`)
+    if (missing(error)) return undefined
+    throw new RepairRefused(folder, "it could not be opened as a qualified directory")
   }
   let again: BoundObject | undefined
   try {
@@ -810,7 +820,7 @@ export class Vault {
     try {
       return same(this.backend.canonical(path).platformObjectIdentity, this.identity)
     } catch (error) {
-      return error instanceof BackendError && (error.code === 2 || error.code === 3) ? false : undefined
+      return missing(error) ? false : undefined
     }
   }
   bind(paths: FolderPaths): HomeBinding {

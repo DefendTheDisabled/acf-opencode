@@ -478,6 +478,33 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
     }
   })
 
+  test("a not-found code proves absence only from the initial path open, never from a later name query", async () => {
+    await using root = await tmpdir("peer-missing-op-")
+    const io = await backend()
+    try {
+      const vault = join(root.path, "Fixture-vault")
+      io.directory(vault, true)
+      const bound = io.canonical(vault)
+      let fault: Store.BackendError | undefined
+      const faulty: Store.Backend = {
+        ...io,
+        canonical: (path) => {
+          if (fault) throw fault
+          return io.canonical(path)
+        },
+      }
+      const store = new Store.Vault(bound.canonicalPath, faulty, {}, bound.platformObjectIdentity)
+      expect(store.locates(vault)).toBe(true)
+      fault = new Store.BackendError(windows ? "open" : "binding-open", 2)
+      expect(store.locates(vault)).toBe(false)
+      // The same code from a query after the open succeeded (the final-path read) is unproved, not absence.
+      fault = new Store.BackendError(windows ? "canonical-path" : "filesystem", 2)
+      expect(store.locates(vault)).toBeUndefined()
+    } finally {
+      io.close()
+    }
+  })
+
   test("an existing vault that disappears after it was resolved is refused, never recreated", async () => {
     await using root = await tmpdir("peer-custody-gone-")
     const io = await backend()

@@ -569,11 +569,44 @@ check("N-T-HELPER: the store applies the approved existence and location to the 
     "The vault folder changed after it was selected; nothing was written",
   )
   expect([await readdir(parent), await readdir(`${parent}-moved`), await exists(a.lookup)]).toEqual([[], [], false])
-  // A path that exists but is not a directory is not an absent vault.
+  // The same approved vault relocated to an allowed place, an alias left at its name: the locator would not be real.
+  const relocated = path.join(root, "Fixture-vault-relocated")
+  swapAtConfig(() => {
+    renameSync(approvedVault, relocated)
+    link(relocated, approvedVault)
+  })
+  expect(await refusal(run("enroll", { ...a, vault: approvedVault }))).toBe(
+    "The vault folder changed after it was selected; nothing was written",
+  )
+  expect((await readdir(path.join(relocated, "leases"))).sort()).toEqual(otherBefore)
+  // A replacement at the name between the store's first probe and its open of the root.
+  const first = path.join(root, "Fixture-vault-first"),
+    second = path.join(root, "Fixture-vault-second")
+  await run("enroll", { ...(await home(root, "Fixture-F")), vault: first })
+  await run("enroll", { ...(await home(root, "Fixture-G")), vault: second })
+  const secondBefore = (await readdir(path.join(second, "leases"))).sort()
+  let replaced = false
+  peerStore.cut = (name) => {
+    if (name !== "vault-resolved" || replaced) return
+    replaced = true
+    renameSync(first, `${first}-moved`)
+    renameSync(second, first)
+  }
+  expect(await refusal(run("enroll", { ...a, vault: first }))).toBe(
+    "The vault folder changed after it was selected; nothing was written",
+  )
+  peerStore.cut = undefined
+  expect([replaced, (await readdir(path.join(first, "leases"))).sort()]).toEqual([true, secondBefore])
+  // A path that exists but is not a directory is not an absent vault; repair keeps its manual-owner remedy.
   const file = path.join(root, "Fixture-not-a-folder")
   await writeFile(file, "")
   expect(await refusal(run("enroll", { ...a, vault: file }))).toContain("could not be opened as a qualified directory")
-  expect(fsCuts.beforeOpen).toBeUndefined()
+  const repaired = await refusal(run("repair-permissions", { ...a, vault: file }))
+  expect([repaired.includes("qualified directory"), repaired.includes("must correct custody by hand")]).toEqual([
+    true,
+    true,
+  ])
+  expect([fsCuts.beforeOpen, await exists(a.lookup)]).toEqual([undefined, false])
 })
 
 check("N-T-PUBLISH: an unreadable visible generation is reported unknown, never guessed", async (root) => {

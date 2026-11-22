@@ -53,14 +53,19 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     return await inspectTarget(
       target,
       paths,
-      await commissionedVault(target).catch((error) => {
-        if (error instanceof startup.OperatorError) throw error
-        return undefined // Unresolvable: reported beside the other observations.
-      }),
+      await commissionedVault(target).then(
+        (located) => located.vault,
+        (error) => {
+          if (error instanceof startup.OperatorError) throw error
+          return undefined // Unresolvable: reported beside the other observations.
+        },
+      ),
     )
-  const vault = await commissionedVault(target)
+  const { vault, existed } = await commissionedVault(target)
   // The object approved now is the one the store must open: the vault itself, or the parent a new vault goes in.
-  const approved = await Store.identify(vault)
+  const approved = await Store.identify(vault, { repair: action === "repair-permissions" })
+  const changed = "The vault folder changed after it was selected; nothing was written"
+  if (approved.existed !== existed) throw new startup.OperatorError(changed)
   // Before the store opens, a locator is compared by real path; afterwards, with the store actually opened.
   let opening: Store.Vault | undefined
   const isThisVault = async (other: string) => (opening ? opening.locates(other) : await sameVault(vault, other))
@@ -96,6 +101,8 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     approved,
     outside: [target.home, target.data, target.state],
   }))
+  // The published locator must still be the opened vault's own real path, never a route through a new alias.
+  if (!startup.samePath(await realpath(vault).catch(() => ""), vault)) throw new startup.OperatorError(changed)
   opening = store
   const lease = store.lease(
     target.home,
@@ -171,8 +178,10 @@ async function sameVault(a: string, b: string) {
 
 /** Resolved once, its final alias too, so the location checked, the store opened and the locator are one folder. */
 async function commissionedVault(target: Target) {
+  let existed = true
   const vault = await realpath(target.vault).catch(async (error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw new Error("Vault path unresolved")
+    existed = false
     return path.join(await realpath(path.dirname(target.vault)), path.basename(target.vault))
   })
   if (
@@ -181,7 +190,7 @@ async function commissionedVault(target: Target) {
     startup.beneath(vault, target.home)
   )
     throw new startup.OperatorError("The vault must be outside the commissioned home and its copy roots")
-  return vault
+  return { vault, existed }
 }
 
 const databaseObservation =
