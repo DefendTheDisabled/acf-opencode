@@ -2,6 +2,7 @@
 import type { InterlinkTestComposition } from "@opencode/server/interlink-test"
 import { Effect } from "effect"
 import type { Http2SecureServer, ServerHttp2Session } from "node:http2"
+import type { AddressPlan } from "../../server/test/fixture/interlink-homes-address"
 
 export type CutInstruction = {
   readonly name: string
@@ -27,7 +28,8 @@ type Registry = { readonly type: "registry-guard"; readonly fixtureAncestry: boo
   | { readonly mode: "probe" }
   | { readonly mode: "hold"; readonly maxHoldMs: number }
 )
-export type ControlPlan = Boot | Helper | Registry
+type Address = { readonly type: "fixture-address"; readonly fixtureAncestry: boolean; readonly action: AddressPlan }
+export type ControlPlan = Boot | Helper | Registry | Address
 
 type ListenerEvent = {
   readonly type: "listener-close-requested" | "listener-closed" | "listener-close-failed"

@@ -205,6 +205,7 @@ export type Owned = {
   readonly process: Bun.Subprocess
   readonly home: Home
   readonly log: { readonly stdout: string; readonly stderr: string }
+  readonly startedAt: number
   birth?: Birth
   birthFailure?: "unavailable" | "mismatch"
   binding?: Registration
@@ -223,6 +224,7 @@ export class Homes {
   #passwords = new Set<string>()
   #children: Owned[] = []
   #auxiliary = new Set<Owned>()
+  #recentBoot = new WeakMap<Home, Owned>()
   constructor(readonly run: Run) {}
 
   async create(name: string, port: number, config: unknown, options?: { readonly projectControl?: boolean }) {
@@ -253,6 +255,7 @@ export class Homes {
     try {
       const stderr = await open(log.stderr, "wx", 0o600)
       try {
+        const startedAt = Date.now()
         const child = Bun.spawn(argv, {
           env: { ...home.env },
           cwd: home.roots.project,
@@ -261,7 +264,7 @@ export class Homes {
           stderr: stderr.fd,
           ...(ipc ? { ipc } : {}),
         })
-        const owned: Owned = { process: child, home, log }
+        const owned: Owned = { process: child, home, log, startedAt }
         this.#children.push(owned)
         const birth = await readBirth(child.pid, this.run.systemRoot).catch(() => undefined)
         if (!birth) owned.birthFailure = "unavailable"
@@ -299,6 +302,7 @@ export class Homes {
     if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
     if (this.#children.some((child) => child.home === home && alive(child)) || (await entry(home.registration)))
       throw new Error("No fresh managed launch: a child or exact registration remains")
+    this.#recentBoot.delete(home)
     await available(home.port)
     const script = "src/index.ts"
     const child = await this.#spawn(
@@ -308,6 +312,7 @@ export class Homes {
         entry: path.join(this.run.build, "packages", "cli", script),
       },
     )
+    this.#recentBoot.set(home, child)
     child.binding = await until(
       async () => {
         if (!alive(child)) throw new Error("Managed child exited before readiness; see private logs")
@@ -344,6 +349,14 @@ export class Homes {
     const code = await deadline(child.process.exited, 40_000)
     if (code === undefined) throw new Error("Stopped-home helper did not exit within its bound")
     return { code, stdout: await Bun.file(child.log.stdout).text(), stderr: await Bun.file(child.log.stderr).text() }
+  }
+
+  async proveStoppedBoot(child: Owned) {
+    if (this.#recentBoot.get(child.home) !== child || !child.binding || !child.birth || child.intendedCrash ||
+        child.process.exitCode !== 0 || child.process.signalCode !== null)
+      throw new Error("Expected the latest exact, cleanly stopped managed fixture")
+    await this.assertStopped(child.home)
+    return child.startedAt
   }
 
   /** A live fixture's distinct programmatic auxiliary child; never used to run a stopped-home helper. */

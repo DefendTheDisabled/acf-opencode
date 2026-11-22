@@ -110,10 +110,27 @@ async function registryRole(home: string, plan: Extract<ControlPlan, { type: "re
   await exchange({ type: "registry-released", at: Date.now(), heldAt }, "received-registry-result", 5_000)
 }
 
+async function addressRole(home: string, plan: Extract<ControlPlan, { type: "fixture-address" }>) {
+  if (plan.fixtureAncestry !== (process.platform === "win32")) throw new Error("Wrong fixture address ancestry lane")
+  const { OPENCODE_CHANNEL: channel } = await import("../src/version")
+  const { ServiceConfig } = await import("../src/services/service-config")
+  const base = ServiceConfig.filename(channel)
+  const legacy = ServiceConfig.legacyFilename(channel)
+  const { useFixtureAddress } = await import("../../server/test/fixture/interlink-homes-address")
+  const result = await useFixtureAddress({
+    home, channel,
+    data: path.join(home, "data", "opencode"),
+    state: path.join(home, "state", "opencode"),
+    vault: path.join(path.dirname(home), "Vault"),
+    registrations: [base, ...(legacy ? [legacy] : []), ...(base !== "service.json" && channel !== "local" ? ["service.json"] : [])],
+  }, plan.action)
+  await exchange({ type: "fixture-address-result", result }, "received-fixture-address", 5_000)
+}
+
 export async function driveFixtureChild() {
   const home = await ownedFixture()
   const plan = await receive()
-  if (!(plan?.type === "boot" || plan?.type === "helper" || plan?.type === "registry-guard"))
+  if (!(plan?.type === "boot" || plan?.type === "helper" || plan?.type === "registry-guard" || plan?.type === "fixture-address"))
     throw new Error("Invalid fixture child plan")
   if (plan.fixtureAncestry) {
     if (process.platform !== "win32") throw new Error("Fixture ancestry wrapper is Windows only")
@@ -149,6 +166,7 @@ export async function driveFixtureChild() {
     return
   }
   if (plan.type === "registry-guard") return registryRole(home, plan)
+  if (plan.type === "fixture-address") return addressRole(home, plan)
 
   const { cut, observe, resume } = fixtureCuts(plan.cuts ?? [], (event) => process.send?.(event))
   const listener = plan.listenerFault === true ? listenerLoss((event) => process.send?.(event)) : undefined

@@ -1,6 +1,7 @@
 import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import type { ControlPlan, CutEvent } from "../../../../../cli/script/interlink-homes-controls"
+import type { AddressPlan, AddressReceipt } from "../../../../../server/test/fixture/interlink-homes-address"
 import { readBirth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
 import { isServiceID } from "../../../../src/acf/interlink/network/format"
 import { cliArgv, helperArgs, Homes, type Home, type Launch, type Owned, until } from "./home"
@@ -88,6 +89,8 @@ export function controlled(homes: Homes, plan: ControlPlan) {
         if (event.type === "helper-result" && plan.type === "helper") subprocess.send({ type: "received-helper-result" })
         if ((event.type === "registry-released" || event.type === "registry-probe") && plan.type === "registry-guard")
           subprocess.send({ type: "received-registry-result" })
+        if (event.type === "fixture-address-result" && plan.type === "fixture-address")
+          subprocess.send({ type: "received-fixture-address" })
       }
     },
     async begin(child) {
@@ -160,6 +163,15 @@ export function controlled(homes: Homes, plan: ControlPlan) {
       const event = await wait(() => events.find((event) => event.type === "helper-result"), "helper completion")
       return object(event.result)
     },
+    async addressResult() {
+      if (plan.type !== "fixture-address") throw new Error("Not a commissioned fixture address child")
+      const event = await wait(() => events.find((entry) => entry.type === "fixture-address-result"), "signed fixture address receipt")
+      if (!created?.birth || (plan.fixtureAncestry && !events.some((entry) => entry.type === "fixture-ancestry")))
+        throw new Error("Signed fixture address receipt lacks its witnessed child or ancestry lane")
+      const receipt = object(event.result)
+      if (receipt.step !== plan.action.step) throw new Error("Fixture address receipt names a different operation")
+      return { ...receipt as AddressReceipt, pid: created.birth.pid, born: created.birth.born }
+    },
   }
 }
 
@@ -230,6 +242,8 @@ export async function enrolledReference(homes: Homes, home: Home, result: unknow
     !isServiceID(ref.serviceID) ||
     typeof ref.homeGrantID !== "string" ||
     !/^grt_[A-Za-z0-9_-]{22}$/.test(ref.homeGrantID) ||
+    typeof ref.bindingID !== "string" || !/^bnd_[A-Za-z0-9_-]{22}$/.test(ref.bindingID) ||
+    typeof ref.profileID !== "string" ||
     typeof ref.homeRoot !== "string" ||
     path.relative(home.roots.home, ref.homeRoot) !== "" ||
     typeof ref.vault !== "string" ||
@@ -241,11 +255,30 @@ export async function enrolledReference(homes: Homes, home: Home, result: unknow
     stored.serviceID !== ref.serviceID ||
     stored.homeGrantID !== ref.homeGrantID ||
     stored.bindingID !== ref.bindingID ||
+    stored.profileID !== ref.profileID ||
     stored.homeRoot !== ref.homeRoot ||
     stored.vault !== ref.vault
   )
     throw new Error("Helper answer does not match the actual reference")
-  return { home, service: ref.serviceID, grant: ref.homeGrantID }
+  return { home, service: ref.serviceID, grant: ref.homeGrantID, binding: ref.bindingID, profile: ref.profileID }
+}
+
+type AddressAction = Pick<Extract<AddressPlan, { step: "restore-higher" }>, "step" | "conflict"> |
+  { step: "conflict-below" | "conflict-top" }
+/** Mutate only the approved fresh fixture's signed address versions after its exact managed stop. */
+export async function signedFixtureAddress(homes: Homes, stopped: Owned,
+    installed: Awaited<ReturnType<typeof enrolledReference>>, action: AddressAction) {
+  if (stopped.home !== installed.home || stopped.home.name !== "FixtureB")
+    throw new Error("Not the commissioned fixture B identity")
+  const { service, grant, binding, profile } = installed
+  const bootStartedAt = await homes.proveStoppedBoot(stopped)
+  const fixture = controlled(homes, {
+    type: "fixture-address", fixtureAncestry: process.platform === "win32",
+    action: { ...action, service, grant, binding, profile, bootStartedAt },
+  })
+  const result = await homes.helper(stopped.home, fixture)
+  if (result.code !== 0) throw new Error("The real signed-address fixture did not exit cleanly; inspect only this child's private log")
+  return fixture.addressResult()
 }
 
 // N stores these owned PKCS#8 keys in the private vault. Scan only those generated for this run, never another vault.

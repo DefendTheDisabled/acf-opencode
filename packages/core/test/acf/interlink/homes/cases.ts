@@ -2,7 +2,7 @@
 import path from "node:path"
 import { meets } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
-import { controlled, enrolledReference, holdRegistry, loadRun, peerHelper, pilot, pilotCase, probeRegistry, vaultCredentials, workerObservations } from "./control"
+import { controlled, enrolledReference, holdRegistry, liveIncarnation, loadRun, peerHelper, pilot, pilotCase, probeRegistry, signedFixtureAddress, vaultCredentials, workerObservations } from "./control"
 import { type Home, Homes, type Owned, until } from "./home"
 import { entry, fingerprint, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
@@ -14,7 +14,7 @@ import {
 import { TrancheDriver, runInitialPlan } from "./tranche"
 import { foundSession, initialCases, initialSuite, selectedPlan, type InitialSuite } from "./tranche-operands"
 
-type Suite = "pilot" | "pair" | "smoke" | "n-registry-control" | InitialSuite
+type Suite = "pilot" | "pair" | "smoke" | "n-registry-control" | "n-address-control" | InitialSuite
 type Model = ReturnType<typeof scriptedModel>
 export type Pass = Pick<Receipt, "observation" | "control" | "facts">
 export type Attempt = <A>(row: Case, perform: () => Promise<{ value: A; proof: Pass }>) => Promise<A>
@@ -164,19 +164,24 @@ async function pair(homes: Homes, attempt: Attempt, model: Model | undefined, pl
 }
 
 const registryControlCase: Case = { id: "Fixture-Registry-Guard-Control", lane: "instrumented" }
+const addressControlCase: Case = {
+  id: "Fixture-Signed-Address-Control", lane: "instrumented",
+  qualification: windows ? "Windows, instrumented (fixture ancestry and stopped signer)" : "ELF Linux, instrumented (stopped fixture signer)",
+}
+
+async function linkedStatus(home: Home, side: "a" | "b", model: Model, prefix: string) {
+  const caller = await session(home, `${prefix} Fixture`)
+  let call = 0
+  await until(async () => {
+    const status = await tool(home, side, caller, model, `${prefix}-${++call}`, "session_status", { mode: "peers" }, true)
+    return meets({ links: "on" }, status.output) || undefined
+  }, 30_000, `actual linked setup at ${side}`)
+}
 
 async function registryControl(homes: Homes, model: Model, attempt: Attempt) {
   const linked = await pair(homes, attempt, model, async () => {})
   await attempt(registryControlCase, async () => {
-    for (const side of ["a", "b"] as const) {
-      const { home } = linked[side]
-      const caller = await session(home, `Fixture Registry ${side}`)
-      let call = 0
-      await until(async () => {
-        const status = await tool(home, side, caller, model, `FixtureRegistry${side}-${++call}`, "session_status", { mode: "peers" }, true)
-        return meets({ links: "on" }, status.output) || undefined
-      }, 30_000, `actual linked setup at ${side}`)
-    }
+    for (const side of ["a", "b"] as const) await linkedStatus(linked[side].home, side, model, `FixtureRegistry${side}`)
     const anchor = linked.a.child
     const before = await probeRegistry(homes, anchor, windows)
     requireFact(before.result === "available", "The control registry was not free before the held window")
@@ -192,6 +197,50 @@ async function registryControl(homes: Homes, model: Model, attempt: Attempt) {
       observation: "A distinct owned fixture child acquired the real registry guard after both links were active and released it on IPC",
       control: "Separate native store probes saw available → Busy → available. No K attempt-count, H verdict or timing claim",
       facts: { before: before.result, during: during.result, after: after.result },
+    } }
+  })
+}
+
+async function addressControl(homes: Homes, model: Model, attempt: Attempt) {
+  const { a, b, plan } = await pair(homes, attempt, model, async () => {})
+  await attempt(addressControlCase, async () => {
+    await linkedStatus(a.home, "a", model, "FixtureAddressA")
+    await linkedStatus(b.home, "b", model, "FixtureAddressB")
+    const liveA = await liveIncarnation(homes, a.child)
+    const refusedLive = await signedFixtureAddress(homes, b.child, b, { step: "conflict-below" }).then(
+      () => false, (cause: unknown) => cause instanceof Error && cause.message === "Expected the latest exact, cleanly stopped managed fixture",
+    )
+    requireFact(refusedLive, "The fixture tried to use a signer's live managed home")
+    await homes.stop(b.child)
+    const record = (file: string, result: unknown) => writeNew(path.join(homes.run.privateDir, file), result)
+    const below = await signedFixtureAddress(homes, b.child, b, { step: "conflict-below" })
+    await record("address-control-below.json", below)
+    const top = await signedFixtureAddress(homes, b.child, b, { step: "conflict-top" })
+    await record("address-control-top.json", top)
+    const restore = await signedFixtureAddress(homes, b.child, b, {
+      step: "restore-higher", conflict: { pointer: top.top, revision: top.issuedVersion, records: top.after.records },
+    })
+    await record("address-control-restore.json", restore)
+    const keep = await liveIncarnation(homes, a.child)
+    requireFact(below.after.state === "valid" && below.added.length === 2 && below.pointer === below.top &&
+        BigInt(below.issuedVersion) + 1n === BigInt(top.issuedVersion) && below.after.generation === top.before.generation &&
+        top.after.state === "held" && top.after.records.includes(top.pointer) &&
+        top.after.records.includes(top.added[0]) && top.pointer === below.pointer && top.pointer === top.top &&
+        top.after.generation === restore.before.generation && restore.after.state === "valid" &&
+        restore.top === restore.added[0] && restore.top !== top.pointer && BigInt(restore.issuedVersion) === BigInt(top.issuedVersion) + 1n &&
+        below.after.admission === top.after.admission && top.after.admission === restore.after.admission &&
+        new Set([below, top, restore].map((receipt) => `${receipt.pid}/${receipt.born}`)).size === 3 &&
+        liveA.pid === keep.pid && liveA.born === keep.born,
+      "The real signed-address sequence lost a generation, admission, exact child, or confusable negative")
+    const restarted = await plan.boot(b.home)
+    await linkedStatus(b.home, "b", model, "FixtureAddressRestored")
+    const after = await liveIncarnation(homes, restarted)
+    requireFact(after.pid !== b.child.process.pid || after.born !== b.child.birth?.born, "Expected a new real B incarnation")
+    await record("address-control-incarnations.json", { before: liveA, after: keep, restartedB: after, refusedLive })
+    return { value: undefined, proof: {
+      observation: "N's stopped B signer and guarded publisher produced a verified held view, then a valid higher version on the same B admission",
+      control: "Two genuinely signed lower-version records left the top valid. The harness refused live B before spawning a signer. A stayed running; only the stopped helper's native N reread is scored",
+      facts: { below: below.after.state, top: top.after.state, after: restore.after.state, admission: digest(top.after.admission) },
     } }
   })
 }
@@ -253,7 +302,7 @@ async function execute(suite: Suite, file: string) {
   const run = await loadRun(file)
   const schedule = initialSuite(suite) ? trancheCases(suite)
     : suite === "pilot" ? [pilotCase] : [...pairCases(), ...(suite === "smoke" ? smokeCases(windows) :
-      suite === "n-registry-control" ? [registryControlCase] : [])]
+      suite === "n-registry-control" ? [registryControlCase] : suite === "n-address-control" ? [addressControlCase] : [])]
   const homes = new Homes(run)
   const observed: Receipt[] = []
   let model: Model | undefined
@@ -301,6 +350,7 @@ async function execute(suite: Suite, file: string) {
       model = scriptedModel(run.ports.model)
       if (initialSuite(suite) && plan) await trancheRun(homes, model, attempt, suite, plan)
       else if (suite === "n-registry-control") await registryControl(homes, model, attempt)
+      else if (suite === "n-address-control") await addressControl(homes, model, attempt)
       else await canonicalSmoke(homes, model, attempt, (plain) => pair(homes, attempt, model, plain))
       model.assertConsumed()
     }
@@ -345,7 +395,7 @@ async function execute(suite: Suite, file: string) {
 
 if (import.meta.main) {
   const [suite, file] = process.argv.slice(2)
-  if ((suite !== "pilot" && suite !== "pair" && suite !== "smoke" && suite !== "n-registry-control" && !initialSuite(suite)) || !file)
+  if ((suite !== "pilot" && suite !== "pair" && suite !== "smoke" && suite !== "n-registry-control" && suite !== "n-address-control" && !initialSuite(suite)) || !file)
     throw new Error("Expected a commissioned test suite and an explicit private fixture manifest")
   await execute(suite, file)
 }
