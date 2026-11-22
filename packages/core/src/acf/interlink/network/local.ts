@@ -353,6 +353,7 @@ export function unreferenced(vault: Vault, paths: FolderPaths) {
   try {
     registry = notBusy(vault.helperSnapshot(undefined))
   } catch (error) {
+    // Only a read under the existing guard that finds no registry proves there is none.
     if (error instanceof BackendError && error.code === 2) return { type: "none" as const, generation: null }
     throw error
   }

@@ -13,6 +13,8 @@ const maxBytes = 128 * 1024
 const quarantineName = /^interlink-peer\.quarantine-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json$/
 const utf8 = new TextDecoder("utf-8", { fatal: true })
 export class OperatorError extends Error {}
+/** The new reference was placed, but what the lookup names now was not verified. */
+export class PlacementUnverified extends OperatorError {}
 
 export type Marker = {
   readonly format: 1
@@ -201,7 +203,13 @@ async function place(lookup: string, bytes: Buffer) {
     } finally {
       await fd.close()
     }
-    await link(stage, lookup) // Publish the complete name, without replacing any concurrent reference.
+    // Publish the complete name, without replacing any concurrent reference.
+    await link(stage, lookup).catch((error) => {
+      if (code(error) === "EEXIST")
+        throw new OperatorError("Another reference was placed concurrently; no new reference was placed.")
+      // Any other failure of the placing call itself leaves what the lookup now names unproved.
+      throw new PlacementUnverified("Placing the new reference failed without proof of its outcome. Inspect this home.")
+    })
   } finally {
     await unlink(stage).catch(() => undefined)
   }
@@ -228,8 +236,9 @@ export async function publishReference(state: string, reference: Reference, expe
       return refuseAfterCapture(error, lookup, quarantine, basename)
     }
   }
-  const visible = await readBytes(lookup)
-  if (!visible?.equals(bytes)) throw new OperatorError("The new reference could not be verified. Inspect this home.")
+  const visible = await readBytes(lookup).catch(() => null)
+  if (!visible?.equals(bytes))
+    throw new PlacementUnverified("The new reference was placed but could not be verified. Inspect this home.")
 }
 
 async function capture(lookup: string, state: string) {
@@ -257,8 +266,10 @@ async function refuseAfterCapture(
         ? "The lookup was filled concurrently and left unchanged."
         : "The lookup could not be restored; its current state is unknown.",
   )
-  const reason = error instanceof OperatorError ? error.message : "Could not complete startup recovery"
-  throw new OperatorError(`${reason}. ${restoration} The capture is retained as ${basename}.`)
+  const reason =
+    error instanceof OperatorError ? error.message.replace(/\.$/, "") : "Could not complete startup recovery"
+  const Failure = error instanceof PlacementUnverified ? PlacementUnverified : OperatorError
+  throw new Failure(`${reason}. ${restoration} The capture is retained as ${basename}.`)
 }
 
 type Enabled = { readonly type: "enabled"; readonly capturedMarker: string; readonly observation: string }

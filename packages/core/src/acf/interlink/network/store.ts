@@ -48,6 +48,7 @@ export type StoreCut =
   | "validity-return"
   | "repair-held"
   | "vault-parent-held"
+  | "vault-resolved"
 export type BackendControls = {
   readonly cut?: (name: StoreCut) => void
   /** Internal fixture controls; neither startup config nor K supplies these. */
@@ -183,7 +184,7 @@ export class StoreError extends Error {
 }
 
 /** An exact path quoted for an operator, with bidirectional formatting characters escaped so it reads as it is. */
-const display = (path: string) =>
+export const display = (path: string) =>
   JSON.stringify(path).replace(
     /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
@@ -643,6 +644,7 @@ export async function open(
         throw refusal(error)
       }
     }
+    options.controls?.cut?.("vault-resolved")
     const directory = (selected: string, create: boolean) => {
       try {
         backend.directory(selected, create)
@@ -651,9 +653,13 @@ export async function open(
         throw error
       }
     }
-    directory(path, options.create === true)
-    const root = resolved(backend, path)
+    // All I/O goes to the object that was resolved and walked, never back through the operand's name, which an
+    // unsafe parent could repoint or empty after the walk.
+    directory(real ?? path, options.create === true)
+    const root = resolved(backend, real ?? path)
     if (root === undefined) throw new StoreError("vault", "The private store folder could not be resolved")
+    if (real !== undefined && dirname(root) !== dirname(real))
+      throw refusal(new RepairRefused(path, "the folder changed after its parent folders were checked"))
     directory(root, false)
     if (!options.leaseOnly) directory(join(root, "keys"), options.create === true)
     directory(join(root, "leases"), options.create === true)
@@ -881,7 +887,14 @@ export class Vault {
   /** Copy one observed generation. Inspect never creates a guard or a directory. */
   helperSnapshot(lease: HomeLease | undefined, firstEnrollment = false): Registry | Busy | null {
     if (lease) this.requireHelper(lease)
-    const release = this.guard(lease === undefined)
+    let release: Release | null
+    try {
+      release = this.guard(lease === undefined)
+    } catch (error) {
+      // Inspect creates no guard; without one the registry was not read, so nothing about it is proved absent.
+      if (lease || !(error instanceof BackendError)) throw error
+      throw new StoreError("vault", "The registry guard is missing or unreadable, so the registry's state is unknown")
+    }
     if (!release) return busy("The host registry is busy")
     try {
       return this.readHeld()
@@ -930,6 +943,8 @@ export class Vault {
         throw cause
       }
     }
+    let outcome: { registryTightened: boolean; keyTightened: boolean } | undefined
+    let failure: { cause: unknown } | undefined
     try {
       const registryTightened = repair(join(this.path, registryName))
       const snapshot = this.readHeld()
@@ -949,30 +964,35 @@ export class Vault {
       try {
         keyTightened = repair(keyPath)
       } catch (cause) {
-        if (!(cause instanceof RepairRefused)) throw cause
-        throw new RepairRefused(cause.path, cause.problem, cause.changed, true)
+        // Any failure on the exact key leaves its custody, hence its secrecy, unverified.
+        if (cause instanceof RepairRefused) throw new RepairRefused(cause.path, cause.problem, cause.changed, true)
+        throw new RepairRefused(keyPath, "its permissions could not be read or tightened", false, true)
       }
-      return { registryTightened, keyTightened }
+      outcome = { registryTightened, keyTightened }
     } catch (cause) {
-      if (!tightened.length) throw cause
-      const reason =
-        cause instanceof StoreError || cause instanceof RepairRefused || cause instanceof BackendError
-          ? cause.message
-          : "Permission repair stopped before completion."
-      throw new RepairIncomplete(tightened, reason, keyPath !== undefined && tightened.includes(keyPath))
-    } finally {
-      try {
-        release()
-      } catch (cause) {
-        // A cleanup failure must not erase the record of what was already tightened.
-        if (!tightened.length) throw cause
-        throw new RepairIncomplete(
-          tightened,
-          "The registry guard could not be released cleanly.",
-          keyPath !== undefined && tightened.includes(keyPath),
-        )
-      }
+      failure = { cause }
     }
+    let unreleased = false
+    try {
+      release()
+    } catch (cause) {
+      if (!failure && !tightened.length) throw cause
+      unreleased = true
+    }
+    if (!failure && !unreleased) return outcome!
+    if (!tightened.length) throw failure!.cause
+    // Cleanup failure is reported beside the primary reason; neither erases the record of what was tightened.
+    const cause = failure?.cause
+    const reason = [
+      failure &&
+        (cause instanceof StoreError || cause instanceof RepairRefused || cause instanceof BackendError
+          ? cause.message
+          : "Permission repair stopped before completion."),
+      unreleased && "The registry guard could not be released cleanly.",
+    ]
+      .filter(Boolean)
+      .join(" ")
+    throw new RepairIncomplete(tightened, reason, keyPath !== undefined && tightened.includes(keyPath))
   }
   publish(lease: HomeLease, expected: string | null, candidate: unknown): Publication | Busy {
     this.requireLease(lease)

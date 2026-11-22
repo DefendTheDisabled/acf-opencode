@@ -1,14 +1,55 @@
 // ACF: CP-ocp-114 (N-T-HELPER: the stopped-home helper's lease, publication-uncertainty and result contracts).
 // The real store is wrapped by ./fixture/interlink-peer-store (fixture cuts and the labelled Windows walk stub).
-import { expect, test } from "bun:test"
+import { expect, mock, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { chmodSync, existsSync, writeFileSync } from "node:fs"
+import * as fsPromises from "node:fs/promises"
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { peerStore, realOpen } from "./fixture/interlink-peer-store"
 
 const windows = process.platform === "win32"
+
+/** Test-only seams on the real file system: a two-party placement barrier, and a one-shot read fault on one file. */
+const fsReal = { ...fsPromises }
+const fsCuts: {
+  barrier?: { lookup: string; waiting: (() => void)[]; arrived: number }
+  afterLink?: (to: string) => void
+  openFault?: string
+  lstatFault?: string
+} = {}
+const fault = (code: string) => Promise.reject(Object.assign(new Error("Fixture"), { code }))
+mock.module("node:fs/promises", () => ({
+  ...fsReal,
+  link: async (from: string, to: string) => {
+    const barrier = fsCuts.barrier
+    if (barrier && to === barrier.lookup && from.includes(".stage-")) {
+      barrier.arrived++
+      await new Promise<void>((resolve) => {
+        // A lone arrival proceeds after a bound, so a broken race fails its assertions rather than hanging.
+        const timer = setTimeout(resolve, 10_000)
+        barrier.waiting.push(() => {
+          clearTimeout(timer)
+          resolve()
+        })
+        if (barrier.waiting.length === 2) for (const release of barrier.waiting) release()
+      })
+    }
+    await fsReal.link(from, to)
+    fsCuts.afterLink?.(to)
+  },
+  open: (file: string, ...rest: unknown[]) => {
+    if (file !== fsCuts.openFault) return (fsReal.open as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
+    fsCuts.openFault = undefined
+    return fault("EPERM")
+  },
+  lstat: (file: string, ...rest: unknown[]) => {
+    if (file !== fsCuts.lstatFault) return (fsReal.lstat as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
+    fsCuts.lstatFault = undefined
+    return fault("EACCES")
+  },
+}))
 const { run } = await import("../src/interlink-peer-helper")
 type Target = Parameters<typeof run>[1]
 const icacls = (file: string, ...args: string[]) => {
@@ -51,6 +92,7 @@ function check(name: string, perform: (root: string) => Promise<void>) {
     } finally {
       peerStore.cut = undefined
       peerStore.stubWalk = false
+      fsCuts.barrier = fsCuts.afterLink = fsCuts.openFault = fsCuts.lstatFault = undefined
       if (!windows) await chmod(root, 0o700)
       await rm(root, { recursive: true, force: true })
     }
@@ -116,6 +158,7 @@ check("N-T-HELPER: exact results; receipts claim persistence only, never K compl
     },
     databaseObservation:
       "This database path is the one declared here; native startup may resolve another from its saved configuration or launch environment. The peer link does not bind the database.",
+    savedDatabase: { type: "consistent" },
     serviceID: reference.serviceID,
     homeGrantID: reference.homeGrantID,
     generation: "1",
@@ -255,6 +298,132 @@ check(
     })
   },
 )
+
+check(
+  "N-T-HELPER: two real first enrollments into two vaults meet at placement; one wins, the loser names its grant",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const vaults = [path.join(root, "Fixture-vault-1"), path.join(root, "Fixture-vault-2")]
+    const barrier = (fsCuts.barrier = { lookup: a.lookup, waiting: [], arrived: 0 })
+    const settled = await Promise.allSettled(vaults.map((vault) => run("enroll", { ...a, vault })))
+    fsCuts.barrier = undefined
+    expect(barrier.arrived).toBe(2) // Both passed the before-check and attempted the exclusive link.
+    expect(settled.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"])
+    const won = settled.findIndex((result) => result.status === "fulfilled")
+    const winner = { ...a, vault: vaults[won] },
+      loser = { ...a, vault: vaults[1 - won] }
+    const { reference } = (settled[won] as PromiseFulfilledResult<{ reference: { homeGrantID: string } }>).value
+    const message = ((settled[1 - won] as PromiseRejectedResult).reason as Error).message
+    const orphan = /The fresh grant (grt_\S+) in vault/.exec(message)?.[1] ?? "missing"
+    expect(message).toBe(
+      `Another reference was placed concurrently; no new reference was placed. The fresh grant ${orphan} in vault ${JSON.stringify(await realpath(loser.vault))} was never referenced; retire it with retire --grant ${orphan} naming that vault.`,
+    )
+    const lookup = await readFile(a.lookup)
+    expect(JSON.parse(lookup.toString("utf8"))).toEqual(reference)
+    expect(await run("inspect", loser)).toMatchObject({
+      reference: "names-another-vault",
+      unreferenced: { type: "unreferenced", homeGrantID: orphan },
+    })
+    expect(await run("retire", loser, orphan)).toMatchObject({ type: "retired", homeGrantID: orphan })
+    expect(await readFile(a.lookup)).toEqual(lookup)
+    expect(await run("inspect", winner)).toMatchObject({
+      reference: "present",
+      homeGrantID: reference.homeGrantID,
+      observation: "The reference matches its verified home grant.",
+    })
+    // Another spelling of the winner's vault is the same vault, never an orphan: the opposite of the loser above.
+    const alias = path.join(root, "Fixture-vault-alias")
+    await symlink(await realpath(winner.vault), alias, windows ? "junction" : "dir")
+    expect(await run("inspect", { ...winner, vault: alias })).toMatchObject({
+      reference: "present",
+      homeGrantID: reference.homeGrantID,
+    })
+    expect(await run("renew", { ...winner, vault: alias })).toMatchObject({
+      type: "renewed",
+      homeGrantID: reference.homeGrantID,
+    })
+  },
+)
+
+check(
+  "N-T-HELPER: a placed but unverified reference never directs retirement; a stop before placement does",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    // The exclusive placement succeeds, then its readback fails once.
+    fsCuts.afterLink = (to) => void (to === a.lookup && (fsCuts.openFault = a.lookup))
+    const unverified = await refusal(run("enroll", a))
+    fsCuts.afterLink = undefined
+    const placed = JSON.parse(await readFile(a.lookup, "utf8")) as { homeGrantID: string }
+    expect(unverified).toBe(
+      `The new reference was placed but could not be verified. Inspect this home. The fresh grant ${placed.homeGrantID} in vault ${JSON.stringify(await realpath(a.vault))} may be the one the lookup names; inspect this home and that vault before retiring anything.`,
+    )
+    expect(await run("inspect", a)).toMatchObject({ reference: "present", homeGrantID: placed.homeGrantID })
+    // Opposite: a registration appearing after the registry write stops before placement; that grant is retirable.
+    const b = await home(root, "Fixture-B")
+    const registration = path.join(b.state, "service-local.json")
+    peerStore.cut = (name) => {
+      if (name === "after-replace" && inPublication()) writeFileSync(registration, "{}")
+    }
+    const stopped = await refusal(run("enroll", b))
+    peerStore.cut = undefined
+    const id = /The fresh grant (grt_\S+) in vault/.exec(stopped)?.[1] ?? "missing"
+    expect(stopped).toBe(
+      `The target's service registration ${JSON.stringify(registration)} is present or unreadable. Use its existing lifecycle procedure; this helper stops nothing and cannot clear a stale registration. The fresh grant ${id} in vault ${JSON.stringify(await realpath(b.vault))} was never referenced; retire it with retire --grant ${id} naming that vault.`,
+    )
+    expect(await exists(b.lookup)).toBe(false)
+    await rm(registration)
+    expect(await run("inspect", b)).toMatchObject({ unreferenced: { type: "unreferenced", homeGrantID: id } })
+  },
+)
+
+check("N-T-HELPER: inspect reports each observation alone and never an absence it did not observe", async (root) => {
+  const a = await home(root, "Fixture-A"),
+    b = await home(root, "Fixture-B")
+  const { reference } = (await run("enroll", a)) as { reference: { homeGrantID: string } }
+  // A contradicting saved database is reported beside the other observations, not instead of them.
+  const config = path.join(a.config, "service-local.json")
+  const saved = await readFile(config)
+  await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: path.join(a.data, "Other.db") } }))
+  expect(await run("inspect", a)).toMatchObject({
+    savedDatabase: {
+      type: "unavailable",
+      observation: "The target's saved configuration does not establish the declared database path",
+    },
+    reference: "present",
+    homeGrantID: reference.homeGrantID,
+    custody: custody(root),
+  })
+  await writeFile(config, saved)
+  // An unverifiable reference attributes no grant, either as named or as unreferenced.
+  const lookup = await readFile(a.lookup)
+  await writeFile(a.lookup, "{")
+  expect(await run("inspect", a)).toMatchObject({
+    savedDatabase: { type: "consistent" },
+    reference: "unverifiable",
+    custody: custody(root),
+    authority: {
+      type: "unavailable",
+      observation: "Which grant the reference names is unproved, so no grant here is classified.",
+    },
+  })
+  await writeFile(a.lookup, lookup)
+  // A vault whose presence could not be read is unavailable, never reported absent.
+  fsCuts.lstatFault = a.vault
+  expect(await run("inspect", a)).toMatchObject({ reference: "present", authority: { type: "unavailable" } })
+  expect(fsCuts.lstatFault).toBeUndefined()
+  // Control: with the registry guard present, a never-enrolled home in this vault has no grant.
+  expect(await run("inspect", b)).toMatchObject({
+    reference: "absent",
+    unreferenced: { type: "none", generation: "1" },
+  })
+  // Without the guard the registry was not read, so neither absence nor the named grant is reported.
+  const guard = path.join(await realpath(a.vault), "registry.lock")
+  await rm(guard)
+  const missing = { type: "unavailable", observation: expect.stringContaining("registry guard is missing") }
+  expect(await run("inspect", b)).toMatchObject({ reference: "absent", authority: missing })
+  expect(await run("inspect", a)).toMatchObject({ reference: "present", authority: missing })
+  expect(existsSync(guard)).toBe(false) // Inspect creates nothing.
+})
 
 check("N-T-PUBLISH: an unreadable visible generation is reported unknown, never guessed", async (root) => {
   const a = await home(root, "Fixture-A"),

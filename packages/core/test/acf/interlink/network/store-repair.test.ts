@@ -423,6 +423,35 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
       }
     },
   )
+
+  test("the walked folder is the one used: a vault alias emptied after the walk is never recreated at its name", async () => {
+    await using root = await tmpdir("peer-custody-name-")
+    const io = await backend()
+    try {
+      // A private vault reached through an alias in a folder other accounts may change (on Linux, mode 0777).
+      const real = join(root.path, "Fixture-real")
+      const others = join(root.path, "others")
+      io.directory(real, true)
+      await mkdir(others)
+      if (!windows) await chmod(others, 0o777)
+      const name = join(others, "Fixture-vault")
+      await symlink(real, name, windows ? "junction" : "dir")
+      const expected = io.canonical(real).canonicalPath
+      // Such an account could remove the alias between the walk and the first write. Windows' walk refuses at the
+      // scratch chain, so there the same binding is checked without it.
+      const store = await Store.open(name, {
+        create: true,
+        ancestors: !windows,
+        controls: { cut: (cut) => void (cut === "vault-resolved" && unlinkSync(name)) },
+      })
+      store.close()
+      expect(store.path).toBe(expected)
+      expect(existsSync(name)).toBe(false) // Not recreated under the folder the walk never covered.
+      expect(existsSync(join(real, "leases"))).toBe(true)
+    } finally {
+      io.close()
+    }
+  })
 })
 
 describe("store repair under the existing lease and guard", () => {
@@ -577,6 +606,64 @@ describe("store repair under the existing lease and guard", () => {
       "This home key's custody could not be verified, so its secrecy cannot be assured",
     )
     await unlink(extra)
+  })
+
+  test("a native fault on the exact key, or a guard that will not release, keeps every statement", async () => {
+    await using s = await prepared("peer-repair-faults-")
+    const io = await backend()
+    const faults = { key: true, release: false }
+    // The real backend, with one native failure on the key's repair and, optionally, on releasing the registry guard.
+    const faulty: Store.Backend = {
+      ...io,
+      repairFile: (file) => {
+        if (faults.key && file === s.real.keyA) throw new Store.BackendError("Fixture repair", 5)
+        return io.repairFile(file)
+      },
+      lock: (path, create) => {
+        const release = io.lock(path, create)
+        if (!release || !faults.release || !path.endsWith("registry.lock")) return release
+        return () => {
+          release()
+          throw new Store.BackendError("Fixture release", 6)
+        }
+      },
+    }
+    const vault = new Store.Vault(s.store.path, faulty)
+    const lease = held(vault.lease(s.f.pathsA.home, holder(), true))
+    try {
+      // Nothing tightened before the key: its own refusal still states that its secrecy is unverified.
+      const alone = refused(() => vault.repairPermissions(lease, s.f.pathsA, s.f.referenceA))
+      expect([alone.path, alone.problem]).toEqual([s.real.keyA, "its permissions could not be read or tightened"])
+      expect(alone.message).toContain("its secrecy cannot be assured")
+      // The registry tightened first, then the key fails and the guard will not release: both reasons stay.
+      await damage(s.paths.registry, "wide")
+      faults.release = true
+      let error: unknown
+      try {
+        vault.repairPermissions(lease, s.f.pathsA, s.f.referenceA)
+      } catch (cause) {
+        error = cause
+      }
+      if (!(error instanceof Store.RepairIncomplete))
+        throw new Error(`Expected incomplete repair, got ${String(error)}`)
+      expect(error.tightened).toEqual([s.real.registry])
+      for (const part of [
+        "its permissions could not be read or tightened",
+        "its secrecy cannot be assured",
+        "The registry guard could not be released cleanly.",
+      ])
+        expect(error.message).toContain(part)
+      // Control: without the faults the same store repairs completely.
+      faults.key = faults.release = false
+      await damage(s.paths.registry, "wide")
+      expect(vault.repairPermissions(lease, s.f.pathsA, s.f.referenceA)).toEqual({
+        registryTightened: true,
+        keyTightened: false,
+      })
+    } finally {
+      lease.release()
+      io.close()
+    }
   })
 
   test.skipIf(windows)("an unsafe lease namespace is refused in repair mode, not bootstrapped", async () => {
