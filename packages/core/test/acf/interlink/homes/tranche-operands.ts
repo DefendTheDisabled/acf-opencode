@@ -1,5 +1,6 @@
 // CP-ocp-115: bounded operands for the commissioned K plan runs. No I/O or launch on import.
 import { initialCases, type InitialSuite } from "../../../../../cli/script/interlink-homes-suites"
+import { s74PromptDelay } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Arg, type Args, type Cut, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
 import type { Observation } from "../peer/h/verdicts"
 import type { Side } from "./model"
@@ -121,6 +122,7 @@ export function wakeBoot(name: Plan["case"]): (Cut & { readonly hits: number }) 
 export function plannedCrash(name: Plan["case"]) {
   const receiver = receiverCrashCut(name)
   if (receiver) return { home: "b", cut: receiver } as const
+  if (name === "K-FI-S74") return { home: "a", cut: "k.tx.before-commit" } as const
   if (name === "K-FI-S75") return { home: "b", cut: "k.report.before-write" } as const
   if (wakeBoot(name)) return { home: "a", cut: "il.admit.after-enqueue" } as const
 }
@@ -154,7 +156,9 @@ export function selectedPlan(suite: InitialSuite): Plan {
   const crash = plannedCrash(plan.case)
   const wake = wakeBoot(plan.case)
   const waiting = waitingCase(plan.case)
+  const s74 = suite === "h-s74"
   if (crash) for (const step of ["arm", "prompt", "killed"] as const) allowed.add(step)
+  if (s74) for (const step of ["probe", "elapse", "clock"] as const) allowed.add(step)
   if (suite === "h-s75") for (const step of ["stop-session", "clock"] as const) allowed.add(step)
   if (isH2b(plan.case)) for (const step of ["elapse", "store-hold", "store-release", "probe"] as const) allowed.add(step)
   if (suite === "h-h2b-closed") allowed.add("seed")
@@ -185,7 +189,7 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if ("home" in step) selectedSide(step.home)
     if (step.step === "helper") {
       const side = receiverCrashCut(plan.case) || waiting ? "a" : "b"
-      if (step.action !== "retire" || step.background || step.when || step.home !== side || suite === "h-s72-control" || wake || suite === "h-s75" || waiting === "restored")
+      if (step.action !== "retire" || step.background || step.when || step.home !== side || suite === "h-s72-control" || wake || suite === "h-s75" || s74 || waiting === "restored")
         throw new Error("Only the assigned synchronous stopped fixture retirement is commissioned")
     }
     if (step.step === "fact") facts.push(failureFact(step.name))
@@ -208,8 +212,13 @@ export function selectedPlan(suite: InitialSuite): Plan {
       throw new Error("Only S75's held fixture session can receive the native Stop")
     if (step.step === "stop" && step.whileHeld && (suite !== "h-rk2c-shutdown" || step.home !== "a"))
       throw new Error("Only RK2c's named graceful shutdown may stop with an unreleased hold")
-    if (step.step === "probe" && (step.home !== "b" || step.item !== "s" || step.prompt !== undefined || step.as !== "s.held"))
-      throw new Error("Only H2b's exact reserved recipient is commissioned")
+    if (step.step === "probe") {
+      const reserved = isH2b(plan.case) && step.home === "b" && step.item === "s" && step.prompt === undefined && step.as === "s.held"
+      const slow = s74 && step.home === "a" && ((step.as === "local.linked" || step.as === "local.after")
+        ? step.prompt === "Fixture S74 local" && step.item === undefined
+        : step.as === "peer.after" && step.item === "peer" && step.prompt === undefined)
+      if (!reserved && !slow) throw new Error("Only the exact stopped reservations may supply a native probe")
+    }
     if (step.step === "seed" && (step.home !== "b" || step.item !== "s" || step.seed !== "close-reserved-start"))
       throw new Error("Only K's named stopped H2b seed is commissioned")
     if (step.step === "notice" || step.step === "notices") {
@@ -235,6 +244,15 @@ export function selectedPlan(suite: InitialSuite): Plan {
   }
   if (crash && (kills !== 1 || arms !== (crash.cut === "k.tx.before-commit" ? 2 : 1)))
     throw new Error("A fixture crash must name its one ordered cut sequence")
+  if (s74) {
+    const boots = plan.steps.filter((step) => step.step === "start")
+    const first = boots[0]?.boot?.cuts?.[0]
+    const windows = plan.steps.filter((step) => step.step === "elapse").map((step) => step.ms)
+    if (boots.length !== 2 || boots.some((step) => step.home !== "a" || step.boot?.slowPromptMs !== s74PromptDelay) ||
+        boots[0]?.boot?.cuts?.length !== 1 || first?.cut !== "k.branch.after-prepass" || first.action !== "fail" || first.fire !== "every" ||
+        boots[1]?.boot?.cuts?.length || boots[1]?.boot?.settings?.bootStageMs !== 1_000 || windows.join() !== [3_000, s74PromptDelay + 5_000].join())
+      throw new Error("S74 requires the two exact slow first-prompt boots and their separate windows")
+  }
   if (wake || suite === "h-s75") {
     const boot = plan.steps.flatMap((step) => step.step === "start" ? [step] : [])
     const expected: Cut = wake ?? { cut: "k.resume.before-gate", action: "hold", fire: "once" }

@@ -1,6 +1,6 @@
 // Controller-side only. The ordinary lane invokes the prepared native CLI, not a server import.
 import { randomBytes, randomUUID } from "node:crypto"
-import { appendFile, mkdir, open, readFile, unlink } from "node:fs/promises"
+import { appendFile, mkdir, open, readdir, readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -11,6 +11,7 @@ import {
   sameBirth,
   signalLinuxFixture,
 } from "../../../../../cli/test/fixture/owned-process"
+import { s74PluginName, s74PluginSource } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { beneath, canonical, entry, homeEnv, homeRoots, object, type Roots, type Run, writeNew } from "./manifest"
 
 export type Registration = {
@@ -31,6 +32,7 @@ export type Home = {
   readonly configuration: string
   readonly reference: string
   readonly offProject?: string
+  readonly s74Project?: true
 }
 
 export function matchesRegistration(
@@ -64,7 +66,9 @@ async function newHome(
   password: string,
   config: unknown,
   projectControl: boolean,
+  s74Project?: true,
 ): Promise<Home> {
+  if (s74Project && (name !== "FixtureA" || !projectControl)) throw new Error("Only S74's owned project A can contain the first-prompt hook")
   const roots = homeRoots(run.root, name)
   await mkdir(roots.home, { mode: 0o700 })
   for (const folder of [roots.data, roots.state, roots.config, roots.cache, roots.project, roots.tmp, roots.work])
@@ -81,6 +85,11 @@ async function newHome(
     await mkdir(offProject, { mode: 0o700 })
     await writeNew(path.join(offProject, "opencode.json"), { interlink: { enabled: false } })
   }
+  if (s74Project) {
+    const plugins = path.join(roots.project, ".opencode", "plugins")
+    await mkdir(plugins, { recursive: true, mode: 0o700 })
+    await writeFile(path.join(plugins, s74PluginName), s74PluginSource, { flag: "wx", mode: 0o600 })
+  }
   return Object.freeze({
     name,
     roots: Object.freeze(roots),
@@ -93,15 +102,24 @@ async function newHome(
     configuration,
     reference: path.join(roots.state, "interlink-peer.json"),
     offProject,
+    s74Project,
   })
 }
 
-async function noAncestorConfig(project: string) {
+async function noAncestorConfig(project: string, s74Project?: true) {
   const names = ["opencode.json", "opencode.jsonc", ".opencode", ".claude", ".agents", "AGENTS.md", "CLAUDE.md"]
   for (let folder = project; ; folder = path.dirname(folder)) {
-    for (const name of names)
-      if (await entry(path.join(folder, name)))
+    for (const name of names) {
+      const source = path.join(folder, name)
+      if (s74Project && folder === project && name === ".opencode") {
+        const plugins = await canonical(path.join(source, "plugins"), "folder")
+        const file = await canonical(path.join(plugins, s74PluginName), "file")
+        if ((await readdir(source)).join("\n") !== "plugins" || (await readdir(plugins)).join("\n") !== s74PluginName ||
+            (await readFile(file, "utf8")) !== s74PluginSource)
+          throw new Error("S74 project configuration differs from the single exact fixture hook")
+      } else if (await entry(source))
         throw new Error("Project-config control refused: an ancestor source is present")
+    }
     if (path.dirname(folder) === folder) return
   }
 }
@@ -116,7 +134,7 @@ export async function verifyHome(run: Run, home: Home) {
   if (db) await canonical(home.roots.database, "file")
   for (const file of [home.serviceConfig, home.configuration]) await canonical(file, "file")
   if (home.offProject) {
-    await noAncestorConfig(home.roots.project)
+    await noAncestorConfig(home.roots.project, home.s74Project)
     await canonical(home.offProject, "folder")
     await canonical(path.join(home.offProject, "opencode.json"), "file")
   }
@@ -238,12 +256,12 @@ export class Homes {
   #unretiredCrashes = new WeakSet<Owned>()
   constructor(readonly run: Run) {}
 
-  async create(name: string, port: number, config: unknown, options?: { readonly projectControl?: boolean }) {
+  async create(name: string, port: number, config: unknown, options?: { readonly projectControl?: boolean; readonly s74Project?: true }) {
     if (![this.run.ports.a, this.run.ports.b].includes(port) || [...this.#homes].some((home) => home.port === port))
       throw new Error("Home port must be an unassigned port from the manifest")
     const password = randomBytes(32).toString("base64url")
     this.#passwords.add(password)
-    const home = await newHome(this.run, name, port, password, config, options?.projectControl ?? false)
+    const home = await newHome(this.run, name, port, password, config, options?.projectControl ?? false, options?.s74Project)
     this.#homes.add(home)
     return home
   }

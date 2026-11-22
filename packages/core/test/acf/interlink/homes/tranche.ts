@@ -1,6 +1,7 @@
 // CP-ocp-115: execute commissioned K plans through the same owned homes and native model loop.
 import path from "node:path"
 import { fixtureClock, type ClockStamp, type CutEvent } from "../../../../../cli/script/interlink-homes-controls"
+import { s74PromptDelay, type FirstTaskPromptEvent } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { peerDefaults } from "../../../../src/acf/interlink/contract"
 import { defaults as networkDefaults } from "../../../../src/acf/interlink/network/settings"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
@@ -31,6 +32,7 @@ const exactCohort = new Set<Plan["case"]>(["K-H-RETRY", "K-H-RETRY control", "K-
 const knownEnd = "K-FI-END-RESTART-GRACE"
 const r1m1Restart = "K-FI-R1M1 restart"
 const s72Control = "K-FI-S72 control"
+const s74 = "K-FI-S74"
 const s75 = "K-FI-S75"
 const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossSide(name) !== undefined || isH2d(name) ||
   isR1m1(name) || waitingCase(name) !== undefined || plannedCrash(name) !== undefined || name === knownEnd
@@ -80,6 +82,11 @@ type TaskCloseProof = {
   readonly reply: string
   item?: string
 }
+type FirstPromptCandidate = { readonly name: "local" | "peer"; readonly recipient: string; readonly item: string;
+  readonly cue: Extract<Intent["cue"], { role: "fixture-input" }>
+}
+const s74Bodies = { local: "Fixture S74 local", peer: "Fixture S74 peer" } as const
+const s74Title = "Fixture S74 started"
 
 export class TrancheDriver {
   readonly homes: Homes
@@ -116,6 +123,9 @@ export class TrancheDriver {
   #fixtureStop?: { boot: Booted; held: Response; requestedAt: number; answer: Promise<{ value: StopOutcome } | { error: unknown }> }
   #taskClose?: TaskCloseProof
   #wakeRestart?: { readonly label: string; readonly session: string; readonly call: string; readonly reply: string }
+  #s74Original?: { readonly entered: FirstTaskPromptEvent; readonly call: string; readonly response: Response; readonly boot: Booted }
+  readonly #s74Starts = new Map<FirstPromptCandidate["name"], FirstPromptCandidate & { readonly response: Response; readonly title: string }>()
+  readonly #s74Proved = new Set<FirstPromptCandidate["name"]>()
   #serial = 0
 
   constructor(homes: Homes, model: Model, installed: Readonly<Record<Side, Installed>>, caseID: Plan["case"]) {
@@ -154,11 +164,15 @@ export class TrancheDriver {
       "The restart must keep the exact stopped fixture database")
     const cuts = boot?.cuts ?? []
     const fixtureAncestry = process.platform === "win32"
+    if (boot?.slowPromptMs !== undefined)
+      requireFact(this.caseID === s74 && side === "a" && this.home(side).s74Project && boot.slowPromptMs === s74PromptDelay,
+        "Only S74's commissioned A boots can delay a native first prompt")
     const carrier = controlled(this.homes, {
       type: "boot",
       fixtureAncestry,
       cuts: cuts.map(({ cut, action, fire }) => ({ name: cut, action, repeat: fire })),
       kernelSettings: boot?.settings,
+      slowPromptMs: boot?.slowPromptMs,
       listenerOff: boot?.listenerOff,
       witnessListener: isR1m1(this.caseID) && side === "b" ? true : undefined,
       listenerFault: listenerLossSide(this.caseID) === side &&
@@ -186,6 +200,11 @@ export class TrancheDriver {
       requireFact(hits >= 1 && (rule.fire !== "once" || hits === 1), "Expected actual action at the exact commissioned cut")
       this.facts[`${side}.${rule.cut}.${rule.action}`] = hits
       if (rule.action === "fail") {
+        if (this.caseID === s74) {
+          requireFact(side === "a" && this.#s74Original?.boot === boot && rule.cut === "k.branch.after-prepass" &&
+            rule.fire === "every", "Only S74's first slow boot fails K's prepass")
+          continue
+        }
         if (wake) {
           requireFact(side === "a" && rule.cut === wake.cut && hits === wake.hits, "RK2c did not reach its exact planned failure count")
           continue
@@ -212,7 +231,16 @@ export class TrancheDriver {
       await writeNew(path.join(this.homes.run.privateDir, "rk2c-stop-held.json"), {
         birth, held, result, stopPath, exitedAt: ended.at, elapsedMs: ended.mono - started.mono,
       })
-    } else await this.homes.stop(boot.child)
+    } else {
+      const stopPath = await this.homes.stop(boot.child)
+      if (this.#s74Original?.boot === boot) {
+        const { entered, response, call } = this.#s74Original
+        requireFact(stopPath === "registration" && !this.s74Events(boot, entered.item, "elapsed").length,
+          "S74's local first prompt did not stay held through the ordinary stop")
+        this.armNativeRestart(side, response, call)
+        await writeNew(path.join(this.homes.run.privateDir, "s74-first-hold.json"), { entered, stopPath, birth: boot.child.birth, call })
+      }
+    }
     this.#forgetBoot(side, boot)
   }
 
@@ -230,6 +258,112 @@ export class TrancheDriver {
     const id = foundSession(this.sessions, session, side).id
     return remote ? `fixture:fixture%2Fscripted%3Adefault@${project}:${id}:Local%20device:${this.home(side).name}`
       : `fixture:scripted@${project}:${id}`
+  }
+
+  private armNativeRestart(side: Side, unfinished: Response, call: string) {
+    requireFact(unfinished.recipient && !this.#wakeRestart, "The interrupted call needs its one original native session")
+    this.model.abandonCompletion(side, unfinished.label)
+    unfinished.consumed = true
+    const label = this.#label()
+    const reply = "Fixture resume acknowledged"
+    this.model.enqueue(side, { label, cue: { role: "native-restart", after: unfinished.label }, reply: { text: reply } })
+    this.#wakeRestart = { label, session: unfinished.recipient, call, reply }
+  }
+
+  private s74Events(boot: Booted, item: string | undefined, phase: FirstTaskPromptEvent["phase"]) {
+    return boot.carrier.events.filter((event) => event.type === "s74-first-prompt" && event.phase === phase &&
+      (item === undefined || event.item === item)).map((event) => {
+      requireFact(typeof event.item === "string" && /^msg_[A-Za-z0-9_-]+$/.test(event.item) &&
+        typeof event.session === "string" && /^ses_[A-Za-z0-9_-]+$/.test(event.session) && typeof event.text === "string" &&
+        typeof event.at === "number" && Number.isSafeInteger(event.at) && typeof event.mono === "number" && Number.isSafeInteger(event.mono),
+        "Invalid native first-prompt IPC from the exact owned child")
+      return { type: "s74-first-prompt", phase, item: event.item, session: event.session, text: event.text,
+        at: event.at, mono: event.mono } satisfies FirstTaskPromptEvent
+    })
+  }
+
+  private s74Cue(name: FirstPromptCandidate["name"], item: string) {
+    const peer = name === "peer"
+    return { role: "fixture-input", text: s74Bodies[name], peer: { kind: "task", task: item,
+      from: this.fixtureSender(peer ? "b.caller" : "a.caller", peer ? "b" : "a", peer),
+      ...(peer ? { clockLabel: this.home("b").name } : {}) },
+    } satisfies Extract<Intent["cue"], { role: "fixture-input" }>
+  }
+
+  private s74Reservation(name: FirstPromptCandidate["name"]): FirstPromptCandidate {
+    const before = this.snapshots["a.before"]
+    const original = this.#s74Original
+    requireFact(before && original, "S74 must use its stopped A reservation, not a guessed live lookup")
+    let item: string
+    let recipient: string
+    let text: string | undefined
+    if (name === "local") {
+      const rows = before.localRows.filter((row) => row.kind === "task" && row.created && row.admitted === "pending" && row.state === "open")
+      const row = rows[0]
+      requireFact(rows.length === 1 && row && row.id === original.entered.item && row.recipient_session === original.entered.session &&
+        row.sender_session === original.response.recipient && row.sender_call === original.call && row.payload?.text === original.entered.text,
+        "The stopped native start must be the exact held local tool's reservation")
+      item = row.id
+      recipient = row.recipient_session
+      text = row.payload?.text
+    } else {
+      item = outcomeItem(this.metadata, "peer")
+      recipient = stoppedReservation(before, item, this.installed.b.service)
+      text = before.peerRows.find((row) => row.id === item && row.peer_service === this.installed.b.service)?.payload?.text
+    }
+    const cue = this.s74Cue(name, item)
+    requireFact(typeof text === "string" && matchesFixtureInput(text, cue), "The native start's exact stored payload must match the plan")
+    return { name, item, recipient, cue }
+  }
+
+  private async s74HoldLocal() {
+    const boot = this.running("a")
+    const response = this.#pending("a", "Fixture begin local")
+    requireFact(!this.#s74Original && response?.call?.name === "local" && response.recipient === foundSession(this.sessions, "a.caller", "a").id,
+      "S74 must observe the actual in-turn local start before stopping its preparation")
+    const issued = await seen(this.model, response.label)
+    const entered = await until(async () => {
+      const entries = this.s74Events(boot, undefined, "entered")
+      requireFact(entries.length <= 1, "The failed K branch must not have prepared another first task")
+      return entries[0]
+    }, 20_000, "S74's actual native local first-prompt hook")
+    requireFact(matchesFixtureInput(entered.text, this.s74Cue("local", entered.item)) && !this.s74Events(boot, entered.item, "elapsed").length,
+      "The local start must still be held in its exact native first-prompt hook")
+    this.#s74Original = { entered, call: `FixtureCall${issued.call}`, response, boot }
+  }
+
+  private async s74Probe(step: Extract<Step, { step: "probe" }>) {
+    const home = this.home("a")
+    const boot = this.running("a")
+    const linked = step.as === "local.linked"
+    const name = step.as === "peer.after" ? "peer" : "local"
+    const planned = this.#s74Starts.get(name)
+    requireFact(step.home === "a" && planned && boot !== this.#s74Original?.boot && typeof this.facts["linked.at"] === "number" &&
+      !Object.hasOwn(this.facts, `${step.as}.exists`), "S74 native probe must use the known restarted reservation")
+    const hits = this.s74Events(boot, planned.item, "entered")
+    const [entered] = hits
+    requireFact(hits.length === 1 && entered && entered.session === planned.recipient && matchesFixtureInput(entered.text, planned.cue),
+      "The actual first-prompt hook must name the same reserved session and exact payload")
+    const probe = await probeReservedSession(home, planned.recipient, planned.item)
+    const finished = this.s74Events(boot, planned.item, "elapsed")
+    if (linked) {
+      requireFact(entered.at <= this.facts["linked.at"] && probe.exists && !probe.prompted && !finished.length,
+        "At the linked view the known first-prompt hook must already be entered and still holding the unadmitted prompt")
+    } else {
+      const [end] = finished
+      requireFact(finished.length === 1 && end && end.mono - entered.mono >= s74PromptDelay &&
+        end.text === entered.text && end.session === entered.session && probe.exists && probe.prompted && planned.response.text,
+        "S74 requires native prompt admission after the whole unchanged preparation delay")
+      await seen(this.model, planned.title)
+      await this.settle("a", planned.recipient)
+      await startedInProject(home, foundSession(this.sessions, "a.caller", "a").id, planned.recipient)
+      await firstTurn(home, planned.recipient, s74Title, planned.response.text)
+      this.#s74Proved.add(name)
+    }
+    this.facts[`${step.as}.exists`] = probe.exists
+    this.facts[`${step.as}.prompted`] = probe.prompted
+    this.facts[`${step.as}.at`] = probe.at
+    await writeNew(path.join(this.homes.run.privateDir, `s74-probe-${step.as}.json`), { entered, finished, probe, birth: boot.child.birth })
   }
 
   async proveSetupLinked(side: Side, phase: "initial" | "after-controls") {
@@ -262,6 +396,8 @@ export class TrancheDriver {
   reply(side: Side, step: Extract<Step, { step: "reply" }>) {
     const label = this.#label()
     const strict = strictCue(this.caseID)
+    const slow = this.caseID === s74 && side === "a" && (step.to === s74Bodies.local || step.to === s74Bodies.peer)
+      ? this.s74Reservation(step.to === s74Bodies.local ? "local" : "peer") : undefined
     const resumed = this.caseID === s72Control && side === "b"
     const start = resumed && step.to === "Fixture S72 start"
     const message = this.caseID === "K-H-PASSIVE" || this.caseID === "K-H-PASSIVE control" ||
@@ -269,7 +405,7 @@ export class TrancheDriver {
     const returned = side === "a" && this.caseID === "K-FI-H2d control"
     const closeMessage = this.caseID === s75 && side === "a" && step.to === "Fixture S75 note"
     const localWake = side === "a" && wakeBoot(this.caseID) && step.to === "Fixture RK2c wake"
-    const peer = strict && (side === "b" || returned) ? {
+    const peer = strict && (side === "b" || returned) && this.caseID !== s74 ? {
       kind: returned ? "return" as const : message ? "message" as const : "task" as const,
       ...(returned ? { task: outcomeItem(this.metadata, "t") } : start ? { task: outcomeItem(this.metadata, "s") } : {}),
       from: this.fixtureSender(returned ? "b.h" : "a.caller", returned ? "b" : "a"),
@@ -277,10 +413,10 @@ export class TrancheDriver {
     } : closeMessage ? {
       kind: "message" as const, from: this.fixtureSender("b.s", "b"), clockLabel: this.home("b").name,
     } : localWake ? { kind: "message" as const, from: this.fixtureSender("a.x", "a", false) } : undefined
-    const cue: Intent["cue"] = strict ? {
+    const cue: Intent["cue"] = slow?.cue ?? (strict ? {
       role: "fixture-input", text: step.to,
       ...(peer ? { peer } : {}),
-    } : { role: "user", text: step.to }
+    } : { role: "user", text: step.to })
     const reply = step.with
     if ("tool" in reply) {
       requireFact(!step.hold, "The first tranche does not hold a deferred tool response")
@@ -304,6 +440,13 @@ export class TrancheDriver {
       const held = step.hold ? Promise.withResolvers<void>() : undefined
       this.model.enqueue(side, { label, cue, reply, hold: held?.promise })
       const response: Response = { side, label, cue: step.to, text: reply.text, unhold: held?.resolve }
+      if (slow) {
+        requireFact(!held && !this.#s74Starts.has(slow.name), "Expected one native first-turn reply and title per reservation")
+        response.recipient = slow.recipient
+        const title = this.#label()
+        this.model.enqueue(side, { label: title, cue: { ...slow.cue, role: "title" }, reply: { text: s74Title } })
+        this.#s74Starts.set(slow.name, { ...slow, response, title })
+      }
       if (localWake) response.recipient = foundSession(this.sessions, "a.y", "a").id
       if (waitingCase(this.caseID)) {
         requireFact(side === "b" && message && !held && waitingCase(this.caseID) !== "end" &&
@@ -711,6 +854,7 @@ export class TrancheDriver {
   async execute(step: Step) {
     if (step.step === "elapse") {
       requireFact(Number.isSafeInteger(step.ms) && step.ms >= 1 && step.ms <= 240_000, "Missing finite commissioned plan window")
+      if (this.caseID === s74 && step.ms === 3_000) await this.s74HoldLocal()
       const window = this.#quietWindow
       if (window?.mark && !window.finish) {
         requireFact(!window.sleep && step.ms === windowPlan(this.caseID, window.mark.as)?.sleep, "Expected the commissioned observation interval")
@@ -770,7 +914,9 @@ export class TrancheDriver {
         (waitingCase(this.caseID) === "end" && step.as === "retiring" && typeof this.facts["armed.reads"] === "number") ||
         ((waitingCase(this.caseID) === "end" || waitingCase(this.caseID) === "control") &&
           step.as === "retired" && this.facts["retirement.result"] === "retired"))
-      requireFact((grace || release || waiting) && !Object.hasOwn(this.facts, step.as), "Expected only the named fixture clock")
+      const slow = this.caseID === s74 && step.as === "linked.at" && this.#s74Starts.size === 2 &&
+        typeof this.status["linked.own"] === "string" && meets({ links: "on" }, this.status["linked.own"])
+      requireFact((grace || release || waiting || slow) && !Object.hasOwn(this.facts, step.as), "Expected only the named fixture clock")
       const stamp = fixtureClock()
       this.facts[step.as] = stamp.at
       this.facts[`${step.as}.mono`] = stamp.mono
@@ -798,6 +944,11 @@ export class TrancheDriver {
           this.#returnExpiry = undefined
         }
         if (this.caseID === s72Control && side === "b") await this.proveResumedStart()
+        if (this.caseID === s74 && side === "a" && this.#s74Starts.size) {
+          requireFact(this.#s74Proved.size === 2 && this.#wakeRestart, "Both delayed first turns and native restart reply must have been observed")
+          await seen(this.model, this.#wakeRestart.label)
+          await idle(home, this.#wakeRestart.session)
+        }
         return this.stop(side, step.whileHeld)
       }
       case "stop-session": {
@@ -931,17 +1082,11 @@ export class TrancheDriver {
         this.#crashDatabase.set(side, retired.database)
         this.#forgetBoot(side, boot)
         await writeNew(path.join(this.homes.run.privateDir, `killed-${side}-${step.cut}.json`), { cut, ...retired })
-        if (this.caseID === s75 || wake)
+        if (this.caseID === s75 || this.caseID === s74 || wake)
           requireFact(retired.registration === "removed", "Planned crash did not leave its exact still-matching registration")
         if (unserved) {
           const issued = await seen(this.model, unserved.label)
-          requireFact(unserved.recipient, "The killed source call has no exact local sender session")
-          this.model.abandonCompletion(side, unserved.label)
-          unserved.consumed = true
-          const label = this.#label()
-          const reply = "Fixture resume acknowledged"
-          this.model.enqueue(side, { label, cue: { role: "native-restart", after: unserved.label }, reply: { text: reply } })
-          this.#wakeRestart = { label, session: unserved.recipient, call: `FixtureCall${issued.call}`, reply }
+          this.armNativeRestart(side, unserved, `FixtureCall${issued.call}`)
         }
         if (stop) {
           const response = await stop.answer
@@ -959,6 +1104,7 @@ export class TrancheDriver {
         return
       }
       case "probe": {
+        if (this.caseID === s74) return this.s74Probe(step)
         requireFact(isH2b(this.caseID) && side === "b" && step.item === "s" && this.#guards.has("guard") &&
           !this.#held.has("b") && !Object.hasOwn(this.facts, `${step.as}.exists`), "No exact guarded reservation probe")
         const boot = this.running(side)
@@ -1139,11 +1285,16 @@ export class TrancheDriver {
     requireFact(!this.#retirementNotices.length, "A commissioned native retirement reply was not witnessed")
     requireFact(this.#markedWindows === windowMarks(this.caseID).length && (!this.#markedWindows || this.#quietWindow?.finish),
       "A commissioned fixture window was not completed")
-    if (wakeBoot(this.caseID)) {
+    if (wakeBoot(this.caseID) || this.caseID === s74) {
       const restarted = this.#wakeRestart
       requireFact(restarted && !this.boots.has("a"), "Native restart witness is limited to the stopped original source")
       const proof = await stoppedRestartReceipt(this.home("a"), restarted.session, restarted.call, restarted.reply)
-      await writeNew(path.join(this.homes.run.privateDir, "rk2c-native-restart.json"), proof)
+      if (this.caseID === s74) {
+        const local = this.#s74Starts.get("local")
+        requireFact(local && this.snapshots["a.before"]?.localRows.some((row) => row.id === local.item && row.sender_message === proof.toolMessage),
+          "The original interrupted native call must own the stopped local reservation")
+      }
+      await writeNew(path.join(this.homes.run.privateDir, this.caseID === s74 ? "s74-native-restart.json" : "rk2c-native-restart.json"), proof)
     }
     if (this.caseID === s75) {
       const notice = this.#taskClose

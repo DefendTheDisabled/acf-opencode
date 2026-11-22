@@ -33,6 +33,7 @@ type Boot = {
   readonly listenerOff?: true
   readonly listenerFault?: true
   readonly witnessListener?: true
+  readonly slowPromptMs?: number
 }
 type Helper = { readonly type: "helper"; readonly args: string[]; readonly fixtureAncestry: boolean }
 type Registry = { readonly type: "registry-guard"; readonly fixtureAncestry: boolean } & (

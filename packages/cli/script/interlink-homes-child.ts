@@ -168,6 +168,8 @@ export async function driveFixtureChild() {
   if (plan.type === "registry-guard") return registryRole(home, plan)
   if (plan.type === "fixture-address") return addressRole(home, plan)
 
+  if (plan.slowPromptMs !== undefined && path.basename(home) !== "FixtureA")
+    throw new Error("S74 delay is limited to the commissioned FixtureA child")
   const cuts = fixtureCuts(plan.cuts ?? [], (event) => process.send?.(event))
   const { arm, cut, observe, resume } = cuts
   const listener = plan.listenerFault === true ? listenerLoss((event) => process.send?.(event)) : undefined
@@ -227,10 +229,13 @@ export async function driveFixtureChild() {
       },
     },
   }
+  const removePrompt = plan.slowPromptMs === undefined ? undefined
+    : (await import("./interlink-homes-first-prompt")).installS74Prompt(plan.slowPromptMs, (event) => process.send?.(event))
   try {
     const { ServerProcess } = await import("../src/server-process")
     await Effect.runPromise(ServerProcess.run({ mode: "service" }, carrier))
   } finally {
+    removePrompt?.()
     process.off("message", release)
   }
 }

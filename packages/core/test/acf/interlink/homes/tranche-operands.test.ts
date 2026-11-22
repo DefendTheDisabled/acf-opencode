@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
   selectedPlan, selectedSide, stoppedReservation, wakeBoot, windowPlan } from "./tranche-operands"
 
@@ -12,6 +13,24 @@ test("the H carrier selects only wired plans and rejects unwired case surfaces",
   expect(initialSuite("K-FI-S74")).toBe(false)
   expect(initialSuite("copy")).toBe(false)
   expect(() => selectedSide("copy")).toThrow("does not commission")
+})
+
+test("S74 delays real start preparation, not copied task metadata or an ordinary prompt", () => {
+  const messageID = "msg_000000FixtureStart"
+  const sessionID = "ses_000000FixtureStarted"
+  const event = {
+    messageID, sessionID, prompt: { text: "Fixture unchanged" },
+    metadata: { acf: { interlink: { task: messageID, kind: "task" } } },
+  }
+  expect(firstTaskPrompt(event)).toEqual({ item: messageID, session: sessionID, text: event.prompt.text })
+  expect(firstTaskPrompt({ ...event, metadata: undefined })).toBeUndefined()
+  expect(firstTaskPrompt({ ...event, messageID: "msg_000000Confusable" })).toBeUndefined()
+  expect(firstTaskPrompt({ ...event, metadata: { acf: { interlink: { task: messageID, kind: "message" } } } })).toBeUndefined()
+  expect(firstTaskPrompt({ ...event, metadata: { source: "ordinary", ...event.metadata } })).toEqual(firstTaskPrompt(event))
+  expect(() => firstTaskPrompt({ ...event, sessionID: "not-a-native-session" })).toThrow("native first-prompt identity")
+  const plan = selectedPlan("h-s74")
+  expect(plannedCrash(plan.case)).toEqual({ home: "a", cut: "k.tx.before-commit" })
+  expect(plan.steps.filter((step) => step.step === "start").map((step) => step.boot?.slowPromptMs)).toEqual([20_000, 20_000])
 })
 
 test("the N1 plans capture only the specified native listener, not its sibling or every boot", () => {

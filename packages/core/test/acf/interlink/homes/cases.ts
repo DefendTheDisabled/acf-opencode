@@ -78,13 +78,14 @@ async function provision(
   attempt: Attempt,
   model: Model | undefined,
   plain: (a: Home, b: Home) => Promise<void>,
+  s74Project?: true,
 ) {
   const { a, b, first, second } = await attempt(rows.provision, async () => {
     const a = await homes.create(
       "FixtureA",
       homes.run.ports.a,
       model?.config("a") ?? { interlink: { enabled: true } },
-      { projectControl: model !== undefined },
+      { projectControl: model !== undefined, s74Project },
     )
     const b = await homes.create("FixtureB", homes.run.ports.b, model?.config("b") ?? { interlink: { enabled: true } })
     const first = await homes.start(a)
@@ -261,7 +262,7 @@ function trancheCases(suite: InitialSuite): readonly Case[] {
 async function trancheRun(homes: Homes, model: Model, attempt: Attempt, suite: InitialSuite, plan: ReturnType<typeof selectedPlan>): Promise<Readonly<Record<string, CaseArtifact>>> {
   const boot = bootPlan(homes)
   const { a, b } = await provision(homes, attempt, model, suite === "h-smoke"
-    ? (home) => sameServiceControl(home, model, attempt) : async () => {})
+    ? (home) => sameServiceControl(home, model, attempt) : async () => {}, suite === "h-s74" ? true : undefined)
   const installed = await attempt(hEnrolled, async () => {
     const value = await enrollPair(homes, a, b, boot)
     return { value, proof: {
