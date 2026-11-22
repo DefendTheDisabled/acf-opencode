@@ -32,7 +32,7 @@ import {
 import { H2D_CHECK_MS, H2D_CLOCK_STEP_TOLERANCE_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Step } from "./h/plans"
 import { offline, type KRows } from "./h/read"
 import { closeReservedStart } from "./h/seeds"
-import { downgradeAllowed, meets, verdicts, type CaseName, type Observation } from "./h/verdicts"
+import { RESTORE_CYCLE_MS, downgradeAllowed, meets, verdicts, type CaseName, type Observation } from "./h/verdicts"
 
 type Made = Effect.Success<ReturnType<typeof parts>>
 const words = InterlinkText.peer.status
@@ -1202,5 +1202,180 @@ routes.live(
       })
       expectPass("K-H-CHECK-2", lease)
       expectFail("K-H-CHECK-2", withFacts(lease, { "held.storage": 1 }), "did not store")
+    }),
+)
+
+routes.live(
+  "K-H-WAITING over K's real end and restore at B: withdrawn, then quiet; or restored and admitted at once; each confusable fails",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* home
+      const waitingHere = Effect.gen(function* () {
+        yield* reset(made)
+        yield* scope(made.base)
+        yield* peerRow(made.base, { id: M, kind: "message", recipient: LOCAL2, admitted: "pending" })
+        yield* receipt(made.base, { id: M, kind: "message", decision: "accepted" })
+      })
+      const since = (rows: KRows) => rows.scopes.find((row) => row.peer_service === PEER)!.since!
+      // One window on each process's two clocks, with no step unless the controller's wall says otherwise.
+      const window = (mark: string, at: number, wall = 15_000) => ({
+        [`${mark}.at`]: at,
+        [`${mark}.mono`]: 1_000_000,
+        [`${mark}.end`]: at + wall,
+        [`${mark}.end.mono`]: 1_015_000,
+        [`${mark}.child.at`]: at + 3,
+        [`${mark}.child.mono`]: 10_680,
+        [`${mark}.child.end`]: at + 15_003,
+        [`${mark}.child.end.mono`]: 25_680,
+      })
+      const metadata = { m: { id: M, kind: "message", service: PEER, delivery: "accepted" } }
+      const on = words.links(undefined)
+      const offLine = words.links({ type: "links-off", since: NOW, cause: "x" })
+
+      // The retirement side: K's real end of the scope while the message waits.
+      yield* waitingHere
+      const before = yield* rowsNow(made)
+      yield* endNow(made)
+      const ended = yield* rowsNow(made)
+      const end = since(ended)
+      const endedRun = observe({
+        rows: { b: ended },
+        metadata,
+        status: { "after.own": on },
+        facts: {
+          "a.service": PEER,
+          "armed.reads": 2,
+          "retirement.result": "retired",
+          retiring: end - 2_400,
+          retired: end - 1_900,
+          "after.wakes": 1,
+          "after.wakes.last": end + H2D_CHECK_MS - 30,
+          "after.reads": 0,
+          ...window("after", end + 300),
+        },
+      })
+      expectPass("K-H-WAITING", endedRun)
+      // The check never armed by the waiting message (the defect's shape): no read while it waited, or only one.
+      for (const reads of [0, 1])
+        expectFail("K-H-WAITING", withFacts(endedRun, { "armed.reads": reads }), "reread the scope with A each period")
+      // The end learned late (at a next boot, say), or before A's retirement began.
+      expectFail(
+        "K-H-WAITING",
+        withFacts(endedRun, { retiring: end - 9_000, retired: end - 8_500 }),
+        "within one check period of A's retirement",
+      )
+      expectFail(
+        "K-H-WAITING",
+        withFacts(endedRun, { retiring: end + 100, retired: end + 600 }),
+        "within one check period of A's retirement",
+      )
+      expectFail("K-H-WAITING", withRows(endedRun, { b: before }), '"relationship ended"')
+      expectFail(
+        "K-H-WAITING",
+        withFacts(endedRun, { "after.wakes": 2, "after.wakes.last": end + 2 * H2D_CHECK_MS }),
+        "B: at most one worker scan",
+      )
+      expectFail("K-H-WAITING", withStatus(endedRun, { "after.own": offLine }), "B's links went off during the window")
+      expectInconclusive(
+        "K-H-WAITING",
+        withFacts(endedRun, window("after", end + 300, 13_400)),
+        "wall clock stepped in the window, in the controller",
+      )
+
+      // The control: the message admitted at once (written through native's declaration), nothing waiting or open.
+      yield* waitingHere
+      yield* setRow(made, M, { admitted: "read" })
+      const kept = yield* rowsNow(made)
+      const keptRun = observe({
+        rows: { b: kept },
+        metadata,
+        status: { "idle.own": on },
+        facts: {
+          "a.service": PEER,
+          "retirement.result": "retired",
+          retired: NOW,
+          "idle.wakes": 0,
+          "idle.reads": 0,
+          ...window("idle", NOW + 200),
+        },
+      })
+      expectPass("K-H-WAITING control", keptRun)
+      // Arming on an admitted message (the over-wide predicate's shape): B reads in its window, and may end the scope.
+      expectFail(
+        "K-H-WAITING control",
+        withFacts(keptRun, { "idle.reads": 1, "idle.reads.last": NOW + 4_000 }),
+        "no validity read in that window",
+      )
+      yield* endNow(made)
+      expectFail("K-H-WAITING control", withRows(keptRun, { b: yield* rowsNow(made) }), "still valid")
+      expectFail("K-H-WAITING control", withRows(keptRun, { b: before }), "admitted at once")
+
+      // The restored side: K's real restore of the held scope, then the admission (native's declaration here; the
+      // worker's in the run).
+      yield* waitingHere
+      yield* setScope(made, { state: "held", since: NOW - 60_000, reason: { what: "held", hold: "fixture" } })
+      const held = yield* rowsNow(made)
+      expect(yield* made.lifetime.apply(PEER, CONTEXT, valid)).toBe("restored")
+      yield* setRow(made, M, { admitted: "read" })
+      const restoredRows = yield* rowsNow(made)
+      const restoredAt = since(restoredRows)
+      const heldLine = `- laptop:daily (${CONTEXT}): held`
+      const restored = observe({
+        rows: { b: restoredRows },
+        metadata,
+        status: { "b.held": heldLine, "b.held.again": heldLine },
+        facts: {
+          "a.service": PEER,
+          "valid.at": restoredAt - 2_600,
+          admits: 1,
+          "admits.last": restoredAt + 35,
+          ...window("resolved", restoredAt - 2_700),
+        },
+      })
+      expectPass("K-H-WAITING restored", restored)
+      // The restore's key cleared (the defect's shape): the message admitted only at the next check, a period later.
+      expectFail(
+        "K-H-WAITING restored",
+        withFacts(restored, { "admits.last": restoredAt + H2D_CHECK_MS }),
+        "in the restore's own scan",
+      )
+      expectPass("K-H-WAITING restored", withFacts(restored, { "admits.last": restoredAt + RESTORE_CYCLE_MS }))
+      expectFail("K-H-WAITING restored", withFacts(restored, { admits: 0, "admits.last": null }), "one admission")
+      expectFail("K-H-WAITING restored", withRows(restored, { b: held }), "valid again")
+      expectFail(
+        "K-H-WAITING restored",
+        withFacts(restored, { "valid.at": restoredAt - 9_000 }),
+        "within one check period of the clean record",
+      )
+      expectFail(
+        "K-H-WAITING restored",
+        withStatus(restored, { "b.held.again": `- laptop:daily (${CONTEXT}): valid` }),
+        "b.held.again",
+      )
+      expectInconclusive(
+        "K-H-WAITING restored",
+        withFacts(restored, window("resolved", restoredAt - 2_700, 13_400)),
+        "wall clock stepped in the window, in the controller",
+      )
+
+      // The plans: B's check runs at the period the verdicts assume, in every boot; each window spans two periods;
+      // the restored side keeps N4a's order (A stopped before the signed write and never restarted).
+      for (const name of ["K-H-WAITING", "K-H-WAITING control", "K-H-WAITING restored"] as const) {
+        const plan = plans[name]
+        const boots = [
+          plan.setup.b?.boot,
+          ...plan.steps.flatMap((step) => (step.step === "start" && step.home === "b" ? [step.boot] : [])),
+        ]
+        for (const boot of boots) expect(boot?.settings?.peer?.openCheckMs).toBe(H2D_CHECK_MS)
+        for (const [at, step] of plan.steps.entries())
+          if (step.step === "mark" && plan.steps[at + 1]?.step === "elapse")
+            expect((plan.steps[at + 1] as { ms: number }).ms).toBeGreaterThanOrEqual(2 * H2D_CHECK_MS)
+      }
+      const order = plans["K-H-WAITING restored"].steps
+      const stopA = order.findIndex((step) => step.step === "stop" && step.home === "a")
+      const conflicts = order.flatMap((step, at) => (step.step === "conflict" ? [at] : []))
+      expect(conflicts.length).toBe(2)
+      expect(stopA >= 0 && stopA < conflicts[0]!).toBe(true)
+      expect(order.some((step) => step.step === "start" && step.home === "a")).toBe(false)
     }),
 )
