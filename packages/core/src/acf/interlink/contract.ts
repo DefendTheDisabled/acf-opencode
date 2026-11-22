@@ -336,6 +336,10 @@ export interface RemoteSent {
   readonly text: string
   /** The call found the row an earlier execution wrote (L-076). */
   readonly repeated: boolean
+  /** CP 2.20: the recipient's ServiceID, the task a message cites or a return closes, and the row's delivery state. */
+  readonly service: ServiceID
+  readonly task?: ID
+  readonly delivery: string
 }
 
 export interface DeliverInput {

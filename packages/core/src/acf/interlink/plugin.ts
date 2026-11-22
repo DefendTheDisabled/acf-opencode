@@ -394,13 +394,33 @@ export const Plugin = {
       },
     })
 
-    /** ACF: CP-ocp-113 (K 4.2 item 1): an outbox item's tool result. */
-    const remoteResult = (sent: AcfInterlink.RemoteSent, sessionID: string, extra?: string) =>
-      result({
+    /**
+     * ACF: CP-ocp-113 (K 4.2 item 1; CP 2.20): an outbox item's tool result. Its metadata carries native's fields for
+     * the CLI collector: a remote task or start is `kind: "task"`, with `id` and `task` both the item's ID; a message
+     * or a return keeps its kind, with `task` the task it cites or closes. `service` is the recipient's ServiceID, and
+     * there is no `recipient`, which names a local session. `delivery` is the row's state and ties nothing. A
+     * re-executed call that finds its row (L-076) builds the same fields from it.
+     */
+    const remoteResult = (sent: AcfInterlink.RemoteSent, sessionID: string, extra?: string) => {
+      const shown = result({
         title: `Interlink ${sent.kind} ${sent.id}`,
         text: [sent.text, ...(extra === undefined ? [] : [extra])].join("\n"),
         sessions: [sessionID],
       })
+      const launch = sent.kind === "task" || sent.kind === "start"
+      const task = launch ? sent.id : sent.task
+      return {
+        ...shown,
+        metadata: {
+          ...shown.metadata,
+          id: sent.id,
+          kind: launch ? "task" : sent.kind,
+          ...(task === undefined ? {} : { task }),
+          service: sent.service,
+          delivery: sent.delivery,
+        },
+      }
+    }
 
     /**
      * ACF: CP-ocp-113 (K 3.3, 7.2): a counted message citing a task across services, through native `counted` with

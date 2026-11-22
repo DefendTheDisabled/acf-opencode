@@ -92,7 +92,15 @@ export const make = (base: InterlinkBase.Part, sendPart: InterlinkSend.Part, dis
           )
         return `Interlink ${row.kind} ${row.id} to ${peerLabel}: ${row.delivery}. Its notice says what became of it.`
       })()
-      return { id: row.id as ID, kind: row.kind, text, repeated }
+      return {
+        id: row.id as ID,
+        kind: row.kind,
+        text,
+        repeated,
+        service: row.peer_service as ServiceID,
+        ...(row.task === null ? {} : { task: row.task as ID }),
+        delivery: row.delivery,
+      }
     }
 
     /** The first attempt's result, or the call's refusal when B refused it with no effect (the slot is refunded). */
