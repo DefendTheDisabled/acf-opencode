@@ -783,12 +783,20 @@ export const s72 = verdict("K-FI-S72", (judge) => {
   sweptWith(judge, atB, a, "B")
 })
 
-/** K-FI-S72, the fence committed before a crash: the next boot sweeps the ended scope. */
+/**
+ * K-FI-S72, the fence committed before a crash: the next boot sweeps the ended scope. The open inbound task T, waiting
+ * like the message, is what arms B's check, so B reads the end while live.
+ */
 export const s72Fenced = verdict("K-FI-S72 fenced", (judge) => {
   const a = String(judge.fact("a.service"))
-  const m = judge.id("m")
+  const [m, t] = [judge.id("m"), judge.id("t")]
   const fenced = judge.rows("b.fenced")
   waiting(judge, fenced, m, "B, killed after the fence")
+  const task = judge.peerRow(fenced, t)
+  judge.that(
+    task?.kind === "task" && task.admitted === "pending" && task.state === "open",
+    "B, killed after the fence: T open, its input pending",
+  )
   const scope = scopesWith(fenced, a)
   judge.that(
     scope.length === 1 && scope[0]!.state === "ended" && scope[0]!.swept !== true,
@@ -796,6 +804,8 @@ export const s72Fenced = verdict("K-FI-S72 fenced", (judge) => {
   )
   const atB = judge.rows("b")
   withdrawnByEnd(judge, atB, m, "B")
+  withdrawnByEnd(judge, atB, t, "B")
+  cancelledByEnd(judge, atB, t, "B")
   sweptWith(judge, atB, a, "B")
 })
 

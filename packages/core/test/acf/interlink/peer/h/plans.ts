@@ -861,11 +861,22 @@ const s72: Plan = {
   notes: `${S72_NOTE} B restarts with defaults: its worker's reread applies the end before anything waiting is admitted or prepared (F3).`,
 }
 
+/**
+ * S72 fenced needs B, live, to read A's end. A waiting input's guard asks for one reread and the worker's reread then
+ * clears its key (`peer/inputs.ts:148-149`, `worker.ts:194-209, 317-324`), and a message arms no open-relationship
+ * check (`worker.ts:69-93`). So an open inbound task in the same scope (it waits too) arms B's check, every 5 s here.
+ */
+const S72_FENCED_B = {
+  state: "linked",
+  boot: { settings: { peer: { sampleAgeMs: -1, openCheckMs: 5_000 } } },
+} as const
 const s72Fenced: Plan = {
   case: "K-FI-S72 fenced",
-  setup: { a: linked, b: S72_B },
+  setup: { a: linked, b: S72_FENCED_B },
   steps: [
     ...waitingAtB,
+    { step: "session", home: "b", as: "b.h" },
+    send("a", "a.caller", task("b", "b.h", "Fixture S72 task"), "t"),
     { step: "arm", home: "b", cut: { cut: "k.end.after-fence", action: "kill", fire: "once" } },
     { step: "stop", home: "a" },
     { step: "helper", home: "a", action: "retire", as: "retirement" },
@@ -877,7 +888,7 @@ const s72Fenced: Plan = {
     { step: "stop", home: "b" },
     { step: "read", home: "b", as: "b" },
   ],
-  notes: `${S72_NOTE} B's reread of the waiting message's scope reads the end and commits the fence, and B dies there, before the sweep; its next boot sweeps the ended scope before \`classified\` (\`classify\`'s \`sweepEnded\`).`,
+  notes: `${S72_NOTE} The open inbound task T, waiting like the message, arms B's open-relationship check (5 s); after A's retirement the check's reread reads the end and commits the fence, and B dies there, before the sweep; its next boot sweeps the ended scope before \`classified\` (\`classify\`'s \`sweepEnded\`): the message withdrawn, T withdrawn and cancelled. No reply is armed for T either.`,
 }
 
 const s72Kept: Plan = {

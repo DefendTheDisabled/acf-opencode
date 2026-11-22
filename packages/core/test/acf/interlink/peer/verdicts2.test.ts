@@ -6,7 +6,7 @@
 import { expect } from "bun:test"
 import path from "node:path"
 import { eq, sql } from "drizzle-orm"
-import { Effect } from "effect"
+import { Effect, Exit } from "effect"
 import { peerDefaults } from "@opencode/core/acf/interlink/contract"
 import type { EndEvidence, Validity } from "@opencode/core/acf/interlink/network/contract"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
@@ -339,14 +339,6 @@ routes.live("K-FI-S72 over K's real end and sweep; its fenced variant and its co
     // The state before the end, read again: nothing withdrawn, nothing settled.
     expectFail("K-FI-S72", withRows(run, { b: before }), '"relationship ended"')
     expectFail("K-FI-S72", withRows(run, { "b.before": createdBefore }), "no session, its input pending")
-    // Fenced: ended, not swept, the message still pending; then swept.
-    yield* setRow(made, M, { admitted: "pending", admitted_reason: null })
-    yield* setScope(made, { swept: false })
-    const fenced = yield* rowsNow(made)
-    const fencedRun = observe({ rows: { "b.fenced": fenced, b: after }, metadata: meta, facts: { "a.service": PEER } })
-    expectPass("K-FI-S72 fenced", fencedRun)
-    expectFail("K-FI-S72 fenced", withRows(fencedRun, { "b.fenced": after }), "the message waits, pending")
-    expectFail("K-FI-S72 fenced", withRows(fencedRun, { b: fenced }), '"relationship ended"')
     // The control: no end; the message admitted and the start prepared (declaration rows for the later boot).
     yield* reset(made)
     yield* waitingAndReserved(made)
@@ -357,6 +349,64 @@ routes.live("K-FI-S72 over K's real end and sweep; its fenced variant and its co
     expectPass("K-FI-S72 control", kept)
     expectFail("K-FI-S72 control", run, "the message admitted")
     expectFail("K-FI-S72", kept, '"relationship ended"')
+  }),
+)
+
+routes.live("K-FI-S72 fenced over K's real fence, a crash after it, then the sweep; each other state fails", () =>
+  Effect.gen(function* () {
+    // B dies once at `k.end.after-fence`, as the plan's kill: the fence has committed, the sweep has not run.
+    let crash = true
+    const made = yield* parts("classified", {
+      validity: validityDouble(() => valid).read,
+      cut: (name) =>
+        name === "k.end.after-fence" && crash
+          ? Effect.sync(() => {
+              crash = false
+            }).pipe(Effect.andThen(Effect.die(new Error("Fixture: B dies after the fence"))))
+          : Effect.void,
+    })
+    yield* scope(made.base)
+    const holder = yield* session
+    yield* peerRow(made.base, { id: M, kind: "message", recipient: LOCAL2, admitted: "pending" })
+    yield* receipt(made.base, { id: M, kind: "message", decision: "accepted" })
+    yield* peerRow(made.base, { id: T, kind: "task", recipient: holder, admitted: "pending" })
+    yield* receipt(made.base, { id: T, kind: "task", decision: "accepted", sessionID: holder })
+    const live = yield* rowsNow(made)
+    expect(Exit.isFailure(yield* Effect.exit(endNow(made)))).toBe(true)
+    const fenced = yield* rowsNow(made)
+    // The next boot's sweep of the ended scope (`classify`'s `sweepEnded`): the same end, resumed.
+    yield* endNow(made)
+    const after = yield* rowsNow(made)
+    const meta = {
+      m: { id: M, kind: "message", service: PEER, delivery: "accepted" },
+      t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" },
+    }
+    const run = observe({ rows: { "b.fenced": fenced, b: after }, metadata: meta, facts: { "a.service": PEER } })
+    expectPass("K-FI-S72 fenced", run)
+    expectFail("K-FI-S72 fenced", withRows(run, { "b.fenced": after }), "the message waits, pending")
+    expectFail("K-FI-S72 fenced", withRows(run, { "b.fenced": live }), "its scope ended, not swept")
+    expectFail("K-FI-S72 fenced", withRows(run, { b: fenced }), '"relationship ended"')
+    // T itself: open and waiting at the kill, then withdrawn and cancelled by the sweep.
+    const taskAs = (rows: KRows, state: string) => ({
+      ...rows,
+      peerRows: rows.peerRows.map((row) => (row.id === T ? { ...row, state } : row)),
+    })
+    expectFail(
+      "K-FI-S72 fenced",
+      withRows(run, { "b.fenced": taskAs(fenced, "cancelled") }),
+      "T open, its input pending",
+    )
+    expectFail("K-FI-S72 fenced", withRows(run, { b: taskAs(after, "open") }), "is cancelled")
+    // A run with only the message (no open task in the scope) has nothing that arms B's check.
+    expectFail("K-FI-S72 fenced", swap(run, { metadata: { m: meta.m } }), 'metadata "t"')
+    // The plan: an open task to B in the same scope before the kill is armed, and B's check at a short period.
+    const plan = plans["K-FI-S72 fenced"]
+    expect(plan.setup.b?.boot?.settings?.peer?.openCheckMs).toBeLessThanOrEqual(5_000)
+    const sent = plan.steps.findIndex(
+      (step) => step.step === "call" && step.as === "t" && (step.args as { kind?: string }).kind === "task",
+    )
+    const armed = plan.steps.findIndex((step) => step.step === "arm")
+    expect(sent >= 0 && sent < armed).toBe(true)
   }),
 )
 
