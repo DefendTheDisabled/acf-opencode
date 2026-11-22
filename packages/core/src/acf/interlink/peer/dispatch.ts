@@ -43,8 +43,8 @@ type ID = SessionMessage.ID
 const FINAL = new Set(["accepted", "refused", "expired", "withdrawn", "ended"])
 /** New reach and the plain messages that go with it: their owner session must exist at the claim (K 2.8.4 item 4). */
 const OWNED = new Set(["task", "start", "message"])
-/** A sent view's deliveries that hold a relationship open while its task is open (K 3.8; the worker's `openScopes`). */
-const OPEN = new Set(["accepted", "uncertain"])
+/** The deliveries the worker claims again at the item's next attempt (K 2.5, 4.1; the worker's `claimable`). */
+const CLAIMABLE = new Set(["owed", "uncertain"])
 /** K's margin past N's attempt deadline before a claim with no observation resolves `unknown` (K 2.5). */
 const DEADLINE_MARGIN_MS = 2_000
 
@@ -515,7 +515,13 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
         peer,
       )
       yield* admit(told)
-      if (!Array.isArray(result)) return [] as Claimed[]
+      if (!Array.isArray(result)) {
+        // K 2.8.8, a reasoned exception to signalling through the cell: a busy read commits nothing, so there is no
+        // cell to mark. The named rows were committed earlier (`enqueue`, `cancelItem`), so this bump cannot run ahead
+        // of them, like the bumps after a cancel's commit and owner disposal; the worker claims them in its pass.
+        if (only !== undefined) peer.latch.bump()
+        return [] as Claimed[]
+      }
       if (result.length > 0) yield* InterlinkPeerScope.cut(peer, "k.claim.after-commit")
       return result
     })
@@ -650,9 +656,14 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
           if (answered) update = { ...update, cancel: { ...(row.cancel ?? {}), state: "answered" } }
           yield* setOut(row.id, update)
           const after = (yield* outRow(id))!
-          // K 2.8.8: an open relationship is the minute check's work (K 3.8; the worker's `openScopes` test), and the
-          // tool's inline attempt runs outside the worker, so this commit wakes it.
-          if (isView(after) && after.task_state === "open" && OPEN.has(after.delivery)) yield* InterlinkPeerScope.mark
+          // K 2.8.8: the tool's inline attempt runs outside the worker, so this commit wakes it when it leaves the
+          // worker work: the item claimable again at its next attempt, or an accepted open view, a relationship for
+          // the minute check (K 3.8; with an uncertain one, the worker's `openScopes` test).
+          if (
+            CLAIMABLE.has(after.delivery) ||
+            (isView(after) && after.task_state === "open" && after.delivery === "accepted")
+          )
+            yield* InterlinkPeerScope.mark
           const cancel = cancelling
             ? yield* cancelItem(after, "cancel", (row.cancel?.["reason"] as string | null) ?? "", at)
             : undefined
