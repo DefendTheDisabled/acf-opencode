@@ -33,9 +33,11 @@ defines it.
   can't be read at startup, the TUI shows a usable last-good copy if there is one, otherwise an empty layout, and
   doesn't save over the file. Before each save it tries to keep the previous layout as `tabs.last-good.json` beside it;
   that copy may be missing, unusable or older than your latest tabs. To restore it, close every TUI window that uses
-  this state folder and check that `tabs.last-good.json` opens as valid JSON and holds the tabs you want. If it doesn't,
-  leave `tabs.json` as it is; if it does, move the current `tabs.json` aside and copy `tabs.last-good.json` to
-  `tabs.json`.
+  this state folder and check that `tabs.last-good.json` holds the tabs you want in the form the TUI reads: a JSON
+  object with a `global` object holding a `tabs` list and a `cwd` object holding one such object per folder, each tab an
+  object with a `sessionID`. A copy the TUI wrote has this form unless it was edited since; a file without it shows no
+  tabs and is not written over. If it doesn't, leave `tabs.json` as it is; if it does, move the current `tabs.json`
+  aside and copy `tabs.last-good.json` to `tabs.json`.
 - **Logs:** `acf debug paths log` prints the log folder. A service started by the CLI or its TUI appends its error
   output to `service-output.log` there, if it can open the file; it can contain plugins' raw error text, so treat it as
   private. "event loop delayed" warnings are in the main log, `opencode-local.log` for a source run (`opencode.log` for
