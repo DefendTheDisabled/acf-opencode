@@ -84,29 +84,30 @@ five-minute default TTL; in ACF's own use it has stayed outstanding for more tha
 resumes after the cache expires, a long prompt prefix, in ACF's use often hundreds of thousands of tokens, may have to
 be written into the cache again. With this feature on, while an agent waits on a subagent, OpenCode sends a _hold_: the
 agent's most recent model request again, with a short ping added, so the provider can read the prefix from the cache and
-keep it. A request qualifies when the provider accepted it and its usage reports cache reads and cache writes that add
-up to more than zero, and it meets the conditions below. A hold is due 50 minutes after the qualifying request was sent,
-by default (`cache_hold.interval_seconds`), and each hold that reads the whole prefix starts that interval again; a wait
-gets at most three holds by default (`cache_hold.max_holds`, at most 8). A later request that does not qualify, such as
-a retry or a fallback, cancels the captured one. OpenCode times each hold from the retention it expects from the
-breakpoints' TTL; it cannot tell whether the provider still holds the cache. Holds require OpenCode's native HTTP
-transport (not WebSocket), a supported request format, and explicit cache breakpoints (markers in the request that tell
-the provider where a reusable prefix ends) whose TTLs exceed the hold interval. Five-minute breakpoints do not qualify
-at the default 50-minute interval. Set `providers.<id>.settings.cache.ttl` to `"1h"` to request a one-hour TTL on
-supported breakpoints. At the default INFO level, look for `prompt-cache-hold` in the service log (`acf debug paths log`
-prints its directory). `event=armed` confirms OpenCode captured a native HTTP request for a possible hold; its absence
-does not identify the transport. `event=read` records that the hold read from the cache exactly the prefix the captured
-request had read or written and wrote nothing to it, `event=miss` means that was not verified, and `event=declined`
-means the hold was not sent. OpenCode skips requests with server-side tools or other recognized options that can start
-additional work at the provider. It checks the hold response for cache usage and discards the reply content. The formats
-held are Anthropic Messages (Anthropic's API and Claude on Vertex), Amazon Bedrock Converse and OpenRouter Chat. The
-`anthropic` provider on Anthropic Messages needs no separate provider opt-in; other provider IDs, including
-Anthropic-compatible gateways, must each be enabled with `cache_hold.providers.<id>.enabled`. OpenAI requests are not
-held; support for caches without explicit breakpoints is planned. A hold goes only to the destination of the request it
-repeats, with its authentication applied afresh. Each hold is a real request, billed or counted against usage limits
-like other requests. Even on a full cache hit, usage includes the cached prefix read, any uncached input (including the
-ping), and the generated output. A hold is an attempt, not a guaranteed cache hit: it can spare a cache write when the
-agent resumes after the cache would otherwise have expired, and it costs extra when it does not. The net effect on cost
-is not yet quantitatively measured. A `cache_hold` value that is not a valid policy (for example a `max_holds` outside 1
-to 8) turns holds off for every agent and is reported; a `providers` value that is not an object is ignored with a
-warning, and an invalid entry in it turns holds off for that provider only.
+keep it. A request qualifies when its response completed and Core accepted it, its usage reports cache reads and cache
+writes that add up to more than zero, and it meets the conditions below. A hold is due 50 minutes after the qualifying
+request was sent, by default (`cache_hold.interval_seconds`), and each hold that reads the whole prefix starts that
+interval again; a wait gets at most three holds by default (`cache_hold.max_holds`, at most 8). A later request that
+does not qualify, such as a retry or a fallback, cancels the captured one. OpenCode times each hold from the retention
+it expects from the breakpoints' TTL; it cannot tell whether the provider still holds the cache. Holds require
+OpenCode's native HTTP transport (not WebSocket), a supported request format, and explicit cache breakpoints (markers in
+the request that tell the provider where a reusable prefix ends) whose TTLs exceed the hold interval. Five-minute
+breakpoints do not qualify at the default 50-minute interval. Set `providers.<id>.settings.cache.ttl` to `"1h"` to
+request a one-hour TTL on supported breakpoints. At the default INFO level, look for `prompt-cache-hold` in the service
+log (`acf debug paths log` prints its directory). `event=armed` confirms OpenCode captured a native HTTP request for a
+possible hold; its absence does not identify the transport. `event=read` records that the hold reported as many cache
+reads as the captured request's cache reads and writes together, and no cache writes, `event=miss` means that was not
+verified, and `event=declined` means the hold was not sent. OpenCode skips requests with server-side tools or other
+recognized options that can start additional work at the provider. It checks the hold response for cache usage and
+discards the reply content. The formats held are Anthropic Messages (Anthropic's API and Claude on Vertex), Amazon
+Bedrock Converse and OpenRouter Chat. The `anthropic` provider on Anthropic Messages needs no separate provider opt-in;
+other provider IDs, including Anthropic-compatible gateways, must each be enabled with
+`cache_hold.providers.<id>.enabled`. OpenAI requests are not held; support for caches without explicit breakpoints is
+planned. A hold goes only to the destination of the request it repeats, with its authentication applied afresh. Each
+hold is a real request, billed or counted against usage limits like other requests. Even on a full cache hit, usage
+includes the cached prefix read, any uncached input (including the ping), and the generated output. A hold is an
+attempt, not a guaranteed cache hit: it can spare a cache write when the agent resumes after the cache would otherwise
+have expired, and it costs extra when it does not. The net effect on cost is not yet quantitatively measured. A
+`cache_hold` value that is not a valid policy (for example a `max_holds` outside 1 to 8) turns holds off for every agent
+and is reported; a `providers` value that is not an object is ignored with a warning, and an invalid entry in it turns
+holds off for that provider only.
