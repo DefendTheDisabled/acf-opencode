@@ -2094,7 +2094,7 @@ async function install(args: string[]) {
       if (found.slot !== to.slot) refuse(`held: a service of slot ${found.slot} is running, which this install did not start; stop it through the route that started it (acf-update stop does not stop it), then run install again`, 3)
       // Its slot must still be the worktree this install made before the launcher commits it or runs its stop command.
       if (!ownSlot(L, cfg.clone, to.slot, state))
-        refuse(`held: slot ${to.slot} is not the worktree this install made, and a service runs from it (process ${found.reg.pid}); nothing was changed. End that process, move the folder out of the home, then run install again.`, 3)
+        refuse(`held: slot ${to.slot} is not the worktree this install made, and a service runs from it (process ${found.reg.pid}); the launcher did not stop it or make this build current. End that process, move the folder out of the home, then run install again.`, 3)
       // A ready service of the build being installed is kept only if every check of a boot holds for it now.
       if (found.state === "ready" && (await settle(L, found)).ok && readyCheck(L, state, to, found) === undefined) {
         commit(L, state, to)

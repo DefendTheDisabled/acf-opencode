@@ -267,6 +267,7 @@ describe("install", () => {
         const held = await h3.install(c, "v1.0.0-acf.1")
         expect(held.code, held.out).toBe(3)
         expect(held.out).toContain("is not the worktree this install made")
+        expect(held.out).toContain("the launcher did not stop it or make this build current")
         expect(h3.state().current).toBeUndefined()
         expect(h3.state().pending.operation).toBe("install")
         expect(registration(h3)?.pid).toBe(pid)
