@@ -180,17 +180,19 @@ export async function outboxDelivery(home: Home, id: string) {
 
 /**
  * A labelled live wait input: the one peer notice row of `notice` kind for `task` from the exact peer service and holder,
- * once K has admitted it (not pending). It returns the row's own ID, wake flag and admission; it scores nothing.
+ * once K has admitted it (not pending) and native holds its input under the row's ID. It returns the ID, the admission
+ * and native's own record (inbox or transcript: text and stored-notice marker), never the row's `payload`, which
+ * promotion clears (`il/projectors.ts:58-65`, `il/rows.ts:92-110`). It scores nothing.
  */
 export function peerNoticeLanded(home: Home, task: string, service: string, holder: string, notice: string, within = 60_000) {
   return until(async () => {
-    const { peerRows } = await peerWait(home)
+    const { peerRows, native } = await peerWait(home)
     const found = peerRows.filter((row) => row.kind === "notice" && row.task === task && row.peer_service === service &&
       row.peer_session === holder && row.notice === notice)
     requireFact(found.length <= 1, "More than one peer notice of this kind for the task")
     const row = found[0]
-    if (!row || row.admitted === "pending") return
-    return { id: row.id, wake: row.payload?.wake, admitted: row.admitted }
+    if (!row || row.admitted === "pending" || !native[row.id]) return
+    return { id: row.id, admitted: row.admitted, native: native[row.id]! }
   }, within, `live typed wait-probe of the peer ${notice} notice for ${task}`)
 }
 

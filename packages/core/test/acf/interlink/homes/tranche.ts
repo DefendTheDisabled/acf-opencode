@@ -4,7 +4,7 @@ import { fixtureClock, type ClockStamp, type CutEvent } from "../../../../../cli
 import { s74PromptDelay, type FirstTaskPromptEvent } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { InterlinkNetworkText } from "../../../../src/acf/interlink/network/text"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
-import { offline, type KRows } from "../peer/h/read"
+import { offline, type KRows, type NativeInput } from "../peer/h/read"
 import { COPY_CLOSED, H2C_STAGE_MS, H2D_CLOCK_STEP_TOLERANCE_MS, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
 import { calibrateIdentity, fileIdentity, type Identity, sameFile } from "./collector-corpus"
 import { seeds } from "../peer/h/seeds"
@@ -137,7 +137,7 @@ type TaskCloseProof = {
   /** The live notice receipt in full (ID, sequence, time, text and the reply's identity), re-run stopped. */
   receipt?: Awaited<ReturnType<typeof nativeNoticeReceipt>>
   /** Reconcile first: the passive report as it landed at A (K's row, read live as a labelled wait input). */
-  report?: { readonly id: string; readonly wake: unknown; readonly admitted: string }
+  report?: { readonly id: string; readonly admitted: string; readonly native: NativeInput }
 }
 type FirstPromptCandidate = { readonly name: "local" | "peer"; readonly recipient: string; readonly item: string;
   readonly cue: Extract<Intent["cue"], { role: "fixture-input" }>
@@ -1561,10 +1561,12 @@ export class TrancheDriver {
     const notice = await select(this.home("a"))
     proof.receipt = notice
     if (reconcileFirst) {
-      // The report then lands passive, about an earlier state: wait for K's row under the report's own ID (a labelled
-      // live wait input; the stopped join and K's verdict score it). It wakes nothing, so no model request follows.
+      // The report then lands passive, about an earlier state: wait for K's row and native's input under the report's
+      // own ID (a labelled live wait input; the stopped join and K's verdict score it). Its history label, in native's
+      // own text, is what marks it passive (`peer/receive.ts:1362-1373`); it wakes nothing, so no model request follows.
       const report = await peerNoticeLanded(this.home("a"), proof.task, service, proof.holder, "stopped")
-      requireFact(report.wake === false, "FINDING: reconcile first, but B's later report woke A's caller")
+      requireFact(report.native.text.includes(InterlinkText.peer.history.earlier),
+        "FINDING: reconcile first, but B's later report does not carry its earlier-state label")
       proof.report = report
       proof.item = report.id
       await idle(this.home("a"), proof.caller)
@@ -2394,14 +2396,24 @@ export class TrancheDriver {
       requireFact(atA.length === 1 && atA[0]!.kind === "notice" && atA[0]!.notice === "stopped" && atA[0]!.task === notice.task &&
         atA[0]!.recipient_session === notice.caller && atA[0]!.peer_service === this.installed.b.service &&
         atA[0]!.peer_session === notice.holder, "FINDING: stopped A's typed close notice does not tie to the caller, task and B's holder")
-      // The order the scripted model saw must be the order A's stopped report row records: woken first, or passive after.
-      const wake = atA[0]!.payload?.wake
-      requireFact(notice.order === "report-first" ? wake === true : notice.order === "reconcile-first" && wake === false &&
-        notice.report?.id === notice.item && notice.receipt?.id !== notice.item,
-        "FINDING: stopped A's report row does not record the designed order the model observed")
+      // The order the scripted model saw must be the order A's stopped native records hold, by ID (promotion clears the
+      // rows' payload). Report first: the report itself woke the caller, with no history label. Reconcile first: one
+      // round notice for T woke it (no stored-notice marker), and the report carries its earlier-state label.
+      const stoppedA = this.snapshots.a
+      requireFact(stoppedA, "K-CTL-6 needs A's stopped snapshot")
+      const reportNative = stoppedA.native[notice.item]
+      const earlier = InterlinkText.peer.history.earlier
+      const waking = notice.receipt?.id
+      const round = waking === undefined ? undefined : stoppedA.localRows.find((row) => row.id === waking)
+      requireFact(reportNative !== undefined && (notice.order === "report-first"
+        ? waking === notice.item && !reportNative.text.includes(earlier)
+        : notice.order === "reconcile-first" && notice.report?.id === notice.item && waking !== notice.item &&
+          reportNative.text.includes(earlier) && round?.kind === "notice" && round.notice === "delivery" &&
+          round.task === notice.task && round.recipient_session === notice.caller && stoppedA.native[waking!]?.stored === false),
+        "FINDING: stopped A's native records do not hold the designed order the model observed")
       await writeNew(path.join(this.homes.run.privateDir, "ctl6-close-join.json"), {
         order: notice.order, report: { id: reports[0]!.id, attempts: reports[0]!.attempts, delivery: reports[0]!.delivery },
-        notice: notice.item, waking: notice.receipt?.id, wake,
+        notice: notice.item, waking, native: { report: reportNative, waking: waking === undefined ? undefined : stoppedA.native[waking] },
       })
     }
     if (copyCase(this.caseID)) await this.proveCopy()
