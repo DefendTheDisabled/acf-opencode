@@ -12,7 +12,7 @@ import {
   armTool, type Attested, attestedRecord, canonicalJSON, countedNotices, firstTurn, fixtureProjectID, idle, liveNoticeFacts, nativeNotice,
   nativeNoticeCandidates, nativeNoticeReceipt,
   nativePeerRecipient, nativeStoredNotices, outboxDelivery, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
-  startedInProject, stopFixtureTurn, stoppedAttestation, stoppedRestartReceipt, userMessageByText, waitForFirstNoSend,
+  peerStartCreated, type Source, startedInHomeProject, startedInProject, stopFixtureTurn, type StoppedHome, stoppedAttestation, stoppedRestartReceipt, userMessageByText, waitForFirstNoSend,
 } from "./assert"
 import { type ClockBeacon, controlled, countedCuts, enrolledReference, holdRegistry, holdRegistryStopped, laterProfileEnd,
   liveIncarnation, peerHelper, signedFixtureAddress, windowCuts } from "./control"
@@ -93,6 +93,8 @@ type Response = {
   readonly text?: string
   readonly unhold?: () => void
   readonly call?: { readonly name: string; readonly tool: Tool }
+  /** The exact model cue this responder was armed with (a started session's title reuses it). */
+  readonly input?: Intent["cue"]
   recipient?: string
   consumed?: true
 }
@@ -157,6 +159,13 @@ export class TrancheDriver {
   readonly #s74Proved = new Set<FirstPromptCandidate["name"]>()
   /** Every live-read verdict input (`status`, `metadata`), by native identity, re-read stopped before scoring. */
   readonly #attested: (Attested & { readonly side: Side })[] = []
+  /**
+   * Native receipts that decide whether a row can pass (retirement notices and their replies, a started session's
+   * creation and first turn, a peer close notice): each live result, and the same predicate re-run on the stopped file.
+   */
+  readonly #replays: {
+    readonly side: Side; readonly name: string; readonly live: unknown; readonly check: (stopped: StoppedHome) => Promise<unknown>
+  }[] = []
   #check2Release?: ClockBeacon
   /** S74's restarted boot's own hook events (its wall/monotonic guard); S75's A beacons around the release and reply. */
   #s74Hook?: { readonly boot: Booted; readonly events: readonly FirstTaskPromptEvent[] }
@@ -179,7 +188,10 @@ export class TrancheDriver {
   /** R1H2's hazard: the reserved start's first turn and title, which the pre-K boot's native finisher runs. */
   #preKStart?: { readonly reply: Response; readonly title: string }
   /** K-CTL-6: the user's native Stop on the pre-K build, answered after its held reply is released. */
-  #ctl6Stop?: { readonly held: Response; readonly requestedAt: number; readonly answer: Promise<{ value: StopOutcome } | { error: unknown }> }
+  #ctl6Stop?: {
+    readonly held: Response; readonly requestedAt: number; readonly answer: Promise<{ value: StopOutcome } | { error: unknown }>
+    answeredWhileHeld?: { readonly at: number; readonly unanswered: boolean }
+  }
   /** NH4 (p): the staged revert's exact boundary and native's answers. */
   #revert?: { readonly messageID: string; readonly staged: unknown; committed?: unknown }
   /** K's copy plans: the third home, its source, the copy record and, after its fresh enrolment, its own identity. */
@@ -223,6 +235,9 @@ export class TrancheDriver {
   async start(side: Side, boot?: Boot, as?: string) {
     if (boot?.build !== undefined) return this.startPreK(side, boot, as)
     requireFact(!this.boots.has(side) && !this.#preK.has(side), "The planned start would reuse a running child")
+    // A new boot supersedes any earlier downgrade reading and stop on this home.
+    this.#peersReadings.delete(side)
+    this.#stopPaths.delete(side)
     // H2c alone names its boots: `<as>.ready.ms` and `<as>.lag.ms`, by the same instrument on both boots.
     const timed = as !== undefined
     requireFact(!timed || (this.caseID === h2cCase && side === "b" && (as === "free" || as === "held") &&
@@ -306,11 +321,21 @@ export class TrancheDriver {
       const last = this.#peersReadings.get(side)
       const stopped = this.#stopPaths.get(side)
       requireFact(last?.as === "b.done" && last.text === this.status["b.done"] && downgradeAllowed(last.text) &&
-        stopped?.child === last.child && stopped.path === "registration",
+        stopped?.child === last.child && stopped.path === "registration" && this.#stopped.get(side) === last.child,
         "The pre-K boot needs K's downgrade check allowed on B's last K-aware boot, stopped cleanly since")
+      // The same attested .done tool part, re-read on that stopped boot's file: it must still read allowed.
+      const entry = this.#attested.filter((value) => value.side === side && value.kind === "tool" && value.name === "b.done")
+      requireFact(entry.length === 1, "The downgrade permit needs the one attested b.done reading")
+      const [result] = stoppedAttestation(database, entry)
+      requireFact(result && result.difference === undefined && result.stopped && "output" in result.stopped &&
+        result.stopped.output === last.text && downgradeAllowed(result.stopped.output),
+        "FINDING: B's stopped b.done reading differs from the live permit")
       reading = { as: last.as, text: last.text }
     }
     const child = await this.homes.start(home, this.homes.preK(home))
+    // The permit is consumed by this boot; a later pre-K boot needs a fresh K-aware reading and stop.
+    this.#peersReadings.delete(side)
+    this.#stopPaths.delete(side)
     this.#preK.set(side, child)
     this.#crashDatabase.delete(side)
     this.#stopped.delete(side)
@@ -341,11 +366,19 @@ export class TrancheDriver {
     await seen(this.model, start.title, 30_000)
     await seen(this.model, start.reply.label, 30_000)
     await idle(home, start.reply.recipient)
-    await firstTurn(home, start.reply.recipient, "Fixture H start title", start.reply.text)
+    // Positive creation: the exact reserved session holds A's start `s` as its first input, K's row for `s` names it
+    // with a stored creation time, and that session's first turn succeeded. Re-run unchanged on B's stopped file.
+    const item = outcomeItem(this.metadata, "s")
+    const recipient = start.reply.recipient
+    const text = start.reply.text
+    const created = (source: Source) => peerStartCreated(source, item, this.installed.a.service)
+    const turn = (source: Source) => firstTurn(source, recipient, "Fixture H start title", text)
+    const creation = await created(home)
+    requireFact(creation.recipient === recipient, "The pre-K build created the start in a session other than its exact reservation")
+    this.#replay("b", "hazard start creation", creation, created)
+    this.#replay("b", "hazard start first turn", await turn(home), turn)
     start.reply.consumed = true
-    await writeNew(path.join(this.homes.run.privateDir, "prek-hazard-start.json"), {
-      recipient: start.reply.recipient, item: outcomeItem(this.metadata, "s"),
-    })
+    await writeNew(path.join(this.homes.run.privateDir, "prek-hazard-start.json"), { recipient, item, creation })
     this.#preKStart = undefined
   }
 
@@ -360,17 +393,32 @@ export class TrancheDriver {
     ) }
   }
 
-  private async settleCtl6Stop(held: Response) {
+  /**
+   * K-CTL-6: the native Stop's answer, awaited while the busy turn's model request is still held, so the turn cannot
+   * have completed normally before it: an `interrupted` answer then interrupted a running execution, not an idle no-op.
+   * Only after that answer is the held request released.
+   */
+  private async ctl6StopWhileHeld(held: Response) {
     const stop = this.#ctl6Stop
-    requireFact(stop?.held === held && held.recipient, "The released hold is not K-CTL-6's stopped turn")
+    requireFact(stop?.held === held && held.recipient && held.unhold, "The held turn is not K-CTL-6's stopped turn")
     const answer = await stop.answer
     if ("error" in answer) throw answer.error
-    // Nothing cuts the pre-K child here: native answers its own Stop.
-    requireFact(answer.value.result === "interrupted", "The pre-K build's native Stop must answer interrupted")
+    // Nothing cuts the pre-K child here: native answers its own Stop, with the model request unanswered.
+    requireFact(answer.value.result === "interrupted", "The pre-K build's native Stop must answer interrupted while the turn is held")
+    const unanswered = !this.model.responses().some((response) => response.label === held.label)
+    requireFact(unanswered, "K-CTL-6's held model request was answered before the native Stop")
+    stop.answeredWhileHeld = { at: answer.value.at, unanswered }
+  }
+
+  private async settleCtl6Stop(held: Response) {
+    const stop = this.#ctl6Stop
+    requireFact(stop?.held === held && held.recipient && stop.answeredWhileHeld, "The released hold is not K-CTL-6's stopped turn")
+    const answer = await stop.answer
+    if ("error" in answer) throw answer.error
     held.consumed = true
     await idle(this.home("b"), held.recipient)
     await writeNew(path.join(this.homes.run.privateDir, "ctl6-native-stop.json"), {
-      recipient: held.recipient, requestedAt: stop.requestedAt, ...answer.value,
+      recipient: held.recipient, requestedAt: stop.requestedAt, answeredWhileHeld: stop.answeredWhileHeld, ...answer.value,
     })
     this.#ctl6Stop = undefined
   }
@@ -740,7 +788,8 @@ export class TrancheDriver {
    */
   private async attestStopped() {
     const results = []
-    for (const side of ["a", "b"] as const) {
+    // Every home with a registered input, the copy included (its own stopped file).
+    for (const side of ["a", "b", ...(this.#copy ? ["copy" as const] : [])] as const) {
       const entries = this.#attested.filter((entry) => entry.side === side)
       if (!entries.length) continue
       const file = await this.homes.offlineDatabase(this.home(side))
@@ -762,6 +811,37 @@ export class TrancheDriver {
       } else if (entry.kind === "notice" && stopped && "text" in stopped && typeof stopped.text === "string") this.status[entry.name] = stopped.text
       else if (entry.kind === "count" && stopped && "ids" in stopped) this.facts[entry.name] = stopped.ids.length
     }
+    return results.length
+  }
+
+  #replay<T>(side: Side, name: string, live: T, check: (stopped: StoppedHome) => Promise<T>) {
+    requireFact(!this.#replays.some((replay) => replay.name === name), `Duplicate stopped replay ${name}`)
+    this.#replays.push({ side, name, live, check })
+  }
+
+  /**
+   * CP-ocp-115 §28: every registered live native receipt re-run unchanged on its home's stopped file before scoring. A
+   * difference, or a predicate that no longer holds stopped, is a finding to report, never reconciled.
+   */
+  private async proveStoppedReplays() {
+    const results: { side: Side; name: string; equal: boolean; live: unknown; stopped?: unknown; error?: string }[] = []
+    for (const side of [...new Set(this.#replays.map((replay) => replay.side))]) {
+      const home = this.home(side)
+      const file = await this.homes.offlineDatabase(home)
+      for (const replay of this.#replays.filter((value) => value.side === side)) {
+        try {
+          const stopped = await replay.check({ home, stopped: file })
+          results.push({ side, name: replay.name, equal: canonicalJSON(stopped) === canonicalJSON(replay.live), live: replay.live, stopped })
+        } catch (error) {
+          results.push({ side, name: replay.name, equal: false, live: replay.live, error: error instanceof Error ? error.message : String(error) })
+        }
+      }
+    }
+    await writeNew(path.join(this.homes.run.privateDir, "stopped-replays.json"), {
+      scope: "Each live native receipt that gates a row, re-run unchanged on its home's stopped file", results,
+    })
+    const unequal = results.filter((result) => !result.equal)
+    requireFact(!unequal.length, `FINDING: ${unequal.map((result) => `${result.side} ${result.name}`).join("; ")} differ stopped; see stopped-replays.json`)
     return results.length
   }
 
@@ -905,11 +985,11 @@ export class TrancheDriver {
           return args
         },
       })
-      this.#replies.push({ side, label, cue: step.to, call: { name: reply.as, tool: reply.tool } })
+      this.#replies.push({ side, label, cue: step.to, call: { name: reply.as, tool: reply.tool }, input: cue })
     } else {
       const held = step.hold ? Promise.withResolvers<void>() : undefined
       this.model.enqueue(side, { label, cue, reply, hold: held?.promise })
-      const response: Response = { side, label, cue: step.to, text: reply.text, unhold: held?.resolve }
+      const response: Response = { side, label, cue: step.to, text: reply.text, unhold: held?.resolve, input: cue }
       if (slow) {
         requireFact(!held && !this.#s74Starts.has(slow.name), "Expected one native first-turn reply and title per reservation")
         response.recipient = slow.recipient
@@ -983,7 +1063,10 @@ export class TrancheDriver {
     const title = start ? this.#label() : undefined
     if (title) {
       requireFact(side === "a" && reply?.side === "b" && !reply.call, "Only the real B start's title is commissioned")
-      this.model.enqueue("b", { label: title, cue: { role: "title", text: reply.cue }, reply: { text: "Fixture H start title" } })
+      // A strict plan's start title carries the reply's exact peer input, not just its trailing text.
+      const input = reply?.input
+      const cue: Intent["cue"] = input?.role === "fixture-input" ? { ...input, role: "title" } : { role: "title", text: reply!.cue }
+      this.model.enqueue("b", { label: title, cue, reply: { text: "Fixture H start title" } })
     }
     const cancelRetry: CancelText | undefined = typeof args.cancel === "string"
       ? cancelTexts(args.cancel, this.home("b").name)
@@ -1002,7 +1085,10 @@ export class TrancheDriver {
       await seen(this.model, reply.label)
       const created = await nativePeerRecipient(this.home("b"), meta.id, this.installed.a.service)
       await this.settle("b", created)
-      await startedInProject(this.home("b"), foundSession(this.sessions, "b.holder", "b").id, created)
+      // A plan with no B holder (R1H2 done) binds the created session to B's own prepared project instead.
+      if (this.sessions.get("b.holder")?.side === "b")
+        await startedInProject(this.home("b"), foundSession(this.sessions, "b.holder", "b").id, created)
+      else await startedInHomeProject(this.home("b"), created)
       await firstTurn(this.home("b"), created, "Fixture H start title", reply.text)
       reply.recipient = created
       reply.consumed = true
@@ -1075,7 +1161,10 @@ export class TrancheDriver {
     for (const item of this.#retirementNotices.filter((notice) => notice.side === side)) {
       await seen(this.model, item.label, within)
       await idle(home, item.recipient)
-      const notice = await nativeNotice(home, item.recipient, item.cue.task, (text) => matchesNotice(text, item.cue), item.reply)
+      const select = (source: Source) =>
+        nativeNoticeReceipt(source, item.recipient, item.cue.task, (text) => matchesNotice(text, item.cue), item.reply)
+      const notice = await select(home)
+      this.#replay(side, `retirement notice ${item.label}`, notice, select)
       await writeNew(path.join(this.homes.run.privateDir, `notice-proof-${item.label}.json`), { ...notice, side })
     }
     this.#retirementNotices = this.#retirementNotices.filter((notice) => notice.side !== side)
@@ -1129,6 +1218,12 @@ export class TrancheDriver {
       (text) => matchesFixtureInput(text, proof.cue), proof.reply, { service: this.installed.b.service, session: proof.holder })
     proof.item = notice.id
     proof.receipt = notice
+    // S75 re-runs this receipt in its timing proof; K-CTL-6's is a gate of its own.
+    if (this.caseID === ctl6) {
+      const service = this.installed.b.service
+      this.#replay("a", "K-CTL-6 close notice and reply", notice, (stopped) => nativeNoticeReceipt(stopped, proof.caller, proof.task,
+        (text) => matchesFixtureInput(text, proof.cue), proof.reply, { service, session: proof.holder }))
+    }
     if (this.caseID === s75) {
       const clock = this.#s75Clock
       requireFact(clock && !clock.end, "S75's A beacon must precede the release and close once after the reply")
@@ -1225,10 +1320,21 @@ export class TrancheDriver {
       return
     }
     requireFact(this.caseID === "K-FI-R1H2" || this.caseID === r1h2Hazard, "Unexpected downgrade retirement")
-    const row = await outboxDelivery(this.home("a"), s)
-    requireFact(row.delivery === "owed" || row.delivery === "uncertain" || row.delivery === "accepted",
+    // The actual B reservation for `s`, from B's stopped crash snapshot (`b.before`), bound to A and the exact item.
+    const reserved = this.reservedB()
+    // A labelled live wait input: A's attempt at `s` must have resolved (no claim in flight) before the text's exposed
+    // part is chosen, or the end sweep, which skips in-flight rows, can later decide it differently. Scores nothing.
+    const row = await until(async () => {
+      const value = await outboxDelivery(this.home("a"), s)
+      return value.in_flight === null ? value : undefined
+    }, 30_000, "A's attempt at the start resolved, no claim in flight")
+    requireFact(row.kind === "start" && (row.delivery === "owed" || row.delivery === "uncertain" || row.delivery === "accepted"),
       "R1H2 needs A's open start before B's retirement")
     this.facts["a.s.delivery.at-retirement"] = row.delivery
+    await writeNew(path.join(this.homes.run.privateDir, "r1h2-a-start-before-retirement.json"), {
+      scope: "Labelled live wait input: selects the exact notice text to answer; the verdict reads stopped rows",
+      row, reserved,
+    })
     const caller = foundSession(this.sessions, "a.caller", "a").id
     const closed = InterlinkText.peer.outcome.ended({ id: s, kind: row.kind, task: null }, this.home("b").name, 0,
       row.delivery !== "owed", "other")
@@ -1516,6 +1622,7 @@ export class TrancheDriver {
         const responder = this.#pending(side, step.to)
         requireFact(responder?.unhold, "No exact planned model hold to release")
         await seen(this.model, responder.label)
+        if (this.caseID === ctl6) await this.ctl6StopWhileHeld(responder)
         responder.unhold()
         if (this.caseID === ctl6) await this.settleCtl6Stop(responder)
         return
@@ -1631,6 +1738,8 @@ export class TrancheDriver {
         requireFact(killed.child === boot.child, "The cut did not exit its own exact boot")
         const retired = await this.homes.retireCrashRegistration(killed.child)
         this.#crashDatabase.set(side, retired.database)
+        // A crash replaces any earlier clean stop: a downgrade permit binds only the latest exact stopped boot.
+        this.#stopPaths.set(side, { child: boot.child, path: "crash" })
         this.#forgetBoot(side, boot)
         await writeNew(path.join(this.homes.run.privateDir, `killed-${side}-${step.cut}.json`), { cut, ...retired })
         if (this.caseID === s75 || this.caseID === s74 || wake || downgradeFamily(this.caseID))
@@ -1893,6 +2002,22 @@ export class TrancheDriver {
 
   async evidence(plan: Plan) {
     const attested = await this.attestStopped()
+    await this.proveStoppedReplays()
+    if (this.caseID === ctl6) {
+      // The re-upgraded B's one close report, joined by ID to A's stopped typed notice for the same task and holder.
+      const notice = this.#taskClose
+      requireFact(notice?.item, "K-CTL-6 needs A's attested close notice")
+      const reports = this.snapshots.b?.outbox.filter((row) => row.kind === "notice" && row.task === notice.task && row.notice_key === "close") ?? []
+      requireFact(reports.length === 1 && reports[0]!.id === notice.item && reports[0]!.delivery === "accepted",
+        "FINDING: stopped B's one accepted close report does not carry A's notice ID")
+      const atA = this.snapshots.a?.peerRows.filter((row) => row.id === notice.item) ?? []
+      requireFact(atA.length === 1 && atA[0]!.kind === "notice" && atA[0]!.notice === "stopped" && atA[0]!.task === notice.task &&
+        atA[0]!.recipient_session === notice.caller && atA[0]!.peer_service === this.installed.b.service &&
+        atA[0]!.peer_session === notice.holder, "FINDING: stopped A's typed close notice does not tie to the caller, task and B's holder")
+      await writeNew(path.join(this.homes.run.privateDir, "ctl6-close-join.json"), {
+        report: { id: reports[0]!.id, attempts: reports[0]!.attempts, delivery: reports[0]!.delivery }, notice: notice.item,
+      })
+    }
     requireFact(!this.#failureFact, "A requested post-rerun failure count was not observed")
     requireFact(!this.#retirementNotices.length, "A commissioned native retirement reply was not witnessed")
     requireFact(this.#markedWindows === windowMarks(this.caseID).length && (!this.#markedWindows || this.#quietWindow?.finish),

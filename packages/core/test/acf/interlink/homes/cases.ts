@@ -440,12 +440,14 @@ async function execute(suite: Suite, file: string) {
     process.off("SIGTERM", interrupt)
   }
   const end = await fingerprint(run).catch(() => undefined)
+  // K's downgrade suites also depend on the pre-K checkout: re-fingerprint it at exit; missing or changed invalidates.
+  const prekEnd = run.prek ? await fingerprint({ ...run, build: run.prek.build }).catch(() => undefined) : undefined
   const scored = smokeInputs ? settleProvisional(observed, smokeStoppedGate, smokeInputs.dependents()) : observed
   const report = await publish(run, schedule, scored, end, unresolved + Number(interrupted), [
     ...homes.passwords(),
     ...(model ? [{ kind: "text" as const, bytes: model.password }] : []),
     ...(await vaultCredentials(run)),
-  ], artifacts)
+  ], artifacts, prekEnd)
   console.log(
     JSON.stringify({
       suite,

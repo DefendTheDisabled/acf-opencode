@@ -245,3 +245,29 @@ test("K's downgrade plans: the reviewed sequences pass; a moved pre-K boot, chan
     steps.push({ step: "start", home: "b", boot: { build: "pre-K" } })
   }))).toThrow()
 })
+
+test("a downgrade plan's behaviour-bearing operands are all checked; only its documentary reasons may differ", () => {
+  // The message body, its recipient session, the scripted reply's tool, a reply's text and a poll's bound each change
+  // behaviour the native writer or the model acts on, though the step-by-step projection reads the same.
+  const call = (steps: Step[]) => at(steps, (step) => step.step === "call" && step.tool === "interlink")
+  const mutants: [Parameters<typeof changed>[0], (steps: Step[]) => void][] = [
+    ["K-FI-NH4 (p)", (steps) => { const index = call(steps); const step = steps[index] as Extract<Step, { step: "call" }>
+      steps[index] = { ...step, args: { ...step.args, prompt: "Fixture NH4 other" } } }],
+    ["K-FI-NH4 (p)", (steps) => { const index = call(steps); const step = steps[index] as Extract<Step, { step: "call" }>
+      steps[index] = { ...step, args: { ...step.args, sessionID: { session: "a.caller" } } } }],
+    ["K-CTL-6", (steps) => { const index = at(steps, (step) => step.step === "reply" && step.to === "Fixture CTL6 busy")
+      const step = steps[index] as Extract<Step, { step: "reply" }>
+      steps[index] = { ...step, with: { text: "Fixture CTL6 busy other" } } }],
+    ["K-FI-R1H2", (steps) => { const index = at(steps, (step) => step.step === "reply" && "tool" in step.with)
+      const step = steps[index] as Extract<Step, { step: "reply" }>
+      steps[index] = { ...step, with: { ...step.with, tool: "session_status" } as never } }],
+    ["K-FI-R1H2 done", (steps) => { const index = at(steps, (step) => step.step === "until" && step.as === "b.done")
+      const step = steps[index] as Extract<Step, { step: "until" }>
+      steps[index] = { ...step, within: 1 } }],
+  ]
+  for (const [name, mutate] of mutants) expect(() => validateDowngrade(changed(name, mutate))).toThrow("behaviour-bearing")
+  expect(() => validateDowngrade(changed("K-FI-NH4 (p)", (steps) => {
+    const index = steps.findLastIndex((step) => step.step === "elapse")
+    steps[index] = { ...steps[index], why: "A reworded documentary reason" } as Step
+  }))).not.toThrow()
+})

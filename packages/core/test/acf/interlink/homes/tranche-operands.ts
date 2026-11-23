@@ -1,4 +1,5 @@
 // CP-ocp-115: bounded operands for the commissioned K plan runs. No I/O or launch on import.
+import { createHash } from "node:crypto"
 import { initialCases, type InitialSuite } from "../../../../../cli/script/interlink-homes-suites"
 import { s74PromptDelay } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { H2C_STAGE_MS, H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Arg, type Args, type Cut, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
@@ -303,6 +304,28 @@ export function downgradeSteps(plan: Plan) {
   })
 }
 
+function canonicalText(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalText).join(",")}]`
+  if (value !== null && typeof value === "object")
+    return `{${Object.keys(value).sort().flatMap((key) => {
+      const item = (value as Record<string, unknown>)[key]
+      return item === undefined ? [] : [`${JSON.stringify(key)}:${canonicalText(item)}`]
+    }).join(",")}}`
+  return JSON.stringify(value)
+}
+
+/**
+ * Every behaviour-bearing operand of a downgrade plan (its case, setup and every step's full operands: call targets and
+ * prompts, reply tools, arguments and texts, holds, windows, bounds), digested with only documentary `why` removed.
+ */
+export function downgradeBehaviour(plan: Plan) {
+  const steps = plan.steps.map((step) => {
+    const { why: _why, ...operands } = step as Step & { readonly why?: string }
+    return operands
+  })
+  return createHash("sha256").update(canonicalText({ case: plan.case, setup: plan.setup, steps })).digest("hex")
+}
+
 /** K's `crashed` prefix: A's start reserved at B, B killed at its finisher's authorization, then B retired. */
 const crashedSteps = [
   "session:a:a.caller",
@@ -383,7 +406,18 @@ const downgradePlans: Partial<Record<Plan["case"], readonly string[]>> = {
  * K's downgrade plans: the exact step sequence this adapter was reviewed against, both homes linked (NH4 (p)'s B with
  * its 3 s sample age only), and the pre-K boot only where the plan's permit allows it.
  */
+/** The reviewed plans' behaviour digests (`downgradeBehaviour`) at K's `4a60266ed9`: any changed operand is refused. */
+const downgradeDigests: Partial<Record<Plan["case"], string>> = {
+  "K-FI-R1H2": "50484583695187f31658d28ecea3de7696548ed147b7766bdd3a5899c61f1e2c",
+  "K-FI-R1H2 hazard": "469b647a758d705bd6799786fb0ba88102831922a0b03a0b2642c75226f81bef",
+  "K-FI-R1H2 done": "b3233fb5831586c80d2dafd04160651a98c8745e5c00a785d7e12eb3bfd02f07",
+  "K-FI-NH4 (p)": "2fe4faf5d7bb66a5751806b0f1f866205f1d6a67d6bbc672a8ca15b45c2cd037",
+  "K-CTL-6": "4a85da56c51da1f8a357062e2c1ef918a6738f753bfb1acb4146b7c57f1a9ddc",
+}
+
 export function validateDowngrade(plan: Plan) {
+  if (downgradeBehaviour(plan) !== downgradeDigests[plan.case])
+    throw new Error(`K's downgrade plan ${plan.case} differs in a behaviour-bearing operand from the plan this adapter was reviewed against`)
   const expected = downgradePlans[plan.case]
   const setupB = plan.setup.b
   const nh4 = plan.case === "K-FI-NH4 (p)"

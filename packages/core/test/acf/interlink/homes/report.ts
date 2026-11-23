@@ -49,11 +49,18 @@ function valid(start: Fingerprint, end: Fingerprint | undefined) {
   return end?.clean && start.clean && start.pin === end.pin && start.tree === end.tree && start.runtime === end.runtime
 }
 
-export function score(
-  schedule: readonly Case[],
-  observed: readonly Receipt[],
-  provenance: { readonly start: Fingerprint; readonly end?: Fingerprint; readonly unresolved: number },
-) {
+/**
+ * The source pairs a run's result depends on: the build under test and, for K's downgrade suites, the separately
+ * verified pre-K checkout. Each must be clean and unchanged from allocation to exit (CP-ocp-115 §2.1), or no row passes.
+ */
+export type Provenance = {
+  readonly start: Fingerprint
+  readonly end?: Fingerprint
+  readonly prek?: { readonly pin: string; readonly start: Fingerprint; readonly end?: Fingerprint }
+  readonly unresolved: number
+}
+
+export function score(schedule: readonly Case[], observed: readonly Receipt[], provenance: Provenance) {
   if (!schedule.length || new Set(schedule.map((item) => item.id)).size !== schedule.length)
     throw new Error("Schedule must name distinct cases")
   const indexed = new Map<string, Receipt>()
@@ -64,7 +71,9 @@ export function score(
       throw new Error("Passing case must name observed fact and comparison")
     indexed.set(row.id, row)
   }
-  const stable = Boolean(valid(provenance.start, provenance.end))
+  const prek = provenance.prek
+  const stable = Boolean(valid(provenance.start, provenance.end)) &&
+    (prek === undefined || Boolean(valid(prek.start, prek.end) && prek.start.pin === prek.pin))
   const result = schedule.map((item): Receipt => {
     const label = item.qualification ? { qualification: item.qualification } : {}
     const row = indexed.get(item.id)
@@ -119,15 +128,18 @@ export function containsOwnedCredential(bytes: Uint8Array, credentials: readonly
 }
 
 export async function publish(
-  run: Pick<Run, "root" | "results" | "start">,
+  run: Pick<Run, "root" | "results" | "start" | "prek">,
   schedule: readonly Case[],
   observed: readonly Receipt[],
   end: Fingerprint | undefined,
   unresolved: number,
   credentials: readonly OwnedCredential[],
   artifacts: Readonly<Record<string, CaseArtifact>> = {},
+  prekEnd?: Fingerprint,
 ) {
-  const scorecard = score(schedule, observed, { start: run.start, end, unresolved })
+  if (run.prek === undefined && prekEnd !== undefined) throw new Error("A pre-K end fingerprint needs the run's pre-K source")
+  const prek = run.prek && { pin: run.prek.pin, start: run.prek.start, end: prekEnd }
+  const scorecard = score(schedule, observed, { start: run.start, end, unresolved, ...(prek ? { prek } : {}) })
   if (observed.some((row) => row.result === "passed") && !credentials.some((item) => item.kind === "text"))
     throw new Error("Missing owned password inventory for a passing case")
   // Controls are not exported; a public key resembles the corresponding secret but must not hit.
@@ -159,6 +171,7 @@ export async function publish(
     bun: Bun.version,
     start: run.start,
     end,
+    ...(prek ? { prek } : {}),
     provenanceScope: "Checked tracked source, Git worktree status and Bun bytes, not ignored dependencies",
     teardown: {
       unresolved,

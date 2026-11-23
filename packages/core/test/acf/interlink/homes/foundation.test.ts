@@ -330,6 +330,20 @@ describe("qualification scoring and export", () => {
     })
   })
 
+  test("a downgrade run's pass needs its pre-K checkout clean and unchanged too, beside a stable build under test", () => {
+    const old = { ...start, pin: preKPin, tree: "FixturePreKTree" }
+    expect(score([a], [pass], { ...stable, prek: { pin: preKPin, start: old, end: old } })).toMatchObject({
+      stable: true, complete: true, result: [{ result: "passed" }],
+    })
+    for (const end of [undefined, { ...old, clean: false }, { ...old, pin: "1".repeat(40) }, { ...old, tree: "Example" }, { ...old, runtime: "Example" }])
+      expect(score([a], [pass], { ...stable, prek: { pin: preKPin, start: old, end } })).toMatchObject({
+        stable: false, complete: false, result: [{ result: "invalidated" }],
+      })
+    // A pre-K start that is not K's named commit is never a stable pair either.
+    const other = { ...old, pin: "2".repeat(40) }
+    expect(score([a], [pass], { ...stable, prek: { pin: preKPin, start: other, end: other } }).stable).toBe(false)
+  })
+
   test("an instrumented qualification label does not turn a missing ordinary lane into a pass", () => {
     const fixture = { ...a, qualification: "Fixture instrumented" }
     const missing = { ...b, lane: "ordinary" as const, qualification: "Fixture ordinary", missing: "MISSING" }

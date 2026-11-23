@@ -210,11 +210,14 @@ export async function revertSession(home: Home, session: string, action: "stage"
     requireFact(response.status === 204, `Native revert commit did not confirm (${response.status})`)
     return { action, status: response.status } as const
   }
-  const answer = object(object(await (await post(home, `/api/session/${session}/revert/stage`, { messageID, files: false })).json()).data)
-  // `messagesOnly` reports the transcript's snapshot coverage, not this request; files: false restores nothing.
-  requireFact(answer.messageID === messageID && (answer.restoreFiles === undefined ||
-    (Array.isArray(answer.restoreFiles) && answer.restoreFiles.length === 0)), "Native did not stage the exact revert, restoring no file")
-  return { action, status: 200, staged: answer } as const
+  const response = await post(home, `/api/session/${session}/revert/stage`, { messageID, files: false })
+  requireFact(response.status === 200, `Native revert stage did not answer 200 (${response.status})`)
+  const answer = object(object(await response.json()).data)
+  // A fresh stage with `files: false` answers the selected boundary and an explicit empty `restoreFiles`
+  // (core/session/revert.ts:39-80). `messagesOnly` reports the transcript's snapshot coverage, not this request.
+  requireFact(answer.messageID === messageID && Array.isArray(answer.restoreFiles) && answer.restoreFiles.length === 0,
+    "Native did not stage the exact revert, restoring no file")
+  return { action, status: response.status, staged: answer } as const
 }
 
 export async function startedInProject(source: Source, existing: string, started: string) {
@@ -237,6 +240,24 @@ export async function startedInProject(source: Source, existing: string, started
   return { project, directory: path.relative(home.roots.project, locations[0].directory) }
 }
 
+/**
+ * A started session bound to the home's own prepared project when the plan names no session there to compare with:
+ * its directory is the prepared project, and its project ID is the one every other session in that directory holds
+ * (at least one, the linked setup's own status session). No plan alias is borrowed.
+ */
+export async function startedInHomeProject(source: Source, started: string) {
+  const home = homeOf(source)
+  const inProject = (directory: string) => path.isAbsolute(directory) && path.relative(home.roots.project, directory) === ""
+  const locations = await rows<{ id: string; project_id: string; directory: string }>(source,
+    "SELECT id, project_id, directory FROM session_v2")
+  const created = locations.find((row) => row.id === started)
+  const others = locations.filter((row) => row.id !== started && inProject(row.directory))
+  requireFact(created && path.isAbsolute(created.directory) && path.relative(home.roots.project, created.directory) === "" &&
+    others.length > 0 && others.every((row) => row.project_id === created.project_id),
+    "Receiver's started session is not in the home's exact prepared project")
+  return { project: created.project_id, directory: "", anchors: others.map((row) => row.id) }
+}
+
 export async function firstTurn(home: Source, started: string, title: string, reply: string) {
   await settle(
     home,
@@ -254,6 +275,28 @@ export async function firstTurn(home: Source, started: string, title: string, re
   )
   requireFact(successfulReply(assistants[0], reply), "The new session did not persist its successful first native reply")
   return { title, assistant: assistants[0]!.id }
+}
+
+/**
+ * A peer start actually created at the receiver: the native input with the start's item ID, from the attested sender,
+ * in exactly one session, and K's row for that item naming the same session with a stored numeric creation time.
+ * Works live and on a stopped file; a missing row or session is absence, never creation.
+ */
+export async function peerStartCreated(source: Source, item: string, sender: string) {
+  requireFact(/^msg_[A-Za-z0-9_-]+$/.test(item), "Not an exact peer item")
+  const inputs = await rows<{ session_id: string; seq: number }>(source, `SELECT session_id, seq FROM session_message
+    WHERE id = ? AND type = 'user'
+      AND json_extract(data, '$.metadata.acf.origin.channel') = 'interlink-peer'
+      AND json_extract(data, '$.metadata.acf.origin.attested.service') = ?`, item, sender)
+  const kernel = await rows<{ recipient_session: string | null; created: number; created_at: number | null; kind: string }>(source,
+    "SELECT recipient_session, created, created_at, kind FROM _acf_interlink WHERE id = ? AND peer_service = ?", item, sender)
+  requireFact(inputs.length === 1 && kernel.length === 1 && kernel[0]!.kind === "task" && kernel[0]!.created === 1 &&
+    typeof kernel[0]!.created_at === "number" && kernel[0]!.recipient_session === inputs[0]!.session_id,
+    "The peer start was not created: no single attested input in its reserved session with K's stored creation")
+  const first = await rows<{ id: string }>(source,
+    "SELECT id FROM session_message WHERE session_id = ? ORDER BY seq LIMIT 1", inputs[0]!.session_id)
+  requireFact(first[0]?.id === item, "The start's input is not its created session's first native message")
+  return { recipient: inputs[0]!.session_id, seq: inputs[0]!.seq, createdAt: kernel[0]!.created_at }
 }
 
 export function nativePeerRecipient(home: Home, item: string, sender: string) {
