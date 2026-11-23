@@ -35,15 +35,15 @@ defines it.
   that copy may be missing, unusable or older than your latest tabs. To restore it, close every TUI window that uses
   this state folder and check that `tabs.last-good.json` holds the tabs you want in the form the TUI reads: a JSON
   object with a `global` object holding a `tabs` list and a `cwd` object holding one such object per folder, each tab an
-  object with a `sessionID`. A copy the TUI wrote has this form unless it was edited since; a file without it shows no
-  tabs and is not written over. If it doesn't, leave `tabs.json` as it is; if it does, move the current `tabs.json`
-  aside and copy `tabs.last-good.json` to `tabs.json`.
+  object with a string `sessionID` (and a string `title`, if any). A copy the TUI wrote has this form unless it was
+  edited since; the TUI does not use a file without it, and does not write over it. If it doesn't, leave `tabs.json` as
+  it is; if it does, move the current `tabs.json` aside and copy `tabs.last-good.json` to `tabs.json`.
 - **Logs:** `acf debug paths log` prints the log folder. A service started by the CLI or its TUI appends its error
   output to `service-output.log` there, if it can open the file; it can contain plugins' raw error text, so treat it as
   private. "event loop delayed" warnings are in the main log, `opencode-local.log` for a source run (`opencode.log` for
   a release build), with labels of the work that was recorded as running. The labels are not redacted, so read the log
   before sharing it.
-- **"sqlite lock wait" in the main log**: another process held the database's write lock, and Core waited for it,
+- **"sqlite lock wait" in the main log**: another database connection held the write lock, and Core waited for it,
   retrying for up to 30 seconds in total, instead of freezing; past that the statement fails. Only waits of a second or
   more are logged. A Bun script that exits with a `bun:sqlite` connection to the database still open checkpoints the
   database on exit, holding the write lock for about a second, even with a read-only connection. To read the database
