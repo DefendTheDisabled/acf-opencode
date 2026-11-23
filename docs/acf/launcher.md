@@ -28,7 +28,7 @@ These are the folders the [first-run guide](first-run.md) uses, so the launcher 
 | Command | What it does |
 | --- | --- |
 | `acf [OpenCode arguments]` | Runs the current build in the folder you are in, with your arguments unchanged: OpenCode reads no folder, `.` or a relative path from there, including a folder given before `--session` (the ISC console's form). The arguments include OpenCode's own service commands (`acf service stop`, `restart`, `set`, `pair`, ...): those act on this home's service through OpenCode's own checks, as they would without the launcher. While a switch runs, `acf` waits; while a switch is interrupted, it refuses; it also refuses when the launcher's Bun is outside the range the current build declares (_Installing_). |
-| `acf-update stop` | Stops ACF's service the way a switch does (below): only a service it identifies as this home's. It also works while a switch is interrupted. Exit 0: it stopped the service and confirmed it ended, or no service is running and no ACF window or OpenCode command of this home is open. After a stop it also names any such window or command still open, since one can start the service again; that last check is best effort, and a failure of it is reported. Exit 3, not confirmed: it issued the stop but could not confirm the result, or no service is running but such a window or command is open, or a service appeared while it checked; it names what it found. Exit 1: it refused before issuing any stop, for example because it cannot identify the running service as this home's or a step of an interrupted switch is still running. |
+| `acf-update stop` | Stops ACF's service the way a switch does (below): only a service it identifies as this home's. It also works while a switch is interrupted. Exit 0: it stopped the service and confirmed it ended, or no service is running and no ACF window or OpenCode command of this home is open. After a stop it also names any such window or command still open, since one can start the service again; that last check is best effort, and a failure of it is reported. Exit 3, not confirmed: it could not issue the stop or confirm its result (for example when the launcher's Bun cannot be started), or no service is running but such a window or command is open, or a service appeared while it checked; it names what it found. Exit 1: it refused before issuing any stop, for example because it cannot identify the running service as this home's or a step of an interrupted switch is still running. |
 | `acf-update install <release>` | Sets up the launcher home. Run it from your clone: `bun --no-env-file --no-install acf/launcher/launcher.ts install <release> [--home <folder>] [--fresh]`. |
 | `acf-update prepare <ref> [--note <text>] [--yes]` | Checks a release tag, or any branch or commit of your clone, out into the slot not in use, installs its packages and starts it once in a throwaway folder. You can keep working meanwhile. |
 | `acf-update apply [--migrate] [--yes]` | Switches to the prepared build. |
@@ -36,8 +36,8 @@ These are the folders the [first-run guide](first-run.md) uses, so the launcher 
 | `acf-update status` | Shows the builds, the database, the service, any interrupted switch, and the configuration paths. It changes nothing. |
 
 `apply` and `acf-rollback` ask before they stop sessions that are still running, and `prepare` asks before it replaces
-the previous build; `--yes` answers for them. Run `install`, `apply` and `acf-rollback` in a terminal of your own, not in
-a shell inside OpenCode: OpenCode ends a shell command that is cancelled or runs past its time-out, which would
+the previous build; `--yes` answers for them. Run `install`, `apply` and `acf-rollback` in a terminal of your own, not
+in a shell inside OpenCode: OpenCode ends a shell command that is cancelled or runs past its time-out, which would
 interrupt them part-way, and stopping the service ends a shell that belongs to it. Running `install` only to refresh the
 launcher files of a home with a build current starts nothing, and works there.
 
@@ -55,17 +55,20 @@ version cannot be read is refused with the version needed, by `acf` as well.
 launcher does not use or move that data, and `--fresh` starts a separate home. If you set the home up with the first-run
 guide, stop its service with the guide's own `acf service stop` before you install, and close its windows. A guide home
 set up without the guide's `OPENCODE_DB` line keeps its database at `data/opencode/opencode-local.db`; `install` refuses
-such a home while `data/acf.db` does not exist, since it would start ACF on a new, empty database: move the file (and
-its `-wal` and `-shm` files) to `data/acf.db` with nothing running, or use `--fresh` to leave it where it is. It also
+such a home while `data/acf.db` does not exist, since it would start ACF on a new, empty database: with nothing of the
+home running, copy the file to `data/acf.db`, and its `-wal` and `-shm` files, if they are there, to `data/acf.db-wal`
+and `data/acf.db-shm` (under their old names, changes a `-wal` file holds would be missed), keeping the originals until
+ACF shows your sessions; or use `--fresh` to leave it where it is. It also
 refuses, writing nothing, when a folder of yours is where it creates slot `a`. It creates
 the home, gives the service a port of its own, prepares the release in slot `a` and starts it. Then add the home to your
 `PATH` as it prints. If your shell profile defines an `acf` function from the first-run guide, remove it. If `install`
 stops before it finishes, its commands may already be in the home but not on your `PATH`: run them by their full path,
 for example `~/acf-oc-home/acf-update status`, or in PowerShell `& "$HOME\acf-oc-home\acf-update.cmd" status`, and run
-`install` again from your clone as that prints. `prepare` notes when the free disk is less than a new slot took in the
-launcher's qualification (about SLOTWIN GB on Windows, where packages are copied; about SLOTLINUX GB on Linux, where they
-are linked from Bun's cache); it does not refuse, and a slot whose install runs out of disk stays incomplete until a
-later `prepare`.
+`install` again from your clone as that prints. `prepare` notes when the free disk is less than a new slot and Bun's
+package cache took in the launcher's qualification: a slot about 2.5 GB on Windows, where packages are copied, and about
+0.2 GB on Linux, where they are linked from the cache; the cache, which the first install fills, about 2.3 GB on Windows
+and 2.7 GB on Linux. It does not refuse, and a slot whose install runs out of disk stays incomplete until a later
+`prepare`.
 
 Running `install` again from a newer clone, once a build is current and no switch is interrupted, replaces only the
 launcher's own files and the commands, and records the Bun it runs on. To change builds, use `prepare` and `apply`.
@@ -167,25 +170,31 @@ migration files in that build's slot, read from disk.
 
 `apply --migrate` is one way. Before anything stops, the launcher names the migrations and says that `acf-rollback`
 cannot return to the build you have afterwards. **The launcher makes no copy of the database and does not restore one.**
-If you want a way back, make a copy first: close every ACF window, run `acf-update stop` and go on only if it says the
-service is stopped or not running and names nothing still open, copy the launcher home's `data` folder, and then apply.
+If you want a way back, make a copy first: close every ACF window and run `acf-update stop`, and go on only if it exits
+0 and prints no `Still open` and no `Could not check` line. Copy the launcher home's `data` folder, starting nothing of
+this home (no `acf`, no ACF window, no other program using its folders) until the copy is made, and then apply.
 After the migration, `acf-rollback` refuses before it stops anything, naming the migration and the build it cannot
 return to. It keeps refusing after you put a copy back, because it goes by the migration the launcher recorded, not by
-the database. To return to the build you had, with your copy, once the migrating update has completed (`acf-update
-status` shows no interrupted update) and the release that was current when you made the copy is still in your clone:
+the database. To return to the build you had, with your copy: once the migrating update has completed (`acf-update
+status` shows the migrating build as current and no interrupted update), and while the release that was current when
+you made the copy is still in your clone:
 
-1. Close every ACF window and run `acf-update stop`. Go on only if it says the service is stopped or not running and
-   names nothing still open, and open nothing of this home until step 3 is done.
+1. Close every ACF window and run `acf-update stop`. Go on only if it exits 0 and prints no `Still open` and no
+   `Could not check` line, and start nothing of this home until step 3 is done.
 2. Move the home's `data` folder aside, keeping it, and put your copy in its place as `data`.
-3. Run `acf-update prepare <release>` with that release, then plain `acf-update apply`, without `--migrate`. `prepare`
-   reads the copy's database first: it refuses a release that cannot open it, and says when a release would migrate it,
-   which means it is not the release the copy was made with; plain `apply` then refuses.
+3. Run `acf-update prepare <release>` with that release. Go on only if it succeeds and prints `Database: this build
+   opens it as it is`; then run plain `acf-update apply`, without `--migrate`. If `prepare` refuses, or says the
+   release would migrate the database, it is not the release the copy was made with: do not apply, since `apply`
+   switches to whichever build was prepared last.
 
 What was written to `data` after you made the copy, sessions included, is not in the restored home; the folder you
 moved aside still holds it. Until you apply, `acf` refuses to start the newer build on the copy, because that would
-migrate it again. If the new build migrates the database and then fails to start,
-the build you had cannot open it: ACF stays stopped, and the way on is a build that carries those migrations:
-`apply --migrate` again retries the same build, or prepare a corrected one first (see _Interrupted switches_).
+migrate it again; after you apply, `acf-rollback` cannot return to the newer build for the same reason, as `prepare`
+says.
+
+If the new build migrates the database and then fails to start, the build you had cannot open it: ACF stays stopped,
+and the way on is a build that carries those migrations: `apply --migrate` again retries the same build, or prepare a
+corrected one first (see _Interrupted switches_).
 
 Going back to an older build runs it on your current configuration; settings only the newer build knows are not
 applied. A rollback does not undo files changed on disk or actions taken through tools or providers.

@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import { Database } from "bun:sqlite"
-import { clone, home, ids, git, pause, exitAt, registration, startSlotService, WIN, type Clone, type Home } from "./helpers.ts"
+import { clone, dir, home, ids, git, pause, exitAt, registration, startSlotService, SOURCE, WIN, type Clone, type Home } from "./helpers.ts"
 
 const T = 300_000
 const BASE = ids("one", "two")
@@ -90,6 +90,37 @@ async function prepared(label: string, ref = "v1.0.0-acf.2") {
   const result = await h.run(["prepare", ref])
   if (result.code !== 0) throw new Error(`prepare failed (${result.code}):\n${result.out}`)
   return h
+}
+
+// A database whose last change is only in its -wal file: the writer is killed, so nothing checkpoints it.
+async function walDatabase(file: string, migrations: string[]) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const code = [
+    `const { Database } = require("bun:sqlite")`,
+    `const db = new Database(${JSON.stringify(file)}, { create: true })`,
+    `db.exec("PRAGMA journal_mode = WAL")`,
+    `db.exec("CREATE TABLE session (id TEXT PRIMARY KEY)")`,
+    `db.exec("CREATE TABLE sentinel (value TEXT)")`,
+    `db.exec("CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)")`,
+    `for (const id of ${JSON.stringify(migrations)}) db.query("INSERT INTO migration VALUES (?, 1)").run(id)`,
+    `db.query("INSERT INTO sentinel VALUES ('kept')").run()`,
+    `db.exec("PRAGMA wal_checkpoint(TRUNCATE)")`,
+    `db.exec("PRAGMA wal_autocheckpoint = 0")`,
+    `db.query("INSERT INTO sentinel VALUES ('in-wal')").run()`,
+    `console.log("ready")`,
+    `setInterval(() => {}, 1000)`,
+  ].join("\n")
+  const child = Bun.spawn({ cmd: [process.execPath, "-e", code], stdout: "pipe", stderr: "pipe" })
+  const reader = child.stdout.getReader()
+  let seen = ""
+  while (!seen.includes("ready")) {
+    const chunk = await reader.read()
+    if (chunk.done) break
+    seen += new TextDecoder().decode(chunk.value)
+  }
+  child.kill("SIGKILL")
+  await child.exited
+  if (!seen.includes("ready")) throw new Error(`walDatabase: ${await new Response(child.stderr).text()}`)
 }
 
 const ok = (result: { code: number; out: string }) => expect(result.code, result.out).toBe(0)
@@ -233,7 +264,7 @@ describe("install", () => {
   )
 
   test(
-    "T-INSTALL-13 a folder of the user's where slot a goes refuses install before anything is written; an empty one is used",
+    "T-INSTALL-13 a folder or checkout of the user's where a slot goes is not taken, by install (nothing written) or prepare; an empty folder is used",
     async () => {
       const h = track(home("install-slot-taken"))
       const slot = path.join(h.home, "slots", "a")
@@ -251,12 +282,36 @@ describe("install", () => {
       fs.rmSync(path.join(slot, "notes.txt"))
       ok(await h.install(c, "v1.0.0-acf.1"))
       expect(h.state().current.commit).toBe(commits.A)
+      // A checkout of the user's own, even of the same clone, has a .git entry but is not a slot of this launcher.
+      const h2 = track(home("install-slot-checkout"))
+      const theirs = path.join(h2.home, "slots", "a")
+      fs.mkdirSync(path.dirname(theirs), { recursive: true })
+      git(path.dirname(theirs), "clone", "--quiet", "--no-checkout", c.root, "a")
+      git(theirs, "checkout", "--quiet", "--detach", commits.B)
+      fs.writeFileSync(path.join(theirs, "mine.txt"), "untracked work\n")
+      const listing = fs.readdirSync(h2.home).sort()
+      const taken = await h2.install(c, "v1.0.0-acf.1")
+      expect(taken.code, taken.out).toBe(1)
+      expect(taken.out).toContain(`${theirs} is in the way`)
+      expect(fs.readdirSync(h2.home).sort()).toEqual(listing)
+      expect(git(theirs, "rev-parse", "HEAD")).toBe(commits.B)
+      expect(fs.existsSync(path.join(theirs, "node_modules"))).toBe(false)
+      expect(fs.readFileSync(path.join(theirs, "mine.txt"), "utf8")).toBe("untracked work\n")
+      // Nor does prepare take one in the other slot of an installed home.
+      const other = path.join(h.home, "slots", "b")
+      git(path.join(h.home, "slots"), "clone", "--quiet", "--no-checkout", c.root, "b")
+      git(other, "checkout", "--quiet", "--detach", commits.A)
+      const prepared = await h.run(["prepare", "v1.0.0-acf.2"])
+      expect(prepared.code, prepared.out).toBe(1)
+      expect(prepared.out).toContain("is not a worktree of the clone")
+      expect(git(other, "rev-parse", "HEAD")).toBe(commits.A)
+      expect(h.state().next).toBeUndefined()
     },
     T,
   )
 
   test(
-    "T-INSTALL-14 a home whose database is under data/opencode refuses install before anything is written; --fresh or a moved database installs",
+    "T-INSTALL-14 a home whose database is under data/opencode refuses install before anything is written; --fresh, or the database copied with its -wal and -shm files to acf.db's names, installs",
     async () => {
       const h = track(home("install-guide-db"))
       const guideDb = path.join(h.home, "data", "opencode", "opencode-local.db")
@@ -278,6 +333,21 @@ describe("install", () => {
       ok(await h.install(c, "v1.0.0-acf.1", ["--fresh"]))
       expect(fs.readFileSync(guideDb, "utf8")).toBe("a database the user cannot see if install starts a new one")
       expect(h.state().current.commit).toBe(commits.A)
+      // The remedy the refusal names: the database, with its -wal and -shm files under acf.db's names, keeps what only
+      // the -wal file held.
+      const h3 = track(home("install-guide-copied"))
+      const old = path.join(h3.home, "data", "opencode", "opencode-local.db")
+      await walDatabase(old, BASE)
+      expect(fs.statSync(old + "-wal").size).toBeGreaterThan(0)
+      // Calibration: the main file alone does not hold the row the -wal file does.
+      const alone = path.join(dir("main-only"), "main.db")
+      fs.copyFileSync(old, alone)
+      const witness = new Database(alone)
+      expect((witness.query("SELECT value FROM sentinel").all() as { value: string }[]).map((row) => row.value)).toEqual(["kept"])
+      witness.close()
+      for (const suffix of ["", "-wal", "-shm"]) if (fs.existsSync(old + suffix)) fs.copyFileSync(old + suffix, path.join(h3.home, "data", "acf.db" + suffix))
+      ok(await h3.install(c, "v1.0.0-acf.1"))
+      expect(h3.sentinel()).toEqual(["kept", "in-wal"])
     },
     T,
   )
@@ -614,7 +684,9 @@ describe("migrations", () => {
       expect(h.ledger()).toEqual(BASE)
       const prep = await h.run(["prepare", "v1.0.0-acf.1", "--yes"])
       ok(prep)
-      expect(prep.out).toContain("opens it as it is")
+      expect(prep.out).toContain("Database: this build opens it as it is; v1.1.0-acf.1")
+      expect(prep.out).toContain("so once you apply, acf-rollback cannot return to it")
+      expect(prep.out).not.toContain("both ways")
       ok(await h.run(["apply", "--yes"]))
       expect(h.state().current.commit).toBe(commits.A)
       expect(h.ledger()).toEqual(BASE)
@@ -659,10 +731,14 @@ describe("disk", () => {
     "T-DISK-1 prepare with little free disk notes it and goes on; with room it says nothing",
     async () => {
       const h = await installed("disk")
+      fs.mkdirSync(h.hooks, { recursive: true })
+      // Both figures are stood in, so the contrast does not depend on the runner's disk.
+      fs.writeFileSync(path.join(h.hooks, "free-bytes"), String(1024 ** 4))
       const roomy = await h.run(["prepare", "v1.0.0-acf.2"])
       ok(roomy)
       expect(roomy.out).not.toContain("GB is free")
-      fs.mkdirSync(h.hooks, { recursive: true })
+      // The ordinary prepare of a release pair says both ways.
+      expect(roomy.out).toContain("it can switch both ways")
       fs.writeFileSync(path.join(h.hooks, "free-bytes"), String(64 * 1024 ** 2))
       try {
         const low = await h.run(["prepare", "dev", "--yes"])
@@ -1827,6 +1903,100 @@ describe("second review fixes", () => {
       expect(held.out).toContain("appeared while checking")
       ok(await h.run(["stop"]))
       expect(registration(h)).toBeUndefined()
+    },
+    T,
+  )
+
+  test(
+    "T-STOP-8 acf-update stop when the launcher's Bun cannot be started: exit 3, the stop not issued, the service still running",
+    async () => {
+      const h = await installed("stop-no-bun")
+      const pid = registration(h)?.pid
+      expect(pid).toBeDefined()
+      const file = path.join(h.home, "launcher", "launcher.json")
+      const saved = fs.readFileSync(file, "utf8")
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(saved), bun: path.join(h.home, WIN ? "no-such-bun.exe" : "no-such-bun") }))
+      try {
+        const held = await h.run(["stop"])
+        expect(held.code, held.out).toBe(3)
+        expect(held.out).toContain("could not issue or confirm the stop")
+        expect(held.out).not.toContain("the stop was issued")
+        expect(registration(h)?.pid).toBe(pid)
+      } finally {
+        fs.writeFileSync(file, saved)
+      }
+      ok(await h.run(["stop"]))
+      expect(registration(h)).toBeUndefined()
+    },
+    T,
+  )
+})
+
+describe("printed commands", () => {
+  test(
+    "T-HINT-1 the install command a message prints reads back, in the shell it names, as the same arguments",
+    async () => {
+      const { internal } = await import(SOURCE)
+      const base = dir("hint")
+      const printer = path.join(base, "argv.ts")
+      fs.writeFileSync(printer, "console.log(JSON.stringify(process.argv.slice(2)))\n")
+      const cases = WIN
+        ? [
+            ["v1.0.0-acf.1", path.join(base, "home with space")],
+            ["@trial", path.join(base, "plain-home")],
+            ["feat/a+b", path.join(base, "cost$5 home")],
+          ]
+        : [
+            ["v1.0.0-acf.1", path.join(base, "home with space")],
+            ["@trial", path.join(base, "it's $HOME äö")],
+            ["feat/a+b", path.join(base, "plain-home")],
+          ]
+      const prefix = "bun --no-env-file --no-install acf/launcher/launcher.ts install "
+      let n = 0
+      for (const [ref, folder] of cases) {
+        const text: string = internal.installAgain(internal.layout(folder), ref)
+        const lines = text.split("\n").map((line) => line.trim()).filter(Boolean)
+        const command = lines.find((line) => line.startsWith(prefix))
+        expect(command, text).toBeDefined()
+        const rest = command!.slice(prefix.length)
+        const powershell = lines.includes("(in PowerShell)")
+        expect(powershell, text).toBe(WIN && folder.includes("$"))
+        const shells = !WIN ? ["bash"] : powershell ? ["powershell"] : ["cmd", "powershell"]
+        for (const shell of shells) {
+          const script = path.join(base, `run-${++n}.${shell === "bash" ? "sh" : shell === "cmd" ? "cmd" : "ps1"}`)
+          if (shell === "bash") fs.writeFileSync(script, `'${process.execPath}' '${printer}' ${rest}\n`)
+          if (shell === "cmd") fs.writeFileSync(script, `@echo off\r\n"${process.execPath}" "${printer}" ${rest}\r\n`)
+          if (shell === "powershell") fs.writeFileSync(script, `& '${process.execPath}' '${printer}' ${rest}\r\n`)
+          const cmd =
+            shell === "bash"
+              ? ["bash", script]
+              : shell === "cmd"
+                ? ["cmd.exe", "/d", "/c", script]
+                : ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script]
+          const result = Bun.spawnSync({ cmd, stdout: "pipe", stderr: "pipe" })
+          const out = result.stdout.toString().trim()
+          expect(out, `${shell}: ${command}\n${result.stderr.toString()}`).toBe(JSON.stringify([ref, "--home", folder]))
+        }
+      }
+    },
+    T,
+  )
+
+  test(
+    "T-HINT-2 a first install whose start failed: status prints the reason on its own line and the command once, after it",
+    async () => {
+      const h = track(home("install-start-failed"))
+      h.setControl({ A: { serve: "fail", startTimeout: 4000 } })
+      const failed = await h.install(c, "v1.0.0-acf.1")
+      expect(failed.code, failed.out).toBe(3)
+      expect(failed.out).toContain("install did not complete")
+      expect(failed.out).toContain("run install again from your clone:")
+      const report = await h.run(["status"])
+      ok(report)
+      expect(report.out).toMatch(/^  Why: ACF is stopped; install did not complete/m)
+      const commands = report.out.split(/\r?\n/).filter((line) => line.includes("acf/launcher/launcher.ts install"))
+      expect(commands.length, report.out).toBe(1)
+      expect(commands[0].trimEnd(), report.out).toMatch(/ install v1\.0\.0-acf\.1 --home .*[^.)]$/)
     },
     T,
   )

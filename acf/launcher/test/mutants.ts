@@ -8,7 +8,7 @@ import fs from "node:fs"
 import path from "node:path"
 import os from "node:os"
 
-type Mutant = { id: string; test: string; find: string; replace: string; posix?: boolean }
+type Mutant = { id: string; test: string; find: string; replace: string; posix?: boolean; windows?: boolean }
 
 const mutants: Mutant[] = [
   { id: "M01 fallback start without the boot guard", test: "T-MIG-2", find: "  const guard = bootGuard(L, state, pending.from)\n", replace: "  const guard = () => slotMigrations(L, pending.from!.slot) as MigrationSet | string\n" },
@@ -75,10 +75,10 @@ const mutants: Mutant[] = [
   { id: "M72 a vanished caller folder is replaced by another", test: "T-RUN-1/2", find: "  if (!fs.statSync(caller, { throwIfNoEntry: false })?.isDirectory()) refuse(", replace: "  if (false) refuse(" },
   { id: "M67 an exact Bun version is required again", test: "T-BUN-2", find: "runs !== undefined && Bun.semver.satisfies(runs, `^${declared}`)", replace: "runs === declared" },
   { id: "M68 any Bun is accepted", test: "T-BUN-2", find: "runs !== undefined && Bun.semver.satisfies(runs, `^${declared}`)", replace: "true" },
-  { id: "M78 a folder of the user's where slot a goes is found only after the launcher's files are written", test: "T-INSTALL-13", find: "  if (!resumed && slotStat && !(slotStat.isDirectory() && (fs.existsSync(path.join(slotA, \".git\")) || fs.readdirSync(slotA).length === 0)))\n    refuse(", replace: "  if (false)\n    refuse(" },
+  { id: "M78 a folder of the user's where slot a goes is found only after the launcher's files are written", test: "T-INSTALL-13", find: "  if (!resumed && !slotFree && !(state?.slots.a !== undefined && ownSlot(clone, slotA)))\n    refuse(", replace: "  if (false)\n    refuse(" },
   { id: "M79 a home whose database is under data/opencode is installed on a new, empty one", test: "T-INSTALL-14", find: "  if (!hasDb && !fresh && !state && present(guideDb))\n    refuse(", replace: "  if (false)\n    refuse(" },
   { id: "M73 acf starts a build on a Bun outside its range", test: "T-BUN-1", posix: true, find: "  if (current.bun && !bunFits(current.bun, runs))\n    refuse(", replace: "  if (false)\n    refuse(" },
-  { id: "M74 little free disk refuses prepare again", test: "T-DISK-1", find: "  if (room !== undefined && room < typical * 1024 ** 3)\n    say(", replace: "  if (room !== undefined && room < typical * 1024 ** 3)\n    refuse(" },
+  { id: "M74 little free disk refuses prepare again", test: "T-DISK-1", find: "  if (room !== undefined && room < (typical + cache) * 1024 ** 3)\n    say(", replace: "  if (room !== undefined && room < (typical + cache) * 1024 ** 3)\n    refuse(" },
   { id: "M75 the launcher home's own copy may run install", test: "T-INSTALL-4", find: "  if (fs.existsSync(path.join(path.dirname(source), \"launcher.json\"))) refuse(fromClone)\n", replace: "" },
   { id: "M76 a launcher-files refresh is refused in an OpenCode shell", test: "T-INSTALL-12", find: "  const refreshOnly = (state?: State) => !!state?.current && !state.pending", replace: "  const refreshOnly = (state?: State) => false" },
   { id: "M77 apply and rollback run inside an OpenCode shell", test: "T-SHELL-1", find: "  if (inShell())\n    refuse(`run ${verb", replace: "  if (false)\n    refuse(`run ${verb" },
@@ -88,7 +88,14 @@ const mutants: Mutant[] = [
   { id: "M57 the CLI's preloads are not named", test: "T-CWD-2", find: "  const preloads = cliPreloads(L, slot).flatMap((file) => [\"--preload\", file])", replace: "  const preloads = (cliPreloads(L, slot), [] as string[])" },
   { id: "M58 bunfig is not pinned", test: "T-CWD-1", find: "  return [bun, `--config=${path.join(L.launcher, \"bunfig.toml\")}`, ...preloads, ", replace: "  return [bun, ...preloads, " },
   { id: "M59 other packages/cli bunfig settings are not checked", test: "T-CWD-3", find: "  if (other.length)\n    refuse(", replace: "  if (false)\n    refuse(" },
-  { id: "M60 the test folder is made before the build is checked", test: "T-CWD-3", find: "  const startCommand = cliCommand(L, cfg.bun, slot, [\"service\", \"start\"])\n  fs.mkdirSync(L.tmp, { recursive: true })\n", replace: "  fs.mkdirSync(L.tmp, { recursive: true })\n  fs.mkdtempSync(path.join(L.tmp, \"smoke-\"))\n  const startCommand = cliCommand(L, cfg.bun, slot, [\"service\", \"start\"])\n" },]
+  { id: "M60 the test folder is made before the build is checked", test: "T-CWD-3", find: "  const startCommand = cliCommand(L, cfg.bun, slot, [\"service\", \"start\"])\n  fs.mkdirSync(L.tmp, { recursive: true })\n", replace: "  fs.mkdirSync(L.tmp, { recursive: true })\n  fs.mkdtempSync(path.join(L.tmp, \"smoke-\"))\n  const startCommand = cliCommand(L, cfg.bun, slot, [\"service\", \"start\"])\n" },
+  { id: "M80 install takes a folder with a .git entry as its slot", test: "T-INSTALL-13", find: "  const slotFree = !slotStat || (slotStat.isDirectory() && !slotStat.isSymbolicLink() && fs.readdirSync(slotA).length === 0)", replace: "  const slotFree = !slotStat || (slotStat.isDirectory() && (fs.existsSync(path.join(slotA, \".git\")) || fs.readdirSync(slotA).length === 0))" },
+  { id: "M81 prepare takes a checkout that is not a worktree of the clone", test: "T-INSTALL-13", find: "  if (exists && !ownSlot(cfg.clone, dir))\n    refuse(", replace: "  if (false)\n    refuse(" },
+  { id: "M82 prepare says both ways when the current build would migrate the database", test: "T-MIG-4", find: "        : back.kind === \"boot\"\n", replace: "        : true\n" },
+  { id: "M83 a ref starting with @ is printed bare", test: "T-HINT-1", windows: true, find: "/^[\\w./\\\\]/.test(value) && ", replace: "" },
+  { id: "M84 status glues the reason to its phase", test: "T-HINT-2", find: "    say(`An interrupted ${p.verb} was recorded (phase ${p.phase}).`)\n    if (p.reason) say(`  Why: ${p.reason}`)", replace: "    say(`An interrupted ${p.verb} was recorded (phase ${p.phase}${p.reason ? `: ${p.reason}` : \"\"}).`)" },
+  { id: "M85 the command is stored in the reason", test: "T-HINT-2", find: "install did not complete (${reason}).`, ` Once", replace: "install did not complete (${reason}).` + ` Once" },
+]
 
 const dirOf = path.resolve(import.meta.dir, "..")
 const source = path.resolve(dirOf, "launcher.ts")
@@ -112,6 +119,10 @@ let survived = 0
 for (const mutant of mutants.filter((item) => !only || item.id.startsWith(only))) {
   if (mutant.posix && process.platform === "win32") {
     console.log(`${mutant.id}: not run on Windows (its test runs on Linux)`)
+    continue
+  }
+  if (mutant.windows && process.platform !== "win32") {
+    console.log(`${mutant.id}: not run on Linux (its case is Windows-only)`)
     continue
   }
   const count = text.split(mutant.find).length - 1

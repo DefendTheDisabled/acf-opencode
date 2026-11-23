@@ -1165,7 +1165,8 @@ function pairNote(a: Build | undefined, b: Build | undefined) {
 // release, `<release>` is a placeholder to replace, and the text says so.
 function installAgain(L: Layout, ref?: string) {
   const values = [ref ?? "<release>", ...(same(L.home, path.join(os.homedir(), "acf-oc-home")) ? [] : [L.home])]
-  const plain = (value: string) => (WIN ? /^[\w./:\\@+-]+$/ : /^[\w./:@+-]+$/).test(value)
+  // A value starting with @ or - would be read by PowerShell as splatting or a parameter name: it is quoted too.
+  const plain = (value: string) => /^[\w./\\]/.test(value) && (WIN ? /^[\w./:\\@+-]+$/ : /^[\w./:@+-]+$/).test(value)
   const powershell = WIN && values.some((value) => /[$`%"]/.test(value))
   const arg = (value: string) =>
     value === "<release>" || plain(value) ? value : !WIN ? shellQuote(value) : powershell ? `'${value.replace(/'/g, "''")}'` : `"${value}"`
@@ -1378,13 +1379,15 @@ async function failed(
   const pending = state.pending!
   say(`The new build did not start: ${reason}`)
   noteDb(L, state)
-  const hold = (message: string) => {
+  // The reason is recorded for status, which prints it on a line of its own; a command to run is printed after it,
+  // not stored in it.
+  const hold = (message: string, then = "") => {
     pending.phase = "stopped-held"
     pending.reason = message
     delete pending.fallback
     saveState(L, state)
     unlock(admission)
-    return refuse(message, 3)
+    return refuse(message + then, 3)
   }
   if (spawned) {
     try {
@@ -1394,7 +1397,7 @@ async function failed(
       throw error
     }
   }
-  if (!pending.from) return hold(`ACF is stopped; install did not complete (${reason}). Once the cause is fixed, run install again from your clone:${installAgain(L, pending.to.ref)}`)
+  if (!pending.from) return hold(`ACF is stopped; install did not complete (${reason}).`, ` Once the cause is fixed, run install again from your clone:${installAgain(L, pending.to.ref)}`)
   const guard = bootGuard(L, state, pending.from)
   const check = guard()
   if (typeof check === "string") {
@@ -1639,8 +1642,11 @@ function declaredBun(clone: string, commit: string, bin: string, remedy: string)
   return declared
 }
 
-// A new slot's checkout and packages, in GB, as measured in the launcher's qualification (CP-ocp-118 13).
-const SLOT_GB = { win32: 2.5, linux: 0.5 }
+// Measured in the launcher's qualification (CP-ocp-118 13), in GB: a new slot took about 2.5 on Windows, where Bun
+// copies its packages, and about 0.2 on Linux, where Bun links them from its package cache; that cache, which the first
+// install fills, took about 2.3 on Windows and 2.7 on Linux.
+const SLOT_GB = { win32: 2.5, linux: 0.2 }
+const CACHE_GB = { win32: 2.3, linux: 2.7 }
 
 function freeSpace(dir: string) {
   // Tests stand in a free-space figure.
@@ -1654,6 +1660,18 @@ function freeSpace(dir: string) {
   }
 }
 
+// A slot is the launcher's when it is a linked worktree of the clone: its .git is a file naming a folder in the clone's
+// worktrees folder. That folder may be missing (a pruned worktree); git then reports the slot unusable.
+function ownSlot(clone: string, dir: string) {
+  const file = path.join(dir, ".git")
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false
+  const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(file, "utf8"))?.[1]
+  const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], clone)
+  if (!gitdir || common.code !== 0) return false
+  const real = (file: string) => (fs.existsSync(file) ? fs.realpathSync.native(file) : path.resolve(file))
+  return inside(real(path.resolve(dir, gitdir)), path.join(real(common.text.trim()), "worktrees"))
+}
+
 // Prepare steps 2-4 and 6-9: the commit, the slot, the packages, the migration set and a private smoke start.
 async function prepareSlot(L: Layout, cfg: Config, state: State, ref: string, slot: Slot, options: { yes: boolean; note?: string; install: boolean }) {
   const resolved = resolveRef(cfg.clone, ref)
@@ -1663,6 +1681,8 @@ async function prepareSlot(L: Layout, cfg: Config, state: State, ref: string, sl
   if (users.length) refuse(`slot ${slot} is in use (${users.map((proc) => summary(L, proc)).join("; ")}); close it and run again`)
   if (unknown.length && fs.existsSync(dir)) refuse(`Bun processes ${unknown.join(", ")} could not be read; the launcher cannot tell whether they use slot ${slot}`)
   const exists = fs.existsSync(path.join(dir, ".git"))
+  if (exists && !ownSlot(cfg.clone, dir))
+    refuse(`${dir} is not a worktree of the clone (${cfg.clone}); it may be a checkout of yours, which prepare would change. Move it out of the home, then run again.`)
   if (exists) {
     const status = git(["status", "--porcelain", "--untracked-files=no"], dir)
     if (status.code !== 0) refuse(`slot ${slot} is not a usable worktree (${status.err}); run git -C "${cfg.clone}" worktree repair, or remove ${dir}`)
@@ -1673,8 +1693,9 @@ async function prepareSlot(L: Layout, cfg: Config, state: State, ref: string, sl
   // for lack of space leaves the slot incomplete, which prepare reports and a later prepare repairs. The note gives the
   // sizes measured in the launcher's qualification (CP-ocp-118 13).
   const typical = WIN ? SLOT_GB.win32 : SLOT_GB.linux
-  if (room !== undefined && room < typical * 1024 ** 3)
-    say(`Note: ${(room / 1024 ** 3).toFixed(1)} GB is free; a new slot's checkout and packages took about ${typical} GB on ${WIN ? "Windows" : "Linux"} in the launcher's qualification. If the disk fills, bun install fails and slot ${slot} stays incomplete.`)
+  const cache = WIN ? CACHE_GB.win32 : CACHE_GB.linux
+  if (room !== undefined && room < (typical + cache) * 1024 ** 3)
+    say(`Note: ${(room / 1024 ** 3).toFixed(1)} GB is free. In the launcher's qualification a new slot took about ${typical} GB on ${WIN ? "Windows" : "Linux"}, and Bun's package cache, which the first install fills, about ${cache} GB. If the disk fills, bun install fails and slot ${slot} stays incomplete.`)
   const held = state.pending && state.pending.operation !== "install"
   const bun = declaredBun(
     cfg.clone,
@@ -2097,12 +2118,16 @@ async function install(args: string[]) {
   // under the home's data folder. Adopting it would start ACF on a new, empty acf.db and leave that data unseen.
   const guideDb = path.join(L.data, "opencode", "opencode-local.db")
   if (!hasDb && !fresh && !state && present(guideDb))
-    refuse(`${guideDb} holds an OpenCode database, and ${L.db}, the one the launcher uses, does not exist: installing now would start ACF on a new, empty database and leave that data unseen. Nothing was written. With nothing of this home running, move that file to ${L.db}, with its -wal and -shm files if they are there, and run install again; or run install with --home for the home you meant, or with --fresh to start this home on a new database and leave that file where it is.`)
+    refuse(`${guideDb} holds an OpenCode database, and ${L.db}, the one the launcher uses, does not exist: installing now would start ACF on a new, empty database and leave that data unseen. Nothing was written. With nothing of this home running, copy that file to ${L.db}, and its -wal and -shm files, if they are there, to acf.db-wal and acf.db-shm beside it (under their old names, changes a -wal file holds would be missed), then run install again, keeping the originals until ACF shows your sessions; or run install with --home for the home you meant, or with --fresh to start this home on a new database and leave that file where it is.`)
   // Install's own slot, before anything is written: a folder of the user's there is never used or replaced.
   const slotA = slotDir(L, "a")
-  const slotStat = fs.statSync(slotA, { throwIfNoEntry: false })
-  if (!resumed && slotStat && !(slotStat.isDirectory() && (fs.existsSync(path.join(slotA, ".git")) || fs.readdirSync(slotA).length === 0)))
-    refuse(`${slotA} is in the way: it exists and is not a launcher slot, which install would create there. Nothing was written. Move it out of the home, then run install again.`)
+  // A .git entry is no proof that a folder is the launcher's: an independent checkout of the fork has one, and install
+  // would check it out and install packages in it. A first install takes only an absent or empty, real folder; a slot
+  // this home recorded is taken again only if it is a worktree of the clone.
+  const slotStat = fs.lstatSync(slotA, { throwIfNoEntry: false })
+  const slotFree = !slotStat || (slotStat.isDirectory() && !slotStat.isSymbolicLink() && fs.readdirSync(slotA).length === 0)
+  if (!resumed && !slotFree && !(state?.slots.a !== undefined && ownSlot(clone, slotA)))
+    refuse(`${slotA} is in the way: it exists and is not a slot this launcher made, which install would create there. Nothing was written. Move it out of the home, then run install again.`)
   // The port, before anything is written, so a home with no free port is left as it was.
   const settings = readJson<Record<string, unknown>>(L.settings) ?? {}
   const port = settings.port === undefined ? await freePort(28911) : undefined
@@ -2110,7 +2135,7 @@ async function install(args: string[]) {
   const draft: State = state ?? { schema: SCHEMA, fresh_db: !hasDb, migrated: [], slots: {} }
   if (!resumed) {
     const resolved = resolveRef(clone, ref)
-    declaredBun(clone, resolved.commit, process.execPath, installAgain(L, ref))
+    declaredBun(clone, resolved.commit, process.execPath, `Install such a Bun, then run install again with it, from your clone:${installAgain(L, ref)}`)
     const outcome = plan(L, draft, commitMigrations(clone, resolved.commit))
     if (outcome.kind === "refuse") refuse(`${outcome.reason}; install the build that matches the database, then use acf-update`)
     if (outcome.kind === "migrates") refuse(`${ref} would migrate the existing database (${outcome.ids.join(", ")}); install the build that matches it, then use acf-update`)
@@ -2183,7 +2208,18 @@ async function prepare(args: string[]) {
   const migrates = prepared.outcome.kind === "migrates"
   if (migrates)
     say(`Note: this build migrates your database (${(prepared.outcome as { ids: string[] }).ids.join(", ")}); acf-update apply --migrate is needed, and afterwards acf-rollback cannot return to ${describe(state.current)}.`)
-  else say(held ? "Database: this build opens it as it is." : "Database: this build opens it as it is; it can switch both ways.")
+  else {
+    // Both ways only when the current build opens the database as it is too, which it need not after a copy made
+    // before a migration is put back: it would migrate the copy again, and acf-rollback refuses that.
+    const back = held ? undefined : plan(L, state, state.current.migrations)
+    say(
+      !back
+        ? "Database: this build opens it as it is."
+        : back.kind === "boot"
+          ? "Database: this build opens it as it is; it can switch both ways."
+          : `Database: this build opens it as it is; ${describe(state.current)} does not (${back.kind === "migrates" ? `it would migrate it: ${back.ids.join(", ")}` : back.reason}), so once you apply, acf-rollback cannot return to it.`,
+    )
+  }
   for (const id of changedMigrations(state.current.migrations, prepared.build.migrations))
     say(`Warning: this release changed migration ${id} after it shipped; databases that ran the earlier version keep it.`)
   pairNote(state.current, prepared.build)
@@ -2266,7 +2302,8 @@ async function stopCommand(args: string[]) {
       await stopService(L, cfg, found)
     } catch (error) {
       if (error instanceof Stop && error.code === 3) throw error
-      refuse(`not confirmed: the stop was issued, but ${error instanceof Error ? error.message : String(error)}`, 3)
+      // The configured Bun may not start at all (moved or removed): then no stop was issued.
+      refuse(`not confirmed: the launcher could not issue or confirm the stop: ${error instanceof Error ? error.message : String(error)}`, 3)
     }
     say("ACF's service is stopped.")
     const open = await others().catch((err) => {
@@ -2376,7 +2413,8 @@ async function status() {
   }
   if (state.pending) {
     const p = state.pending
-    say(`An interrupted ${p.verb} was recorded (phase ${p.phase}${p.reason ? `: ${p.reason}` : ""}).`)
+    say(`An interrupted ${p.verb} was recorded (phase ${p.phase}).`)
+    if (p.reason) say(`  Why: ${p.reason}`)
     say(
       p.operation === "install"
         ? `  To resume it, run install again from your clone:${installAgain(L, p.to.ref)}`
@@ -2449,4 +2487,4 @@ if (import.meta.main) {
   )
 }
 
-export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, cmdRefusal, command, Stop, homeReferences }
+export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, cmdRefusal, command, Stop, homeReferences, installAgain }
