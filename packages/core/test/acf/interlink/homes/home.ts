@@ -257,6 +257,33 @@ export function helperArgs(run: Run, home: Home, action: HelperAction, grant?: s
   ]
 }
 
+/** N's root operands and the root each names. */
+export const rootFlags = [
+  ["--data-root", "data"],
+  ["--state-root", "state"],
+  ["--config-root", "config"],
+  ["--database", "database"],
+] as const satisfies readonly (readonly [string, keyof Roots])[]
+export type RootFlag = (typeof rootFlags)[number][0]
+export const rootOf = (home: Home, flag: RootFlag) => home.roots[rootFlags.find(([name]) => name === flag)![1]]
+
+/**
+ * A typed, case-specific exception to a helper's operand binding (`Homes.bindOperands`). Each one a launch carries
+ * must be needed by that launch: an exception it does not use is a plan error, refused like a wrong operand.
+ */
+export type Allowance =
+  /** One root of another home this controller created, in place of the target's own: N's containment refusal. */
+  | { readonly type: "foreign-root"; readonly flag: RootFlag; readonly from: Home }
+  /** The run's sibling `VaultOther`, which must not exist: the escape's other-vault refusal. */
+  | { readonly type: "absent-vault" }
+  /** A confusable fixture channel name in place of the run's own. */
+  | { readonly type: "channel"; readonly channel: string }
+  /** A helper aimed at a home this controller is running, for a running-target refusal row. */
+  | { readonly type: "live-target" }
+  /** The escape's `--confirm-stopped` for a home this controller is running: the deliberate false attestation. */
+  | { readonly type: "false-attestation" }
+export type Operands = { readonly args: readonly string[]; readonly allow: readonly Allowance[] }
+
 /** N's FFI-free startup escape (`interlink-peer-startup.ts` `recover`): only the home, its state, the vault, the channel. */
 export function escapeArgs(run: Run, home: Home, action: "disable-startup" | "enable-startup", channel = run.channel) {
   return [action, "--home-root", home.roots.home, "--state-root", home.roots.state, "--vault", run.vault, "--channel", channel,
@@ -343,6 +370,8 @@ export type Launch = {
    * between): `admit` throws once teardown has begun, so no plan reaches a child after `close` took stock.
    */
   readonly begin?: (child: Owned, admit: () => void) => Promise<void>
+  /** A stopped-home helper's or startup escape's explicit operands, bound by `Homes` before it may spawn. */
+  readonly operands?: Operands
 }
 
 /**
@@ -372,6 +401,10 @@ export class Homes {
   #unretiredCrashes = new WeakSet<Owned>()
   /** N's C-4 alias homes, each to the real home its link names. */
   #aliases = new Map<Home, Home>()
+  /** Each real home's folder object as this controller created it (a rename keeps it): what a helper target must be. */
+  #identities = new Map<Home, { readonly dev: bigint; readonly ino: bigint }>()
+  /** Helper launches whose operands were bound, each spawned at most once. */
+  #bound = new WeakSet<Launch>()
   constructor(readonly run: Run) {}
 
   async create(name: string, port: number, config: unknown, options?: { readonly projectControl?: boolean; readonly s74Project?: true }) {
@@ -381,7 +414,114 @@ export class Homes {
     this.#passwords.add(password)
     const home = await newHome(this.run, name, port, password, config, options?.projectControl ?? false, options?.s74Project)
     this.#homes.add(home)
+    await this.#remember(home)
     return home
+  }
+
+  async #remember(home: Home) {
+    const { dev, ino } = await lstat(home.roots.home, { bigint: true })
+    this.#identities.set(home, { dev, ino })
+  }
+
+  /** A real home this controller created, by its exact spelling; never an alias of one. */
+  #created(spelling: string | undefined) {
+    const home = [...this.#homes].find((item) => !this.#aliases.has(item) && item.roots.home === spelling)
+    if (!home) throw new Error("The helper's home names no home this controller created")
+    return home
+  }
+
+  /** The home's canonical tuple, and its folder still the very object this controller created. */
+  async #identity(home: Home) {
+    await verifyHome(this.run, home)
+    const known = this.#identities.get(home)
+    const { dev, ino } = await lstat(home.roots.home, { bigint: true })
+    if (!known || known.dev !== dev || known.ino !== ino)
+      throw new Error("The helper's home is not the folder object this controller created")
+  }
+
+  /**
+   * N's helper and escape name their target explicitly and resolve it independently of the environment they run in
+   * (`cli/script/interlink-peer.ts:95-128`), so the caller's ownership does not bind them. Before any helper may spawn:
+   * its operands are exactly its action's; its home is a real home created here (spelling, canonical tuple and the
+   * folder object recorded at creation); each root is that home's own and resolves to itself; the vault and channel are
+   * the run's; and a target this controller is running is refused. Each departure needs its typed `Allowance`, and
+   * every allowance given must be needed. Returns the bound target.
+   */
+  async bindOperands({ args, allow }: Operands) {
+    const [action, ...rest] = args
+    const escape = action === "disable-startup" || action === "enable-startup"
+    if (!escape && !["enroll", "retire", "inspect", "renew", "repair-permissions"].includes(action ?? ""))
+      throw new Error("Not a stopped-home helper or startup-escape action")
+    const flags: readonly string[] = escape
+      ? ["--home-root", "--state-root", "--vault", "--channel"]
+      : ["--home-root", ...rootFlags.map(([flag]) => flag), "--vault", "--channel", ...(action === "retire" ? ["--grant"] : [])]
+    const values = new Map<string, string>()
+    let attested = false
+    for (let at = 0; at < rest.length; at++) {
+      const flag = rest[at]!
+      if (escape && flag === "--confirm-stopped" && !attested) {
+        attested = true
+        continue
+      }
+      const value = rest[++at]
+      if (!flags.includes(flag) || values.has(flag) || value === undefined || value.startsWith("--"))
+        throw new Error(`The helper's operands are not its action's exact set (${flag})`)
+      values.set(flag, value)
+    }
+    if (values.size !== flags.length || attested !== escape) throw new Error("The helper's operands are not its action's exact set")
+    const used = new Set<Allowance>()
+    const take = <A extends Allowance>(item: A | undefined) => {
+      if (item) used.add(item)
+      return item
+    }
+    const target = this.#created(values.get("--home-root"))
+    await this.#identity(target)
+    for (const [flag, key] of rootFlags) {
+      const value = values.get(flag)
+      if (value === undefined) continue
+      if (value !== target.roots[key]) {
+        const foreign = take(allow.find((item): item is Extract<Allowance, { type: "foreign-root" }> =>
+          item.type === "foreign-root" && item.flag === flag && item.from !== target && item.from.roots[key] === value))
+        if (!foreign) throw new Error(`The helper's ${flag} is not its target's own`)
+        if (this.#created(foreign.from.roots.home) !== foreign.from) throw new Error("The foreign root's home was not created here")
+        await this.#identity(foreign.from)
+      }
+      if (key !== "database") {
+        if ((await canonical(value, "folder")) !== value) throw new Error(`The helper's ${flag} does not resolve to itself`)
+      } else if (await entry(value)) await canonicalDatabase(value)
+      else await canonical(path.dirname(value), "folder")
+    }
+    const vault = values.get("--vault")!
+    if (vault === this.run.vault) {
+      if (await entry(vault)) await canonical(vault, "folder")
+    } else if (vault !== `${this.run.vault}Other` || (await entry(vault)) || !take(allow.find((item) => item.type === "absent-vault")))
+      throw new Error("The helper's vault is not the run's, nor its absent sibling allowed for this case")
+    const channel = values.get("--channel")!
+    if (channel !== this.run.channel && !take(allow.find((item) => item.type === "channel" && item.channel === channel &&
+        /^Fixture[A-Za-z0-9-]+$/.test(channel))))
+      throw new Error("The helper's channel is not the run's, nor a fixture channel allowed for this case")
+    const grant = values.get("--grant")
+    if (grant !== undefined && !/^grt_[A-Za-z0-9_-]{22}$/.test(grant)) throw new Error("Supply the original exact grant")
+    if ((this.#live(target) || (await entry(target.registration))) &&
+        !take(allow.find((item) => item.type === (escape ? "false-attestation" : "live-target"))))
+      throw new Error("The helper's target is not proved stopped")
+    if (allow.some((item) => !used.has(item))) throw new Error("An allowance this launch did not need")
+    return target
+  }
+
+  /** Bind a launch's helper operands (required for N's CLI entry), and the argv the CLI receives to exactly them. */
+  async #bind(launch: Launch) {
+    if (this.#closing) throw new Error("Refused: this controller is tearing down; no new child")
+    const peer = path.join(this.run.build, "packages", "cli", "script", "interlink-peer.ts")
+    const cli = path.relative(peer, launch.entry) === ""
+    if (!launch.operands) {
+      if (cli) throw new Error("A stopped-home helper launch must carry its operands")
+      return
+    }
+    if (cli && !isDeepStrictEqual(launch.argv.slice(launch.argv.indexOf(launch.entry) + 1), [...launch.operands.args]))
+      throw new Error("The helper's argv is not its bound operands")
+    await this.bindOperands(launch.operands)
+    this.#bound.add(launch)
   }
 
   /**
@@ -489,6 +629,7 @@ export class Homes {
       offProject,
     })
     this.#homes.add(home)
+    await this.#remember(home)
     await verifyHome(this.run, home)
     const record = {
       source: source.name,
@@ -523,6 +664,9 @@ export class Homes {
     await this.#verify(home)
     // A pre-K launch is the plain managed start only: no IPC, no pre-effect hook, its own verified source.
     if (build !== undefined && (ipc || begin)) throw new Error("A pre-K launch takes no fixture IPC or hook")
+    const peer = path.join(this.run.build, "packages", "cli", "script", "interlink-peer.ts")
+    if ((launch.operands || path.relative(peer, expectedEntry) === "") && !this.#bound.delete(launch))
+      throw new Error("A helper launch must have its operands bound before it spawns")
     if (argv[0] !== this.run.bun || !argv.includes(expectedEntry) || !beneath(sourceOf(this.run, build), expectedEntry))
       throw new Error("Spawn does not name the exact prepared entry and runtime")
     await canonical(expectedEntry, "file")
@@ -622,6 +766,7 @@ export class Homes {
         !held.birth || !alive(held) || this.#children.some((child) => child !== held && child.home === home && alive(child)) ||
         (await entry(home.registration)))
       throw new Error("A contender needs the home's one live, unbound and unregistered latest launch")
+    if (launch) await this.#bind(launch)
     const child = await this.#spawn(home, launch ?? this.#managedStart())
     const code = await deadline(child.process.exited, boundMs)
     const exitedAt = Date.now()
@@ -681,6 +826,7 @@ export class Homes {
 
   async helper(home: Home, launch: Launch) {
     await this.assertStopped(home)
+    await this.#bind(launch)
     const child = await this.#spawn(home, launch)
     const code = await deadline(child.process.exited, 40_000)
     if (code === undefined) throw new Error("Stopped-home helper did not exit within its bound")
@@ -702,6 +848,8 @@ export class Homes {
    */
   async helpers(home: Home, launches: readonly Launch[]) {
     await this.assertStopped(home)
+    // Every launch is bound while the target is still stopped, before the first sibling exists.
+    for (const launch of launches) await this.#bind(launch)
     const created: Owned[] = []
     const admitted = await Promise.allSettled(launches.map((launch) => this.#spawn(home, launch, (child) => created.push(child))))
     const exits = new Map(await Promise.all(created.map(async (child) => [child, await deadline(child.process.exited, 40_000)] as const)))
@@ -869,6 +1017,12 @@ export class Homes {
     this.#homes.delete(home)
     this.#homes.add(renamed)
     await verifyHome(this.run, renamed)
+    // The same folder object under its new name: what binds the home's helpers from here on.
+    const known = this.#identities.get(home)
+    const { dev, ino } = await lstat(roots.home, { bigint: true })
+    if (!known || known.dev !== dev || known.ino !== ino) throw new Error("The renamed folder is not the home's own object")
+    this.#identities.set(renamed, known)
+    this.#identities.delete(home)
     await writeNew(path.join(this.run.privateDir, `rename-${home.name}-${name}-${randomUUID()}.json`), {
       from: home.roots.home, to: roots.home, through: step ?? null, serviceConfig: { path: serviceConfig, rewritten: ["env.OPENCODE_DB"] },
     })

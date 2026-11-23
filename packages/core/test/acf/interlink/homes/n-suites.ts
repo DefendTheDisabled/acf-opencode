@@ -10,7 +10,7 @@ import { links } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
 import type { Attempt, Pass } from "./cases"
 import { controlled, enrolledReference, escapeHelper, helperLaunch, liveIncarnation, peerHelper } from "./control"
-import { escapeArgs, type Home, type Homes, type Owned, until } from "./home"
+import { type Home, type Homes, type Owned, until } from "./home"
 import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel } from "./model"
 import {
@@ -280,7 +280,7 @@ async function helperTarget(kit: NKit) {
   })
   await attempt(rows.outside, async () => {
     const before = await authority(homes, [a, b])
-    const refused = await peerHelper(homes, a, "renew", { target: b, replace: { "--data-root": a.roots.data } })
+    const refused = await peerHelper(homes, a, "renew", { target: b, foreign: { flag: "--data-root", from: a } })
     const after = await authority(homes, [a, b])
     await record(homes, "n-h-helper-target-outside", { refused, before, after })
     requireFact(refusedWith(refused, outsideRoot), "A data root outside B was not refused with N's containment text")
@@ -318,8 +318,8 @@ async function helperTarget(kit: NKit) {
     await kit.linked(b, "b", "FixtureTargetLinked")
     const live = path.join(b.roots.state, await registrationName(homes.run.channel))
     const before = await authority(homes, [a, b])
-    const refused = await peerHelper(homes, a, "renew", { target: b })
-    const anyChannel = await peerHelper(homes, a, "renew", { target: b, channel: "FixtureOther" })
+    const refused = await peerHelper(homes, a, "renew", { target: b, live: true })
+    const anyChannel = await peerHelper(homes, a, "renew", { target: b, channel: "FixtureOther", live: true })
     const after = await authority(homes, [a, b])
     await liveIncarnation(homes, child)
     await record(homes, "n-h-helper-target-live", { live, refused, anyChannel, before, after })
@@ -444,11 +444,11 @@ async function offlineActs(kit: NKit) {
     const before = await authority(homes, [a, b])
     // B, stopped, is the caller: the harness runs no helper in the environment of a running home.
     const acts = {
-      enroll: await peerHelper(homes, b, "enroll", { target: a }),
-      renew: await peerHelper(homes, b, "renew", { target: a }),
-      "repair-permissions": await peerHelper(homes, b, "repair-permissions", { target: a }),
-      retire: await peerHelper(homes, b, "retire", { target: a, grant: first.grant }),
-      "renew, another channel": await peerHelper(homes, b, "renew", { target: a, channel: "FixtureOther" }),
+      enroll: await peerHelper(homes, b, "enroll", { target: a, live: true }),
+      renew: await peerHelper(homes, b, "renew", { target: a, live: true }),
+      "repair-permissions": await peerHelper(homes, b, "repair-permissions", { target: a, live: true }),
+      retire: await peerHelper(homes, b, "retire", { target: a, grant: first.grant, live: true }),
+      "renew, another channel": await peerHelper(homes, b, "renew", { target: a, channel: "FixtureOther", live: true }),
     }
     const after = await authority(homes, [a, b])
     await liveIncarnation(homes, child)
@@ -470,7 +470,7 @@ async function offlineActs(kit: NKit) {
     try {
       requireFact(!(await entry(a.registration)), "The held start registered before its lease cut")
       const before = await authority(homes, [a, b])
-      const busy = await homes.contend(holder, helperLaunch(homes, a, "retire", { grant: first.grant }).launch, 60_000)
+      const busy = await homes.contend(holder, helperLaunch(homes, a, "retire", { grant: first.grant, live: true }).launch, 60_000)
       const after = await authority(homes, [a, b])
       carrier.resume(cut)
       released = true
@@ -580,14 +580,10 @@ async function crashRecovery(kit: NKit) {
   }
   await attempt(rows.escapeStopped, async () => {
     const refusals: Refusals = {}
-    const refuse = async (name: string, args: string[], expected: string) => {
-      refusals[name] = { result: await escapeHelper(homes, b, args), expected }
-    }
-    await refuse("foreign state", escapeArgs(run, a, "disable-startup").map((item) => (item === a.roots.state ? b.roots.state : item)),
-      foreignState)
-    await refuse("other vault", escapeArgs(run, a, "disable-startup").map((item) => (item === run.vault ? `${run.vault}Other` : item)),
-      noMatch)
-    await refuse("enable without marker", escapeArgs(run, a, "enable-startup"), noMatch)
+    // B, stopped, is the caller; A is the target, with each refusal's one departure named as its allowance.
+    refusals["foreign state"] = { result: await escapeHelper(homes, b, a, "disable-startup", { foreignState: b }), expected: foreignState }
+    refusals["other vault"] = { result: await escapeHelper(homes, b, a, "disable-startup", { absentVault: true }), expected: noMatch }
+    refusals["enable without marker"] = { result: await escapeHelper(homes, b, a, "enable-startup"), expected: noMatch }
     await refusalRow("n-h-crash-recovery-refusals-stopped", refusals)
     return proved(undefined, "With A stopped, the startup escape refused another home's state, another vault and an enable " +
         "with no marker", "A's reference bytes were unchanged and nothing was captured")
@@ -597,8 +593,9 @@ async function crashRecovery(kit: NKit) {
     const child = await kit.plan.boot(a)
     await whileRunning(homes, child, async () => {
       const live = path.join(a.roots.state, await registrationName(run.channel))
-      for (const [name, channel] of [["running", run.channel], ["running, another channel", "FixtureOther"]] as const)
-        refusals[name] = { result: await escapeHelper(homes, b, escapeArgs(run, a, "disable-startup", channel)),
+      // The deliberate false attestation on this controller's own running A, allowed for these two refusals only.
+      for (const [name, channel] of [["running", undefined], ["running, another channel", "FixtureOther"]] as const)
+        refusals[name] = { result: await escapeHelper(homes, b, a, "disable-startup", { channel, falseAttestation: true }),
           expected: registrationRefusal(live) }
       await liveIncarnation(homes, child)
     })
@@ -616,14 +613,14 @@ async function crashRecovery(kit: NKit) {
       crashes.push({ pid: killed.child.process.pid, exit: killed.exit, signal: killed.signal })
     }
     const from = Date.now()
-    const disabled = await escapeHelper(homes, a, escapeArgs(run, a, "disable-startup"))
+    const disabled = await escapeHelper(homes, a, a, "disable-startup")
     const to = Date.now()
     const placed = await startupFiles(a)
     const value = disabled.result
     const basename = String(object(object(value ?? {}).reference ?? {}).basename)
     const captured = placed.names.includes(basename) ? await placed.bytes(basename) : undefined
-    const again = await escapeHelper(homes, a, escapeArgs(run, a, "disable-startup"))
-    const wrong = await escapeHelper(homes, a, escapeArgs(run, a, "enable-startup", "FixtureOther"))
+    const again = await escapeHelper(homes, a, a, "disable-startup")
+    const wrong = await escapeHelper(homes, a, a, "enable-startup", { channel: "FixtureOther" })
     const held = await startupFiles(a)
     // The marker and its placement are recorded and scored before any later, fallible boot or model turn.
     await record(homes, "n-h-crash-recovery-marker", {
@@ -663,7 +660,7 @@ async function crashRecovery(kit: NKit) {
   })
   await attempt(rows.enabled, async () => {
     const before = await startupFiles(a)
-    const enabled = await escapeHelper(homes, a, escapeArgs(run, a, "enable-startup"))
+    const enabled = await escapeHelper(homes, a, a, "enable-startup")
     const after = await startupFiles(a)
     const out = enabled.result && object(enabled.result)
     const markerName = String(object(marker.reference).basename)
