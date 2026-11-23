@@ -26,7 +26,7 @@ import { CaseInconclusive, digest } from "./report"
 import { s74Timing } from "./s74-timing"
 import {
   ClockWatch, type Clocks, type derivedFact, judgeOrder, pairGuard, STOPPED_TIME_TOLERANCE_MS, storedIDs, type StoredIDs, storedTimes,
-  timedOutcome, type TimedFact, watchSummary,
+  timedOutcome, type TimedFact, watchOver, watchSummary,
 } from "./stopped-times"
 import { copyCase, downgradeFamily, failureFact, foundSession, stepBudget, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
   preKPermit, receiverCrashCut, resolvePlanArgs,
@@ -236,6 +236,8 @@ export class TrancheDriver {
   /** NH10 exposed: the killed task u's own stored in-flight claim and the reserved start r, from A's stopped file. */
   #nh10?: { readonly u: string; readonly r: string }
   #exposedRestart?: { readonly unserved: Response; readonly call: string }
+  /** NH10's boots that must precede a stored period end: controller and child clock readings around authenticated ready. */
+  readonly #expiryBoots: { side: Side; launched: ClockStamp; early: ClockBeacon; ready: ClockStamp; late: ClockBeacon; ends: number[] }[] = []
   /** Each copy-plan `until`: K's budget and the whole measured span, settlement included. */
   readonly #untilSpans: { as: string | null; session: string; budget: number; spent: number }[] = []
   #copyRestarted = false
@@ -246,7 +248,7 @@ export class TrancheDriver {
     this.model = model
     this.installed = installed
     this.caseID = caseID
-    if (caseID === s74 || caseID === s75) this.#watch = new ClockWatch().start()
+    if (caseID === s74 || caseID === s75 || caseID === nh10 || caseID === nh10Exposed) this.#watch = new ClockWatch().start()
     const { a, b } = installed
     requireFact(a.service !== b.service && a.grant !== b.grant, "K plan requires distinct fresh enrollments")
     for (const side of ["a", "b"] as const) {
@@ -320,10 +322,20 @@ export class TrancheDriver {
       this.#crashDatabase.delete(side)
       return
     }
+    // NH10's boots that must start before a stored item period ends carry their own clock record: the child's beacons
+    // either side of its authenticated ready, around native's own start time (`peer/scope.ts:190`, before ready).
+    const ends = copyCase(this.caseID) ? this.expiryEnds(side) : []
     const launched = fixtureClock()
-    const child = await this.homes.start(this.home(side), carrier)
+    let early: ClockBeacon | undefined
+    let child: Owned
+    if (ends.length) {
+      const created = await this.homes.launch(this.home(side), carrier)
+      early = await carrier.clockBeacon()
+      child = await this.homes.ready(this.home(side), created)
+    } else child = await this.homes.start(this.home(side), carrier)
     // `homes.start` returns at the authenticated `/api/info` check of the exact created child (`home.ts` start).
     const ready = fixtureClock()
+    if (early) this.#expiryBoots.push({ side, launched, early, ready, late: await carrier.clockBeacon(), ends })
     if (timed) {
       const window = await carrier.lagWindow()
       this.facts[`${as}.ready.ms`] = ready.mono - launched.mono
@@ -350,18 +362,24 @@ export class TrancheDriver {
    * widened cue: the controller's ready time, a bound on the service's own start, must precede the stored end.
    */
   private beforeExpiry(side: Side, readyAt: number) {
-    // K-FI-NH10: A's restart and the copy's first boot, both after A's stopped `a.copied` reading.
+    // An early screen only: the timed claim itself is judged stopped, from the boot's clock record (`proveCopy`).
+    for (const end of this.expiryEnds(side))
+      if (readyAt + STOPPED_TIME_TOLERANCE_MS >= end)
+        throw new CaseInconclusive(`The ${side} home started after (or within ${STOPPED_TIME_TOLERANCE_MS} ms of) the item's stored period end; rerun`)
+  }
+
+  /** The stored period ends a boot must precede: K-FI-NH10's A restart and unenrolled copy, NH10 exposed's unenrolled copy. */
+  private expiryEnds(side: Side): number[] {
     const copied = this.snapshots["a.copied"]
     const ends = this.caseID === nh10 && side !== "b" && copied && !this.#copy?.enrolled
       ? [copied.outbox.find((row) => row.id === outcomeItem(this.metadata, "owed"))?.expires_at]
       : this.caseID === nh10Exposed && side === "copy" && !this.#copy?.enrolled && this.#nh10
         ? this.#copy!.rows.outbox.filter((row) => row.id === this.#nh10!.u || row.id === this.#nh10!.r).map((row) => row.expires_at)
         : []
-    for (const end of ends) {
-      requireFact(typeof end === "number", "NH10's stored item period is missing")
-      if (readyAt + STOPPED_TIME_TOLERANCE_MS >= end)
-        throw new CaseInconclusive(`The ${side} home started after (or within ${STOPPED_TIME_TOLERANCE_MS} ms of) the item's stored period end; rerun`)
-    }
+    requireFact(ends.every((end) => typeof end === "number"), "NH10's stored item period is missing")
+    requireFact(this.caseID !== nh10Exposed || side !== "copy" || this.#copy?.enrolled || ends.length === 2,
+      "NH10 exposed's copy needs both stored periods, u's and r's")
+    return ends as number[]
   }
 
   /**
@@ -1039,10 +1057,59 @@ export class TrancheDriver {
         "The copy's stored changed-environment update is not the one exact rendering after the restart marker")
       restart = { ...receipt, environment: { seq: updates[0]!.seq, digest: digest(expected) } }
     }
+    if (this.caseID === nh10 || this.caseID === nh10Exposed) await this.proveExpiryBoots()
     await writeNew(path.join(this.homes.run.privateDir, "copy-proof.json"), {
       boots: copy.boots.map(({ enrolled, leased, child }) => ({ enrolled, leased, pid: child.process.pid, birth: child.birth })),
       off: off ?? null, restart: restart ?? null, ownerReturn: ownerReturn ?? null, untils: this.#untilSpans,
     })
+  }
+
+  /**
+   * NH10's boot-before-expiry claim, on the host clock. Native picks its ordinary expiry wording only when the stored
+   * period end is not before its own start time, read at construction before ready (`peer/scope.ts:190`,
+   * `peer/dispatch.ts:771-779`); the exact armed wording shows which branch native took, not that the clock was sound.
+   * Here: the stored end must follow the child's own beacon after ready (a later reading than native's start), outside
+   * a band of both processes' offset ranges and the controller's watch over the whole boot and the wait to the end. A
+   * blind or uncovered watch, or a margin inside the band, is unsettled: the case is inconclusive, never widened.
+   */
+  private async proveExpiryBoots() {
+    requireFact(this.#watch, "NH10's boot timing needs the controller's clock watch")
+    const watch = this.#watch.stop()
+    const planned = this.caseID === nh10 ? ["a", "copy"] : ["copy"]
+    requireFact(this.#expiryBoots.map((boot) => boot.side).join() === planned.join(),
+      "NH10's timed boots differ from the plan's: each boot before the stored period end, once")
+    const facts: TimedFact[] = []
+    const boots = this.#expiryBoots.map((boot) => {
+      const span = watchOver(watch, boot.launched.at, boot.late.at)
+      const clocks: Clocks = {
+        guards: [
+          pairGuard(`${boot.side} child's beacons around ready`, [boot.early, boot.late]),
+          pairGuard("controller launch and ready", [boot.launched, boot.ready]),
+          // The boot itself, where native read its start time: the watch's offset range over it widens every band.
+          { kind: `controller watch over the ${boot.side} boot`, drift: span.range, low: boot.launched.at, high: boot.late.at, pairs: span.samples },
+        ],
+        watch,
+      }
+      const own: TimedFact[] = [
+        span.covered && !span.blind.length
+          ? judgeOrder(`${boot.side}'s boot ran forward on the host clock`, boot.late.at, boot.launched.at, "controller launch", clocks)
+          : { fact: `${boot.side}'s boot ran forward on the host clock`, stored: boot.late.at, cut: boot.launched.at, cutLabel: "controller launch",
+            margin: boot.late.at - boot.launched.at, band: null, label: "inconclusive", basis: "wall",
+            why: span.covered ? `the clock watch sampled no tick for ${span.blind[0]!.gap} ms during the boot` : "the clock watch did not cover the boot" },
+        ...boot.ends.map((end) =>
+          judgeOrder(`${boot.side}'s native start before the stored period end`, end, boot.late.at, `${boot.side} child's ready beacon`, clocks)),
+      ]
+      facts.push(...own)
+      return { side: boot.side, launched: boot.launched, early: boot.early, ready: boot.ready, late: boot.late, ends: boot.ends, facts: own }
+    })
+    const { failed, unsettled } = timedOutcome(facts)
+    await writeNew(path.join(this.homes.run.privateDir, "stopped-times.json"), {
+      scope: "NH10's boots before each stored period end, from the child's ready beacon, under both processes' offset ranges and the controller's clock watch",
+      tolerance: STOPPED_TIME_TOLERANCE_MS, watch: watchSummary(watch), boots, facts,
+    })
+    requireFact(!failed.length, `FINDING: ${failed.map((fact) => `${fact.fact} (${fact.label})`).join("; ")}`)
+    if (unsettled.length)
+      throw new CaseInconclusive(`NH10's boot timing cannot settle: ${unsettled.map((fact) => `${fact.fact} (${fact.why})`).join("; ")}`)
   }
 
   /** A copy plan's stopped or killed home: its exact database file, by native identity, for a later copy. */
