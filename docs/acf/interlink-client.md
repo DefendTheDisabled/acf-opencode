@@ -7,76 +7,105 @@ Interlink's permission rules: the skill tells agents not to use it to get around
 and tasks to a session by its ID and collect a task's reply, on their own OpenCode service or another one running on the
 same computer, and set up test homes: separate OpenCode folders, a new database and a service, which the client starts
 for testing ([registering the skill](configuration.md#skills-bundled-with-the-fork)). Test homes the client starts have
-no model-provider credentials. For tests with a real provider, set up a separate home with the [first-run
-guide](first-run.md), but instead of `acf auth login`, the user signs in with `/connect` only inside that home's own
-OpenCode window, titled `ACF TEST HOME | <home name>`; the client then reaches that home's service through the
-registration file the running service writes in the home's state folder. The skill's [lifecycle
-reference](../../acf/skills/sub-instance-interlink/references/instance-lifecycle-v2.md) describes this route.
+no model-provider credentials. For tests with a real provider account, install a second, separate launcher home (with
+`--home` and `--fresh`, see [Installing](launcher.md#installing)); only the user signs in, with `/connect`, and only in
+that home's own OpenCode window, titled `ACF TEST HOME | <home name>`. The client then reaches that home's service
+through the registration file the running service writes in the home's state folder. The skill's lifecycle reference
+gives the steps and the checks to make first:
+[Separate signed-in first-run home](../../acf/skills/sub-instance-interlink/references/instance-lifecycle-v2.md#separate-signed-in-first-run-home).
 
 ## What it needs
 
-<!-- TODO(release): Interlink client fixes F2/F3/F5 (and F1/F7) change some of these requirements and messages. -->
-
 Only if you use the client:
 
-- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`), and on Linux `ss` (from `iproute2`), on the `PATH` the client
-  runs with, for the test homes it starts itself; on Windows, starting a tracked viewer also needs `rg`, even for a home
-  that is already running. Without one of them it refuses to start the test home, with
-  `required local rg executable not found on the installed toolchain PATH` (or `ss` in place of `rg`); install it and
-  run the command again.
+- On Linux, `ss` (in the `iproute2` package). Starting a managed test home needs it on the client's `PATH`; without it,
+  launch refuses with `required local ss executable not found on the installed toolchain PATH`. A managed test home that
+  is already running uses the `ss` it recorded when it started. After Linux itself reboots, recovery looks `ss` up
+  again. Restarting OpenCode is not a reboot, and restarting just one WSL distribution does not necessarily reboot
+  Linux.
+- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`), recommended. Launch does not need it: if `rg` is not on the
+  client's `PATH`, the client starts the test home anyway and prints
+  `Interlink: ripgrep (rg) was not found on PATH. Launch continues; grep and glob will fail in a fresh scratch home.`
+  If the test home cannot find `rg`, OpenCode's grep and glob tools cannot run there; putting `rg` on the client's
+  `PATH` supplies it.
 - On Windows, [Windows Terminal](https://github.com/microsoft/terminal) for tracked viewers. A tracked viewer is a
-  Windows Terminal tab in which the client opens OpenCode's terminal interface on a session; the client waits for the
-  tab to report that OpenCode has started there, and keeps a record of the tab until it closes. Tracked viewers are
-  Windows-only. On Windows, a `task` that waits for its result opens a viewer unless you pass `--headless` or `--async`
-  (or set `OPENCODE_INTERLINK_HEADLESS=1`, which `--watch` overrides). Without Windows Terminal, the client refuses such
-  a `task` before it sends anything, with
-  `declared Windows Terminal unavailable; continue headless; no listener or alternate terminal started`. Run it again
-  with `--headless`, which still waits for the reply, or with `--async`, which returns once the session has accepted the
-  task and leaves the reply for the client's `collect` command.
-- On Windows, permission to run the client's bundled PowerShell scripts. The commands that start or retire (stop) test
-  homes, such as `serve`, `retire-instance` and a `task` that starts its own test home, and the viewer commands,
-  `watch`, `focus`, `repair-dependency` and a `task` that opens a viewer, run them to identify processes, the ports they
-  listen on and folder permissions. If the client detects that a Group Policy setting stops those scripts from running,
-  these commands refuse with `PowerShell script execution blocked by Group Policy`; when it detects this before
-  starting, `watch` and a `task` that opens a viewer refuse before they start or send anything. The client does not
-  change machine or user policy, so these commands stay unavailable until the policy allows the scripts. The skill's
-  lifecycle reference covers retiring a test home, the records the client keeps, and a test home or viewer left in an
-  uncertain state.
+  Windows Terminal tab in which the client opens OpenCode's terminal interface on a session; the client keeps a record
+  of the tab until it closes. Tracked viewers are Windows-only.
+  - **When a viewer opens.** A synchronous `task` (one that waits for its reply) tries a viewer by default. `--headless`
+    turns the viewer off; `--async` and `OPENCODE_INTERLINK_HEADLESS=1` turn it off by default. `--watch` asks for a
+    viewer explicitly, even with `--async` or that setting; it cannot be combined with `--headless`.
+  - **Without Windows Terminal, or on Linux.** A task's default viewer is skipped: the client prints
+    `Interlink: no managed viewer is available; this task will continue headless.` and sends the task as usual, waiting
+    for the reply once the session has accepted it. A viewer you ask for explicitly is refused before anything starts or
+    is sent: one from the `watch` command or `--watch`, or a task's viewer when you also name a terminal with
+    `--terminal`. On Windows the refusal is
+    `Windows Terminal is unavailable for the requested viewer; run headless or install Windows Terminal. Nothing was started.`,
+    and on Linux
+    `Tracked viewers require Windows. Run without a requested viewer, or use status --session for a native Linux attach recipe.`
+  - **Waiting for the tab.** The client records the viewer before it asks Windows Terminal for the tab. It waits up to
+    15 seconds for Windows Terminal to return, then up to 60 seconds for confirmation that the viewer's processes
+    started; that confirmation does not prove the interface finished drawing or attached. A slow Windows Terminal alone
+    does not mean the viewer failed. If no confirmation arrives and the viewer's processes are unresolved, the client
+    keeps its record and says
+    `No viewer acknowledgment was observed. This exact window may still attach; check it before taking any action. The
+    mark stays held while its processes are unresolved. Do not close a working window or start another watch as a retry;
+    use repair-dependency only after both processes are gone.` If the record shows that the viewer exited before
+    confirming, the client reports that separately. Either way, a `task` still tries to send its task, and a
+    synchronous one waits for the reply only if the session accepted it. Check the task's receipt before trying again,
+    and don't send it again as a new task (under a new message ID).
+- On Windows, permission to run the client's bundled PowerShell scripts, which it uses to verify processes, ports and
+  private folders. It can need them for any command on a test home it manages, even a status read or a headless task; a
+  plain call to a separate launcher home does not use them. A command that detects a Group Policy block in its initial
+  checks refuses with `PowerShell script execution blocked by Group Policy`. A Group Policy block found in the initial
+  viewer checks stops the command before it opens a tab or sends a task; it does not continue headless. A failure later
+  in viewer startup can leave the outcome uncertain, as above: check what the client printed about the viewer and the
+  task (its receipts) before trying again. The client does not change machine or user policy, so these commands stay
+  unavailable until the policy allows the scripts. The skill's lifecycle reference covers retiring a test home, the
+  records the client keeps, and a test home or viewer left in an uncertain state.
+- For a test home the client manages, a scratch parent (the folder that holds its test homes) and a project that load
+  no outside configuration. The client checks both, and every folder above them, as given and with links resolved. It
+  refuses `.opencode`, `opencode.json` and `opencode.jsonc` entries, and a `skills` folder or link inside a `.claude` or
+  `.agents` folder, except a real, non-redirected folder at `<home>/.claude/skills` or `<home>/.agents/skills`, where
+  `<home>` is the test home. A `.claude` or `.agents` folder that holds only settings or notes passes. The first check
+  refuses before it creates a launch record or starts the test service, with
+  `Cannot isolate project configuration at <path>.` followed by
+  `Choose a project whose parent path does not load that outside configuration or skills.` or, for the scratch parent,
+  `Choose a scratch parent whose parent path does not load that outside configuration or skills.` and a hint for your
+  system; a later check during startup can refuse after a launch record exists.
+  [Owned scratch homes](../../acf/skills/sub-instance-interlink/references/instance-lifecycle-v2.md#owned-scratch-homes)
+  in the skill's lifecycle reference covers setting up a private scratch parent and what a new test home may contain.
 
-For the Bun version the client needs, see the README's [Requirements](../../README.md#requirements).
+The client can start a test home from installed source with local changes, or without Git. It records the source as
+`dirty` or `no-git`, not as a verified clean commit; when it can, it adds a fingerprint of the files or changes it
+checked. For the Bun version the client needs, see the README's [Requirements](../../README.md#requirements).
 
 ## How it was tested
 
-<!-- TODO(release): Interlink client fixes F2 (viewer limit) and the final-tag rerun change this section. -->
-
 Its tests and test home runs are separate from the counts in the README's Platform status. The full runs used Bun 1.4.4
-on an earlier private copy of the client code this release ships, not on this release's tag; the Linux run was on a
-later revision of that copy than the Windows run, with more tests. Later changes, to how the client collects replies and
-to a test that its database readers close, were checked only with the tests they affect: on Windows, 250 pass, 2 skipped
-as Linux-only, 0 fail; on Linux, 57 pass and 0 fail in each of five runs. The live runs below were not repeated after
-those changes; one new run, the launcher install at the end of the Windows bullet, came after them.
+on the client code as it was just before one later two-line fix, before it was merged with the release's other changes,
+and not on this release's tag:
 
-- Windows 10: 429 tests pass, 13 are skipped as tests for other platforms, 0 fail. A real test home was started with no
-  viewer (headless); the client gave it a task for a credential-free local test model that returns a fixed reply,
-  collected the reply and retired the test home. With a `.claude` or `.opencode` folder planted in a parent folder of
-  the test home or its project, where OpenCode could read it as configuration, the client refused before creating
-  anything; the fix is a location with no such folder above it. A later run, after those changes, used this repository's
-  code, installed through the launcher on a Windows user profile whose folders were redirected and whose path contains
-  spaces, starting with an empty Bun cache: the skill appeared in the list of available skills, its instructions loaded
-  only when an agent activated it, and the client stopped the test home it had started, after checking that its process
-  still matched the recorded process ID, start time, executable and arguments.
-- Ubuntu 24.04 under WSL 2 (ext4, an ordinary user, Linux Bun): 344 pass, 104 are skipped as Windows-only tests, 0 fail.
-  The same headless run passed, and so did an interrupt of a busy session and OpenCode's terminal interface attached by
-  hand to the test service with `--server`, which showed the reply; that is not a tracked viewer. On Linux the client
-  stops a test home's service only gracefully: if it cannot prove the process has exited, it does not kill it, and keeps
-  the test home recorded as held for the session that started it; the skill's lifecycle reference covers what that
-  session does next. Tests cover that case.
-- Tracked viewers (Windows only) have not passed their check. In the one real run, the Windows Terminal tab opened but
-  did not report within the client's 15-second limit that OpenCode had started there, so the client reported the outcome
-  as uncertain (`lifecycle-ambiguous`) and kept its record of the viewer; the skill's lifecycle reference covers
-  clearing that record. If a viewer's outcome is uncertain, the task may still have been sent; a synchronous task waits
-  for the reply only once the session has confirmed it accepted the task. Check whether it was sent before trying again,
-  and don't send it again as a new task.
+- Windows 10: 462 tests pass, 20 are skipped as tests for other platforms, 0 fail. Nine deliberately broken copies of
+  the client's safety checks each made a test fail. A separate check confirmed the parent-folder rule above: a `.claude`
+  folder holding only settings was accepted, and one holding a `skills` folder was refused. Live runs on earlier code: a
+  real test home was started with no viewer (headless); the client gave it a task for a credential-free local test model
+  that returns a fixed reply, collected the reply and retired the test home. In a separate headless install, the
+  launcher installed this repository on a simulated redirected Windows profile whose path contains spaces, starting with
+  an empty Bun cache: OpenCode listed the bundled skill and loaded its instructions only when the skill was explicitly
+  activated (the test did not run a model). The launcher then stopped its own test home, and the test confirmed that its
+  process, registration and listener were gone.
+- Ubuntu 24.04 under WSL 2 (ext4, Linux Bun): 374 pass, 108 are skipped as Windows-only tests, 0 fail, and the same
+  nine broken copies each made a test fail. With no `rg` on `PATH`, a native Linux run started a test home headless,
+  sent and collected a task, interrupted a test session and retired the home gracefully. OpenCode's terminal interface,
+  started in a private terminal and attached to the test service with `--server`, showed the reply and disconnected
+  without starting a replacement service; that is not a tracked viewer. On Linux the client stops a test home's service
+  only gracefully: if it cannot prove the process has exited, it does not kill it, and keeps the test home recorded as
+  held for the session that started it; the skill's lifecycle reference covers what that session does next. Tests
+  cover that case.
+- Tracked viewers (Windows only) have not passed their check. In the one real run, on earlier code that waited only 15
+  seconds for the tab's report, the Windows Terminal tab opened but did not report in time, so the client reported the
+  outcome as uncertain (`lifecycle-ambiguous`) and kept its record of the viewer. The longer wait described above has
+  not been tried with a real Windows Terminal yet.
 
-TODO(release): rerun the client's tests, its test home runs and the redirected-profile install on the release tag, and
-the Windows Terminal viewer check, which has not passed yet.
+TODO(release): rerun the client's tests, its test home runs and the redirected-profile install on the release tag; run
+the Windows Terminal viewer check, which has not passed yet, and a real sign-in in a separate home.
