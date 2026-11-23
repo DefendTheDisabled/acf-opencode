@@ -314,7 +314,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       )
       if (built === undefined) return { type: "refused", why: "no-port" } satisfies Enqueued as Enqueued
       if (built.type !== "frozen") return { type: "refused", why: "too-large" } satisfies Enqueued as Enqueued
-      const result = yield* InterlinkPeerScope.peerTx(
+      // ACF: CP-ocp-113 (slice 8): an agent's own send; contention for N's shared guard is waited out briefly.
+      const result = yield* InterlinkPeerScope.peerTxPatient(
         atomically,
         validity(intent.service, intent.context),
         (snapshot) =>

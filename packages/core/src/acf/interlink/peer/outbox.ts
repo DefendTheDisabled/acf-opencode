@@ -441,7 +441,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
               row.recipient_session,
               InterlinkPeerScope.remoteParty(row.peer_service, row.peer_session),
             )
-      const result = yield* InterlinkPeerScope.peerTx(
+      // ACF: CP-ocp-113 (slice 8): the holder's own return or citation; contention for N's shared guard is waited out
+      // briefly before the agent is refused.
+      const result = yield* InterlinkPeerScope.peerTxPatient(
         atomically,
         validity(row.peer_service, row.peer_context as ContextID),
         (snapshot) =>
