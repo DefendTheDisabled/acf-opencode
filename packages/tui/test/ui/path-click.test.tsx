@@ -1,7 +1,5 @@
 /** @jsxImportSource @opentui/solid */
 import { afterAll, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import os from "node:os"
 import path from "node:path"
 import { CodeRenderable, SyntaxStyle, TextRenderable } from "@opentui/core"
 import { createTestRenderer, ManualClock, MouseButtons, type MouseButton } from "@opentui/core/testing"
@@ -9,16 +7,17 @@ import { testRender, useRenderer } from "@opentui/solid"
 import { onCleanup } from "solid-js"
 import { clickedPath, revealLink, tell } from "../../src/ui/path-click"
 import { planReveal, reveal, type Reveal } from "../../src/ui/reveal"
+import { fakeFiles, fixturePath } from "../fixture/fake-files"
 
 const where = process.platform === "win32" ? "win32" : "linux"
-const root = mkdtempSync(path.join(os.tmpdir(), "click-paths-"))
-const deep = path.join(root, "click paths", "deep")
-mkdirSync(deep, { recursive: true })
+// Paths this test controls, so what is drawn does not depend on the temp folder. A folder name starts with "_" on
+// purpose: paragraphs keep the backslash before it.
+const root = fixturePath("click")
+const deep = path.join(root, "_click paths", "deep")
 const spaced = path.join(deep, "report final.md")
-writeFileSync(spaced, "x")
 const plain = path.join(root, "notes.txt")
-writeFileSync(plain, "x")
-afterAll(() => rmSync(root, { recursive: true, force: true }))
+const fake = fakeFiles({ files: [spaced, plain], folders: [deep] })
+afterAll(() => fake[Symbol.dispose]())
 
 const shown = async (candidates: string[] | undefined) => {
   if (!candidates) return
@@ -27,7 +26,7 @@ const shown = async (candidates: string[] | undefined) => {
 }
 
 // Markdown lays out its blocks asynchronously, so wait until every `ready` text is on screen.
-async function mount(content: string, width: number, height = 60, ready = ["Saved", "Linked", "after a tab"]) {
+async function mount(content: string, width: number, height = 60, ready = ["Saved", "Linked", `tab ${plain.slice(0, 3)}`]) {
   const hits: (string[] | undefined)[] = []
   let box: any
   function Transcript() {
@@ -96,15 +95,27 @@ const content = [
   "",
   "```",
   `line two ${plain}`,
-  `\tafter a tab ${plain}`,
+  `\ttab ${plain}`,
   "```",
 ].join("\n")
 
 test("clicks resolve the path the reader sees, on any wrapped row", async () => {
   using view = await mount(content, 40)
-  // The spaced path wraps; both rows resolve it, and its existence picks the right reading.
-  expect(await shown(await view.click("click paths"))).toBe(spaced)
-  expect(await shown(await view.click("report final"))).toBe(spaced)
+  // The spaced path wraps; a click on the first character of every row it is drawn on resolves it, and its existence
+  // picks the right reading. The rows are found from the frame, since where it wraps depends on the temp folder.
+  const rows = view.rows()
+  const starts: (readonly [number, number])[] = []
+  let rest = spaced
+  for (let y = rows.findIndex((row) => row.includes("Saved ")), x = rows[y]!.indexOf("Saved ") + 6; rest && y < rows.length; y++, x = 3) {
+    const piece = rows[y]!.slice(x).trimEnd()
+    if (!piece || !rest.startsWith(piece.slice(0, rest.length))) break
+    starts.push([x, y])
+    // Word wrap drops the space at a break.
+    rest = rest.slice(piece.length).replace(/^ /, "")
+  }
+  expect(rest).toBe("")
+  expect(starts.length).toBeGreaterThan(1)
+  for (const [x, y] of starts) expect(await shown(await view.clickAt(x, y))).toBe(spaced)
   expect(await shown(await view.click("notes.txt"))).toBe(plain)
   // The word before a path is prose; the path after it opens the folder.
   expect(await view.click("Folder")).toBeUndefined()
@@ -145,7 +156,9 @@ test("look-alikes, links, modified clicks and drags do nothing", async () => {
 })
 
 test("clicks map correctly after the transcript scrolls", async () => {
-  const lines = Array.from({ length: 400 }, (_, i) => `row ${i} wrote ${path.join(root, `run-${i}`, `result-${i}.json`)} ok`)
+  // Paths that need not exist, of a fixed length, so how far the transcript scrolls does not depend on the temp folder.
+  const sample = (i: number) => (where === "win32" ? `C:\\runs\\run-${i}\\result-${i}.json` : `/runs/run-${i}/result-${i}.json`)
+  const lines = Array.from({ length: 400 }, (_, i) => `row ${i} wrote ${sample(i)} ok`)
   using view = await mount("Intro.\n\n```\n" + lines.join("\n") + "\n```", 60, 20, ["row 5 "])
   view.box().scrollTo(500)
   for (let i = 0; i < 10; i++) await view.app.renderOnce()
@@ -153,7 +166,7 @@ test("clicks map correctly after the transcript scrolls", async () => {
   const y = rows.findIndex((row) => /row \d+ wrote/.test(row))
   const n = Number(rows[y]!.match(/row (\d+)/)![1])
   expect(n).toBeGreaterThan(200) // really scrolled
-  expect((await view.clickAt(rows[y]!.indexOf("wrote") + 7, y))?.at(-1)).toBe(path.join(root, `run-${n}`, `result-${n}.json`))
+  expect((await view.clickAt(rows[y]!.indexOf("wrote") + 7, y))?.at(-1)).toBe(sample(n))
 })
 
 test("outcomes the reader needs to know about show a toast", () => {
