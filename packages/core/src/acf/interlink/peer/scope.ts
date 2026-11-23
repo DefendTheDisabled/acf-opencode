@@ -370,6 +370,16 @@ export const scopeOf = (db: DB, peerService: string, context: string) =>
 
 // ---- peerTx: the one acquirer of N's guard (K 2.8.7, C20) ------------------------------------------------------
 
+/**
+ * ACF: CP-ocp-113 (slice 8): the busy reads `peerTx` itself returned, by identity, so a caller tells N's busy read
+ * from a body's result of the same shape (a body that ran and committed is never taken for one, nor tried again).
+ */
+const readsBusy = new WeakSet<object>()
+
+/** Whether a `peerTx` result is its own busy read of N's validity: nothing ran and nothing committed. */
+export const busyRead = (result: unknown): result is Busy =>
+  typeof result === "object" && result !== null && readsBusy.has(result)
+
 const InPeerTx = Context.Reference<boolean>("@opencode/AcfInterlink/PeerTx", { defaultValue: () => false })
 
 export class Nested extends Error {}
@@ -406,7 +416,10 @@ export const peerTx = <A>(
           Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
               const taken = yield* validity
-              if ("type" in taken) return taken
+              if ("type" in taken) {
+                readsBusy.add(taken)
+                return taken
+              }
               // The mask's own gap. An external interruption landing here is deferred by the mask, so any cause this
               // cut exits with is the cut's own (a failure, its own interruption, a join on an interrupted fiber);
               // each is dropped, because nothing may exit before the release is owed.
@@ -438,13 +451,8 @@ export const peerTx = <A>(
  */
 export const AGENT_GUARD_WAITS_MS: readonly number[] = [25, 50, 100, 200, 400]
 
-/** A busy read that names no failure: contention for N's guard (N's `Busy.failure` is absent for it). */
-const contended = (result: unknown) =>
-  typeof result === "object" &&
-  result !== null &&
-  "type" in result &&
-  result.type === "busy" &&
-  (!("failure" in result) || result.failure === undefined)
+/** `peerTx`'s own busy read that names no failure: contention for N's guard (N's `Busy.failure` is absent for it). */
+const contended = (result: unknown) => busyRead(result) && result.failure === undefined
 
 /**
  * `peerTx` for an agent's own call (a send, a holder's return or citation). A busy read with no failure is tried
@@ -469,10 +477,10 @@ export const peerTxPatient = <A>(
       result = yield* peerTx(atomically, validity, body, peer)
       tries++
     }
-    if (typeof result === "object" && result !== null && "type" in result && result.type === "busy")
+    if (busyRead(result))
       yield* Effect.logWarning("interlink: an agent's call refused, N's registry read busy", {
         tries,
-        failure: (result as Busy).failure?.cause ?? "none (the guard was held)",
+        failure: result.failure?.cause ?? "none (the guard was held)",
       })
     return result
   })

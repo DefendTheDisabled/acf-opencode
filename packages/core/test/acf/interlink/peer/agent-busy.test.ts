@@ -8,6 +8,7 @@ import { expect } from "bun:test"
 import { Cause, Effect, Exit, Fiber } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import type { NetworkSurface, SessionID } from "@opencode/core/acf/interlink/contract"
+import { InterlinkNetworkCodec } from "@opencode/core/acf/interlink/network/codec"
 import type { Busy } from "@opencode/core/acf/interlink/network/contract"
 import type { InterlinkPeerDispatch } from "@opencode/core/acf/interlink/peer/dispatch"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
@@ -124,6 +125,100 @@ routes.live("K-T-AGENTBUSY: a guard busy past the waits refuses as before, nothi
     expect((yield* rowOf(held.made.base, TASK))?.state).toBe("open")
     expect(yield* outbox(held.made.base)).toEqual([])
   }),
+)
+
+routes.live(
+  "K-T-AGENTBUSY: the refusal names a busy shared store, not the links; a home with no active link surface still says its links are not ready",
+  () =>
+    Effect.gen(function* () {
+      const store =
+        "cannot be recorded yet: the shared Interlink store on this computer is busy. Nothing was sent. Send it again in a moment."
+      const links =
+        "cannot be recorded yet: this service's links to other services are not ready. Nothing was sent. Send it again in a moment."
+      // The texts, each from its producer, never the other's.
+      for (const what of ["return", "message"] as const) {
+        expect(InterlinkText.refusal.remoteReturn(TASK, "busy", what)).toContain(store)
+        expect(InterlinkText.refusal.remoteReturn(TASK, "busy", what)).not.toContain("links to other services")
+        expect(InterlinkText.refusal.remoteReturn(TASK, "not-ready", what)).toContain(links)
+      }
+      expect(InterlinkText.refusal.remoteCitation(TASK, "busy")).toContain(store)
+      expect(InterlinkText.peer.reach("busy")).toBe(
+        "The shared Interlink store on this computer is busy. Nothing was sent. Send it again in a moment.",
+      )
+      // A home whose fact is not active has no N surface: K's own state refuses, "not ready", with no read of N.
+      const made = yield* parts("classified", {
+        fact: { type: "unavailable", failure: { cause: "vault", observation: "fixture", since: 0 } } as never,
+      })
+      const holder = yield* session
+      yield* scope(made.base)
+      yield* sampled(made.base)
+      yield* peerRow(made.base, { id: TASK, kind: "task", recipient: holder, admitted: "read" })
+      yield* receipt(made.base, { id: TASK, kind: "task", decision: "accepted", sessionID: holder })
+      const exit = yield* Effect.exit(
+        made.sendPart.answer({ task: id(TASK), sender: sender(holder), prompt: "the answer (fixture)" }),
+      )
+      expect(refusal(exit)).toContain(InterlinkText.refusal.remoteReturn(TASK, "not-ready"))
+      expect(yield* outbox(made.base)).toEqual([])
+    }),
+)
+
+routes.live(
+  "K-T-AGENTBUSY: a return too large for the wire is refused as too large, not busy and not links; a shortened resend is recorded",
+  () =>
+    Effect.gen(function* () {
+      const read = contended(0)
+      const made = yield* parts("linked", { validity: read.read })
+      const holder = yield* session
+      yield* scope(made.base)
+      yield* sampled(made.base)
+      yield* peerRow(made.base, { id: TASK, kind: "task", recipient: holder, admitted: "read" })
+      yield* receipt(made.base, { id: TASK, kind: "task", decision: "accepted", sessionID: holder })
+      const huge = "x".repeat(InterlinkNetworkCodec.MAX_ITEM_BYTES + 1)
+      const exit = yield* Effect.exit(made.sendPart.answer({ task: id(TASK), sender: sender(holder), prompt: huge }))
+      const text = refusal(exit)
+      expect(text).toContain(InterlinkText.refusal.remoteReturn(TASK, "too-large"))
+      expect(text).not.toContain("store on this computer is busy")
+      expect(text).not.toContain("links to other services are not ready")
+      expect((yield* rowOf(made.base, TASK))?.state).toBe("open")
+      expect(yield* outbox(made.base)).toEqual([])
+      // Shortened, the same call goes through: the refusal wrote nothing the resend could meet.
+      const again = yield* Effect.exit(
+        made.sendPart.answer({ task: id(TASK), sender: sender(holder), prompt: "the answer, shortened (fixture)" }),
+      )
+      expect(again._tag).toBe("Success")
+      expect((yield* rowOf(made.base, TASK))?.state).toBe("returned")
+      expect((yield* outbox(made.base)).map((row) => row.kind)).toEqual(["return"])
+    }),
+)
+
+routes.live(
+  "K-T-AGENTBUSY: only peerTx's own busy read is taken for one: a body that returns the same shape ran once and is not tried again",
+  () =>
+    Effect.gen(function* () {
+      const read = contended(0)
+      const made = yield* parts("linked", { validity: read.read })
+      const runs = { count: 0 }
+      const result = yield* InterlinkPeerScope.peerTxPatient(
+        made.base.atomically,
+        read.read(PEER, CONTEXT as never),
+        () =>
+          Effect.sync(() => {
+            runs.count++
+            return { type: "busy" as const, observation: "a body's own result (fixture)" }
+          }),
+      )
+      expect(runs.count).toBe(1)
+      expect(read.calls.reads).toBe(1)
+      expect(InterlinkPeerScope.busyRead(result)).toBe(false)
+      // N's busy read, by contrast, is marked as `peerTx`'s own.
+      const busy = contended(1)
+      const taken = yield* InterlinkPeerScope.peerTx(
+        made.base.atomically,
+        busy.read(PEER, CONTEXT as never),
+        () => Effect.void,
+      )
+      expect(InterlinkPeerScope.busyRead(taken)).toBe(true)
+    }),
 )
 
 routes.live("K-T-AGENTBUSY: a busy read that names a failure is no contention: refused on the first read", () =>

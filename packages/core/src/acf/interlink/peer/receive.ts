@@ -327,8 +327,7 @@ export const make = (
             }),
           peer,
         )
-        if (typeof result === "object" && result !== null && "type" in result && result.type === "busy")
-          return yield* deferred(words.busy)
+        if (InterlinkPeerScope.busyRead(result)) return yield* deferred(words.busy)
         return result as A | ReceiverObservation
       })
 

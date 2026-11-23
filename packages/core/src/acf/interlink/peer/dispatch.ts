@@ -384,7 +384,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
           }),
         peer,
       )
-      if ("type" in result && result.type === "busy") return { type: "refused", why: "busy" } satisfies Enqueued
+      if (InterlinkPeerScope.busyRead(result)) return { type: "refused", why: "busy" } satisfies Enqueued
       const enqueued = result as Enqueued
       if (enqueued.type === "written") reset?.done()
       return enqueued
@@ -941,7 +941,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
             }),
           peer,
         )
-        if (typeof done === "object" && done.type === "busy") retained = true
+        if (InterlinkPeerScope.busyRead(done)) retained = true
       }
       if (retained) {
         peer.owners.add(sessionID)
