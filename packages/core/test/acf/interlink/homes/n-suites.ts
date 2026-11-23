@@ -274,10 +274,13 @@ async function leaseHang(kit: NKit) {
       // ordinary start has no cut stream: that it took no lease is source-backed, since a leased start returns before
       // any Busy and only Busy exits 75 (`server/src/interlink-peer.ts:72,87-89`; `cli/src/server-process.ts:121-124`).
       const acknowledged = contender?.events.some((event) => event.type === "fixture-ancestry")
-      const leaseCut = contender
-        ? contender.events.some((event) => event.type === "cut" && event.name === "n.lease.acquired")
-          ? "observed" : "absent on the acknowledged carrier stream"
-        : "no cut stream (ordinary Linux start); no lease taken is source-backed ordering, not a recorded negative"
+      const leaseCut = !contender
+        ? "no cut stream (ordinary Linux start); no lease taken is source-backed ordering, not a recorded negative"
+        : contender.events.some((event) => event.type === "cut" && event.name === "n.lease.acquired")
+          ? "observed"
+          : acknowledged
+            ? "absent on the acknowledged carrier stream"
+            : "not inferable: the Windows carrier never acknowledged its plan, so its stream proves nothing"
       await record(homes, "n-h-lease-hang", {
         holder: { ...holder, cut: cut.sequence }, contender: { pid: result.child.process.pid, birth: result.child.birth,
           witness: result.witness, code: result.code, stdout: result.stdout, stderr: result.stderr, events: contender?.events },
