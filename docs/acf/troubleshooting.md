@@ -43,8 +43,9 @@ defines it.
   private. "event loop delayed" warnings are in the main log, `opencode-local.log` for a source run (`opencode.log` for
   a release build), with labels of the work that was recorded as running. The labels are not redacted, so read the log
   before sharing it.
-- **"sqlite lock wait" in the main log**: another process held the database's write lock, and Core waited for it, up to
-  30 seconds, instead of freezing; past that the write fails. A Bun script that exits with a `bun:sqlite` connection to
-  the database still open checkpoints the database on exit, holding the write lock for about a second, even with a
-  read-only connection. To read the database while ACF runs, use Python's `sqlite3` with `mode=ro`, or finalize every
-  statement and call `close(true)` before the script exits.
+- **"sqlite lock wait" in the main log**: another process held the database's write lock, and Core waited for it,
+  retrying for up to 30 seconds in total, instead of freezing; past that the statement fails. Only waits of a second or
+  more are logged. A Bun script that exits with a `bun:sqlite` connection to the database still open checkpoints the
+  database on exit, holding the write lock for about a second, even with a read-only connection. To read the database
+  while ACF runs, use Python's `sqlite3` with `mode=ro`, or finalize every statement and call `close(true)` before the
+  script exits.
