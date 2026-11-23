@@ -1,6 +1,6 @@
 // CP-ocp-115: explicit functional lanes. H failure cases belong to their owning case adapters.
 import path from "node:path"
-import { copySuites, isSuite, preKSuites, type Suite } from "../../../../../cli/script/interlink-homes-suites"
+import { copySuites, isNSuite, isSuite, preKSuites, type Suite } from "../../../../../cli/script/interlink-homes-suites"
 import { meets } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
 import { collectorCorpus, corpusRows, unrecordedLaunch, unrecordedRows } from "./collector-corpus"
@@ -9,6 +9,8 @@ import { controlled, enrolledReference, holdRegistry, liveIncarnation, loadRun, 
 import { type Home, Homes, type Owned, until } from "./home"
 import { entry, fingerprint, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
+import { nSchedule } from "./n-operands"
+import { nRun } from "./n-suites"
 import { digest, CaseInconclusive, type Case, type CaseArtifact, hasNamedFailure, type Receipt, publish, settleProvisional } from "./report"
 import {
   canonicalSmoke, listenerOffControl, projectPolicyControl, remoteStatusControl, sameServiceControl, smokeCases,
@@ -365,6 +367,8 @@ async function execute(suite: Suite, file: string) {
   // The copy home's fresh port is allocated with the run, before any home exists, and only for K's copy plans.
   if ((run.ports.copy !== undefined) !== copySuites.includes(suite)) throw new Error("The copy port belongs to K's copy suites only")
   const schedule = initialSuite(suite) ? trancheCases(suite) : corpusSuite(suite) ? corpusCases(suite)
+    : isNSuite(suite) ? [rows.provision, ...(windows ? [rows.refusal, rows.ordinaryWindows, rows.wrongOwner] : []),
+      ...nSchedule(suite, windows)]
     : suite === "pilot" ? [pilotCase] : [...pairCases(), ...(suite === "smoke" ? smokeCases(windows) :
       suite === "n-registry-control" ? [registryControlCase] : suite === "n-address-control" ? [addressControlCase] : [])]
   const homes = new Homes(run)
@@ -421,7 +425,15 @@ async function execute(suite: Suite, file: string) {
       else if (corpusSuite(suite)) artifacts = await corpusRun(homes, model, attempt, suite)
       else if (suite === "n-registry-control") await registryControl(homes, model, attempt)
       else if (suite === "n-address-control") await addressControl(homes, model, attempt)
-      else await canonicalSmoke(homes, model, attempt, (plain) => pair(homes, attempt, model, plain), smokeInputs = new StoppedInputs())
+      else if (isNSuite(suite)) {
+        const scripted = model
+        await nRun(suite, {
+          homes, model: scripted, attempt,
+          provision: () => provision(homes, attempt, scripted, async () => {}),
+          plan: bootPlan(homes),
+          linked: (home, side, prefix) => linkedStatus(home, side, scripted, prefix),
+        })
+      } else await canonicalSmoke(homes, model, attempt, (plain) => pair(homes, attempt, model, plain), smokeInputs = new StoppedInputs())
       model.assertConsumed()
     }
   } catch (error) {

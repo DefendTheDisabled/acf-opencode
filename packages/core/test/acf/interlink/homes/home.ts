@@ -553,16 +553,43 @@ export class Homes {
       throw new Error("No fresh managed launch: a child or exact registration remains")
     this.#recentBoot.delete(home)
     await available(home.port)
-    const script = "src/index.ts"
-    const child = await this.#spawn(
-      home,
-      launch ?? {
-        argv: cliArgv(this.run, script, ["serve", "--service"]),
-        entry: path.join(this.run.build, "packages", "cli", script),
-      },
-    )
+    const child = await this.#spawn(home, launch ?? this.#managedStart())
     this.#recentBoot.set(home, child)
     return child
+  }
+
+  /** The ordinary managed CLI start (`serve --service`) of the build under test. */
+  #managedStart(): Launch {
+    const script = "src/index.ts"
+    return {
+      argv: cliArgv(this.run, script, ["serve", "--service"]),
+      entry: path.join(this.run.build, "packages", "cli", script),
+    }
+  }
+
+  /**
+   * N's H-LEASE-HANG and H-OFFLINE-ACTS: a second owned process for the same home (an enrolled start by default, or a
+   * stopped-home helper) while the home's one live child is its latest launch, unbound and unregistered: a start held
+   * at its lease cut. It is spawned and witnessed like every child and awaited within `boundMs`; it never acts on,
+   * adopts or replaces the held child.
+   */
+  async contend(held: Owned, launch: Launch | undefined, boundMs: number) {
+    const home = held.home
+    if (!this.#children.includes(held) || this.#recentBoot.get(home) !== held || held.binding !== undefined ||
+        !held.birth || !alive(held) || this.#children.some((child) => child !== held && child.home === home && alive(child)) ||
+        (await entry(home.registration)))
+      throw new Error("A contender needs the home's one live, unbound and unregistered latest launch")
+    const child = await this.#spawn(home, launch ?? this.#managedStart())
+    const code = await deadline(child.process.exited, boundMs)
+    const exitedAt = Date.now()
+    if (code === undefined) throw new Error("The contender did not exit within its bound")
+    return {
+      child,
+      code,
+      exitedAt,
+      stdout: await Bun.file(child.log.stdout).text(),
+      stderr: await Bun.file(child.log.stderr).text(),
+    }
   }
 
   /**
