@@ -39,6 +39,7 @@ import {
   H2D_CLOCK_STEP_TOLERANCE_MS,
   H2D_FINAL_SCAN_MARGIN_MS,
   plans,
+  type Args,
   type Step,
 } from "./h/plans"
 import { offline, type KRows } from "./h/read"
@@ -1285,6 +1286,63 @@ routes.live(
         index((step) => step.step === "read" && step.home === "b" && step.as === "b") >
           index((step) => step.step === "read" && step.home === "copy" && step.as === "copy"),
       ).toBe(true)
+    }),
+)
+
+routes.live(
+  "every task or message a plan sends to a session on a stopped home targets one the sender has looked up since its own start",
+  () =>
+    Effect.sync(() => {
+      // A sender authorizes a send to a session on another service from its in-memory descriptor cache, filled only by
+      // its own lookup answered there (`peer/tool.ts:382-412`), an accepted answer naming the session
+      // (`peer/dispatch.ts:604-609`) or its `session_status` of that session (`peer/status.ts:155-163`); a send with
+      // neither, to a stopped home, is refused before any row (`InterlinkText.peer.lookup.unanswered`). An inbound item
+      // from that session fills nothing, and a restart empties the cache.
+      type Arg = Args[string]
+      const ref = (value: Arg | undefined) => value as { fact?: string; session?: string } | undefined
+      const homeOf = (value: Arg | undefined) => ref(value)?.fact?.replace(/\.service$/, "")
+      const unprimed: string[] = []
+      for (const [name, plan] of Object.entries(plans)) {
+        const running = new Set(Object.keys(plan.setup))
+        const known = new Map<string, Set<string>>()
+        const knows = (home: string) => known.get(home) ?? known.set(home, new Set()).get(home)!
+        const reach = (home: string, args: Args, tool: string) => {
+          const target = homeOf(args["service"])
+          if (target === undefined || target === home) return
+          if (tool === "session_status" && args["mode"] === "session") {
+            const ids = (args["sessionIDs"] ?? []) as readonly Arg[]
+            if (running.has(target)) for (const id of ids) knows(home).add(`${target}/${ref(id)?.session}`)
+            return
+          }
+          const session = ref(args["sessionID"])?.session
+          if (tool !== "interlink" || session === undefined) return
+          const key = `${target}/${session}`
+          if (running.has(target)) knows(home).add(key)
+          else if (!knows(home).has(key)) unprimed.push(`${name}: ${home} sends to ${key} while ${target} is stopped`)
+        }
+        for (const step of plan.steps) {
+          if (step.step === "start") {
+            running.add(step.home)
+            known.delete(step.home)
+          }
+          if (step.step === "stop" || step.step === "killed") {
+            running.delete(step.home)
+            known.delete(step.home)
+          }
+          if (step.step === "call") reach(step.home, step.args, step.tool)
+          if (step.step === "until") reach(step.home, step.args, "session_status")
+          if (step.step === "reply" && "tool" in step.with) reach(step.home, step.with.args, step.with.tool)
+        }
+      }
+      expect(unprimed).toEqual([])
+      // K-FI-NH10's owed task: its sender looked the session up while B was up.
+      const steps = plans["K-FI-NH10"].steps
+      const owed = steps.findIndex((step) => step.step === "call" && step.as === "owed")
+      const lookup = steps.findIndex(
+        (step) => step.step === "call" && step.tool === "session_status" && step.args["mode"] === "session",
+      )
+      const down = steps.findIndex((step) => step.step === "stop" && step.home === "b")
+      expect(lookup >= 0 && lookup < down && down < owed).toBe(true)
     }),
 )
 

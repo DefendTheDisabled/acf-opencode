@@ -674,6 +674,17 @@ const copied: Plan = {
     { step: "reply", home: "a", to: "Fixture held", with: { text: "Fixture held read" } },
     send("b", "b.caller", task("a", "a.holder", "Fixture held"), "inbound"),
     { step: "settle", home: "a", session: "a.holder" },
+    // A looks b.holder up while B is up, so its task there can be authorized while B is down. A sender's descriptor
+    // cache is filled only by its own lookup, an accepted answer, or this query (`peer/tool.ts:382-412`,
+    // `peer/status.ts:155-163`); an inbound item fills nothing. Without it the task is refused before any row.
+    {
+      step: "call",
+      home: "a",
+      session: "a.caller",
+      tool: "session_status",
+      args: { mode: "session", service: service("b"), sessionIDs: [at("b.holder")] },
+      as: "b.holder.known",
+    },
     // B down, so A's next item stays owed; its one-minute period is fixed when A writes it.
     { step: "stop", home: "b" },
     send("a", "a.caller", task("b", "b.holder", "Fixture owed"), "owed"),
