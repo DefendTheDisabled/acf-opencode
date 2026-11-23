@@ -483,15 +483,20 @@ export const nh12Kept = verdict("K-FI-NH12 (c) control", (judge) => {
 
 /**
  * K-FI-NH12 (f), with (d): while A is `links-off` on an active fact, B's new task gets no receipt at A; A's return and
- * its Stop's report are written `owed` and not claimed. At A's next linked boot each is sent once and taken.
+ * its Stop's report are written `owed` and not claimed. At A's next linked boot each is delivered and taken once: one
+ * item under one ID, one acceptance at B. Its attempts are not one by design: an attempt B answers with no decision
+ * (`deferred` because every home on this computer shares N's store guard and B's read found it held, `receive.ts:330`;
+ * or `notSent` when A's own dial read it busy) is tried again under the same ID, on the schedule or as soon as N
+ * reports B reachable (`reconcile.ts` `forward`, K 4.1), and B decides the ID once.
  */
 export const nh12Deferred = verdict("K-FI-NH12 (f)", (judge) => {
   judge.that(links(judge.status("off.own"))?.type === "links-off", "A's links line reads off")
   const [returned, stopped, late] = [judge.id("t1"), judge.id("t2"), judge.id("t3")]
-  const report = (rows: KRows, task: string, kind: "return" | "notice") =>
-    rows.outbox.find(
+  const reports = (rows: KRows, task: string, kind: "return" | "notice") =>
+    rows.outbox.filter(
       (row) => row.task === task && row.kind === kind && (kind === "return" || row.notice_key === "close"),
     )
+  const report = (rows: KRows, task: string, kind: "return" | "notice") => reports(rows, task, kind)[0]
   const off = judge.rows("a.off")
   judge.that(judge.receipt(off, late) === undefined, "while off: no receipt at A for B's new task")
   for (const [task, kind] of [
@@ -502,14 +507,24 @@ export const nh12Deferred = verdict("K-FI-NH12 (f)", (judge) => {
     judge.that(row?.delivery === "owed" && row.attempts === 0, `while off: A's ${kind} for ${task} owed, not claimed`)
   }
   const after = judge.rows("a")
+  const atB = judge.rows("b")
   for (const [task, kind] of [
     [returned, "return"],
     [stopped, "notice"],
   ] as const) {
-    const row = report(after, task, kind)
-    judge.that(row?.delivery === "accepted" && row.attempts === 1, `after relinking: A's ${kind} for ${task} sent once`)
+    const items = reports(after, task, kind)
+    const row = items[0]
+    judge.that(
+      items.length === 1 &&
+        row!.delivery === "accepted" &&
+        row!.attempts >= 1 &&
+        row!.in_flight === null &&
+        row!.decided_at !== null &&
+        row!.last_attempt_at !== null &&
+        row!.decided_at >= row!.last_attempt_at,
+      `after relinking: A's ${kind} for ${task} one item, accepted by its last attempt (${row?.attempts ?? 0} attempts; any before it answered with no decision)`,
+    )
   }
-  const atB = judge.rows("b")
   judge.that(judge.out(atB, returned)?.task_state === "returned", "B: the first task reads returned")
   judge.that(judge.out(atB, stopped)?.task_state === "stopped", "B: the second task reads stopped")
   judge.that(judge.out(atB, late)?.delivery === "accepted", "B: its task sent while A was off was then taken")
@@ -545,6 +560,25 @@ export const nh12Deferred = verdict("K-FI-NH12 (f)", (judge) => {
         says(atB, received!.id, CTL6.earlier),
       "B, reconcile first: one round on A's new contact closed t2's view and woke the caller; A's report then arrived passive, about an earlier state",
     )
+  // Taken once, whatever A's attempts: B decides an item's ID once (one receipt, accepted) and holds one row for it, and
+  // no second item about the same close reached B (a duplicate notice would be a second ID).
+  for (const [task, kind] of [
+    [returned, "return"],
+    [stopped, "notice"],
+  ] as const) {
+    const row = report(after, task, kind)!
+    judge.that(
+      judge.receipt(atB, row.id)?.decision === "accepted" &&
+        atB.peerRows.filter(
+          (input) =>
+            input.task === task &&
+            input.kind === kind &&
+            input.sender_session === null &&
+            (kind === "return" || input.notice === "stopped"),
+        ).length === 1,
+      `B: A's ${kind} for ${task} taken once: one acceptance and one row`,
+    )
+  }
 })
 
 /**

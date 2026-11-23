@@ -484,7 +484,7 @@ const kept: Plan = {
   ],
 }
 
-/** NH12 (f) with (d): work done at A while its links are off, sent once at its next linked boot. */
+/** NH12 (f) with (d): work done at A while its links are off, taken once at its next linked boot (one item each). */
 const deferred: Plan = {
   case: "K-FI-NH12 (f)",
   setup: { a: linked, b: { state: "linked", boot: { settings: { peer: { retryEveryMs: 2_000 } } } } },
