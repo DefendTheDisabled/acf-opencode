@@ -198,7 +198,7 @@ describe("install", () => {
       expect(h.state().pending.operation).toBe("install")
       expect((await h.run(["run", "--help"])).out).toContain("interrupted")
       // The resume hint names the command that works: install, from the clone, with the release and this home.
-      const hint = "run install again from your clone: bun --no-env-file --no-install acf/launcher/launcher.ts install v1.0.0-acf.1 --home "
+      const hint = "run install again from your clone:\n  bun --no-env-file --no-install acf/launcher/launcher.ts install v1.0.0-acf.1 --home "
       const told = await h.run(["status"])
       expect(told.out).toContain(`To resume it, ${hint}`)
       expect(told.out).not.toContain("acf-update install")
@@ -206,10 +206,14 @@ describe("install", () => {
       expect(recovering.code, recovering.out).toBe(1)
       expect(recovering.out).toContain("a first install of v1.0.0-acf.1")
       expect(recovering.out).toContain(`to resume it, ${hint}`)
-      // Control: the home's own copy, the one acf-update runs, cannot run install.
+      // Control: the home's own copy, the one acf-update runs, cannot run install, even where the folder above the home is
+      // a Git repository's root (the copy's grandparent then passes a clone-root check).
+      const parent = path.dirname(h.home)
+      Bun.spawnSync({ cmd: ["git", "init", "--quiet", parent], stdout: "ignore", stderr: "ignore" })
       const homeCopy = await h.run(["install", "v1.0.0-acf.1"])
       expect(homeCopy.code, homeCopy.out).toBe(1)
       expect(homeCopy.out).toContain("run install from your clone")
+      fs.rmSync(path.join(parent, ".git"), { recursive: true, force: true })
       expect(h.state().pending.operation).toBe("install")
       ok(await h.install(c, "v1.0.0-acf.1"))
       expect(h.state().current.commit).toBe(commits.A)
@@ -224,6 +228,56 @@ describe("install", () => {
       ok(again)
       expect(again.out).toContain("Resuming")
       expect(h2.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-13 a folder of the user's where slot a goes refuses install before anything is written; an empty one is used",
+    async () => {
+      const h = track(home("install-slot-taken"))
+      const slot = path.join(h.home, "slots", "a")
+      fs.mkdirSync(slot, { recursive: true })
+      fs.writeFileSync(path.join(slot, "notes.txt"), "the user's notes\n")
+      const before = fs.readdirSync(h.home).sort()
+      const refused = await h.install(c, "v1.0.0-acf.1")
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain(`${slot} is in the way`)
+      expect(refused.out).toContain("Nothing was written")
+      expect(fs.readdirSync(h.home).sort()).toEqual(before)
+      expect(fs.readdirSync(path.join(h.home, "slots"))).toEqual(["a"])
+      expect(fs.readFileSync(path.join(slot, "notes.txt"), "utf8")).toBe("the user's notes\n")
+      // An empty folder there is not the user's work: install uses it.
+      fs.rmSync(path.join(slot, "notes.txt"))
+      ok(await h.install(c, "v1.0.0-acf.1"))
+      expect(h.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-14 a home whose database is under data/opencode refuses install before anything is written; --fresh or a moved database installs",
+    async () => {
+      const h = track(home("install-guide-db"))
+      const guideDb = path.join(h.home, "data", "opencode", "opencode-local.db")
+      fs.mkdirSync(path.dirname(guideDb), { recursive: true })
+      fs.writeFileSync(guideDb, "a database the user cannot see if install starts a new one")
+      const before = fs.readdirSync(h.home).sort()
+      const refused = await h.install(c, "v1.0.0-acf.1")
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain(guideDb)
+      expect(refused.out).toContain(path.join(h.home, "data", "acf.db"))
+      expect(refused.out).toContain("Nothing was written")
+      expect(fs.readdirSync(h.home).sort()).toEqual(before)
+      // Valid but different: the guide's data folder without that database (its logs only) installs.
+      const h2 = track(home("install-guide-logs"))
+      fs.mkdirSync(path.join(h2.home, "data", "opencode", "log"), { recursive: true })
+      fs.writeFileSync(path.join(h2.home, "data", "opencode", "log", "opencode-local.log"), "log\n")
+      ok(await h2.install(c, "v1.0.0-acf.1"))
+      // --fresh starts this home on a new database and leaves that file where it is.
+      ok(await h.install(c, "v1.0.0-acf.1", ["--fresh"]))
+      expect(fs.readFileSync(guideDb, "utf8")).toBe("a database the user cannot see if install starts a new one")
+      expect(h.state().current.commit).toBe(commits.A)
     },
     T,
   )
@@ -277,17 +331,30 @@ describe("install", () => {
         const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
         return { code: await child.exited, out: out + err }
       }
-      const shell = await run(h.home, { OPENCODE_SESSION_ID: "ses_x" })
-      expect(shell.code, shell.out).toBe(1)
-      expect(shell.out).toContain("could end with it")
-      expect(fs.existsSync(path.join(h.home, "launcher"))).toBe(false)
+      for (const marker of [{ OPENCODE_SESSION_ID: "ses_x" }, { OPENCODE: "1" }] as Record<string, string>[]) {
+        const shell = await run(h.home, marker)
+        expect(shell.code, shell.out).toBe(1)
+        expect(shell.out).toContain("would interrupt the install part-way")
+        expect(fs.existsSync(path.join(h.home, "launcher"))).toBe(false)
+      }
       const insideDir = path.join(c.root, "inside-home")
       const inside = await run(insideDir)
       expect(inside.code, inside.out).toBe(1)
       expect(inside.out).toContain("git clean")
       expect(fs.existsSync(insideDir)).toBe(false)
+      // A --home that names a file is refused by name, with the file left alone.
+      const file = h.home + ".txt"
+      fs.writeFileSync(file, "not a folder\n")
+      const notFolder = await run(file)
+      expect(notFolder.code, notFolder.out).toBe(1)
+      expect(notFolder.out).toContain("is not a folder")
+      expect(fs.readFileSync(file, "utf8")).toBe("not a folder\n")
       ok(await run(h.home))
       expect(h.state().current.commit).toBe(commits.A)
+      // With a build current, install only refreshes the launcher files; that runs from such a shell too.
+      const refresh = await run(h.home, { OPENCODE_SESSION_ID: "ses_x" })
+      ok(refresh)
+      expect(refresh.out).toContain("updated the launcher files and wrappers only")
     },
     T,
   )
@@ -587,6 +654,29 @@ describe("migrations", () => {
   )
 })
 
+describe("disk", () => {
+  test(
+    "T-DISK-1 prepare with little free disk notes it and goes on; with room it says nothing",
+    async () => {
+      const h = await installed("disk")
+      const roomy = await h.run(["prepare", "v1.0.0-acf.2"])
+      ok(roomy)
+      expect(roomy.out).not.toContain("GB is free")
+      fs.mkdirSync(h.hooks, { recursive: true })
+      fs.writeFileSync(path.join(h.hooks, "free-bytes"), String(64 * 1024 ** 2))
+      try {
+        const low = await h.run(["prepare", "dev", "--yes"])
+        ok(low)
+        expect(low.out).toContain("0.1 GB is free")
+        expect(h.state().next.commit).toBe(commits.D)
+      } finally {
+        fs.rmSync(path.join(h.hooks, "free-bytes"), { force: true })
+      }
+    },
+    T,
+  )
+})
+
 describe("Bun versions", () => {
   test(
     "T-BUN-2 a later Bun of the same major runs a build that declares an earlier one, with a note; an earlier Bun or another major is refused",
@@ -594,16 +684,16 @@ describe("Bun versions", () => {
       const h = await installed("bun-range")
       const equal = await h.run(["prepare", "v1.0.0-acf.2"])
       ok(equal)
-      expect(equal.out).not.toContain("was tested on Bun")
+      expect(equal.out).not.toContain("declares Bun")
       for (const name of ["patch", "minor"]) {
         const version = BUNS[name]
         if (!version) continue
         const prep = await h.run(["prepare", `bun-${name}`, "--yes"])
         ok(prep)
-        expect(prep.out).toContain(`was tested on Bun ${version}; the launcher runs Bun ${Bun.version}`)
+        expect(prep.out).toContain(`declares Bun ${version}; the launcher runs Bun ${Bun.version}`)
         const applied = await h.run(["apply", "--yes"])
         ok(applied)
-        expect(applied.out).toContain(`was tested on Bun ${version}`)
+        expect(applied.out).toContain(`declares Bun ${version}`)
         expect(h.state().current.ref).toBe(`bun-${name}`)
         const run = await h.run(["run", "models"])
         ok(run)
@@ -956,8 +1046,19 @@ describe("windows at the door, locks and interrupted switches", () => {
       const h = await installed("shell")
       const env = { OPENCODE_SESSION_ID: "ses_x" }
       ok(await h.run(["prepare", "v1.0.0-acf.2"], { env }))
-      expect((await h.run(["apply", "--yes"], { env })).out).toContain("not in a shell inside OpenCode")
-      expect((await h.run(["rollback", "--yes"], { env })).code).toBe(1)
+      for (const marker of [env, { OPENCODE: "1" }] as Record<string, string>[]) {
+        const refused = await h.run(["apply", "--yes"], { env: marker })
+        expect(refused.code, refused.out).toBe(1)
+        expect(refused.out).toContain("would interrupt the switch part-way")
+        expect(h.state().current.commit).toBe(commits.A)
+      }
+      ok(await h.run(["apply", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.B)
+      const back = await h.run(["rollback", "--yes"], { env })
+      expect(back.code, back.out).toBe(1)
+      expect(back.out).toContain("would interrupt the switch part-way")
+      ok(await h.run(["rollback", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.A)
     },
     T,
   )
@@ -1094,16 +1195,18 @@ describe("environment and settings", () => {
 
 describe("run and wrappers", () => {
   test(
-    "T-RUN-1/2 no arguments and '.' become the caller's folder; other arguments pass unchanged; exit codes pass through",
+    "T-RUN-1/2 OpenCode runs in the caller's folder with its arguments unchanged; exit codes pass through",
     async () => {
       const h = await installed("run")
       const caller = path.join(h.home, "..")
       const args = async (...list: string[]) => {
         ok(await h.run(["run", ...list], { env: { ACF_CALLER_CWD: caller } }))
-        return h.records_("client").at(-1).args
+        const record = h.records_("client").at(-1)
+        expect(fs.realpathSync(record.cwd)).toBe(fs.realpathSync(caller))
+        return record.args
       }
-      expect(await args()).toEqual([caller])
-      expect(await args(".")).toEqual([caller])
+      expect(await args()).toEqual([])
+      expect(await args(".")).toEqual(["."])
       expect(await args("models")).toEqual(["models"])
       ok(await h.run(["run", "--help"], { env: { ACF_CALLER_CWD: caller } }))
       expect(h.records_("help").at(-1).args).toEqual(["--help"])
@@ -1111,12 +1214,17 @@ describe("run and wrappers", () => {
       h.setControl({ A: { clientExit: 7 } })
       expect((await h.run(["run", "models"])).code).toBe(7)
       h.setControl({})
-      // The console's form: a relative folder is read from the caller's folder, as OpenCode reads it; a missing one refuses.
+      // The console's form passes unchanged too; OpenCode reads its folder from the caller's folder and changes to it
+      // before it starts any service, so a missing folder is OpenCode's to report.
       fs.mkdirSync(path.join(caller, "relative"), { recursive: true })
       expect(await args("relative", "--session", "ses_abc")).toEqual(["relative", "--session", "ses_abc"])
-      const missing = await h.run(["run", "missing-folder", "--session", "ses_abc"], { env: { ACF_CALLER_CWD: caller } })
-      expect(missing.code, missing.out).toBe(1)
-      expect(missing.out).toContain("is not an existing folder")
+      expect(await args("missing-folder", "--session", "ses_abc")).toEqual(["missing-folder", "--session", "ses_abc"])
+      // The folder acf was started from must exist: it is OpenCode's working folder, and no other is substituted.
+      const clients = h.records_("client").length
+      const gone = await h.run(["run", "models"], { env: { ACF_CALLER_CWD: path.join(caller, "gone") } })
+      expect(gone.code, gone.out).toBe(1)
+      expect(gone.out).toContain("is not an existing folder")
+      expect(h.records_("client").length).toBe(clients)
     },
     T,
   )
@@ -1553,11 +1661,17 @@ describe("second review fixes", () => {
         const apply = await h.run(["apply", "--yes"])
         expect(apply.code, apply.out).toBe(1)
         expect(apply.out).toContain("9.9.9")
-        expect(apply.out).toContain("run install again with it, from your clone: bun --no-env-file --no-install acf/launcher/launcher.ts install v1.0.0-acf.1 --home ")
+        expect(apply.out).toContain("run install again with it, from your clone:\n  bun --no-env-file --no-install acf/launcher/launcher.ts install v1.0.0-acf.1 --home ")
         expect(apply.out).not.toContain("acf-update install")
         expect(registration(h).pid).toBe(p0)
         expect(h.records_("service-stop").length).toBe(stops)
         expect(h.state().pending).toBeUndefined()
+        const clients = h.records_("client").length
+        const opened = await h.run(["run", "models"])
+        expect(opened.code, opened.out).toBe(1)
+        expect(opened.out).toContain("needs Bun")
+        expect(opened.out).toContain("9.9.9")
+        expect(h.records_("client").length).toBe(clients)
       } finally {
         fs.writeFileSync(file, original)
       }
@@ -1974,9 +2088,10 @@ describe("the caller's working folder", () => {
       h.setControl({})
       ok(await h.run(["stop"]))
       expect(registration(h)).toBeUndefined()
-      // `.` and no argument still name the caller's folder for the TUI.
+      // No argument: OpenCode gets none and runs in the caller's folder, which the TUI takes for the project.
       ok(await h.run(["run"], { env: { ACF_CALLER_CWD: folder } }))
-      expect(h.records_("client").at(-1).args).toEqual([folder])
+      expect(h.records_("client").at(-1).args).toEqual([])
+      expect(real(h.records_("client").at(-1).cwd)).toBe(real(folder))
     },
     T,
   )

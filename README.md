@@ -467,8 +467,8 @@ existing OpenCode database.
 - [Git](https://git-scm.com).
 - [Bun](https://bun.sh) 1.4.4, the version `package.json` declares (`packageManager`). The source run described here
   also works with Bun 1.4.2 (see _Platform status_), but the build and release scripts require `^1.4.4` and `bun run
-  typecheck` uses `bun check`, so use 1.4.4 for those. The launcher accepts the same range for each build: the Bun
-  version the build declares or a later one of the same major version.
+  typecheck` uses `bun check`, so use 1.4.4 for those. The launcher prepares a build only with the Bun version that
+  build declares.
 - [Node.js](https://nodejs.org) on `PATH` if you run the test suites; a few tests start it (tested with 24.12).
 
 ## Get the source

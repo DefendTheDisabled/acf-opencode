@@ -142,12 +142,24 @@ describe("small rules", () => {
   })
   test("cmdRefusal names the characters at fault and the way round them", () => {
     const os = require("node:os") as typeof import("node:os")
-    const amp = internal.cmdRefusal("the home folder", "C:\\R&D\\acf", "Choose another.")
+    const amp = internal.cmdRefusal("the home folder", "C:\\R&D\\acf", "Choose another.", true)
     expect(amp).toContain('contains "&"')
     expect(amp).toContain("Choose another.")
-    expect(internal.cmdRefusal("the home folder", "C:\\caf\u00e9 50%\\acf", "x")).toContain('contains "%", "\u00e9"')
+    expect(internal.cmdRefusal("the home folder", "C:\\caf\u00e9 50%\\acf", "x", true)).toContain('contains "%", "\u00e9"')
     // Inside the profile folder only the part below it counts for letters; cmd's own characters count anywhere.
-    expect(internal.cmdRefusal("the home folder", path.join(os.homedir(), "caf\u00e9"), "x")).toContain('contains "\u00e9"')
+    expect(internal.cmdRefusal("the home folder", path.join(os.homedir(), "caf\u00e9"), "x", true)).toContain('contains "\u00e9"')
+    // Each caller's rule: the home's rejects cmd's own characters in the profile folder too; Bun's path's does not.
+    const saved = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME }
+    const profile = path.join(path.parse(process.cwd()).root, "R&D user")
+    process.env.USERPROFILE = profile
+    process.env.HOME = profile
+    try {
+      const file = path.join(profile, "caf\u00e9", "bun")
+      expect(internal.cmdRefusal("Bun's path", file, "x", false)).toContain('contains "\u00e9":')
+      expect(internal.cmdRefusal("the home folder", file, "x", true)).toContain('contains "&", "\u00e9":')
+    } finally {
+      for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : (process.env[key] = value)
+    }
   })
 
   test("cmdPath: plain paths pass, the profile prefix becomes %USERPROFILE%, characters cmd would change refuse", () => {
