@@ -1332,7 +1332,7 @@ export class TrancheDriver {
         events: hook.events, local, peer, before, clocks, live: this.facts,
         fences: { localHeld: fences.localHeld, localLinked: fences.localLinked },
         stored: storedTimes(file, { sessions: [peer.recipient, local.recipient], kernel: [peer.item, local.item], inputs: [peer.item, local.item] }),
-        stamps: { release: cut("release"), peerHeld: cut("peer.held.at"), localAfter: cut("local.after.at"), peerAfter: cut("peer.after.at") },
+        stamps: { release: cut("release"), peerHeld: cut("peer.held.at"), peerLinked: cut("peer.linked.at"), localAfter: cut("local.after.at"), peerAfter: cut("peer.after.at") },
       })
       facts = timing.facts
       derived = timing.derived      // The harness's own first-turn facts, re-run unchanged on the stopped file and equal to their live results.

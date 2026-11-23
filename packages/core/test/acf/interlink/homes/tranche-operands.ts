@@ -12,7 +12,7 @@ type ResolvedArg = string | number | boolean
 
 /** S74's probes, in K's plan order: the native local start's first prompt, then the peer start's session. */
 export const s74LocalProbes: readonly string[] = ["local.held", "local.linked", "local.after"]
-export const s74PeerProbes: readonly string[] = ["peer.held", "peer.after"]
+export const s74PeerProbes: readonly string[] = ["peer.held", "peer.linked", "peer.after"]
 
 const failureFacts = {
   "a.prepass.failed": { case: initialCases["h-nh1-failed"], cut: "k.branch.after-prepass", hits: 2 },
@@ -822,9 +822,9 @@ export function selectedPlan(suite: InitialSuite): Plan {
         boots[0]?.boot?.cuts?.length !== 1 || first?.cut !== "k.branch.after-prepass" || first.action !== "fail" || first.fire !== "every" ||
         boots[0]?.boot?.settings !== undefined ||
         boots[1]?.boot?.cuts?.length !== 1 || second?.cut !== "k.branch.after-prepass" || second.action !== "hold" || second.fire !== "once" ||
-        boots[1]?.boot?.settings?.bootStageMs !== 1_000 || windows.join() !== [3_000, 3_000, s74PromptDelay + 5_000].join() ||
+        boots[1]?.boot?.settings?.bootStageMs !== 1_000 || windows.join() !== [3_000, 3_000, 2_000, s74PromptDelay + 5_000].join() ||
         holds.join() !== ["reached:a:k.branch.after-prepass", "release:a:k.branch.after-prepass"].join() ||
-        probes.join() !== ["local.held", "peer.held", "local.linked", "local.after", "peer.after"].join())
+        probes.join() !== ["local.held", "peer.held", "peer.linked", "local.linked", "local.after", "peer.after"].join())
       throw new Error("S74 requires the two exact slow first-prompt boots, the second's one branch hold, and their separate windows")
   }
   if (wake || suite === "h-s75") {

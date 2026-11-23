@@ -18,29 +18,32 @@ const event = (start: { item: string; recipient: string }, phase: "entered" | "e
   ({ type: "s74-first-prompt", phase, item: start.item, session: start.recipient, text: "x", ...at(ms) })
 
 function input(change: (value: { events: FirstTaskPromptEvent[]; firstUser: Map<string, { id: string; time: number; seq: number }>;
-  live: Record<string, unknown>; fences: S74TimingInput["fences"]; beforeInputs: Set<string> }) => void = () => {}): S74TimingInput {
+  live: Record<string, unknown>; fences: S74TimingInput["fences"]; beforeInputs: Set<string>; peerSession: { at: number };
+  localAdmitted: { at: number } }) => void = () => {}): S74TimingInput {
   // Native hook enters at 2 s, ends at 22 s; release at 8 s; peer hook 8.04-28.04 s; linked probe 9 s, after probes 34-35 s.
   const events = [event(local, "entered", 2_000), event(peer, "entered", 8_040), event(local, "elapsed", 22_000), event(peer, "elapsed", 28_040)]
   const firstUser = new Map([
     [local.recipient, { id: local.item, time: BASE + 22_010, seq: 2 }],
     [peer.recipient, { id: peer.item, time: BASE + 28_050, seq: 2 }],
   ])
-  const live: Record<string, unknown> = { "local.held.prompted": false, "local.linked.prompted": false, "peer.held.exists": false,
+  const live: Record<string, unknown> = { "local.held.prompted": false, "local.linked.prompted": false, "peer.held.exists": false, "peer.linked.exists": true,
     "local.after.prompted": true, "peer.after.exists": true, "peer.after.prompted": true }
   const fences = { localHeld: at(7_000), localLinked: at(9_010) }
   const beforeInputs = new Set<string>(["msg_caller"])
-  change({ events, firstUser, live, fences, beforeInputs })
+  const peerSession = { at: BASE + 8_030 }
+  const localAdmitted = { at: BASE + 22_005 }
+  change({ events, firstUser, live, fences, beforeInputs, peerSession, localAdmitted })
   const stored: StoredTimes = {
-    sessions: new Map([[peer.recipient, BASE + 8_030], [local.recipient, BASE - 5_000]]),
+    sessions: new Map([[peer.recipient, peerSession.at], [local.recipient, BASE - 5_000]]),
     firstUser, messages: new Map(), nextAssistant: new Map(),
     kernel: new Map([[peer.item, { created_at: BASE + 8_030, time_created: BASE - 9_000, time_admitted: BASE + 28_045 }],
-      [local.item, { created_at: BASE - 5_000, time_created: BASE - 6_000, time_admitted: BASE + 22_005 }]]),
+      [local.item, { created_at: BASE - 5_000, time_created: BASE - 6_000, time_admitted: localAdmitted.at }]]),
     inputs: new Map([[local.item, [{ where: "history" as const, session: local.recipient }]], [peer.item, [{ where: "history" as const, session: peer.recipient }]]]),
   }
   return {
     events, local, peer, stored, fences, live,
     before: { sessions: new Set([local.recipient]), inputs: beforeInputs },
-    stamps: { release: BASE + 8_000, peerHeld: BASE + 7_500, localAfter: BASE + 34_000, peerAfter: BASE + 35_000 },
+    stamps: { release: BASE + 8_000, peerHeld: BASE + 7_500, peerLinked: BASE + 8_900, localAfter: BASE + 34_000, peerAfter: BASE + 35_000 },
     clocks: { guards: [pairGuard("child", events)], watch },
   }
 }
@@ -84,6 +87,21 @@ test("a hook that ended before the linked probe's fence does not establish absen
 test("a live input unequal to its stopped derivation is a finding", () => {
   const result = s74Timing(input(({ live }) => { live["local.linked.prompted"] = true }))
   expect(derived(result)["local.linked.prompted"]).toBe("different")
+})
+
+test("peer.linked: the peer session's stored creation must precede the held reading that saw it", () => {
+  // Made at 8.03 s, read at 8.9 s: stopped-timed and equal (the positive case above).
+  expect(labels(s74Timing(input()))["peer session created before peer.linked"]).toBe("stopped-timed")
+  // A session stored as made at 9.5 s, after the 8.9 s reading that saw it: not settled, and the derived input is not equal.
+  const late = s74Timing(input(({ peerSession }) => { peerSession.at = BASE + 9_500 }))
+  expect(labels(late)["peer session created before peer.linked"]).not.toBe("stopped-timed")
+  expect(derived(late)["peer.linked.exists"]).not.toBe("equal")
+})
+
+test("the native row's time_admitted no longer bears on S74 (K's 884ff9bb98): an early stamp changes no fact", () => {
+  const early = s74Timing(input(({ localAdmitted }) => { localAdmitted.at = BASE + 1_000 }))
+  expect(labels(early)).toEqual(labels(s74Timing(input())))
+  expect(early.facts.some((fact) => fact.fact.includes("admitted"))).toBe(false)
 })
 
 test("an earlier admission, or a peer session made before the restarted boot, refuses the proof", () => {

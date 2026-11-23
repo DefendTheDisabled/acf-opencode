@@ -344,12 +344,13 @@ async function rootsCase(kit: NKit) {
     await record(homes, "n-h-roots-renamed", { from: a.roots.home, to: renamed.roots.home, own, events: started.events })
     await homes.stop(started.child)
     home = await homes.renameHome(renamed, a.name)
-    requireFact(own.links.type === "links-off" && own.links.cause === renamedCause(windows),
-      "The renamed home's start did not report links off for the expected binding cause")
-    requireFact(!windows || leased(started.events), "The Windows case-only rename should fail at attach, after its lease")
+    // Pass on what holds on both OSes: links off, with native running the status turn on the same live boot. The cause
+    // (and on Windows whether the start leased first) is recorded per OS, not scored, until N decides whether Windows
+    // reports `attach` or `home-mismatch` here (Principal, F2). `renamedCause` is the source reading at bef854d101.
+    requireFact(own.links.type === "links-off", "The renamed home's start did not report links off")
     return proved(undefined, "After a rename of the enrolled folder a real start ran native with links off",
-      `The same enrolled home linked under its own name just before; the cause is ${windows ? "attach (same folder, other stored spelling)" : "home-mismatch (the reference's home is gone)"}`,
-      { cause: own.links.cause })
+      "The same enrolled home linked under its own name just before; the links-off cause is recorded per OS, not scored",
+      { cause: own.links.cause, sourceReading: own.links.cause === renamedCause(windows), leased: leased(started.events) ?? null })
   })
   await attempt(rows.aliased, async () => {
     const alias = await homes.aliasHome(home, "FixtureAlias")

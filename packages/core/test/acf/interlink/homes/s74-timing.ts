@@ -17,7 +17,7 @@ export type S74TimingInput = {
   readonly stored: StoredTimes
   /** The restarted child's own control beacons, each taken just after its probe returned. */
   readonly fences: { readonly localHeld: ClockStamp; readonly localLinked: ClockStamp }
-  readonly stamps: { readonly release: number; readonly peerHeld: number; readonly localAfter: number; readonly peerAfter: number }
+  readonly stamps: { readonly release: number; readonly peerHeld: number; readonly peerLinked: number; readonly localAfter: number; readonly peerAfter: number }
   readonly live: Readonly<Record<string, unknown>>
   readonly clocks: Clocks
 }
@@ -50,7 +50,6 @@ export function s74Timing(input: S74TimingInput) {
     throw new Error("S74's first stored prompts must be the reserved start items, each held once")
   const peerSession = stored.sessions.get(peer.recipient)
   const peerRow = stored.kernel.get(peer.item)
-  const localRow = stored.kernel.get(local.item)
   const order = {
     hookAfterHeld: monoFence("native start's hook ended after the local.held probe", localEnd, fences.localHeld, "child beacon after local.held"),
     hookAfterLinked: monoFence("native start's hook ended after the local.linked probe", localEnd, fences.localLinked, "child beacon after local.linked"),
@@ -59,8 +58,9 @@ export function s74Timing(input: S74TimingInput) {
     peerAfterRelease: judgeOrder("peer session created after the release", peerSession, stamps.release, "release", clocks),
     peerAfterHeld: judgeOrder("peer session created after peer.held", peerSession, stamps.peerHeld, "peer.held.at", clocks),
     peerRowAfterRelease: judgeOrder("peer start's K row created after the release", peerRow?.created_at ?? undefined, stamps.release, "release", clocks),
-    peerRowBeforeAdmission: judgeOrder("native start admitted after the peer start's K row", localRow?.time_admitted ?? undefined,
-      peerRow?.created_at ?? undefined, "peer K row created_at", clocks),
+    // K's `884ff9bb98` witnesses S74's claim by the held probes (peer.linked, then local.linked), not by the native row's
+    // `time_admitted`, which the presence settler stamps when it runs (`il/rows.ts:97-101`); that comparison is dropped.
+    peerLinkedMade: judgePresent("peer session created before peer.linked", stamps.peerLinked, peerSession, "peer session created", clocks),
     localDelivered: judgePresent("native first prompt delivered before local.after", stamps.localAfter, localFirst.time, "native first prompt's history time", clocks),
     peerMade: judgePresent("peer session created before peer.after", stamps.peerAfter, peerSession, "peer session created", clocks),
     peerDelivered: judgePresent("peer first prompt delivered before peer.after", stamps.peerAfter, peerFirst.time, "peer first prompt's history time", clocks),
@@ -72,6 +72,7 @@ export function s74Timing(input: S74TimingInput) {
     derivedFact("local.held.prompted", input.live["local.held.prompted"], false, [order.hookAfterHeld]),
     derivedFact("local.linked.prompted", input.live["local.linked.prompted"], false, [order.hookAfterLinked]),
     derivedFact("peer.held.exists", input.live["peer.held.exists"], false, [order.peerAfterHeld, ...peerAnchored]),
+    derivedFact("peer.linked.exists", input.live["peer.linked.exists"], true, [order.peerLinkedMade, ...peerAnchored]),
     derivedFact("local.after.prompted", input.live["local.after.prompted"], true, [order.localDelivered, ...localAnchored]),
     derivedFact("peer.after.exists", input.live["peer.after.exists"], true, [order.peerMade, ...peerAnchored]),
     derivedFact("peer.after.prompted", input.live["peer.after.prompted"], true, [order.peerDelivered, ...peerAnchored]),
