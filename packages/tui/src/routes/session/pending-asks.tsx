@@ -252,6 +252,12 @@ export function PendingAsksList(props: {
   const forms = () => props.forms ?? []
   const total = () => props.asks.length + forms().length
   const [hover, setHover] = createSignal<string>()
+  // A form row is keyed by its form's ID, not by its entry: the entries are rebuilt whenever the banner's data changes,
+  // and a row rebuilt between two frames takes no click until it is drawn, so a press made on the row on screen would
+  // be released on nothing.
+  const shownForms = createMemo(() => forms().slice(0, Math.max(0, VISIBLE_ASKS - props.asks.length)))
+  const formIDs = createMemo(() => shownForms().map((item) => item.form.id))
+  const formByID = createMemo(() => new Map(shownForms().map((item) => [item.form.id, item])))
   return (
     <Show when={total() > 0}>
       <box
@@ -294,22 +300,26 @@ export function PendingAsksList(props: {
               </box>
             )}
           </For>
-          <For each={forms().slice(0, Math.max(0, VISIBLE_ASKS - props.asks.length))}>
-            {(item) => (
-              <box
-                onMouseOver={() => setHover(item.form.id)}
-                onMouseOut={() => setHover(undefined)}
-                onMouseUp={() => openForm(item)}
-                backgroundColor={
-                  hover() === item.form.id ? theme.decrease(theme.background.raised.base) : theme.background.raised.base
-                }
-              >
-                {/* The same status role as a permission row (both wait on the user); the marker tells them apart. */}
-                <text fg={theme.text.base} wrapMode="none" truncate minWidth={0}>
-                  <span style={{ fg: theme.text.feedback.warning.base }}>? </span>
-                  {pendingFormLine(item)}
-                </text>
-              </box>
+          <For each={formIDs()}>
+            {(id) => (
+              <Show when={formByID().get(id)}>
+                {(item) => (
+                  <box
+                    onMouseOver={() => setHover(id)}
+                    onMouseOut={() => setHover(undefined)}
+                    onMouseUp={() => openForm(item())}
+                    backgroundColor={
+                      hover() === id ? theme.decrease(theme.background.raised.base) : theme.background.raised.base
+                    }
+                  >
+                    {/* The same status role as a permission row (both wait on the user); the marker tells them apart. */}
+                    <text fg={theme.text.base} wrapMode="none" truncate minWidth={0}>
+                      <span style={{ fg: theme.text.feedback.warning.base }}>? </span>
+                      {pendingFormLine(item())}
+                    </text>
+                  </box>
+                )}
+              </Show>
             )}
           </For>
           <Show when={total() > VISIBLE_ASKS}>

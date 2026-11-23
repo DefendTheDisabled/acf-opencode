@@ -3,7 +3,7 @@
 // is answered in place for the session that asked, and a reconnection re-reads every active session's questions.
 import type { FormInfo, PermissionRequest, SessionInfo } from "@opencode/client"
 import { describe, expect, test } from "bun:test"
-import { TextareaRenderable } from "@opentui/core"
+import { Renderable, TextareaRenderable } from "@opentui/core"
 import {
   familyRoot,
   formTitle,
@@ -768,13 +768,10 @@ test("notice banner: choosing a question row opens the asking session's root, op
     }),
   })
   const choose = async () => {
-    const frame = await app.waitForFrame(
-      (value) => questionRows(value).some((line) => line.includes("Peer work › Peer child")),
-      { maxPasses: 200 },
-    )
-    const rows = frame.split("\n")
-    const y = rows.findIndex((line) => line.includes("Peer work › Peer child"))
-    await app.mockMouse.click(rows[y]!.indexOf("Peer work") + 1, y)
+    await app.waitForFrame((value) => questionRows(value).some((line) => line.includes("Peer work › Peer child")), {
+      maxPasses: 200,
+    })
+    await clickShown(app, shownAt(["? ", "Peer work › Peer child"], "Peer work", 1))
   }
   // The tab strip is the frame's first line.
   const strip = (frame: string) => frame.split("\n")[0] ?? ""
@@ -785,8 +782,10 @@ test("notice banner: choosing a question row opens the asking session's root, op
     { maxPasses: 200 },
   )
   // Back to this view's tab: the row is there again; choosing it focuses the peer's tab rather than adding one.
-  const line = strip(opened)
-  await app.mockMouse.click(line.indexOf("My session") + 1, 0)
+  expect(strip(opened)).toContain("My session")
+  await clickShown(app, (lines) =>
+    lines[0]?.includes("My session") ? { x: lines[0].indexOf("My session") + 1, y: 0 } : undefined,
+  )
   await choose()
   const again = await app.waitForFrame(
     (value) => value.includes(QUESTION) && questionRows(value).length === 0 && strip(value).includes("Peer work"),
@@ -927,6 +926,48 @@ const DEEP_QUESTION = "Which day should the appeal be filed?"
 const OTHER_QUESTION = "Which other thing?"
 const deepRows = (frame: string) => frame.split("\n").filter((line) => line.includes("? ") && line.includes(" · "))
 
+/**
+ * Clicks the text `locate` finds on the current frame, once that point is on a live renderable, and checks that the
+ * release reached it. A frame shows a row that the next update may already have rebuilt, and a row not drawn since takes
+ * no click; a click on such a point would reach nothing and its test would only time out later.
+ */
+async function clickShown(
+  app: Awaited<ReturnType<typeof createAppFixture>>,
+  locate: (lines: readonly string[]) => { x: number; y: number } | undefined,
+) {
+  const found: { point?: { x: number; y: number }; target?: Renderable } = {}
+  await app.waitForFrame(
+    (frame) => {
+      found.point = locate(frame.split("\n"))
+      const node = found.point && Renderable.renderablesByNumber.get(app.renderer.hitTest(found.point.x, found.point.y))
+      found.target = node && !node.isDestroyed ? node : undefined
+      return found.target !== undefined
+    },
+    { maxPasses: 120 },
+  )
+  const target = found.target!
+  const process = target.processMouseEvent
+  const released: string[] = []
+  target.processMouseEvent = function (event: Parameters<Renderable["processMouseEvent"]>[0]) {
+    if (event.type === "up") released.push(event.type)
+    return process.call(this, event)
+  }
+  try {
+    await app.mockMouse.click(found.point!.x, found.point!.y)
+  } finally {
+    target.processMouseEvent = process
+  }
+  expect(released).toEqual(["up"])
+}
+
+/** The point to click on the first line holding every fragment: just inside the given one, or the line's question. */
+const shownAt =
+  (fragments: readonly string[], at = "? ", offset = 2) =>
+  (lines: readonly string[]) => {
+    const y = lines.findIndex((line) => fragments.every((fragment) => line.includes(fragment)))
+    return y < 0 ? undefined : { x: lines[y]!.indexOf(at) + offset, y }
+  }
+
 function deepFamily(input: { held?: boolean; long?: boolean; headers?: readonly string[]; other?: boolean } = {}) {
   const release = Promise.withResolvers<void>()
   const holding = Promise.withResolvers<void>()
@@ -1010,11 +1051,7 @@ for (const action of ["banner", "command"] as const)
       )
       expect(shown).not.toContain(DEEP_QUESTION)
       if (action === "command") app.mockInput.pressKey("F7")
-      if (action === "banner") {
-        const lines = shown.split("\n")
-        const y = lines.findIndex((line) => line.includes("? ") && line.includes(DEEP.middle))
-        await app.mockMouse.click(lines[y]!.indexOf("? ") + 2, y)
-      }
+      if (action === "banner") await clickShown(app, shownAt(["? ", DEEP.middle]))
       // Nothing opens the middle subagent while its info is held; the selection waits for it.
       await Bun.sleep(300)
       expect(fake.requests).not.toContain(`/api/session/${DEEP.middle}/message`)
@@ -1040,13 +1077,66 @@ test("notice banner: with the family loaded, choosing its row opens the root and
     fetch: fake.fetch,
   })
   await app.ready
-  const shown = await app.waitForFrame(
+  await app.waitForFrame(
     (value) => deepRows(value).some((line) => line.includes("Remote root") && line.includes("Middle work")),
     { maxPasses: 180 },
   )
-  const lines = shown.split("\n")
-  const y = lines.findIndex((line) => line.includes("? ") && line.includes("Remote root"))
-  await app.mockMouse.click(lines[y]!.indexOf("? ") + 2, y)
+  await clickShown(app, shownAt(["? ", "Remote root"]))
+  const landed = await app.waitForFrame((value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0, {
+    maxPasses: 120,
+  })
+  expect(landed).toContain("Remote root")
+})
+
+// A question row is keyed by its form's ID: an update that rebuilds the banner's entries between two frames keeps the
+// row a press started on, so the release on it still opens the question. (Rows keyed by their entries were rebuilt, and
+// the release landed on a row not yet drawn, which takes no click.)
+test("notice banner: a question row pressed on screen still opens it when an update rebuilds the banner before the release", async () => {
+  const fake = deepFamily()
+  await using app = await createAppFixture({
+    width: 125,
+    height: 35,
+    args: { sessionID: DEEP.viewer },
+    config: deepConfig,
+    fetch: fake.fetch,
+  })
+  await app.ready
+  await app.waitForFrame(
+    (value) => deepRows(value).some((line) => line.includes("Remote root") && line.includes("Decide the filing")),
+    { maxPasses: 180 },
+  )
+  await app.waitForVisualIdle()
+  const point = shownAt(["? ", "Decide the filing"])(app.captureCharFrame().split("\n"))!
+  const banner = app.renderer.root.findDescendantById("session.pending_asks")!
+  const entries = () => banner.getChildren()[0]!.getChildren().length
+  const before = entries()
+  await app.mockMouse.pressDown(point.x, point.y)
+  // No frame is drawn between the update and the release: rendering is held for that span only.
+  const renderer: { requestRender: () => void } = app.renderer
+  const requestRender = renderer.requestRender
+  renderer.requestRender = () => {}
+  try {
+    app.events.emit({
+      id: "evt_late_question",
+      created: 3,
+      location: { directory },
+      type: "form.created",
+      data: {
+        form: {
+          id: "frm_deep_late",
+          sessionID: DEEP.asker,
+          title: "Questions",
+          fields: [{ key: "q0", type: "string", title: "Approve backup scope", description: DEEP_QUESTION }],
+        },
+      },
+    } as Parameters<typeof app.events.emit>[0])
+    for (let tick = 0; tick < 20_000 && entries() <= before; tick++) await new Promise((done) => setImmediate(done))
+    expect(entries()).toBeGreaterThan(before)
+    await app.mockMouse.release(point.x, point.y)
+  } finally {
+    renderer.requestRender = requestRender
+  }
+  app.renderer.requestRender()
   const landed = await app.waitForFrame((value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0, {
     maxPasses: 120,
   })
@@ -1117,20 +1207,15 @@ test("notice banner: only the latest choice opens, should an earlier one's famil
   try {
     await app.ready
     await fake.holding.promise
-    const shown = await app.waitForFrame(
+    await app.waitForFrame(
       (value) =>
         deepRows(value).some((line) => line.includes(DEEP.middle)) &&
         deepRows(value).some((line) => line.includes("Other root")),
       { maxPasses: 180 },
     )
-    const lines = shown.split("\n")
-    const click = (fragment: string) => {
-      const y = lines.findIndex((line) => line.includes("? ") && line.includes(fragment))
-      return app.mockMouse.click(lines[y]!.indexOf("? ") + 2, y)
-    }
     // First the question whose family is held, then the other one, which opens at once.
-    await click(DEEP.middle)
-    await click("Other root")
+    await clickShown(app, shownAt(["? ", DEEP.middle]))
+    await clickShown(app, shownAt(["? ", "Other root"]))
     await app.waitForFrame((value) => value.includes(OTHER_QUESTION), { maxPasses: 120 })
     fake.release.resolve()
     await app.waitFor(() => fake.requests.includes(`/api/session/${DEEP.root}`), { maxPasses: 120 })
