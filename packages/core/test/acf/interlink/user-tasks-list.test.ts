@@ -34,7 +34,7 @@ describe("CP-ocp-121 U4: the list (C13, test 13)", () => {
           expect(yield* list).toEqual({ enabled: false, tasks: [] })
 
           const pointer = yield* step(p.session.id, "principal")
-          const a = idOf(yield* userTask(p, "Choose a filing date", {}, { messageID: pointer }))
+          const a = idOf(yield* userTask(p, "Choose a filing date", {}, { messageID: pointer, id: "call_choose_date" }))
           const b = idOf(yield* userTask(q, "Approve the draft"))
           const value = yield* list
           expect(value.enabled).toBe(true)
@@ -45,6 +45,8 @@ describe("CP-ocp-121 U4: the list (C13, test 13)", () => {
             projectID: p.session.projectID,
             title: p.session.title,
             messageID: pointer,
+            // §14.11: the call that sent it, which a message can hold more than one of.
+            callID: "call_choose_date",
             subject: "Choose a filing date",
           })
           expect(first?.sender?.sessionID).toBe(p.session.id)

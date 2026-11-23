@@ -18624,6 +18624,9 @@
           "messageID": {
             "$ref": "#/components/schemas/Session.Message.ID"
           },
+          "callID": {
+            "type": "string"
+          },
           "subject": {
             "type": "string"
           },

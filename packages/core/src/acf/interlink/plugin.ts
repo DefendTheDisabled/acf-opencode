@@ -474,7 +474,8 @@ export const Plugin = {
       if (input.kind !== "task") return yield* fail(InterlinkText.refusal.userKind)
       const fields = sessionOnly.filter((field) => input[field] !== undefined)
       if (fields.length > 0) return yield* fail(InterlinkText.refusal.userFields(fields))
-      // A prompt of only whitespace would list the task with no subject when `description` is empty too.
+      // `prompt` is the explanation the user opens the task to read; a title in `description` cannot stand in for it,
+      // so a prompt of only whitespace is refused like an empty one, whatever `description` says.
       if (input.prompt === undefined || input.prompt.trim().length === 0)
         return yield* fail(InterlinkText.refusal.prompt)
       yield* senderOn(caller)

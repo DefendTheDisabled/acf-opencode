@@ -17,7 +17,7 @@ export const subjectLimit = 200
  * CP-ocp-121 §14.3: the subject a User Task is listed by, from its call's input. `description` when it has text,
  * otherwise the first line of `prompt` that has text; whitespace runs collapsed, and cut at the limit with "…" rather
  * than refused. The explanation itself stays in the call's stored input. Core stores this; a terminal shows the same
- * subject on the call's row while it streams.
+ * subject on the call's row once the call runs.
  */
 export const subject = (input: { readonly prompt?: string; readonly description?: string }) => {
   const source =
@@ -39,7 +39,8 @@ export const Changed = Event.ephemeral({
 
 /**
  * One open User Task whose session exists unarchived and whose message exists. `messageID` is the assistant message
- * the agent asks the user to review; `sender` is the agent's identity frozen when it sent the task; `followed` is when
+ * the agent asks the user to review, and `callID` the call in it that sent the task (its tool part's ID), which a
+ * message can hold more than one of; `sender` is the agent's identity frozen when it sent the task; `followed` is when
  * the user last followed it.
  */
 export const Task = Schema.Struct({
@@ -49,6 +50,7 @@ export const Task = Schema.Struct({
   title: Schema.String.pipe(optional),
   sender: AcfAgentIdentity.Info.pipe(optional),
   messageID: SessionMessage.ID,
+  callID: Schema.String.pipe(optional),
   subject: Schema.String,
   created: NonNegativeInt,
   followed: NonNegativeInt.pipe(optional),

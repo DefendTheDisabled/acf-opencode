@@ -337,16 +337,27 @@ describe("CP-ocp-121 U1: User Tasks", () => {
         ] as const) {
           const result = yield* userTask(principal, "x", { [field]: value })
           expect(text(result)).toBe(InterlinkText.refusal.userFields([field]))
+          // It names the field and says why it does not apply.
+          expect(text(result)).toContain(field)
+          expect(text(result)).toContain("A User Task goes to the user, not to a session.")
         }
         expect(text(yield* userTask(principal, ""))).toBe(InterlinkText.refusal.prompt)
-        // §14.3: a prompt with no text lists no subject, so it is refused like an empty one.
+        // §14.11 (S1): `prompt` is the explanation the user opens the task to read. Whitespace is not one, even when
+        // `description` gives a title.
         expect(text(yield* userTask(principal, " \n\t "))).toBe(InterlinkText.refusal.prompt)
+        expect(text(yield* userTask(principal, " \r\n\t ", { description: "A title" }))).toBe(
+          InterlinkText.refusal.prompt,
+        )
         expect(yield* rows()).toEqual([])
+        // Real text after blank lines is an explanation; a title of only whitespace falls back to its first line.
+        expect(text(yield* userTask(principal, "\r\n\r\nThe real explanation.", { description: "   " }))).toContain(
+          "Accepted User Task",
+        )
         // §14.3: `description` is the subject now, not a refused field.
         expect(text(yield* userTask(principal, "The explanation.", { description: "a title" }))).toContain(
           "Accepted User Task",
         )
-        expect((yield* rows()).map((row) => row.subject)).toEqual(["a title"])
+        expect((yield* rows()).map((row) => row.subject).sort()).toEqual(["The real explanation.", "a title"])
       }),
     ),
   )

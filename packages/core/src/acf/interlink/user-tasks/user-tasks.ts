@@ -494,6 +494,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
                   title: found.title ?? undefined,
                   sender: found.row.sender_identity ?? undefined,
                   messageID: found.row.sender_message,
+                  callID: found.row.sender_call,
                   subject: found.row.subject,
                   created: found.row.time_created,
                   followed: found.row.followed_at ?? undefined,

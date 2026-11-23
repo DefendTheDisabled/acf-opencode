@@ -48,7 +48,9 @@ describe("CP-ocp-121 14.10: cancel tolerates harmless fields", () => {
         const id = yield* task(a, b, "work")
         const refused = yield* call(a, "interlink", { cancel: id, sessionID: b.session.id })
         expect(text(refused)).toBe(InterlinkText.refusal.cancelAlone(["sessionID"]))
-        expect(text(refused)).toStartWith("sessionID do not apply to a cancel")
+        // The refusal names the field and says what to send instead.
+        expect(text(refused)).toContain("sessionID")
+        expect(text(refused)).toContain("Give cancel, and optionally prompt as a reason.")
         const named = yield* call(a, "interlink", {
           cancel: id,
           description: "harmless",

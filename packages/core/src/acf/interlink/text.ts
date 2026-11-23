@@ -142,7 +142,7 @@ export const refusal = {
   notCaller: (task: string) => `Task ${task} was not sent by you, so you cannot cancel it.`,
   unknownTask: (task: string) => `No Interlink task ${task} exists.`,
   cancelAlone: (fields: readonly string[]) =>
-    `${fields.join(", ")} do not apply to a cancel: give cancel, and optionally prompt as a reason.`,
+    `Fields not valid for a cancel: ${fields.join(", ")}. Give cancel, and optionally prompt as a reason.`,
   callerDeleted: (task: string) => `The caller of task ${task} no longer exists; the return was not delivered.`,
   off: (sessionID: string) =>
     `Interlink is turned off in the project of ${sessionID}, so it cannot receive Interlink tasks or messages.`,
@@ -180,7 +180,7 @@ export const refusal = {
   // CP-ocp-121 §4.3: User Tasks.
   userKind: 'A User Task is a task: send kind "task" with "user": true. The user cannot be sent messages or returns.',
   userFields: (fields: readonly string[]) =>
-    `${fields.join(", ")} do not apply to a User Task: it goes to the user, not to a session.`,
+    `Fields not valid for a User Task: ${fields.join(", ")}. A User Task goes to the user, not to a session.`,
   userDenied: "Permission denied: you may not send User Tasks.",
   /** The message the task would point at no longer exists (an undo committed while the call ran). */
   userGone: "The message this User Task would point at no longer exists, so nothing was sent.",
