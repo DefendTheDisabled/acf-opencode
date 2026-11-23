@@ -22,8 +22,8 @@ sessions, in both directions, reach 100, the next one needs `interlink_reset` pe
 decides it; a return that closes a task is not counted. Both limits can be configured. `interlink` permission rules
 decide which agents may reach which. A subagent that can delegate can also message its own parent with the
 `interlink_parent` tool, where its permission rules allow that; when the parent is itself a subagent, only while both
-runs are still open and the parent is not stopping or stopped. An asynchronous run can stay open after its initial call
-returns a running receipt.
+runs are still open and the parent is not stopping or stopped. An asynchronous run can stay open after the call that
+started it has returned: that call returns at once with a receipt saying the subagent is running, not with its answer.
 
 When Interlink and its origin labels are on for the receiving session, OpenCode labels the prompts it admits over HTTP,
 so agents can tell them from each other's messages:
@@ -38,11 +38,12 @@ so agents can tell them from each other's messages:
   automatic resend after you choose *Subscribe* in its *Free limit reached* dialog gets this label too, unless the
   original prompt was recorded as command-line; then the resend gets the command-line label, with the new time.
 
-The terminal and command-line labels add ` · /<command>` when a slash command passes its origin on to the prompt.
-Commands defined in your configuration pass the origin on when it is present; a plugin's own command can omit it.
-Prompts sent internally without an origin and OpenCode's own notices do not get these labels. Interlink's own messages
-carry their own first line. A label marks origin; it does not authenticate it (`interlink.marker: false` turns the
-labels off).
+The terminal and command-line labels add ` · /<command>` when a slash command passes its origin on to the prompt. A
+slash command you run from the full TUI or `opencode mini`, or that OpenCode's command line sends, starts with that
+route, and commands defined in your configuration pass it on to the prompts they send; a plugin's own command can omit
+it. Prompts sent internally without an origin and OpenCode's own notices do not get these labels. Interlink's own
+messages carry their own first line. A label marks origin; it does not authenticate it (`interlink.marker: false` turns
+the labels off).
 
 Peer tasking with tracked replies is what lets ACF work as a team of leads rather than one hierarchy under one session:
 leads in different projects hand each other work and get answers back while their own work goes on. This fork's first
