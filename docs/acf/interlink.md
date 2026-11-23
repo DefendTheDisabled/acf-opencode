@@ -38,12 +38,14 @@ so agents can tell them from each other's messages:
   automatic resend after you choose *Subscribe* in its *Free limit reached* dialog gets this label too, unless the
   original prompt was recorded as command-line; then the resend gets the command-line label, with the new time.
 
-The terminal and command-line labels add ` · /<command>` when a slash command passes its origin on to the prompt. A
-slash command you run from the full TUI or `opencode mini`, or that OpenCode's command line sends, starts with that
-route, and commands defined in your configuration pass it on to the prompts they send; a plugin's own command can omit
-it. Prompts sent internally without an origin and OpenCode's own notices do not get these labels. Interlink's own
-messages carry their own first line. A label marks origin; it does not authenticate it (`interlink.marker: false` turns
-the labels off).
+The terminal and command-line labels add ` · /<command>` when a slash command passes its origin on to the prompt. Where
+Interlink is on, the service records the sending route of a slash command it receives over HTTP, such as a configured
+command you submit from the full TUI or `opencode mini`. If the full TUI sends a configured command from `--prompt` at
+start-up, it uses the command-line route. `opencode run` sends prompt text, not a slash command invocation. Commands
+defined in your configuration pass that origin on to the prompts they send; a plugin's own command can omit it. Prompts
+sent internally without an origin and OpenCode's own notices do not get these labels. Interlink's own messages carry
+their own first line. A label marks origin; it does not authenticate it (`interlink.marker: false` turns the labels
+off).
 
 Peer tasking with tracked replies is what lets ACF work as a team of leads rather than one hierarchy under one session:
 leads in different projects hand each other work and get answers back while their own work goes on. This fork's first

@@ -178,8 +178,10 @@ question waiting for you. Its other views list the background shell commands of 
 current session's terminals. From the window you can interrupt a shell command, a running subagent, or the subagents
 still running under an idle one; session rows follow the same interrupt rules as the prompt
 ([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)). With `session.pending_asks` on in `cli.json`, the notice
-banner above the prompt also lists permission requests and questions waiting in other sessions: choosing a permission
-request lets you answer it there, and choosing a question opens the session view that shows it.
+banner above the prompt can show pending permission requests and session questions. In a top session's view, the banner
+leaves out requests and questions from that session and its known subagents, since that view's own prompt area shows
+them; in a subagent's view, the banner can include those from its own family too. Choose a permission request to answer
+it here, or a question to open its family's top session view.
 
 ### Unattended work
 
