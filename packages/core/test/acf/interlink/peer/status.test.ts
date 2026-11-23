@@ -278,16 +278,21 @@ home(linked.network).live(
         expect(listed).toContain("may contact, as it reports them: 1")
         expect(listed).toContain("idle · input not yet read")
         expect(listed).toContain("More sessions exist there")
-        expect(listed).not.toContain(InterlinkText.status.olderMayExist)
-        // A `partial` list (slice 8, finding 6): native's own cue, not "more exist"; a complete one: neither.
+        expect(listed).not.toContain("Older contactable sessions may exist")
+        // A `partial` list (slice 8, finding 6): native's cue, remote (no session-search tail, which cannot reach
+        // another service), not "more exist"; a complete one: neither.
         listShape = "partial"
         const partial = text(yield* call(a, "session_status", { mode: "active", service: "workstation:daily" }))
-        expect(partial).toContain(InterlinkText.status.olderMayExist)
+        expect(partial).toContain(
+          "Older contactable sessions may exist there: name one by its exact ID with `service`.",
+        )
+        expect(partial).not.toContain(InterlinkText.status.olderMayExist)
+        expect(partial).not.toContain("session search")
         expect(partial).not.toContain("More sessions exist there")
         listShape = "complete"
         const complete = text(yield* call(a, "session_status", { mode: "active", service: "workstation:daily" }))
         expect(complete).toContain("may contact, as it reports them: 1")
-        expect(complete).not.toContain(InterlinkText.status.olderMayExist)
+        expect(complete).not.toContain("Older contactable sessions may exist")
         expect(complete).not.toContain("More sessions exist there")
         listShape = "more"
         expect(yield* outbox).toHaveLength(0)

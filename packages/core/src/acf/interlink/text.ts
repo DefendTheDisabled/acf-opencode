@@ -177,7 +177,7 @@ export const status = {
     '"task": one Interlink task\'s record, prompt and return, for its two parties only; or one of your subagent calls, by call or notification ID, with its exact prompt.',
     '"report": how often tasks were returned or left unreturned, by the recipient\'s model.',
   ].join("\n"),
-  /** `active`'s cue when its bounded read may have left contactable sessions unshown; also K's, from a `partial` list. */
+  /** `active`'s cue when its bounded read may have left contactable sessions unshown (K's own is `listPartial`). */
   olderMayExist:
     "Older contactable sessions may exist: use an exact session ID (a session search tool, where one is installed, can find it).",
   /**
@@ -570,6 +570,8 @@ export const peer = {
     listTitle: (peer: string, count: number) =>
       `Sessions on ${peer} this service may contact, as it reports them: ${count}`,
     listMore: "More sessions exist there; name one by its ID with `service`.",
+    /** A `partial` list (slice 8): native's cue without its session-search tail, which cannot reach another service. */
+    listPartial: "Older contactable sessions may exist there: name one by its exact ID with `service`.",
     notParty: (id: string) => `Task ${id}: not visible; only its two parties may read it.`,
     record: (row: PeerOutRow, peer: string) => [
       `Task ${row.id}${row.kind === "start" ? " (a new session)" : ""}, sent to ${row.peer_session ?? "a new session"} on ${peer}: ${row.task_state ?? "open"}${row.task_reason === null ? "" : ` (${row.task_reason})`}`,
