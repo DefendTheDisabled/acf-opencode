@@ -36,8 +36,8 @@ defines it.
   this state folder and check that `tabs.last-good.json` holds the tabs you want in the form the TUI reads: a JSON
   object with a `global` object holding a `tabs` list and a `cwd` object holding one such object per folder, each tab an
   object with a string `sessionID` (and a string `title`, if any). A copy the TUI wrote has this form unless it was
-  edited since; the TUI does not use a file without it, and does not write over it. If it doesn't, leave `tabs.json` as
-  it is; if it does, move the current `tabs.json` aside and copy `tabs.last-good.json` to `tabs.json`.
+  edited since; the TUI does not use a `tabs.json` without it, and does not write over it. If it doesn't, leave
+  `tabs.json` as it is; if it does, move the current `tabs.json` aside and copy `tabs.last-good.json` to `tabs.json`.
 - **Logs:** `acf debug paths log` prints the log folder. A service started by the CLI or its TUI appends its error
   output to `service-output.log` there, if it can open the file; it can contain plugins' raw error text, so treat it as
   private. "event loop delayed" warnings are in the main log, `opencode-local.log` for a source run (`opencode.log` for
