@@ -1164,14 +1164,14 @@ function pairNote(a: Build | undefined, b: Build | undefined) {
 // literally, unless a value holds $, `, % or ", and then in PowerShell's single quotes, labelled. Without a known
 // release, `<release>` is a placeholder to replace, and the text says so.
 function installAgain(L: Layout, ref?: string) {
-  const values = [ref ?? "<release>", ...(same(L.home, path.join(os.homedir(), "acf-oc-home")) ? [] : [L.home])]
+  const home = same(L.home, path.join(os.homedir(), "acf-oc-home")) ? undefined : L.home
+  const values = [ref, home].filter((value): value is string => value !== undefined)
   // A value starting with @ or - would be read by PowerShell as splatting or a parameter name: it is quoted too.
   const plain = (value: string) => /^[\w./\\]/.test(value) && (WIN ? /^[\w./:\\@+-]+$/ : /^[\w./:@+-]+$/).test(value)
   const powershell = WIN && values.some((value) => /[$`%"]/.test(value))
-  const arg = (value: string) =>
-    value === "<release>" || plain(value) ? value : !WIN ? shellQuote(value) : powershell ? `'${value.replace(/'/g, "''")}'` : `"${value}"`
-  const home = values.length > 1 ? ` --home ${arg(values[1])}` : ""
-  const command = `bun --no-env-file --no-install acf/launcher/launcher.ts install ${arg(values[0])}${home}`
+  const arg = (value: string) => (plain(value) ? value : !WIN ? shellQuote(value) : powershell ? `'${value.replace(/'/g, "''")}'` : `"${value}"`)
+  // Only a missing release is the placeholder; a release named like it is quoted like any other value.
+  const command = `bun --no-env-file --no-install acf/launcher/launcher.ts install ${ref === undefined ? "<release>" : arg(ref)}${home === undefined ? "" : ` --home ${arg(home)}`}`
   return `${powershell ? "\n  (in PowerShell)" : ""}\n  ${command}${ref === undefined ? "\n  (replace <release> with the release to install)" : ""}`
 }
 
@@ -1642,11 +1642,11 @@ function declaredBun(clone: string, commit: string, bin: string, remedy: string)
   return declared
 }
 
-// Measured in the launcher's qualification (CP-ocp-118 13), in GB: a new slot took about 2.5 on Windows, where Bun
-// copies its packages, and about 0.2 on Linux, where Bun links them from its package cache; that cache, which the first
-// install fills, took about 2.3 on Windows and 2.7 on Linux.
+// Measured in the launcher's qualification (CP-ocp-118 13), in GB of 1024^3 bytes as the note prints them: a new slot
+// took about 2.5 on Windows, where Bun copies its packages, and about 0.2 on Linux, where Bun links them from its package
+// cache; that cache, which the first install fills, took about 2.3 on Windows and 2.5 on Linux.
 const SLOT_GB = { win32: 2.5, linux: 0.2 }
-const CACHE_GB = { win32: 2.3, linux: 2.7 }
+const CACHE_GB = { win32: 2.3, linux: 2.5 }
 
 function freeSpace(dir: string) {
   // Tests stand in a free-space figure.
@@ -1660,16 +1660,20 @@ function freeSpace(dir: string) {
   }
 }
 
-// A slot is the launcher's when it is a linked worktree of the clone: its .git is a file naming a folder in the clone's
-// worktrees folder. That folder may be missing (a pruned worktree); git then reports the slot unusable.
-function ownSlot(clone: string, dir: string) {
-  const file = path.join(dir, ".git")
-  if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false
-  const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(file, "utf8"))?.[1]
-  const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], clone)
-  if (!gitdir || common.code !== 0) return false
-  const real = (file: string) => (fs.existsSync(file) ? fs.realpathSync.native(file) : path.resolve(file))
-  return inside(real(path.resolve(dir, gitdir)), path.join(real(common.text.trim()), "worktrees"))
+// A slot is the launcher's when this home recorded it and the clone has a worktree registered at exactly that folder,
+// which has no link on its path. A worktree of the same clone that the user made there has no record; a checkout of
+// another repository has no registration.
+function ownSlot(L: Layout, clone: string, slot: Slot, state: State | undefined) {
+  if (state?.slots[slot] === undefined) return false
+  const dir = slotDir(L, slot)
+  try {
+    if (!same(fs.realpathSync.native(dir), dir)) return false
+  } catch {
+    return false
+  }
+  const list = git(["worktree", "list", "--porcelain"], clone)
+  if (list.code !== 0) return false
+  return list.text.split("\n").some((line) => line.startsWith("worktree ") && same(path.resolve(line.slice(9).trim()), path.resolve(dir)))
 }
 
 // Prepare steps 2-4 and 6-9: the commit, the slot, the packages, the migration set and a private smoke start.
@@ -1681,8 +1685,8 @@ async function prepareSlot(L: Layout, cfg: Config, state: State, ref: string, sl
   if (users.length) refuse(`slot ${slot} is in use (${users.map((proc) => summary(L, proc)).join("; ")}); close it and run again`)
   if (unknown.length && fs.existsSync(dir)) refuse(`Bun processes ${unknown.join(", ")} could not be read; the launcher cannot tell whether they use slot ${slot}`)
   const exists = fs.existsSync(path.join(dir, ".git"))
-  if (exists && !ownSlot(cfg.clone, dir))
-    refuse(`${dir} is not a worktree of the clone (${cfg.clone}); it may be a checkout of yours, which prepare would change. Move it out of the home, then run again.`)
+  if (exists && !ownSlot(L, cfg.clone, slot, state))
+    refuse(`${dir} is not a slot this launcher made: this home has no record of it, or the clone (${cfg.clone}) has no worktree registered there. It may be a checkout of yours, which prepare would change; move it out of the home, then run again.`)
   if (exists) {
     const status = git(["status", "--porcelain", "--untracked-files=no"], dir)
     if (status.code !== 0) refuse(`slot ${slot} is not a usable worktree (${status.err}); run git -C "${cfg.clone}" worktree repair, or remove ${dir}`)
@@ -1695,7 +1699,7 @@ async function prepareSlot(L: Layout, cfg: Config, state: State, ref: string, sl
   const typical = WIN ? SLOT_GB.win32 : SLOT_GB.linux
   const cache = WIN ? CACHE_GB.win32 : CACHE_GB.linux
   if (room !== undefined && room < (typical + cache) * 1024 ** 3)
-    say(`Note: ${(room / 1024 ** 3).toFixed(1)} GB is free. In the launcher's qualification a new slot took about ${typical} GB on ${WIN ? "Windows" : "Linux"}, and Bun's package cache, which the first install fills, about ${cache} GB. If the disk fills, bun install fails and slot ${slot} stays incomplete.`)
+    say(`Note: ${(room / 1024 ** 3).toFixed(1)} GB is free. In the launcher's qualification a new slot took about ${typical} GB on ${WIN ? "Windows" : "Linux"}, and Bun's package cache, which the first install fills, about ${cache} GB: about ${(typical + cache).toFixed(1)} GB in all when that cache does not yet hold the packages and is on this disk. If the disk fills, bun install fails and slot ${slot} stays incomplete.`)
   const held = state.pending && state.pending.operation !== "install"
   const bun = declaredBun(
     cfg.clone,
@@ -2096,7 +2100,7 @@ async function install(args: string[]) {
     say("Resuming the interrupted install.")
     // The record stays until this attempt's own switch replaces it or commits, so a refusal below leaves the same
     // command able to resume again.
-    if (state.slots[to.slot] === "ready" && slotHead(slotDir(L, to.slot)) === to.commit) resumed = to
+    if (state.slots[to.slot] === "ready" && slotHead(slotDir(L, to.slot)) === to.commit && ownSlot(L, cfg.clone, to.slot, state)) resumed = to
   }
   // The home's folders must be real, and nothing of this home may be running.
   bindingCheck(L, { settingsMayBeAbsent: true, dbMayBeAbsent: true, foldersMayBeAbsent: true })
@@ -2123,10 +2127,10 @@ async function install(args: string[]) {
   const slotA = slotDir(L, "a")
   // A .git entry is no proof that a folder is the launcher's: an independent checkout of the fork has one, and install
   // would check it out and install packages in it. A first install takes only an absent or empty, real folder; a slot
-  // this home recorded is taken again only if it is a worktree of the clone.
+  // this home recorded is taken again only if the clone has a worktree registered at exactly that folder.
   const slotStat = fs.lstatSync(slotA, { throwIfNoEntry: false })
   const slotFree = !slotStat || (slotStat.isDirectory() && !slotStat.isSymbolicLink() && fs.readdirSync(slotA).length === 0)
-  if (!resumed && !slotFree && !(state?.slots.a !== undefined && ownSlot(clone, slotA)))
+  if (!resumed && !slotFree && !ownSlot(L, state ? (readJson<Config>(L.configFile)?.clone ?? clone) : clone, "a", state))
     refuse(`${slotA} is in the way: it exists and is not a slot this launcher made, which install would create there. Nothing was written. Move it out of the home, then run install again.`)
   // The port, before anything is written, so a home with no free port is left as it was.
   const settings = readJson<Record<string, unknown>>(L.settings) ?? {}
@@ -2211,13 +2215,17 @@ async function prepare(args: string[]) {
   else {
     // Both ways only when the current build opens the database as it is too, which it need not after a copy made
     // before a migration is put back: it would migrate the copy again, and acf-rollback refuses that.
+    // acf-rollback also goes by the launcher's record of a migration made from the current build.
     const back = held ? undefined : plan(L, state, state.current.migrations)
+    const recorded = held ? undefined : migrationLine(state, state.current)
     say(
       !back
         ? "Database: this build opens it as it is."
-        : back.kind === "boot"
-          ? "Database: this build opens it as it is; it can switch both ways."
-          : `Database: this build opens it as it is; ${describe(state.current)} does not (${back.kind === "migrates" ? `it would migrate it: ${back.ids.join(", ")}` : back.reason}), so once you apply, acf-rollback cannot return to it.`,
+        : back.kind !== "boot"
+          ? `Database: this build opens it as it is; ${describe(state.current)} does not (${back.kind === "migrates" ? `it would migrate it: ${back.ids.join(", ")}` : back.reason}), so once you apply, acf-rollback cannot return to it.`
+          : recorded
+            ? `Database: this build opens it as it is. Once you apply, acf-rollback will not return to ${describe(state.current)}: the launcher recorded a migration made from it, and goes by that record.`
+            : "Database: this build opens it as it is; it can switch both ways.",
     )
   }
   for (const id of changedMigrations(state.current.migrations, prepared.build.migrations))

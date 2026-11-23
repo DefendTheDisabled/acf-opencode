@@ -65,10 +65,10 @@ the home, gives the service a port of its own, prepares the release in slot `a` 
 stops before it finishes, its commands may already be in the home but not on your `PATH`: run them by their full path,
 for example `~/acf-oc-home/acf-update status`, or in PowerShell `& "$HOME\acf-oc-home\acf-update.cmd" status`, and run
 `install` again from your clone as that prints. `prepare` notes when the free disk is less than a new slot and Bun's
-package cache took in the launcher's qualification: a slot about 2.5 GB on Windows, where packages are copied, and about
-0.2 GB on Linux, where they are linked from the cache; the cache, which the first install fills, about 2.3 GB on Windows
-and 2.7 GB on Linux. It does not refuse, and a slot whose install runs out of disk stays incomplete until a later
-`prepare`.
+package cache took in the launcher's qualification, which is what a first install needs while the cache is empty and on
+the same disk: a slot about 2.5 GB on Windows, where packages are copied, and about 0.2 GB on Linux, where they are
+linked from the cache; the cache, which the first install fills, about 2.3 GB on Windows and 2.5 GB on Linux. It does
+not refuse, and a slot whose install runs out of disk stays incomplete until a later `prepare`.
 
 Running `install` again from a newer clone, once a build is current and no switch is interrupted, replaces only the
 launcher's own files and the commands, and records the Bun it runs on. To change builds, use `prepare` and `apply`.
@@ -184,8 +184,8 @@ you made the copy is still in your clone:
 2. Move the home's `data` folder aside, keeping it, and put your copy in its place as `data`.
 3. Run `acf-update prepare <release>` with that release. Go on only if it succeeds and prints `Database: this build
    opens it as it is`; then run plain `acf-update apply`, without `--migrate`. If `prepare` refuses, or says the
-   release would migrate the database, it is not the release the copy was made with: do not apply, since `apply`
-   switches to whichever build was prepared last.
+   release would migrate the database, do not apply: `apply` switches to whichever build was prepared last. A release
+   that would migrate the copy is not the one the copy was made with; a refusal says what it refused.
 
 What was written to `data` after you made the copy, sessions included, is not in the restored home; the folder you
 moved aside still holds it. Until you apply, `acf` refuses to start the newer build on the copy, because that would

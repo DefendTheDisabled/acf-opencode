@@ -297,15 +297,24 @@ describe("install", () => {
       expect(git(theirs, "rev-parse", "HEAD")).toBe(commits.B)
       expect(fs.existsSync(path.join(theirs, "node_modules"))).toBe(false)
       expect(fs.readFileSync(path.join(theirs, "mine.txt"), "utf8")).toBe("untracked work\n")
-      // Nor does prepare take one in the other slot of an installed home.
+      // Nor does prepare take, in the other slot of an installed home, a worktree of the same clone that the user made:
+      // the clone has it registered there, but this home has no record of a slot b.
       const other = path.join(h.home, "slots", "b")
-      git(path.join(h.home, "slots"), "clone", "--quiet", "--no-checkout", c.root, "b")
-      git(other, "checkout", "--quiet", "--detach", commits.A)
-      const prepared = await h.run(["prepare", "v1.0.0-acf.2"])
-      expect(prepared.code, prepared.out).toBe(1)
-      expect(prepared.out).toContain("is not a worktree of the clone")
-      expect(git(other, "rev-parse", "HEAD")).toBe(commits.A)
-      expect(h.state().next).toBeUndefined()
+      git(c.root, "worktree", "add", "--quiet", "--detach", other, commits.A)
+      try {
+        const prepared = await h.run(["prepare", "v1.0.0-acf.2"])
+        expect(prepared.code, prepared.out).toBe(1)
+        expect(prepared.out).toContain("is not a slot this launcher made")
+        expect(git(other, "rev-parse", "HEAD")).toBe(commits.A)
+        expect(fs.existsSync(path.join(other, "node_modules"))).toBe(false)
+        expect(h.state().next).toBeUndefined()
+      } finally {
+        git(c.root, "worktree", "remove", "--force", other)
+      }
+      // A slot this home made is used again: prepare into b, then into b once more.
+      ok(await h.run(["prepare", "v1.0.0-acf.2"]))
+      ok(await h.run(["prepare", "dev"]))
+      expect(h.state().next.commit).toBe(commits.D)
     },
     T,
   )
@@ -698,6 +707,16 @@ describe("migrations", () => {
       expect(forward.code, forward.out).toBe(1)
       expect(forward.out).toContain("would migrate")
       expect(h.ledger()).toEqual(BASE)
+      // A later build with the same migrations opens the database, but the launcher keeps its record of the migration
+      // made from v1.0.0-acf.1: prepare promises no way back to it, and acf-rollback refuses by that record.
+      const later = await h.run(["prepare", "v1.0.0-acf.2", "--yes"])
+      ok(later)
+      expect(later.out).toContain("acf-rollback will not return to v1.0.0-acf.1")
+      expect(later.out).not.toContain("both ways")
+      ok(await h.run(["apply", "--yes"]))
+      const refused = await h.run(["rollback", "--yes"])
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("acf-rollback cannot return to v1.0.0-acf.1")
     },
     T,
   )
@@ -739,6 +758,12 @@ describe("disk", () => {
       expect(roomy.out).not.toContain("GB is free")
       // The ordinary prepare of a release pair says both ways.
       expect(roomy.out).toContain("it can switch both ways")
+      // Between a slot and a slot plus Bun's cache: the note comes, since a first install fills the cache too.
+      fs.writeFileSync(path.join(h.hooks, "free-bytes"), String((WIN ? 3 : 1) * 1024 ** 3))
+      const middle = await h.run(["prepare", "v1.0.0-acf.2", "--yes"])
+      ok(middle)
+      expect(middle.out).toContain(`${WIN ? "3.0" : "1.0"} GB is free`)
+      expect(middle.out).toContain("when that cache does not yet hold the packages")
       fs.writeFileSync(path.join(h.hooks, "free-bytes"), String(64 * 1024 ** 2))
       try {
         const low = await h.run(["prepare", "dev", "--yes"])
@@ -1314,7 +1339,10 @@ describe("run and wrappers", () => {
       const cmd = (file: string, args: string[] = [], env: Record<string, string> = {}) =>
         Bun.spawnSync({ cmd: ["cmd.exe", "/d", "/c", file, ...args], cwd: folder, env: { ...h.env, ...env } })
       expect(cmd(path.join(h.home, "acf.cmd")).exitCode).toBe(0)
-      expect(h.records_("client").at(-1).args).toEqual([folder])
+      // OpenCode's arguments pass unchanged (none here); it runs in the folder the wrapper was started from.
+      const client = h.records_("client").at(-1)
+      expect(client.args).toEqual([])
+      expect(fs.realpathSync(client.cwd)).toBe(fs.realpathSync(folder))
       const rollback = cmd(path.join(h.home, "acf-rollback.cmd"), [], { ACF_NO_PAUSE: "1" })
       expect(rollback.exitCode).toBe(1)
       expect(rollback.stderr.toString()).toContain("no previous build")
@@ -1945,13 +1973,20 @@ describe("printed commands", () => {
             ["v1.0.0-acf.1", path.join(base, "home with space")],
             ["@trial", path.join(base, "plain-home")],
             ["feat/a+b", path.join(base, "cost$5 home")],
+            ["<release>", path.join(base, "home with space")],
           ]
         : [
             ["v1.0.0-acf.1", path.join(base, "home with space")],
             ["@trial", path.join(base, "it's $HOME äö")],
             ["feat/a+b", path.join(base, "plain-home")],
+            ["<release>", path.join(base, "plain-home")],
           ]
       const prefix = "bun --no-env-file --no-install acf/launcher/launcher.ts install "
+      // With no release known, the placeholder and the note to replace it; a release named like it is not the placeholder.
+      const template: string = internal.installAgain(internal.layout(path.join(base, "plain-home")))
+      expect(template).toContain(`${prefix}<release> --home`)
+      expect(template).toContain("(replace <release> with the release to install)")
+      expect(internal.installAgain(internal.layout(path.join(base, "plain-home")), "<release>")).not.toContain("(replace <release>")
       let n = 0
       for (const [ref, folder] of cases) {
         const text: string = internal.installAgain(internal.layout(folder), ref)
