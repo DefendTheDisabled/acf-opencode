@@ -1,8 +1,10 @@
 // Author: Partner-GPT 2026-10-27 (one-home substrate checkpoint)
 // Edited by: Partner-GPT 2026-11-15T14:57-06:00 — CP-ocp-104 route/claim headers, frozen existing sender and headerless controls
-// Fake HTTP only: no service, model or process launch. The fake follows native admission at c990 (session.ts:156-191).
+// Edited by: Partner-GPT 2026-11-21T23:12-06:00 — verify sender-project WAL lifetime with matched unclosed-reader controls
+// Fake HTTP only: no service or model launch. The fake follows native admission at c990 (session.ts:156-191).
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
-import { mkdir, writeFile } from "node:fs/promises"
+import { Database, SQLiteError } from "bun:sqlite"
+import { mkdir, mkdtemp, readdir, readlink, realpath, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { RecordedWorkError, main, sendHome } from "./oc-interlink-v2.ts"
 import { DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, stateRoot } from "./v2/state.ts"
@@ -316,6 +318,119 @@ describe("CP-086 one-home resolution and observation substrate", () => {
     expect(bodies).toEqual([{ id: "msg_input", text: "hello", delivery: "queue" }])
     controller.abort(); expect(state.signal?.aborted).toBe(true)
   })
+})
+describe("sender project metadata WAL lifetime", () => {
+  type ExitMode = "normal" | "exit" | "throw"
+  const projectName = "fixture-from-wal"
+  const fault = "uncaught fixture error"
+  const budget = 100
+  const readSQL = "SELECT value FROM project_meta WHERE key = 'project_name'"
+  const linux = process.platform === "linux"
+
+  async function fixtureDescriptors(pid: number, dbPath: string) {
+    const db = await realpath(dbPath), table = `/proc/${pid}/fd`
+    const targets = new Set([db, `${db}-wal`, `${db}-shm`]), open: string[] = []
+    for (const fd of await readdir(table)) {
+      try {
+        const target = await readlink(join(table, fd))
+        if (targets.has(target)) open.push(target)
+      } catch (error) {
+        // An unrelated descriptor may close during the walk. A failed table read is not an empty table.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      }
+    }
+    return open
+  }
+
+  async function observeExit(mode: ExitMode, leak = false) {
+    const project = await mkdtemp(join(root, "sender-project-"))
+    const stateDir = join(project, ".state"), dbPath = join(stateDir, "sams.db")
+    await mkdir(stateDir)
+    const writer = new Database(dbPath, { create: true })
+    try {
+      expect(writer.query("PRAGMA journal_mode = WAL").get()).toEqual({ journal_mode: "wal" })
+      writer.run(`PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0; PRAGMA busy_timeout = ${budget}`)
+      expect(writer.query("PRAGMA busy_timeout").get()).toEqual({ timeout: budget })
+      writer.run("CREATE TABLE project_meta (key TEXT PRIMARY KEY, value TEXT)")
+      writer.run("INSERT INTO project_meta VALUES ('project_name', ?)", [projectName])
+      expect((await stat(`${dbPath}-wal`)).size).toBeGreaterThan(32)
+
+      const read = leak
+        ? `import { Database } from "bun:sqlite";
+           const db = globalThis.leakControl = new Database(".state/sams.db", { readonly: true, create: false });
+           console.log(db.query(${JSON.stringify(readSQL)}).get()?.value);`
+        : `import { senderProject } from ${JSON.stringify(new URL("./v2/query.ts", import.meta.url).href)};
+           console.log(await senderProject(process.cwd()));`
+      const leave = mode === "exit" ? "process.exit(17)"
+        : mode === "throw" ? `queueMicrotask(() => { throw new Error(${JSON.stringify(fault)}) })` : ""
+      // Gate exit until the holder sees the actual query result. Sample Linux descriptors before opening the gate.
+      const child = Bun.spawn([process.execPath, `--config=${join(import.meta.dir, "bunfig.toml")}`, "--no-env-file", "--no-install", "-e", `${read}\nawait Bun.stdin.text();\n${leave}`], {
+        cwd: project, env: { TEMP: project, TMP: project, TMPDIR: project,
+          ...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}) },
+        stdin: "pipe", stdout: "pipe", stderr: "pipe", windowsHide: true,
+      })
+      const watchdog = setTimeout(() => child.kill(), 7_000)
+      try {
+        const stderr = new Response(child.stderr).text(), stdout = child.stdout.getReader()
+        const decoder = new TextDecoder()
+        let ready = ""
+        while (!ready.includes("\n")) {
+          const chunk = await stdout.read()
+          if (chunk.done) throw new Error(`reader did not return the fixture row: ${await stderr}`)
+          ready += decoder.decode(chunk.value, { stream: true })
+        }
+        expect(ready.trim()).toBe(projectName)
+        // Small WAL checkpoints can finish before the Linux writer's first probe. Check the connection directly.
+        const open = linux ? await fixtureDescriptors(child.pid, dbPath) : []
+        if (linux) expect(child.exitCode).toBeNull()
+        child.stdin.end()
+        let maxMs = 0, busy = 0
+        // Leave the writer idle at the gate so it does not win the checkpoint's first lock attempt.
+        if (!linux) {
+          do {
+            await Bun.sleep(5)
+            const before = performance.now()
+            let acquired = false
+            try { writer.run("BEGIN IMMEDIATE"); acquired = true }
+            catch (error) {
+              if (!(error instanceof SQLiteError) || error.code !== "SQLITE_BUSY") throw error
+              busy++
+            }
+            maxMs = Math.max(maxMs, performance.now() - before)
+            if (acquired) writer.run("ROLLBACK")
+          } while (child.exitCode === null)
+        }
+        expect(await child.exited).toBe(mode === "throw" ? 1 : mode === "exit" ? 17 : 0)
+        const errors = await stderr
+        if (mode === "throw") expect(errors).toContain(`error: ${fault}`)
+        else expect(errors).toBe("")
+        return { open, maxMs, busy, fast: busy === 0 && maxMs < budget }
+      } finally {
+        clearTimeout(watchdog)
+        if (child.exitCode === null) child.kill()
+        await child.exited
+      }
+    } finally { writer.close(true) }
+  }
+
+  for (const mode of ["normal", "exit", "throw"] as const) {
+    const closed = linux ? "the real reader holds no fixture DB descriptors before exit" : "writer gets the WAL lock within 100 ms as the real reader leaves"
+    const unclosed = linux ? "the unclosed reader holds a fixture DB descriptor before exit" : "an unclosed read-only connection exceeds the same lock budget"
+    test(`${closed}: ${mode}`, async () => {
+      const proof = await observeExit(mode)
+      if (linux) expect(proof.open).toEqual([])
+      else expect(proof.fast, JSON.stringify(proof)).toBe(true)
+    }, 10_000)
+    // Match each termination path; use the same handle or lock observation for its opposite control.
+    test(`${unclosed}: ${mode}`, async () => {
+      const proof = await observeExit(mode, true)
+      if (linux) expect(proof.open).not.toEqual([])
+      else {
+        expect(proof.fast, JSON.stringify(proof)).toBe(false)
+        expect(proof.busy).toBeGreaterThan(0)
+      }
+    }, 10_000)
+  }
 })
 describe("CP-104 cooperative script origin headers", () => {
   function fixture() {
