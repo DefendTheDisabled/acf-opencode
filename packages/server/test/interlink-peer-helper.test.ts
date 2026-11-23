@@ -7,8 +7,9 @@ import {
   existsSync,
   linkSync,
   mkdirSync,
+  mkdtempSync,
   renameSync,
-  rmSync,
+  rmdirSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -39,14 +40,15 @@ const windows = process.platform === "win32"
 const caseSensitiveFolders =
   !windows ||
   (() => {
-    const probe = path.join(tmpdir(), `peer-case-capability-${process.pid}`)
+    // A folder this probe itself created, removed only if it did, and never recursively.
+    let probe: string | undefined
     try {
-      mkdirSync(probe)
+      probe = mkdtempSync(path.join(tmpdir(), "peer-case-capability-"))
       return Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", probe, "enable"]).exitCode === 0
     } catch {
       return false
     } finally {
-      rmSync(probe, { recursive: true, force: true })
+      if (probe !== undefined) rmdirSync(probe)
     }
   })()
 
@@ -919,12 +921,35 @@ check(
     // Valid but different: another home's saved setting names its declared file by another spelling of the same
     // file (relative to the data folder; on Windows also in another case, in an ordinary folder), and it enrolls.
     const b = await home(root, "Fixture-B")
-    await writeFile(b.database, "fixture")
     const spelling = windows ? path.basename(b.database).toUpperCase() : path.basename(b.database)
     await writeFile(path.join(b.config, "service-local.json"), JSON.stringify({ env: { OPENCODE_DB: spelling } }))
+    // Until the file exists no alias can be proved, so on Windows the two spellings must then agree exactly.
+    if (windows)
+      expect(await refusal(run("enroll", b))).toBe(
+        "The target's saved configuration does not establish the declared database path",
+      )
+    await writeFile(b.database, "fixture")
     expect(await run("enroll", b)).toMatchObject({ type: "enrolled", reused: false })
   },
   !caseSensitiveFolders,
+)
+
+check(
+  "N-T-HELPER/M5: a saved database spelling the driver would trim is refused before resolution can erase it",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    await writeFile(a.database, "fixture")
+    const config = path.join(a.config, "service-local.json")
+    // Windows path resolution drops the trailing space, naming the clean file; the start keeps it and refuses.
+    await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: `${a.database} ` } }))
+    expect(await refusal(run("enroll", a))).toBe(
+      "The saved database setting begins or ends with spaces, which the database driver would trim to another name; an enrolled start would refuse it",
+    )
+    expect([existsSync(a.vault), existsSync(a.lookup)]).toEqual([false, false])
+    // Opposite: the same file saved without the space enrolls.
+    await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: a.database } }))
+    expect(await run("enroll", a)).toMatchObject({ type: "enrolled", reused: false })
+  },
 )
 
 check("N-T-HELPER: the database shape is checked again under the held lease", async (root) => {

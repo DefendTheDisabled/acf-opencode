@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdirSync, rmSync } from "node:fs"
+import { mkdtempSync, rmdirSync } from "node:fs"
 import {
   chmod,
   cp,
@@ -32,14 +32,15 @@ async function sensitiveFolder(folder: string) {
 const caseSensitiveFolders =
   !windows ||
   (() => {
-    const probe = path.join(tmpdir(), `peer-case-capability-${process.pid}`)
+    // A folder this probe itself created, removed only if it did, and never recursively.
+    let probe: string | undefined
     try {
-      mkdirSync(probe)
+      probe = mkdtempSync(path.join(tmpdir(), "peer-case-capability-"))
       return Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", probe, "enable"]).exitCode === 0
     } catch {
       return false
     } finally {
-      rmSync(probe, { recursive: true, force: true })
+      if (probe !== undefined) rmdirSync(probe)
     }
   })()
 
@@ -261,6 +262,14 @@ check(
     await expect(run(["renew", ...otherChannel])).rejects.toThrow("service-local.json")
     await expect(run(escape("disable-startup", { "--channel": "other" }))).rejects.toThrow("service-local.json")
     await rm(live)
+    // On Windows the same registration listed in another case is still that file, and still refuses.
+    if (windows) {
+      const variant = path.join(f.state, "SERVICE-local.JSON")
+      await writeFile(variant, "{}")
+      await expect(run(["renew", ...otherChannel])).rejects.toThrow("SERVICE-local.JSON")
+      await expect(run(escape("disable-startup", { "--channel": "other" }))).rejects.toThrow("SERVICE-local.JSON")
+      await rm(variant)
+    }
     await unchanged(original)
     // The data and config folders moved aside, as during a repair: the escape does not need them.
     await rename(path.join(f.home, "data"), path.join(f.home, "data-aside"))
@@ -321,6 +330,37 @@ test.skipIf(!caseSensitiveFolders)(
     } finally {
       peerStore.stubWalk = false
       if (!windows) await chmod(root, 0o700)
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test.skipIf(windows)(
+  "N-T-ESCAPE (Linux): a home whose name ends in a backslash is another home; its own state is accepted",
+  async () => {
+    const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-peer-helper-"))
+    try {
+      // A trailing backslash is part of a Linux name, not a separator: these are two homes, both enrolled.
+      const plain = await fixture(root, "Fixture-home")
+      const marked = await fixture(root, "Fixture-home\\")
+      for (const home of [plain, marked])
+        expect(await run(["enroll", ...home.args])).toMatchObject({ type: "enrolled", reused: false })
+      const before = await Promise.all([plain, marked].map((home) => readFile(home.lookup)))
+      const escape = (action: string, state: string) => [
+        action,
+        ...["--home-root", marked.home, "--state-root", state, "--vault", marked.vault, "--channel", "local"],
+        "--confirm-stopped",
+      ]
+      await expect(run(escape("disable-startup", plain.state))).rejects.toThrow(
+        "The state folder does not belong to the commissioned home",
+      )
+      expect(await Promise.all([plain, marked].map((home) => readFile(home.lookup)))).toEqual(before)
+      // Opposite: the backslash-named home's own state is its own, and the escape disables and restores it.
+      expect(await run(escape("disable-startup", marked.state))).toMatchObject({ kind: "disabled-startup" })
+      expect(await run(escape("enable-startup", marked.state))).toMatchObject({ type: "enabled" })
+      expect(await Promise.all([plain, marked].map((home) => readFile(home.lookup)))).toEqual(before)
+    } finally {
+      await chmod(root, 0o700)
       await rm(root, { recursive: true, force: true })
     }
   },

@@ -41,9 +41,13 @@ function code(error: unknown) {
 
 // Resolved paths compare by exact whole components. `path.relative` ignores case on Windows, which would make case
 // twins in a case-sensitive folder one place; the namespace itself decides, through realpath, which spellings agree.
+// Only this platform's separator is stripped past the root: on Linux a trailing backslash is part of a name.
 const exact = (value: string) => {
   const normal = path.normalize(value)
-  return normal.length > path.parse(normal).root.length ? normal.replace(/[\\/]+$/, "") : normal
+  const root = path.parse(normal).root.length
+  let end = normal.length
+  while (end > root && normal[end - 1] === path.sep) end--
+  return normal.slice(0, end)
 }
 
 export function samePath(a: string, b: string) {
@@ -181,7 +185,9 @@ export async function requireNoRegistration(state: string, names: RecoveryTarget
   const found = await readdir(state).catch(() => {
     throw new OperatorError(`The target state folder ${JSON.stringify(state)} could not be listed for registrations.`)
   })
-  for (const name of new Set([...names, ...found.filter((entry) => registration.test(entry))])) {
+  // Windows names resolve without regard to case, so `SERVICE-local.JSON` is the actual `service-local.json`.
+  const listed = new RegExp(registration.source, process.platform === "win32" ? "i" : "")
+  for (const name of new Set([...names, ...found.filter((entry) => listed.test(entry))])) {
     const file = path.join(state, name)
     const present = await exists(file).catch(() => true)
     if (present && (!recovery || (await registrationLiveness(file).catch(() => "unknown")) !== "dead"))

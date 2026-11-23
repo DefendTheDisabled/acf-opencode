@@ -1,9 +1,9 @@
 // ACF: CP-ocp-114 (N-T-HELPER permission repair: actual FFI tightening and readback, refusals beside healthy controls).
 import { describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, renameSync, rmdirSync, rmSync, unlinkSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmdirSync, unlinkSync } from "node:fs"
 import { chmod, chown, link, mkdir, readdir, readFile, rename, rm, rmdir, symlink, unlink } from "node:fs/promises"
 import { tmpdir as tmpdirSync } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { tmpdir } from "../../../fixture/tmpdir.js"
 import { InterlinkNetworkStore as Store } from "../../../../src/acf/interlink/network/store.js"
 import { InterlinkNetworkIdentity } from "../../../../src/acf/interlink/network/identity.js"
@@ -39,14 +39,15 @@ async function sensitiveFolder(path: string) {
 const caseSensitiveFolders =
   windows &&
   (() => {
-    const probe = join(tmpdirSync(), `peer-case-capability-${process.pid}`)
+    // A folder this probe itself created, removed only if it did, and never recursively.
+    let probe: string | undefined
     try {
-      mkdirSync(probe)
+      probe = mkdtempSync(join(tmpdirSync(), "peer-case-capability-"))
       return Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", probe, "enable"]).exitCode === 0
     } catch {
       return false
     } finally {
-      rmSync(probe, { recursive: true, force: true })
+      if (probe !== undefined) rmdirSync(probe)
     }
   })()
 
@@ -563,6 +564,32 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
       }
     },
   )
+
+  test("C-4: a case-only rename of the bound data folder is a rename; an alias of it is the same folder", async () => {
+    await using root = await tmpdir("peer-case-rename-")
+    const f = await storeFixture(root.path)
+    try {
+      // Opposite first: an alias of the bound data folder resolves to it, and attach proceeds.
+      const alias = join(root.path, "Fixture-data-alias")
+      await symlink(f.pathsA.data, alias, windows ? "junction" : "dir")
+      expect("type" in f.vault.attach(f.referenceA, { ...f.pathsA, data: alias }, f.leaseA, f.clock)).toBe(false)
+      // The same folder object, renamed by case alone, no longer matches its binding.
+      const renamed = join(dirname(f.pathsA.data), "Opencode")
+      renameSync(f.pathsA.data, renamed)
+      let refusal: unknown
+      try {
+        f.vault.attach(f.referenceA, { ...f.pathsA, data: renamed }, f.leaseA, f.clock)
+      } catch (error) {
+        refusal = error
+      }
+      expect(refusal instanceof Store.StoreError && [refusal.cause, refusal.message]).toEqual([
+        "home-mismatch",
+        "The actual home, data or state folder does not match its binding",
+      ])
+    } finally {
+      f.vault.close()
+    }
+  })
 
   test("database containment compares exact final spellings: a lookalike sibling of the home is outside it", async () => {
     await using root = await tmpdir("peer-db-lookalike-")

@@ -397,13 +397,21 @@ async function requireDatabase(target: Target) {
       if (value.env?.OPENCODE_DB !== undefined) {
         if (typeof value.env.OPENCODE_DB !== "string" || value.env.OPENCODE_DB === ":memory:")
           throw new Error("Invalid target DB")
+        // The start's own spelling rule first, on the path it will use: resolving could erase a trailing space the
+        // database driver trims, which the start refuses.
+        const effective = path.resolve(target.data, value.env.OPENCODE_DB)
+        if (effective !== effective.trim())
+          throw new startup.OperatorError(
+            "The saved database setting begins or ends with spaces, which the database driver would trim to another name; an enrolled start would refuse it",
+          )
         // Both spellings in on-disk form, compared exactly: a case alias of the declared file agrees; a case twin
         // in a case-sensitive folder is another file and does not.
-        const saved = await startup.databasePath(path.resolve(target.data, value.env.OPENCODE_DB))
+        const saved = await startup.databasePath(effective)
         if (!startup.samePath(target.database, saved)) throw new Error("Target DB mismatch")
       }
       return
     } catch (error) {
+      if (error instanceof startup.OperatorError) throw error
       if (
         (error as NodeJS.ErrnoException).code === "ENOENT" &&
         !(await lstat(file).then(
