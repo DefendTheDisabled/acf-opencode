@@ -9,7 +9,10 @@ import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Effect } from "effect"
 import type { Interface, SessionID } from "./contract.js"
 
-/** The route a client names for itself: `tui` from the terminal's own client, `interlink-cli` from the script. */
+/**
+ * The route a client names for itself: `tui` from the terminal's own client and Mini's for what is typed into them,
+ * `command-line` from OpenCode's command line, `interlink-cli` from the script.
+ */
 export const CLIENT = AcfOrigin.headers.client
 /** The script's percent-encoded UTF-8 sender claim, kept as `claimedSender` and never parsed. */
 export const FROM = AcfOrigin.headers.from
@@ -82,6 +85,9 @@ export function classify(input: {
       ...via,
     }
   }
+  // ACF: OpenCode's command line names its route but not a person: a script may run it as well as the user.
+  if (input.client === AcfOrigin.channels.command)
+    return { kind: "unknown", channel: AcfOrigin.channels.command, at: input.at, ...via }
   return { kind: "unknown", channel: AcfOrigin.channels.api, at: input.at, ...via }
 }
 
