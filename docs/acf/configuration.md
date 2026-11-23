@@ -22,20 +22,27 @@ The fork ships the `/sub-instance-interlink` skill with its command-line client,
 a session by its ID, on their own service or on another one, and to set up and retire isolated test homes for trying a
 changed build; it works without native Interlink and grants no Interlink permission. A home run through the
 [launcher](launcher.md) needs no registration: each time it starts ACF, the launcher adds the current build's
-`acf/skills` through `OPENCODE_CONFIG_CONTENT` rather than a file; the skills your own configuration lists still load
-beside them. When two sources supply a skill of the same name, OpenCode uses the one from the source that loads last.
-The launcher's addition loads after your global and project configuration, so the bundled copy is used, with two
-exceptions: managed settings (system-wide configuration an administrator installs) load later still, so a skill they
-supply wins; and if your configuration itself lists the build's `acf/skills` folder, that entry keeps its earlier place,
-so a skill of the same name from a source that loads after it wins. [launcher.md](launcher.md) has the details. Without
-the launcher, the first-run guide's registration step lists `acf/skills` in a new home's `skills`; for an existing home,
-add the checkout's absolute `acf/skills` path to `skills` yourself.
+`acf/skills` through `OPENCODE_CONFIG_CONTENT`, an environment variable that holds a configuration document as text,
+rather than through a file; the skills your own configuration lists still load beside them. When more than one source
+supplies a skill of the same name, the one read last is used. OpenCode reads the `skill` and `skills` folders inside
+configuration folders (OpenCode's config folder and projects' `.opencode` folders) first, then the folders that `skills`
+entries list, in the order the configuration documents load; a folder listed twice keeps its first place. The launcher's
+document loads after your global and project configuration, so its bundled copy wins over your skills folders and your
+own `skills` entries, with two exceptions: a `skills` entry in managed settings (system-wide configuration an
+administrator installs), which load later still, wins; and if your configuration itself lists the build's `acf/skills`
+folder, that entry keeps its earlier place, so a folder listed after it that holds a skill of the same name wins.
+[launcher.md](launcher.md) describes the launcher's side. Without the launcher, the first-run guide's registration step
+lists `acf/skills` in a new home's `skills`; for an existing home, add the checkout's absolute `acf/skills` path to
+`skills` yourself.
 
 ## Settings that moved out of `experimental`
 
 Six settings moved from `experimental.*` to the top level: `interlink`, `permission_timeout`, `continue_loop_on_deny`,
-`work_dir`, `content_filter_fallback` and `cache_hold`. Their old names still work and log a deprecation warning; within
-one file, a valid top-level value replaces its old name. `experimental.acf_role_profiles` is ignored with a warning.
+`work_dir`, `content_filter_fallback` and `cache_hold`. Their old names still work and log a deprecation warning. Within
+one file, a valid top-level value replaces the old name's value, and an invalid one is skipped, leaving the old name's
+value in effect. `cache_hold` is the exception: any top-level value replaces the old one, and a malformed one turns
+holds off and is reported. Between files, the usual order of configuration sources applies.
+`experimental.acf_role_profiles` is ignored with a warning.
 
 ## Where OpenCode looks for configuration
 
@@ -67,21 +74,25 @@ server's connection timeout.
 _Off unless you turn it on with `cache_hold.enabled`; `agents.<name>.cache_hold` turns it on or off for one agent._ At
 [Claude API prices](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing), a cache read costs a
 tenth of the base input price or less, depending on the model, and a one-hour cache write costs twice the base input
-price. The Claude API keeps a cached prompt prefix for its TTL (time to live), five minutes by default and renewed each
-time the cache is read, and supports a one-hour TTL. Subagent work can outlast the five-minute default TTL; in ACF's own
-use it has stayed outstanding for more than an hour. When the waiting agent resumes after the cache expires, a long
-prompt prefix, in ACF's use often hundreds of thousands of tokens, may have to be written into the cache again. With
-this feature on, while an agent waits on a subagent, OpenCode sends a _hold_ before the cache expires: the agent's last
-eligible request again, with a short ping added, every 50 minutes by default and up to three times per wait, so the
-provider can read the prefix from the cache and keep it. Holds require OpenCode's native HTTP transport (not WebSocket),
-a supported request format, and explicit cache breakpoints whose TTLs exceed the hold interval. Five-minute breakpoints
-do not qualify at the default 50-minute interval. Set `providers.<id>.settings.cache.ttl` to `"1h"` to request a
-one-hour TTL on supported breakpoints. At the default INFO level, look for `prompt-cache-hold` in the service log (`acf
-debug paths log` prints its directory). `event=armed` confirms OpenCode captured a native HTTP request for a possible
-hold; its absence does not identify the transport. `event=read` records a full cache read, `event=miss` means a full
-read was not verified, and `event=declined` means the hold was not sent. OpenCode skips requests with server-side tools
-or other recognized options that can start additional work at the provider. It checks the hold response for cache usage
-and discards the reply content. The formats held are Anthropic Messages (Anthropic's API and Claude on Vertex), Amazon
+price. The Claude API keeps a cached prompt prefix for its TTL (time to live), counted from the start of the latest
+request that wrote or read it: five minutes by default, or one hour if the request asks for it. Subagent work can
+outlast the five-minute default TTL; in ACF's own use it has stayed outstanding for more than an hour. When the waiting
+agent resumes after the cache expires, a long prompt prefix, in ACF's use often hundreds of thousands of tokens, may
+have to be written into the cache again. With this feature on, while an agent waits on a subagent, OpenCode sends a
+_hold_: the agent's most recent model request again, if that request qualifies, with a short ping added, every 50
+minutes by default (`cache_hold.interval_seconds`) and up to three times per wait (`cache_hold.max_holds`, at most 8),
+so the provider can read the prefix from the cache and keep it. A later request that does not qualify, such as a retry
+or a fallback, cancels the captured one. OpenCode times each hold from the retention it expects from the breakpoints'
+TTL; it cannot tell whether the provider still holds the cache. Holds require OpenCode's native HTTP transport (not
+WebSocket), a supported request format, and explicit cache breakpoints (markers in the request that tell the provider
+where a reusable prefix ends) whose TTLs exceed the hold interval. Five-minute breakpoints do not qualify at the default
+50-minute interval. Set `providers.<id>.settings.cache.ttl` to `"1h"` to request a one-hour TTL on supported
+breakpoints. At the default INFO level, look for `prompt-cache-hold` in the service log (`acf debug paths log` prints
+its directory). `event=armed` confirms OpenCode captured a native HTTP request for a possible hold; its absence does not
+identify the transport. `event=read` records that the whole prefix was read from the cache, `event=miss` means that was
+not verified, and `event=declined` means the hold was not sent. OpenCode skips requests with server-side tools or other
+recognized options that can start additional work at the provider. It checks the hold response for cache usage and
+discards the reply content. The formats held are Anthropic Messages (Anthropic's API and Claude on Vertex), Amazon
 Bedrock Converse and OpenRouter Chat. The `anthropic` provider on Anthropic Messages needs no separate provider opt-in;
 other provider IDs, including Anthropic-compatible gateways, must each be enabled with
 `cache_hold.providers.<id>.enabled`. OpenAI requests are not held; support for caches without explicit breakpoints is
