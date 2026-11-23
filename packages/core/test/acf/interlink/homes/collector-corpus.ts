@@ -288,18 +288,18 @@ function sameJSON(left: unknown, right: unknown) {
 
 // ---- File identity: the same database across a kill and restart, calibrated against a replaced file. ----
 
-async function fileIdentity(file: string) {
+export async function fileIdentity(file: string) {
   const found = await stat(file, { bigint: true }).catch((cause: unknown) => {
     throw new Error(`The fixture database is unexpectedly absent: ${file}`, { cause })
   })
   requireFact(found.isFile() && found.ino !== 0n, "Expected a regular file with a native file identity")
   return { dev: String(found.dev), ino: String(found.ino), birth: String(found.birthtimeNs) }
 }
-type Identity = Awaited<ReturnType<typeof fileIdentity>>
-const sameFile = (left: Identity, right: Identity) => left.dev === right.dev && left.ino === right.ino && left.birth === right.birth
+export type Identity = Awaited<ReturnType<typeof fileIdentity>>
+export const sameFile = (left: Identity, right: Identity) => left.dev === right.dev && left.ino === right.ino && left.birth === right.birth
 
 /** The instrument's positive and confusable negative, in this run's private folder: same path, in place versus replaced. */
-async function calibrateIdentity(privateDir: string) {
+export async function calibrateIdentity(privateDir: string) {
   const probe = path.join(privateDir, "identity-probe.bin")
   const replacement = path.join(privateDir, "identity-probe.new")
   await writeFile(probe, "a", { flag: "wx" })

@@ -19,7 +19,14 @@ type ResolvedReply = { readonly text: string } | { readonly tool: Tool; readonly
  */
 export type ScriptedRejection = { readonly error: { readonly status: 400; readonly message: string } }
 type Reply = ResolvedReply | { readonly tool: Tool; readonly resolve: () => Promise<unknown> } | ScriptedRejection
-type ExactNotice = { readonly task: string; readonly before: string; readonly after: string }
+/**
+ * A native notice's whole input: its header item and its producer's body, exact except native timestamps. `before` and
+ * `after` surround the body's one timestamp; `spans` is the body's fixed text between any number of timestamps (none:
+ * the body itself, as the copy rule's notices have; two: an exposed expiry's send and stop times).
+ */
+type ExactNotice =
+  | { readonly task: string; readonly before: string; readonly after: string }
+  | { readonly task: string; readonly spans: readonly string[] }
 type NoticeCue = ExactNotice & { readonly role: "notice"; readonly paired?: { readonly label: string; readonly cue: ExactNotice } }
 type ReconcileCue = { readonly role: "reconcile-return"; readonly spans: readonly [string, string, string] }
 type FixtureInputCue = {
@@ -46,7 +53,8 @@ export type Intent = {
     | { readonly role: "user"; readonly text: string }
     | { readonly role: "title"; readonly text: string; readonly peer?: FixtureInputCue["peer"] }
     | { readonly role: "tool"; readonly after: string }
-    | { readonly role: "native-restart"; readonly after: string }
+    /** `from`: a copy resumes its source's interrupted call; the call was observed on the source's own address. */
+    | { readonly role: "native-restart"; readonly after: string; readonly from?: Side }
     | CancelContinuation
     | AcceptedCancelNotice
     | NoticeCue
@@ -223,15 +231,23 @@ export function matchesFixtureInput(input: string, cue: Pick<FixtureInputCue, "t
 
 export function matchesNotice(input: string, cue: ExactNotice) {
   const [header, body, ...extra] = input.split("\n")
-  // Except for the two native timestamps, require the entire input: header item, producer's body, nothing appended.
-  return (
-    extra.length === 0 &&
-    noticeHeader.exec(header)?.[1] === cue.task &&
-    body !== undefined &&
-    body.startsWith(cue.before) &&
-    body.endsWith(cue.after) &&
-    timeText.test(body.slice(cue.before.length, body.length - cue.after.length))
-  )
+  // Except for the native timestamps, require the entire input: header item, producer's body, nothing appended.
+  return extra.length === 0 && noticeHeader.exec(header)?.[1] === cue.task && body !== undefined &&
+    timedBody(body, "spans" in cue ? cue.spans : [cue.before, cue.after])
+}
+
+/** The body is exactly its fixed spans in order, each pair separated by one native timestamp. */
+function timedBody(body: string, spans: readonly string[]) {
+  const timeLength = "2000-01-01 00:00 +00:00".length
+  if (!spans.length || !body.startsWith(spans[0]!)) return false
+  let at = spans[0]!.length
+  for (const span of spans.slice(1)) {
+    if (!timeText.test(body.slice(at, at + timeLength))) return false
+    at += timeLength
+    if (body.slice(at, at + span.length) !== span) return false
+    at += span.length
+  }
+  return at === body.length
 }
 
 export function cancelOutcomeItem(text: string, task: string, outcome: string) {
@@ -385,8 +401,10 @@ export function scriptedModel(modelPort: number) {
         // distinct armed cue, not win a test-defined order that OpenCode does not promise.
         const matches = queue[side].flatMap((step, index) => {
           const cue = step.cue
+          // Only the copy may name a call observed on another (its source's) address.
+          const from = cue.role === "native-restart" && cue.from !== undefined && side === "copy" ? cue.from : side
           const previous =
-            "after" in cue ? observations.find((prior) => prior.side === side && prior.label === cue.after) : undefined
+            "after" in cue ? observations.find((prior) => prior.side === from && prior.label === cue.after) : undefined
           try {
             return [{ step, index, ...matchIntent(decoded, step, previous?.call) }]
           } catch {
@@ -460,11 +478,10 @@ export function scriptedModel(modelPort: number) {
      * A copied home's configuration: exactly its source home's own, with only the model address moved to `/copy/v1`, so
      * each request reaches the queue of the home that sent it. A labelled fixture deviation: neither K nor N reads it.
      */
-    copyConfig(source: unknown) {
+    copyConfig(source: unknown, from: "a" | "b") {
       const enabled = object(object(source).interlink).enabled
-      if (typeof enabled !== "boolean" ||
-        !(["a", "b"] as const).some((side) => isDeepStrictEqual(source, modelConfig(origin, side, password, enabled))))
-        throw new Error("A copy's configuration must be its source home's exact fixture configuration")
+      if (typeof enabled !== "boolean" || !isDeepStrictEqual(source, modelConfig(origin, from, password, enabled)))
+        throw new Error("A copy's configuration must be its named source home's exact fixture configuration")
       return modelConfig(origin, "copy", password, enabled)
     },
     enqueue,

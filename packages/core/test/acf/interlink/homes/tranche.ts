@@ -5,7 +5,8 @@ import { s74PromptDelay, type FirstTaskPromptEvent } from "../../../../../cli/sc
 import { InterlinkNetworkText } from "../../../../src/acf/interlink/network/text"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { offline, type KRows } from "../peer/h/read"
-import { H2C_STAGE_MS, H2D_CLOCK_STEP_TOLERANCE_MS, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
+import { COPY_CLOSED, H2C_STAGE_MS, H2D_CLOCK_STEP_TOLERANCE_MS, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
+import { calibrateIdentity, fileIdentity, type Identity, sameFile } from "./collector-corpus"
 import { seeds } from "../peer/h/seeds"
 import { downgradeAllowed, links, meets, verdicts, type Observation } from "../peer/h/verdicts"
 import {
@@ -52,7 +53,27 @@ const downgradeLocalPrompts = new Set(["Fixture NH4 first", "Fixture CTL6 busy"]
 const h2cClocks = ["free.start", "free.end", "held.start", "held.end"] as const
 const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossSide(name) !== undefined || isH2d(name) ||
   isR1m1(name) || waitingCase(name) !== undefined || plannedCrash(name) !== undefined || name === knownEnd || name === h2cCase ||
-  name === check2Case || downgradeFamily(name)
+  name === check2Case || downgradeFamily(name) || copyCase(name)
+const copyOwner = "K-FI-END-COPY-OWNER"
+const nh10 = "K-FI-NH10"
+const nh10Exposed = "K-FI-NH10 exposed"
+/** K's NH10 expiry reply cue: each home's own expiry notice for the owed item, armed by the plan. */
+const notDelivered = "was not delivered"
+/** N's links-off observation for a copy booting on its source's enrolment reference (`network/bootstrap.ts` prepare). */
+const copyMismatch = InterlinkNetworkText.failure("home-mismatch", "The enrollment reference does not name these folders and this vault")
+/**
+ * One notice the copy plans expect a home to tell a session (an expiry, the copy rule's holder or caller notice):
+ * armed before the boot that tells it, answered once, and settled before that session is polled or counted.
+ * `options`: the designed alternatives' exact notices, by name; the observed one names the header item.
+ */
+type CopyNotice = {
+  readonly side: Side
+  readonly label: string
+  readonly recipient: string
+  readonly reply: string
+  readonly options: readonly { readonly name: string; readonly task: string; readonly spans: readonly string[] }[]
+  readonly pair?: string
+}
 type Session = { readonly side: Side; readonly id: string }
 type Booted = { readonly child: Owned; readonly carrier: Carrier; readonly cuts: readonly Cut[] }
 type QuietWindow = {
@@ -204,7 +225,17 @@ export class TrancheDriver {
   /** K's copy plans: the third home, its source, the copy record and, after its fresh enrolment, its own identity. */
   #copy?: {
     readonly home: Home; readonly source: Pair; readonly record: unknown; readonly inherited: ReadonlySet<string>; enrolled?: Installed
+    /** The copy's own boots: each child, and whether it ran enrolled (an unenrolled boot takes no home lease). */
+    readonly boots: { readonly child: Owned; readonly enrolled: boolean; leased?: number }[]
+    /** The source's stopped K rows the copy took (equal to the copy's own, read before its first boot). */
+    readonly rows: KRows
   }
+  /** Each home's database file at its last stop or kill, by native file identity: a copy takes exactly that file. */
+  readonly #stoppedFiles = new Map<Side, { readonly database: string; readonly identity: Identity; readonly child: Owned }>()
+  readonly #copyNotices: CopyNotice[] = []
+  /** NH10 exposed: the killed task u's own stored in-flight claim and the reserved start r, from A's stopped file. */
+  #nh10?: { readonly u: string; readonly r: string }
+  #copyRestarted = false
   #serial = 0
 
   constructor(homes: Homes, model: Model, installed: Readonly<Record<Pair, Installed>>, caseID: Plan["case"]) {
@@ -306,6 +337,28 @@ export class TrancheDriver {
     this.boots.set(side, { child, carrier, cuts })
     this.#stopped.delete(side)
     this.#crashDatabase.delete(side)
+    if (side === "copy") this.#copy!.boots.push({ child, enrolled: this.#copy!.enrolled !== undefined })
+    if (copyCase(this.caseID)) this.beforeExpiry(side, ready.at)
+  }
+
+  /**
+   * NH10's expiry notices take their ordinary form only when the home started before the item's stored period ended:
+   * after it, native's restart form names neither cause (`dispatch.ts` expire). A late start is inconclusive, not a
+   * widened cue: the controller's ready time, a bound on the service's own start, must precede the stored end.
+   */
+  private beforeExpiry(side: Side, readyAt: number) {
+    // K-FI-NH10: A's restart and the copy's first boot, both after A's stopped `a.copied` reading.
+    const copied = this.snapshots["a.copied"]
+    const ends = this.caseID === nh10 && side !== "b" && copied && !this.#copy?.enrolled
+      ? [copied.outbox.find((row) => row.id === outcomeItem(this.metadata, "owed"))?.expires_at]
+      : this.caseID === nh10Exposed && side === "copy" && !this.#copy?.enrolled && this.#nh10
+        ? this.#copy!.rows.outbox.filter((row) => row.id === this.#nh10!.u || row.id === this.#nh10!.r).map((row) => row.expires_at)
+        : []
+    for (const end of ends) {
+      requireFact(typeof end === "number", "NH10's stored item period is missing")
+      if (readyAt + STOPPED_TIME_TOLERANCE_MS >= end)
+        throw new CaseInconclusive(`The ${side} home started after (or within ${STOPPED_TIME_TOLERANCE_MS} ms of) the item's stored period end; rerun`)
+    }
   }
 
   /**
@@ -487,8 +540,20 @@ export class TrancheDriver {
         birth, held, result, stopPath, exitedAt: ended.at, elapsedMs: ended.mono - started.mono,
       })
     } else {
+      if (copyCase(this.caseID)) await this.settleCopyNotices(side, undefined, 60_000)
       const stopPath = await this.homes.stop(boot.child)
       this.#stopPaths.set(side, { child: boot.child, path: stopPath })
+      if (copyCase(this.caseID)) {
+        await this.#recordStoppedFile(side, boot.child)
+        // The copy's boots: unenrolled, N refuses the copied reference before any home lease; enrolled, it takes its own.
+        const own = side === "copy" ? this.#copy?.boots.find((value) => value.child === boot.child) : undefined
+        if (side === "copy") {
+          requireFact(own, "The copy's boot was not recorded")
+          own.leased = boot.carrier.events.filter((event) => event.type === "cut" && event.name === "n.lease.acquired").length
+          requireFact(own.enrolled ? own.leased === 1 : own.leased === 0,
+            own.enrolled ? "The enrolled copy did not take its own home lease once" : "The unenrolled copy took a home lease")
+        }
+      }
       if (this.#s74Original?.boot === boot) {
         const { entered, response, call } = this.#s74Original
         requireFact(stopPath === "registration" && !this.s74Events(boot, entered.item, "elapsed").length,
@@ -529,14 +594,162 @@ export class TrancheDriver {
       : `fixture:scripted@${project}:${id}`
   }
 
-  private armNativeRestart(side: Side, unfinished: Response, call: string) {
-    requireFact(unfinished.recipient && !this.#wakeRestart, "The interrupted call needs its one original native session")
-    this.model.abandonCompletion(side, unfinished.label)
+  /** `from`: NH10 exposed's copy resumes the turn its source A was killed in; the call was A's, on A's address. */
+  private armNativeRestart(side: Side, unfinished: Response, call: string, from?: Pair) {
+    requireFact(unfinished.recipient && !this.#wakeRestart && (from === undefined || side === "copy"),
+      "The interrupted call needs its one original native session")
+    this.model.abandonCompletion(from ?? side, unfinished.label)
     unfinished.consumed = true
     const label = this.#label()
     const reply = "Fixture resume acknowledged"
-    this.model.enqueue(side, { label, cue: { role: "native-restart", after: unfinished.label }, reply: { text: reply } })
+    this.model.enqueue(side, { label, cue: { role: "native-restart", after: unfinished.label, ...(from ? { from } : {}) },
+      reply: { text: reply } })
     this.#wakeRestart = { label, session: unfinished.recipient, call, reply }
+  }
+
+  /**
+   * NH10 exposed: the kill bound to u's own stored claim. A's stopped file holds exactly one task row for the killed
+   * call, claimed in flight once and never decided, and the start r it sent before; no other outbound row.
+   */
+  private async bindExposedClaim(database: string, caller: string, call: string) {
+    const rows = offline(database)
+    const r = outcomeItem(this.metadata, "r")
+    const claimed = rows.outbox.filter((row) => row.local_session === caller && row.local_call === call)
+    requireFact(claimed.length === 1, "A's stopped file must hold the killed call's one stored claim")
+    const u = claimed[0]!
+    requireFact(u.kind === "task" && u.delivery === "owed" && u.in_flight !== null && u.attempts === 1 && u.id !== r &&
+      rows.outbox.length === 2 && rows.outbox.some((row) => row.id === r && row.kind === "start"),
+      "The kill must bind u's own committed claim, in flight and undecided, beside the start r")
+    this.#nh10 = { u: u.id, r }
+    await writeNew(path.join(this.homes.run.privateDir, "nh10-killed-claim.json"), {
+      call, caller, u: { id: u.id, delivery: u.delivery, in_flight: u.in_flight, attempts: u.attempts, first_sent_at: u.first_sent_at,
+        expires_at: u.expires_at }, r,
+    })
+  }
+
+  /** A notice body's fixed text between its native timestamps (each rendered at time 0, then split there). */
+  private spans(text: string, times: number) {
+    const spans = text.split(InterlinkText.localTime(0))
+    requireFact(spans.length === times + 1, "Unexpected native notice layout")
+    return spans
+  }
+
+  /**
+   * The plan's reply to a copy-plan notice. The copy rule's holder notice (`notice.endedBy`, cause `copy`) names the
+   * other home by N's label, or by its ServiceID when N holds no label at the sweep (`InterlinkPeerScope.serverLabel`):
+   * two exact designed alternatives, the observed one recorded. NH10's expiry is rendered from A's stopped `a.copied`
+   * row: A names B and its last attempt; the copy, whose links are off, names B by ServiceID and N's home-mismatch cause.
+   */
+  private armCopyNotice(side: Side, step: Extract<Step, { step: "reply" }>) {
+    const reply = step.with
+    requireFact("text" in reply && !step.hold, "A copy plan's notice reply is a plain text answer")
+    if (step.to === COPY_CLOSED) {
+      const owner = this.caseID === copyOwner
+      requireFact(side === "copy" && this.#copy && (owner || this.caseID === nh10), "Only the copy's holder notice says the task belongs to its home")
+      const task = outcomeItem(this.metadata, owner ? "t" : "inbound")
+      const holder = foundSession(this.sessions, owner ? "b.holder" : "a.holder", owner ? "b" : "a").id
+      const other: Pair = owner ? "a" : "b"
+      const options = ([["label", this.home(other).name], ["service", this.installed[other].service]] as const)
+        .map(([name, peer]) => ({ name, task, spans: this.spans(InterlinkText.notice.endedBy(task, peer, 0, "copy"), 0) }))
+      return this.#armCopyNotices({ side, label: this.#label(), recipient: holder, reply: reply.text, options })
+    }
+    requireFact(this.caseID === nh10 && (side === "a" || side === "copy"), "Only NH10's two homes' expiry replies are commissioned")
+    const owed = outcomeItem(this.metadata, "owed")
+    const caller = foundSession(this.sessions, "a.caller", "a").id
+    const row = this.snapshots["a.copied"]?.outbox.find((candidate) => candidate.id === owed)
+    requireFact(row && row.kind === "task" && row.delivery === "owed" && row.in_flight === null && row.local_session === caller,
+      "NH10's owed item must be A's stopped owed task, not in flight")
+    const observed = object(row.last_observation).observation
+    const last = side === "a" ? typeof observed === "string" ? observed : undefined : InterlinkText.peer.linksOffNote(copyMismatch)
+    const peer = side === "a" ? this.home("b").name : this.installed.b.service
+    const text = InterlinkText.peer.outcome.expired({ id: owed, kind: row.kind, task: null, expires_at: 0,
+      first_sent_at: row.first_sent_at === null ? null : 0, admission: row.admission }, peer, false, 0, last)
+    return this.#armCopyNotices({ side, label: this.#label(), recipient: caller, reply: reply.text,
+      options: [{ name: "expiry", task: owed, spans: this.spans(text, 1) }] })
+  }
+
+  /**
+   * NH10 exposed, the harness's to answer (K's note): before the copy's first boot, the two inherited items' expiry
+   * notices to A's caller, rendered from the stopped rows the copy took. u was claimed in flight when A was killed, so
+   * the copy's recovery leaves it uncertain (exposed); r keeps its stored delivery and admission. Both may be told and
+   * promoted together, so they are a pair.
+   */
+  private armExposedExpiries() {
+    const ids = this.#nh10
+    const copy = this.#copy
+    requireFact(ids && copy && !copy.enrolled && !this.#copyNotices.length, "NH10 exposed arms its two expiries once, before the copy's first boot")
+    const caller = foundSession(this.sessions, "a.caller", "a").id
+    const last = InterlinkText.peer.linksOffNote(copyMismatch)
+    const notices = ([ids.u, ids.r] as const).map((id): CopyNotice => {
+      const row = copy.rows.outbox.find((candidate) => candidate.id === id)
+      requireFact(row && row.local_session === caller && (row.delivery === "owed" || row.delivery === "uncertain"),
+        "NH10 exposed's inherited items must be A's caller's live items")
+      const exposed = row.delivery === "uncertain" || row.in_flight !== null
+      const text = InterlinkText.peer.outcome.expired({ id, kind: row.kind, task: null, expires_at: 0,
+        first_sent_at: row.first_sent_at === null ? null : 0, admission: row.admission }, this.installed.b.service, exposed, 0, last)
+      const times = exposed && row.admission !== "reserved" && row.first_sent_at !== null ? 2 : 1
+      return { side: "copy", label: this.#label(), recipient: caller, reply: "Fixture expiry read",
+        options: [{ name: id === ids.u ? "u" : "r", task: id, spans: this.spans(text, times) }] }
+    })
+    this.#armCopyNotices(...notices)
+  }
+
+  /** NH10 exposed, after the copy's enrolment: its one copy-rule notice to A's caller, naming u and r in either order. */
+  private armCopiedNotice() {
+    const ids = this.#nh10
+    requireFact(ids && this.#copy?.enrolled && !this.#copyNotices.length, "NH10 exposed arms its copied notice once, after the enrolment")
+    const caller = foundSession(this.sessions, "a.caller", "a").id
+    const orders = [["u-first", [ids.u, ids.r]], ["r-first", [ids.r, ids.u]]] as const
+    this.#armCopyNotices({ side: "copy", label: this.#label(), recipient: caller, reply: "Fixture copied read",
+      options: orders.map(([name, order]) => ({ name, task: order[0], spans: this.spans(InterlinkText.peer.outcome.copied(order), 0) })) })
+  }
+
+  #armCopyNotices(...notices: CopyNotice[]) {
+    requireFact(notices.length === 1 || (notices.length === 2 && notices[0]!.side === notices[1]!.side &&
+      notices[0]!.recipient === notices[1]!.recipient && notices[0]!.reply === notices[1]!.reply &&
+      notices.every((notice) => notice.options.length === 1) && notices[0]!.options[0]!.task !== notices[1]!.options[0]!.task),
+      "Only a real pair of notices to the same session may share one answer")
+    for (const notice of notices) {
+      const other = notices.find((candidate) => candidate !== notice)
+      const exact = (option: CopyNotice["options"][number]) => ({ task: option.task, spans: option.spans })
+      const cue: Intent["cue"] = notice.options.length === 1
+        ? { role: "notice", ...exact(notice.options[0]!), ...(other ? { paired: { label: other.label, cue: exact(other.options[0]!) } } : {}) }
+        : { role: "either", options: notice.options.map((option) => ({ name: option.name, cue: { role: "notice" as const, ...exact(option) } })) }
+      this.model.enqueue(notice.side, { label: notice.label, cue, reply: { text: notice.reply } })
+      this.#copyNotices.push(other ? { ...notice, pair: other.label } : notice)
+    }
+  }
+
+  /**
+   * Answered copy-plan notices: the scripted model's own match (and the alternative it names), the recipient idle, then
+   * the exact notice and its successful reply selected by native identity, re-run unchanged on the stopped file.
+   */
+  private async settleCopyNotices(side: Side, recipient: string | undefined, within: number) {
+    const due = this.#copyNotices.filter((notice) => notice.side === side && (recipient === undefined || notice.recipient === recipient))
+    for (const notice of due) {
+      const observed = await seen(this.model, notice.label, within)
+      const option = notice.options.length === 1 ? notice.options[0] : notice.options.find((value) => value.name === observed.alternative)
+      requireFact(option, "The copy notice's waking input matched none of its designed alternatives")
+      await idle(this.home(side), notice.recipient)
+      const exact = { task: option.task, spans: option.spans }
+      const select = (source: Source) =>
+        nativeNoticeReceipt(source, notice.recipient, option.task, (text) => matchesNotice(text, exact), notice.reply)
+      const receipt = await select(this.home(side))
+      this.#replay(side, `copy notice ${notice.label}`, receipt, select)
+      await writeNew(path.join(this.homes.run.privateDir, `notice-proof-${notice.label}.json`), {
+        side, option: option.name, pair: notice.pair ?? null, receipt,
+      })
+      this.#copyNotices.splice(this.#copyNotices.indexOf(notice), 1)
+    }
+  }
+
+  /** NH10 exposed: the copy's native restart of A's killed turn, answered once on the copy's own address. */
+  private async settleCopyRestart() {
+    const restart = this.#wakeRestart
+    if (this.caseID !== nh10Exposed || !restart || this.#copyRestarted) return
+    await seen(this.model, restart.label, 60_000)
+    await idle(this.home("copy"), restart.session)
+    this.#copyRestarted = true
   }
 
   private s74Events(boot: Booted, item: string | undefined, phase: FirstTaskPromptEvent["phase"]) {
@@ -705,14 +918,81 @@ export class TrancheDriver {
     requireFact(copyCase(this.caseID) && step.to === "copy" && !this.#copy && !this.boots.has(from) && !this.#preK.has(from) &&
       !this.#held.has(from) && !this.#unready.has(from), "Only K's copy plans copy one stopped fixture home, once")
     const source = this.home(from)
+    // The exact file the source's last stop or kill left: same path and the same native file, before and after.
+    const database = await this.homes.offlineDatabase(source)
+    const stopped = this.#stoppedFiles.get(from)
     const crashed = this.#crashDatabase.get(from)
-    if (crashed !== undefined)
-      requireFact(await this.homes.offlineDatabase(source) === crashed, "The copy must take the exact stopped fixture database")
-    const { home, record } = await this.homes.copy(source, "FixtureCopy", (config) => this.model.copyConfig(config))
+    requireFact(stopped && stopped.database === database && stopped.child === this.#stopped.get(from) &&
+      (crashed === undefined || crashed === database), "The copy must take the exact database its source stopped with")
+    const calibration = await calibrateIdentity(this.homes.run.privateDir)
+    const before = await fileIdentity(database)
+    requireFact(sameFile(stopped.identity, before), "The source's database was replaced after its stop")
+    const rows = offline(database)
+    const ids = storedIDs(database)
+    const { home, record } = await this.homes.copy(source, "FixtureCopy", (config) => this.model.copyConfig(config, from),
+      [this.model.password])
+    requireFact(sameFile(before, await fileIdentity(database)), "The source's database was replaced during the copy")
+    // The copy's own database, read before any boot: the source's stopped K rows and native sessions and inputs.
+    const target = await this.homes.offlineDatabase(home)
+    const copied = offline(target)
+    const copiedIDs = storedIDs(target)
+    requireFact(canonicalJSON(copied) === canonicalJSON(rows) &&
+      canonicalJSON([...copiedIDs.sessions].sort()) === canonicalJSON([...ids.sessions].sort()) &&
+      canonicalJSON([...copiedIDs.inputs].sort()) === canonicalJSON([...ids.inputs].sort()),
+      "The copy's database does not hold its source's stopped rows")
     const inherited = new Set([...this.sessions].flatMap(([name, value]) => value.side === from ? [name] : []))
-    this.#copy = { home, source: from, record, inherited }
+    // Each inherited name's session, the same ID, held in both stopped files.
+    for (const name of inherited) {
+      const id = foundSession(this.sessions, name, from).id
+      requireFact(ids.sessions.has(id) && copiedIDs.sessions.has(id), `The copy does not hold the source's session ${name}`)
+    }
+    // `offlineDatabase` proved `database` is this root's canonical path; the record names files by the home's roots.
+    const relative = path.relative(source.roots.home, source.roots.database)
+    const files = record.files.filter((file) => file.path === relative || file.path === `${relative}-wal`)
+    requireFact(files.some((file) => file.path === relative), "The copy record must hash the source's main database file")
+    this.#copy = { home, source: from, record, inherited, boots: [], rows }
     this.facts["copy.project"] = home.roots.project
     this.facts["copy.at"] = record.endedAt
+    await writeNew(path.join(this.homes.run.privateDir, "copy-binding.json"), {
+      scope: "The copy's source database bound from its last stop through the copy; the copy read stopped before its first boot",
+      source: from, database, identity: { stop: stopped.identity, before, calibration }, files,
+      rows: digest(canonicalJSON(rows)), sessions: ids.sessions.size, inputs: ids.inputs.size, inherited: [...inherited],
+    })
+  }
+
+  /**
+   * The copy plans' adapter witnesses (not K's verdicts): every armed notice answered; the copy's boots as planned,
+   * unenrolled without a home lease and links off for N's home-mismatch, enrolled with its own; NH10 exposed's copy
+   * resumed A's killed turn once, text only, on its own stopped file.
+   */
+  private async proveCopy() {
+    const copy = this.#copy
+    requireFact(copy && !this.#copyNotices.length, "A copy plan's armed notice was not answered")
+    const plannedBoots = this.caseID === copyOwner ? [true] : [false, true]
+    requireFact(copy.boots.map((boot) => boot.enrolled).join() === plannedBoots.join() && copy.boots.every((boot) => boot.leased !== undefined),
+      "The copy's boots differ from the plan's: unenrolled first (NH10s), then enrolled")
+    let off: unknown
+    if (this.caseID !== copyOwner) {
+      off = links(this.status["copy.off.own"] ?? "")
+      requireFact(object(off).type === "links-off" && object(off).cause === copyMismatch,
+        "The unenrolled copy's links line must name N's home-mismatch for the copied reference")
+    }
+    let restart: unknown
+    if (this.caseID === nh10Exposed) {
+      const restarted = this.#wakeRestart
+      requireFact(restarted && this.#copyRestarted && !this.boots.has("copy"), "NH10 exposed's copy must have resumed A's killed turn")
+      restart = await stoppedRestartReceipt(this.home("copy"), restarted.session, restarted.call, restarted.reply, "kill")
+    }
+    await writeNew(path.join(this.homes.run.privateDir, "copy-proof.json"), {
+      boots: copy.boots.map(({ enrolled, leased, child }) => ({ enrolled, leased, pid: child.process.pid, birth: child.birth })),
+      off: off ?? null, restart: restart ?? null,
+    })
+  }
+
+  /** A copy plan's stopped or killed home: its exact database file, by native identity, for a later copy. */
+  async #recordStoppedFile(side: Side, child: Owned) {
+    const database = await this.homes.offlineDatabase(this.home(side))
+    this.#stoppedFiles.set(side, { database, identity: await fileIdentity(database), child })
   }
 
   /** The stopped copy's one fresh enrolment (K's `helper copy enroll`): N's own helper, as A and B were enrolled. */
@@ -945,8 +1225,20 @@ export class TrancheDriver {
         ...undecided.map((fact) => `${fact.name}`)].join("; ")}`)
   }
   reply(side: Side, step: Extract<Step, { step: "reply" }>) {
+    // K's copy plans: a home's own notice (an expiry, the copy rule's holder notice), armed before the boot that tells it.
+    if (copyCase(this.caseID) && (step.to === COPY_CLOSED || step.to === notDelivered)) return this.armCopyNotice(side, step)
     const label = this.#label()
     const strict = strictCue(this.caseID)
+    // K's copy plans: A's inbound task from B's caller (NH10), and B's holder's return to A (END-COPY-OWNER).
+    const copyPeer = this.caseID === nh10 && side === "a" && step.to === "Fixture held"
+      ? { kind: "task" as const, from: this.fixtureSender("b.caller", "b"), clockLabel: this.home("b").name }
+      : this.caseID === copyOwner && side === "a" && step.to === "Fixture owner back"
+        ? { kind: "return" as const, task: outcomeItem(this.metadata, "t"), from: this.fixtureSender("b.holder", "b"),
+          clockLabel: this.home("b").name }
+        : undefined
+    // NH10 exposed's in-turn task is A's own prompt (a plain exact cue); every other copy-plan A reply is a peer input.
+    requireFact(!copyCase(this.caseID) || side !== "a" || copyPeer || (this.caseID === nh10Exposed && step.to === "Fixture begin u"),
+      "A copy plan's A reply must be its exact peer input")
     const slow = this.caseID === s74 && side === "a" && (step.to === s74Bodies.local || step.to === s74Bodies.peer)
       ? this.s74Reservation(step.to === s74Bodies.local ? "local" : "peer") : undefined
     const resumed = this.caseID === s72Control && side === "b"
@@ -962,14 +1254,14 @@ export class TrancheDriver {
     // H2c's exchange is local to B: x tasks and messages y, y returns to x. Each cue names its exact local sender.
     const h2c = this.caseID === h2cCase ? h2cInput(step.to) : undefined
     requireFact(this.caseID !== h2cCase || (h2c && side === "b" && !step.hold), "Unexpected H2c reply operand")
-    const peer = h2c ? this.h2cPeer(h2c) : strict && (side === "b" || returned) && this.caseID !== s74 && !localPrompt ? {
+    const peer = copyPeer ?? (h2c ? this.h2cPeer(h2c) : strict && (side === "b" || returned) && this.caseID !== s74 && !localPrompt ? {
       kind: returned ? "return" as const : message ? "message" as const : "task" as const,
       ...(returned ? { task: outcomeItem(this.metadata, "t") } : start || preKStart ? { task: outcomeItem(this.metadata, "s") } : {}),
       from: this.fixtureSender(returned ? "b.h" : "a.caller", returned ? "b" : "a"),
       clockLabel: this.home(returned ? "b" : "a").name,
     } : closeMessage ? {
       kind: "message" as const, from: this.fixtureSender("b.s", "b"), clockLabel: this.home("b").name,
-    } : localWake ? { kind: "message" as const, from: this.fixtureSender("a.x", "a", false) } : undefined
+    } : localWake ? { kind: "message" as const, from: this.fixtureSender("a.x", "a", false) } : undefined)
     const cue: Intent["cue"] = slow?.cue ?? (strict ? {
       role: "fixture-input", text: step.to,
       ...(peer ? { peer } : {}),
@@ -1092,11 +1384,28 @@ export class TrancheDriver {
       await seen(this.model, reply.label)
       const created = await nativePeerRecipient(this.home("b"), meta.id, this.installed.a.service)
       await this.settle("b", created)
-      // A plan with no B holder (R1H2 done) binds the created session to B's own prepared project instead.
-      if (this.sessions.get("b.holder")?.side === "b")
-        await startedInProject(this.home("b"), foundSession(this.sessions, "b.holder", "b").id, created)
-      else await startedInHomeProject(this.home("b"), created)
-      await firstTurn(this.home("b"), created, "Fixture H start title", reply.text)
+      // The start's actual creation, project and first turn gate this call: each is re-run unchanged on B's stopped
+      // file before scoring (§28), not left a live-only success.
+      const item = meta.id
+      const sender = this.installed.a.service
+      const text = reply.text
+      const creation = (source: Source) => peerStartCreated(source, item, sender)
+      const live = await creation(this.home("b"))
+      requireFact(live.recipient === created, "The started session is not the one holding A's attested start")
+      this.#replay("b", `start ${item} creation`, live, creation)
+      // A plan with no B holder (R1H2 done) binds the created session to B's own prepared project instead: the live
+      // anchors (the linked setup's sessions) must still be there stopped; a later session in the project may join them.
+      const holder = this.sessions.get("b.holder")?.side === "b" ? foundSession(this.sessions, "b.holder", "b").id : undefined
+      const anchors = holder === undefined ? (await startedInHomeProject(this.home("b"), created)).anchors : undefined
+      const project = async (source: Source) => {
+        if (holder !== undefined) return startedInProject(source, holder, created)
+        const found = await startedInHomeProject(source, created)
+        requireFact(anchors!.every((id) => found.anchors.includes(id)), "The start's project anchors are not all held stopped")
+        return { project: found.project, directory: found.directory }
+      }
+      this.#replay("b", `start ${item} project`, await project(this.home("b")), project)
+      const turn = (source: Source) => firstTurn(source, created, "Fixture H start title", text)
+      this.#replay("b", `start ${item} first turn`, await turn(this.home("b")), turn)
       reply.recipient = created
       reply.consumed = true
       this.#startRecipient = created
@@ -1580,7 +1889,10 @@ export class TrancheDriver {
       const exchange = phase !== undefined && this.boots.has("b") && Object.hasOwn(this.facts, `${phase[0]}.ready.ms`) &&
         (phase[0] === "held") === this.#guards.has("guard") &&
         (phase[1] === "start" || Object.hasOwn(this.facts, `${phase[0]}.start`))
-      requireFact((grace || release || waiting || slow || branch || exchange) && !Object.hasOwn(this.facts, step.as),
+      // NH10: each home's start, just after it, against the owed item's stored period end (K's inconclusive check).
+      const started = this.caseID === nh10 && ((step.as === "a.started" && this.boots.has("a") && Boolean(this.#copy)) ||
+        (step.as === "copy.started" && this.boots.has("copy") && !this.#copy?.enrolled))
+      requireFact((grace || release || waiting || slow || branch || exchange || started) && !Object.hasOwn(this.facts, step.as),
         "Expected only the named fixture clock")
       // S75's stopped timing proof needs A's own wall/monotonic reading before the release; its pair closes after A's reply.
       if (release) {
@@ -1610,6 +1922,11 @@ export class TrancheDriver {
         // K-CTL-6: B's K-aware boot after the pre-K one writes the one missing report; A's notice is armed first.
         const reupgrade = this.caseID === ctl6 && side === "b" && step.boot === undefined && this.facts["b.prek.stop"] !== undefined
         if (reupgrade) await this.armTaskClose()
+        // NH10 exposed: the copy's notices to A's caller, the harness's to answer, armed before the boot that tells them.
+        if (this.caseID === nh10Exposed && side === "copy") {
+          if (this.#copy?.enrolled) this.armCopiedNotice()
+          else this.armExposedExpiries()
+        }
         await this.start(side, step.boot, step.as)
         await this.settleRetirementNotices(side)
         if (reupgrade) await this.settleTaskClose()
@@ -1628,6 +1945,7 @@ export class TrancheDriver {
           this.#returnExpiry = undefined
         }
         if (this.caseID === s72Control && side === "b") await this.proveResumedStart()
+        if (side === "copy") await this.settleCopyRestart()
         if (this.caseID === s74 && side === "a" && this.#s74Starts.size) {
           requireFact(this.#s74Proved.size === 2 && this.#wakeRestart, "Both delayed first turns and native restart reply must have been observed")
           await seen(this.model, this.#wakeRestart.label)
@@ -1692,6 +2010,13 @@ export class TrancheDriver {
       }
       case "until": {
         const args = resolvePlanArgs(step.args, this.observation, this.sessions)
+        // K's copy plans poll sessions their homes' notices and returns wake: answer those first, so no status poll's
+        // turn shares a request with one (each is a distinct exact cue), then poll.
+        if (copyCase(this.caseID)) {
+          const id = prepared(step.session)
+          await this.settleCopyNotices(side, id, step.within ?? 60_000)
+          await this.settle(side, id)
+        }
         const result = await until(async () => {
           const { result } = await this.call(side, prepared(step.session), "session_status", args)
           requireFact(result.state === "completed", "Native status poll did not complete")
@@ -1768,9 +2093,13 @@ export class TrancheDriver {
         const stop = this.#fixtureStop
         const wake = wakeBoot(this.caseID)
         if (this.caseID === s75) requireFact(stop?.boot === boot, "The close-report kill must follow the commissioned native Stop")
-        const unserved = wake && this.#pending("a", "Fixture go")
+        // NH10 exposed: the in-turn task u, killed after its claim committed; the copy, not A, resumes that turn.
+        const exposed = this.caseID === nh10Exposed
+        const unserved = wake ? this.#pending("a", "Fixture go") : exposed ? this.#pending("a", "Fixture begin u") : undefined
         if (wake) requireFact(unserved && unserved.call?.name === "wake" && unserved.recipient === prepared("a.x"),
           "The exact native wake call must be in turn on the killed boot")
+        if (exposed) requireFact(unserved && unserved.call?.name === "u" && unserved.recipient === prepared("a.caller"),
+          "NH10 exposed's task u must be in turn on the killed boot")
         const cut = await boot.carrier.cut(step.cut, cursor, "kill")
         const killed = await boot.carrier.crash(cut)
         requireFact(killed.child === boot.child, "The cut did not exit its own exact boot")
@@ -1780,11 +2109,14 @@ export class TrancheDriver {
         this.#stopPaths.set(side, { child: boot.child, path: "crash" })
         this.#forgetBoot(side, boot)
         await writeNew(path.join(this.homes.run.privateDir, `killed-${side}-${step.cut}.json`), { cut, ...retired })
-        if (this.caseID === s75 || this.caseID === s74 || wake || downgradeFamily(this.caseID))
+        if (this.caseID === s75 || this.caseID === s74 || wake || downgradeFamily(this.caseID) || exposed)
           requireFact(retired.registration === "removed", "Planned crash did not leave its exact still-matching registration")
+        if (copyCase(this.caseID)) await this.#recordStoppedFile(side, killed.child)
         if (unserved) {
           const issued = await seen(this.model, unserved.label)
-          this.armNativeRestart(side, unserved, `FixtureCall${issued.call}`)
+          const call = `FixtureCall${issued.call}`
+          if (exposed) await this.bindExposedClaim(retired.database, unserved.recipient!, call)
+          this.armNativeRestart(exposed ? "copy" : side, unserved, call, exposed ? "a" : undefined)
         }
         if (stop) {
           const response = await stop.answer
@@ -1928,6 +2260,16 @@ export class TrancheDriver {
         return
       }
       case "notices": {
+        if (copyCase(this.caseID)) {
+          // The copy plans' counts (zero included): each home's own notices to the named session, every expected one
+          // answered first; counted by exact ID live and re-counted from the stopped home before scoring.
+          const id = prepared(step.session)
+          await this.settleCopyNotices(side, id, 60_000)
+          if (side === "copy") await this.settleCopyRestart()
+          const task = step.item === undefined ? undefined : outcomeItem(this.metadata, step.item)
+          const contains = step.contains
+          return this.#countNotices(side, step.as, id, task, `text contains ${JSON.stringify(contains)}`, (text) => text.includes(contains))
+        }
         if (isR1m1(this.caseID)) {
           const id = prepared(step.session)
           const restart = this.caseID === r1m1Restart
@@ -2062,6 +2404,7 @@ export class TrancheDriver {
         notice: notice.item, waking: notice.receipt?.id, wake,
       })
     }
+    if (copyCase(this.caseID)) await this.proveCopy()
     requireFact(!this.#failureFact, "A requested post-rerun failure count was not observed")
     requireFact(!this.#retirementNotices.length, "A commissioned native retirement reply was not witnessed")
     requireFact(this.#markedWindows === windowMarks(this.caseID).length && (!this.#markedWindows || this.#quietWindow?.finish),

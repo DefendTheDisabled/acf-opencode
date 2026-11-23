@@ -42,7 +42,13 @@ export const initialCases = {
   "h-r1h2-done": "K-FI-R1H2 done",
   "h-nh4p": "K-FI-NH4 (p)",
   "h-ctl6": "K-CTL-6",
+  "h-copy-owner": "K-FI-END-COPY-OWNER",
+  "h-nh10": "K-FI-NH10",
+  "h-nh10-exposed": "K-FI-NH10 exposed",
 } as const
+
+/** K's copy plans: their runs also allocate the copy home's own port. */
+export const copySuites: readonly string[] = ["h-copy-owner", "h-nh10", "h-nh10-exposed"]
 
 /** K's downgrade plans: their runs also name the verified pre-K source. */
 export const preKSuites: readonly string[] = ["h-r1h2", "h-r1h2-hazard", "h-nh4p", "h-ctl6"]

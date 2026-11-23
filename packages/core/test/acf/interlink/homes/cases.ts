@@ -1,6 +1,6 @@
 // CP-ocp-115: explicit functional lanes. H failure cases belong to their owning case adapters.
 import path from "node:path"
-import { isSuite, preKSuites, type Suite } from "../../../../../cli/script/interlink-homes-suites"
+import { copySuites, isSuite, preKSuites, type Suite } from "../../../../../cli/script/interlink-homes-suites"
 import { meets } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
 import { collectorCorpus, corpusRows, unrecordedLaunch, unrecordedRows } from "./collector-corpus"
@@ -357,6 +357,8 @@ async function execute(suite: Suite, file: string) {
   const run = await loadRun(file)
   // A pre-K source is part of exactly K's downgrade runs: verified at allocation, named nowhere else.
   if ((run.prek !== undefined) !== preKSuites.includes(suite)) throw new Error("The pre-K source belongs to K's downgrade suites only")
+  // The copy home's fresh port is allocated with the run, before any home exists, and only for K's copy plans.
+  if ((run.ports.copy !== undefined) !== copySuites.includes(suite)) throw new Error("The copy port belongs to K's copy suites only")
   const schedule = initialSuite(suite) ? trancheCases(suite) : corpusSuite(suite) ? corpusCases(suite)
     : suite === "pilot" ? [pilotCase] : [...pairCases(), ...(suite === "smoke" ? smokeCases(windows) :
       suite === "n-registry-control" ? [registryControlCase] : suite === "n-address-control" ? [addressControlCase] : [])]

@@ -106,6 +106,24 @@ async function newHome(
   })
 }
 
+/** The copy's two rewritten documents may differ from their source's only at these paths (the labelled deviation). */
+export const copyRewrites = {
+  serviceConfig: ["env.OPENCODE_DB", "password", "port"],
+  configuration: ["providers.fixture.settings.baseURL"],
+} as const
+
+/** A document's SHA-256 with every named secret string replaced, keys sorted: comparable, and no password recorded. */
+export function redactedDigest(value: unknown, secrets: readonly string[]) {
+  const stable = (item: unknown): string => {
+    if (typeof item === "string") return JSON.stringify(secrets.includes(item) ? "<redacted>" : item)
+    if (Array.isArray(item)) return `[${item.map(stable).join(",")}]`
+    if (item !== null && typeof item === "object")
+      return `{${Object.keys(item).sort().map((key) => `${JSON.stringify(key)}:${stable((item as Record<string, unknown>)[key])}`).join(",")}}`
+    return JSON.stringify(item)
+  }
+  return createHash("sha256").update(stable(value)).digest("hex")
+}
+
 /** Every JSON path whose value differs between two parsed documents, for the copy record. */
 export function jsonChanges(before: unknown, after: unknown, at = ""): string[] {
   const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -298,7 +316,7 @@ export class Homes {
    * database is edited. Every file is hashed on both sides, so the record shows nothing else changed. The fixture vault
    * stays where it is, outside every home: the copied reference names the same one.
    */
-  async copy(source: Home, name: string, rewriteConfig: (config: unknown) => unknown) {
+  async copy(source: Home, name: string, rewriteConfig: (config: unknown) => unknown, secrets: readonly string[] = []) {
     const port = this.run.ports.copy
     if (!this.#homes.has(source) || source.s74Project || port === undefined || [...this.#homes].some((home) => home.port === port))
       throw new Error("A copy needs a home created here and the manifest's unassigned copy port")
@@ -357,6 +375,15 @@ export class Homes {
     const savedConfig: unknown = JSON.parse(await readFile(source.configuration, "utf8"))
     const config = rewriteConfig(savedConfig)
     await writeNew(configuration, config)
+    // What landed on disk, re-read: exactly the intended documents, differing from the source's only where allowed.
+    const writtenService: unknown = JSON.parse(await readFile(serviceConfig, "utf8"))
+    const writtenConfig: unknown = JSON.parse(await readFile(configuration, "utf8"))
+    const serviceChanged = jsonChanges(savedService, writtenService).sort()
+    const configChanged = jsonChanges(savedConfig, writtenConfig).sort()
+    if (!isDeepStrictEqual(writtenService, service) || !isDeepStrictEqual(writtenConfig, config) ||
+      serviceChanged.join() !== copyRewrites.serviceConfig.join() || configChanged.join() !== copyRewrites.configuration.join())
+      throw new Error("The copy's rewritten documents differ from their source's beyond the labelled deviation")
+    const hidden = [...secrets, password, typeof savedService.password === "string" ? savedService.password : ""].filter(Boolean)
     const offProject = source.offProject && path.join(roots.project, path.relative(source.roots.project, source.offProject))
     const home: Home = Object.freeze({
       name,
@@ -380,8 +407,10 @@ export class Homes {
       endedAt: Date.now(),
       files,
       rewritten: {
-        serviceConfig: { path: path.relative(roots.home, serviceConfig), changed: ["port", "password", "env.OPENCODE_DB"] },
-        configuration: { path: path.relative(roots.home, configuration), changed: jsonChanges(savedConfig, config) },
+        serviceConfig: { path: path.relative(roots.home, serviceConfig), changed: serviceChanged,
+          source: redactedDigest(savedService, hidden), copy: redactedDigest(writtenService, hidden) },
+        configuration: { path: path.relative(roots.home, configuration), changed: configChanged,
+          source: redactedDigest(savedConfig, hidden), copy: redactedDigest(writtenConfig, hidden) },
       },
       emptied: [path.relative(source.roots.home, source.roots.tmp), path.relative(source.roots.home, source.roots.work)],
       vault: { path: this.run.vault, outsideBoth: true },

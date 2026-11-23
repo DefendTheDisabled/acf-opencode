@@ -158,6 +158,8 @@ export function plannedCrash(name: Plan["case"]) {
   if (name === "K-FI-S74") return { home: "a", cut: "k.tx.before-commit" } as const
   if (name === "K-FI-S75") return { home: "b", cut: "k.report.before-write" } as const
   if (wakeBoot(name)) return { home: "a", cut: "il.admit.after-enqueue" } as const
+  // NH10's exposed items: A dies after u's claim commits, before any byte; its copy finds u in flight.
+  if (name === "K-FI-NH10 exposed") return { home: "a", cut: "k.claim.after-commit" } as const
 }
 
 /** Resolve the intended uncreated session from K's stopped reservation, not a live typed read or title search. */
@@ -299,6 +301,11 @@ export function downgradeSteps(plan: Plan) {
         return `call:${step.home}:${step.session}:${step.tool}:${String(args.kind)}${"target_project" in args ? ":start" : ""}:${step.as}`
       }
       case "until": return `until:${step.home}:${step.session}:${step.as ?? ""}:${JSON.stringify(step.args)}:${JSON.stringify(step.until)}`
+      // The copy plans' own steps.
+      case "clock": return `clock:${step.as}`
+      case "copy": return `copy:${step.from}:${step.to}`
+      case "notices":
+        return `notices:${step.home}:${step.session}:${step.item ?? ""}:${step.contains}:${step.as}`
       default: return `${step.step}:unexpected`
     }
   })
@@ -431,6 +438,85 @@ export function validateDowngrade(plan: Plan) {
     throw new Error(`K's downgrade plan ${plan.case} differs from the step sequence this adapter was reviewed against`)
 }
 
+/** K's three copy plans as wired against this adapter, at K's `7bf700a0ed`, step by step. */
+const copyPlans: Partial<Record<Plan["case"], readonly string[]>> = {
+  "K-FI-END-COPY-OWNER": [
+    "session:a:a.caller", "session:b:b.holder",
+    "reply:b:Fixture owner:text",
+    "call:a:a.caller:interlink:task:t",
+    "settle:b:b.holder",
+    accepted("t"),
+    "stop:b", "copy:b:copy", "helper:copy:enroll:enrolment", "start:b",
+    "reply:copy:the task belongs to the home that accepted it:text",
+    "start:copy",
+    'until:copy:b.holder::{"mode":"peers"}:{"scopes":"ended","cause":"copy"}',
+    "reply:a:Fixture owner back:text",
+    "call:b:b.holder:interlink:return:return",
+    'until:a:a.caller::{"mode":"task","task":{"item":"t"}}:{"task":"returned"}',
+    "settle:a:a.caller",
+    "stop:copy", "read:copy:copy", "stop:b", "read:b:b", "stop:a", "read:a:a",
+  ],
+  "K-FI-NH10": [
+    "session:a:a.holder", "session:a:a.caller", "session:b:b.caller", "session:b:b.holder",
+    "reply:a:Fixture held:text",
+    "call:b:b.caller:interlink:task:inbound",
+    "settle:a:a.holder",
+    "stop:b",
+    "call:a:a.caller:interlink:task:owed",
+    "stop:a", "read:a:a.copied", "copy:a:copy",
+    "reply:a:was not delivered:text", "start:a", "clock:a.started",
+    "reply:copy:was not delivered:text", "start:copy", "clock:copy.started",
+    'until:copy:a.holder:copy.off.own:{}:{"links":"links-off"}',
+    'until:copy:a.caller::{"mode":"peers"}:{"items":0}',
+    "notices:copy:a.caller:owed:was not delivered:copy.expiry",
+    "notices:copy:a.caller:owed:links to other services are off:copy.expiry.off",
+    "stop:copy", "read:copy:copy.off",
+    'until:a:a.caller::{"mode":"peers"}:{"items":0}',
+    "notices:a:a.caller:owed:was not delivered:a.expiry",
+    "notices:a:a.caller:owed:(last: :a.expiry.last",
+    "notices:a:a.caller:owed:links to other services are off:a.expiry.off",
+    "helper:copy:enroll:enrolment",
+    "reply:copy:the task belongs to the home that accepted it:text",
+    "start:copy",
+    'until:copy:a.holder::{"mode":"peers"}:{"scopes":"ended","cause":"copy"}',
+    "stop:copy", "read:copy:copy", "stop:a", "read:a:a",
+  ],
+  "K-FI-NH10 exposed": [
+    "session:a:a.caller", "session:b:b.h",
+    "reply:b:Fixture NH10 start:text",
+    "call:a:a.caller:interlink:task:start:r",
+    "arm:a:k.claim.after-commit/kill/once",
+    "reply:a:Fixture begin u:tool:u",
+    "prompt:a:a.caller:Fixture begin u",
+    "killed:a:k.claim.after-commit",
+    "copy:a:copy", "start:copy", "session:copy:copy.view",
+    'until:copy:copy.view:copy.off.own:{}:{"links":"links-off"}',
+    'until:copy:copy.view::{"mode":"peers"}:{"items":0}',
+    "notices:copy:a.caller::delivery unknown:unknown",
+    "notices:copy:a.caller::reserved it and had not finished:reserved",
+    "notices:copy:a.caller::was not delivered:not",
+    "stop:copy", "read:copy:copy.off",
+    "helper:copy:enroll:enrolment", "start:copy",
+    'until:copy:copy.view::{"mode":"peers"}:{"scopes":"ended","cause":"copy"}',
+    "notices:copy:a.caller::This home is a copy of another:copied",
+    "stop:copy", "read:copy:copy", "stop:b", "read:b:b",
+  ],
+}
+/** The copy plans' behaviour digests (`downgradeBehaviour`) at K's `7bf700a0ed`: any changed operand is refused. */
+const copyDigests: Partial<Record<Plan["case"], string>> = {
+  "K-FI-END-COPY-OWNER": "4e6ca7e309f1c186baa5a3e5d28500e3798f46607a2d72c2a9072fb4a5a9d1e5",
+  "K-FI-NH10": "fe94db5c7f3abdfa57ae3b161db26dc934e3603b67bb607754f6371ee05e6895",
+  "K-FI-NH10 exposed": "ec15433f89b342f5b97cb6a7a856b406838972ccd4c6aa974bc0bc1e7baceb9f",
+}
+
+/** K's copy plans: the exact operands and step sequence this adapter was wired to; a changed plan is refused, not adapted. */
+export function validateCopy(plan: Plan) {
+  if (!copyCase(plan.case) || downgradeBehaviour(plan) !== copyDigests[plan.case])
+    throw new Error(`K's copy plan ${plan.case} differs in a behaviour-bearing operand from the plan this adapter was wired to`)
+  if (downgradeSteps(plan).join("\n") !== copyPlans[plan.case]!.join("\n"))
+    throw new Error(`K's copy plan ${plan.case} differs from the step sequence this adapter was wired to`)
+}
+
 /** K's check-1 fixture step names its stopped home by `of`, never `home`; only A's later profile end is commissioned. */
 export function nFixtureOperand(step: Step) {
   if (step.step !== "n-fixture" || "home" in step || step.of !== "a" || step.name !== "later-profile-end")
@@ -462,6 +548,12 @@ export function selectedPlan(suite: InitialSuite): Plan {
     validateDowngrade(plan)
   } else if (plan.steps.some((step) => step.step === "start" && step.boot?.build !== undefined))
     throw new Error("Only K's downgrade plans boot the pre-K build")
+  const copied = copyCase(plan.case)
+  if (copied) {
+    // The exact wired sequence (validateCopy) decides every operand; this only admits the step kinds.
+    for (const step of ["copy", "clock", "notices", "prompt"] as const) allowed.add(step)
+    validateCopy(plan)
+  }
   if (isH2b(plan.case)) for (const step of ["elapse", "store-hold", "store-release", "probe"] as const) allowed.add(step)
   if (suite === "h-h2b-closed") allowed.add("seed")
   const loss = listenerLossSide(plan.case)
@@ -507,7 +599,10 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if (!allowed.has(step.step)) throw new Error(`Step ${step.step} is outside this tranche proof`)
     if ("home" in step && selectedSide(step.home) === "copy" && !copyCase(plan.case))
       throw new Error("Only K's copy plans name a copy home")
-    if (step.step === "helper") {
+    if (step.step === "helper" && copied) {
+      if (step.action !== "enroll" || step.home !== "copy" || step.as !== "enrolment" || step.background || step.when)
+        throw new Error("A copy plan commissions only the copy's own synchronous enrolment")
+    } else if (step.step === "helper") {
       const side = receiverCrashCut(plan.case) || waiting ? "a" : "b"
       if (step.action !== "retire" || step.background || step.when || step.home !== side || suite === "h-s72-control" || wake || suite === "h-s75" || s74 || waiting === "restored")
         throw new Error("Only the assigned synchronous stopped fixture retirement is commissioned")
@@ -541,7 +636,10 @@ export function selectedPlan(suite: InitialSuite): Plan {
     }
     if (step.step === "seed" && (step.home !== "b" || step.item !== "s" || step.seed !== "close-reserved-start"))
       throw new Error("Only K's named stopped H2b seed is commissioned")
-    if (step.step === "notice" || step.step === "notices") {
+    if (copied && (step.step === "notice" || step.step === "notices")) {
+      // validateCopy fixed every copy-plan count's home, session, item and text.
+      if (step.step !== "notices" || step.session !== "a.caller") throw new Error("No exact native notice count for this copy plan")
+    } else if (step.step === "notice" || step.step === "notices") {
       const item = step.item === "note" || step.item === "queued"
       const r1 = isR1m1(plan.case) && (suite === "h-r1m1-restart"
         ? step.item === "t" && step.contains === "but its return was not delivered" &&

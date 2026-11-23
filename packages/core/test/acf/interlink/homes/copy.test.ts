@@ -71,6 +71,26 @@ test("a copy is the stopped home byte for byte except its service config and mod
   }
 })
 
+test("a copy's rewritten documents: only the allowed paths change, and their recorded digests hold no password", async () => {
+  const { parent, homes, a, rewrite } = await fixture()
+  try {
+    // A rewrite that also changes another field is refused before any copy record exists.
+    const wider = (value: unknown) => ({ ...(rewrite(value) as object), extra: true })
+    await expect(homes.copy(a, "FixtureWider", wider)).rejects.toThrow("beyond the labelled deviation")
+    const secret = "FixtureModelSecret"
+    const { home, record } = await homes.copy(a, "FixtureCopy", rewrite, [secret])
+    expect(record.rewritten.serviceConfig.changed).toEqual(["env.OPENCODE_DB", "password", "port"])
+    expect(record.rewritten.configuration.changed).toEqual(["providers.fixture.settings.baseURL"])
+    for (const digest of [record.rewritten.serviceConfig.source, record.rewritten.serviceConfig.copy,
+      record.rewritten.configuration.source, record.rewritten.configuration.copy]) expect(digest).toMatch(/^[0-9a-f]{64}$/)
+    expect(record.rewritten.configuration.source).not.toBe(record.rewritten.configuration.copy)
+    const written = JSON.stringify(record)
+    for (const password of [a.password, home.password]) expect(written.includes(password)).toBe(false)
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
+})
+
 test("a copy refuses a home that is not proved stopped, a busy tmp folder and a run with no copy port", async () => {
   const { parent, run, homes, a, rewrite } = await fixture()
   try {

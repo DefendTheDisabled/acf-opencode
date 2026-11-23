@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
 import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first-prompt"
-import { plans, type Plan, type Step } from "../peer/h/plans"
+import { COPY_CLOSED, plans, type Plan, type Step } from "../peer/h/plans"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
-  copyCase, downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateDowngrade, validateH2c, wakeBoot,
+  copyCase, downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, wakeBoot,
   windowPlan } from "./tranche-operands"
 
 /** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
@@ -244,6 +244,39 @@ test("K's downgrade plans: the reviewed sequences pass; a moved pre-K boot, chan
   expect(() => validateDowngrade(changed("K-FI-S72", (steps) => {
     steps.push({ step: "start", home: "b", boot: { build: "pre-K" } })
   }))).toThrow()
+})
+
+test("K's copy plans: the wired sequences pass; a changed operand, moved copy or second copy is refused", () => {
+  const copies = ["h-copy-owner", "h-nh10", "h-nh10-exposed"] as const
+  for (const suite of copies) {
+    const plan = selectedPlan(suite)
+    expect(copyCase(plan.case)).toBe(true)
+    expect(() => validateCopy(plan)).not.toThrow()
+  }
+  expect(plannedCrash("K-FI-NH10 exposed")).toEqual({ home: "a", cut: "k.claim.after-commit" })
+  // The copy taken before its source stopped.
+  expect(() => validateCopy(changed("K-FI-NH10", (steps) => {
+    const copy = at(steps, (step) => step.step === "copy")
+    const [moved] = steps.splice(copy, 1)
+    steps.splice(at(steps, (step) => step.step === "stop" && step.home === "a"), 0, moved!)
+  }))).toThrow()
+  // A second copy.
+  expect(() => validateCopy(changed("K-FI-END-COPY-OWNER", (steps) => {
+    steps.splice(at(steps, (step) => step.step === "copy") + 1, 0, { step: "copy", from: "b", to: "copy" } as Step)
+  }))).toThrow()
+  // The holder's cue changed back to the copy's caller wording.
+  expect(() => validateCopy(changed("K-FI-NH10", (steps) => {
+    const index = at(steps, (step) => step.step === "reply" && step.home === "copy" && step.to === COPY_CLOSED)
+    steps[index] = { ...steps[index], to: "this home is a copy of another" } as Step
+  }))).toThrow()
+  // A count's expected text changed.
+  expect(() => validateCopy(changed("K-FI-NH10 exposed", (steps) => {
+    const index = at(steps, (step) => step.step === "notices" && step.as === "reserved")
+    steps[index] = { ...steps[index], contains: "reserved it" } as Step
+  }))).toThrow()
+  // The copy plans stay outside the downgrade and other families.
+  expect(() => validateCopy(plans["K-FI-R1H2"] as Plan)).toThrow()
+  expect(() => validateDowngrade(plans["K-FI-NH10"] as Plan)).toThrow()
 })
 
 test("a downgrade plan's behaviour-bearing operands are all checked; only its documentary reasons may differ", () => {

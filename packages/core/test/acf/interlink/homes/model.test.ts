@@ -116,6 +116,59 @@ test("the exact native restart cue must be the new tail and name the earlier iss
     expect(() => matchIntent({ ...body, messages }, step, 7)).toThrow("Latest native input")
 })
 
+test("a notice's fixed spans: exact with no timestamp, with two, and the one-timestamp form unchanged", () => {
+  const at = "2000-01-01 00:00 +00:00"
+  const task = "msg_000000"
+  const header = `[Interlink notice · task ${task} · ${at}]`
+  // No timestamp: the copy rule's notices are exact text.
+  const copied = InterlinkText.peer.outcome.copied(["msg_1", "msg_2"])
+  expect(matchesNotice(`${header}\n${copied}`, { task, spans: [copied] })).toBe(true)
+  for (const wrong of [`${header}\n${copied} `, `${header}\n${InterlinkText.peer.outcome.copied(["msg_2", "msg_1"])}`,
+    `${header.replace(task, "msg_000001")}\n${copied}`, `${header}\n${copied}\nextra`])
+    expect(matchesNotice(wrong, { task, spans: [copied] })).toBe(false)
+  // Two timestamps: an exposed expiry's send and stop times, each a native timestamp in its place.
+  const spans = ["Interlink task msg_1: delivery unknown (x). It was sent to S at ", " and no answer came back. Retrying stopped at ", ". End."]
+  const body = `${spans[0]}${at}${spans[1]}${at}${spans[2]}`
+  expect(matchesNotice(`${header}\n${body}`, { task, spans })).toBe(true)
+  for (const wrong of [`${spans[0]}${at}${spans[1]}${spans[2]}`, `${spans[0]}${at}${spans[1]}unknown time here${spans[2]}`,
+    `${spans[0]}${at}${spans[1]}${at}${spans[2]}!`, `${spans[0]}${at}${at}${spans[1]}${spans[2]}`])
+    expect(matchesNotice(`${header}\n${wrong}`, { task, spans })).toBe(false)
+  // The one-timestamp form reads as two spans.
+  expect(matchesNotice(`${header}\nBefore ${at} after.`, { task, before: "Before ", after: " after." })).toBe(true)
+  expect(matchesNotice(`${header}\nBefore ${at} after.`, { task, spans: ["Before ", " after."] })).toBe(true)
+  expect(matchesNotice(`${header}\nBefore  after.`, { task, before: "Before ", after: " after." })).toBe(false)
+})
+
+test("only the copy may resume a call its source was killed in, observed on the source's address", async () => {
+  const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })
+  const port = free.port!
+  await free.stop(true)
+  const model = scriptedModel(port)
+  const post = (side: string, request: unknown) => fetch(`http://127.0.0.1:${port}/${side}/v1/chat/completions`, {
+    method: "POST", headers: { authorization: `Bearer ${model.password}`, "content-type": "application/json" },
+    body: JSON.stringify(request),
+  }).then(async (response) => ({ status: response.status, text: await response.text() }))
+  try {
+    model.enqueue("a", { label: "FixtureOriginal", cue: { role: "user", text: "FixtureCurrent" }, reply: { text: "Fixture first" } })
+    expect((await post("a", body)).status).toBe(200)
+    const call = model.observations()[0]!.call
+    const restart = { role: "user", content: nativeRestartText }
+    const resumed = { ...body, messages: [{ role: "tool", tool_call_id: `FixtureCall${call}`, content: "Tool execution interrupted: interlink" }, restart] }
+    // The same cue on B, naming A: B may not borrow A's observation, so nothing there matches.
+    model.enqueue("b", { label: "FixtureNotCopy", cue: { role: "native-restart", after: "FixtureOriginal", from: "a" }, reply: { text: "Fixture no" } })
+    expect((await post("b", resumed)).status).toBe(400)
+    // The copy, naming A, resumes A's call; without `from` it would look on its own address and find nothing.
+    model.enqueue("copy", { label: "FixtureOwnOnly", cue: { role: "native-restart", after: "FixtureOriginal" }, reply: { text: "Fixture no" } })
+    model.enqueue("copy", { label: "FixtureCopyResume", cue: { role: "native-restart", after: "FixtureOriginal", from: "a" }, reply: { text: "Fixture resumed" } })
+    expect((await post("copy", resumed)).status).toBe(200)
+    expect(model.observations().map((step) => [step.side, step.label])).toEqual([["a", "FixtureOriginal"], ["copy", "FixtureCopyResume"]])
+  } finally {
+    const closed = await model.close()
+    expect(closed.failures.map((failure) => failure.side)).toEqual(["b"])
+    expect(closed.unconsumed.sort()).toEqual(["FixtureNotCopy", "FixtureOwnOnly"])
+  }
+})
+
 test("a recovered peer start's title requires its full native header, not the same trailing text", () => {
   const text = "Fixture S72 start"
   const from = "fixture:fixture%2Fscripted%3Adefault@FixtureProject:ses_000000:Local%20device:FixtureA"
@@ -449,13 +502,20 @@ test("a copy's configuration moves only its model address, and only that address
   const model = scriptedModel(port)
   try {
     const source: unknown = JSON.parse(JSON.stringify(model.config("a")))
-    const copied = model.copyConfig(source)
+    const copied = model.copyConfig(source, "a")
     expect(copied).toEqual(model.config("copy"))
     expect(jsonChanges(source, copied)).toEqual(["providers.fixture.settings.baseURL"])
     expect(copied.providers.fixture.settings.baseURL).toBe(`http://127.0.0.1:${port}/copy/v1`)
-    expect(model.copyConfig(JSON.parse(JSON.stringify(model.config("b", false))))).toEqual(model.config("copy", false))
-    for (const wrong of [model.config("copy"), { ...model.config("a"), extra: true }, modelConfig(`http://127.0.0.1:${port}`, "a", "Other", true)])
-      expect(() => model.copyConfig(JSON.parse(JSON.stringify(wrong)))).toThrow("exact fixture configuration")
+    expect(model.copyConfig(JSON.parse(JSON.stringify(model.config("b", false))), "b")).toEqual(model.config("copy", false))
+    // The named source side only: the other home's valid configuration, the copy's own, an extra changed field and
+    // another password are each refused.
+    expect(() => model.copyConfig(JSON.parse(JSON.stringify(model.config("b"))), "a")).toThrow("exact fixture configuration")
+    expect(() => model.copyConfig(source, "b")).toThrow("exact fixture configuration")
+    const extraField = JSON.parse(JSON.stringify(model.config("a")))
+    extraField.providers.fixture.settings.timeout = 1
+    for (const wrong of [model.config("copy"), { ...model.config("a"), extra: true }, extraField,
+      modelConfig(`http://127.0.0.1:${port}`, "a", "Other", true)])
+      expect(() => model.copyConfig(JSON.parse(JSON.stringify(wrong)), "a")).toThrow("exact fixture configuration")
     model.enqueue("copy", { label: "FixtureCopyCue", cue: { role: "user", text: "FixtureCurrent" }, reply: { text: "Fixture copy read" } })
     const post = (side: string) => fetch(`http://127.0.0.1:${port}/${side}/v1/chat/completions`, {
       method: "POST",
