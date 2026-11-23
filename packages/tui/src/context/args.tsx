@@ -17,7 +17,17 @@ export const { use: useArgs, provider: ArgsProvider } = createSimpleContext({
   init: (props: Args) => {
     // The first new session created from home takes this ID; later ones mint their own.
     let pending = props.newSessionID
+    // ACF CP-ocp-104 2.1: the start-up message (`--prompt`) is sent by itself at most once per launch, from the draft it
+    // was put into, and only while that draft is unchanged. Once it is sent or changed, the text is the user's draft,
+    // and only Enter sends it.
+    let launch = props.prompt
     return mergeProps(props, {
+      launchPrompt() {
+        return launch
+      },
+      endLaunchPrompt() {
+        launch = undefined
+      },
       takeNewSessionID() {
         const id = pending
         pending = undefined

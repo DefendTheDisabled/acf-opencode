@@ -187,7 +187,7 @@ describe("mini command", () => {
   })
 
   // ACF CP-ocp-104 2.1: `run` names OpenCode's command line, never the terminal: a script may run it as well as the user.
-  test("run's requests name OpenCode's command line; the connection check before it names nothing", async () => {
+  test("run's prompt names OpenCode's command line; the connection check before it names nothing", async () => {
     const seen: Array<{ path: string; client: string | null }> = []
     const server = Bun.serve({
       port: 0,
@@ -203,7 +203,35 @@ describe("mini command", () => {
           })
         if (url.pathname === "/api/location")
           return Response.json({ directory: process.cwd(), project: { id: "global", directory: process.cwd() } })
-        if (url.pathname === "/api/session") return new Response("boom", { status: 500 })
+        if (url.pathname === "/api/session" && request.method === "POST") {
+          const input = (await request.json()) as { id?: string }
+          return Response.json({
+            data: {
+              id: input.id ?? "ses_run",
+              title: "Run",
+              projectID: "global",
+              location: { directory: process.cwd() },
+              cost: 0,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              time: { created: 0, updated: 0 },
+            },
+          })
+        }
+        // An open event stream that says it connected, so the run goes on to its prompt.
+        if (url.pathname === "/api/event")
+          return new Response(
+            new ReadableStream({
+              start: (stream) =>
+                stream.enqueue(
+                  new TextEncoder().encode(
+                    `data: ${JSON.stringify({ id: "evt_connected", created: 0, type: "server.connected", data: {} })}\n\n`,
+                  ),
+                ),
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          )
+        // The run stops at its prompt: refusing it ends the command without a model.
+        if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) return new Response("boom", { status: 500 })
         return new Response(undefined, { status: 404 })
       },
     })
@@ -212,8 +240,9 @@ describe("mini command", () => {
       const result = await cli(["run", "--server", server.url.toString(), "hi"])
 
       expect(result.exitCode).toBe(1)
+      const prompts = seen.filter((item) => /^POST \/api\/session\/[^/]+\/prompt$/.test(item.path))
+      expect(prompts.map((item) => item.client)).toEqual(["command-line"])
       const own = seen.filter((item) => item.path !== "GET /api/info")
-      expect(own.map((item) => item.path)).toContain("POST /api/session")
       expect(own.every((item) => item.client === "command-line")).toBe(true)
       expect(seen.filter((item) => item.path === "GET /api/info").map((item) => item.client)).toEqual([null])
     } finally {

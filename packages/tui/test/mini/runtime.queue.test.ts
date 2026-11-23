@@ -277,25 +277,43 @@ describe("run runtime queue", () => {
   // ACF CP-ocp-104 2.1: the start-up message came from the command line; what is typed after it came from the composer.
   test("the start-up message names the command line, and text typed after it does not", async () => {
     const ui = createFooterApiFixture()
-    const seen: Array<[string, RunPrompt["origin"]]> = []
-    const second = Promise.withResolvers<void>()
+    const seen: Array<[string, RunPrompt["origin"], "run" | "admit"]> = []
+    const running = Promise.withResolvers<void>()
+    const admitted = Promise.withResolvers<void>()
+    const within = (promise: Promise<unknown>, what: string) =>
+      Promise.race([
+        promise,
+        Bun.sleep(5_000).then(() => {
+          throw new Error(`${what} did not happen`)
+        }),
+      ])
     const task = runPromptQueue({
       footer: ui.api,
       initialInput: "from the command line",
-      run: async (input) => {
-        seen.push([input.text, input.origin])
-        if (seen.length === 2) second.resolve()
+      // The start-up turn is admitted, then stays running until the typed text is admitted to it, or the queue ends.
+      run: async (input, signal, admittedTurn) => {
+        seen.push([input.text, input.origin, "run"])
+        admittedTurn()
+        running.resolve()
+        await Promise.race([admitted.promise, new Promise((resolve) => signal.addEventListener("abort", resolve))])
+      },
+      admit: async (input) => {
+        seen.push([input.text, input.origin, "admit"])
+        admitted.resolve()
       },
     })
-    while (seen.length < 1) await Bun.sleep(0)
-    ui.submit("typed")
-    await second.promise
-    ui.api.close()
-    await task
+    try {
+      await within(running.promise, "the start-up run")
+      expect(ui.submit("typed")).toBe(true)
+      await within(admitted.promise, "the typed text's admission")
+    } finally {
+      ui.api.close()
+      await within(task, "the queue's end")
+    }
 
     expect(seen).toEqual([
-      ["from the command line", "command-line"],
-      ["typed", undefined],
+      ["from the command line", "command-line", "run"],
+      ["typed", undefined, "admit"],
     ])
   })
 

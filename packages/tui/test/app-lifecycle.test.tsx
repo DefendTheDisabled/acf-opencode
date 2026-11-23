@@ -923,6 +923,15 @@ test("session startup prompt is submitted exactly once", async () => {
   }
 })
 
+/** The composer's lines in a frame: the bordered block that ends with the agent and model line. */
+const composerLines = (frame: string) => {
+  const lines = frame.split("\n")
+  const end = lines.findIndex((line) => line.includes("Build · Model Provider"))
+  const block: string[] = []
+  for (let index = end; index >= 0 && lines[index]!.includes("┃"); index--) block.unshift(lines[index]!)
+  return block.join("\n")
+}
+
 // ACF CP-ocp-104 2.1: no one typed the `--prompt` start-up message (a script may launch the terminal), so its request
 // names OpenCode's command line; what is then typed into the same window names the terminal. Home's prompt binding is
 // module state set once per process, so this is the file's only home start-up test.
@@ -983,7 +992,13 @@ test("home startup prompt is submitted exactly once, naming the command line, an
   expect(bodies[0]).toMatchObject({ text: "HOME_READY" })
   expect(routes).toEqual(["command-line"])
 
-  await Bun.sleep(100)
+  // The sent start-up message has left the focused composer: what is typed now starts a new draft.
+  await setup.waitForFrame(
+    (frame) =>
+      composerLines(frame) !== "" &&
+      !composerLines(frame).includes("HOME_READY") &&
+      !!setup.renderer.currentFocusedRenderable,
+  )
   await setup.mockInput.typeText("TYPED")
   setup.mockInput.pressEnter()
   const deadline = Date.now() + 5_000
@@ -1055,7 +1070,13 @@ test.each([
 
     await app.ready
     await until(() => sent.length === 1, "the start-up message")
-    await Bun.sleep(100)
+    // The sent start-up message has left the focused composer: what is typed now starts a new draft.
+    await app.waitForFrame(
+      (frame) =>
+        composerLines(frame) !== "" &&
+        !composerLines(frame).includes("STARTUP") &&
+        !!app.renderer.currentFocusedRenderable,
+    )
     await app.mockInput.typeText("TYPED")
     app.mockInput.pressEnter()
     await until(() => sent.length === 2, "the typed prompt")

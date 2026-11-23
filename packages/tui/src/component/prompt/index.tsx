@@ -110,6 +110,12 @@ export type PromptProps = {
   }
 }
 
+/**
+ * ACF CP-ocp-104 2.1: the route of text the composer sends without anyone pressing Enter on it: OpenCode's command line
+ * for the `--prompt` start-up message, or an unidentified program's for a recalled message whose sender is not known.
+ */
+export type PromptOrigin = typeof AcfOrigin.channels.command | typeof AcfOrigin.channels.api
+
 export type PromptRef = {
   focused: boolean
   current: PromptInfo
@@ -120,10 +126,10 @@ export type PromptRef = {
   blur(): void
   focus(): void
   /**
-   * Submit the composer's text. ACF CP-ocp-104 2.1: `origin` names the route of text no one typed into the composer,
-   * the `--prompt` start-up message; typed text keeps the terminal's route.
+   * Submit the composer's text. ACF CP-ocp-104 2.1: `origin` names the route of text sent without anyone pressing
+   * Enter on it (PromptOrigin); without one, the text keeps the terminal's route.
    */
-  submit(origin?: typeof AcfOrigin.channels.command): void
+  submit(origin?: PromptOrigin): void
 }
 
 const DRAFT_RETENTION_MIN_CHARS = 20
@@ -1220,7 +1226,7 @@ export function Prompt(props: PromptProps) {
   })
 
   let submitting = false
-  async function submit(delivery: SessionInbox.Delivery = "steer", origin?: typeof AcfOrigin.channels.command) {
+  async function submit(delivery: SessionInbox.Delivery = "steer", origin?: PromptOrigin) {
     if (disabled()) return false
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
     // input's native onSubmit racing another dispatch). Without this guard,
@@ -1237,7 +1243,7 @@ export function Prompt(props: PromptProps) {
     }
   }
 
-  async function submitInner(delivery: SessionInbox.Delivery, origin?: typeof AcfOrigin.channels.command) {
+  async function submitInner(delivery: SessionInbox.Delivery, origin?: PromptOrigin) {
     // ACF CP-ocp-104 2.1: a start-up message's request names its route instead of the client's terminal route.
     const headers = origin === undefined ? undefined : { [AcfOrigin.headers.client]: origin }
     // IME: double-defer may fire before onContentChange flushes the last
