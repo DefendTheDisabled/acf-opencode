@@ -10,6 +10,16 @@ import { clone, home, ids, git, pause, exitAt, registration, startSlotService, W
 const T = 300_000
 const BASE = ids("one", "two")
 const MORE = [...BASE, "20260201000000_three"]
+// Declared Bun versions around the one running the tests: older patch and older minor (this Bun is newer and runs them),
+// newer patch and next major (this Bun is older), and an earlier major (this Bun is a later major).
+const [BM, Bm, Bp] = Bun.version.split(/[-+]/)[0].split(".").map(Number)
+const BUNS: Record<string, string | undefined> = {
+  patch: Bp > 0 ? `${BM}.${Bm}.${Bp - 1}` : undefined,
+  minor: Bm > 0 ? `${BM}.${Bm - 1}.0` : undefined,
+  newer: `${BM}.${Bm}.${Bp + 1}`,
+  major: `${BM + 1}.0.0`,
+  zero: BM > 0 ? `${BM - 1}.${Bm}.0` : undefined,
+}
 let c: Clone
 const commits: Record<string, string> = {}
 const homes: Home[] = []
@@ -45,8 +55,18 @@ beforeAll(() => {
   git(c.root, "branch", "preload", commits.P)
   commits.Q = c.build("Q", BASE, undefined, (root) => cliBunfig(root, 'smol = true\npreload = ["./fixture-preload.ts"]\n'))
   git(c.root, "branch", "badbunfig", commits.Q)
+  // Builds declaring another Bun than the one running the tests (the last builds: each rewrites package.json).
+  for (const [name, version] of Object.entries(BUNS))
+    if (version) {
+      c.build(`bun-${name}`, BASE, undefined, (root) => {
+        // Q's packages/cli/bunfig.toml is still in the working tree; these builds are otherwise like A.
+        fs.rmSync(path.join(root, "packages", "cli", "bunfig.toml"), { force: true })
+        fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "fixture", private: true, packageManager: `bun@${version}` }, null, 2))
+      })
+      git(c.root, "branch", `bun-${name}`)
+    }
   git(c.root, "checkout", "--quiet", commits.A)
-  // Fourteen builds of Git work: past the default 5-second hook limit on a loaded machine.
+  // Many builds of Git work: past the default 5-second hook limit on a loaded machine.
 }, 120_000)
 
 afterAll(async () => {
@@ -204,6 +224,40 @@ describe("install", () => {
       ok(again)
       expect(again.out).toContain("Resuming")
       expect(h2.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-11 a home, and a clone, reached through a link or junction install into the real folders",
+    async () => {
+      const h = track(home("install-link"))
+      fs.mkdirSync(h.home, { recursive: true })
+      const kind = WIN ? "junction" : "dir"
+      const homeLink = h.home + "-link"
+      const cloneLink = c.root + "-link-" + path.basename(path.dirname(h.home))
+      fs.symlinkSync(h.home, homeLink, kind)
+      fs.symlinkSync(c.root, cloneLink, kind)
+      try {
+        const child = Bun.spawn({
+          cmd: [process.execPath, "--no-env-file", "--no-install", path.join(cloneLink, "acf", "launcher", "launcher.ts"), "install", "v1.0.0-acf.1", "--home", homeLink],
+          cwd: cloneLink,
+          env: h.env,
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+        const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
+        const code = await child.exited
+        expect(code, out + err).toBe(0)
+        expect(out).toContain("leads to")
+        expect(fs.existsSync(path.join(h.home, "launcher", "state.json"))).toBe(true)
+        expect(h.state().current.commit).toBe(commits.A)
+        const status = await h.run(["status"])
+        ok(status)
+        expect(status.out).toContain("slot a")
+      } finally {
+        for (const link of [homeLink, cloneLink]) WIN ? fs.rmdirSync(link) : fs.unlinkSync(link) // the link only, never its target
+      }
     },
     T,
   )
@@ -498,6 +552,43 @@ describe("migrations", () => {
       ok(recovered)
       expect(recovered.out).toContain("Recovered")
       expect(h.state().pending).toBeUndefined()
+    },
+    T,
+  )
+})
+
+describe("Bun versions", () => {
+  test(
+    "T-BUN-2 a later Bun of the same major runs a build that declares an earlier one, with a note; an earlier Bun or another major is refused",
+    async () => {
+      const h = await installed("bun-range")
+      const equal = await h.run(["prepare", "v1.0.0-acf.2"])
+      ok(equal)
+      expect(equal.out).not.toContain("was tested on Bun")
+      for (const name of ["patch", "minor"]) {
+        const version = BUNS[name]
+        if (!version) continue
+        const prep = await h.run(["prepare", `bun-${name}`, "--yes"])
+        ok(prep)
+        expect(prep.out).toContain(`was tested on Bun ${version}; the launcher runs Bun ${Bun.version}`)
+        const applied = await h.run(["apply", "--yes"])
+        ok(applied)
+        expect(applied.out).toContain(`was tested on Bun ${version}`)
+        expect(h.state().current.ref).toBe(`bun-${name}`)
+        const run = await h.run(["run", "models"])
+        ok(run)
+        expect(run.out).not.toContain("needs Bun")
+      }
+      for (const name of ["newer", "major", "zero"]) {
+        const version = BUNS[name]
+        if (!version) continue
+        const before = JSON.stringify(h.state())
+        const prep = await h.run(["prepare", `bun-${name}`, "--yes"])
+        expect(prep.code, prep.out).toBe(1)
+        expect(prep.out).toContain(`needs Bun ${version} or a later`)
+        expect(prep.out).toContain(`is ${Bun.version}`)
+        expect(JSON.stringify(h.state())).toBe(before)
+      }
     },
     T,
   )

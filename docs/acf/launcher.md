@@ -45,11 +45,13 @@ from your configuration, projects and sign-ins; it is not a sandbox.
 
 ### Installing
 
-`install` needs Git and Bun at the version the release declares (`packageManager` in `package.json`). It refuses while
-the home's service is running, and when it finds ACF data in OpenCode's default folders: the launcher does not use or
-move that data, and `--fresh` starts a separate home. If you set the home up with the first-run guide, stop its
-service with the guide's own `acf service stop` before you install, and close its windows. It creates the
-home, gives the service a port of its own, prepares the release in slot `a` and starts it. Then add the home to your
+`install` needs Git and Bun: the version the release declares (`packageManager` in `package.json`), or a later one of
+the same major version, the range OpenCode's own build scripts accept. With a later one, `prepare` and each switch print
+the version the build was tested on; an earlier Bun, or another major version, is refused with the version needed.
+`install` refuses while the home's service is running, and when it finds ACF data in OpenCode's default folders: the
+launcher does not use or move that data, and `--fresh` starts a separate home. If you set the home up with the first-run
+guide, stop its service with the guide's own `acf service stop` before you install, and close its windows. It creates
+the home, gives the service a port of its own, prepares the release in slot `a` and starts it. Then add the home to your
 `PATH` as it prints. If your shell profile defines an `acf` function from the first-run guide, remove it.
 
 Running `install` again from a newer clone, once a build is current and no switch is interrupted, replaces only the
