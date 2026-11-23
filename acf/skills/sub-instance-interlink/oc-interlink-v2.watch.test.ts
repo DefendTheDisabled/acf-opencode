@@ -3,7 +3,7 @@
 // ClientMark/Ledger schema integration is exercised here through the shared validators.
 import { afterAll, beforeAll, describe as suite, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
-import { mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import { basename, dirname, isAbsolute, join } from "node:path"
 import { tmpdir } from "node:os"
@@ -822,8 +822,31 @@ describe("CP-ocp-112 writer captures caller or service-loaded config once", () =
       const alias = join(f.home, "temp-alias")
       await symlink(system, alias, "junction"); process.env.OPENCODE_WORK_DIR = alias
       expect(await resolveWatchWorkDir((await f.target()).client)).toBeUndefined()
+      expect(warnings.at(-1)).toEqual(["Interlink agent work folder ignored", { value: alias, reason: "overlaps the OS temp folder" }])
       const pending = await f.pending(); expect(pending.item.watch.workDir).toBeUndefined()
     } finally { console.warn = warn; restore("OPENCODE_WORK_DIR", before); for (const [key, value] of priorTemp) restore(key, value) }
+  })
+  test("an escaping work-folder junction is refused before mkdir, including a physical case twin", async () => {
+    const f = await fixture(), root = join(f.home, "confined"), caseTwin = process.env.OPENCODE_INTERLINK_V2_TEST_CASE_TWINS === "1"
+    // The outside sentinel is still inside the parent-owned run; only the nested fixture's test root excludes it.
+    const outside = join(f.home, caseTwin ? "Confined" : "outside"), link = join(root, "escape"), sentinel = join(outside, "sentinel.txt")
+    await mkdir(root); await mkdir(outside)
+    await writeFile(sentinel, "not touched", { flag: "wx" })
+    await writeFile(join(root, "test-root-owner.json"), JSON.stringify({ owner_session: process.env.OPENCODE_INTERLINK_V2_TEST_OWNER,
+      purpose: "Nested work-folder confinement test", retention: "as long as the parent proof" }), { flag: "wx" })
+    await symlink(outside, link, "junction")
+    expect(await realpath(link)).toBe(outside)
+    expect(await realpath(root)).not.toBe(outside)
+    const envs = { [TEST_ROOT_ENV]: root, [STATE_ROOT_ENV]: join(root, "control"), [SCRATCH_ROOT_ENV]: join(root, "scratch") }
+    const prior = Object.keys(envs).map((key) => [key, process.env[key]] as const)
+    try {
+      expect(process.env[TEST_MODE_ENV]).toBe("1")
+      Object.assign(process.env, envs)
+      const config = { request: async () => { throw new Error("fixture must not query config") } }
+      await expect(resolveWatchWorkDir(config, { OPENCODE_WORK_DIR: join(link, "must-not-create") })).rejects.toThrow("TEST SAFETY:")
+      expect(await readdir(outside)).toEqual(["sentinel.txt"])
+      expect(await readFile(sentinel, "utf8")).toBe("not touched")
+    } finally { for (const [key, value] of prior) restore(key, value) }
   })
   test("transient directory creation failures retry later while structural rejections stay cached", async () => {
     const f = await fixture(), before = process.env.OPENCODE_WORK_DIR

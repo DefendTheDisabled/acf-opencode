@@ -1,8 +1,8 @@
 // CP-ocp-112. Captured work-folder records: readers never consult a later caller/runner environment.
 import { mkdir, open, readFile, readdir, realpath } from "node:fs/promises"
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { tmpdir } from "node:os"
-import { assertTestPaths, noRedirect, pathWithin, samePath, TEST_MODE_ENV, TEST_ROOT_ENV } from "./state.ts"
+import { assertTestPaths, isLocalAbsolute, noRedirect, pathWithin, samePath, TEST_MODE_ENV, TEST_ROOT_ENV } from "./state.ts"
 import { demand, type NativeClient, record } from "./wire.ts"
 
 export const WORK_HOLD = "released only by Interlink's exact-exit repair"
@@ -40,17 +40,27 @@ function configured(raw: unknown): string | undefined {
   }
   return undefined
 }
-async function confineTestCandidate(value: string) {
-  await assertTestPaths([value])
+async function confineTestCandidate(value: string): Promise<string> {
+  const testing = process.env[TEST_MODE_ENV] === "1", suffix: string[] = []
+  if (testing) {
+    const root = process.env[TEST_ROOT_ENV]
+    demand(root && isLocalAbsolute(value) && pathWithin(root, value) && !samePath(root, value),
+      "TEST SAFETY: work folder must be below the explicit marked test root")
+    await assertTestPaths([]) // Prove the marked root and its control/scratch bindings before resolving the candidate.
+  }
   // Preflight the nearest existing spelling before mkdir: WT would split a resolved semicolon too.
   for (let ancestor = resolve(value);;) {
     const actual = await realpath(ancestor).catch((e: NodeJS.ErrnoException) => { if (e.code === "ENOENT") return undefined; throw e })
     if (actual !== undefined) {
-      if (process.env[TEST_MODE_ENV] === "1") demand(pathWithin(process.env[TEST_ROOT_ENV]!, actual), "TEST SAFETY: work folder's existing ancestor escapes the explicit test root")
       demand(!actual.includes(";"), "Windows Terminal would split the resolved viewer work folder at ';'; choose a path without ';' or go headless explicitly")
-      return
+      if (!testing) return value
+      const location = join(actual, ...suffix)
+      // A fixture may exercise a contained alias. Never give its mutable spelling to mkdir after checking its target.
+      await assertTestPaths([location])
+      return location
     }
     demand(dirname(ancestor) !== ancestor, "viewer work folder has no inspectable existing ancestor")
+    if (testing) suffix.unshift(basename(ancestor))
     ancestor = dirname(ancestor)
   }
 }
@@ -58,16 +68,17 @@ async function confineTestCandidate(value: string) {
 async function canonical(value: string, system: string, key: string): Promise<Resolution> {
   if (!isAbsolute(value)) return { retry: false, path: ignored(value, "not an absolute path") }
   if (overlaps(resolve(value), system)) return { retry: false, path: ignored(value, "overlaps the OS temp folder") }
-  await confineTestCandidate(value)
+  const requested = value
+  value = await confineTestCandidate(value)
   const real = await mkdir(value, { recursive: true }).then(() => realpath(value)).catch(() => undefined)
   if (real === undefined) {
-    if (!unavailable.has(key)) console.warn("Interlink agent work folder could not be created; retried on later requests", { value })
+    if (!unavailable.has(key)) console.warn("Interlink agent work folder could not be created; retried on later requests", { value: requested })
     unavailable.add(key)
     return { retry: true }
   }
   unavailable.delete(key)
   await assertTestPaths([real])
-  if (overlaps(real, system)) return { retry: false, path: ignored(value, "overlaps the OS temp folder") }
+  if (overlaps(real, system)) return { retry: false, path: ignored(requested, "overlaps the OS temp folder") }
   return { retry: false, path: real }
 }
 /** Capture only at watch creation. No usable source means the public control-root fallback; transport/shape uncertainty refuses. */
