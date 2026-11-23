@@ -34,8 +34,9 @@
   // Persistent retry is on by default: provider outage failures are retried with exponential backoff, nominal waits
   // from 2 to 256 seconds. Retrying stops after eight retries in one outage, or at the next failure once this much
   // failing time has passed: 15 minutes (900000 milliseconds) here, 3 hours if unset. It is not a wall-clock limit,
-  // and usage-limit waits that a provider plugin vouches for are not counted. "persistent": false restores OpenCode's
-  // standard retry policy.
+  // and usage-limit waits marked with the "x-opencode-retry: limit" header, a mark meant to be set by a provider
+  // plugin, are not counted (OpenCode does not check who set it; see Known limits in ACF-CHANGES.md).
+  // "persistent": false restores OpenCode's standard retry policy.
   "retry": { "give_up_after": 900000 },
 
   // An unanswered tool permission request expires after this many minutes.
