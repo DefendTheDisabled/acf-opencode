@@ -17,6 +17,8 @@ test("clicking a path or a local link in an assistant message shows it in the fi
   writeFileSync(file, "x")
   const log = path.join(folder, "run.log")
   writeFileSync(log, "x")
+  const sheet = path.join(folder, "table.csv")
+  writeFileSync(sheet, "x")
   const session = {
     id: "ses_paths",
     title: "Paths fixture",
@@ -33,11 +35,16 @@ test("clicking a path or a local link in an assistant message shows it in the fi
     `Wrote \`${file}\` for you.`,
     "",
     `Read [the notes](<${href}>) or [the guide](https://example.com/guide).`,
+    "",
+    "| Data | Where |",
+    "| --- | --- |",
+    `| sheet | ${sheet} |`,
   ].join("\n")
   const spawn = Bun.spawn
   const reveals: string[][] = []
   const expected = planReveal(file, platform())!.cmd
   const expectedLog = planReveal(log, platform())!.cmd
+  const expectedSheet = planReveal(sheet, platform())!.cmd
   // Every file-manager launch is recorded and faked, whatever its arguments, so a regression cannot open a window here.
   const launcher = /(?:^|[\\/])(?:explorer\.exe|powershell\.exe|dbus-send|xdg-open|open)$/i
   using _spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[], options?: object) => {
@@ -81,7 +88,7 @@ test("clicking a path or a local link in an assistant message shows it in the fi
       return undefined
     },
   })
-  await waitForHighlightedFrame(setup, (frame) => frame.includes("for you") && frame.includes("the guide"))
+  await waitForHighlightedFrame(setup, (frame) => frame.includes("for you") && frame.includes("the guide") && frame.includes("table.csv"))
   const find = (needle: string) => {
     const rows = setup.captureCharFrame().split("\n")
     const y = rows.findIndex((row) => row.includes(needle))
@@ -109,13 +116,18 @@ test("clicking a path or a local link in an assistant message shows it in the fi
   await setup.waitFor(() => openSpy.mock.calls.length === 1)
   await click("Wrote")
   await Bun.sleep(100)
+  // A path in a Markdown table cell, and a word in the same table.
+  await click("table.csv")
+  await setup.waitFor(() => reveals.length === 3)
+  await click("sheet")
+  await Bun.sleep(100)
   // Reasoning: open the collapsed thought, then click the path in its body.
   await click("Checked the run")
   await waitForHighlightedFrame(setup, (frame) => frame.includes("run.log"))
   await click("run.log")
-  await setup.waitFor(() => reveals.length === 3)
+  await setup.waitFor(() => reveals.length === 4)
 
-  expect(reveals).toEqual([expected, expected, expectedLog])
+  expect(reveals).toEqual([expected, expected, expectedSheet, expectedLog])
   expect(openSpy.mock.calls).toEqual([["https://example.com/guide"]])
   expect(openPathSpy).not.toHaveBeenCalled()
 })
