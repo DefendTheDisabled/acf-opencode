@@ -40,6 +40,19 @@ their own. [launcher.md](launcher.md) describes the launcher's side. Without the
 registration step lists `acf/skills` in a new home's `skills`; for an existing home, add the checkout's absolute
 `acf/skills` path to `skills` yourself.
 
+## The ISC coordination console
+
+Installing ISC also installs its coordination console, a view inside acf-opencode's terminal interface (TUI). Its jobs
+(a job is a group of sessions coordinating related work) appear in the window's sidebar and in `/jobs`, with each job's
+messages and plan, and you can post to a job's message log. It also lists the sessions of the window's service that are
+open in a tab or running, with actions such as going to a session's tab, interrupting it or copying its ID. ISC's one
+`plugins` entry in the home-wide `opencode.jsonc` gives the console to that home's TUI windows, on Windows and Linux,
+once you have closed the home's windows, restarted its service and opened a window again. The console's _Open in new
+window_ action is Windows-only. ISC's [README](https://github.com/DefendTheDisabled/intersession-coordination) covers
+the setup, where the console appears, the conditions it needs and how to leave it out with the TUI's own settings file,
+`cli.json`. [The launcher's notes](launcher.md#configuration-and-the-isc-console) cover the value _Open in new window_
+uses.
+
 ## Settings that moved out of `experimental`
 
 Six settings moved from `experimental.*` to the top level: `interlink`, `permission_timeout`, `continue_loop_on_deny`,

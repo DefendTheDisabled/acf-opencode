@@ -5,10 +5,11 @@ and OpenCode its logs. The commands use `acf`, as the launcher installs it or th
 defines it.
 
 - **"The background service (PID n) has not answered for 180 s and was left running"**: the service did not answer its
-  health checks. It may be busy or stuck; the message does not say which. Wait and try again. If it stays stuck, run
-  `acf service restart`. Restart tries to close the service's persistent terminals and interrupts every session using
-  the service, so check with anyone else using it first; it refuses if it cannot confirm which process holds the
-  service's address.
+  health checks. It may be busy or stuck; the message does not say which. The service runs its JavaScript on one thread,
+  its event loop, and while one piece of work holds that thread it answers no one, health checks included. Wait and try
+  again. If it stays stuck, run `acf service restart`. Restart tries to close the service's persistent terminals and
+  interrupts every session using the service, so check with anyone else using it first; it refuses if it cannot confirm
+  which process holds the service's address.
 - **"The background service registration … exists but could not be read"**: when the background service starts, it
   writes a registration file in OpenCode's state folder, which `acf debug paths state` prints. The file is
   `service-local.json` when OpenCode runs from source, as the launcher and the first-run guide run it, and
