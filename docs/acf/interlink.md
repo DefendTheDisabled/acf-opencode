@@ -22,10 +22,24 @@ sessions, in both directions, reach 100, the next one needs `interlink_reset` pe
 decides it; a return that closes a task is not counted. Both limits can be configured. `interlink` permission rules
 decide which agents may reach which. A subagent that can delegate can also message its own parent with the
 `interlink_parent` tool, where its permission rules allow that; a parent that is itself a subagent must still be waiting
-for it. While Interlink is on, conversation input that reaches a session over HTTP, from your terminal, a script or
-another client, carries a label naming where it came from, as far as OpenCode can tell (input from an ordinary client
-may be labelled unidentified, and system input is not labelled), so agents can tell it from each other's messages; the
-label marks origin, it does not authenticate it (`interlink.marker: false` turns the label off).
+for it.
+
+When Interlink and its origin labels are on for the receiving session, OpenCode labels the prompts it admits over HTTP,
+including prompts from slash commands that forward their origin, so agents can tell them from each other's messages:
+- typed into the composer of the full TUI or `opencode mini`: `[From <name> · terminal · HH:MM]`, where `<name>` is your
+  configured `username` (`user` if it is unset or blank);
+- sent by OpenCode's command line without being typed into a composer (`opencode run`, Mini's start-up text given as an
+  argument or piped in, or the TUI's `--prompt` start-up text):
+  `[From OpenCode's command line, sender not identified · HH:MM]`, since a person or a script may have run the command;
+- sent with the Interlink command-line client: `[Interlink message via script, claimed sender "<name>" · HH:MM]`, or
+  `[Interlink message via script, sender not given · HH:MM]` if it has no usable sender claim;
+- anything else: `[From an unidentified local program · HH:MM]`, for example another program's prompt. The full TUI's
+  automatic resend after you choose *Subscribe* in its *Free limit reached* dialog gets this label too, unless the
+  original prompt was recorded as command-line; then the resend gets the command-line label, with the new time.
+
+The terminal and command-line labels add ` · /<command>` for a slash command that forwards its origin to the prompt.
+Interlink's own messages carry their own first line, and system input is not labelled. A label marks origin; it does not
+authenticate it (`interlink.marker: false` turns the labels off).
 
 Peer tasking with tracked replies is what lets ACF work as a team of leads rather than one hierarchy under one session:
 leads in different projects hand each other work and get answers back while their own work goes on. This fork's first
@@ -39,11 +53,14 @@ User Tasks are off unless `interlink.user_tasks` is `true`, and they need Interl
 turns them on. When a primary agent needs the user's attention, it can assign the user a task asynchronously and keep
 working; `interlink` permission rules for `@user` set which agents may (ACF's example configuration allows its
 Principal). The full TUI (OpenCode's full-screen terminal interface; not `opencode mini`, its minimal interactive
-interface, or the web app) presents a notice of pending User Tasks: a count on the home screen, and above each session's
-prompt the open tasks of other sessions and of that session. The User Tasks list opens from the command palette's *User
-Tasks* entry or a key you bind to the `session.user_tasks` command (none is bound by default), which a plugin can also
-offer, for example as a side-panel link. Choosing a task in the strip above a prompt or in the list opens the session
-containing it at its **Interlink: User Task to the user** entry, with the agent's full explanation directly below it for
-immediate review. Once you have chosen a task, your next message to that session's agent from the full TUI's composer
-completes it, whatever it says, while User Tasks are on in that session's project; a message sent without choosing the
-task first completes nothing. The agent that assigned a task can also cancel it.
+interface, or the web app) shows your pending User Tasks: a count on the home screen, and rows in the notice banner
+above each session's prompt for the open tasks of other sessions and of that session. The User Tasks list opens from the
+command palette's *User Tasks* entry or a key you bind to the `session.user_tasks` command (none is bound by default),
+which a plugin can also offer, for example as a side-panel link. Choosing a task in the notice banner or in the list
+opens the session containing it at its **Interlink: User Task to the user** entry, with the agent's full explanation
+directly below it for immediate review. Once the service records your choice, the next message it accepts from the full
+TUI or Mini composer in that same session completes the task, whatever the message says, if the task is still open and
+User Tasks are on in that session's project; so a task chosen in the full TUI can be answered from Mini. Without a
+recorded choice, a message completes no task. Automatically sent start-up text, `opencode run` and the full TUI's
+automatic resend after *Subscribe* in its *Free limit reached* dialog never complete one. The agent that assigned a task
+can also cancel it.
