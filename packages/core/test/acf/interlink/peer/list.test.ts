@@ -204,6 +204,16 @@ located.live(
           const past = yield* list(v0, 10)
           expect(past.answer).toMatchObject({ sessions: [], nextAfter: null, partial: true })
           expect(ids(past.answer)).not.toContain(v1)
+          // A running root inside the window is no idle row: with it and 201 hidden idle rows past v0, the read still
+          // knows an idle row is left past its budget, so it says `partial`; it never lists v1, nor the running root.
+          execution.running.add(firstHidden)
+          try {
+            yield* root(unshown, 2_500)
+            const crowded = yield* list(v0, 10)
+            expect(crowded.answer).toMatchObject({ sessions: [], nextAfter: null, partial: true })
+          } finally {
+            execution.running.delete(firstHidden)
+          }
         }),
       ),
     ),

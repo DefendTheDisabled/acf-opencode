@@ -174,7 +174,8 @@ export const make = (
     /**
      * Contactable top-level sessions (K 8.2; slice 8, the guard-fitness review's finding 6). Running roots first, every
      * one read, as native status reads them (`il/status.ts`); then idle roots by last activity, newest first, paged
-     * from the last session listed through the store's keyset. One request reads at most `LIST_CANDIDATES` idle rows.
+     * from the last session listed through the store's keyset. One request checks at most `LIST_CANDIDATES` idle rows
+     * for visibility, fetching at most one more, plus the running roots it skips among them.
      * `nextAfter` names only a listed session; a cursor naming no session this service may contact continues nothing.
      * When the read ends before the page fills with idle rows left unread, the answer says `partial` (N 16.2: no
      * silent truncation), continuing from the last idle root listed, if any: a run of hidden rows that fills a whole

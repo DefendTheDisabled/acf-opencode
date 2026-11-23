@@ -344,34 +344,40 @@ const expiredOpen = (cause: "copy" | "other") =>
     expect(before).toHaveLength(1)
     expect(before[0]).toContain("can still reach you while the relationship lasts")
     expect((yield* outRow(made, row.id))?.task_state).toBe("open")
+    // A second item of the same caller, still owed: a copy's one notice lists both.
+    const owed = yield* write(made, caller)
     const done = yield* made.lifetime.end(PEER, CONTEXT, cause, { what: cause })
     expect(done).toBe(true)
     expect((yield* outRow(made, row.id))?.task_state).toBe("closed")
+    expect((yield* outRow(made, owed.id))?.delivery).toBe("ended")
     const after = yield* texts(made, caller)
-    // A repeated end closes nothing more, so tells nothing more.
-    yield* made.lifetime.end(PEER, CONTEXT, cause, { what: cause })
-    return { row, after, again: yield* texts(made, caller) }
+    // The sweep's dispositions run again, as a resumed sweep runs them: every row is final, so nothing is told again.
+    yield* made.dispatch.endItems(PEER, CONTEXT, Date.now(), cause)
+    return { row, owed, after, again: yield* texts(made, caller) }
   })
 
 routes.live(
-  "K-T-ENDNOTICE pair: a copy's notice reaches the caller of a task whose expiry already told it; a repeated end tells it once",
+  "K-T-ENDNOTICE pair: a copy's one notice reaches the caller of a task whose expiry already told it, listing every item it closed; a resumed sweep tells nothing again",
   () =>
     Effect.gen(function* () {
-      const { row, after, again } = yield* expiredOpen("copy")
+      const { row, owed, after, again } = yield* expiredOpen("copy")
       expect(after).toHaveLength(2)
       expect(after[1]).toContain("This home is a copy of another")
       expect(after[1]).toContain(row.id)
+      expect(after[1]).toContain(owed.id)
       expect(again).toEqual(after)
     }),
 )
 
 routes.live(
-  "K-T-ENDNOTICE pair, another end: the relationship's end is told after the expiry's notice too, and once",
+  "K-T-ENDNOTICE pair, another end: each item's end is told, the expired one's after its expiry's notice too; a resumed sweep tells nothing again",
   () =>
     Effect.gen(function* () {
-      const { after, again } = yield* expiredOpen("other")
-      expect(after).toHaveLength(2)
-      expect(after[1]).not.toEqual(after[0])
+      const { row, owed, after, again } = yield* expiredOpen("other")
+      // The expiry's notice, then one end notice per item, the expired one's included.
+      expect(after).toHaveLength(3)
+      expect(after.slice(1).some((text) => text.includes(row.id))).toBe(true)
+      expect(after.slice(1).some((text) => text.includes(owed.id))).toBe(true)
       expect(again).toEqual(after)
     }),
 )
