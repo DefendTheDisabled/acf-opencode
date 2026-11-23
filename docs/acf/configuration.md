@@ -86,18 +86,18 @@ be written into the cache again. With this feature on, while an agent waits on a
 agent's most recent model request again, with a short ping added, so the provider can read the prefix from the cache and
 keep it. A request qualifies when its response completed and Core accepted it, its usage reports cache reads and cache
 writes that add up to more than zero, and it meets the conditions below. A hold is due 50 minutes after the qualifying
-request was sent, by default (`cache_hold.interval_seconds`), and each hold that reads the whole prefix starts that
-interval again; a wait gets at most three holds by default (`cache_hold.max_holds`, at most 8). A later request that
-does not qualify, such as a retry or a fallback, cancels the captured one. OpenCode times each hold from the retention
-it expects from the breakpoints' TTL; it cannot tell whether the provider still holds the cache. Holds require
-OpenCode's native HTTP transport (not WebSocket), a supported request format, and explicit cache breakpoints (markers in
-the request that tell the provider where a reusable prefix ends) whose TTLs exceed the hold interval. Five-minute
-breakpoints do not qualify at the default 50-minute interval. Set `providers.<id>.settings.cache.ttl` to `"1h"` to
-request a one-hour TTL on supported breakpoints. At the default INFO level, look for `prompt-cache-hold` in the service
-log (`acf debug paths log` prints its directory). `event=armed` confirms OpenCode captured a native HTTP request for a
-possible hold; its absence does not identify the transport. `event=read` records that the hold reported as many cache
-reads as the captured request's cache reads and writes together, and no cache writes, `event=miss` means that was not
-verified, and `event=declined` means the hold was not sent. OpenCode skips requests with server-side tools or other
+request was sent, by default (`cache_hold.interval_seconds`), and each hold logged as `event=read` starts that interval
+again; a wait gets at most three holds by default (`cache_hold.max_holds`, at most 8). A later request that does not
+qualify, such as a retry or a fallback, cancels the captured one. OpenCode times each hold from the retention it expects
+from the breakpoints' TTL; it cannot tell whether the provider still holds the cache. Holds require OpenCode's native
+HTTP transport (not WebSocket), a supported request format, and explicit cache breakpoints (markers in the request that
+tell the provider where a reusable prefix ends) whose TTLs exceed the hold interval. Five-minute breakpoints do not
+qualify at the default 50-minute interval. Set `providers.<id>.settings.cache.ttl` to `"1h"` to request a one-hour TTL
+on supported breakpoints. At the default INFO level, look for `prompt-cache-hold` in the service log (`acf debug paths
+log` prints its directory). `event=armed` confirms OpenCode captured a native HTTP request for a possible hold; its
+absence does not identify the transport. `event=read` records that the hold reported as many cache-read tokens as the
+captured request's cache-read and cache-write tokens together, and no cache-write tokens, `event=miss` means that was
+not verified, and `event=declined` means the hold was not sent. OpenCode skips requests with server-side tools or other
 recognized options that can start additional work at the provider. It checks the hold response for cache usage and
 discards the reply content. The formats held are Anthropic Messages (Anthropic's API and Claude on Vertex), Amazon
 Bedrock Converse and OpenRouter Chat. The `anthropic` provider on Anthropic Messages needs no separate provider opt-in;
