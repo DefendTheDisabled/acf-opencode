@@ -818,18 +818,22 @@ async function platformBackend(path: string, controls?: BackendControls): Promis
 function resolved(backend: Backend, folder: string): string | undefined {
   return resolvedObject(backend, folder)?.canonicalPath
 }
-/** Not-found from the adapter's initial path open itself (Windows `open`, Linux `binding-open`), never a later query. */
 /**
  * A folder's real path as the helper's `realpath` records it: on-disk spelling, links and substituted drives resolved.
  * The JavaScript `realpathSync` keeps a caller's case and drive on Windows; only `.native` agrees with the helper.
+ * Unreadable is a fault of its own, never a proved rename.
  */
 function realSpelling(folder: string) {
   try {
     return realpathSync.native(folder)
   } catch {
-    return undefined
+    throw new StoreError(
+      "home-mismatch",
+      "This home folder's real path could not be read to compare with its enrollment",
+    )
   }
 }
+/** Not-found from the adapter's initial path open itself (Windows `open`, Linux `binding-open`), never a later query. */
 const missing = (error: unknown) =>
   error instanceof BackendError &&
   ((error.operation === "open" && (error.code === 2 || error.code === 3)) ||

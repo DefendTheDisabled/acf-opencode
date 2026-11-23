@@ -195,7 +195,15 @@ check("N-T-HELPER: exact results; receipts claim persistence only, never K compl
   const a = await home(root, "Fixture-A")
   const enrolled = await run("enroll", a)
   const reference = JSON.parse(await readFile(a.lookup, "utf8"))
-  expect(enrolled).toEqual({ type: "enrolled", reference, generation: "1", reused: false })
+  expect(enrolled).toEqual({
+    type: "enrolled",
+    reference,
+    generation: "1",
+    reused: false,
+    // The folders bound and the file written, resolved, so an operator can check them against the target's launch roots.
+    bound: { dataRoot: a.data, stateRoot: a.state },
+    lookup: a.lookup,
+  })
   expect(reference).toEqual({
     format: 1,
     homeRoot: a.home,
@@ -783,37 +791,51 @@ check(
     // record and the registry are written, and the new reference is not yet placed.
     fsCuts.pause = { folder: a.state, nth: 3, reached, gate: new Promise<void>((resolve) => (open = resolve)) }
     const holding = run("enroll", a)
-    await paused
-    const registry = path.join(await realpath(a.vault), "registry.json")
-    const before = [await digest(registry), await digest(a.lookup)]
-    for (const [action, grant] of [
-      ["enroll", undefined],
-      ["renew", undefined],
-      ["retire", first.reference.homeGrantID],
-    ] as const)
-      expect([action, await refusal(run(action, a, grant))]).toEqual([
-        action,
-        "The exact home lease is busy; no mutation was attempted",
-      ])
-    let deadline: number | undefined
-    const started = await Effect.runPromise(
-      Effect.scoped(
-        InterlinkPeer.enrolled(
-          first.reference,
-          { home: a.home, data: a.data, state: a.state },
-          {
-            database: a.database,
-            incumbent: Effect.succeed(false),
-            window: () => (deadline ??= performance.now() + 300),
-          },
-        ),
+    // Bounded: an enrollment that finishes or fails before its pause, or never reaches it, fails here, not by hanging.
+    await Promise.race([
+      paused,
+      holding.then(
+        () => Promise.reject(new Error("The enrollment finished without reaching its pause")),
+        (error: Error) => Promise.reject(new Error(`The enrollment failed before its pause: ${error.message}`)),
       ),
-    )
-    expect(started.type).toBe("busy")
-    if (started.type === "busy") expect(started.message).toContain(`an enrollment helper, PID ${process.pid}, started `)
-    expect([await digest(registry), await digest(a.lookup)]).toEqual(before)
-    open()
-    const second = (await holding) as { reference: Reference }
+      new Promise((_, reject) => setTimeout(() => reject(new Error("The enrollment did not reach its pause")), 20_000)),
+    ])
+    let second: { reference: Reference }
+    try {
+      const registry = path.join(await realpath(a.vault), "registry.json")
+      const before = [await digest(registry), await digest(a.lookup)]
+      for (const [action, grant] of [
+        ["enroll", undefined],
+        ["renew", undefined],
+        ["retire", first.reference.homeGrantID],
+      ] as const)
+        expect([action, await refusal(run(action, a, grant))]).toEqual([
+          action,
+          "The exact home lease is busy; no mutation was attempted",
+        ])
+      let deadline: number | undefined
+      const started = await Effect.runPromise(
+        Effect.scoped(
+          InterlinkPeer.enrolled(
+            first.reference,
+            { home: a.home, data: a.data, state: a.state },
+            {
+              database: a.database,
+              incumbent: Effect.succeed(false),
+              window: () => (deadline ??= performance.now() + 300),
+            },
+          ),
+        ),
+      )
+      expect(started.type).toBe("busy")
+      if (started.type === "busy")
+        expect(started.message).toContain(`an enrollment helper, PID ${process.pid}, started `)
+      expect([await digest(registry), await digest(a.lookup)]).toEqual(before)
+    } finally {
+      // Whatever failed above, the held enrollment is released and settled before the fixture is removed.
+      open()
+      second = (await holding.catch((error: unknown) => ({ error }))) as { reference: Reference }
+    }
     expect(second).toMatchObject({ type: "enrolled", reused: false })
     // Released, the contender acts: the same enrollment reuses G2.
     expect(await run("enroll", a)).toMatchObject({ type: "enrolled", reused: true, reference: second.reference })

@@ -1,6 +1,5 @@
 // ACF: CP-ocp-114 (disposable two-home store, using the same certificate/record fixtures as N-01).
-import { realpathSync } from "node:fs"
-import { mkdir } from "node:fs/promises"
+import { mkdir, realpath } from "node:fs/promises"
 import { join } from "node:path"
 import { randomBytes } from "node:crypto"
 import { InterlinkNetworkStore } from "../../../../src/acf/interlink/network/store.js"
@@ -109,10 +108,11 @@ export async function storeFixture(
   }
   const published = vault.publish(leaseA, null, registry)
   if (published.type !== "published") throw new Error("Fixture registry publication failed")
+  // As the helper records it: the home's real path, by the helper's own resolver.
+  const homeRoot = { [pathsA.home]: await realpath(pathsA.home), [pathsB.home]: await realpath(pathsB.home) }
   const reference = (item: Material, paths: InterlinkNetworkStore.FolderPaths): InterlinkNetworkStore.Reference => ({
     format: 1,
-    // As the helper records it: the home's real path (its `realpath`, which `realpathSync.native` matches).
-    homeRoot: realpathSync.native(paths.home),
+    homeRoot: homeRoot[paths.home]!,
     vault: vault.path,
     bindingID: item.data.bindingID,
     serviceID: item.serviceID,

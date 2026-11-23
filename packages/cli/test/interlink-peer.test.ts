@@ -425,7 +425,13 @@ check(
       const vault = path.join(root, "Fixture-vault")
       const database = path.join(data, "Fixture.db")
       const args = ["--home-root", home, "--data-root", data, "--state-root", state, "--config-root", config]
-      return { home, state, store, args: [...args, "--database", database, "--vault", vault, "--channel", "local"] }
+      return {
+        home,
+        data,
+        state,
+        store,
+        args: [...args, "--database", database, "--vault", vault, "--channel", "local"],
+      }
     }
     const plain = await layout("Fixture-layout", false)
     const { reference } = (await run(["enroll", ...plain.args])) as { reference: { homeGrantID: string } }
@@ -440,6 +446,12 @@ check(
       })
     const linked = await layout("Fixture-linked", true)
     const placed = (await run(["enroll", ...linked.args])) as { reference: object }
+    // The receipt names the folders it bound and the file it wrote, resolved: here the link's own target.
+    const store = await realpath(linked.store)
+    expect(placed).toMatchObject({
+      bound: { dataRoot: await realpath(linked.data), stateRoot: store },
+      lookup: path.join(store, "interlink-peer.json"),
+    })
     expect(JSON.parse(await readFile(path.join(linked.store, "interlink-peer.json"), "utf8"))).toEqual(placed.reference)
     // Retirement keeps the folders its grant binds: a raw base is refused by that binding, not by this rule.
     const grant = reference.homeGrantID
