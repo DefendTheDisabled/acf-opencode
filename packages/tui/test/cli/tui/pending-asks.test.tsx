@@ -259,6 +259,7 @@ async function recorded(asks: boolean | undefined) {
   }
 }
 
+// Three applications each connect and reconnect, well past bun's default five seconds under ordinary load.
 test("off: connect and reconnect make the same requests as on, less the reads of other sessions' questions", async () => {
   const absent = await recorded(undefined)
   const off = await recorded(false)
@@ -271,7 +272,7 @@ test("off: connect and reconnect make the same requests as on, less the reads of
   expect(
     on.questions.filter((pathname) => pathname === "/api/session/ses_peer/permission").length,
   ).toBeGreaterThanOrEqual(2)
-})
+}, 15_000)
 test("off: a child's question shown before its tool call has synced names only what the request carries", async () => {
   // Native, with Interlink and the asks list off: the root view prompts its child's question while the child's call
   // is not yet in this client (its messages are empty here). Upstream rendered an invented "General Subagent".
@@ -765,4 +766,81 @@ test("notice banner: a location's global form is the view's own, never a row", a
   })
   expect(questionRows(frame)).toHaveLength(1)
   expect(frame).not.toContain("? global")
+})
+// The pending-asks command reads the questions the notice banner lists: a question waiting elsewhere is no empty
+// list, and as the only entry it opens its family's root view at once, as its row does. Nothing pending anywhere
+// still gives the notice (the empty pending-asks chord test).
+test("notice banner: the pending-asks command opens a question waiting elsewhere, its only entry, at the root", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] }
+  await using app = await createAppFixture({
+    width: 120,
+    height: 40,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, {
+      mine: [],
+      peer: [],
+      forms: { ses_peer_child: [form("frm_peer_child", "ses_peer_child")] },
+    }),
+  })
+  await app.waitForFrame((value) => questionRows(value).length === 1 && !value.includes(QUESTION), { maxPasses: 200 })
+  await openChosen(app)
+  // Only the peer family's root view shows the child's question; this view's tab strip gains that root's tab.
+  const frame = await app.waitForFrame(
+    (value) =>
+      value.includes(QUESTION) &&
+      questionRows(value).length === 0 &&
+      (value.split("\n")[0] ?? "").includes("Peer work"),
+    { maxPasses: 200 },
+  )
+  expect(frame).not.toContain("No questions waiting")
+  expect(frame).not.toContain("Pending questions")
+  expect(state.replies).toEqual([])
+})
+
+// Past the notice banner's three rows a question is still reachable: the command lists every entry, permissions first,
+// and choosing the question opens its session.
+test("notice banner: the pending-asks command lists questions after permissions, and opens one past the banner's rows", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }
+  await using app = await createAppFixture({
+    width: 120,
+    height: 40,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, {
+      mine: [],
+      peer: ["one.txt", "two.txt", "three.txt"].map((file, index) =>
+        ask(`per_peer_${index}`, "ses_peer", { action: "read", resources: [file] }),
+      ),
+      forms: { ses_peer_child: [form("frm_peer_child", "ses_peer_child")] },
+    }),
+  })
+  await app.waitForFrame((value) => listed(value).length === 3 && value.includes("+1 more"), { maxPasses: 200 })
+  await openChosen(app)
+  const dialog = await app.waitForFrame(
+    (value) => value.includes("Pending questions") && value.includes("? Peer work › Peer child"),
+    { maxPasses: 200 },
+  )
+  const lines = dialog.split("\n")
+  // The notice banner's row, marker and all (the dialog cuts long titles at its width).
+  const question = lines.findIndex((line) => line.includes("? Peer work › Peer child (explore) · Questions"))
+  expect(question).toBeGreaterThan(-1)
+  for (const file of ["one.txt", "two.txt", "three.txt"]) {
+    const entry = lines.findIndex((line) => line.includes(file) && !line.includes("△ "))
+    expect(entry).toBeGreaterThan(-1)
+    expect(entry).toBeLessThan(question)
+  }
+  // The fourth entry, below the three permissions.
+  for (const _ of [1, 2, 3]) {
+    app.mockInput.pressArrow("down")
+    await Bun.sleep(30)
+  }
+  app.mockInput.pressEnter()
+  // The peer family's root view opens in a new tab (where its own permission requests are prompted first); answering
+  // a permission in place instead would leave the tab strip as it was.
+  await app.waitForFrame(
+    (value) => !value.includes("Pending questions") && (value.split("\n")[0] ?? "").includes("Peer work"),
+    { maxPasses: 200 },
+  )
+  expect(state.replies).toEqual([])
 })

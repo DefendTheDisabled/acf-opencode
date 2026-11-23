@@ -133,8 +133,11 @@ export function pendingFormLine(form: PendingForm) {
   return entryLine(form)
 }
 
-/** With `session.pending_asks` on, the forms waiting outside `own`; none while `own` is not given. */
-function useForeignForms(own: () => readonly string[] | undefined) {
+/**
+ * With `session.pending_asks` on, the forms waiting outside `own`; none while `own` is not given. The notice banner
+ * and the `session.pending_asks` command read the same list, so they never disagree about what is waiting.
+ */
+export function usePendingForms(own: () => readonly string[] | undefined) {
   const data = useData()
   const config = useConfig().data
   return createMemo(() => {
@@ -153,19 +156,39 @@ function useForeignForms(own: () => readonly string[] | undefined) {
   })
 }
 
+/** One entry of the `session.pending_asks` command: a permission answers in place, a question opens its session. */
+export type PendingItem = { type: "permission"; ask: PendingAsk } | { type: "form"; form: PendingForm }
+
+/** The command's entries, in the notice banner's order: permissions first, then questions. */
+export function pendingItems(asks: readonly PendingAsk[], forms: readonly PendingForm[]): PendingItem[] {
+  return [
+    ...asks.map((ask) => ({ type: "permission" as const, ask })),
+    ...forms.map((form) => ({ type: "form" as const, form })),
+  ]
+}
+
+/**
+ * An entry's dialog option. A question shows its notice banner row, marker and all, which tells it from a permission
+ * (a footer would cut the title short); the value carries the kind, so a request's ID and a form's ID never collide.
+ */
+export function pendingOption(item: PendingItem) {
+  if (item.type === "permission") return { title: pendingAskLine(item.ask), value: `permission:${item.ask.request.id}` }
+  return { title: `? ${pendingFormLine(item.form)}`, value: `form:${item.form.form.id}` }
+}
+
 /**
  * Up to three rows of the notice banner's questions, each permission row with an optional compact held-work line,
  * then a count. Permission rows come first and answer in place (`onSelect`); form rows follow and open the asking
- * session's root view. `formOwners` are the sessions whose forms this view shows itself. No pending: no rows.
+ * session's root view. `forms` are the questions waiting outside this view (`usePendingForms`). No pending: no rows.
  */
 export function PendingAsksList(props: {
   asks: readonly PendingAsk[]
-  formOwners?: readonly string[]
+  forms?: readonly PendingForm[]
   onSelect: (ask: PendingAsk) => void
 }) {
   const theme = useTheme()
   const route = useRoute()
-  const forms = useForeignForms(() => props.formOwners)
+  const forms = () => props.forms ?? []
   const total = () => props.asks.length + forms().length
   const [hover, setHover] = createSignal<string>()
   return (
