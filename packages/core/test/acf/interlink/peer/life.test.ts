@@ -486,23 +486,24 @@ routes.live(
 )
 
 /** A home with a task in flight to the peer and a one-shot action at `k.report.before-write` (K-T-SWEEPCLAIM). */
-const claimInFlight = Effect.gen(function* () {
-  const caller = yield* session
-  const action: { during?: Effect.Effect<void> } = {}
-  const made = yield* parts("linked", {
-    validity: validityDouble(() => valid).read,
-    cut: (name) => {
-      const once = action.during
-      if (name !== "k.report.before-write" || once === undefined) return Effect.void
-      action.during = undefined
-      return once
-    },
+const claimInFlight = (read: () => Validity = () => valid) =>
+  Effect.gen(function* () {
+    const caller = yield* session
+    const action: { during?: Effect.Effect<void> } = {}
+    const made = yield* parts("linked", {
+      validity: validityDouble(read).read,
+      cut: (name) => {
+        const once = action.during
+        if (name !== "k.report.before-write" || once === undefined) return Effect.void
+        action.during = undefined
+        return once
+      },
+    })
+    const row = yield* write(made, caller)
+    yield* set(made, row.id, { in_flight: 1, in_flight_at: Date.now(), attempts: 1, first_sent_at: Date.now() })
+    const about = () => texts(made, caller).pipe(Effect.map((all) => all.filter((text) => text.includes(row.id))))
+    return { made, row, action, about }
   })
-  const row = yield* write(made, caller)
-  yield* set(made, row.id, { in_flight: 1, in_flight_at: Date.now(), attempts: 1, first_sent_at: Date.now() })
-  const about = () => texts(made, caller).pipe(Effect.map((all) => all.filter((text) => text.includes(row.id))))
-  return { made, row, action, about }
-})
 const observed = (type: "accepted" | "unknown"): TransportObservation =>
   type === "unknown"
     ? { type: "unknown", observation: "no answer (fixture)" }
@@ -526,7 +527,7 @@ routes.live(
   "K-T-SWEEPCLAIM, the resumed sweep (the re-review's finding 1): a claim answered while the resumed sweep runs asks again, and that request is kept, not cleared after the sweep; the next scan closes the view",
   () =>
     Effect.gen(function* () {
-      const { made, row, action, about } = yield* claimInFlight
+      const { made, row, action, about } = yield* claimInFlight()
       // The end: the claim in flight keeps the scope unswept.
       expect(yield* made.lifetime.end(PEER, CONTEXT, "other", { what: "other" })).toBe(false)
       // An inbound task arrives in the ended lifetime's rows, so the resumed sweep writes a report: the claim's answer
@@ -556,10 +557,43 @@ routes.live(
 )
 
 routes.live(
+  "K-T-SWEEPCLAIM, an end the reread finds (the re-read's finding): a claim answered during the sweep the reread's own end starts asks again, and that request is kept; the next scan closes the view",
+  () =>
+    Effect.gen(function* () {
+      let value: Validity = valid
+      const { made, row, action, about } = yield* claimInFlight(() => value)
+      // An open inbound task, so the end's sweep writes a report: the claim's answer lands there.
+      const holder = yield* session
+      yield* peerRow(made.base, { id: "msg_fixture_found_task", kind: "task", recipient: holder, admitted: "read" })
+      yield* receipt(made.base, {
+        id: "msg_fixture_found_task",
+        kind: "task",
+        decision: "accepted",
+        sessionID: holder,
+      })
+      action.during = made.dispatch.observe(row.id, 1, observed("accepted")).pipe(Effect.asVoid)
+      // N now reads the relationship ended; the minute check's reread finds it and ends the scope at once.
+      value = ended(["admission-peer-fixture"])
+      yield* InterlinkPeerScope.reread(made.base.peer, KEY)
+      yield* made.worker.pass
+      expect(action.during).toBeUndefined()
+      expect((yield* scopeRow(made))?.state).toBe("ended")
+      expect((yield* scopeRow(made))?.swept).not.toBe(true)
+      const open = (yield* outRow(made, row.id))!
+      expect([open.delivery, open.task_state, open.in_flight]).toEqual(["accepted", "open", null])
+      expect(made.base.peer.rereads.has(KEY)).toBe(true)
+      yield* made.worker.pass
+      expect((yield* outRow(made, row.id))?.task_state).toBe("closed")
+      expect(yield* about()).toHaveLength(1)
+      expect((yield* scopeRow(made))?.swept).toBe(true)
+    }),
+)
+
+routes.live(
   "K-T-SWEEPCLAIM, a return during the claim (the re-review's finding 3): a claim still in flight keeps the scope unswept though its view is settled; its later `unknown` keeps the acceptance the return proved, and the resumed sweep completes",
   () =>
     Effect.gen(function* () {
-      const { made, row } = yield* claimInFlight
+      const { made, row } = yield* claimInFlight()
       // The peer's return lands while the claim is in flight, as `receive` writes it: the merge's view, and the
       // acceptance it proves, the claim left to resolve by its own reply.
       const fresh = (yield* outRow(made, row.id))!
@@ -592,7 +626,7 @@ routes.live(
   "K-T-SWEEPCLAIM, a stray request (the re-review's finding 2's control): a request a rolled-back observation leaves resumes a sweep that changes nothing while the claim is still in flight, and is not repeated",
   () =>
     Effect.gen(function* () {
-      const { made, row, about } = yield* claimInFlight
+      const { made, row, about } = yield* claimInFlight()
       expect(yield* made.lifetime.end(PEER, CONTEXT, "other", { what: "other" })).toBe(false)
       // The observation's request is recorded inside its transaction; a rollback leaves it without the outcome.
       made.base.peer.rereads.add(KEY)
