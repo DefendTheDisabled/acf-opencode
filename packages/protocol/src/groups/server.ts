@@ -43,7 +43,7 @@ export const ServerInfo = Schema.Struct({
           configDirs: Schema.Array(Schema.String),
         }).annotate({
           description:
-            "Experimental: may change without compatibility guarantees. Absolute folders this service resolved when it started. `config` and `state` are its `opencode` folders under XDG_CONFIG_HOME and XDG_STATE_HOME, or their defaults, where tools that follow those variables, plugins included, keep their settings and state. `configDirs` are the global folders Core reads its own configuration from, lowest priority first: the system folder, then OPENCODE_CONFIG_DIR when set, else `config`. Folder paths only, never file contents.",
+            "Experimental: may change without compatibility guarantees. Absolute folders this service resolved when it started. `config` and `state` are its `opencode` folders under XDG_CONFIG_HOME and XDG_STATE_HOME, or their defaults, where tools that follow those variables, plugins included, keep their settings and state. `configDirs` are the global folders Core reads its own configuration from, in the order Core applies them, lowest priority first: OPENCODE_CONFIG_DIR when set, else `config`; then the system folder, whose managed settings override it. Folder paths only, never file contents.",
         }),
       ),
     }),

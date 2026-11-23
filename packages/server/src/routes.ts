@@ -1,3 +1,4 @@
+import path from "path"
 import { Database } from "@opencode/core/database/database"
 import { V1Migration } from "@opencode/core/database/v1-migration"
 import { App } from "@opencode/core/app"
@@ -121,12 +122,19 @@ export function createEmbeddedRoutes(
 }
 
 /**
- * ACF: CP-int-015. The service's own folders for server info. `config` and `state` are the XDG-rooted folders
- * (`Global.Path`), where plugins that follow XDG keep their settings, even when OPENCODE_CONFIG_DIR moves Core's own
- * configuration; `configDirs` are the global folders Core's configuration discovery reads, lowest priority first.
+ * ACF: CP-int-015. The service's own folders for server info, as absolute paths. `config` and `state` are the
+ * XDG-rooted folders (`Global.Path`), where plugins that follow XDG keep their settings, even when OPENCODE_CONFIG_DIR
+ * moves Core's own configuration. `configDirs` are the global folders Core's configuration discovery reads, in the
+ * order Core applies them, lowest priority first: the global folder, then the system folder, whose managed settings
+ * load last and override it (config.ts). A relative folder is given resolved against this process's working folder,
+ * as Core's own reads resolve it.
  */
 function folders(global: Global.Interface): ServerInfo.Folders {
-  return { config: Global.Path.config, state: global.state, configDirs: [systemDirectory(), global.config] }
+  return {
+    config: path.resolve(Global.Path.config),
+    state: path.resolve(global.state),
+    configDirs: [path.resolve(global.config), systemDirectory()],
+  }
 }
 
 function makeRoutes<AuthError, AuthServices>(
