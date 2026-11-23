@@ -147,6 +147,8 @@ function nativeInputs(rows: readonly Message[], root: number, sessionID: string)
       if (part.state.status === "completed" && taskID(userTask?.id) &&
         (userTask?.action === "sent" || userTask?.action === "closed") && receipt?.kind === undefined &&
         receipt?.id === undefined && receipt?.recipient === undefined && receipt?.acf_interlink === undefined) continue
+      // A completed cancel receipt proves no launch, even if the stored input also says kind: "task".
+      if (part.state.status === "completed" && receipt?.kind === "cancel") continue
       if (part.state.status === "completed" && receipt?.kind === "task" && taskID(receipt.id)) launched.add(receipt.id)
       else if (call === undefined || call.kind === "task" || receipt?.kind === "task") uncertainLaunch = true
       if (part.state.status === "completed" && receipt?.kind === "message" && taskID(receipt.id)) sentMessages.add(receipt.id)

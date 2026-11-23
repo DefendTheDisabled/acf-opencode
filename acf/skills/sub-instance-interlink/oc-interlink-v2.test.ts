@@ -229,6 +229,71 @@ describe("native Interlink input boundaries", () => {
       expect(result.proof?.absorbedBy).toBeUndefined()
     })
   })
+  describe("CP-121 peer cancel receipts", () => {
+    const earlierID = "msg_earlier_peer_task", cancelledID = "msg_other_peer_task"
+    const earlier = assistant("msg_earlier_peer_calls", { stamp: 30, completed: 60, finish: "tool-calls",
+      content: [nativeTask(earlierID, { stamp: 40 }), nativeTask(cancelledID, { stamp: 45 })] })
+    const returned = nativeInput("msg_earlier_peer_return", "return", { task: earlierID, stamp: 260 })
+    const cancel = (extraKind = false) => {
+      const part = nativeTask(cancelledID, { kind: "cancel", task: cancelledID })
+      part.state.input = { cancel: cancelledID, ...(extraKind ? { kind: "task" } : {}) }
+      return part
+    }
+    const withoutID = () => {
+      const part = nativeTask(earlierID)
+      delete part.state.metadata?.id
+      return part
+    }
+    const withEarlierReturn = (part: Tool) => scenario([earlier, user(), launched(part), returned, other(), idle()], facts(), true)
+    test("a completed peer cancel with a raw task kind leaves an unrelated return foreign", () => {
+      const result = withEarlierReturn(cancel(true))
+      expect(result.state).toBe("terminal-merged")
+      expect(result.proof?.absorbedBy).toBe(returned.id)
+      expect(result.assistant).toBeUndefined()
+    })
+    test("plain completed peer cancel still leaves the return foreign", () => {
+      const result = withEarlierReturn(cancel())
+      expect(result.state).toBe("terminal-merged")
+      expect(result.proof?.absorbedBy).toBe(returned.id)
+    })
+    test("an errored cancel with raw task kind stays uncertain even with cancel metadata", () => {
+      const completed = cancel(true)
+      for (const metadata of [{}, completed.state.metadata]) {
+        // A failed tool part may also store metadata; only completion establishes the receipt.
+        const errored = nativeTask(cancelledID, { kind: "cancel", task: cancelledID, error: true, metadata })
+        errored.state.input = completed.state.input
+        const result = withEarlierReturn(errored)
+        expect(result.state).toBe("unknown")
+        expect(result.proof).toBeUndefined()
+        expect(result.diagnostic).toContain("own native launch has no usable recorded task ID")
+      }
+    })
+    test("a raw cancel without a stored cancel receipt does not clear uncertainty", () => {
+      const part = cancel(true)
+      part.state.metadata = { title: "Interlink cancel" }
+      const result = withEarlierReturn(part)
+      expect(result.state).toBe("unknown")
+      expect(result.proof).toBeUndefined()
+    })
+    test("a real peer launch still needs its receipt ID to prove a continuation", () => {
+      const follow = (part: Tool) => scenario([user(), launched(part), returned, other(), idle()], facts(), true)
+      const own = follow(nativeTask(earlierID))
+      expect(own.state).toBe("terminal")
+      expect(own.proof?.messageIDs).toContain(returned.id)
+      expect(own.proof?.absorbedBy).toBeUndefined()
+      const uncertain = follow(withoutID())
+      expect(uncertain.state).toBe("unknown")
+      expect(uncertain.proof).toBeUndefined()
+    })
+    test("a completed cancel neither hides a sibling call nor clears its uncertainty", () => {
+      for (const content of [[cancel(true), withoutID()], [withoutID(), cancel(true)]]) {
+        const mixed = assistant("msg_mixed_cancel_launch", { finish: "tool-calls", content })
+        const result = scenario([user(), mixed, returned, other(), idle()], facts(), true)
+        expect(result.state).toBe("unknown")
+        expect(result.proof).toBeUndefined()
+      }
+    })
+  })
   test("only launches in U's still-unabsorbed interval establish a tie", () => {
     const later = nativeInput("msg_absorber_task_return", "return", { task: "msg_native_owned_task" })
     const result = scenario([user(), unfinished(), user("msg_U2", 160), launched(), later, other(), idle()])
