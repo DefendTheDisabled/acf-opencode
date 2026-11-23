@@ -5,10 +5,9 @@ not affiliated with it.**
 
 <a href="https://opencode.ai">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-a-dark-20.svg">
-    <img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-a-light-20.svg" height="20">
-  </picture>
-</a>
+<source media="(prefers-color-scheme: dark)"
+srcset="https://opencode.ai/brand/badges/opencode-built-with-a-dark-20.svg"> <img alt="Built with OpenCode"
+src="https://opencode.ai/brand/badges/opencode-built-with-a-light-20.svg" height="20"> </picture> </a>
 
 The Agentic Collaboration Framework for OpenCode (ACF-OC, repository `acf-opencode`) is a fork of OpenCode v2. The
 Agentic Collaboration Framework (ACF) runs teams of AI agents on long-horizon, multi-step work. A lead agent plans the
@@ -84,11 +83,11 @@ Each feature has one of five statuses:
 | [Interlink](#interlink) | Top-level sessions on one OpenCode service give each other tasks and messages, with tracked replies to tasks | On in ACF's configuration |
 | [Sessions window](#sessions-window) | One view of a session and every subagent under it, marking the ones with a permission request or question waiting for you | On by default |
 | [Permission request timeouts](#permission-request-timeouts) | An unanswered tool permission request expires after a set time; the tool call is refused and the agent continues without that access | On in ACF's configuration |
-| [Persistent retries](#persistent-retries) | A model request in an agent's turn that fails with a retryable error is retried with longer waits, so a provider outage has time to clear | On by default |
+| [Persistent retries](#persistent-retries) | When a model request in an agent's turn keeps failing during a provider outage, OpenCode waits longer between retries, so the outage has time to clear | On by default |
 | [A busy service is waited for](#a-busy-service-is-waited-for) | A window or command waits for a busy background service instead of ending it, and a session view that fails to reload keeps its tab open unless the session is gone | On by default |
 | [Tools wait for a finished response](#tools-wait-for-a-finished-response) | Tools that OpenCode runs itself start only after the response that called them has finished and been accepted | On by default |
 | [Safer undo](#safer-undo) | Undo deletes only individual files, never directories, and won't restore files across work a failed snapshot missed | On by default |
-| [Stored notices](#stored-notices) | Supported notices are stored as messages in the conversation, so they cannot move or vanish between requests, which invalidates thinking blocks on Claude models and causes prompt-cache misses on GPT models | On by default |
+| [Stored notices](#stored-notices) | Supported notices are stored as messages in the conversation instead of being added to a single request. A notice added that way can move or disappear in later requests, which can invalidate thinking blocks on Claude models and cause prompt-cache misses on GPT models | On by default |
 | [MCP boot wait](#mcp-boot-wait) | A session with recorded model usage can wait for slow MCP servers to connect, so missing tools at startup don't needlessly invalidate its cached prompt or preserved thinking | On by default for sessions with recorded model usage |
 | [Context-management API](#context-management-api) | OpenCode keeps a context-management plugin's decisions with each session it manages and applies them whenever it loads that session's history for a model request | For plugins |
 | [Update and rollback launcher](#update-and-rollback-launcher) | Prepare a release or your own build while you keep working, switch to it with one command and, unless the new build migrated the database, go back with one | Separate tool |
@@ -117,13 +116,13 @@ and, by design, leaves its background subagents running.
 _On in ACF's configuration: an agent uses profiles once its configuration lists them, and the template lists example
 profiles to fill in._ Stock OpenCode gives an agent one configured default model, and its subagent tool instructs the
 caller, the agent delegating the task, to override that model only when the user explicitly asks, with a full provider
-and model identifier. In this fork an agent's configuration can list model profiles, each an alias for a provider, model
-and variant, for example one from Anthropic and one from OpenAI; the first one listed is the agent's default. The caller
-can pick one of the target agent's profiles by its alias for each task, or use that default: a smaller, cheaper model
-for routine work, a stronger one when the stakes are high, or, for a review, a model from a different family than the
-author's, which is less likely to share the author's blind spots. Profiles alone give only this choice. ACF's role
-features, such as model-specific sections in an agent's prompt and per-model permission rules, turn on separately, for
-the whole configuration, once it declares any of them; ACF-CHANGES.md describes them.
+and model identifier. In this fork an agent's configuration can list model profiles, each an alias for a provider and
+model, optionally with a variant, for example one from Anthropic and one from OpenAI; the first one listed is the
+agent's default. The caller can pick one of the target agent's profiles by its alias for each task, or use that default:
+a smaller, cheaper model for routine work, a stronger one when the stakes are high, or, for a review, a model from a
+different family than the author's, which is less likely to share the author's blind spots. Profiles alone give only
+this choice. ACF's role features, such as model-specific sections in an agent's prompt and per-model permission rules,
+turn on separately, for the whole configuration, once it declares any of them; ACF-CHANGES.md describes them.
 
 #### Interlink
 
@@ -134,16 +133,20 @@ Interlink makes the top-level sessions on one OpenCode service peers, able to gi
 on for both sessions' projects; `--standalone` sessions cannot use it. A lead agent tasks or messages another session's
 lead with one call to the Interlink tool (`interlink`), which returns without waiting. A task expects an answer: the
 recipient answers by sending a return that names the task, and the return reaches the sender as a tracked reply. A
-message expects no reply. OpenCode stamps each delivery with its sender and time, keeps the list of tasks still owed,
-and brings that list up to date after Stop, undo or a restart. The `session_status` tool shows an agent the sessions it
-may contact and its open tasks. Two limits keep an exchange between agents from running unchecked: by default an agent
-can send at most 64 Interlink tasks and messages in one turn, and when the exchanges between two sessions, in both
-directions, reach 100, OpenCode asks you whether to reset the count before the next one is sent; both limits can be
-configured. `interlink` permission rules decide which agents may reach which. A subagent that can delegate can message
-its own parent with the `interlink_parent` tool. While Interlink is on, input that reaches a session over HTTP, from your
-terminal, a script or another client, carries a label naming the origin the client states, so agents can tell it from
-each other's messages; the label marks origin, it does not authenticate it (`interlink.marker: false` turns the label
-off).
+message expects no reply. If the recipient is busy, by default a task waits until its current turn ends, and a message
+or return reaches it between its model steps; the sender can choose either. OpenCode stamps each delivery with its
+sender and time, keeps the list of tasks still owed, and brings that list up to date after Stop, undo or a restart: for
+example, stopping a session closes the tasks it was holding and tells their senders, while the tasks it had sent stay
+open. The `session_status` tool shows an agent the sessions it may contact and its open tasks. Two limits keep an
+exchange between agents from running unchecked. By default an agent can send at most 64 Interlink tasks and messages in
+one turn, User Tasks (below) included. And when the tasks and messages sent between two sessions, in both directions,
+reach 100, OpenCode asks you whether to reset the count before the next one is sent; a return that closes a task is not
+counted. Both limits can be configured. `interlink` permission rules decide which agents may reach which. A subagent
+that can delegate can also message its own parent with the `interlink_parent` tool, where its permission rules allow
+that. While Interlink is on, input that reaches a session over HTTP, from your terminal, a script or another client,
+carries a label naming where it came from, as far as OpenCode can tell (input from an ordinary client may be labelled
+unidentified), so agents can tell it from each other's messages; the label marks origin, it does not authenticate it
+(`interlink.marker: false` turns the label off).
 
 Peer tasking with tracked replies is what lets ACF work as a team of leads rather than one hierarchy under one session:
 leads in different projects hand each other work and get answers back while their own work goes on. This fork's first
@@ -193,21 +196,23 @@ giving its reason; the raised request waits for your answer with no time limit.
 
 _On by default; `retry.persistent: false` restores the standard policy._ When a model request in an agent's turn fails
 with an error OpenCode classifies as retryable, such as a rate limit, a provider server error or a dropped connection,
-OpenCode retries it automatically; errors such as a failed sign-in or an invalid request are not retried by default.
-Under the standard policy, when the provider gives no wait time, the ten retries are scheduled to wait about 84 seconds
-in all; then the turn ends with the error. That suits a chat someone is watching, who can retry by hand. In unattended
-work a sustained outage can use up those retries, and a lead agent waiting on the failed turn's result is left without
-it. Persistent retries use exponential backoff: each scheduled wait doubles, nominally from 2 seconds to about 4 minutes
-(each actual wait varies by up to 20%), for up to eight retries in one outage, a run of consecutive retryable failures;
-if all eight are used, that is about eight and a half minutes of scheduled waits. When the provider states a wait time,
-OpenCode waits at least that long, up to 15 minutes. A response cut off partway is retried under a separate allowance.
-A separate limit on failing time (`give_up_after`: 3 hours by default, 15 minutes in ACF's template) starts at an
-outage's first retryable failure; OpenCode compares it with the elapsed failing time only when a later failure arrives,
-so it never cuts short a wait already scheduled. ACF-CHANGES.md gives the full rules. Its
-[Known limits](ACF-CHANGES.md#known-limits) describe a separate path for usage-limit waits that carry a mark
-(`x-opencode-retry: limit`) meant to be set by a provider plugin: OpenCode waits the stated time, capped at seven days
-per wait; the wait starts a new outage, so it does not use up the eight retries, and it is not counted as failing time.
-OpenCode does not check who set the mark, and repeated marked waits have no total cutoff.
+OpenCode retries it automatically; errors such as a failed sign-in or an invalid request are not retried by default. The
+standard policy retries up to ten times; when the provider gives no wait time and all ten retries fail, their scheduled
+waits add up to about 84 seconds, and then the turn ends with the error. That suits a chat someone is watching, who can
+retry by hand. In unattended work a sustained outage can use up those retries, and a lead agent waiting on the failed
+turn's result is left without it. Persistent retries use exponential backoff for up to eight retries in one outage, a
+run of consecutive retryable failures. OpenCode computes each wait by doubling, nominally from 2 seconds to about 4
+minutes, varies it by up to 20%, and raises it to any wait time the provider states, up to 15 minutes; if all eight
+retries are used with the nominal waits, that is about eight and a half minutes of waiting. A response cut off partway
+has its own, separate retry allowance and can be continued from the output already recorded. A separate limit on failing
+time (`give_up_after`: 3 hours by default, 15 minutes in ACF's template) starts at an outage's first retryable failure;
+OpenCode compares it with the elapsed failing time only when a later failure arrives, so it never cuts short a wait
+already scheduled. ACF-CHANGES.md gives the full rules. Its [Known limits](ACF-CHANGES.md#known-limits) describe a
+separate path for usage-limit waits. A retryable failure, other than a response cut off partway, that carries a mark
+meant to be set by a provider plugin (`x-opencode-retry: limit`) and states a usable wait time makes OpenCode propose
+waiting that time, capped at seven days per wait. Such a wait resets the count of eight retries, and its time is not
+counted toward the failing-time limit. OpenCode does not check who set the mark, and repeated marked waits have no total
+cutoff.
 
 #### A busy service is waited for
 
@@ -228,15 +233,15 @@ instead of closing; it closes only if a fresh read confirms that the session no 
 
 #### Tools wait for a finished response
 
-_On by default._ Stock OpenCode starts a response's tool calls, such as a shell command or a subagent task, while the
-response is still streaming. ACF's OpenCode 1.x build did the same. In October 2026 a provider refused one response
-within seconds, but OpenCode learned of the refusal only when the subagent task the response had started finished,
-about 54 minutes later. Because that response was recorded as refused, the task's result was left out of later requests
-to the model, and when the session was told to continue, the lead agent ran the task again. In this fork, tools that
-OpenCode itself starts from a response wait until the response has finished and been accepted; if the response is
+_On by default._ Stock OpenCode starts the tool calls it runs itself, such as a shell command or a subagent task, while
+the response that made them is still streaming. ACF's OpenCode 1.x build did the same. In October 2026 a provider
+refused one response within seconds, but the subagent task that response had started ran for about 54 minutes before
+OpenCode received the refusal. Because that response was recorded as refused, the task's result was left out of later
+requests to the model, and when the session was told to continue, the lead agent ran the task again. In this fork, tools
+that OpenCode itself starts from a response wait until the response has finished and been accepted; if the response is
 refused, fails, is stopped or ends without a finish status, they never run, and the session records them as not run.
-Tools that the provider runs on its own side, or drives outside OpenCode's handling of the response, are not covered,
-so a failed response does not prove that nothing ran there.
+Tools that the provider runs on its own side, or drives outside OpenCode's handling of the response, are not covered, so
+a failed response does not prove that nothing ran there.
 
 #### Safer undo
 
@@ -254,22 +259,22 @@ to restore files across the work it failed to capture.
 
 #### Stored notices
 
-_On by default; a user can set a model back to request-only notices in its settings
-(`settings.notices.requestOnly: "allow"`)._ OpenCode and its plugins add short notices for the model: status lines,
-reminders and warnings. Stock OpenCode can add a notice to a single request without storing it in the conversation (a
-request-only notice), so a later request can carry it in a different place or not at all, which can interfere with two
-provider features. The main one is Anthropic's [preserved thinking][preserved-thinking]: when a request to a Claude
-model that uses it sends earlier thinking blocks back, Anthropic runs a prefix check on each block, which fails if the
-system prompt, the tools or an earlier message changed after the model wrote the block. Moving or removing an earlier
-notice is such a change; depending on the model and settings, the API then rejects the request, drops the block, or
-gives the model reasoning about content that has since changed. The other is OpenAI's prompt caching, which reuses only
-the part of a request that matches the start of an earlier one, so a notice that moves ends the match there: in one GPT
-session on ACF's OpenCode 1.x build, follow-up requests reused only a 37,120-token prefix while notices were added to
-each request without being stored; once notices were stored, the next request reused 272,128 of the preceding request's
-272,255 tokens. In this fork OpenCode stores supported notices as messages where they occur in the conversation. Unless
-a model has been set back to request-only notices, an external plugin's change to the messages of an agent's model
-request, made through its `context` hook, is kept only if the plugin declares it, and never if it moves a message or
-adds request-only text; OpenCode undoes such a change before the request is sent, with a warning.
+_On by default; a user can set a model back to request-only notices in its settings (`settings.notices.requestOnly:
+"allow"`)._ OpenCode and its plugins add short notices for the model: status lines, reminders and warnings. Stock
+OpenCode can add a notice to a single request without storing it in the conversation (a request-only notice), so a later
+request can carry it in a different place or not at all, which can interfere with two provider features. The main one is
+Anthropic's [preserved thinking][preserved-thinking]: when a request to a Claude model that uses it sends earlier
+thinking blocks back, Anthropic runs a prefix check on each block, which fails if the system prompt, the tools or an
+earlier message changed after the model wrote the block. Moving or removing an earlier notice is such a change;
+depending on the model and settings, the API then rejects the request, drops the block, or gives the model reasoning
+about content that has since changed. The other is OpenAI's prompt caching, which reuses only the part of a request that
+matches the start of an earlier one, so a notice that moves ends the match there: in one GPT session on ACF's OpenCode
+1.x build, follow-up requests reused only a 37,120-token prefix while notices were added to each request without being
+stored; once notices were stored, the next request reused 272,128 of the preceding request's 272,255 tokens. In this
+fork OpenCode stores supported notices as messages where they occur in the conversation. Unless a model has been set
+back to request-only notices, an external plugin's change to the messages of an agent's model request, made through its
+`context` hook, is kept only if the plugin declares it by naming the messages it changed, and never if it moves a
+message or adds request-only text; OpenCode undoes such a change before the request is sent, with a warning.
 
 [preserved-thinking]: https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
 
@@ -289,24 +294,27 @@ details and the setting.
 #### Context-management API
 
 _For plugins; ACF's ICM plugin uses it._ Long agent sessions outgrow the model's context window. Stock OpenCode's answer
-is compaction. In its default, summary-based form, when the conversation reaches the model's input limit less a
-reserve, a separate summarization request condenses the older conversation into one summary. The summary replaces that
-conversation in what the model sees, beside a text transcript of the most recent exchanges with reasoning left out and
-long tool outputs truncated; the original messages stay in storage. The next compaction summarizes that summary again,
-with the recent text kept beside it and the conversation since, without reopening the originals.
+is compaction. In its default, summary-based form, when the conversation's estimated size reaches the model's input
+limit less a reserve (which the `compaction.buffer` setting can change), a separate summarization request condenses the
+older conversation into one summary. The summary replaces that conversation in what the model sees, beside a text
+transcript of the most recent exchanges with reasoning left out and long tool outputs truncated; the original messages
+stay in storage. The next compaction summarizes that summary again, with the recent text kept beside it and the
+conversation since, without reopening the originals.
 
 The API lets a plugin take over, for the sessions it chooses, control of how a session's history is shown to the model,
-in place of native compaction. A plugin registers as the context owner, and its `owns` check decides which sessions it
-manages. For those sessions OpenCode turns native compaction off, automatic, on overflow and by `/compact` alike; it
-hands compaction back at a session's next eligible use only when the plugin declines the session or is disabled or
-removed, and a plugin that fails to load does not turn compaction back on. The plugin's decisions are stored with the
-session as records over the unchanged history, and OpenCode applies them whenever it loads that history for a model
-request, so they hold through undo, forks and restarts. OpenCode calls the plugin at fixed points as it prepares each
-request and gives it the token usage the provider reports. The plugin can also have OpenCode fit a response's output
-limit to the plugin's estimate of the context, add notes that the user sees and the model does not, read changes to the
-stored history without rereading all of it, and export and import sessions with their context-management records.
-Sessions that no plugin manages keep native compaction. The API is built to serve other context-management plugins as
-well as ICM.
+in place of native compaction. A plugin registers as the context owner, one per location (the project folder a session
+runs in), and its `owns` check decides which sessions it manages. For those sessions OpenCode turns native compaction
+off, automatic, on overflow and by `/compact` alike. It hands compaction back, at the session's next new model request,
+only when the plugin declines the session or is disabled or removed; a plugin that fails to load does not turn
+compaction back on. The plugin's decisions are stored with the session as records over the unchanged history, and
+OpenCode applies them whenever it loads that history for a model request. After an undo or a fork, the decisions that
+apply to the remaining history still hold, and all of them survive a restart. As OpenCode prepares each request of an
+agent's turn, it calls the plugin at fixed points and gives it the token usage the provider reports; other requests
+built from the history, such as session generation, get the saved decisions applied without calling the plugin. The
+plugin can also have OpenCode fit a response's output limit to the plugin's estimate of the context, add notes that the
+user sees and the model does not, read changes to the stored history without rereading all of it, and export and import
+sessions with their context-management records. Sessions that no plugin manages keep native compaction. The API is built
+to serve other context-management plugins as well as ICM.
 
 With ICM, the agent running the session manages its own context. At points ICM sets, or on the agent's own initiative,
 the agent assesses what its context holds against the work ahead and decides, item by item (a single tool output, or a
@@ -315,26 +323,29 @@ the stored conversation stays as it was. A stretch of work followed by such appl
 cycle. This is the case for ICM over automatic compaction: the agent that will continue the work decides what it needs,
 with that work in view, and a deliberate edit changes only what the agent names, whereas compaction's separate
 summarizer decides for it and replaces everything outside the recent transcript at once. ICM itself selects what to
-remove in one case only: when the next request would exceed the model's input limit, its overflow protection can set
-aside recent tool output, which stays in storage. In ICM's replay study, compaction from an earlier OpenCode build was
+remove in one case only, overflow protection: when the next request risks exceeding the model's input limit and
+applying the agent's staged edits does not free enough room, ICM can set aside eligible recent tool output, which stays
+in storage. In ICM's replay study, compaction from an earlier OpenCode build was
 run on copies of four recorded sessions at the points where the agent had managed its context. A fresh Claude Opus 5.5
 model, given each context and no tools, answered 88–94% of selected questions about earlier session material from ICM's
 context after three and after six management cycles, against 29–63% from compaction's context in two settings
 (averaged by the working agent's model family). The study measures what was answerable from context, not task
-performance; its questions favoured early material, and ICM's contexts were larger at the later points ([ICM's
+performance; its questions favoured early material and detail beyond the first 2,000 characters of a tool output,
+which that build did not pass to its summarizer, and ICM's contexts were larger at the later points ([ICM's
 benchmarks](https://github.com/DefendTheDisabled/intelligent-context-management#benchmarks)).
 
-Keeping the decisions in OpenCode also removed most of ICM's work on ordinary requests, because OpenCode now applies
-the decisions as it loads the history instead of ICM rewriting or reconverting it. Measured by ICM at 20,000 messages,
-its own work on an ordinary request took about 0.6 to 0.8 seconds on OpenCode v1 and about 2.4 seconds in its first
-port to OpenCode v2; with this API it takes about 20 milliseconds. A request that opens a management phase (the stretch
-in which ICM's editing tools can run), the request after the agent applies its edits and one on which overflow
-protection acts still take longer than on OpenCode v1, and the first request after a restart takes about 3 seconds to
-prepare ([ICM's performance
-figures](https://github.com/DefendTheDisabled/intelligent-context-management#performance)). Management has other
-costs: assessing and editing take the agent's turns, and an applied edit changes earlier content, so the next request
-cannot reuse a cached prompt prefix that spans the change and, on Claude models with preserved thinking, the thinking
-blocks after the change are invalidated. ICM's README sets out these costs.
+Keeping the decisions in OpenCode also removed most of ICM's work on ordinary requests, because OpenCode now applies the
+decisions as it loads the history instead of ICM rewriting or reconverting it. In ICM's benchmark, run on synthetic
+20,000-message sessions with a mock model on one Windows machine, ICM's own part of an ordinary request took about 0.6
+to 0.8 seconds on OpenCode v1 and takes about 20 milliseconds with this API ([ICM's performance
+figures](https://github.com/DefendTheDisabled/intelligent-context-management#performance)). ICM's first port to OpenCode
+v2, before this API, had taken about 2.4 seconds per model call at 20,000 messages, a separate measurement. In the same
+benchmark, ICM's own part of three kinds of request still took longer than on OpenCode v1: one that opens a management
+phase (the stretch in which ICM's editing tools can run), the one after the agent applies its edits, and one on which
+overflow protection acts. Preparing the first request after a restart took a median of about 3 seconds there. Management
+has other costs: assessing and editing take the agent's turns, and an applied edit changes earlier content, so the next
+request cannot reuse a cached prompt prefix that spans the change and, on Claude models with preserved thinking, the
+thinking blocks after the change are invalidated. ICM's README sets out these costs.
 
 ### Running ACF
 
@@ -377,17 +388,21 @@ changes.
 
 - **Permission prompts that show the request** (on by default): the fallback permission prompt, used for requests
   without a prompt of their own, shows the details a plugin or MCP request supplies, whereas upstream's shows only the
-  tool's name. The full TUI offers _Allow until restart_ (until the background service restarts) for saveable scopes,
-  asks you to confirm _Always allow_ and lists saved approvals.
+  tool's name. The full TUI offers _Allow until restart_ (until the background service restarts) for scopes OpenCode
+  can save exactly, asks you to confirm _Always allow_ and lists saved approvals.
 - **Content-filter recovery** (off unless you turn it on): when a provider ends a response with the `content-filter`
-  finish reason, OpenCode can retry the request, and after repeated blocks switch to a fallback model you pair with
-  that model; a content-policy error does not take this path. A response recorded as a content-filter refusal is left
-  out of later requests to the model even with recovery off.
+  finish reason, OpenCode can retry the request, and after a configured number of blocks switch to a fallback model you
+  pair with that model; a content-policy error does not take this path. Even with recovery off, a response recorded as
+  a content-filter refusal is left out when OpenCode builds later requests from the session's history; compaction
+  summaries written earlier are not rewritten.
 - **Delegation cache keep-alive** (off unless you turn it on): while an agent waits for subagents, OpenCode can send a
-  _hold_, its last eligible request again with a short ping, before the provider's prompt cache for it expires, so the
-  agent's prompt prefix can be read from the cache, rather than written to it again, when the agent resumes. A hold is
-  an attempt and can miss; each hold is a real request, billed or counted against usage limits, and the net effect on
-  cost is not yet quantitatively measured ([settings](docs/acf/configuration.md#delegation-cache-keep-alive)).
+  _hold_, its last eligible request again with a short ping, timed to arrive before the cache lifetime that request
+  asked for runs out, so the agent's prompt prefix can be read from the provider's cache, rather than written to it
+  again, when the agent resumes. Only requests that use Anthropic Messages, Amazon Bedrock Converse or OpenRouter Chat
+  over OpenCode's HTTP transport, with explicit cache breakpoints whose lifetimes exceed the hold interval, can be held,
+  and the settings list further conditions; OpenAI requests are not held. A hold is an attempt and can miss; each hold
+  is a real request, billed or counted against usage limits, and the net effect on cost is not yet quantitatively
+  measured ([settings](docs/acf/configuration.md#delegation-cache-keep-alive)).
 - **Click a path to show it** (on by default in the full TUI): click a supported absolute file path in a reply to select
   it in your file manager. On Linux, if selection is unavailable, it opens the parent folder. It never opens or runs the
   file.
@@ -588,9 +603,11 @@ report it upstream:
 
 ## Your data
 
-ACF adds its own tables and records to the database it opens, and opening a database applies ACF's migrations to it.
-Do not point ACF at a database that another OpenCode is using, and do not assume upstream OpenCode can open a
-database after ACF has used it. To move existing data into ACF, work on a copy and keep the original unchanged.
+ACF adds its own tables and records to the database it opens, and opening a database applies ACF's migrations to it. Do
+not point ACF at a database that another OpenCode is using, and do not assume upstream OpenCode can open a database
+after ACF has used it. To move existing data into ACF, work on a copy and keep the original unchanged. Make the copy
+while nothing is using the database (no OpenCode window, command or service running on it), and copy any `-wal` and
+`-shm` files beside the database file with it, so that the copy is consistent.
 
 ## License
 
