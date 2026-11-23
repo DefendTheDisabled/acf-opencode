@@ -69,7 +69,8 @@ export type Step =
   /**
    * CP-ocp-114's helper on a stopped home. Records `<as>.result` (the reply's type) and, for `enroll`, the home's
    * new `<home>.service`. `background` starts it and goes on (`helper-done` waits); `when` runs it only if a fact
-   * holds that value.
+   * holds that value; no plan uses either now. N's publication is one try at the host registry's guard: it answers
+   * `busy` while any process holds the guard, and never waits for it (`network/store.ts:1186-1191`).
    */
   | {
       readonly step: "helper"
@@ -509,9 +510,16 @@ const deferred: Plan = {
     { step: "stop", home: "a" },
     { step: "read", home: "a", as: "a.off" },
     { step: "reply", home: "b", to: "Fixture back", with: { text: "Fixture back read" } },
-    // B is t2's caller on another service: A's report says "Task <t2> was stopped on <A>" (`InterlinkText.peer.closed`;
-    // a Stop stores no reason). "was stopped by the user" is native's notice to a local caller.
-    { step: "reply", home: "b", to: "was stopped on", with: { text: "Fixture stop read" } },
+    // B is t2's caller on another service, and t2's close reaches it in one of two designed orders (K 4.4, 5.3), as
+    // K-CTL-6's does at A. A's relink gives B a new contact for A (a new boot, or `address-changed` on A's new port),
+    // so a reconcile round may answer t2 from A's stored Stop before A's report lands: the round's notice ("Reconciled
+    // with <A> ...", "Task <t2> was stopped there ...") wakes b.caller and the report then arrives passive, about an
+    // earlier state (`peer/merge.ts:295-300`). Otherwise the report wakes it: "Task <t2> was stopped on <A>"
+    // (`InterlinkText.peer.closed`; a Stop stores no reason). Exactly one of the two wakes b.caller, and "was stopped"
+    // is in both; "was stopped by the user" is native's notice to a local caller. t1's return wakes b.caller in either
+    // order: a round writes no line for t1, since A answers it returned with its return pending or delivered, which
+    // the merge keeps (`peer/merge.ts:328-331`).
+    { step: "reply", home: "b", to: "was stopped", with: { text: "Fixture stop read" } },
     { step: "reply", home: "a", to: "Fixture late", with: { text: "Fixture late read" } },
     { step: "start", home: "a" },
     status("a", "a.h1", { links: "on" }),
@@ -524,10 +532,16 @@ const deferred: Plan = {
     { step: "stop", home: "b" },
     { step: "read", home: "b", as: "b" },
   ],
-  notes: "B retries every 2 s, so its task sent while A was off is taken soon after A links.",
+  notes:
+    "B retries every 2 s, so its task sent while A was off is taken soon after A links. B's caller is woken twice, once by t1's return and once by t2's close, in either order and possibly in one turn; t2's close is A's report or a reconcile round's notice, whichever lands first (the verdict names which), and the other, if any, is passive.",
 }
 
-/** NH7, BARRIER and H2a: B's task decided at A while the helper retires B (never a live retirement of A itself). */
+/**
+ * NH7, BARRIER and H2a: B's task decided at A while the helper retires B (never a live retirement of A itself). N's
+ * guard is held from A's validity read to its commit or rollback (`network/store.ts:1767-1774`), and the helper's
+ * publication is one try at that guard, answering busy while anything holds it (`:1186-1191`, `:1001-1004`): it never
+ * waits for it.
+ */
 const commit: Plan = {
   case: "K-FI-NH7 / BARRIER / H2a: commit",
   setup: { a: linked, b: linked },
@@ -537,28 +551,30 @@ const commit: Plan = {
     { step: "reply", home: "a", to: "Fixture barrier", with: { text: "Fixture barrier read" } },
     { step: "reply", home: "a", to: "was cancelled", with: { text: "Fixture cancel read" } },
     { step: "arm", home: "a", cut: { cut: "k.tx.before-commit", action: "hold", fire: "once" } },
+    // The decision's admission follows its commit (`peer/receive.ts:656-661`): reaching it witnesses the commit.
+    { step: "arm", home: "a", cut: { cut: "il.admit.after-enqueue", action: "hold", fire: "once" } },
     send("b", "b.caller", task("a", "a.holder", "Fixture barrier"), "t"),
     { step: "reached", home: "a", cut: "k.tx.before-commit" },
     { step: "stop", home: "b" },
-    { step: "helper", home: "b", action: "retire", as: "helper", background: true },
-    { step: "elapse", ms: 3_000, why: "the helper takes the store's lock at once if nothing holds it" },
-    { step: "fact", name: "helper.before-release", what: "whether the background helper had returned by now" },
+    { step: "helper", home: "b", action: "retire", as: "helper" },
     { step: "release", home: "a", cut: "k.tx.before-commit" },
-    { step: "helper-done", home: "b", as: "helper" },
-    { step: "helper", home: "b", action: "retire", as: "helper.retried", when: { fact: "helper.result", is: "busy" } },
+    { step: "reached", home: "a", cut: "il.admit.after-enqueue" },
+    { step: "helper", home: "b", action: "retire", as: "helper.retried" },
+    { step: "release", home: "a", cut: "il.admit.after-enqueue" },
     peers("a", "a.holder", { scopes: "ended" }, "a.peers"),
     { step: "stop", home: "a" },
     { step: "read", home: "a", as: "a" },
   ],
   notes:
-    "A is idle when the cut is armed, so its first transaction is B's task's decision. N's helper may wait for the lock or answer busy; both are covered.",
+    "A is idle when the cuts are armed, so its first transaction is B's task's decision and its first admission that task's. The helper runs once under the held decision and must answer busy; it runs again after the decision's admission is reached, so after its commit, and must retire B.",
 }
 
 const interrupt: Plan = {
   case: "K-FI-NH7 / BARRIER / H2a: interrupt",
   setup: {
     a: { state: "linked", boot: { settings: { peer: { openCheckMs: 5_000 } } } },
-    b: { state: "linked", boot: { settings: { peer: { retryEveryMs: 600_000 } } } },
+    // No retry step: B's first retry comes after `retryEveryMs` (`peer/scope.ts:297`), not the default 10 s.
+    b: { state: "linked", boot: { settings: { peer: { retrySteps: [], retryEveryMs: 600_000 } } } },
   },
   steps: [
     { step: "session", home: "a", as: "a.holder" },
@@ -580,7 +596,7 @@ const interrupt: Plan = {
     { step: "read", home: "a", as: "a" },
   ],
   notes:
-    "B retries only after ten minutes, and is stopped first, so the interrupted task is never decided again. A's first transaction after the arm is that decision: its check's reread takes no transaction.",
+    "B has no retry step and retries only after ten minutes, and is stopped first, so the interrupted task is sent exactly once and never decided again. A's first transaction after the arm is that decision: its check's reread takes no transaction.",
 }
 
 /** S83: A leaves while B is stopped (unreachable); B learns of the end only at its own boot. */
@@ -1072,6 +1088,12 @@ const s75: Plan = {
     { step: "start", home: "b", boot: { cuts: [{ cut: "k.resume.before-gate", action: "hold", fire: "once" }] } },
     { step: "reached", home: "b", cut: "k.resume.before-gate" },
     send("b", "b.s", message("a", "a.r", "Fixture S75 note"), "pre"),
+    // The witness that the report was committed before linked, while the resume gate holds: B's own `peers` lists each
+    // owed outbox item by its full ID (`peer/status.ts:252-260`), and its reads wait on the database's one connection
+    // permit, which a write's transaction holds to its commit (`database/sqlite.ts:158-172`), so it lists only
+    // committed rows. The report is B's only outbox item (the refused send wrote none). Not the report's
+    // `time_created`: that is sampled before `k.report.before-write` and its transaction (`peer/outbox.ts:226-259`).
+    peers("b", "b.s", { items: 1 }, "b.held.peers", 30_000),
     { step: "clock", as: "b.release.at" },
     { step: "release", home: "b", cut: "k.resume.before-gate" },
     own("b", "b.s", { links: "on" }),

@@ -154,6 +154,14 @@ export const items = (text: string): number | undefined => {
   return undefined
 }
 
+/** `peers`' item lines (K's `words.item`: "- <kind> <id> to <session> on <peer> · ..."), each item's kind and full ID. */
+const ITEM = /^- (\S+) (\S+) to .+ on .+ · /
+export const owedItems = (text: string): readonly { readonly kind: string; readonly id: string }[] =>
+  lines(text).flatMap((line) => {
+    const match = ITEM.exec(line)
+    return match === null ? [] : [{ kind: match[1]!, id: match[2]! }]
+  })
+
 export type TaskState = "open" | "returned" | "cancelled" | "stopped" | "closed"
 export type Delivery = "owed" | "uncertain" | "accepted" | "refused" | "expired" | "withdrawn" | "ended"
 const DELIVERIES: readonly Delivery[] = ["owed", "uncertain", "accepted", "refused", "expired", "withdrawn", "ended"]
@@ -505,20 +513,55 @@ export const nh12Deferred = verdict("K-FI-NH12 (f)", (judge) => {
   judge.that(judge.out(atB, returned)?.task_state === "returned", "B: the first task reads returned")
   judge.that(judge.out(atB, stopped)?.task_state === "stopped", "B: the second task reads stopped")
   judge.that(judge.out(atB, late)?.delivery === "accepted", "B: its task sent while A was off was then taken")
+  // t2's close at B, in either designed order (K 4.4, 5.3), as K-CTL-6's at A: A's relink gives B a new contact, and
+  // a reconcile round may answer t2 from A's stored Stop before A's report lands; the report is then passive, about an
+  // earlier state (`peer/merge.ts:295-300`). B holds the report under its own ID (`peer/receive.ts:1374-1405`), and
+  // every text and marker is native's, by ID: B's caller ran a turn, and promotion clears a row's `payload`. A round's
+  // notice is filed under its page's first task, which may be t1 (`peer/reconcile.ts:313-326`), so it is found by
+  // its text.
+  const sent = report(after, stopped, "notice")!
+  const received = judge.peerRow(atB, sent.id)
+  judge.that(
+    received?.kind === "notice" &&
+      received.notice === "stopped" &&
+      received.task === stopped &&
+      says(atB, received.id, CTL6.closedOn(stopped)),
+    "B: A's report recorded under its own ID, and native holds its text: t2 was stopped on A",
+  )
+  const rounds = atB.localRows.filter(
+    (row) => row.kind === "notice" && row.notice === "delivery" && says(atB, row.id, CTL6.closedThere(stopped)),
+  )
+  if (rounds.length === 0)
+    judge.that(
+      !says(atB, received!.id, CTL6.earlier),
+      "B, report first: A's report closed t2's view and woke the caller (no history label); no reconcile round closed it",
+    )
+  else
+    judge.that(
+      rounds.length === 1 &&
+        says(atB, rounds[0]!.id, CTL6.reconciled) &&
+        atB.native[rounds[0]!.id]?.stored === false &&
+        rounds[0]!.time_created <= received!.time_created &&
+        says(atB, received!.id, CTL6.earlier),
+      "B, reconcile first: one round on A's new contact closed t2's view and woke the caller; A's report then arrived passive, about an earlier state",
+    )
 })
 
 /**
  * K-FI-NH7 with BARRIER and H2a, the commit side: a decision held at `k.tx.before-commit` while the helper retires
- * the peer. The publication waits for the commit (or the helper answers busy and retries after it); the decision is
- * ordered before the end; the end's sweep then cancels the task.
+ * the peer. N's guard is held from A's validity read to its commit, and the helper's publication is one try at it:
+ * busy under the hold, published by its retry after the witnessed commit. The decision is ordered before the end;
+ * the end's sweep then cancels the task.
  */
 export const barrierCommit = verdict("K-FI-NH7 / BARRIER / H2a: commit", (judge) => {
   const b = String(judge.fact("b.service"))
-  const result = judge.fact("helper.result")
   judge.that(
-    (result === "retired" && judge.fact("helper.before-release") === false) ||
-      (result === "busy" && judge.fact("helper.retried.result") === "retired"),
-    "the helper published only after A's commit",
+    judge.fact("helper.result") === "busy",
+    "under A's held decision the helper's publication answered busy: N's guard is held to the commit",
+  )
+  judge.that(
+    judge.fact("helper.retried.result") === "retired",
+    "after A's commit the helper's retry published the retirement",
   )
   const atA = judge.rows("a")
   const id = judge.id("t")
@@ -911,15 +954,29 @@ export const s75 = verdict("K-FI-S75", (judge) => {
   const post = judge.metadata("post")
   judge.that(post["kind"] === "message" && post["service"] === a, "after linked: the same send made")
   const atB = judge.rows("b")
+  judge.that(judge.peerRow(atB, t)?.state === "stopped", "B: T stopped")
   const reports = reportsFor(atB, t)
   judge.that(reports.length === 1, "B: exactly one close report for the stopped task")
+  // The witness, read by B while its resume gate held (its links still starting): its `peers` listed T's one close
+  // report, owed, by the report's ID. That read sees committed rows only (it waits on the one connection permit), so
+  // the report was committed before linked. The report's `time_created` cannot show this: it is sampled before
+  // `k.report.before-write` and the write's transaction (`peer/outbox.ts:226-259`).
+  const held = judge.status("b.held.peers")
+  const listed = owedItems(held)
   judge.that(
-    reports[0]!.time_created < Number(judge.fact("b.release.at")),
-    "B: the report written before linked (from classified)",
+    links(held)?.type === "starting" &&
+      listed.length === 1 &&
+      listed[0]!.kind === "notice" &&
+      listed[0]!.id === reports[0]!.id,
+    "B, its resume gate held (links starting): its peers listed T's one close report owed, so the report was committed before linked",
   )
   judge.that(
     reports[0]!.delivery === "accepted" && reports[0]!.attempts === 1,
     "B: the report sent once after linked, accepted",
+  )
+  judge.that(
+    judge.receipt(judge.rows("a"), reports[0]!.id)?.decision === "accepted",
+    "A: its receipt for that report accepted, under the report's ID",
   )
   const messages = atB.outbox.filter((row) => row.kind === "message" && row.peer_service === a)
   judge.that(
@@ -1495,7 +1552,7 @@ export const nh4p = verdict("K-FI-NH4 (p)", (judge) => {
 /** Whether native's own copy of the input under `id`, in the inbox or once promoted in history, contains `part`. */
 const says = (rows: KRows, id: string, part: string) => (rows.native[id]?.text ?? "").includes(part)
 const CUT = "\u0000"
-/** K-CTL-6's notice texts at A, from K's producers (`InterlinkText.peer`). */
+/** K-CTL-6's notice texts at A, and K-FI-NH12 (f)'s at B, from K's producers (`InterlinkText.peer`). */
 const CTL6 = {
   /** B's report, in A's words: "Task T was stopped on <server>". */
   closedOn: (t: string) => InterlinkText.peer.closed(t, CUT, "stopped").split(CUT)[0]!,
