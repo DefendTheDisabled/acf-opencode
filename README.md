@@ -343,7 +343,7 @@ changes.
 - **Bundled Interlink skill:** `acf/skills` ships the `/sub-instance-interlink` skill and its command-line client,
   separate from native Interlink. With them, agents reach a session by its ID, on their own OpenCode service or another
   one on the same computer, and set up test homes (separate OpenCode folders, database and service) for testing builds.
-  [The bundled Interlink client](docs/acf/interlink-client.md) covers what it needs and how it was tested; The launcher
+  [The bundled Interlink client](docs/acf/interlink-client.md) covers what it needs and how it was tested; the launcher
   registers the skill for you; [Configuring ACF](docs/acf/configuration.md#skills-bundled-with-the-fork) covers
   registering it by hand.
 - **For plugin authors:** the _Plugin API_ section of ACF-CHANGES.md lists what ACF adds. TUI plugins should read
@@ -393,21 +393,22 @@ existing OpenCode database.
 ## Requirements
 
 - [Git](https://git-scm.com).
-- [Bun](https://bun.sh) 1.4.4, the version `package.json` declares (`packageManager`) and the version this release was
-  tested with. Installing packages and running OpenCode from source do not check the Bun version. Other commands have
-  their own requirements:
-  - building or packaging OpenCode, such as `bun run build` in `packages/cli`, refuses Bun versions before 1.4.4, and
-    `bun run typecheck` uses `bun check`, which Bun 1.4.2 lacks;
-  - the launcher prepares a build only with the Bun version that build declares ([details](docs/acf/launcher.md));
-  - the bundled Interlink client starts test homes and viewers only on Bun 1.4.4 or a later 1.x release, refusing before
-    it sends anything, and notes a version newer than 1.4.4; its commands that only contact a running service do not
-    check.
+- [Bun](https://bun.sh) 1.4.4 or a later 1.x release; this release was tested with 1.4.4. Installing packages and
+  running OpenCode from source do not check the Bun version. These do, and refuse an earlier Bun or another major
+  version:
+  - the CLI's `bun run build` and `bun run pack` in `packages/cli`;
+  - the launcher, when it prepares, starts or switches a build, checking against the Bun version that build declares
+    (`packageManager` in `package.json`); with a later Bun, `prepare` and switches print the declared version and carry
+    on ([details](docs/acf/launcher.md#installing));
+  - the bundled Interlink client, on commands that can start a test home or open a viewer, before it starts anything or
+    sends a task; with a later Bun it notes that the Bun is newer than the tested 1.4.4 and carries on. Its commands
+    that only contact a running service do not check.
 - [Node.js](https://nodejs.org) on `PATH` if you run the test suites; a few tests start it (tested with 24.12).
-- For the [bundled Interlink client](docs/acf/interlink-client.md), only for its commands that start or manage test
-  homes and viewers: ripgrep (`rg`) on `PATH`, `ss` on Linux, and on Windows, Windows Terminal and permission to run its
-  PowerShell scripts. That page says which command needs what, and what happens without each. <!-- TODO(release):
-  Interlink client fixes F2/F3/F5 (and F1/F7): update this bullet and docs/acf/interlink-client.md. --> <!--
-  TODO(release): Bun bullet above: rewrite once the launcher's ^<declared> range lands. -->
+- For the [bundled Interlink client](docs/acf/interlink-client.md), for the test homes it manages and for tracked
+  viewers: `ss` on Linux (in the `iproute2` package); on Windows, permission to run its PowerShell scripts, and Windows
+  Terminal for tracked viewers (if it is missing, a task's default viewer is skipped and a requested viewer is refused).
+  Ripgrep (`rg`) is optional for launch, but OpenCode's grep and glob tools need a usable `rg` in the test home. That
+  page says which command needs what, and what happens without each.
 
 ## Get the source
 

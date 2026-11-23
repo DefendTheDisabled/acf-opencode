@@ -31,7 +31,8 @@ client](interlink-client.md#how-it-was-tested).
 by failing test name with the Bun 1.4.4 runs, the only differences, apart from the timeouts above, were 4 tests in
 `packages/script` that check for Bun 1.4.4 and fail on 1.4.2. That was an earlier observation, not a supported setup:
 this release was tested with Bun 1.4.4 only (see the README's [Requirements](../../README.md#requirements) for which
-commands check the Bun version).
+commands check the Bun version). Bun 1.4.2 also lacks `bun check`, which the repository's type check
+(`bun run typecheck`) uses.
 
 In a shallow clone, 2 tests that compare a file with an earlier ACF commit are skipped.
 
