@@ -75,7 +75,7 @@ const mutants: Mutant[] = [
   { id: "M72 a vanished caller folder is replaced by another", test: "T-RUN-1/2", find: "  if (!fs.statSync(caller, { throwIfNoEntry: false })?.isDirectory()) refuse(", replace: "  if (false) refuse(" },
   { id: "M67 an exact Bun version is required again", test: "T-BUN-2", find: "runs !== undefined && Bun.semver.satisfies(runs, `^${declared}`)", replace: "runs === declared" },
   { id: "M68 any Bun is accepted", test: "T-BUN-2", find: "runs !== undefined && Bun.semver.satisfies(runs, `^${declared}`)", replace: "true" },
-  { id: "M78 a folder of the user's where slot a goes is found only after the launcher's files are written", test: "T-INSTALL-13", find: "  if (!resumed && !slotFree && !ownSlot(L, state ? (readJson<Config>(L.configFile)?.clone ?? clone) : clone, \"a\", state))\n    refuse(", replace: "  if (false)\n    refuse(" },
+  { id: "M78 a folder of the user's where slot a goes is found only after the launcher's files are written", test: "T-INSTALL-13", find: "  if (!resumed && !slotFree && !ownSlot(L, clone, \"a\", state))\n    refuse(", replace: "  if (false)\n    refuse(" },
   { id: "M79 a home whose database is under data/opencode is installed on a new, empty one", test: "T-INSTALL-14", find: "  if (!hasDb && !fresh && !state && present(guideDb))\n    refuse(", replace: "  if (false)\n    refuse(" },
   { id: "M73 acf starts a build on a Bun outside its range", test: "T-BUN-1", posix: true, find: "  if (current.bun && !bunFits(current.bun, runs))\n    refuse(", replace: "  if (false)\n    refuse(" },
   { id: "M74 little free disk refuses prepare again", test: "T-DISK-1", find: "  if (room !== undefined && room < (typical + cache) * 1024 ** 3)\n    say(", replace: "  if (room !== undefined && room < (typical + cache) * 1024 ** 3)\n    refuse(" },
@@ -99,6 +99,8 @@ const mutants: Mutant[] = [
   { id: "M87 prepare ignores the recorded migration", test: "T-MIG-4", find: "          : recorded\n", replace: "          : false\n" },
   { id: "M88 the disk note comes only below the slot's own size", test: "T-DISK-1", find: "  if (room !== undefined && room < (typical + cache) * 1024 ** 3)\n    say(", replace: "  if (room !== undefined && room < typical * 1024 ** 3)\n    say(" },
   { id: "M89 a release named <release> is printed as the placeholder", test: "T-HINT-1", find: "${ref === undefined ? \"<release>\" : arg(ref)}", replace: "${ref === undefined || ref === \"<release>\" ? \"<release>\" : arg(ref)}" },
+  { id: "M90 an interrupted install continues from another clone", test: "T-INSTALL-4", find: "  if (recorded !== undefined && !same(recorded, clone))\n    refuse(", replace: "  if (false)\n    refuse(" },
+  { id: "M91 ownSlot does not check the worktree record names the slot back", test: "T-INSTALL-13", find: "    return same(path.resolve(dir, back), file)\n", replace: "    return true\n" },
 ]
 
 const dirOf = path.resolve(import.meta.dir, "..")

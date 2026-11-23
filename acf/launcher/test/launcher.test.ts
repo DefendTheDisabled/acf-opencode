@@ -255,6 +255,16 @@ describe("install", () => {
       const clear2 = exitAt(h2, "switch-stopped")
       expect((await h2.install(c, "v1.0.0-acf.1")).code).toBe(137)
       clear2()
+      // From another clone than the one it began from, the interrupted install refuses and changes nothing.
+      const config = path.join(h2.home, "launcher", "launcher.json")
+      const saved = fs.readFileSync(config, "utf8")
+      const elsewhere = path.join(path.dirname(h2.home), "another-clone")
+      fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(saved), clone: elsewhere }))
+      const mismatch = await h2.install(c, "v1.0.0-acf.1")
+      expect(mismatch.code, mismatch.out).toBe(1)
+      expect(mismatch.out).toContain(`was started from the clone ${elsewhere}`)
+      expect(JSON.parse(fs.readFileSync(config, "utf8")).clone).toBe(elsewhere)
+      fs.writeFileSync(config, saved)
       const again = await h2.install(c, "v1.0.0-acf.1")
       ok(again)
       expect(again.out).toContain("Resuming")
@@ -315,6 +325,22 @@ describe("install", () => {
       ok(await h.run(["prepare", "v1.0.0-acf.2"]))
       ok(await h.run(["prepare", "dev"]))
       expect(h.state().next.commit).toBe(commits.D)
+      // A worktree of the clone made elsewhere and moved into the recorded slot's place (whose own registration stays
+      // behind): its .git names another worktree folder, whose gitdir names where it was made, not this slot.
+      const made = path.join(dir("moved-worktree"), "wt")
+      git(c.root, "worktree", "add", "--quiet", "--detach", made, commits.A)
+      fs.rmSync(other, { recursive: true, force: true })
+      fs.renameSync(made, other)
+      try {
+        const replaced = await h.run(["prepare", "v1.0.0-acf.2"])
+        expect(replaced.code, replaced.out).toBe(1)
+        expect(replaced.out).toContain("is not a slot this launcher made")
+        expect(git(other, "rev-parse", "HEAD")).toBe(commits.A)
+      } finally {
+        fs.renameSync(other, made)
+        git(c.root, "worktree", "remove", "--force", made)
+        git(c.root, "worktree", "prune")
+      }
     },
     T,
   )

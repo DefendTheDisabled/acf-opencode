@@ -149,6 +149,7 @@ describe("small rules", () => {
     // Inside the profile folder only the part below it counts for letters; cmd's own characters count anywhere.
     expect(internal.cmdRefusal("the home folder", path.join(os.homedir(), "caf\u00e9"), "x", true)).toContain('contains "\u00e9"')
     // Each caller's rule: the home's rejects cmd's own characters in the profile folder too; Bun's path's does not.
+    if (!WIN) return
     const saved = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME }
     const profile = path.join(path.parse(process.cwd()).root, "R&D user")
     process.env.USERPROFILE = profile

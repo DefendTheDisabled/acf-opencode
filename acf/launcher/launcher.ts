@@ -1660,20 +1660,26 @@ function freeSpace(dir: string) {
   }
 }
 
-// A slot is the launcher's when this home recorded it and the clone has a worktree registered at exactly that folder,
-// which has no link on its path. A worktree of the same clone that the user made there has no record; a checkout of
-// another repository has no registration.
+// A slot is the launcher's when this home recorded it and it is the worktree of the clone that Git made there: its .git
+// file names a folder in the clone's worktrees folder, and that folder's gitdir file names this slot's .git back. Git
+// keeps that pair for each worktree it makes. A checkout put in the slot's place later, or a worktree of the same clone
+// that the user made (no record in this home), fails one side. The slot's path has no link on it.
 function ownSlot(L: Layout, clone: string, slot: Slot, state: State | undefined) {
   if (state?.slots[slot] === undefined) return false
   const dir = slotDir(L, slot)
+  const file = path.join(dir, ".git")
   try {
-    if (!same(fs.realpathSync.native(dir), dir)) return false
+    if (!same(fs.realpathSync.native(dir), dir) || !fs.lstatSync(file).isFile()) return false
+    const admin = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(file, "utf8"))?.[1]
+    const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], clone)
+    if (!admin || common.code !== 0) return false
+    const folder = fs.realpathSync.native(path.resolve(dir, admin))
+    if (!same(path.dirname(folder), path.join(fs.realpathSync.native(common.text.trim()), "worktrees"))) return false
+    const back = fs.readFileSync(path.join(folder, "gitdir"), "utf8").trim()
+    return same(path.resolve(dir, back), file)
   } catch {
     return false
   }
-  const list = git(["worktree", "list", "--porcelain"], clone)
-  if (list.code !== 0) return false
-  return list.text.split("\n").some((line) => line.startsWith("worktree ") && same(path.resolve(line.slice(9).trim()), path.resolve(dir)))
 }
 
 // Prepare steps 2-4 and 6-9: the commit, the slot, the packages, the migration set and a private smoke start.
@@ -2062,6 +2068,11 @@ async function install(args: string[]) {
     unlock(change)
     return 0
   }
+  // An unfinished first install continues only from the clone it began from: its slot is a worktree of that clone, and
+  // launcher.json would otherwise be rewritten before the slot is checked.
+  const recorded = state ? readJson<Config>(L.configFile)?.clone : undefined
+  if (recorded !== undefined && !same(recorded, clone))
+    refuse(`this home's install was started from the clone ${recorded}; nothing was changed. Run install again from that clone:${installAgain(L, state?.pending?.to.ref ?? ref)}`)
   // An interrupted first install is handled before anything else, and only for the release it was installing.
   let resumed: Build | undefined
   let resuming = false
@@ -2130,7 +2141,7 @@ async function install(args: string[]) {
   // this home recorded is taken again only if the clone has a worktree registered at exactly that folder.
   const slotStat = fs.lstatSync(slotA, { throwIfNoEntry: false })
   const slotFree = !slotStat || (slotStat.isDirectory() && !slotStat.isSymbolicLink() && fs.readdirSync(slotA).length === 0)
-  if (!resumed && !slotFree && !ownSlot(L, state ? (readJson<Config>(L.configFile)?.clone ?? clone) : clone, "a", state))
+  if (!resumed && !slotFree && !ownSlot(L, clone, "a", state))
     refuse(`${slotA} is in the way: it exists and is not a slot this launcher made, which install would create there. Nothing was written. Move it out of the home, then run install again.`)
   // The port, before anything is written, so a home with no free port is left as it was.
   const settings = readJson<Record<string, unknown>>(L.settings) ?? {}
