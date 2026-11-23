@@ -44,8 +44,9 @@ export function nRows(windows: boolean) {
     },
     renamed: {
       id: "H-ROOTS C-4 rename", lane: start,
-      qualification: qualified(windows, "case-only rename (same folder, new stored spelling), fixture-ancestry child",
-        "rename (case-sensitive: another name), ordinary CLI"),
+      qualification: qualified(windows,
+        "case-only rename (same folder, new on-disk spelling), fixture-ancestry child; home-mismatch before the lease",
+        "rename (case-sensitive: another name), ordinary CLI; home-mismatch before the lease (no cut stream: source-backed)"),
     },
     aliased: {
       id: "H-ROOTS C-4 alias", lane: start,
@@ -97,18 +98,16 @@ export function nRows(windows: boolean) {
   } as const satisfies Record<string, Case>
 }
 
-/** `network/store.ts:1523-1527`: the attach-time binding comparison of the stored spelling and object. */
-export const bindingMismatch = "The actual home, data or state folder does not match its binding"
+/** `network/bootstrap.ts:87-88` (b4deb4ca31): the start's own comparison of the reference with these folders. */
+export const copyMismatch = "The enrollment reference does not name these folders and this vault"
 
 /**
- * The links-off cause of an enrolled home started after its folder was renamed (`text.failure`, rendered by K verbatim).
- * Windows (case-only): the reference's old spelling still opens the same folder, so the start leases and fails at
- * attach, where the binding's stored spelling differs (`network/bootstrap.ts:160-170`, `store.ts:1523-1527`). Linux: the
- * old name is gone, so the start's first comparison cannot open the reference's home: `home-mismatch` with no detail,
- * since that failure is not a store error (`bootstrap.ts:85-96`).
+ * The links-off cause of an enrolled home started after its folder was renamed, case-only included, on every OS
+ * (`text.failure`, rendered by K verbatim): before any lease, `Vault.matches` is false (`network/store.ts:910-923`, `realSpelling` `:826`: the
+ * home's real spelling is not the one the helper recorded, or the recorded folder is gone), so `prepare` reports
+ * `home-mismatch` with that detail (`bootstrap.ts:85-96`) under the "copied, moved or renamed" remedy (`text.ts:11-12`).
  */
-export const renamedCause = (windows: boolean) =>
-  windows ? text.failure("attach", bindingMismatch) : text.failure("home-mismatch")
+export const renamedCause = text.failure("home-mismatch", copyMismatch)
 
 /** Each N suite's own cases, after the shared provision rows. */
 export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {

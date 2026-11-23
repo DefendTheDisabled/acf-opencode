@@ -424,10 +424,10 @@ async function helperTarget(kit: NKit) {
 }
 
 /**
- * H-ROOTS C-4: N binds the stored spelling and object of the enrolled folders, never a re-cased name
- * (`network/store.ts:32-36`, `store.win32.ts:237-260`). The same enrolled A links first; after a rename (Windows: by
- * case only, the same folder) a real start runs native with links off for the cause `renamedCause` names. Restored to
- * its name and started through a junction or directory symlink, every root reaches the same final path, and it links.
+ * H-ROOTS C-4: the helper records the enrolled home's real path, and a start compares its own real spelling with it
+ * before any lease (`network/store.ts:910-923`). The same enrolled A links first; after a rename (Windows: by case only,
+ * the same folder) a real start runs native with links off for `renamedCause`, before the lease, on every OS. Restored
+ * to its name and started through a junction or directory symlink, every root reaches that real path, and it links.
  */
 async function rootsCase(kit: NKit) {
   const { homes, attempt, model } = kit
@@ -443,16 +443,22 @@ async function rootsCase(kit: NKit) {
     const started = await observedStart(homes, renamed)
     const own = await ownLinks(renamed, "a", model, "FixtureRootsRenamed")
     await liveIncarnation(homes, started.child)
-    await record(homes, "n-h-roots-renamed", { from: a.roots.home, to: renamed.roots.home, own, events: started.events })
+    // Windows: `observedStart` required the carrier's acknowledgement, so its stream is live. Linux: no stream; the
+    // comparison precedes the lease in source (`network/bootstrap.ts:85-96` before `:103-115`).
+    const leaseCut = started.events
+      ? leased(started.events) ? "observed" : "absent on the acknowledged carrier stream"
+      : "no cut stream (ordinary Linux start); before the lease is source-backed ordering, not a recorded negative"
+    await record(homes, "n-h-roots-renamed", { from: a.roots.home, to: renamed.roots.home, own, leaseCut, events: started.events })
     await homes.stop(started.child)
     home = await homes.renameHome(renamed, a.name)
-    // Pass on what holds on both OSes: links off, with native running the status turn on the same live boot. The cause
-    // (and on Windows whether the start leased first) is recorded per OS, not scored, until N decides whether Windows
-    // reports `attach` or `home-mismatch` here (Principal, F2). `renamedCause` is the source reading at bef854d101.
-    requireFact(own.links.type === "links-off", "The renamed home's start did not report links off")
-    return proved(undefined, "After a rename of the enrolled folder a real start ran native with links off",
-      "The same enrolled home linked under its own name just before; the links-off cause is recorded per OS, not scored",
-      { cause: own.links.cause, sourceReading: own.links.cause === renamedCause(windows), leased: leased(started.events) ?? null })
+    requireFact(own.links.type === "links-off" && own.links.cause === renamedCause,
+      "The renamed home's start did not report links off with N's home-mismatch detail and remedy")
+    requireFact(leaseCut !== "observed", "The renamed home's start took the home lease before its folders were compared")
+    return proved(undefined,
+      "After a rename of the enrolled folder a real start ran native with links off: home-mismatch, \"The enrollment " +
+        "reference does not name these folders and this vault\", under the copied/moved/renamed remedy",
+      `The same enrolled home linked under its own name just before; lease cut: ${leaseCut}`,
+      { cause: own.links.cause })
   })
   await attempt(rows.aliased, async () => {
     const alias = await homes.aliasHome(home, "FixtureAlias")
@@ -465,7 +471,7 @@ async function rootsCase(kit: NKit) {
       await record(homes, "n-h-roots-alias", { alias: alias.roots.home, target: home.roots.home, incarnation })
       await homes.stop(child)
       return proved(undefined, "Restored to its name and started with every root through an alias, the enrolled home linked",
-        "The renamed start above was links off: the alias reaches the bound folder's final path, a rename does not")
+        "The renamed start above was links off: the alias resolves to the recorded real path, a rename does not")
     })
   })
 }

@@ -11,7 +11,7 @@ import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { links } from "../peer/h/verdicts"
 import { canonicalDatabase, registerSecondName, releaseSecondName } from "./manifest"
 import {
-  alreadyPrivate, bindingMismatch, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
+  alreadyPrivate, copyMismatch, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
   noMatch, nSchedule, outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registryGrants,
   registrationRefusal, renamedCause, repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, wrongDisabled,
 } from "./n-operands"
@@ -139,19 +139,22 @@ test("the helper and CLI literals are pinned to their product source", async () 
   expect(shapeRefusal("P", "renew")).toBe("P. An enrolled start would turn this home's links off, so nothing was renewed.")
 })
 
-test("the rename causes: attach after a case-only rename, a detail-free home-mismatch when the old home is gone", async () => {
-  expect(renamedCause(true)).toBe(text.failure("attach", bindingMismatch))
-  expect(renamedCause(false)).toBe(text.off["home-mismatch"])
-  expect(renamedCause(false).includes("Observed:")).toBe(false)
-  expect(await source("core/src/acf/interlink/network/store.ts")).toContain(`new StoreError("home-mismatch", "${bindingMismatch}")`)
-  // The attach-time folder mismatch is reported as attach, not as an early copy refusal.
-  expect(await source("core/src/acf/interlink/network/bootstrap.ts")).toContain(
-    'if (error instanceof Store.StoreError && error.cause === "home-mismatch")\n            throw new Store.StoreError("attach", error.message, error.wrapped)')
+test("the rename cause: home-mismatch before the lease on every OS, with N's own detail and its renamed remedy", async () => {
+  expect(renamedCause).toBe(`${text.off["home-mismatch"]} Observed: ${copyMismatch}`)
+  expect(text.off["home-mismatch"]).toContain("If this home was copied, moved or renamed, stop and enroll it under its commission.")
+  // N's comparison, thrown as a store error (so its message is shown) inside `prepare`, which runs before `lease`.
+  const bootstrap = await source("core/src/acf/interlink/network/bootstrap.ts")
+  const thrown = `throw new Store.StoreError("home-mismatch", "${copyMismatch}")`
+  expect(bootstrap).toContain(`if (!vault.matches(reference, paths))\n      ${thrown}`)
+  expect(bootstrap.indexOf(thrown)).toBeLessThan(bootstrap.indexOf("export function lease("))
+  expect(await source("core/src/acf/interlink/network/store.ts")).toContain("realSpelling(paths.home) === reference.homeRoot &&")
 })
 
 test("K's own links line carries each expected N cause back exactly, and tells it from another", () => {
   const since = Date.UTC(2026, 10, 23, 12, 0)
-  const causes = [renamedCause(true), renamedCause(false), text.failure("home-mismatch", hardLinkProblem)]
+  // The rename cause beside its confusables: bef854d101's Windows attach reading and detail-free home-mismatch.
+  const causes = [renamedCause, text.failure("attach", "The actual home, data or state folder does not match its binding"),
+    text.failure("home-mismatch"), text.failure("home-mismatch", hardLinkProblem)]
   for (const cause of causes) {
     const read = links(`Other line\n${InterlinkText.peer.status.links({ type: "links-off", since, cause })}`)
     expect(read).toEqual({ type: "links-off", cause })
