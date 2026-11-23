@@ -136,7 +136,7 @@ through Stop, undo and restarts. Interlink must be on in both sessions' projects
 OpenCode background service, the one process that holds your sessions and that your windows connect to; `interlink`
 permission rules decide which agents may reach which. Limits on how much two agents can send each other stop an exchange
 from running unchecked. When Interlink and its origin labels are on for a session, OpenCode labels the prompts it admits
-over HTTP by their route, so agents can tell your messages apart from each other's: the composer of the full TUI or
+over HTTP by their route, so agents can tell your messages apart from each other's: the message box of the full TUI or
 `opencode mini`, OpenCode's command line (`opencode run` or automatically sent start-up text, sender not identified), an
 Interlink script, or an unidentified program. A label does not verify the sender; `interlink.marker: false` turns these
 labels off.
@@ -157,10 +157,11 @@ lead role among ACF's agents). In the full TUI (OpenCode's full-screen terminal 
 web app), a count on the home screen and a notice banner above each session's prompt show your open User Tasks, and the
 command palette's *User Tasks* entry lists them. Choosing one opens its session at the **Interlink: User Task to the
 user** entry, with the agent's full explanation directly below it. Once the service records your choice, the next
-message it accepts from the composer of the full TUI or `opencode mini` in that session completes the task, whatever it
-says, if the task is still open and User Tasks are on there; without a recorded choice, a message completes nothing, and
-automatically sent start-up text, `opencode run` and the full TUI's automatic resend after *Subscribe* never do. The
-agent that assigned a task can also cancel it. [User Tasks in detail](docs/acf/interlink.md#user-tasks) covers the rest.
+message it accepts from the message box of the full TUI or `opencode mini` in that session completes the task, whatever
+it says, if the task is still open and User Tasks are on there; without a recorded choice, a message completes nothing,
+and automatically sent start-up text, `opencode run` and the full TUI's automatic resend after you choose *Subscribe* in
+its *Free limit reached* dialog never do. The agent that assigned a task can also cancel it. [User Tasks in
+detail](docs/acf/interlink.md#user-tasks) covers the rest.
 
 _In development: Interlink networking._ Its design is approved, and its first phase is being built: it will link
 separate OpenCode homes on one computer, over loopback with mutual TLS. A home is a set of configuration, data and state
