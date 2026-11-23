@@ -660,10 +660,13 @@ export const Plugin = {
       const sender = { ...ref, identity }
 
       if (input.cancel !== undefined) {
-        const extra = (["kind", "sessionID", "task", "delivery", "description", "user", ...creation] as const).filter(
+        // A cancel that also names a session, a task, a delivery or a new session's fields could be read as a send
+        // as well, so it is refused, naming those fields. description, kind and user change nothing a cancel does,
+        // and models add them unprompted: they are ignored.
+        const ambiguous = (["sessionID", "task", "delivery", ...creation] as const).filter(
           (field) => input[field] !== undefined,
         )
-        if (extra.length > 0) return yield* fail(InterlinkText.refusal.cancelAlone)
+        if (ambiguous.length > 0) return yield* fail(InterlinkText.refusal.cancelAlone(ambiguous))
         // CP-ocp-121 C6 step 4: a User Task of this session's is closed here; any other ID goes on to the peer cancel.
         const own = yield* service.userTasks.get(input.cancel)
         if (own !== undefined) {

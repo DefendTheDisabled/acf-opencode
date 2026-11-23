@@ -217,14 +217,13 @@ describe("CP-ocp-121 U1: User Tasks", () => {
         const [row] = yield* rows()
         const foreign = yield* call(b, "interlink", { cancel: row!.id })
         expect(text(foreign)).toBe(InterlinkText.refusal.notCaller(row!.id))
-        const closed = yield* call(a, "interlink", { cancel: row!.id })
+        // The standards check (ISC 1728): user beside cancel is ignored, and the agent's own User Task closes.
+        const closed = yield* call(a, "interlink", { cancel: row!.id, user: true })
         expect(text(closed)).toBe(InterlinkText.receipt.userClosed(row!.id))
         expect(closed.metadata).toEqual({ title: "User Task", user_task: { id: row!.id, action: "closed" } })
         const again = yield* call(a, "interlink", { cancel: row!.id })
         expect(text(again)).toBe(InterlinkText.receipt.alreadyClosed(row!.id, "closed"))
         expect((yield* rows())[0]?.state).toBe("closed")
-        const alone = yield* call(a, "interlink", { cancel: row!.id, user: true })
-        expect(text(alone)).toBe(InterlinkText.refusal.cancelAlone)
       }),
     ),
   )

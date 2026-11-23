@@ -141,7 +141,8 @@ export const refusal = {
   notHolder: (task: string) => `Task ${task} is not held by you, so you cannot return it.`,
   notCaller: (task: string) => `Task ${task} was not sent by you, so you cannot cancel it.`,
   unknownTask: (task: string) => `No Interlink task ${task} exists.`,
-  cancelAlone: "Cancel is used alone: give only cancel, and optionally prompt as a reason.",
+  cancelAlone: (fields: readonly string[]) =>
+    `${fields.join(", ")} do not apply to a cancel: give cancel, and optionally prompt as a reason.`,
   callerDeleted: (task: string) => `The caller of task ${task} no longer exists; the return was not delivered.`,
   off: (sessionID: string) =>
     `Interlink is turned off in the project of ${sessionID}, so it cannot receive Interlink tasks or messages.`,
