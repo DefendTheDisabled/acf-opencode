@@ -338,7 +338,22 @@ export type Launch = {
   /** `pre-K`: the run's verified pre-K source (K's downgrade plans). Otherwise the build under test. */
   readonly build?: "pre-K"
   readonly ipc?: (message: unknown, subprocess: Bun.Subprocess) => void
-  readonly begin?: (child: Owned) => Promise<void>
+  /**
+   * The pre-effect hook of a controlled child. It calls `admit` immediately before it delivers anything (no await
+   * between): `admit` throws once teardown has begun, so no plan reaches a child after `close` took stock.
+   */
+  readonly begin?: (child: Owned, admit: () => void) => Promise<void>
+}
+
+/**
+ * What established a finished child's facts: its creation witness (`birth`, or why there is none: a short helper can
+ * exit before the probe) and its exit, which is always the retained handle of that exact subprocess, never a PID.
+ */
+export function witnessOf(child: Owned) {
+  return {
+    birth: child.birth ? ("witnessed" as const) : (child.birthFailure ?? ("unavailable" as const)),
+    exit: "retained subprocess handle" as const,
+  }
 }
 
 export class ForcedFixtureStop extends Error {}
@@ -500,7 +515,8 @@ export class Homes {
     return [...this.#passwords].map((bytes) => ({ kind: "text" as const, bytes }))
   }
 
-  async #spawn(home: Home, launch: Launch) {
+  /** `created`: told synchronously of the child the moment it exists, so a caller can join it whatever happens next. */
+  async #spawn(home: Home, launch: Launch, created?: (child: Owned) => void) {
     const { argv, entry: expectedEntry, ipc, begin, build } = launch
     if (this.#closing) throw new Error("Refused: this controller is tearing down; no new child")
     if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
@@ -530,6 +546,7 @@ export class Homes {
         })
         const owned: Owned = { process: child, home, log, startedAt }
         this.#children.push(owned)
+        created?.(owned)
         const birth = await readBirth(child.pid, this.run.systemRoot).catch(() => undefined)
         if (!birth) owned.birthFailure = "unavailable"
         else if (
@@ -551,7 +568,9 @@ export class Homes {
         })
         if (begin) {
           if (!owned.birth) throw new Error(`Pre-effect child witness ${owned.birthFailure ?? "unavailable"}`)
-          await begin(owned)
+          await begin(owned, () => {
+            if (this.#closing) throw new Error("Refused: this controller is tearing down; no plan is delivered")
+          })
         }
         return owned
       } finally {
@@ -607,13 +626,7 @@ export class Homes {
     const code = await deadline(child.process.exited, boundMs)
     const exitedAt = Date.now()
     if (code === undefined) throw new Error("The contender did not exit within its bound")
-    return {
-      child,
-      code,
-      exitedAt,
-      stdout: await Bun.file(child.log.stdout).text(),
-      stderr: await Bun.file(child.log.stderr).text(),
-    }
+    return { child, exitedAt, ...(await this.#finished(child, code)) }
   }
 
   /**
@@ -671,20 +684,33 @@ export class Homes {
     const child = await this.#spawn(home, launch)
     const code = await deadline(child.process.exited, 40_000)
     if (code === undefined) throw new Error("Stopped-home helper did not exit within its bound")
-    return { code, stdout: await Bun.file(child.log.stdout).text(), stderr: await Bun.file(child.log.stderr).text() }
+    return this.#finished(child, code)
+  }
+
+  async #finished(child: Owned, code: number) {
+    return {
+      code, stdout: await Bun.file(child.log.stdout).text(), stderr: await Bun.file(child.log.stderr).text(),
+      witness: witnessOf(child),
+    }
   }
 
   /**
    * N's H-OFFLINE-ACTS race: several stopped-home helpers for one stopped home, spawned together after one stopped-home
-   * check (each later one would otherwise meet the first as a live child), each awaited within the helper bound.
+   * check (each later one would otherwise meet the first as a live child), each awaited within the helper bound. Every
+   * admission is joined, failed or not, and so is every child created, so a sibling's failure never returns while
+   * another is still between spawn and readiness (its birth wait, or the plan `begin` delivers).
    */
   async helpers(home: Home, launches: readonly Launch[]) {
     await this.assertStopped(home)
-    const children = await Promise.all(launches.map((launch) => this.#spawn(home, launch)))
-    return Promise.all(children.map(async (child) => {
-      const code = await deadline(child.process.exited, 40_000)
-      if (code === undefined) throw new Error("Stopped-home helper did not exit within its bound")
-      return { code, stdout: await Bun.file(child.log.stdout).text(), stderr: await Bun.file(child.log.stderr).text() }
+    const created: Owned[] = []
+    const admitted = await Promise.allSettled(launches.map((launch) => this.#spawn(home, launch, (child) => created.push(child))))
+    const exits = new Map(await Promise.all(created.map(async (child) => [child, await deadline(child.process.exited, 40_000)] as const)))
+    const refused = admitted.find((item) => item.status === "rejected")
+    if (refused) throw refused.reason
+    if ([...exits.values()].some((code) => code === undefined)) throw new Error("Stopped-home helper did not exit within its bound")
+    return Promise.all(admitted.map((item) => {
+      if (item.status !== "fulfilled") throw new Error("Unreachable: a refused admission was rethrown")
+      return this.#finished(item.value, exits.get(item.value)!)
     }))
   }
 

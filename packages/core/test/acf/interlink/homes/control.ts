@@ -101,7 +101,7 @@ export function controlled(homes: Homes, plan: ControlPlan) {
           subprocess.send({ type: "received-profile-end" })
       }
     },
-    async begin(child) {
+    async begin(child, admit) {
       if (created || (sender && sender !== child.process)) throw new Error("This fixture launch can be used only once")
       created = child
       await until(
@@ -113,6 +113,8 @@ export function controlled(homes: Homes, plan: ControlPlan) {
         20_000,
         "owned fixture child ready for plan",
       )
+      // No await between the teardown check and the delivery: a plan never reaches a child after close() began.
+      admit()
       child.process.send(plan)
     },
   }
