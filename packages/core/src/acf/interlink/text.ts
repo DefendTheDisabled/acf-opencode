@@ -177,6 +177,9 @@ export const status = {
     '"task": one Interlink task\'s record, prompt and return, for its two parties only; or one of your subagent calls, by call or notification ID, with its exact prompt.',
     '"report": how often tasks were returned or left unreturned, by the recipient\'s model.',
   ].join("\n"),
+  /** `active`'s cue when its bounded read may have left contactable sessions unshown; also K's, from a `partial` list. */
+  olderMayExist:
+    "Older contactable sessions may exist: use an exact session ID (a session search tool, where one is installed, can find it).",
   /**
    * ACF: CP-ocp-113 (CP 5.1): on a home whose enrolment fact is present (C-1). Their final wording passes the prompt
    * landing gate (§9 gate 3).

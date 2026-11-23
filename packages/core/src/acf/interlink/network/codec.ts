@@ -611,6 +611,8 @@ export const QueryAnswer = exact<InterlinkNetworkContract.QueryAnswer>()(
       at: timestamp,
       sessions: list(Schema.Struct({ descriptor: Descriptor, activity: Activity }), 100),
       nextAfter: Schema.NullOr(session),
+      // ACF: CP-ocp-113 (slice 8, finding 6): present only when true (a bounded read ended before the page filled).
+      partial: optional(literal(true)),
     }),
     Schema.Struct({
       kind: literal("catalog"),

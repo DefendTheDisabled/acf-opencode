@@ -41,9 +41,11 @@ const Out = InterlinkPeerTables.OutboxTable
 
 /** A `session` answer's open tasks between that session and the asker, as native status caps them. */
 const OPEN_LIMIT = 20
-/** `list`'s page bound, and the newest top-level sessions it pages through. */
+/** `list`'s page bound, and the idle top-level rows one request reads at most (bounded work, no cold loads). */
 const LIST_LIMIT = 50
 const LIST_CANDIDATES = 200
+/** A session's last activity, the store's `time_updated`: the order `list` pages in. */
+const recency = (session: SessionSchema.Info) => DateTime.toEpochMillis(session.time.updated)
 
 // ACF: CP-ocp-113 (slice 8, the guard-fitness review's finding 5). A return's text is answered while it meets the
 // wire's own bounds, measured as N's codec measures them: its UTF-8 within an item's bound (the codec's `payloadText`),
@@ -169,24 +171,66 @@ export const make = (
       } satisfies QueryAnswer as QueryAnswer
     })
 
-    /** Contactable top-level sessions, newest first, paged by the last session ID returned. */
+    /**
+     * Contactable top-level sessions (K 8.2; slice 8, the guard-fitness review's finding 6). Running roots first, every
+     * one read, as native status reads them (`il/status.ts`); then idle roots by last activity, newest first, paged
+     * from the last session returned through the store's keyset, at most `LIST_CANDIDATES` rows read per request.
+     * `nextAfter` names only a listed session. A read that ends before the page fills, with rows left unread, says
+     * `partial` (N 16.2: no silent truncation). Pages are a recency view without a snapshot: a session whose activity
+     * changes between pages may be repeated or missed; a fresh first page shows it.
+     */
     const list = Effect.fnUntraced(function* (after: string | null, limit: number, at: string) {
       const cap = Math.min(Math.max(limit, 1), LIST_LIMIT)
-      const candidates = yield* readPart.roots({ limit: LIST_CANDIDATES })
-      const from = after === null ? 0 : candidates.findIndex((session) => session.id === after) + 1
       const sessions: Extract<QueryAnswer, { kind: "list" }>["sessions"] = []
-      let next = after !== null && from === 0 ? candidates.length : from
-      for (; next < candidates.length && sessions.length < cap; next++) {
-        const session = candidates[next]
-        if (!(yield* visible(session))) continue
+      const page = (nextAfter: string | null, partial: boolean) =>
+        ({
+          kind: "list",
+          at,
+          sessions,
+          nextAfter: nextAfter as SessionID | null,
+          ...(partial ? { partial: true as const } : {}),
+        }) satisfies QueryAnswer as QueryAnswer
+      const listed = () => sessions.at(-1)?.descriptor.sessionID ?? null
+      const add = Effect.fnUntraced(function* (session: Session) {
+        if (!(yield* visible(session))) return false
         sessions.push({ descriptor: yield* facts.descriptor(session), activity: yield* facts.activity(session) })
+        return true
+      })
+      const running = (yield* readPart.runningSessions())
+        .filter((session) => session.parentID === undefined)
+        .toSorted((a, b) => recency(b) - recency(a) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+      const runningIDs = new Set(running.map((session) => session.id as string))
+      // Where this page starts: after a listed running root, or after a listed idle one by its place in the keyset.
+      // A cursor that names no session this service may contact continues nothing.
+      const from = after === null ? 0 : running.findIndex((session) => session.id === after) + 1
+      const cursor = after === null || from > 0 ? undefined : yield* found(after)
+      if (after !== null && from === 0 && cursor === undefined) return page(null, true)
+      if (cursor === undefined) {
+        for (const session of running.slice(from)) {
+          if (sessions.length === cap) return page(listed(), false)
+          yield* add(session)
+        }
       }
-      return {
-        kind: "list",
-        at,
-        sessions,
-        nextAfter: sessions.length === cap && next < candidates.length ? sessions[cap - 1].descriptor.sessionID : null,
-      } satisfies QueryAnswer as QueryAnswer
+      const rows = yield* base.store.list({
+        parentID: null,
+        order: "desc",
+        limit: LIST_CANDIDATES,
+        ...(cursor === undefined
+          ? {}
+          : { anchor: { id: cursor.id, time: recency(cursor), direction: "next" as const } }),
+      })
+      // The last idle root listed here: where the next page continues. A running root is no place in the keyset.
+      let idle: string | null = null
+      for (const session of rows) {
+        if (sessions.length === cap) return page(listed(), false)
+        if (runningIDs.has(session.id)) continue
+        if (yield* add(session)) idle = session.id
+      }
+      // Every row read. The source is exhausted; or the page is full, with rows maybe unread; or the read ended first,
+      // and the next page continues from the last idle root listed, if any (never from one not listed).
+      if (rows.length < LIST_CANDIDATES) return page(null, false)
+      if (sessions.length === cap) return page(listed(), false)
+      return page(idle, true)
     })
 
     /**

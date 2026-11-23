@@ -394,6 +394,9 @@ export type QueryAnswer =
       at: Timestamp
       sessions: { descriptor: SessionDescriptor; activity: SessionActivity }[]
       nextAfter: SessionID | null
+      // ACF: CP-ocp-113 (slice 8, the guard-fitness review's finding 6; part of the v1 contract before release). Present
+      // only when true: the answering service's bounded read ended before the page filled, with sessions unread.
+      partial?: true
     }
   | { kind: "catalog"; at: Timestamp; projects: ProjectCatalog[]; nextAfter: string | null }
   | { kind: "task"; at: Timestamp; task: PerTaskAnswer }
