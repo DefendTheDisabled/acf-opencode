@@ -1,5 +1,18 @@
 import { expect, test } from "bun:test"
-import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
+import { mkdtempSync, rmdirSync } from "node:fs"
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 // The helper's own test wrapper of its store (the labelled Windows walk stub); the CLI imports no Core module itself.
@@ -7,6 +20,29 @@ import { peerStore } from "../../server/test/fixture/interlink-peer-store"
 
 const windows = process.platform === "win32"
 const { run } = await import("../script/interlink-peer")
+
+/** Windows case twins need an empty folder made case-sensitive (fsutil), a capability reported as a skip when absent. */
+async function sensitiveFolder(folder: string) {
+  await mkdir(folder)
+  if (!windows) return folder
+  const enabled = Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", folder, "enable"])
+  if (enabled.exitCode !== 0) throw new Error(`Per-folder case sensitivity could not be enabled: ${enabled.stdout}`)
+  return folder
+}
+const caseSensitiveFolders =
+  !windows ||
+  (() => {
+    // A folder this probe itself created, removed only if it did, and never recursively.
+    let probe: string | undefined
+    try {
+      probe = mkdtempSync(path.join(tmpdir(), "peer-case-capability-"))
+      return Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", probe, "enable"]).exitCode === 0
+    } catch {
+      return false
+    } finally {
+      if (probe !== undefined) rmdirSync(probe)
+    }
+  })()
 
 async function fixture(root: string, label: string) {
   const home = path.join(root, label)
@@ -33,7 +69,7 @@ async function fixture(root: string, label: string) {
     "--channel",
     "local",
   ]
-  return { state, data, config, vault, database, args, lookup: path.join(state, "interlink-peer.json") }
+  return { home, state, data, config, vault, database, args, lookup: path.join(state, "interlink-peer.json") }
 }
 
 function check(name: string, perform: (root: string) => Promise<void>) {
@@ -204,5 +240,150 @@ check(
     expect((await readdir(root)).sort()).toEqual(["Fixture"])
     expect(await readdir(f.state)).toEqual([])
     expect(await run(["enroll", ...f.args])).toMatchObject({ type: "enrolled", generation: "1" })
+  },
+)
+
+check(
+  "N-T-ESCAPE: disable/enable-startup name only the home, its state folder, the vault and the channel",
+  async (root) => {
+    const f = await fixture(root, "Fixture")
+    const other = await fixture(root, "Fixture-other")
+    await run(["enroll", ...f.args])
+    const original = await readFile(f.lookup)
+    const escape = (action: string, overrides: Record<string, string> = {}, extra: string[] = []) => {
+      const operands = { "--home-root": f.home, "--state-root": f.state, "--vault": f.vault, "--channel": "local" }
+      return [action, ...Object.entries({ ...operands, ...overrides }).flat(), ...extra, "--confirm-stopped"]
+    }
+    const unchanged = async (bytes: Buffer) => expect((await readFile(f.lookup)).equals(bytes)).toBe(true)
+    // A live service of the actual channel is found whatever channel is named, by the escape and the helper alike.
+    const live = path.join(f.state, "service-local.json")
+    await writeFile(live, "{}")
+    const otherChannel = f.args.map((item, at) => (f.args[at - 1] === "--channel" ? "other" : item))
+    await expect(run(["renew", ...otherChannel])).rejects.toThrow("service-local.json")
+    await expect(run(escape("disable-startup", { "--channel": "other" }))).rejects.toThrow("service-local.json")
+    await rm(live)
+    // On Windows the same registration listed in another case is still that file, and still refuses.
+    if (windows) {
+      const variant = path.join(f.state, "SERVICE-local.JSON")
+      await writeFile(variant, "{}")
+      await expect(run(["renew", ...otherChannel])).rejects.toThrow("SERVICE-local.JSON")
+      await expect(run(escape("disable-startup", { "--channel": "other" }))).rejects.toThrow("SERVICE-local.JSON")
+      await rm(variant)
+    }
+    await unchanged(original)
+    // The data and config folders moved aside, as during a repair: the escape does not need them.
+    await rename(path.join(f.home, "data"), path.join(f.home, "data-aside"))
+    await rename(path.join(f.home, "config"), path.join(f.home, "config-aside"))
+    // Refused: an operand the escape does not use, a state folder of another home, a present registration.
+    await expect(run(escape("disable-startup", {}, ["--data-root", f.data]))).rejects.toThrow("interlink-peer <")
+    await expect(run(escape("disable-startup", { "--state-root": other.state }))).rejects.toThrow(
+      "The state folder does not belong to the commissioned home",
+    )
+    const registration = path.join(f.state, "service-local.json")
+    await writeFile(registration, "{}")
+    await expect(run(escape("disable-startup"))).rejects.toThrow("is present or unreadable")
+    await rm(registration)
+    await unchanged(original)
+    // Valid: disable, then enable, with nothing else resolvable.
+    expect(await run(escape("disable-startup"))).toMatchObject({
+      format: 1,
+      kind: "disabled-startup",
+      channel: "local",
+    })
+    const marker = await readFile(f.lookup)
+    // Refused: enabling for another channel than the marker's leaves the marker in place.
+    await expect(run(escape("enable-startup", { "--channel": "other" }))).rejects.toThrow("Wrong disabled target")
+    await unchanged(marker)
+    expect(await run(escape("enable-startup"))).toMatchObject({ type: "enabled" })
+    await unchanged(original)
+  },
+)
+
+test.skipIf(!caseSensitiveFolders)(
+  "N-T-ESCAPE: a case-twin home's state is another home's, refused unchanged; an alias of the right state is accepted",
+  async () => {
+    const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-peer-helper-"))
+    peerStore.stubWalk = true
+    try {
+      // Two stopped homes whose names differ only in case (Windows: inside a case-sensitive folder), both enrolled.
+      const folder = await sensitiveFolder(path.join(root, "twins"))
+      const first = await fixture(folder, "Fixture-twin")
+      const second = await fixture(folder, "fixture-twin")
+      for (const home of [first, second])
+        expect(await run(["enroll", ...home.args])).toMatchObject({ type: "enrolled", reused: false })
+      const before = await Promise.all([first, second].map((home) => readFile(home.lookup)))
+      const escape = (action: string, state: string) => [
+        action,
+        ...["--home-root", first.home, "--state-root", state, "--vault", first.vault, "--channel", "local"],
+        "--confirm-stopped",
+      ]
+      await expect(run(escape("disable-startup", second.state))).rejects.toThrow(
+        "The state folder does not belong to the commissioned home",
+      )
+      expect(await Promise.all([first, second].map((home) => readFile(home.lookup)))).toEqual(before)
+      // Opposite: the right state named through an alias resolves to it, and the escape proceeds and restores.
+      const alias = path.join(root, "Fixture-state-alias")
+      await symlink(first.state, alias, windows ? "junction" : "dir")
+      expect(await run(escape("disable-startup", alias))).toMatchObject({ kind: "disabled-startup" })
+      expect(await run(escape("enable-startup", alias))).toMatchObject({ type: "enabled" })
+      expect(await Promise.all([first, second].map((home) => readFile(home.lookup)))).toEqual(before)
+    } finally {
+      peerStore.stubWalk = false
+      if (!windows) await chmod(root, 0o700)
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test.skipIf(windows)(
+  "N-T-ESCAPE (Linux): a home whose name ends in a backslash is another home; its own state is accepted",
+  async () => {
+    const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-peer-helper-"))
+    try {
+      // A trailing backslash is part of a Linux name, not a separator: these are two homes, both enrolled.
+      const plain = await fixture(root, "Fixture-home")
+      const marked = await fixture(root, "Fixture-home\\")
+      for (const home of [plain, marked])
+        expect(await run(["enroll", ...home.args])).toMatchObject({ type: "enrolled", reused: false })
+      const before = await Promise.all([plain, marked].map((home) => readFile(home.lookup)))
+      const escape = (action: string, state: string) => [
+        action,
+        ...["--home-root", marked.home, "--state-root", state, "--vault", marked.vault, "--channel", "local"],
+        "--confirm-stopped",
+      ]
+      await expect(run(escape("disable-startup", plain.state))).rejects.toThrow(
+        "The state folder does not belong to the commissioned home",
+      )
+      expect(await Promise.all([plain, marked].map((home) => readFile(home.lookup)))).toEqual(before)
+      // Opposite: the backslash-named home's own state is its own, and the escape disables and restores it.
+      expect(await run(escape("disable-startup", marked.state))).toMatchObject({ kind: "disabled-startup" })
+      expect(await run(escape("enable-startup", marked.state))).toMatchObject({ type: "enabled" })
+      expect(await Promise.all([plain, marked].map((home) => readFile(home.lookup)))).toEqual(before)
+    } finally {
+      await chmod(root, 0o700)
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+check(
+  "N-T-HELPER: retirement takes the config and database folders as declared; enroll and renew still resolve them",
+  async (root) => {
+    const f = await fixture(root, "Fixture")
+    const { reference } = (await run(["enroll", ...f.args])) as { reference: { homeGrantID: string } }
+    const gone = f.args.map((item, at) =>
+      f.args[at - 1] === "--database" ? path.join(f.data, "gone", "Fixture.db") : item,
+    )
+    await expect(run(["enroll", ...gone])).rejects.toThrow("Could not resolve the database folder.")
+    await rename(f.config, `${f.config}-aside`)
+    await expect(run(["renew", ...gone])).rejects.toThrow("Could not resolve --config-root.")
+    expect(await run(["retire", ...gone, "--grant", reference.homeGrantID])).toMatchObject({
+      type: "retired",
+      homeGrantID: reference.homeGrantID,
+      savedDatabase: {
+        type: "unavailable",
+        observation: "The target's config folder is not available, so its saved database setting was not read.",
+      },
+    })
   },
 )

@@ -5,14 +5,39 @@
 import { expect } from "bun:test"
 import { and, eq } from "drizzle-orm"
 import { Effect } from "effect"
-import type { AuthenticatedMember, QueryPeerObservation } from "@opencode/core/acf/interlink/network/contract"
+import { InterlinkNetworkCodec } from "@opencode/core/acf/interlink/network/codec"
+import type {
+  AuthenticatedMember,
+  PerTaskAnswer,
+  QueryPeerObservation,
+  ReturnPayload,
+} from "@opencode/core/acf/interlink/network/contract"
+import { InterlinkPeerItems } from "@opencode/core/acf/interlink/peer/items"
+import { InterlinkPeerQuery } from "@opencode/core/acf/interlink/peer/query"
+import { InterlinkPeerRecords } from "@opencode/core/acf/interlink/peer/records"
 import { InterlinkPeerTables } from "@opencode/core/acf/interlink/peer/tables"
 import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
+import { Bus } from "@opencode/core/bus"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
-import { location, withDir } from "../harness"
+import { location, step, withDir } from "../harness"
+import { fixtureBodies, fixtures } from "../network/contract.fixtures"
 import { located } from "./harness"
-import { A, CALLER, CONTEXT, decision, holder, member, offer, receiptOf, setup, task } from "./receive.fixtures"
+import {
+  A,
+  B,
+  CALLER,
+  CONTEXT,
+  HOST,
+  decision,
+  holder,
+  member,
+  offer,
+  receiptOf,
+  setup,
+  task,
+} from "./receive.fixtures"
 
 const Receipts = InterlinkPeerTables.ReceiptTable
 const Rows = InterlinkPeerTables.PeerInterlinkTable
@@ -129,6 +154,42 @@ located.live("`reconcile` answers each ID for its party, one page at a time, `re
 )
 
 located.live(
+  "`reconcile`'s remaining follows N's correlation rule (slice 8): an `unavailable` entry stays due with the IDs past the page; an all-available page is unchanged",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const made = yield* setup("linked", { peer: { reconcilePage: 2 } })
+        const { id } = yield* accepted(dir, made)
+        const unseen = SessionMessage.ID.create()
+        const later = SessionMessage.ID.create()
+        const request = { kind: "reconcile", ids: [id, unseen, later], return: false } as never
+        // All available: the IDs past the page, as before; the page correlates.
+        const observation = yield* made.queryPart.query(member, CONTEXT, request)
+        InterlinkNetworkCodec.correlateQuery(request, observation)
+        const page = answered(observation) as { at: string; tasks: PerTaskAnswer[]; remaining: string[] }
+        expect(page.tasks.map((task) => task.type)).toEqual(["decided", "no-record"])
+        expect(page.remaining).toEqual([later])
+        // An `unavailable` entry in the page stays due, in request order, and the page still correlates.
+        const tasks: PerTaskAnswer[] = [
+          { type: "unavailable", id: id as never, code: "record-too-large", observedAt: page.at as never },
+          page.tasks[1]!,
+        ]
+        const remaining = InterlinkPeerQuery.remainingOf([id, unseen, later] as never, tasks)
+        expect(remaining).toEqual([id, later])
+        const withEntry = (value: readonly string[]): QueryPeerObservation => ({
+          type: "answer",
+          answer: { kind: "reconcile", at: page.at as never, tasks, remaining: value as never },
+        })
+        InterlinkNetworkCodec.correlateQuery(request, withEntry(remaining))
+        // The count-only page's remaining leaves that entry out: N's correlation refuses it.
+        expect(() => InterlinkNetworkCodec.correlateQuery(request, withEntry([later]))).toThrow(
+          "Uncorrelated reconcile page",
+        )
+      }),
+    ),
+)
+
+located.live(
   "K 4.4's return text: from the outbox while it is kept, else unavailable; not requested, or not returned, says so",
   () =>
     withDir((dir) =>
@@ -182,6 +243,141 @@ located.live(
           type: "unavailable",
           code: "removed-from-history",
         })
+      }),
+    ),
+)
+
+located.live(
+  "K-T-RETURNBYTES (slice 8, the guard-fitness review's finding 5): a return's text is bounded as N's codec bounds it, in UTF-8 bytes and by the whole per-ID answer; a frozen return is always recovered, a legacy one too large for the wire is unavailable, and one the wire cannot carry (a lone surrogate) is unavailable as malformed",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const made = yield* setup()
+        const db = made.base.db
+        const { target, id } = yield* accepted(dir, made)
+        yield* db
+          .update(Rows)
+          .set({ state: "returned", time_closed: Date.now() })
+          .where(eq(Rows.id, id as never))
+          .run()
+          .pipe(Effect.orDie)
+        const returnBody = fixtureBodies.find((entry) => entry.name === "return")!.body as ReturnPayload
+        /** Asks for the return's text; the answer must pass N's own codec (its UTF-8 and per-ID byte bounds). */
+        const ask = Effect.fnUntraced(function* () {
+          const observation = yield* made.queryPart.query(member, CONTEXT, {
+            kind: "task",
+            id: id as never,
+            return: true,
+          })
+          InterlinkNetworkCodec.body(InterlinkNetworkCodec.QueryPeerObservation, observation)
+          const found = answered(observation) as { task: { task: { returnText: Record<string, unknown> } } }
+          return found.task.task.returnText
+        })
+        /** The holder's return, frozen through K's own builder and N's codec, kept by K's own outbox writer. */
+        const frozenReturn = Effect.fnUntraced(function* (text: string) {
+          const returnID = SessionMessage.ID.create()
+          const item = InterlinkPeerItems.build(
+            {
+              id: returnID,
+              context: CONTEXT,
+              from: { hostID: HOST, serviceID: B, sessionID: target.id as never },
+              to: { hostID: HOST, serviceID: A, sessionID: CALLER as never },
+              sentAt: fixtures.fAt,
+              expiresAt: fixtures.fExpires,
+            },
+            { sessionID: target.id as never, projectID: "p", scope: "authorship" },
+            { kind: "return", payload: { ...returnBody, taskID: id as never, text } },
+          )
+          const frozen = InterlinkPeerItems.freeze(item)
+          if (frozen.type !== "frozen") throw new Error("the fixture return did not freeze")
+          yield* db
+            .delete(Out)
+            .where(eq(Out.task, id as never))
+            .run()
+            .pipe(Effect.orDie)
+          yield* db
+            .insert(Out)
+            .values({
+              ...InterlinkPeerRecords.outValues({
+                frozen: frozen.frozen,
+                task: id as never,
+                key: "return",
+                context: CONTEXT,
+                epoch: 1,
+                peer: { service: A, host: HOST, session: CALLER },
+                local: target.id as never,
+                expires: Date.now() + 86_400_000,
+                at: Date.now(),
+              }),
+            })
+            .run()
+            .pipe(Effect.orDie)
+        })
+        /** A legacy return: no frozen item kept, the text only in the holder's own `interlink` call, as native stores it. */
+        const legacyReturn = Effect.fnUntraced(function* (text: string) {
+          const bus = yield* Bus.Service
+          const assistantMessageID = yield* step(target.id, "principal")
+          const call = { sessionID: target.id, assistantMessageID, id: `call_return_${text.length}` }
+          yield* bus.publish(SessionEvent.Tool.Input.Started, { ...call, name: "interlink" })
+          yield* bus.publish(SessionEvent.Tool.Called, {
+            ...call,
+            input: { kind: "return", prompt: text },
+            executed: true,
+          })
+          yield* db
+            .update(Out)
+            .set({ payload: null, local_message: assistantMessageID, local_call: call.id })
+            .where(eq(Out.task, id as never))
+            .run()
+            .pipe(Effect.orDie)
+        })
+
+        // A legal return just over a million ASCII characters: frozen within the item bound, so always recovered.
+        const ascii = "x".repeat(1_000_001)
+        yield* frozenReturn(ascii)
+        const recovered = yield* ask()
+        expect(recovered).toMatchObject({ type: "available", source: "outbox" })
+        expect((recovered.text as string).length).toBe(1_000_001)
+        // Multibyte: about 1.04 MB of UTF-8 in half as many characters, still within the item bound.
+        const accented = "é".repeat(520_000)
+        expect(new TextEncoder().encode(accented).byteLength).toBeLessThanOrEqual(InterlinkNetworkCodec.MAX_ITEM_BYTES)
+        yield* frozenReturn(accented)
+        expect(yield* ask()).toEqual({ type: "available", text: accented, source: "outbox" })
+        // The legacy text within both bounds is recovered from the holder's call.
+        yield* frozenReturn("kept")
+        yield* legacyReturn("the holder's answer")
+        expect(yield* ask()).toEqual({ type: "available", text: "the holder's answer", source: "holder-transcript" })
+        // Over the item bound in UTF-8 though under a million characters: unavailable, not a frame N would refuse.
+        yield* frozenReturn("kept")
+        yield* legacyReturn("€".repeat(400_000))
+        expect(yield* ask()).toEqual({ type: "unavailable", code: "oversize" })
+        // Within the item bound in UTF-8, but escaped past the per-ID bound by the encoder: unavailable.
+        const escaped = "\u0001".repeat(400_000)
+        expect(new TextEncoder().encode(escaped).byteLength).toBeLessThan(InterlinkNetworkCodec.MAX_ITEM_BYTES)
+        yield* frozenReturn("kept")
+        yield* legacyReturn(escaped)
+        expect(yield* ask()).toEqual({ type: "unavailable", code: "oversize" })
+        // Genuinely over the item bound: unavailable.
+        yield* frozenReturn("kept")
+        yield* legacyReturn("x".repeat(InterlinkNetworkCodec.MAX_ITEM_BYTES + 1))
+        expect(yield* ask()).toEqual({ type: "unavailable", code: "oversize" })
+        // A holder's text with a lone surrogate, which N's codec cannot carry: typed `malformed`, the rest kept.
+        yield* frozenReturn("kept")
+        yield* legacyReturn("the holder's \uD800 answer")
+        const malformed = yield* made.queryPart.query(member, CONTEXT, { kind: "task", id: id as never, return: true })
+        InterlinkNetworkCodec.body(InterlinkNetworkCodec.QueryPeerObservation, malformed)
+        expect((answered(malformed) as { task: { task: Record<string, unknown> } }).task.task).toMatchObject({
+          holderSessionID: target.id,
+          returnText: { type: "unavailable", code: "malformed" },
+        })
+        // Valid text beyond the basic plane (a surrogate pair), and other multibyte text: available.
+        const astral = "the holder's \u{1F600} answer"
+        yield* frozenReturn("kept")
+        yield* legacyReturn(astral)
+        expect(yield* ask()).toEqual({ type: "available", text: astral, source: "holder-transcript" })
+        yield* frozenReturn("kept")
+        yield* legacyReturn("réponse 回答")
+        expect(yield* ask()).toEqual({ type: "available", text: "réponse 回答", source: "holder-transcript" })
       }),
     ),
 )

@@ -175,10 +175,11 @@ export const make = (base: InterlinkBase.Part, outbox: Pick<InterlinkPeerOutbox.
       const observed = yield* ask(target, { kind: "list", after: null, limit: PER_KIND })
       const answer = answered(observed, "list")
       if (answer === undefined) return [words.listNotAnswered(peerLabel, unanswered(observed))]
+      // A `partial` list (slice 8, finding 6): the other service's bounded read ended first; native's cue, remote.
       return [
         words.listTitle(peerLabel, answer.sessions.length),
         ...answer.sessions.map((entry) => `- ${describe(entry.descriptor, entry.activity, peerLabel)}`),
-        ...(answer.nextAfter === null ? [] : [words.listMore]),
+        ...(answer.partial === true ? [words.listPartial] : answer.nextAfter === null ? [] : [words.listMore]),
       ]
     })
 

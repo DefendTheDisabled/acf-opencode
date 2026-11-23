@@ -157,18 +157,22 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       return { result, set: InterlinkPeerMerge.setOf(result.view, row, at) }
     }
 
-    /** A final notice to the row's owner (K 4.2 F8): a native pending row decided in the caller's transaction. */
-    const tell = Effect.fnUntraced(function* (row: OutRow, text: string, passive: boolean) {
+    /**
+     * A final notice to the row's owner (K 4.2 F8): a native pending row decided in the caller's transaction, and
+     * recorded in the row's own `told`. Notices come in classes (slice 8, K 4.2):
+     * - a final one (an expiry's, a final decision's) is decided once per row: its key is the row's `told`, so another
+     *   class's notice about the same task never suppresses it;
+     * - an interim one (a reconciliation round's, `reconcile.ts`) never writes `told` and dedupes among its own kind
+     *   only, once per row and round (a row is applied once in a round);
+     * - `ending`, a relationship end's (F10): always decided, its transition in the same transaction guarding it, as
+     *   the user was told the outcome could still come while the relationship lasted.
+     */
+    const tell = Effect.fnUntraced(function* (row: OutRow, text: string, passive: boolean, ending = false) {
       if ((yield* base.store.get(row.local_session)) === undefined) return undefined
-      const told = yield* rowPart.tellOnce({
-        kind: "delivery",
-        recipient: row.local_session,
-        task: row.id,
-        text,
-        passive,
-      })
-      if (told !== undefined) yield* setOut(row.id, { told: told.id })
-      return told
+      if (!ending && ((yield* outRow(row.id))?.told ?? null) !== null) return undefined
+      const id = yield* rowPart.notice({ kind: "delivery", recipient: row.local_session, task: row.id, text, passive })
+      yield* setOut(row.id, { told: id })
+      return { recipient: row.local_session, id } satisfies Notified
     })
 
     /** Admits notices decided in a transaction that has committed; a failure waits for the worker's retry. */
@@ -562,14 +566,17 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
           }
           let evidence: InterlinkPeerMerge.Evidence | undefined
           let notice: { readonly text: string; readonly passive: boolean } | undefined
+          // Slice 8: a delivery already final (acceptance a peer's return proved while this claim was in flight) is
+          // never lowered by an attempt that reports only uncertainty.
+          const uncertain = FINAL.has(row.delivery) ? row.delivery : "uncertain"
           switch (observation.type) {
             case "unknown":
-              delivery = "uncertain"
+              delivery = uncertain
               update = { ...update, next_attempt_at: nextAt(row.attempts, at) }
               break
             case "reserved":
               // B holds a pending receipt: possibly admitted, never `owed` again (7-H1).
-              delivery = "uncertain"
+              delivery = uncertain
               evidence = { kind: "reserved" }
               update = { ...update, next_attempt_at: nextAt(row.attempts, at, observation.retryAfter) }
               break
@@ -674,6 +681,15 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
             ? yield* cancelItem(after, "cancel", (row.cancel?.["reason"] as string | null) ?? "", at)
             : undefined
           const told = notice === undefined ? undefined : yield* tell(after, notice.text, notice.passive)
+          // Slice 8: an end whose sweep this claim kept waiting (K 3.8) resumes once the claim is resolved. The request
+          // is recorded in this transaction, which holds the database's only permit, so the worker's reread reads the
+          // committed outcome; the cell wakes it on the commit, or on an interruption that may follow the commit
+          // (C22), whatever runs after. A rollback leaves only a harmless resumed sweep.
+          const scope = yield* InterlinkPeerScope.scopeOf(db, row.peer_service, row.context)
+          if (scope?.state === "ended" && scope.swept !== true) {
+            peer.rereads.add(InterlinkPeerScope.scopeKey(row.peer_service, row.context))
+            yield* InterlinkPeerScope.mark
+          }
           return { row: (yield* outRow(id))!, told, cancel, bound }
         }),
       )
@@ -936,13 +952,37 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       return "disposed" as const
     })
 
+    const scopeRows = (service: string, context: string) =>
+      db
+        .select()
+        .from(Out)
+        .where(and(eq(Out.peer_service, service), eq(Out.context, context)))
+        .all()
+        .pipe(Effect.orDie)
+    const liveRow = (row: OutRow) => row.delivery === "owed" || row.delivery === "uncertain"
+    /** K 3.8's disposition predicate at A: a row an end disposes, live (owed or uncertain) or an open view. */
+    const endable = (row: OutRow) => {
+      if (liveRow(row)) return true
+      if (!isView(row)) return false
+      const where = InterlinkPeerMerge.column(InterlinkPeerMerge.viewOf(row, stamp))
+      return where === "open" || where === "returnable-closed"
+    }
+    /**
+     * Whether an ended relationship still holds work its end must settle (slice 8): the sweep's completion test. A row
+     * the disposition's own predicate still holds (live, or an open view), and any row whose claim is in flight, which
+     * the dispositions skip and whose observation may still make it live; that observation resumes the sweep.
+     */
+    const remaining = (service: string, context: string) =>
+      Effect.map(scopeRows(service, context), (rows) => rows.some((row) => endable(row) || row.in_flight !== null))
+
     /**
      * K 3.8's sweep at A, for one ended relationship: every outbox item not final ends `ended` (no K decided it), an
      * open task's view closes `closed (relationship ended)` through the merge, and each local party is told, once;
      * for a copy's inheritance, one notice per local session lists its items, and nothing names the peer as decider.
      * Items whose claim is in flight are left to their observation, still owed or uncertain, which keeps the scope
-     * unswept. Each row's disposition is one local transaction: carrying out a recorded end needs no N read
-     * (CP-ocp-113 2.17).
+     * unswept. Carrying out a recorded end needs no N read (CP-ocp-113 2.17). Each disposition commits with its
+     * notice: one transaction per row, or for a copy one per local session, its rows and the notice listing them
+     * (slice 8, F10), so no row closes untold and a resumed sweep, finding the rows final, tells nothing again.
      */
     const endItems = Effect.fnUntraced(function* (
       service: string,
@@ -950,44 +990,44 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       at: number,
       cause: "peer" | "copy" | "other",
     ) {
-      const rows = yield* db
-        .select()
-        .from(Out)
-        .where(and(eq(Out.peer_service, service), eq(Out.context, context)))
-        .all()
-        .pipe(Effect.orDie)
-      const live = (row: OutRow) => row.delivery === "owed" || row.delivery === "uncertain"
-      const openView = (row: OutRow) => {
-        if (!isView(row)) return false
-        const where = InterlinkPeerMerge.column(InterlinkPeerMerge.viewOf(row, stamp))
-        return where === "open" || where === "returnable-closed"
-      }
+      const rows = yield* scopeRows(service, context)
+      /** One row's disposition, inside its caller's transaction: the row as it was, or undefined when it is not due. */
+      const dispose = Effect.fnUntraced(function* (id: string) {
+        const row = yield* outRow(id)
+        if (row === undefined || row.in_flight !== null || !endable(row)) return undefined
+        const view = isView(row) ? merged(row, { kind: "relationship-end", at: stamp(at) }, at).set : {}
+        yield* setOut(row.id, { ...(liveRow(row) ? { delivery: "ended" as const } : {}), ...view })
+        return row
+      })
+      const due = rows.filter((row) => endable(row) && row.in_flight === null)
       const told: (Notified | undefined)[] = []
-      const copied = new Map<string, string[]>()
-      for (const candidate of rows) {
-        if (!live(candidate) && !openView(candidate)) continue
-        if (candidate.in_flight !== null) continue
-        told.push(
-          yield* atomically(
-            Effect.gen(function* () {
-              const row = yield* outRow(candidate.id)
-              if (row === undefined || row.in_flight !== null || (!live(row) && !openView(row))) return undefined
-              const exposed = row.delivery !== "owed"
-              const view = isView(row) ? merged(row, { kind: "relationship-end", at: stamp(at) }, at).set : {}
-              yield* setOut(row.id, { ...(live(row) ? { delivery: "ended" as const } : {}), ...view })
-              if (cause === "copy") {
-                copied.set(row.local_session, [...(copied.get(row.local_session) ?? []), row.id])
-                return undefined
-              }
-              const text = InterlinkText.peer.outcome.ended(row, serverOf(row), at, exposed, cause)
-              return yield* tell((yield* outRow(row.id))!, text, false)
-            }),
-          ),
-        )
-      }
-      for (const ids of copied.values()) {
-        const first = (yield* outRow(ids[0]!))!
-        told.push(yield* atomically(tell(first, InterlinkText.peer.outcome.copied(ids), false)))
+      if (cause === "copy") {
+        const owners = new Map<string, string[]>()
+        for (const row of due) owners.set(row.local_session, [...(owners.get(row.local_session) ?? []), row.id])
+        for (const ids of owners.values())
+          told.push(
+            yield* atomically(
+              Effect.gen(function* () {
+                const closed: string[] = []
+                for (const id of ids) if ((yield* dispose(id)) !== undefined) closed.push(id)
+                if (closed.length === 0) return undefined
+                const first = (yield* outRow(closed[0]!))!
+                return yield* tell(first, InterlinkText.peer.outcome.copied(closed), false, true)
+              }),
+            ),
+          )
+      } else {
+        for (const candidate of due)
+          told.push(
+            yield* atomically(
+              Effect.gen(function* () {
+                const row = yield* dispose(candidate.id)
+                if (row === undefined) return undefined
+                const text = InterlinkText.peer.outcome.ended(row, serverOf(row), at, row.delivery !== "owed", cause)
+                return yield* tell((yield* outRow(row.id))!, text, false, true)
+              }),
+            ),
+          )
       }
       yield* admit(told)
     })
@@ -1005,6 +1045,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       withdraw,
       deletedOwner,
       endItems,
+      remaining,
       graceEligible,
       past,
       // For the reconcile rounds (slice 5): the same pair binding, notice admission and labels.

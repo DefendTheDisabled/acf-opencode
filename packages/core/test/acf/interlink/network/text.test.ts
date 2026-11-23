@@ -30,7 +30,7 @@ describe("N's text", () => {
       shutdown: "This home's peer connection is not active.",
     })
     expect(text.leaseDeadline).toBe(
-      "INTERLINK_ENROLLED_START_BUSY: another start or an Interlink enrollment helper holds this home's identity and no usable registration appeared within 15 seconds. The holder must exit, or an authorized owner must deliberately stop that exact process, before retrying.",
+      "INTERLINK_ENROLLED_START_BUSY: another start or an Interlink enrollment helper was last observed holding this home's identity, and no usable registration appeared within 15 seconds. That holder must exit before retrying; an authorized owner may stop a process only after verifying it under the owner procedure.",
     )
   })
 
@@ -56,11 +56,17 @@ describe("N's text", () => {
     const busy = text.busy("家".repeat(5_000), holder)
     expect(bytes(busy)).toBeLessThanOrEqual(4096)
     expect(busy.startsWith(`${text.leaseDeadline} Home "`)).toBe(true)
-    expect(busy).toContain(`…; its holder diagnostic: ${holder}.`)
+    // The holder is what the lease last recorded, never a live census; the tag says "last observed", never "holds".
+    const recorded = "; the lease's last record of its holder (may be stale; not a live check): "
+    expect(text.busy("C:\\Fixture-home", holder)).toBe(
+      "INTERLINK_ENROLLED_START_BUSY: another start or an Interlink enrollment helper was last observed holding this home's identity, and no usable registration appeared within 15 seconds. That holder must exit before retrying; an authorized owner may stop a process only after verifying it under the owner procedure." +
+        ` Home "C:\\\\Fixture-home"${recorded}${holder}. Registration controls cannot reach an unregistered holder.`,
+    )
+    expect(busy).toContain(`…${recorded}${holder}.`)
     expect(busy.endsWith("Registration controls cannot reach an unregistered holder.")).toBe(true)
     const both = text.busy("家".repeat(5_000), "😀".repeat(5_000))
     expect(bytes(both)).toBeLessThanOrEqual(4096)
-    expect(both).toContain("…; its holder diagnostic: 😀")
+    expect(both).toContain(`…${recorded}😀`)
     expect(text.unverified("家".repeat(5_000), "fixture").startsWith(text.leaseUnverified)).toBe(true)
     expect(bytes(text.unverified("家".repeat(5_000), "fixture"))).toBeLessThanOrEqual(4096)
   })

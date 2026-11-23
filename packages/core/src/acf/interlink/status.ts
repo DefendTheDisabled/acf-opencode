@@ -267,11 +267,8 @@ const active = Effect.fnUntraced(function* (
     ...shown,
     `Most recently active idle sessions: ${idle.length}`,
     ...idle,
-    ...(idle.length < IDLE_LIMIT && candidates.length >= IDLE_CANDIDATES
-      ? [
-          "Older contactable sessions may exist: use an exact session ID (a session search tool, where one is installed, can find it).",
-        ]
-      : []),
+    // ACF: CP-ocp-113 (slice 8): the cue's text moved to `InterlinkText.status`, shared with K's `partial` list.
+    ...(idle.length < IDLE_LIMIT && candidates.length >= IDLE_CANDIDATES ? [InterlinkText.status.olderMayExist] : []),
   ]
 })
 

@@ -296,7 +296,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, disp
             yield* InterlinkPeerRecords.setOut(db, row.id, {
               ...InterlinkPeerMerge.setOf(view, row, at),
               ...(accepted && row.in_flight === null ? { delivery: "accepted" as const } : {}),
-              reconciled_at: at,
+              // ACF: CP-ocp-113 (slice 8): progress at least at the round's own stamp, so a wall clock stepped back
+              // during the query cannot leave the row unanswered in its round and tell it again.
+              reconciled_at: Math.max(at, scope.reconcile_due),
             })
             applied++
             if (session !== undefined) bound.push({ row, session })

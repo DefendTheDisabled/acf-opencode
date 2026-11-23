@@ -305,3 +305,78 @@ routes.live(
       expect(yield* due(made)).toBeNull()
     }).pipe(Effect.provide(TestClock.layer())),
 )
+
+routes.live(
+  "K-T-NOTICECLASS (slice 8): a round's interim notice never suppresses a final one on the same task; the same round applied again tells nothing more, a later round tells once more",
+  () =>
+    Effect.gen(function* () {
+      const caller = yield* session
+      const made = yield* setup({
+        current: ((ids) => page(ids.map((id) => ({ type: "no-record", id, observedAt: iso(Date.now()) })))) as Answer,
+      })
+      const task = yield* sent(made, caller, {
+        delivery: "uncertain",
+        admission: "unknown",
+        attempts: 1,
+        first_sent_at: 1,
+        expires_at: Date.now() + 3_600_000,
+      })
+      const about = () => texts(made, caller).pipe(Effect.map((all) => all.filter((text) => text.includes(task))))
+      // A round: its interim notice about the task, written in no row's `told`.
+      const round = Date.now()
+      expect(yield* made.reconcile.mark(PEER, CONTEXT, round)).toBe(true)
+      yield* made.worker.pass
+      expect(made.pages).toEqual([[task]])
+      expect(yield* about()).toHaveLength(1)
+      expect((yield* view(made, task)).told).toBeNull()
+      // The same round again: the task was applied in it, so it is neither asked nor told again.
+      yield* made.reconcile.mark(PEER, CONTEXT, round)
+      yield* made.worker.pass
+      expect(made.pages).toEqual([[task]])
+      expect(yield* about()).toHaveLength(1)
+      // The expiry, a final notice on the same task: told, the round's notice no bar to it.
+      yield* made.base.db
+        .update(Out)
+        .set({ expires_at: 1 })
+        .where(eq(Out.id, task as never))
+        .run()
+        .pipe(Effect.orDie)
+      expect(yield* made.dispatch.expire()).toBe(1)
+      const told = yield* about()
+      expect(told).toHaveLength(2)
+      expect(told[1]).toContain("can still reach you while the relationship lasts")
+      expect((yield* view(made, task)).told).not.toBeNull()
+      // A later round tells its own interim notice, once.
+      yield* Effect.sleep("2 millis")
+      yield* made.reconcile.mark(PEER, CONTEXT, Date.now())
+      yield* made.worker.pass
+      expect(made.pages).toEqual([[task], [task]])
+      expect(yield* about()).toHaveLength(3)
+    }),
+)
+
+routes.live(
+  "K-T-NOTICECLASS, a clock step (the re-review's finding 4): an answer read at a wall time before its round's stamp, as after a backward step, still ends the round; its notice is told once",
+  () =>
+    Effect.gen(function* () {
+      const caller = yield* session
+      const made = yield* setup({
+        current: ((ids) => page(ids.map((id) => ({ type: "no-record", id, observedAt: iso(Date.now()) })))) as Answer,
+      })
+      const task = yield* sent(made, caller, { delivery: "uncertain", admission: "unknown" })
+      expect(yield* made.reconcile.mark(PEER, CONTEXT, Date.now())).toBe(true)
+      // The round's stamp ahead of the clock its answer is read by: the wall clock stepped back 5 s after the mark.
+      yield* made.base.db
+        .update(Scopes)
+        .set({ reconcile_due: Date.now() + 5_000 })
+        .run()
+        .pipe(Effect.orDie)
+      yield* made.worker.pass
+      expect(made.pages).toEqual([[task]])
+      expect(yield* due(made)).toBeNull()
+      yield* made.worker.pass
+      yield* made.worker.pass
+      expect(made.pages).toEqual([[task]])
+      expect((yield* texts(made, caller)).filter((text) => text.includes(task))).toHaveLength(1)
+    }),
+)

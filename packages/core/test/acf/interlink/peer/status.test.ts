@@ -207,6 +207,8 @@ routes.live(
 
 // The real tool path: a linked home with N's doubles, B answering reads through `reader`.
 let waiting = true
+/** B's list: more after this page; a `partial` one (slice 8, finding 6); or every session listed. */
+let listShape: "more" | "partial" | "complete" = "more"
 const reader = (request: QueryRequest): QueryAnswer | undefined => {
   if (request.kind === "session")
     return {
@@ -229,7 +231,9 @@ const reader = (request: QueryRequest): QueryAnswer | undefined => {
       kind: "list",
       at,
       sessions: [{ descriptor: descriptor(), activity: { state: "idle", inputUnread: true } }],
-      nextAfter: REMOTE,
+      // A partial page may carry a cursor too: the cue still takes precedence over "more exist".
+      nextAfter: listShape === "complete" ? null : REMOTE,
+      ...(listShape === "partial" ? { partial: true as const } : {}),
     }
   if (request.kind === "task")
     return {
@@ -274,6 +278,23 @@ home(linked.network).live(
         expect(listed).toContain("may contact, as it reports them: 1")
         expect(listed).toContain("idle · input not yet read")
         expect(listed).toContain("More sessions exist there")
+        expect(listed).not.toContain("Older contactable sessions may exist")
+        // A `partial` list (slice 8, finding 6): native's cue, remote (no session-search tail, which cannot reach
+        // another service), not "more exist"; a complete one: neither.
+        listShape = "partial"
+        const partial = text(yield* call(a, "session_status", { mode: "active", service: "workstation:daily" }))
+        expect(partial).toContain(
+          "Older contactable sessions may exist there: name one by its exact ID with `service`.",
+        )
+        expect(partial).not.toContain(InterlinkText.status.olderMayExist)
+        expect(partial).not.toContain("session search")
+        expect(partial).not.toContain("More sessions exist there")
+        listShape = "complete"
+        const complete = text(yield* call(a, "session_status", { mode: "active", service: "workstation:daily" }))
+        expect(complete).toContain("may contact, as it reports them: 1")
+        expect(complete).not.toContain("Older contactable sessions may exist")
+        expect(complete).not.toContain("More sessions exist there")
+        listShape = "more"
         expect(yield* outbox).toHaveLength(0)
       }),
     ),

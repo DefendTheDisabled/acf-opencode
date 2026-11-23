@@ -85,10 +85,23 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     if (!startup.samePath(target.home, ref.homeRoot) || (await isThisVault(ref.vault)) !== true)
       throw new startup.OperatorError("The reference does not name this commissioned home and vault")
   }
+  // Retirement opens no database: a saved database setting that contradicts the declared path is reported beside its
+  // result, never a precondition. Actions that create, extend or repair authority still refuse it.
+  const databaseCheck = () => (action === "retire" ? Promise.resolve() : requireDatabase(target))
   // Read-only preflight: a live target or a contradicting saved database is refused before any vault or lease exists.
   await registerCheck()
-  await requireDatabase(target)
+  await databaseCheck()
   await checkExistingVault(await startup.helperReference(target))
+  // A database path an enrolled start would not accept is refused before enrolling or renewing: the start's own check
+  // on the declared path, which the saved setting was just proved to name exactly. The start stays the authority.
+  const databaseShape = (problem: string | undefined) => {
+    if (problem !== undefined)
+      throw new startup.OperatorError(
+        `${problem}. An enrolled start would turn this home's links off, so nothing was ${action === "enroll" ? "enrolled" : "renewed"}.`,
+      )
+  }
+  const extending = action === "enroll" || action === "renew"
+  if (extending) databaseShape(await Store.checkDatabase(target.home, target.database))
   // A new vault's empty lock namespace must exist before we can acquire its first lease. No registry or key IO here.
   const store = (opened.store = await Store.open(vault, {
     create: action === "enroll",
@@ -117,9 +130,10 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     false,
   )
   if ("type" in lease) throw new startup.OperatorError("The exact home lease is busy; no mutation was attempted")
-  // Held now: recheck the stopped state and saved intent before writing even the holder diagnostic.
+  // Held now: recheck the stopped state, saved intent and database shape before writing even the holder diagnostic.
   await registerCheck()
-  await requireDatabase(target)
+  await databaseCheck()
+  if (extending) databaseShape(store.databaseProblem(target.home, target.database))
   const prior = await startup.helperReference(target)
   await checkExistingVault(prior)
   if (action !== "repair-permissions") store.describe(lease)
@@ -149,7 +163,8 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     // With no reference here, the grant is proved from this vault's own profile against the actual folders.
     const referenced = prior !== null && !(await elsewhere(prior)) ? prior.reference : undefined
     if (referenced) await requireLocator(referenced)
-    return retire(store, lease, paths, referenced?.profileID, originalGrant)
+    const ended = await retire(store, lease, paths, referenced?.profileID, originalGrant)
+    return { ...ended, savedDatabase: await savedDatabase(target) }
   }
   if (!prior) throw new startup.OperatorError("The exact home has no verifiable enrollment reference")
   await requireLocator(prior.reference)
@@ -221,7 +236,7 @@ async function inspectTarget(
   })
   const unresolved = unavailable(new startup.OperatorError("The vault path could not be resolved."))
   // Each read below is reported on its own; a failed one withholds only what depends on it.
-  const savedDatabase = await requireDatabase(target).then(() => ({ type: "consistent" as const }), unavailable)
+  const saved = await savedDatabase(target)
   const read = () => startup.helperReference(target).catch(() => "unverifiable" as const)
   const prior = await read()
   if (prior !== "unverifiable" && prior && !startup.samePath(target.home, prior.reference.homeRoot))
@@ -240,7 +255,7 @@ async function inspectTarget(
       channel: target.channel,
     },
     databaseObservation,
-    savedDatabase,
+    savedDatabase: saved,
     lookup: path.join(target.state, startup.lookupName),
     reference:
       prior === null
@@ -332,6 +347,23 @@ async function inspectTarget(
   }
 }
 
+/** The saved database setting, as an observation: consistent with the declared path, or why that is unestablished. */
+async function savedDatabase(target: Target) {
+  // Retirement accepts a config folder that is not there; its setting is then unread, not consistent.
+  if (!(await lstat(target.config).catch(() => undefined))?.isDirectory())
+    return {
+      type: "unavailable" as const,
+      observation: "The target's config folder is not available, so its saved database setting was not read.",
+    }
+  return requireDatabase(target).then(
+    () => ({ type: "consistent" as const }),
+    (error: unknown) => ({
+      type: "unavailable" as const,
+      observation: error instanceof startup.OperatorError ? error.message : safeFailure(error),
+    }),
+  )
+}
+
 async function requireDatabase(target: Target) {
   // Only the target channel's saved environment can contradict the declared DB path. Never apply it to this process,
   // emit config contents, read a DB, or use the helper's OPENCODE_DB or XDG roots.
@@ -365,12 +397,21 @@ async function requireDatabase(target: Target) {
       if (value.env?.OPENCODE_DB !== undefined) {
         if (typeof value.env.OPENCODE_DB !== "string" || value.env.OPENCODE_DB === ":memory:")
           throw new Error("Invalid target DB")
-        const declared = path.resolve(target.data, value.env.OPENCODE_DB)
-        const canonical = path.join(await realpath(path.dirname(declared)), path.basename(declared))
-        if (!startup.samePath(target.database, canonical)) throw new Error("Target DB mismatch")
+        // The start's own spelling rule first, on the path it will use: resolving could erase a trailing space the
+        // database driver trims, which the start refuses.
+        const effective = path.resolve(target.data, value.env.OPENCODE_DB)
+        if (effective !== effective.trim())
+          throw new startup.OperatorError(
+            "The saved database setting begins or ends with spaces, which the database driver would trim to another name; an enrolled start would refuse it",
+          )
+        // Both spellings in on-disk form, compared exactly: a case alias of the declared file agrees; a case twin
+        // in a case-sensitive folder is another file and does not.
+        const saved = await startup.databasePath(effective)
+        if (!startup.samePath(target.database, saved)) throw new Error("Target DB mismatch")
       }
       return
     } catch (error) {
+      if (error instanceof startup.OperatorError) throw error
       if (
         (error as NodeJS.ErrnoException).code === "ENOENT" &&
         !(await lstat(file).then(

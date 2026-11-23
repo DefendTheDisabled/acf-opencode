@@ -215,6 +215,27 @@ const reply = (status: number, body?: Uint8Array, headers: Record<string, string
     ? HttpServerResponse.empty({ status, headers })
     : HttpServerResponse.uint8Array(body, { status, headers, contentType: "application/json" })
 
+/**
+ * A reconcile answer is paged to this reply's frame: whole results in order while they fit, the rest left in
+ * `remaining`, the contract's continuation, so several returns that each fit never overflow one frame together.
+ * Any other answer passes unchanged. Undefined when the answer does not correlate with its request.
+ */
+function framed(request: Frame<QueryRequest>, observation: QueryPeerObservation): QueryPeerObservation | undefined {
+  if (request.body.kind !== "reconcile" || observation.type !== "answer" || observation.answer.kind !== "reconcile")
+    return observation
+  const { tasks, at } = observation.answer
+  const reconcile = request.body
+  return parse(() => ({
+    type: "answer" as const,
+    answer: InterlinkNetworkCodec.reconcilePage({
+      request: reconcile,
+      results: tasks,
+      at,
+      frame: { format: 1, ...flip(request) },
+    }),
+  }))
+}
+
 function replyFrame<S extends Schema.Codec<unknown>>(schema: S, request: Frame<unknown>, body: S["Type"]) {
   const bytes = parse(() => InterlinkNetworkCodec.encode(schema, { format: 1, ...flip(request), body }))
   return bytes === undefined ? reply(500) : reply(200, bytes)
@@ -636,7 +657,9 @@ export function make(config: Config) {
       if (fiber === undefined) return reply(503, undefined, later)
       const finished = yield* Fiber.await(fiber)
       if (Exit.isFailure(finished)) return reply(500)
-      return replyFrame(InterlinkNetworkCodec.QueryPeerObservation, frame, finished.value)
+      const observation = framed(frame, finished.value)
+      if (observation === undefined) return reply(500)
+      return replyFrame(InterlinkNetworkCodec.QueryPeerObservation, frame, observation)
     })
 
   /**

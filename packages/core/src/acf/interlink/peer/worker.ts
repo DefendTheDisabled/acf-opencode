@@ -1,7 +1,7 @@
 export * as InterlinkPeerWorker from "./worker.js"
 
 import { and, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm"
-import { Cause, Deferred, Effect, Fiber, Option } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Option } from "effect"
 import type { Database } from "../../../database/database.js"
 import type { ContextID, ServiceID } from "../network/contract.js"
 import type { SessionID } from "../contract.js"
@@ -86,7 +86,7 @@ export const make = (
   outbox: InterlinkPeerOutbox.Part,
   reconcile: InterlinkPeerReconcile.Part,
   receive: Pick<InterlinkPeerReceive.Part, "resumePending">,
-  life: Pick<InterlinkPeerLife.Part, "apply">,
+  life: Pick<InterlinkPeerLife.Part, "apply" | "sweep">,
 ) =>
   Effect.gen(function* () {
     const db = base.db
@@ -173,10 +173,24 @@ export const make = (
     const reread = Effect.fnUntraced(function* (key: string) {
       const [service, context] = key.split("\u0000") as [string, string]
       const scope = yield* InterlinkPeerScope.scopeOf(db, service, context)
+      // Slice 8: a request consumed before a step that may sweep is restored if that step does not complete.
+      const consumed = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
+        peer.rereads.delete(key)
+        return effect.pipe(
+          Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : Effect.sync(() => peer.rereads.add(key)))),
+        )
+      }
+      // ACF: CP-ocp-113 (slice 8): an ended scope's reread resumes its sweep, which a claim in flight kept waiting;
+      // carrying out a recorded end needs no N read (CP 2.17). The request is consumed before the sweep runs, so one
+      // a claim's observation adds meanwhile is kept for the next scan, not cleared after the sweep.
+      if (scope?.state === "ended") {
+        if (scope.swept === true) return "dropped" as const
+        yield* consumed(life.sweep(service, context))
+        return peer.rereads.has(key) ? ("again" as const) : ("dropped" as const)
+      }
       const validity = peer.validity
       // With no `active` fact nothing is verified (K 2.8.2a): every scope stays parked, and no N read is made.
-      if (scope === undefined || scope.state === "ended" || validity === undefined || peer.fact.type !== "active")
-        return "dropped" as const
+      if (scope === undefined || validity === undefined || peer.fact.type !== "active") return "dropped" as const
       // The value is copied out and the guard released before anything is applied: the end handler takes the
       // database's permit and recipients' gates, never while holding N's guard (K 2.4a's lock order).
       const read = yield* Effect.acquireUseRelease(
@@ -217,9 +231,12 @@ export const make = (
       if (!verified) {
         // ACF: CP-ocp-113 (slice 6): any other answer is applied through the fence: a hold, an end, a changed pair
         // (the old lifetime ends, then revives), or a restore, whose re-trigger rereads it once more. Slice 8: that
-        // re-trigger is answered `again`, so the key it set is kept, not cleared below.
-        const applied = yield* life.apply(service, context, value)
-        return applied === "restored" ? ("again" as const) : ("dropped" as const)
+        // re-trigger is answered `again`, so the key it set is kept, not cleared below. The request is consumed
+        // first: an end found here is swept at once, and a claim's observation may ask again meanwhile; that request
+        // is kept. Evidence naming no admission re-asks inside `apply` and is dropped, as before.
+        const applied = yield* consumed(life.apply(service, context, value))
+        if (applied === "restored" || (applied === "ended" && peer.rereads.has(key))) return "again" as const
+        return "dropped" as const
       }
       yield* InterlinkPeerScope.sampled(peer, key, scope.epoch)
       const waiting = yield* db
@@ -343,6 +360,7 @@ export const make = (
           Effect.map(reread(key), (read) => {
             if (read === "busy") return "retry" as const
             // A restore's re-trigger (K 2.4a): the scope is reread at once, now `valid`, and what waited is re-driven.
+            // Slice 8: likewise a request a claim's observation made while an ended scope's sweep ran.
             if (read === "again") return "done" as const
             peer.rereads.delete(key)
             return read === "verified" ? ("done" as const) : ("dropped" as const)

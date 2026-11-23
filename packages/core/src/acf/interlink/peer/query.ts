@@ -22,6 +22,7 @@ import type {
   TaskSnapshot,
   TaskSummary,
 } from "../network/contract.js"
+import { InterlinkNetworkCodec } from "../network/codec.js"
 import type { InterlinkPeerFacts } from "./facts.js"
 import { InterlinkPeerItems } from "./items.js"
 import type { InterlinkPeerReceive } from "./receive.js"
@@ -40,11 +41,28 @@ const Out = InterlinkPeerTables.OutboxTable
 
 /** A `session` answer's open tasks between that session and the asker, as native status caps them. */
 const OPEN_LIMIT = 20
-/** `list`'s page bound, and the newest top-level sessions it pages through. */
+/** `list`'s page bound, and the idle top-level rows one request reads at most (bounded work, no cold loads). */
 const LIST_LIMIT = 50
 const LIST_CANDIDATES = 200
-/** A return's text above this is answered unavailable; N's per-ID bound is 2 MiB. */
-const TEXT_LIMIT = 1_000_000
+/** A session's last activity, the store's `time_updated`: the order `list` pages in. */
+const recency = (session: SessionSchema.Info) => DateTime.toEpochMillis(session.time.updated)
+
+// ACF: CP-ocp-113 (slice 8, the guard-fitness review's finding 5). A return's text is answered while it meets the
+// wire's own bounds, measured as N's codec measures them: its UTF-8 within an item's bound (the codec's `payloadText`),
+// and the whole per-ID answer within N's per-ID bound (its `PerTaskAnswer`). A frozen return always meets both, its
+// canonical frozen item being within the item bound; a holder's transcript text, or a legacy one, may not.
+const encoder = new TextEncoder()
+const utf8 = (text: string) => encoder.encode(text).byteLength
+const fits = (answer: PerTaskAnswer) => utf8(JSON.stringify(answer)) <= InterlinkNetworkCodec.MAX_RESULT_BYTES
+
+/**
+ * A reconcile page's `remaining` (slice 8), by N's `correlateQuery` rule: every requested ID the page gives no usable
+ * answer, in request order, so an `unavailable` entry stays due as well as the IDs past the page.
+ */
+export const remainingOf = (ids: readonly ItemID[], tasks: readonly PerTaskAnswer[]) => {
+  const answered = new Set(tasks.filter((task) => task.type !== "unavailable").map((task) => task.id))
+  return ids.filter((id) => !answered.has(id))
+}
 
 export const make = (
   base: InterlinkBase.Part,
@@ -162,24 +180,70 @@ export const make = (
       } satisfies QueryAnswer as QueryAnswer
     })
 
-    /** Contactable top-level sessions, newest first, paged by the last session ID returned. */
+    /**
+     * Contactable top-level sessions (K 8.2; slice 8, the guard-fitness review's finding 6). Running roots first, every
+     * one read, as native status reads them (`il/status.ts`); then idle roots by last activity, newest first, paged
+     * from the last session listed through the store's keyset. One request checks at most `LIST_CANDIDATES` idle rows
+     * for visibility, fetching at most one more, plus the running roots it skips among them.
+     * `nextAfter` names only a listed session; a cursor naming no session this service may contact continues nothing.
+     * When the read ends before the page fills with idle rows left unread, the answer says `partial` (N 16.2: no
+     * silent truncation), continuing from the last idle root listed, if any: a run of hidden rows that fills a whole
+     * read ends the walk there, and older sessions are reached by ID. Pages are a recency view without a snapshot: a
+     * session whose activity or running state changes between pages, and others with it, may be repeated or missed; a
+     * fresh first page restarts in the current order.
+     */
     const list = Effect.fnUntraced(function* (after: string | null, limit: number, at: string) {
       const cap = Math.min(Math.max(limit, 1), LIST_LIMIT)
-      const candidates = yield* readPart.roots({ limit: LIST_CANDIDATES })
-      const from = after === null ? 0 : candidates.findIndex((session) => session.id === after) + 1
       const sessions: Extract<QueryAnswer, { kind: "list" }>["sessions"] = []
-      let next = after !== null && from === 0 ? candidates.length : from
-      for (; next < candidates.length && sessions.length < cap; next++) {
-        const session = candidates[next]
-        if (!(yield* visible(session))) continue
+      const page = (nextAfter: string | null, partial: boolean) =>
+        ({
+          kind: "list",
+          at,
+          sessions,
+          nextAfter: nextAfter as SessionID | null,
+          ...(partial ? { partial: true as const } : {}),
+        }) satisfies QueryAnswer as QueryAnswer
+      const listed = () => sessions.at(-1)?.descriptor.sessionID ?? null
+      const add = Effect.fnUntraced(function* (session: Session) {
+        if (!(yield* visible(session))) return false
         sessions.push({ descriptor: yield* facts.descriptor(session), activity: yield* facts.activity(session) })
+        return true
+      })
+      const running = (yield* readPart.runningSessions())
+        .filter((session) => session.parentID === undefined)
+        .toSorted((a, b) => recency(b) - recency(a) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+      const runningIDs = new Set(running.map((session) => session.id as string))
+      // Where this page starts: after a listed running root, or after a listed idle one by its place in the keyset.
+      const index = after === null ? -1 : running.findIndex((session) => session.id === after)
+      const cursor = after === null || index >= 0 ? undefined : yield* found(after)
+      if (after !== null && (index >= 0 ? !(yield* visible(running[index])) : cursor === undefined))
+        return page(null, true)
+      if (cursor === undefined) {
+        for (const session of running.slice(index + 1)) {
+          if (sessions.length === cap) return page(listed(), false)
+          yield* add(session)
+        }
       }
-      return {
-        kind: "list",
-        at,
-        sessions,
-        nextAfter: sessions.length === cap && next < candidates.length ? sessions[cap - 1].descriptor.sessionID : null,
-      } satisfies QueryAnswer as QueryAnswer
+      // Idle rows only; enough read to know whether one is left past this request's budget, whatever the running
+      // roots among them.
+      const idleRows = (yield* base.store.list({
+        parentID: null,
+        order: "desc",
+        limit: LIST_CANDIDATES + running.length + 1,
+        ...(cursor === undefined
+          ? {}
+          : { anchor: { id: cursor.id, time: recency(cursor), direction: "next" as const } }),
+      })).filter((session) => !runningIDs.has(session.id))
+      const unread = idleRows.length > LIST_CANDIDATES
+      // The last idle root listed here: where the next page continues. A running root is no place in the keyset.
+      let idle: string | null = null
+      for (const session of idleRows.slice(0, LIST_CANDIDATES)) {
+        if (sessions.length === cap) return page(listed(), false)
+        if (yield* add(session)) idle = session.id
+      }
+      // The page is full, with an idle row maybe left; or the source is exhausted; or the read ended first.
+      if (sessions.length === cap) return page(unread ? listed() : null, false)
+      return unread ? page(idle, true) : page(null, false)
     })
 
     /**
@@ -188,8 +252,13 @@ export const make = (
      */
     const returnText = Effect.fnUntraced(function* (out: typeof Out.$inferSelect | undefined) {
       if (out === undefined) return { type: "unavailable", code: "record-missing" } satisfies ReturnText as ReturnText
+      // Text N's codec cannot carry (a lone surrogate) is typed `malformed`, the rest of the answer kept.
       const bounded = (text: string, source: "outbox" | "holder-transcript"): ReturnText =>
-        text.length > TEXT_LIMIT ? { type: "unavailable", code: "oversize" } : { type: "available", text, source }
+        !text.isWellFormed()
+          ? { type: "unavailable", code: "malformed" }
+          : utf8(text) > InterlinkNetworkCodec.MAX_ITEM_BYTES
+            ? { type: "unavailable", code: "oversize" }
+            : { type: "available", text, source }
       // The outbox keeps the frozen Item itself (`records.ts` `outValues`), its digest in its own column.
       const item = out.payload as unknown as Item | null
       if (item !== null && item.kind === "return") return bounded(item.payload.text, "outbox")
@@ -278,13 +347,21 @@ export const make = (
         receipt.kind === "cancel" || receipt.row_id === null
           ? undefined
           : yield* db.select().from(Rows).where(eq(Rows.id, receipt.row_id)).get().pipe(Effect.orDie)
-      return {
+      const task = row === undefined || row.kind !== "task" ? null : yield* taskOf(row, wantReturn)
+      const decided: Extract<PerTaskAnswer, { type: "decided" }> = {
         type: "decided",
         id: id as ItemID,
         receipt: evidence,
-        task: row === undefined || row.kind !== "task" ? null : yield* taskOf(row, wantReturn),
+        task,
         observedAt,
-      } satisfies PerTaskAnswer as PerTaskAnswer
+      }
+      // Only an available return text can carry the answer past N's per-ID bound; it is then answered unavailable.
+      return (task === null || task.returnText.type !== "available" || fits(decided)
+        ? decided
+        : {
+            ...decided,
+            task: { ...task, returnText: { type: "unavailable", code: "oversize" } },
+          }) satisfies PerTaskAnswer as PerTaskAnswer
     })
 
     /** K 3.2 step 1's local-host predicate, for a query: this host, the member's host, N's same-host provider. */
@@ -320,12 +397,8 @@ export const make = (
           return answer({ kind: "task", at, task: yield* perTask(member, request.id, request.return) })
         case "reconcile": {
           const page = request.ids.slice(0, base.settings.peer.reconcilePage)
-          return answer({
-            kind: "reconcile",
-            at,
-            tasks: yield* Effect.forEach(page, (id) => perTask(member, id, request.return)),
-            remaining: request.ids.slice(page.length),
-          })
+          const tasks = yield* Effect.forEach(page, (id) => perTask(member, id, request.return))
+          return answer({ kind: "reconcile", at, tasks, remaining: remainingOf(request.ids, tasks) })
         }
       }
     })

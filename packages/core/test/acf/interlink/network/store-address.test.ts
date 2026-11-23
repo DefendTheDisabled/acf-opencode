@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { X509Certificate } from "node:crypto"
-import { readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, writeFileSync } from "node:fs"
 import { mkdir, rename } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "../../../fixture/tmpdir.js"
@@ -170,6 +170,27 @@ describe("running-home address publication", () => {
       expect(await direct("a", f.leaseA)).toMatchObject({ addressVersion: "1" })
       expect(await direct("b", b)).toMatchObject({ addressVersion: "1" })
     }))
+
+  test.skipIf(process.platform === "win32")(
+    "Linux: publication's vault locator is checked by object: a new folder at the vault's exact name is refused before any write",
+    () =>
+      fixture(async (f) => {
+        const provider = running(f)
+        const path = f.vault.path
+        // The opened root moves away and an empty folder takes its exact name: the same spelling, another object.
+        renameSync(path, `${path}-moved`)
+        mkdirSync(path, { mode: 0o700 })
+        try {
+          await expect(provider.publishAddress(endpoint, boot)).rejects.toThrow("leased home and vault")
+          expect(readdirSync(path)).toEqual([]) // Nothing staged or written there.
+        } finally {
+          rmdirSync(path)
+          renameSync(`${path}-moved`, path)
+        }
+        // Opposite: the root back at its name is the opened object again, and publication proceeds.
+        expect(await provider.publishAddress(endpoint, boot)).toMatchObject({ type: "published", addressVersion: "1" })
+      }),
+  )
 
   test("an equivocation refuses publication at the highest contact version, not below a clean contact", () => {
     let replacements = 0

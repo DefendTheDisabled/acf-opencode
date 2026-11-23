@@ -14,7 +14,8 @@ import { InterlinkNetworkProtocol } from "../../../../src/acf/interlink/network/
 import { InterlinkNetworkCodec } from "../../../../src/acf/interlink/network/codec.js"
 import { InterlinkNetworkSetup } from "../../../../src/acf/interlink/network/setup.js"
 import type { WorkControls } from "../../../../src/acf/interlink/network/store-address-job.js"
-import type { Busy, QueryRequest } from "../../../../src/acf/interlink/network/contract.js"
+import type { Busy, PerTaskAnswer, QueryRequest } from "../../../../src/acf/interlink/network/contract.js"
+import { fixtures } from "./contract.fixtures.js"
 import { material } from "./identity.fixtures.js"
 import { holder } from "./store.fixtures.js"
 import {
@@ -132,6 +133,58 @@ describe("same-host peer transport", () => {
         })
       expect(await run(h.a.transport.query(h.f.context, h.b.material.serviceID, request))).toMatchObject({
         type: "unknown",
+      })
+    }))
+
+  test("a reconcile reply is paged to one frame: returns that each fit but together overflow continue in remaining", () =>
+    withHomes(async (h) => {
+      await open(h.a)
+      await open(h.b)
+      const ids = Array.from({ length: 5 }, (_, index) => `msg_000000000000FixtureTask00${index}`)
+      const request: QueryRequest = { kind: "reconcile", ids: [ids[0]!, ...ids.slice(1)], return: true }
+      const result = (id: string, text: string): PerTaskAnswer => ({
+        type: "decided",
+        id,
+        receipt: { ...fixtures.fOrigin, itemID: id },
+        observedAt: fixtures.fAt,
+        task: {
+          holderSessionID: fixtures.fSession,
+          state: { state: "returned", closedAt: fixtures.fAt },
+          inputState: "read",
+          activity: null,
+          outcomeDelivery: null,
+          returnText: { type: "available", text, source: "holder-transcript" },
+          measurement: null,
+        },
+      })
+      const reply = (tasks: PerTaskAnswer[]) => () =>
+        Effect.succeed({
+          type: "answer" as const,
+          answer: { kind: "reconcile" as const, at: fixtures.fAt, tasks, remaining: [] },
+        })
+      // Five returns, each well under the per-result bound, that together exceed one frame.
+      const large = ids.map((id) => result(id, "a".repeat(InterlinkNetworkCodec.MAX_ITEM_BYTES - 4096)))
+      h.b.behaviour.query = reply(large)
+      const paged = await run(h.a.transport.query(h.f.context, h.b.material.serviceID, request))
+      if (paged.type !== "answer" || paged.answer.kind !== "reconcile") throw new Error(`Not paged: ${paged.type}`)
+      expect(paged.answer.tasks.length).toBeGreaterThan(0)
+      expect(paged.answer.tasks.length).toBeLessThan(5)
+      expect(paged.answer.tasks).toEqual(large.slice(0, paged.answer.tasks.length))
+      expect(paged.answer.remaining).toEqual(ids.slice(paged.answer.tasks.length))
+      // Opposite: a set under the budget is one frame carrying every result, exactly as K answered it.
+      const small = ids.map((id) => result(id, "fixture return"))
+      h.b.behaviour.query = reply(small)
+      expect(await run(h.a.transport.query(h.f.context, h.b.material.serviceID, request))).toEqual({
+        type: "answer",
+        answer: { kind: "reconcile", at: fixtures.fAt, tasks: small, remaining: [] },
+      })
+      // An unavailable result stays due, as the asker's correlation requires, whatever continuation K computed.
+      const unread: PerTaskAnswer = { type: "unavailable", id: ids[1]!, code: "read-failed", observedAt: fixtures.fAt }
+      const mixed = [small[0]!, unread, ...small.slice(2)]
+      h.b.behaviour.query = reply(mixed)
+      expect(await run(h.a.transport.query(h.f.context, h.b.material.serviceID, request))).toEqual({
+        type: "answer",
+        answer: { kind: "reconcile", at: fixtures.fAt, tasks: mixed, remaining: [ids[1]] },
       })
     }))
 
