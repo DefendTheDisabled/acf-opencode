@@ -53,6 +53,7 @@ import {
   saveDraft,
   takeDraft,
 } from "./draft-stash"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Skill } from "@opencode/schema/skill"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
@@ -109,6 +110,13 @@ export type PromptProps = {
   }
 }
 
+/**
+ * ACF CP-ocp-104 2.1: the route of text the composer sends without anyone pressing Enter on it: OpenCode's command line
+ * for the `--prompt` start-up message and its resends, or an unidentified program's for any other resend. Only a composer
+ * submission names the terminal.
+ */
+export type PromptOrigin = typeof AcfOrigin.channels.command | typeof AcfOrigin.channels.api
+
 export type PromptRef = {
   focused: boolean
   current: PromptInfo
@@ -118,7 +126,11 @@ export type PromptRef = {
   reset(): void
   blur(): void
   focus(): void
-  submit(): void
+  /**
+   * Submit the composer's text. ACF CP-ocp-104 2.1: `origin` names the route of text sent without anyone pressing
+   * Enter on it (PromptOrigin); without one, the text keeps the terminal's route.
+   */
+  submit(origin?: PromptOrigin): void
 }
 
 const DRAFT_RETENTION_MIN_CHARS = 20
@@ -754,8 +766,8 @@ export function Prompt(props: PromptProps) {
     reset() {
       resetComposer()
     },
-    submit() {
-      void submit()
+    submit(origin) {
+      void submit("steer", origin)
     },
   }
 
@@ -1215,7 +1227,7 @@ export function Prompt(props: PromptProps) {
   })
 
   let submitting = false
-  async function submit(delivery: SessionInbox.Delivery = "steer") {
+  async function submit(delivery: SessionInbox.Delivery = "steer", origin?: PromptOrigin) {
     if (disabled()) return false
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
     // input's native onSubmit racing another dispatch). Without this guard,
@@ -1226,13 +1238,15 @@ export function Prompt(props: PromptProps) {
     if (submitting) return false
     submitting = true
     try {
-      return await submitInner(delivery)
+      return await submitInner(delivery, origin)
     } finally {
       submitting = false
     }
   }
 
-  async function submitInner(delivery: SessionInbox.Delivery) {
+  async function submitInner(delivery: SessionInbox.Delivery, origin?: PromptOrigin) {
+    // ACF CP-ocp-104 2.1: a start-up message's request names its route instead of the client's terminal route.
+    const headers = origin === undefined ? undefined : { [AcfOrigin.headers.client]: origin }
     // IME: double-defer may fire before onContentChange flushes the last
     // composed character (e.g. Korean hangul) to the store, so read
     // plainText directly and sync before any downstream reads.
@@ -1451,15 +1465,18 @@ export function Prompt(props: PromptProps) {
         // Commands inherit the composer selection; command-specific overrides
         // remain server-owned and run after this preparation.
         await commitSelection()
-        return client.api.session.command({
-          sessionID: target,
-          name: slashHead.name,
-          text: slashHead.arguments,
-          files: promptFilesForServer(entry.files, terminalEnvironment.localServer === true),
-          agents: entry.agents,
-          skills: entry.skills?.length ? entry.skills : undefined,
-          delivery,
-        })
+        return client.api.session.command(
+          {
+            sessionID: target,
+            name: slashHead.name,
+            text: slashHead.arguments,
+            files: promptFilesForServer(entry.files, terminalEnvironment.localServer === true),
+            agents: entry.agents,
+            skills: entry.skills?.length ? entry.skills : undefined,
+            delivery,
+          },
+          headers === undefined ? undefined : { headers },
+        )
       }
       void (newSession ? newSession.gate.then(send) : send()).catch((error) =>
         newSession ? newSession.recover(error) : fail("Failed to run command", error),
@@ -1512,6 +1529,7 @@ export function Prompt(props: PromptProps) {
           agents: entry.agents,
           skills: entry.skills?.length ? entry.skills : undefined,
           delivery,
+          headers,
           gate: newSession?.gate,
           // Commit the captured selection after earlier admissions, including
           // compaction setup. Cached state may still precede their SSE echoes;

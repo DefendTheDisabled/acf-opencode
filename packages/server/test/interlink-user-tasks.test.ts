@@ -166,15 +166,17 @@ it.live("follow over HTTP, then a terminal reply through the prompt handler clos
       )
       const elsewhere = await prompt(tui, sessions.q, "in another session")
       const unknownClient = await prompt({ "x-acf-client": "mini" }, sessions.s, "from another client")
+      // ACF: OpenCode's command line names its route, not the user: a script may run it too.
+      const commandLine = await prompt({ "x-acf-client": "command-line" }, sessions.s, "from the command line")
       // The real reply, under a client-supplied ID containing a colon.
       const reply = await prompt(tui, sessions.s, "my answer", undefined, "msg_colon:part" as SessionMessage.ID)
-      return { claimed, forged, elsewhere, unknownClient, reply }
+      return { claimed, forged, elsewhere, unknownClient, commandLine, reply }
     })
 
     yield* Effect.promise(() => until(() => task(root, seeded.b)?.state === "answered"))
     expect(task(root, seeded.b)).toMatchObject({ state: "answered", answered_by: ids.reply })
     expect(bindings(root, ids.reply)).toEqual([`user-task:${ids.reply}:${seeded.b}`])
-    for (const control of [ids.claimed, ids.forged, ids.elsewhere, ids.unknownClient])
+    for (const control of [ids.claimed, ids.forged, ids.elsewhere, ids.unknownClient, ids.commandLine])
       expect(bindings(root, control)).toEqual([])
     expect(task(root, seeded.a)?.state).toBe("open")
     expect(task(root, seeded.c)?.state).toBe("open")

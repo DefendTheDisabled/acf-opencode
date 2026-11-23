@@ -16,6 +16,7 @@ import { useUpdateNotification } from "../context/update-notification"
 import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
 import { UserTasksCount } from "../component/dialog-user-tasks"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 
 let once = false
 const placeholder = {
@@ -37,7 +38,9 @@ export function Home() {
   // Global MCP elicitations can arrive without a session route, so keep them reachable from Home.
   const currentLocation = () => route.location ?? data.location.default()
   const forms = createMemo(() => data.session.form.list("global", currentLocation()) ?? [])
-  let sent = false
+  // ACF CP-ocp-104 2.1: whether this composer was given the start-up message. Set after the text is in, so a check
+  // never sees the draft empty and takes that for a change.
+  const [given, setGiven] = createSignal(false)
 
   // Track only the route location and (when absent) the default location; location.set
   // reads other signals internally and tracking them would re-assert the route location
@@ -57,9 +60,10 @@ export function Home() {
   const bind = (r: PromptRef | undefined) => {
     setRef(r)
     promptRef.set(r)
-    if (once || !r || route.prompt || !args.prompt) return
+    if (once || !r || route.prompt || !args.prompt || !args.launchHome()) return
     r.set({ text: args.prompt, files: [], agents: [], pasted: [] })
     once = true
+    setGiven(true)
   }
 
   createEffect(() => {
@@ -69,17 +73,20 @@ export function Home() {
     untrack(() => composer.set(prompt))
   })
 
-  // Wait for everything submit needs before auto-submitting --prompt; it runs once.
+  // Wait for everything submit needs before auto-submitting --prompt. ACF CP-ocp-104 2.1: only from the draft it was
+  // put into, while that draft is unchanged, once per launch (Args); a Home opened later never sends it by itself.
   createEffect(() => {
     const r = ref()
-    if (sent) return
-    if (!r) return
+    if (!r || !given()) return
+    const text = r.current.text
+    const launch = args.launchPrompt()
+    if (!launch) return
+    if (text !== launch) return args.endLaunchPrompt()
     if (!local.model.ready || !local.model.catalogReady) return
     if (!local.agent.current() || !local.model.current()) return
-    if (!args.prompt) return
-    if (r.current.text !== args.prompt) return
-    sent = true
-    r.submit()
+    args.endLaunchPrompt()
+    // No one typed the start-up message, so it names OpenCode's command line, not the terminal.
+    r.submit(AcfOrigin.channels.command)
   })
 
   return (

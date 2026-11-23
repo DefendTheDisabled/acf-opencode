@@ -23,15 +23,10 @@ export function userTaskAge(created: number, now: number) {
   return `${Math.floor(hours / 24)}d`
 }
 
-/** The agent that sent it, by its native ID (a configured name can change and can contain `:` or `@`). */
-export function userTaskAgent(task: AcfUserTasks.Task) {
-  return task.sender?.agentID ?? "an agent"
-}
-
 /**
  * A strip row, for a task of another session (§14.4 F4): `project folder · "session title" · subject · age`, ending
  * `· tab here` when that session is already a tab in this window. The agent is left out: since one-agent roles, every
- * Principal reads `principal` (the list keeps it).
+ * Principal reads `principal`, here, in the bubble and in the list.
  */
 export function userTaskLine(
   task: AcfUserTasks.Task,
@@ -50,9 +45,12 @@ export function userTaskLine(
     .join(" · ")
 }
 
-/** A bubble row, for a task of the viewed session: `agent · subject · age`. */
+/**
+ * A bubble row, for a task of the viewed session: `subject · age`. The agent is left out: it is the viewed session's
+ * own agent, which the footer already shows.
+ */
 export function userTaskOwnLine(task: AcfUserTasks.Task, now: number) {
-  return [userTaskAgent(task), oneLine(task.subject), userTaskAge(task.created, now)].join(" · ")
+  return [oneLine(task.subject), userTaskAge(task.created, now)].join(" · ")
 }
 
 /** The one-line form of the strip (other sessions) or the bubble (this session), below the compact height. */

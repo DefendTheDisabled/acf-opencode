@@ -2,29 +2,55 @@
  * A plain click on an absolute path in transcript text shows it in the system file manager. Nothing runs until a
  * click: there is no scanning while rendering, no state and no call to the server.
  */
-import { TextBufferRenderable, type CliRenderer, type MouseEvent } from "@opentui/core"
+import { measureEditText, TextBufferRenderable, type CliRenderer, type MouseEvent, type WidthMethod } from "@opentui/core"
 import { useRenderer } from "@opentui/solid"
-import { stringWidth } from "../util/string-width"
 import { plainClick } from "./link"
 import { pathAt, type PathFlavor, type PathHit } from "./path-at"
 import { linkPaths, platform, reveal, type Outcome, type Platform, type RevealOptions } from "./reveal"
+import { tableCellAt, type CellText } from "./table-cell"
 import { useToast, type ToastContext } from "./toast"
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 
 /**
- * The clicked text block's drawn text and the offset of the character under the pointer. OpenTUI reports where each
- * visual row starts as a display column into the drawn text, a line break counting one, so wrapped rows and concealed
- * Markdown resolve to the text the reader sees.
+ * The clicked text's drawn text and the offset of the character under the pointer: a text block's, or a Markdown table
+ * cell's (ui/table-cell.ts). OpenTUI reports where each visual row starts as a display column into the drawn text, a
+ * line break counting one, so wrapped rows and concealed Markdown resolve to the text the reader sees. `width` is the
+ * renderer's width method, which decides how many cells a character is painted in.
  */
-export function clickedText(target: unknown, x: number, y: number) {
-  if (!(target instanceof TextBufferRenderable)) return
-  const info = target.lineInfo
-  const row = y - target.y + target.scrollY
-  const col = x - target.x + target.scrollX
+export function clickedText(target: unknown, x: number, y: number, width: WidthMethod = "unicode") {
+  if (target instanceof TextBufferRenderable)
+    return offsetAt(
+      {
+        info: target.lineInfo,
+        text: () => target.plainText,
+        // OpenTUI draws a tab as a fixed number of cells; the text buffer that knows it is not public.
+        tab: () => (target as unknown as { textBuffer?: { getTabWidth?: () => number } }).textBuffer?.getTabWidth?.() ?? 2,
+        row: y - target.y + target.scrollY,
+        col: x - target.x + target.scrollX,
+      },
+      width,
+    )
+  const cell = tableCellAt(target, x, y)
+  if (!cell) return
+  // The cell comes from members private in OpenTUI 0.8.0; whatever their contents, a click must not throw.
+  try {
+    return offsetAt(cell, width)
+  } catch {
+    return
+  }
+}
+
+function offsetAt(input: CellText, method: WidthMethod) {
+  const info = input.info
+  const row = input.row
+  const col = input.col
+  // Outside the drawn text nothing is read.
   if (row < 0 || row >= info.lineStartCols.length || col < 0 || col >= (info.lineWidthCols[row] ?? 0)) return
   const goal = info.lineStartCols[row]! + col
-  const text = target.plainText
+  const text = input.text()
+  const tab = input.tab()
+  if (typeof text !== "string" || !Number.isInteger(tab)) return
   // Find the clicked row's line in the drawn text from the rows that start one (wrap index 0). lineSources is not
   // used: Code maps it to source lines, which differ from the drawn text where concealment hides code fences.
   let first = row
@@ -34,17 +60,22 @@ export function clickedText(target: unknown, x: number, y: number) {
   let start = 0
   for (let index = 0; index < line; index++) start = text.indexOf("\n", start) + 1
   const end = text.indexOf("\n", start)
-  // OpenTUI draws a tab as a fixed number of cells; the text buffer that knows it is not public.
-  const tab = (target as unknown as { textBuffer?: { getTabWidth?: () => number } }).textBuffer?.getTabWidth?.() ?? 2
   let at = info.lineStartCols[first]!
-  // Walk graphemes from the start of that line, not the whole block. Zero-width characters take no cell.
+  // Walk graphemes from the start of that line, not the whole block, counting the cells each is painted in.
   for (const { segment, index } of segmenter.segment(text.slice(start, end < 0 ? undefined : end))) {
-    const width = segment === "\t" ? tab : stringWidth(segment)
+    const width = cells(segment, tab, method)
     if (at + width > goal) return { text, offset: start + index }
     at += width
   }
 }
 
+// Printable ASCII is one cell and a tab is the buffer's tab width; anything else is measured by OpenTUI with the
+// renderer's width method, as it was painted (a soft hyphen is a cell; a zero-width space is none).
+function cells(segment: string, tab: number, method: WidthMethod) {
+  if (segment === "\t") return tab
+  if (/^[\x20-\x7e]$/.test(segment)) return 1
+  return measureEditText(segment, { widthMethod: method })
+}
 function flavors(where: Platform): PathFlavor[] {
   if (where === "win32") return ["win32"]
   // WSL transcripts hold both Windows and Linux paths.
@@ -72,7 +103,7 @@ export function clickedPath(
   where: Platform | (() => Platform),
 ): PathHit | undefined {
   if (!singleClick(renderer, event) || renderer.getLinkAt(event.x, event.y)) return
-  const clicked = clickedText(event.target, event.x, event.y)
+  const clicked = clickedText(event.target, event.x, event.y, renderer.widthMethod)
   if (!clicked) return
   return flavors(typeof where === "function" ? where() : where)
     .map((flavor) => pathAt(clicked.text, clicked.offset, flavor))

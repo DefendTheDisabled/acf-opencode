@@ -8,6 +8,7 @@
 // and tracks per-turn wall-clock duration for the footer status line.
 //
 // Resolves when the footer closes and all in-flight work finishes.
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { Locale } from "../util/locale"
 import { isCompactCommand, isExitCommand, isNewCommand } from "./prompt.shared"
@@ -314,6 +315,8 @@ export async function runPromptQueue(input: QueueInput): Promise<void> {
     submit({
       text: input.initialInput ?? "",
       parts: [],
+      // ACF CP-ocp-104 2.1: the start-up message came from the command line, not the composer.
+      origin: AcfOrigin.channels.command,
     })
     finish()
     await done.promise

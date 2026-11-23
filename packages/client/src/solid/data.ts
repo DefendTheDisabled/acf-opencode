@@ -2012,8 +2012,15 @@ export function createData(config: CreateDataInput) {
       // upsert that same ID with the server's payload. Server admission is
       // idempotent per ID, so retrying with the identical payload cannot
       // double-admit.
-      prompt(input: SessionPromptInput & { gate?: Promise<unknown>; prepare?: () => Promise<unknown> }) {
-        const { gate, prepare, ...request } = input
+      // ACF CP-ocp-104 2.1: `headers` applies to this request only, so a start-up message can name another route.
+      prompt(
+        input: SessionPromptInput & {
+          gate?: Promise<unknown>
+          prepare?: () => Promise<unknown>
+          headers?: RequestInit["headers"]
+        },
+      ) {
+        const { gate, prepare, headers, ...request } = input
         const id = request.id ?? SessionMessage.ID.create()
         // A retry may reuse an ID that is already rendered — and possibly
         // already durable. Admit optimistically only for new IDs so a failed
@@ -2047,7 +2054,7 @@ export function createData(config: CreateDataInput) {
           request.sessionID,
           async () => {
             await prepare?.()
-            return api().session.prompt({ ...request, id })
+            return api().session.prompt({ ...request, id }, headers === undefined ? undefined : { headers })
           },
           gate,
         ).catch((error) => {

@@ -3430,6 +3430,50 @@ describe("V2 mini transport", () => {
     await transport.close()
   })
 
+  // ACF CP-ocp-104 2.1: only the start-up message's request names OpenCode's command line; typed input sends nothing of
+  // its own, so the client's terminal route applies.
+  test("a start-up message's prompt or command names the command line; typed input keeps the client's route", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events] })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: ui.api,
+    })
+    const prompt = spyOn(client.session, "prompt").mockImplementation(
+      (request) => ok(promptAdmission(request)) as never,
+    )
+    const command = spyOn(client.session, "command").mockImplementation(() => ok(undefined))
+    const admit = (
+      messageID: string,
+      extra: { origin?: "command-line"; command?: { name: string; arguments: string } },
+    ) =>
+      transport.admitPromptTurn(
+        {
+          agent: undefined,
+          model: undefined,
+          variant: undefined,
+          prompt: { messageID, text: extra.command ? "/deploy prod" : "hello", parts: [], ...extra },
+          files: [],
+          includeFiles: false,
+        },
+        "queue",
+      )
+    const deploy = { name: "deploy", arguments: "prod" }
+    await admit("msg_start", { origin: "command-line" })
+    await admit("msg_typed", {})
+    await admit("msg_start_command", { origin: "command-line", command: deploy })
+    await admit("msg_typed_command", { command: deploy })
+    const route = (call: readonly unknown[]) =>
+      new Headers((call[1] as { headers?: HeadersInit } | undefined)?.headers).get("x-acf-client")
+    expect(prompt.mock.calls.map(route)).toEqual(["command-line", null])
+    expect(command.mock.calls.map(route)).toEqual(["command-line", null])
+    await transport.close()
+  })
+
   test("does not resolve an owned shell output wait from an unrelated shell", async () => {
     const events = feed()
     events.push(connected())
