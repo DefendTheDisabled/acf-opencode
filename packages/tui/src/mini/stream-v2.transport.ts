@@ -11,6 +11,7 @@ import type {
   SessionInboxInfo,
 } from "@opencode/client/promise"
 import { ClientError } from "@opencode/client/promise"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Event } from "@opencode/schema/event"
 import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -1831,6 +1832,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     const attachments = await prepareAttachments(next, command ? "command" : "prompt", input.readTextFile)
     const agents = promptAgents(next)
     const skills = promptSkills(next)
+    // ACF CP-ocp-104 2.1: the start-up message names OpenCode's command line instead of the client's terminal route.
+    const options = {
+      signal: next.signal,
+      ...(next.prompt.origin === undefined ? {} : { headers: { [AcfOrigin.headers.client]: next.prompt.origin } }),
+    }
     if (!command) {
       input.trace?.write("send.prompt", { sessionID: input.sessionID, messageID, delivery })
       return client.session.prompt(
@@ -1843,7 +1849,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
           skills: skills.length ? skills : undefined,
           delivery,
         },
-        { signal: next.signal },
+        options,
       )
     }
 
@@ -1858,7 +1864,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         skills: skills.length ? skills : undefined,
         delivery,
       },
-      { signal: next.signal },
+      options,
     )
   }
 

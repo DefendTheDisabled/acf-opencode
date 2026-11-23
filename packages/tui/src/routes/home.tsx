@@ -16,6 +16,7 @@ import { useUpdateNotification } from "../context/update-notification"
 import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
 import { UserTasksCount } from "../component/dialog-user-tasks"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 
 let once = false
 const placeholder = {
@@ -79,7 +80,8 @@ export function Home() {
     if (!args.prompt) return
     if (r.current.text !== args.prompt) return
     sent = true
-    r.submit()
+    // ACF CP-ocp-104 2.1: no one typed the start-up message, so it names OpenCode's command line, not the terminal.
+    r.submit(AcfOrigin.channels.command)
   })
 
   return (

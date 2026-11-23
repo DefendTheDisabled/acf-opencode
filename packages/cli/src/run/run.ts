@@ -1,5 +1,6 @@
 import { Service, type Endpoint } from "@opencode/client/effect/service"
 import { OpenCode, type SessionMessageAssistantTool } from "@opencode/client/promise"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { FSUtil } from "@opencode/util/fs-util"
 import { noTimeoutFetch } from "@opencode/util/no-timeout-fetch"
 import { open } from "node:fs/promises"
@@ -84,7 +85,8 @@ async function run(input: RunCommandInput, options: ExecutionOptions) {
 async function execute(input: RunCommandInput, prepared: Prepared, endpoint: Endpoint, options: ExecutionOptions) {
   const client = OpenCode.make({
     baseUrl: endpoint.url,
-    headers: Service.headers(endpoint),
+    // ACF CP-ocp-104 2.1: `run` names its route, not a person: a script may run it as well as the user.
+    headers: { ...Service.headers(endpoint), [AcfOrigin.headers.client]: AcfOrigin.channels.command },
     // Bun's default five-minute deadline terminates the event stream used by long-running sessions.
     fetch: noTimeoutFetch,
   })

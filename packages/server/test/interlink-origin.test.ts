@@ -118,6 +118,9 @@ it.live("managed, Interlink on in the session's own Location: the server records
       await prompt({ "x-acf-client": "tui" }, "typed in the terminal")
       await prompt({}, "from a program")
       await prompt({ "x-acf-client": "something-else" }, "from an unknown client")
+      // ACF: OpenCode's command line (`opencode run`, a start-up message) and an older Mini's unknown name.
+      await prompt({ "x-acf-client": "command-line" }, "from the command line")
+      await prompt({ "x-acf-client": "mini-old" }, "from an older mini")
       await prompt(
         { "x-acf-client": "interlink-cli", "x-acf-from": encodeURIComponent("partner-opus@opencode-pr:ses_é") },
         "script with a claim",
@@ -151,8 +154,14 @@ it.live("managed, Interlink on in the session's own Location: the server records
     expect(at(tui)).toEqual({ kind: "user", channel: "tui" })
     expect(tui.metadata?.model).toEqual(kept.model)
     expect((tui.metadata?.acf as Record<string, unknown>).other).toBe("kept")
+    // The terminal's own route, which Mini's typed input also sends, is exactly these keys: the maintainers' desk
+    // accepts a user row's go only from this shape.
+    expect(Object.keys(originOf(tui)!).sort()).toEqual(["at", "channel", "kind"])
     expect(at(find(root, "from a program"))).toEqual({ kind: "unknown", channel: "api" })
     expect(at(find(root, "from an unknown client"))).toEqual({ kind: "unknown", channel: "api" })
+    // The client's own `user` origin is replaced on these too.
+    expect(at(find(root, "from the command line"))).toEqual({ kind: "unknown", channel: "command-line" })
+    expect(at(find(root, "from an older mini"))).toEqual({ kind: "unknown", channel: "api" })
     expect(at(find(root, "script with a claim"))).toEqual({
       kind: "agent",
       channel: "interlink-cli",

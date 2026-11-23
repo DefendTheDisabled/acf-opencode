@@ -274,6 +274,31 @@ describe("run runtime queue", () => {
     expect(ui.commits).toEqual([])
   })
 
+  // ACF CP-ocp-104 2.1: the start-up message came from the command line; what is typed after it came from the composer.
+  test("the start-up message names the command line, and text typed after it does not", async () => {
+    const ui = createFooterApiFixture()
+    const seen: Array<[string, RunPrompt["origin"]]> = []
+    const second = Promise.withResolvers<void>()
+    const task = runPromptQueue({
+      footer: ui.api,
+      initialInput: "from the command line",
+      run: async (input) => {
+        seen.push([input.text, input.origin])
+        if (seen.length === 2) second.resolve()
+      },
+    })
+    while (seen.length < 1) await Bun.sleep(0)
+    ui.submit("typed")
+    await second.promise
+    ui.api.close()
+    await task
+
+    expect(seen).toEqual([
+      ["from the command line", "command-line"],
+      ["typed", undefined],
+    ])
+  })
+
   test("demo commands own their local input echo", async () => {
     const { createRunDemo } = await import("../../src/mini/demo")
     const ui = createFooterApiFixture()

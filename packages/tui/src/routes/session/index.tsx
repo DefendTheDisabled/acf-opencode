@@ -171,6 +171,7 @@ import { interlinkInput, interlinkOn } from "../../util/interlink"
 import { openTaskLine } from "../../util/interlink-view"
 import { useInterlinkAsks } from "../../context/interlink"
 import { INTERLINK_ICON, InterlinkRow, InterlinkSessionLink } from "./interlink-row"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { interlinkPeerLabel, interlinkSent, userTaskCall } from "../../util/interlink-sent"
 export { InlineToolRow } from "./message-parts"
@@ -776,7 +777,8 @@ export function Session(props: {
     if (!local.agent.current() || !local.model.current()) return
     if (!args.prompt || route.prompt?.text !== args.prompt || current.current.text !== args.prompt) return
     sent = true
-    current.submit()
+    // ACF CP-ocp-104 2.1: no one typed the start-up message, so it names OpenCode's command line, not the terminal.
+    current.submit(AcfOrigin.channels.command)
   })
   const dialog = useDialog()
   const storage = useStorage()
