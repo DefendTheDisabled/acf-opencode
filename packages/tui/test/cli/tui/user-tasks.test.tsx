@@ -193,19 +193,28 @@ describe("User Task helpers", () => {
     expect(groups.get("ses_four_dddddd")).toBe("Untitled session · dddddd")
   })
 
-  test("rows, counts and follow outcomes", () => {
+  test("the bubble row carries no agent: subject and age only", () => {
+    // §14.13: the bubble is the viewed session's own task, whose agent the footer already shows.
+    const row = task("msg_b1", "ses_b", "msg_m", "Pick  a\ndeadline", { title: "Home work", minutes: 5 })
+    const line = userTaskOwnLine({ ...row, sender: { agentID: "principal" } } as AcfUserTasks.Task, Date.now())
+    expect(line).toBe("Pick a deadline · 5m")
+    expect(line).not.toContain("principal")
+  })
+
+  test("a strip row from another session still shows its folder and title", () => {
     const row = task("msg_r1", "ses_r", "msg_m", "Pick  a\ndeadline", { title: "Far work", minutes: 5 })
     // §14.4 F4: the strip names the project's folder, not the agent, and says when the session is a tab here.
-    expect(userTaskLine(row, Date.now(), { project: "far-project" })).toBe(
-      'far-project · "Far work" · Pick a deadline · 5m',
-    )
+    expect(
+      userTaskLine({ ...row, sender: { agentID: "principal" } } as AcfUserTasks.Task, Date.now(), {
+        project: "far-project",
+      }),
+    ).toBe('far-project · "Far work" · Pick a deadline · 5m')
     expect(userTaskLine(row, Date.now(), { project: "far-project", tab: true })).toBe(
       'far-project · "Far work" · Pick a deadline · 5m · tab here',
     )
-    // The bubble is unchanged: the agent, the subject and the age.
-    expect(userTaskOwnLine({ ...row, sender: { agentID: "principal" } } as AcfUserTasks.Task, Date.now())).toBe(
-      "principal · Pick a deadline · 5m",
-    )
+  })
+
+  test("counts and follow outcomes", () => {
     expect(userTaskCountLine(1, "other")).toBe("1 User Task in another session")
     expect(userTaskCountLine(4, "here")).toBe("4 User Tasks here")
     expect(userTaskFollowNotice({ followed: true })).toBeUndefined()
@@ -1030,6 +1039,45 @@ test("25: the list groups by session with distinct labels; the home count reads 
   })
   expect(frame).toContain("aaaaaa")
   expect(frame).toContain("bbbbbb")
+})
+
+// §14.13: an entry is its subject alone; its group names the session and its footer the age, which tells apart two of
+// one session's tasks that share a subject.
+test("14.13: list entries carry no agent; two of one session's tasks with one subject differ by age", async () => {
+  const sent = (taskID: string, messageID: string, minutes: number) =>
+    ({
+      ...task(taskID, "ses_alpha_aaaaaa", messageID, "Same subject", {
+        title: "Review",
+        projectID: "proj_test",
+        minutes,
+      }),
+      sender: {
+        sessionID: "ses_alpha_aaaaaa",
+        projectID: "proj_test",
+        agentID: "principal",
+        profile: { state: "none" },
+        served: { state: "unknown" },
+        scope: "attempt",
+      },
+    }) as AcfUserTasks.Task
+  const fake = server({ tasks: [sent("msg_lst0003", "msg_c", 5), sent("msg_lst0004", "msg_d", 120)] })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes("2 User Tasks"), { maxPasses: 200 })
+  await openList(app)
+  const frame = await app.waitForFrame((value) => value.includes("Same subject") && value.includes("2h"), {
+    maxPasses: 200,
+  })
+  const entries = frame.split("\n").filter((line) => line.includes("Same subject"))
+  expect(entries).toHaveLength(2)
+  expect(entries.some((line) => line.includes("principal"))).toBe(false)
+  expect(entries.filter((line) => line.includes("5m"))).toHaveLength(1)
+  expect(entries.filter((line) => line.includes("2h"))).toHaveLength(1)
 })
 
 // §14.4 F4: a strip row names its project's folder rather than the agent, and says "tab here" when its session is

@@ -14,7 +14,6 @@ import {
   oneLine,
   USER_TASK_FOLLOW_UNKNOWN,
   userTaskAge,
-  userTaskAgent,
   userTaskFollowNotice,
   userTaskGroups,
   userTaskHomeLine,
@@ -78,7 +77,7 @@ export function DialogUserTasks() {
     const now = Date.now()
     return tasks().map((task) => ({
       value: task.id,
-      title: `${userTaskAgent(task)} · ${oneLine(task.subject)}`,
+      title: oneLine(task.subject),
       footer: userTaskAge(task.created, now),
       category: groups.get(task.sessionID),
       onSelect: () => {
