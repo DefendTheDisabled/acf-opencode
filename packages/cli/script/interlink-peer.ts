@@ -24,10 +24,14 @@ const flags = [
   "--vault",
   "--channel",
 ] as const
+// The startup escape names only what it touches: the home, its state folder, the vault and the channel.
+const escapeFlags = ["--home-root", "--state-root", "--vault", "--channel"] as const
+const operands = (list: readonly string[]) =>
+  list.map((flag) => `${flag} <${flag === "--channel" ? "channel" : "absolute path"}>`).join(" ")
 const help = `interlink-peer <${actions.join(" | ")}>
-  ${flags.map((flag) => `${flag} <${flag === "--channel" ? "channel" : "absolute path"}>`).join(" ")}
-  retire: --grant <original home-grant ID>
-  disable-startup / enable-startup: --confirm-stopped
+  ${operands(flags)}
+  retire: --grant <original home-grant ID>; the config folder and database need not exist
+  disable-startup / enable-startup: ${operands(escapeFlags)} --confirm-stopped
     Confirms the exact home is stopped and no restart is in progress. The helper stops nobody.
 Use resolved OpenCode data/state/config folders, including opencode, and the actual database path.`
 
@@ -46,7 +50,8 @@ export async function run(argv: readonly string[]) {
       attested = true
       continue
     }
-    const allowed = flags.some((item) => item === flag) || (flag === "--grant" && command === "retire")
+    const allowed =
+      (escape ? escapeFlags : flags).some((item) => item === flag) || (flag === "--grant" && command === "retire")
     const value = argv[++index]
     if (!allowed || values.has(flag) || !value || value.startsWith("--")) throw new InputError(help)
     values.set(flag, value)
@@ -57,50 +62,69 @@ export async function run(argv: readonly string[]) {
   const grant = values.get("--grant")
   if (!startup.validChannel(channel) || (command === "retire" && !/^grt_[A-Za-z0-9_-]{22}$/.test(grant ?? "")))
     throw new InputError(help)
-  const target = await resolveTarget(values, channel)
-  if (escape) {
-    return startup.recover(command, target, attested)
-  }
+  // The escape resolves nothing it does not use, so a moved-aside data or config folder cannot block recovery.
+  if (escape) return startup.recover(command, await recoveryTarget(values, channel), attested)
+  const target = await resolveTarget(values, channel, command === "retire")
   const helper = await import("@opencode/server/interlink-peer-helper")
   return helper.run(command satisfies Action, target, grant)
 }
 
-async function resolveTarget(values: ReadonlyMap<string, string>, channel: string): Promise<Target> {
-  const absolute = (flag: string) => {
-    const value = values.get(flag)
-    if (!startup.localPath(value)) throw new InputError(`Supply an explicit absolute local path for ${flag}.`)
-    return path.normalize(value)
-  }
-  const directory = async (flag: string) => {
-    const value = await realpath(absolute(flag)).catch(() => {
-      throw new InputError(`Could not resolve ${flag}.`)
-    })
-    if (!(await stat(value).catch(() => undefined))?.isDirectory())
-      throw new InputError(`${flag} does not name an existing folder.`)
-    return value
-  }
-  const [home, data, state, config] = await Promise.all(
-    ["--home-root", "--data-root", "--state-root", "--config-root"].map(directory),
-  )
-  const rawDatabase = absolute("--database")
-  const database = path.join(
-    await realpath(path.dirname(rawDatabase)).catch(() => {
-      throw new InputError("Could not resolve the database folder.")
-    }),
-    path.basename(rawDatabase),
-  )
-  const vault = absolute("--vault")
-  if (![data, state, config, database].every((item) => startup.beneath(home, item)))
-    throw new InputError("The resolved data, state, config and database paths must belong to the exact home.")
+const absolute = (values: ReadonlyMap<string, string>, flag: string) => {
+  const value = values.get(flag)
+  if (!startup.localPath(value)) throw new InputError(`Supply an explicit absolute local path for ${flag}.`)
+  return path.normalize(value)
+}
+const directory = async (values: ReadonlyMap<string, string>, flag: string) => {
+  const value = await realpath(absolute(values, flag)).catch(() => {
+    throw new InputError(`Could not resolve ${flag}.`)
+  })
+  if (!(await stat(value).catch(() => undefined))?.isDirectory())
+    throw new InputError(`${flag} does not name an existing folder.`)
+  return value
+}
+const registrations = (channel: string): Target["registrations"] => {
   const name = ServiceConfig.filename(channel)
   const legacy = ServiceConfig.legacyFilename(channel)
-  const configFiles: Target["configFiles"] = legacy === undefined ? [name] : [name, legacy]
-  const registrations: Target["registrations"] = [
+  return [
     name,
     ...(legacy ? [legacy] : []),
     ...(name !== "service.json" && channel !== "local" ? ["service.json"] : []),
   ]
-  return { home, data, state, config, database, vault, channel, configFiles, registrations }
+}
+
+async function recoveryTarget(values: ReadonlyMap<string, string>, channel: string) {
+  const [home, state] = await Promise.all(["--home-root", "--state-root"].map((flag) => directory(values, flag)))
+  return { home, state, vault: absolute(values, "--vault"), channel, registrations: registrations(channel) }
+}
+
+/**
+ * Retirement opens no database and reads the saved setting only as an observation, so its config folder and the
+ * database's folder are taken as declared when they cannot be resolved; the home, data and state folders it binds
+ * must still resolve.
+ */
+async function resolveTarget(values: ReadonlyMap<string, string>, channel: string, retire: boolean): Promise<Target> {
+  const [home, data, state] = await Promise.all(
+    ["--home-root", "--data-root", "--state-root"].map((flag) => directory(values, flag)),
+  )
+  const declared = (flag: string) => (retire ? absolute(values, flag) : undefined)
+  const config = await directory(values, "--config-root").catch(
+    (error) => declared("--config-root") ?? Promise.reject(error),
+  )
+  const rawDatabase = absolute(values, "--database")
+  const database = await realpath(path.dirname(rawDatabase)).then(
+    (folder) => path.join(folder, path.basename(rawDatabase)),
+    () => {
+      if (retire) return rawDatabase
+      throw new InputError("Could not resolve the database folder.")
+    },
+  )
+  const vault = absolute(values, "--vault")
+  if (![data, state, ...(retire ? [] : [config, database])].every((item) => startup.beneath(home, item)))
+    throw new InputError("The resolved data, state, config and database paths must belong to the exact home.")
+  const name = ServiceConfig.filename(channel)
+  const legacy = ServiceConfig.legacyFilename(channel)
+  const configFiles: Target["configFiles"] = legacy === undefined ? [name] : [name, legacy]
+  return { home, data, state, config, database, vault, channel, configFiles, registrations: registrations(channel) }
 }
 
 if (import.meta.main) {

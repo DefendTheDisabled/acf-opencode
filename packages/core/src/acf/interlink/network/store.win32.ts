@@ -5,7 +5,7 @@ import { dlopen, toBuffer } from "bun:ffi"
 import { randomUUID } from "node:crypto"
 import { dirname, isAbsolute } from "node:path"
 import { BackendError, RepairRefused } from "./store.js"
-import type { Backend, BackendControls, BoundObject, Release } from "./store.js"
+import type { Backend, BackendControls, Release, Resolved } from "./store.js"
 
 const invalid = 0xffffffffffffffffn
 const readAccess = 0x80000000
@@ -47,6 +47,7 @@ export function make(controls: BackendControls = {}): Backend {
     DeleteFileW: { args: ["ptr"], returns: "i32" },
     LocalFree: { args: ["ptr"], returns: "ptr" },
     lstrlenW: { args: ["ptr"], returns: "i32" },
+    LCMapStringEx: { args: ["ptr", "u32", "ptr", "i32", "ptr", "i32", "ptr", "ptr", "u64"], returns: "i32" },
   })
   const security = dlopen("advapi32.dll", {
     OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
@@ -70,6 +71,16 @@ export function make(controls: BackendControls = {}): Backend {
   }
   const close = (handle: bigint) => {
     if (k.CloseHandle(handle) === 0) throw error("close")
+  }
+  // The system's file-system case rule (LCMAP_UPPERCASE without linguistic casing), the one ordinal case-insensitive
+  // comparison uses: one unit for one unit, so ß stays ß. A comparison key only; nothing is opened by it.
+  const invariantLocale = Buffer.from("\0", "utf16le")
+  const fold = (value: string) => {
+    const source = Buffer.from(value, "utf16le")
+    const folded = Buffer.alloc(source.byteLength)
+    const count = k.LCMapStringEx(invariantLocale, 0x200, source, value.length, folded, value.length, null, null, 0n)
+    if (count !== value.length) throw error("case-fold")
+    return folded.toString("utf16le")
   }
   const noninherited = (handle: bigint) => {
     const flags = new Uint32Array(1)
@@ -234,7 +245,7 @@ export function make(controls: BackendControls = {}): Backend {
     close() {
       // No directory or transient IO handles are retained. FFI libraries stay loaded for process lifetime.
     },
-    canonical(path): BoundObject {
+    canonical(path): Resolved {
       // Following aliases is deliberate for home folders; private opens below refuse reparse points.
       const handle = open(path, 0, 7, 3, backup)
       try {
@@ -244,12 +255,14 @@ export function make(controls: BackendControls = {}): Backend {
         const name = Buffer.alloc(65536)
         const length = k.GetFinalPathNameByHandleW(handle, name, 32768, 1)
         if (length === 0 || length >= 32768) throw error("canonical-path")
+        // The handle's own spelling of each name (as stored, whatever case was asked for) is the one opened again.
+        const finalPath = name
+          .subarray(0, length * 2)
+          .toString("utf16le")
+          .replace(/\\+$/, "")
         return {
-          canonicalPath: name
-            .subarray(0, length * 2)
-            .toString("utf16le")
-            .replace(/\\+$/, "")
-            .toUpperCase(),
+          finalPath,
+          canonicalPath: fold(finalPath),
           platformObjectIdentity: {
             platform: "win32",
             volume: file.readUInt32LE(28).toString(16).padStart(8, "0"),

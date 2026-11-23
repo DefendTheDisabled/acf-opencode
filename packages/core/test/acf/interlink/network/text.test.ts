@@ -56,11 +56,14 @@ describe("N's text", () => {
     const busy = text.busy("家".repeat(5_000), holder)
     expect(bytes(busy)).toBeLessThanOrEqual(4096)
     expect(busy.startsWith(`${text.leaseDeadline} Home "`)).toBe(true)
-    expect(busy).toContain(`…; its holder diagnostic: ${holder}.`)
+    // The holder is what the lease last recorded, never a live census.
+    const recorded =
+      "; its lease was last observed held, and the holder recorded when it was taken (not a live check) is: "
+    expect(busy).toContain(`…${recorded}${holder}.`)
     expect(busy.endsWith("Registration controls cannot reach an unregistered holder.")).toBe(true)
     const both = text.busy("家".repeat(5_000), "😀".repeat(5_000))
     expect(bytes(both)).toBeLessThanOrEqual(4096)
-    expect(both).toContain("…; its holder diagnostic: 😀")
+    expect(both).toContain(`…${recorded}😀`)
     expect(text.unverified("家".repeat(5_000), "fixture").startsWith(text.leaseUnverified)).toBe(true)
     expect(bytes(text.unverified("家".repeat(5_000), "fixture"))).toBeLessThanOrEqual(4096)
   })

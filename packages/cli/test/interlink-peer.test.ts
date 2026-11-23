@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 // The helper's own test wrapper of its store (the labelled Windows walk stub); the CLI imports no Core module itself.
@@ -33,7 +33,7 @@ async function fixture(root: string, label: string) {
     "--channel",
     "local",
   ]
-  return { state, data, config, vault, database, args, lookup: path.join(state, "interlink-peer.json") }
+  return { home, state, data, config, vault, database, args, lookup: path.join(state, "interlink-peer.json") }
 }
 
 function check(name: string, perform: (root: string) => Promise<void>) {
@@ -204,5 +204,67 @@ check(
     expect((await readdir(root)).sort()).toEqual(["Fixture"])
     expect(await readdir(f.state)).toEqual([])
     expect(await run(["enroll", ...f.args])).toMatchObject({ type: "enrolled", generation: "1" })
+  },
+)
+
+check(
+  "N-T-ESCAPE: disable/enable-startup name only the home, its state folder, the vault and the channel",
+  async (root) => {
+    const f = await fixture(root, "Fixture")
+    const other = await fixture(root, "Fixture-other")
+    await run(["enroll", ...f.args])
+    const original = await readFile(f.lookup)
+    const escape = (action: string, overrides: Record<string, string> = {}, extra: string[] = []) => {
+      const operands = { "--home-root": f.home, "--state-root": f.state, "--vault": f.vault, "--channel": "local" }
+      return [action, ...Object.entries({ ...operands, ...overrides }).flat(), ...extra, "--confirm-stopped"]
+    }
+    const unchanged = async (bytes: Buffer) => expect((await readFile(f.lookup)).equals(bytes)).toBe(true)
+    // The data and config folders moved aside, as during a repair: the escape does not need them.
+    await rename(path.join(f.home, "data"), path.join(f.home, "data-aside"))
+    await rename(path.join(f.home, "config"), path.join(f.home, "config-aside"))
+    // Refused: an operand the escape does not use, a state folder of another home, a present registration.
+    await expect(run(escape("disable-startup", {}, ["--data-root", f.data]))).rejects.toThrow("interlink-peer <")
+    await expect(run(escape("disable-startup", { "--state-root": other.state }))).rejects.toThrow(
+      "The state folder does not belong to the commissioned home",
+    )
+    const registration = path.join(f.state, "service-local.json")
+    await writeFile(registration, "{}")
+    await expect(run(escape("disable-startup"))).rejects.toThrow("is present or unreadable")
+    await rm(registration)
+    await unchanged(original)
+    // Valid: disable, then enable, with nothing else resolvable.
+    expect(await run(escape("disable-startup"))).toMatchObject({
+      format: 1,
+      kind: "disabled-startup",
+      channel: "local",
+    })
+    const marker = await readFile(f.lookup)
+    // Refused: enabling for another channel than the marker's leaves the marker in place.
+    await expect(run(escape("enable-startup", { "--channel": "other" }))).rejects.toThrow("Wrong disabled target")
+    await unchanged(marker)
+    expect(await run(escape("enable-startup"))).toMatchObject({ type: "enabled" })
+    await unchanged(original)
+  },
+)
+
+check(
+  "N-T-HELPER: retirement takes the config and database folders as declared; enroll and renew still resolve them",
+  async (root) => {
+    const f = await fixture(root, "Fixture")
+    const { reference } = (await run(["enroll", ...f.args])) as { reference: { homeGrantID: string } }
+    const gone = f.args.map((item, at) =>
+      f.args[at - 1] === "--database" ? path.join(f.data, "gone", "Fixture.db") : item,
+    )
+    await expect(run(["enroll", ...gone])).rejects.toThrow("Could not resolve the database folder.")
+    await rename(f.config, `${f.config}-aside`)
+    await expect(run(["renew", ...gone])).rejects.toThrow("Could not resolve --config-root.")
+    expect(await run(["retire", ...gone, "--grant", reference.homeGrantID])).toMatchObject({
+      type: "retired",
+      homeGrantID: reference.homeGrantID,
+      savedDatabase: {
+        type: "unavailable",
+        observation: "The target's config folder is not available, so its saved database setting was not read.",
+      },
+    })
   },
 )

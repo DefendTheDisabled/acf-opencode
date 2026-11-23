@@ -290,7 +290,7 @@ describe("ancestor custody (read-only walk)", () => {
           (error: unknown) => error,
         )
         if (!(refusal instanceof Store.RepairRefused)) throw new Error(`Expected refusal, got ${String(refusal)}`)
-        expect(refusal.path).toBe(io.canonical(root.path).canonicalPath)
+        expect(refusal.path).toBe(io.canonical(root.path).finalPath)
       } finally {
         Bun.spawnSync(["subst", `${letter}:`, "/d"])
         io.close()
@@ -324,7 +324,7 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
         await mkdir(outer)
         await chmod(outer, 0o757)
       }
-      const unsafeAt = io.canonical(windows ? root.path : outer).canonicalPath
+      const unsafeAt = io.canonical(windows ? root.path : outer).finalPath
       const vault = join(outer, "Fixture-vault")
       const refusal = custodyRefused(await attempt(vault, { create: true, ancestors: true }))
       expect([refusal.path, refusal.problem, refusal.cause]).toEqual([
@@ -355,7 +355,7 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
     const io = await backend()
     try {
       if (!windows) await chmod(root.path, 0o757)
-      const unsafeAt = io.canonical(root.path).canonicalPath
+      const unsafeAt = io.canonical(root.path).finalPath
       expect(custodyRefused(await attempt(f.vault.path, { ancestors: true })).path).toBe(unsafeAt)
       const unsafe = { type: "unsafe" as const, path: unsafeAt, problem: "other accounts can write to the ancestor" }
       expect(await Store.custody(f.vault.path)).toEqual(unsafe)
@@ -394,35 +394,110 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
   )
 
   test.skipIf(!windows)(
-    "Windows: a case-folded vault path that names another folder is refused, never used",
+    "Windows: a vault under Straße is opened by its own spelling and a case alias reaches it; STRASSE is another folder",
     async () => {
       await using root = await tmpdir("peer-custody-fold-")
       const io = await backend()
       try {
-        // NTFS's upper-case table does not expand ß, so these are two folders; JavaScript folds both to STRASSE.
+        // NTFS's case rule does not expand ß, so these are two folders; JavaScript's fold would name both STRASSE.
         const real = join(root.path, "Straße"),
+          alias = join(root.path, "STRAßE"),
           lookalike = join(root.path, "STRASSE")
         await mkdir(real)
         await mkdir(lookalike)
-        io.directory(join(real, "vault"), true)
-        ;(await Store.open(join(lookalike, "vault"), { create: true })).close() // Control: a stable spelling opens.
-        for (const [mode, options] of [
-          ["default", {}],
-          ["custody", { ancestors: true }],
-          ["repair", { repair: true }],
-        ] as const) {
-          const refusal = await attempt(join(real, "vault"), options)
-          const kind = mode === "repair" ? Store.RepairRefused : Store.CustodyRefused
-          expect([mode, refusal instanceof kind && refusal.problem]).toEqual([
-            mode,
-            "its case-folded path names another folder or none",
+        const store = await Store.open(join(real, "vault"), { create: true })
+        try {
+          expect(store.path).toBe(io.canonical(join(real, "vault")).finalPath)
+          expect(store.path.endsWith("\\Straße\\vault")).toBe(true)
+          expect([existsSync(join(real, "vault", "leases")), existsSync(join(lookalike, "vault"))]).toEqual([
+            true,
+            false,
           ])
+          // The same folder through a case alias, versus the distinct lookalike.
+          io.directory(join(lookalike, "vault"), true)
+          expect([store.locates(join(alias, "vault")), store.locates(join(lookalike, "vault"))]).toEqual([true, false])
+        } finally {
+          store.close()
         }
+        const again = await Store.open(join(alias, "vault"))
+        again.close()
+        expect(again.path).toBe(store.path)
+        // The parent-folder walk reads Straße itself, by its own spelling (it inherits the scratch chain's grant), as
+        // for any other name; repair's walk too. Neither stops at a folded spelling that names another folder.
+        const unsafe = { path: io.canonical(real).finalPath, problem: "other accounts can write to the ancestor" }
+        expect(await Store.custody(join(real, "vault"))).toEqual({ type: "unsafe", ...unsafe })
+        const repair = await attempt(join(real, "vault"), { repair: true })
+        expect(repair instanceof Store.RepairRefused && { path: repair.path, problem: repair.problem }).toEqual(unsafe)
       } finally {
         io.close()
       }
     },
   )
+
+  test.skipIf(!windows)(
+    "Windows: in a case-sensitive folder, Vault and vault are two vaults, each opened as spelled",
+    async () => {
+      await using root = await tmpdir("peer-custody-sensitive-")
+      const folder = join(root.path, "sensitive")
+      await mkdir(folder)
+      const enabled = Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", folder, "enable"])
+      if (enabled.exitCode !== 0) throw new Error(`This fixture needs per-folder case sensitivity: ${enabled.stdout}`)
+      const upper = await Store.open(join(folder, "Vault"), { create: true })
+      const lower = await Store.open(join(folder, "vault"), { create: true })
+      try {
+        expect([upper.path.endsWith("\\sensitive\\Vault"), lower.path.endsWith("\\sensitive\\vault")]).toEqual([
+          true,
+          true,
+        ])
+        expect([upper.locates(join(folder, "Vault")), upper.locates(join(folder, "vault"))]).toEqual([true, false])
+        expect((await readdir(folder)).sort()).toEqual(["Vault", "vault"])
+      } finally {
+        upper.close()
+        lower.close()
+      }
+    },
+  )
+
+  test("comparison keys: ASCII keys keep their earlier form; distinct homes JavaScript would merge never share a lease", async () => {
+    await using root = await tmpdir("peer-lease-fold-")
+    const io = await backend()
+    try {
+      const ascii = join(root.path, "Fixture-Home")
+      await mkdir(ascii)
+      const bound = io.canonical(ascii)
+      // The stored key of an ASCII path is unchanged (Windows: its upper case; Linux: the path), so existing
+      // bindings and lease names still match.
+      expect(bound.canonicalPath).toBe(windows ? bound.finalPath.toUpperCase() : bound.finalPath)
+      const homes = windows ? ["Straße", "STRASSE"] : ["home", "Home"]
+      for (const name of homes) await mkdir(join(root.path, name))
+      const vault = await Store.open(join(root.path, "Fixture-vault"), { create: true })
+      try {
+        const first = vault.lease(join(root.path, homes[0]!), holder("service"))
+        const second = vault.lease(join(root.path, homes[1]!), holder("service"))
+        expect(["type" in first, "type" in second]).toEqual([false, false])
+        // Opposite: the same home again, by a case alias on Windows, contends for the lease already held.
+        const alias = join(root.path, windows ? "STRAßE" : homes[0]!)
+        expect(vault.lease(alias, holder("service"))).toMatchObject({ type: "busy" })
+      } finally {
+        vault.close()
+      }
+    } finally {
+      io.close()
+    }
+  })
+
+  test("database containment compares exact final spellings: a lookalike sibling of the home is outside it", async () => {
+    await using root = await tmpdir("peer-db-lookalike-")
+    // The Kelvin sign and K differ on NTFS and on Linux; a lower-casing comparison would merge them.
+    const home = join(root.path, "Fixture-K"),
+      lookalike = join(root.path, "Fixture-\u212a")
+    await mkdir(home)
+    await mkdir(lookalike)
+    expect(await Store.checkDatabase(home, join(lookalike, "Fixture.db"))).toBe(
+      "The service database is not inside this home's folder",
+    )
+    expect(await Store.checkDatabase(home, join(home, "Fixture.db"))).toBeUndefined()
+  })
 
   test("the walked folder is the one used: a vault alias emptied after the walk is never recreated at its name", async () => {
     await using root = await tmpdir("peer-custody-name-")
@@ -436,7 +511,7 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
       if (!windows) await chmod(others, 0o777)
       const name = join(others, "Fixture-vault")
       await symlink(real, name, windows ? "junction" : "dir")
-      const expected = io.canonical(real).canonicalPath
+      const expected = io.canonical(real).finalPath
       // Such an account could remove the alias between the walk and the first write. Windows' walk refuses at the
       // scratch chain, so there the same binding is checked without it.
       const store = await Store.open(name, {
@@ -462,7 +537,7 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
       await mkdir(real)
       const store = await Store.open(join(real, "vault"), { create: true })
       try {
-        // Created after the open: JavaScript folds both names to STRASSE, NTFS keeps two folders.
+        // Created after the open: NTFS keeps two folders, though JavaScript's fold would merge their names.
         await mkdir(lookalike)
         io.directory(join(lookalike, "vault"), true)
         expect([
@@ -493,7 +568,7 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
           return io.canonical(path)
         },
       }
-      const store = new Store.Vault(bound.canonicalPath, faulty, {}, bound.platformObjectIdentity)
+      const store = new Store.Vault(bound.finalPath, faulty, {}, bound.platformObjectIdentity, bound.canonicalPath)
       expect(store.locates(vault)).toBe(true)
       fault = new Store.BackendError(windows ? "open" : "binding-open", 2)
       expect(store.locates(vault)).toBe(false)

@@ -85,12 +85,13 @@ export function disabled(disabledAt: number, home: string): string {
 }
 
 /**
- * The lease deadline's message: the stable tag first, then the home and its holder diagnostic, never authority. The
- * home and the diagnostic each keep their own share of the limit, so a long path cannot hide the holder.
+ * The lease deadline's message: the stable tag first, then the home and the holder its lease last recorded, never
+ * authority or a live census. The home and the record each keep their own share of the limit, so a long path cannot
+ * hide the holder.
  */
 export function busy(home: string, holder: string): string {
   const head = `${leaseDeadline} Home `
-  const middle = "; its holder diagnostic: "
+  const middle = "; its lease was last observed held, and the holder recorded when it was taken (not a live check) is: "
   const tail = ". Registration controls cannot reach an unregistered holder."
   const room = LIMIT - size(head) - size(middle) - size(tail)
   const place = fit(JSON.stringify(home), Math.floor(room / 2))

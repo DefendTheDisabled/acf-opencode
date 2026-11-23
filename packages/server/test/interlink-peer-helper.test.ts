@@ -4,10 +4,25 @@ import { expect, mock, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { chmodSync, existsSync, mkdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import * as fsPromises from "node:fs/promises"
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import {
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { peerStore, realOpen } from "./fixture/interlink-peer-store"
+import { InterlinkNetworkBootstrap as Bootstrap } from "@opencode/core/acf/interlink/network/bootstrap"
+import { InterlinkNetworkText as text } from "@opencode/core/acf/interlink/network/text"
 
 const windows = process.platform === "win32"
 
@@ -191,6 +206,7 @@ check("N-T-HELPER: exact results; receipts claim persistence only, never K compl
     revokedAt: expect.any(Number),
     generation: "3",
     observation: "Signed retirement in the local registry only; no K completion or process state is proved.",
+    savedDatabase: { type: "consistent" },
   })
   expect(JSON.parse(await readFile(a.lookup, "utf8"))).toEqual(reference) // K first sees the end at next boot.
   expect((await run("inspect", a)) as object).toMatchObject({
@@ -797,6 +813,110 @@ check(
     expect(await run("renew", a)).toMatchObject({ type: "renewed", generation: "2" })
     await exposed(true)
     expect(await run("retire", a, reference.homeGrantID)).toMatchObject({ type: "retired", generation: "3" })
+  },
+)
+
+check(
+  "N-T-HELPER retirement: a saved database setting that contradicts, or cannot be read, is reported, never required",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const b = await home(root, "Fixture-B") // Another home in the same vault: its grant is the lookalike.
+    const first = (await run("enroll", a)) as { reference: { homeGrantID: string } }
+    const other = (await run("enroll", b)) as { reference: { homeGrantID: string } }
+    const config = path.join(a.config, "service-local.json")
+    const contradict = () =>
+      writeFile(config, JSON.stringify({ env: { OPENCODE_DB: path.join(a.data, "Fixture-other.db") } }))
+    await contradict()
+    const mismatch = "The target's saved configuration does not establish the declared database path"
+    // Actions that establish or extend authority still refuse it.
+    for (const action of ["enroll", "renew"] as const) expect(await refusal(run(action, a))).toBe(mismatch)
+    // The same contradiction does not make another home's grant this home's to end.
+    expect(await refusal(run("retire", a, other.reference.homeGrantID))).toContain(
+      "The original grant does not bind these actual folders",
+    )
+    const ended = (await run("retire", a, first.reference.homeGrantID)) as Record<string, unknown>
+    expect(ended).toMatchObject({
+      type: "retired",
+      homeGrantID: first.reference.homeGrantID,
+      savedDatabase: { type: "unavailable", observation: mismatch },
+    })
+    // A successor grant: retiring the original again returns only its original end, and the successor stays current.
+    await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: a.database } }))
+    const fresh = (await run("enroll", a)) as { reference: { homeGrantID: string } }
+    await contradict()
+    expect(await run("retire", a, first.reference.homeGrantID)).toMatchObject({
+      homeGrantID: first.reference.homeGrantID,
+      endRecordID: ended.endRecordID,
+      revokedAt: ended.revokedAt,
+    })
+    expect(await run("inspect", a)).toMatchObject({
+      homeGrantID: fresh.reference.homeGrantID,
+      observation: "The reference matches its verified home grant.",
+    })
+    // The config folder moved aside entirely: its setting is unread, and retirement still ends the exact grant.
+    await rename(a.config, `${a.config}-aside`)
+    expect(await run("retire", a, fresh.reference.homeGrantID)).toMatchObject({
+      type: "retired",
+      homeGrantID: fresh.reference.homeGrantID,
+      savedDatabase: {
+        type: "unavailable",
+        observation: "The target's config folder is not available, so its saved database setting was not read.",
+      },
+    })
+    expect(await run("inspect", b)).toMatchObject({
+      homeGrantID: other.reference.homeGrantID,
+      observation: "The reference matches its verified home grant.",
+    })
+  },
+)
+
+check(
+  "N-T-HELPER/N-T-REFERENCE parity: the helper refuses a database shape an enrolled start turns off, for the same reason",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const paths = { home: a.home, data: a.data, state: a.state }
+    const history = path.join(a.data, "Fixture-history.db")
+    await writeFile(history, "fixture")
+    const unsupported = "In 1a the database must be one regular file under one name inside this home"
+    const shapes: [string, (to: string) => Promise<void>][] = [
+      [`The service database file has other names (hard links). ${unsupported}`, (to) => link(history, to)],
+      ...(windows
+        ? []
+        : ([
+            [
+              `The service database path is a link. ${unsupported}; a link is not supported`,
+              (to) => symlink(history, to),
+            ],
+          ] as [string, (to: string) => Promise<void>][])),
+    ]
+    // Before enrollment: the helper refuses, before any vault or reference exists.
+    for (const [reason, make] of shapes) {
+      await make(a.database)
+      expect(await refusal(run("enroll", a))).toBe(
+        `${reason}. An enrolled start would turn this home's links off, so nothing was enrolled.`,
+      )
+      expect([existsSync(a.vault), existsSync(a.lookup)]).toEqual([false, false])
+      await unlink(a.database)
+    }
+    // Opposite: the database's one name (here positively absent), which the helper enrolls and the start prepares.
+    await run("enroll", a)
+    const reference = JSON.parse(await readFile(a.lookup, "utf8"))
+    const prepared = await Bootstrap.prepare(reference, paths, a.database)
+    expect("vault" in prepared).toBe(true)
+    if ("vault" in prepared) Bootstrap.abandon(prepared)
+    // The same shapes after enrollment: renewal refuses, and the start turns links off, each for that reason.
+    for (const [reason, make] of shapes) {
+      await make(a.database)
+      expect(await refusal(run("renew", a))).toBe(
+        `${reason}. An enrolled start would turn this home's links off, so nothing was renewed.`,
+      )
+      const off = (await Bootstrap.prepare(reference, paths, a.database)) as Bootstrap.Fixed
+      expect(off.fact).toMatchObject({
+        type: "unavailable",
+        failure: { cause: "home-mismatch", observation: text.failure("home-mismatch", reason) },
+      })
+      await unlink(a.database)
+    }
   },
 )
 

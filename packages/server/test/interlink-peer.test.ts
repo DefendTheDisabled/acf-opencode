@@ -111,13 +111,17 @@ describe("before the lease: the vault's parent folders and the folders the refer
   test("the start's database outside this home is links off before any lease; inside its data folder it is prepared", async () => {
     const f = await fixture()
     peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
-    for (const outside of [path.join(f.root, "opencode.db"), path.join(f.pathsB.data, "opencode.db"), ":memory:"]) {
-      const refused = (await Bootstrap.prepare(f.referenceA, f.pathsA, outside)) as Bootstrap.Fixed
+    for (const [outside, reason] of [
+      [path.join(f.root, "opencode.db"), "The service database is not inside this home's folder"],
+      [path.join(f.pathsB.data, "opencode.db"), "The service database is not inside this home's folder"],
+      [":memory:", "The service database path is not absolute"],
+    ]) {
+      const refused = (await Bootstrap.prepare(f.referenceA, f.pathsA, outside!)) as Bootstrap.Fixed
       expect([outside, refused.fact]).toMatchObject([
         outside,
         {
           type: "unavailable",
-          failure: { cause: "home-mismatch", observation: expect.stringContaining("database is not inside") },
+          failure: { cause: "home-mismatch", observation: text.failure("home-mismatch", reason) },
         },
       ])
     }
@@ -131,29 +135,34 @@ describe("before the lease: the vault's parent folders and the folders the refer
     peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
     const foreign = path.join(f.root, "foreign.db")
     await writeFile(foreign, "fixture")
-    const refused = async (name: string) => {
+    // Each refusal reports the shape it observed, never a generic "outside" for a link inside the home.
+    const refused = async (name: string, reason: string) => {
       const result = (await Bootstrap.prepare(f.referenceA, f.pathsA, name)) as Bootstrap.Fixed
       expect([name, result.fact]).toMatchObject([
         name,
-        { type: "unavailable", failure: { cause: "home-mismatch", observation: expect.stringContaining("database") } },
+        {
+          type: "unavailable",
+          failure: { cause: "home-mismatch", observation: text.failure("home-mismatch", reason) },
+        },
       ])
     }
+    const unsupported = "In 1a the database must be one regular file under one name inside this home"
     // A second name of the outside file (a hard link), inside the data folder.
     const linked = path.join(f.pathsA.data, "linked.db")
     await link(foreign, linked)
-    await refused(linked)
+    await refused(linked, `The service database file has other names (hard links). ${unsupported}`)
     // A folder at the name.
     const folder = path.join(f.pathsA.data, "folder.db")
     await mkdir(folder)
-    await refused(folder)
+    await refused(folder, "The service database path names a folder or special file, not a database file")
     if (!windows) {
       // A symbolic link from inside the home to the outside file; and one that leads nowhere.
       const alias = path.join(f.pathsA.data, "alias.db")
       await symlink(foreign, alias)
-      await refused(alias)
+      await refused(alias, `The service database path is a link. ${unsupported}; a link is not supported`)
       const dangling = path.join(f.pathsA.data, "dangling.db")
       await symlink(path.join(f.root, "absent.db"), dangling)
-      await refused(dangling)
+      await refused(dangling, `The service database path is a link. ${unsupported}; a link is not supported`)
     }
     // A spelling the Bun driver trims before opening names another leaf: refused, whatever the spelled leaf is. On
     // Linux the checked leaf is a regular in-home file while the trimmed one is an alias to the outside file.
@@ -162,7 +171,10 @@ describe("before the lease: the vault's parent folders and the folders the refer
       await writeFile(spaced, "fixture")
       await symlink(foreign, spaced.trimEnd())
     }
-    await refused(spaced)
+    await refused(
+      spaced,
+      "The service database path begins or ends with spaces, which the database driver would trim to another name",
+    )
     // Opposites: one regular file under one name, and a positively absent name, both in the data folder.
     const regular = path.join(f.pathsA.data, "regular.db")
     await writeFile(regular, "fixture")
@@ -278,7 +290,7 @@ describe("the exact home lease, immediately before start, within the start's one
     if (result.type === "unverified") {
       expect(result.message.startsWith(text.leaseUnverified)).toBe(true)
       expect(result.message).toContain(JSON.stringify(f.pathsA.home))
-      expect(result.message).not.toContain("holder diagnostic")
+      expect(result.message).not.toContain("holder recorded")
       expect(result.message).not.toContain("INTERLINK_ENROLLED_START_BUSY")
     }
     await rename(moved, f.pathsA.home)
@@ -325,7 +337,9 @@ describe("the exact home lease, immediately before start, within the start's one
       expect(result.type).toBe("busy")
       if (result.type === "busy") {
         expect(result.message.startsWith("INTERLINK_ENROLLED_START_BUSY: ")).toBe(true)
-        expect(result.message).toContain("its holder diagnostic: unreadable.")
+        expect(result.message).toContain(
+          "its lease was last observed held, and the holder recorded when it was taken (not a live check) is: unreadable.",
+        )
         expect(result.message).toContain("Registration controls cannot reach an unregistered holder.")
       }
     }

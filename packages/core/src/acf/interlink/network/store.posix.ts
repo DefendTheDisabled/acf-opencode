@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto"
 import { fsync } from "node:fs"
 import { basename, dirname, isAbsolute, normalize } from "node:path"
 import { BackendError, RepairRefused } from "./store.js"
-import type { Backend, BackendControls, BoundObject, Release } from "./store.js"
+import type { Backend, BackendControls, Release, Resolved } from "./store.js"
 
 const create = 0o100
 const exclusive = 0o200
@@ -73,7 +73,9 @@ export function make(controls: BackendControls = {}): Backend {
     if (count < 0n) throw fail("canonical-path")
     if (count === 0n || count >= BigInt(value.byteLength)) throw new BackendError("canonical-path", "size")
     const result = new TextDecoder("utf-8", { fatal: true }).decode(value.subarray(0, Number(count)))
-    if (!isAbsolute(result) || result.endsWith(" (deleted)")) throw new BackendError("canonical-path", "unavailable")
+    // procfs marks an unlinked folder with this suffix, which a live name could also end with: not proved current.
+    if (!isAbsolute(result) || result.endsWith(" (deleted)"))
+      throw new BackendError("canonical-path", "not-proved-current")
     return result
   }
   const noninherited = (fd: number) => {
@@ -108,7 +110,7 @@ export function make(controls: BackendControls = {}): Backend {
     }
     return value
   }
-  const identity = (fd: number): BoundObject => {
+  const identity = (fd: number): Resolved => {
     noninherited(fd)
     const value = stat(fd)
     const filesystem = Buffer.alloc(128)
@@ -118,8 +120,11 @@ export function make(controls: BackendControls = {}): Backend {
     if ((value.readUInt16LE(28) & 0o170000) !== 0o40000) throw new BackendError("binding", "not-directory")
     const generation = new Uint32Array(2)
     if (native.ioctl(fd, 0x80087601n, generation) !== 0) throw fail("inode-generation")
+    // POSIX names are case-sensitive: the procfs spelling is both the key and the spelling opened.
+    const finalPath = canonical(fd)
     return {
-      canonicalPath: canonical(fd),
+      finalPath,
+      canonicalPath: finalPath,
       platformObjectIdentity: {
         platform: "linux",
         filesystem: `${filesystem.readUInt32LE(56).toString(16).padStart(8, "0")}${filesystem.readUInt32LE(60).toString(16).padStart(8, "0")}`,

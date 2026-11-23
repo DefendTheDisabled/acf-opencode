@@ -85,10 +85,22 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     if (!startup.samePath(target.home, ref.homeRoot) || (await isThisVault(ref.vault)) !== true)
       throw new startup.OperatorError("The reference does not name this commissioned home and vault")
   }
+  // Retirement opens no database: a saved database setting that contradicts the declared path is reported beside its
+  // result, never a precondition. Actions that create, extend or repair authority still refuse it.
+  const databaseCheck = () => (action === "retire" ? Promise.resolve() : requireDatabase(target))
   // Read-only preflight: a live target or a contradicting saved database is refused before any vault or lease exists.
   await registerCheck()
-  await requireDatabase(target)
+  await databaseCheck()
   await checkExistingVault(await startup.helperReference(target))
+  // A database path an enrolled start would not accept is refused before enrolling or renewing: the same check the
+  // start applies, which stays the authority.
+  if (action === "enroll" || action === "renew") {
+    const problem = await Store.checkDatabase(target.home, target.database)
+    if (problem !== undefined)
+      throw new startup.OperatorError(
+        `${problem}. An enrolled start would turn this home's links off, so nothing was ${action === "enroll" ? "enrolled" : "renewed"}.`,
+      )
+  }
   // A new vault's empty lock namespace must exist before we can acquire its first lease. No registry or key IO here.
   const store = (opened.store = await Store.open(vault, {
     create: action === "enroll",
@@ -119,7 +131,7 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
   if ("type" in lease) throw new startup.OperatorError("The exact home lease is busy; no mutation was attempted")
   // Held now: recheck the stopped state and saved intent before writing even the holder diagnostic.
   await registerCheck()
-  await requireDatabase(target)
+  await databaseCheck()
   const prior = await startup.helperReference(target)
   await checkExistingVault(prior)
   if (action !== "repair-permissions") store.describe(lease)
@@ -149,7 +161,8 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     // With no reference here, the grant is proved from this vault's own profile against the actual folders.
     const referenced = prior !== null && !(await elsewhere(prior)) ? prior.reference : undefined
     if (referenced) await requireLocator(referenced)
-    return retire(store, lease, paths, referenced?.profileID, originalGrant)
+    const ended = await retire(store, lease, paths, referenced?.profileID, originalGrant)
+    return { ...ended, savedDatabase: await savedDatabase(target) }
   }
   if (!prior) throw new startup.OperatorError("The exact home has no verifiable enrollment reference")
   await requireLocator(prior.reference)
@@ -221,7 +234,7 @@ async function inspectTarget(
   })
   const unresolved = unavailable(new startup.OperatorError("The vault path could not be resolved."))
   // Each read below is reported on its own; a failed one withholds only what depends on it.
-  const savedDatabase = await requireDatabase(target).then(() => ({ type: "consistent" as const }), unavailable)
+  const saved = await savedDatabase(target)
   const read = () => startup.helperReference(target).catch(() => "unverifiable" as const)
   const prior = await read()
   if (prior !== "unverifiable" && prior && !startup.samePath(target.home, prior.reference.homeRoot))
@@ -240,7 +253,7 @@ async function inspectTarget(
       channel: target.channel,
     },
     databaseObservation,
-    savedDatabase,
+    savedDatabase: saved,
     lookup: path.join(target.state, startup.lookupName),
     reference:
       prior === null
@@ -330,6 +343,23 @@ async function inspectTarget(
       },
     })
   }
+}
+
+/** The saved database setting, as an observation: consistent with the declared path, or why that is unestablished. */
+async function savedDatabase(target: Target) {
+  // Retirement accepts a config folder that is not there; its setting is then unread, not consistent.
+  if (!(await lstat(target.config).catch(() => undefined))?.isDirectory())
+    return {
+      type: "unavailable" as const,
+      observation: "The target's config folder is not available, so its saved database setting was not read.",
+    }
+  return requireDatabase(target).then(
+    () => ({ type: "consistent" as const }),
+    (error: unknown) => ({
+      type: "unavailable" as const,
+      observation: error instanceof startup.OperatorError ? error.message : safeFailure(error),
+    }),
+  )
 }
 
 async function requireDatabase(target: Target) {
