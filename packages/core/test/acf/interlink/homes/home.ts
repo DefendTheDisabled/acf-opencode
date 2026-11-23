@@ -1237,8 +1237,9 @@ export class Homes {
 
   /**
    * N's native-folder shape rows: plain folders and links made inside a stopped real home, in order, each name free
-   * beforehand, each link naming a folder inside that home. Journaled before the first exists; `removeFixtureEntries`
-   * removes exactly them, and `close` does if a case could not. Returns the change's handle.
+   * beforehand, each link naming a plain folder inside that home: one that exists, or one an earlier entry of the same
+   * call makes. Every link's folder is proved again just before the link is made. Journaled before the first exists;
+   * `removeFixtureEntries` removes exactly them, and `close` does if a case could not. Returns the change's handle.
    */
   async fixtureEntries(home: Home, entries: readonly FixtureEntry[]) {
     if (!this.#homes.has(home) || this.#aliases.has(home)) throw new Error("Fixture entries go only in a real home created here")
@@ -1246,6 +1247,11 @@ export class Homes {
     await this.#identity(home)
     const real = await realpath(home.roots.home)
     const made = new Set<string>()
+    /** A plain folder inside the real home, now. */
+    const plainFolder = async (folder: string) => {
+      const info = await entry(folder)
+      return Boolean(info && info.isDirectory() && !info.isSymbolicLink() && beneath(real, await realpath(folder)))
+    }
     for (const item of entries) {
       if (!path.isAbsolute(item.path) || path.normalize(item.path) !== item.path || !beneath(home.roots.home, item.path))
         throw new Error("A fixture entry must be a normalized path inside its home")
@@ -1254,8 +1260,7 @@ export class Homes {
       if (!made.has(parent) && (await canonical(parent, "folder")) !== parent)
         throw new Error("A fixture entry's parent is not a plain folder of its home")
       if (item.link !== undefined) {
-        if (!beneath(home.roots.home, item.link) || !beneath(real, await realpath(item.link)) ||
-            !(await lstat(item.link)).isDirectory())
+        if (!beneath(home.roots.home, item.link) || (!made.has(item.link) && !(await plainFolder(item.link))))
           throw new Error("A fixture link must name a folder inside its home")
       } else made.add(item.path)
     }
@@ -1263,7 +1268,10 @@ export class Homes {
     try {
       for (const item of entries) {
         if (item.link === undefined) await mkdir(item.path)
-        else await symlink(item.link, item.path, process.platform === "win32" ? "junction" : "dir")
+        else {
+          if (!(await plainFolder(item.link))) throw new Error("A fixture link's folder is not a plain folder inside its home")
+          await symlink(item.link, item.path, process.platform === "win32" ? "junction" : "dir")
+        }
         change.done++
         change.made = true
       }

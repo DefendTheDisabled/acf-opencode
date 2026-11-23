@@ -10,7 +10,7 @@ import { links } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
 import type { Attempt, Pass } from "./cases"
 import { controlled, enrolledReference, escapeHelper, helperLaunch, liveIncarnation, peerHelper } from "./control"
-import { type Home, type Homes, type Owned, until } from "./home"
+import { type FixtureEntry, type Home, type Homes, type Owned, until } from "./home"
 import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel } from "./model"
 import {
@@ -70,6 +70,23 @@ const whileRunning = <A>(homes: Homes, child: Owned, body: () => Promise<A>) => 
 
 /** The private evidence record of one row, beside the run's other private diagnostics. */
 const record = (homes: Homes, name: string, value: unknown) => writeNew(path.join(homes.run.privateDir, `${name}.json`), value)
+
+/**
+ * The native-folder row's fixture layout inside B, in creation order: another folder in each base, a link to one of
+ * them (made just before it), a non-default layout, a link to B's state and an `opencode` link to B's data.
+ */
+export function nativeRootEntries(b: Home): FixtureEntry[] {
+  const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
+  return [
+    { path: at("data", "elsewhere") },
+    { path: at("state", "elsewhere") },
+    { path: at("alias-elsewhere"), link: at("state", "elsewhere") },
+    { path: at("xdg-data") }, { path: at("xdg-data", "opencode") },
+    { path: at("xdg-state") }, { path: at("xdg-state", "opencode") },
+    { path: at("state-alias"), link: b.roots.state },
+    { path: at("linked-data") }, { path: at("linked-data", "opencode"), link: b.roots.data },
+  ]
+}
 
 /**
  * N's own claim in an enroll receipt (b4deb4ca31): the folders its grant binds are `home`'s own data and state folders
@@ -395,15 +412,7 @@ async function helperTarget(kit: NKit) {
   await attempt(rows.nativeRoots, async () => {
     // Folders and links inside stopped, enrolled B, journaled before they exist; removed after the row, else by `close`.
     const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
-    const made = await homes.fixtureEntries(b, [
-      { path: at("data", "elsewhere") },
-      { path: at("state", "elsewhere") },
-      { path: at("alias-elsewhere"), link: at("state", "elsewhere") },
-      { path: at("xdg-data") }, { path: at("xdg-data", "opencode") },
-      { path: at("xdg-state") }, { path: at("xdg-state", "opencode") },
-      { path: at("state-alias"), link: b.roots.state },
-      { path: at("linked-data") }, { path: at("linked-data", "opencode"), link: b.roots.data },
-    ])
+    const made = await homes.fixtureEntries(b, nativeRootEntries(b))
     return thenCleanup(() => homes.removeFixtureEntries(made), async () => {
       type Variant = Partial<Record<"--data-root" | "--state-root" | "--config-root", string>>
       const before = await authority(homes, [a, b])

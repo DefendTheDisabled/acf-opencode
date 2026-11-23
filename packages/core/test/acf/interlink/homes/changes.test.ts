@@ -7,7 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { Homes } from "./home"
 import { canonical, canonicalDatabase, entry, registerSecondName, releaseSecondName, type Run } from "./manifest"
-import { thenCleanup } from "./n-suites"
+import { nativeRootEntries, thenCleanup } from "./n-suites"
 
 const windows = process.platform === "win32"
 
@@ -164,6 +164,29 @@ test("fixture entries inside a home: journaled first, made in order, removed exa
     await homes.removeFixtureEntries(link)
     expect((await readdir(b.roots.home)).sort()).toEqual(before.sort())
     expect((await journal()).filter((line) => line.phase === "planned").length).toBe(2)
+  })
+})
+
+test("the native-folder row's own layout is made in one call (a link to a folder made just before it) and removed exactly", async () => {
+  await using(async ({ homes, b, journal }) => {
+    const before = (await readdir(b.roots.home)).sort()
+    const entries = nativeRootEntries(b)
+    const made = await homes.fixtureEntries(b, entries)
+    for (const item of entries) {
+      const info = await lstat(item.path)
+      if (item.link === undefined) expect([item.path, info.isDirectory() && !info.isSymbolicLink()]).toEqual([item.path, true])
+      else expect([item.path, info.isSymbolicLink(), await realpath(item.path)]).toEqual([item.path, true, await realpath(item.link)])
+    }
+    await homes.removeFixtureEntries(made)
+    expect((await readdir(b.roots.home)).sort()).toEqual(before)
+    expect((await journal()).map((line) => line.phase)).toEqual(["planned", "made", "undone"])
+    // The same entries with the link before the folder it names: refused before anything exists.
+    const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
+    const reversed = [{ path: at("alias-elsewhere"), link: at("state", "elsewhere") }, { path: at("state", "elsewhere") }]
+    expect(await homes.fixtureEntries(b, reversed).then(() => "made", (error: Error) => error.message))
+      .toContain("must name a folder inside its home")
+    expect((await readdir(b.roots.home)).sort()).toEqual(before)
+    expect(await entry(at("state", "elsewhere"))).toBeUndefined()
   })
 })
 
