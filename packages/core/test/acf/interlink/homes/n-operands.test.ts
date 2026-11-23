@@ -12,7 +12,7 @@ import { links } from "../peer/h/verdicts"
 import { canonicalDatabase, registerSecondName, releaseSecondName } from "./manifest"
 import {
   alreadyPrivate, copyMismatch, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
-  nativeFolderRefusal, noMatch, nSchedule, outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registryGrants,
+  nativeFolderRefusal, noMatch, nSchedule, outsideRoot, receiptProblems, parseBusy, raceOutcome, readDisabled, refusedWith, registryGrants,
   registrationRefusal, renamedCause, repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, wrongDisabled,
 } from "./n-operands"
 import { vaultFiles } from "./n-suites"
@@ -328,6 +328,26 @@ test("the native-folder refusal is N's own, for a raw base, another folder or a 
     for (const value of variants)
       expect(await message({ ...rawState, "--data-root": value })).toBe(nativeFolderRefusal("--state-root", rawState["--state-root"]))
   })
+})
+
+test("an enroll receipt names its own bound data and state folders and lookup; another home's, or none, differ", async () => {
+  const expected = { dataRoot: String.raw`C:\run\FixtureB\data\opencode`, stateRoot: String.raw`C:\run\FixtureB\state\opencode`,
+    lookup: String.raw`C:\run\FixtureB\state\opencode\interlink-peer.json` }
+  const receipt = { type: "enrolled", reused: false, reference: {}, bound: { dataRoot: expected.dataRoot, stateRoot: expected.stateRoot },
+    lookup: expected.lookup }
+  expect(receiptProblems(receipt, expected)).toEqual([])
+  // A's folders in B's receipt, a lookup beside the wrong folder, or a receipt from before b4deb4ca31.
+  expect(receiptProblems({ ...receipt, bound: { ...receipt.bound, dataRoot: String.raw`C:\run\FixtureA\data\opencode` } }, expected))
+    .toEqual(["bound.dataRoot"])
+  expect(receiptProblems({ ...receipt, bound: { ...receipt.bound, stateRoot: String.raw`C:\run\FixtureB\state` } }, expected))
+    .toEqual(["bound.stateRoot"])
+  expect(receiptProblems({ ...receipt, lookup: String.raw`C:\run\FixtureB\state\interlink-peer.json` }, expected)).toEqual(["lookup"])
+  const { bound: _bound, lookup: _lookup, ...earlier } = receipt
+  expect(receiptProblems(earlier, expected)).toEqual(["bound.dataRoot", "bound.stateRoot", "lookup"])
+  // The fields read are N's own.
+  const helper = await source("server/src/interlink-peer-helper.ts")
+  expect(helper).toContain("const bound = { dataRoot: target.data, stateRoot: target.state }")
+  expect(helper).toContain(`return { type: "enrolled" as const, ...result, bound, lookup: path.join(target.state, startup.lookupName) }`)
 })
 
 test("the retirement, inspect, repair and ancestor texts are pinned to their product source", async () => {

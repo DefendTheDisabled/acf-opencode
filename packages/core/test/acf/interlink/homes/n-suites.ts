@@ -15,7 +15,7 @@ import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel } from "./model"
 import {
   alreadyPrivate, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
-  nativeFolderRefusal, noMatch, nRows,
+  nativeFolderRefusal, noMatch, nRows, receiptProblems,
   outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registrationRefusal, renamedCause, repairRefused, restored,
   retiredObservation, shapeRefusal, wrongDisabled,
 } from "./n-operands"
@@ -71,12 +71,28 @@ const whileRunning = <A>(homes: Homes, child: Owned, body: () => Promise<A>) => 
 /** The private evidence record of one row, beside the run's other private diagnostics. */
 const record = (homes: Homes, name: string, value: unknown) => writeNew(path.join(homes.run.privateDir, `${name}.json`), value)
 
+/**
+ * N's own claim in an enroll receipt (b4deb4ca31): the folders its grant binds are `home`'s own data and state folders
+ * and the lookup it placed is the very file the harness reads, all as resolved. The shared `enrolledReference` (K's
+ * plans read it too) stays tolerant of these fields; N's rows check them here.
+ */
+async function boundReceipt(home: Home, result: unknown) {
+  const expected = {
+    dataRoot: await realpath(home.roots.data), stateRoot: await realpath(home.roots.state), lookup: await realpath(home.reference),
+  }
+  const problems = receiptProblems(result, expected)
+  requireFact(problems.length === 0, `The enroll receipt does not name ${home.name}'s own bound folders and lookup: ${problems.join(", ")}`)
+}
+
 /** The stopped helper enrols one fresh fixture home; Windows through the existing fixture-ancestry child. */
 function enrollRow(kit: NKit, home: Home) {
   return kit.attempt(rows.enrolledA, async () => {
-    const value = await enrolledReference(kit.homes, home, (await kit.plan.enroll(home)).result)
+    const { result } = await kit.plan.enroll(home)
+    const value = await enrolledReference(kit.homes, home, result)
+    await boundReceipt(home, result)
     return proved(value, "The stopped helper enrolled the exact fresh fixture home",
-      "Its answer matched the stored reference; no enrolled start had run", { service: digest(value.service) })
+      "Its answer matched the stored reference and named the home's own bound data and state folders and that lookup " +
+        "file; no enrolled start had run", { service: digest(value.service) })
   })
 }
 
@@ -322,6 +338,8 @@ async function helperTarget(kit: NKit) {
     const enrolled = await peerHelper(homes, a, "enroll", { fixtureAncestry: windows, target: b })
     requireFact(enrolled.code === 0, "The A-environment enrollment of B did not succeed")
     const value = await enrolledReference(homes, b, enrolled.result)
+    // From A's environment the grant binds B's folders, never A's.
+    await boundReceipt(b, enrolled.result)
     const inspected = await peerHelper(homes, a, "inspect", { target: b })
     const seen = inspected.result && object(inspected.result)
     const target = seen && object(seen.target)
@@ -581,6 +599,7 @@ async function offlineActs(kit: NKit) {
     await record(homes, "n-h-offline-acts-race", { peer: digest(peer.service), results, keysBefore, keysAfter, fresh })
     const outcome = raceOutcome([results[0]!, results[1]!], windows)
     const value = await enrolledReference(homes, a, results[outcome.winner]!.result)
+    await boundReceipt(a, results[outcome.winner]!.result)
     requireFact(keysAfter.length === keysBefore.length + 1 && keysBefore.every((name) => keysAfter.includes(name)),
       "The race did not add exactly one home key")
     requireFact(fresh.length === 1 && fresh[0]!.grantID === value.grant && fresh[0]!.serviceID === value.service,
@@ -653,7 +672,9 @@ async function offlineActs(kit: NKit) {
     }
   })
   const second = await attempt(rows.replay, async () => {
-    const g2 = await enrolledReference(homes, a, (await kit.plan.enroll(a)).result)
+    const again = (await kit.plan.enroll(a)).result
+    const g2 = await enrolledReference(homes, a, again)
+    await boundReceipt(a, again)
     requireFact(g2.grant !== first.grant && g2.service !== first.service, "The fresh enrolment reused the retired identity")
     const before = await authority(homes, [a, b])
     const replay = await peerHelper(homes, a, "retire", { grant: first.grant })

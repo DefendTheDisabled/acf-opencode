@@ -145,6 +145,21 @@ export const outsideRoot = "The resolved data, state, config and database paths 
  * state root that is not native's `opencode` folder by its declared spelling or its real path, quoting the declared,
  * normalised operand. Retirement, the startup escape and the config root are not subject to it.
  */
+/**
+ * `server/src/interlink-peer-helper.ts:159-161` (b4deb4ca31): an enroll receipt names the folders its grant binds and
+ * the lookup file the start reads, as the helper resolved them. The fields that differ from `expected`; none when it
+ * names exactly them. A receipt without them (an earlier product) differs in all three.
+ */
+export function receiptProblems(result: unknown, expected: { readonly dataRoot: string; readonly stateRoot: string; readonly lookup: string }) {
+  const value = typeof result === "object" && result !== null ? (result as Record<string, unknown>) : {}
+  const bound = typeof value.bound === "object" && value.bound !== null ? (value.bound as Record<string, unknown>) : {}
+  return [
+    ...(bound.dataRoot === expected.dataRoot ? [] : ["bound.dataRoot"]),
+    ...(bound.stateRoot === expected.stateRoot ? [] : ["bound.stateRoot"]),
+    ...(value.lookup === expected.lookup ? [] : ["lookup"]),
+  ]
+}
+
 export const nativeFolderRefusal = (flag: "--data-root" | "--state-root", declared: string) =>
   `${flag} must be the "opencode" folder inside its base folder, as OpenCode itself resolves it; ${JSON.stringify(declared)} is not.`
 /** `core/src/acf/interlink/network/store.ts:776,784`: a database file with another name. */
