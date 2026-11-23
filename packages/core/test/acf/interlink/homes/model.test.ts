@@ -5,7 +5,7 @@ import { httpFailure } from "../../../../../ai/src/route/executor"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { toSessionError } from "../../../../src/session/to-session-error"
 import {
-  acceptedCancelReply, cancelFollowup, companionBatch, type Intent, isReconcileNotice, matchesHistoryInput, matchesNotice, matchIntent, modelConfig, nativeRestartText,
+  acceptedCancelReply, cancelFollowup, companionBatch, type ExactPeerInput, type Intent, isReconcileNotice, type PassiveInput, matchesHistoryInput, matchesNotice, matchIntent, modelConfig, nativeRestartText,
   rejectionResponse, resolveReply, restartInput, scriptedModel, scriptedRejectionMessage, streamResponse,
 } from "./model"
 import { jsonChanges } from "./home"
@@ -264,62 +264,151 @@ test("two plain paired cues: each alone matches only its own input; together one
     expect(() => matchIntent(request(...messages), step)).toThrow("Latest native input")
 })
 
-test("NH12 (f)'s pair with a passive companion: either active close, never the passive report, which may ride along once", () => {
-  const earlier = "(about an earlier state of this task)"
-  const back = "[Interlink return · task msg_000000FixtureT1 · 2000-01-01 00:00 +00:00]\nFixture back"
-  const report = "[Interlink notice · task msg_000000FixtureT2 · 2000-01-01 00:00 +00:00]\nTask msg_000000FixtureT2 was stopped on FixtureA."
-  const round = "[Interlink notice · 2000-01-01 00:00 +00:00]\nReconciled with FixtureA (it answered at 2000-01-01 00:00 +00:00).\nTask msg_000000FixtureT2 was stopped there at 2000-01-01 00:00 +00:00."
-  const passive = `[Interlink notice · task msg_000000FixtureT2 · 2000-01-01 00:00 +00:00] ${earlier}\nTask msg_000000FixtureT2 was stopped on FixtureA.`
-  const companion = [earlier, "Task msg_000000FixtureT2 was stopped on "]
-  const close: Intent = { label: "FixtureStop", reply: { text: "Fixture stop read" },
-    cue: { role: "user", text: "was stopped", paired: { label: "FixtureBack", text: "Fixture back" }, excludes: earlier, companion } }
-  const ret: Intent = { label: "FixtureBack", reply: { text: "Fixture back read" },
-    cue: { role: "user", text: "Fixture back", paired: { label: "FixtureStop", text: "was stopped" }, excludes: earlier, companion } }
+const nh12fTime = "2000-01-01 00:00 +00:00"
+const nh12fEarlier = "(about an earlier state of this task)"
+const nh12fT2 = "msg_000000FixtureT2"
+const nh12fFrom = (project: string, session = "ses_000000FixtureH2") =>
+  `fixture:fixture%2Fscripted%3Adefault@${project}:${session}:Local%20device:FixtureA`
+const nh12fStored = "0123456789abcdef0123456789abcdef01234567"
+const nh12fReportCues = ["FixtureProject", nh12fStored].map((project) => ({ text: `Task ${nh12fT2} was stopped on FixtureA.`,
+  peer: { kind: "notice" as const, from: nh12fFrom(project), task: nh12fT2, clockLabel: "FixtureA" } }))
+const nh12fHeader = (project = "FixtureProject", task = nh12fT2, session?: string) =>
+  `[Interlink notice · from ${nh12fFrom(project, session)} · task ${task} · ${nh12fTime} · sent ${nh12fTime} (FixtureA's clock)]`
+const nh12fReport = `${nh12fHeader()}\nTask ${nh12fT2} was stopped on FixtureA.`
+const nh12fPassive = `${nh12fHeader()} ${nh12fEarlier}\nTask ${nh12fT2} was stopped on FixtureA.`
+const nh12fRound = (...lines: string[]) =>
+  [`[Interlink notice · ${nh12fTime}]`, `Reconciled with FixtureA (it answered at ${nh12fTime}).`, ...lines].join("\n")
+const nh12fT2There = `Task ${nh12fT2} was stopped there at ${nh12fTime}.`
+const nh12fBack = "[Interlink return · task msg_000000FixtureT1 · 2000-01-01 00:00 +00:00]\nFixture back"
+const nh12fExact: readonly ExactPeerInput[] = [
+  { name: "report-first", kind: "item", cues: nh12fReportCues },
+  { name: "reconcile-first", kind: "round", head: ["Reconciled with FixtureA (it answered at ", ")."], task: nh12fT2,
+    lines: [[`Task ${nh12fT2} was stopped there at `, "."], [`Task ${nh12fT2} was stopped there.`]] },
+]
+const nh12fCompanion: PassiveInput = { cues: nh12fReportCues, history: nh12fEarlier }
+const nh12fClose: Intent = { label: "FixtureStop", reply: { text: "Fixture stop read" },
+  cue: { role: "user", text: "was stopped", excludes: nh12fEarlier, exact: nh12fExact,
+    paired: { label: "FixtureBack", text: "Fixture back", excludes: nh12fEarlier }, companion: nh12fCompanion } }
+const nh12fReturn: Intent = { label: "FixtureBack", reply: { text: "Fixture back read" },
+  cue: { role: "user", text: "Fixture back", excludes: nh12fEarlier,
+    paired: { label: "FixtureStop", text: "was stopped", excludes: nh12fEarlier, exact: nh12fExact }, companion: nh12fCompanion } }
+
+test("NH12 (f)'s pair: either exact active close for t2, never the passive report, which may ride along once", () => {
   const user = (content: string) => ({ role: "user", content })
   const request = (...messages: unknown[]) => ({ ...body, messages })
-  // Either active close alone, or with the return; report first or reconcile first.
-  for (const active of [report, round]) {
-    expect(matchIntent(request(user(active)), close).pairedLabel).toBeUndefined()
-    expect(matchIntent(request(user(active), user(back)), close)).toMatchObject({ pairedLabel: "FixtureBack", pairedLast: false })
+  const round = nh12fRound(nh12fT2There)
+  // Either designed close alone, or with the return; the observation names which order.
+  for (const [active, order] of [[nh12fReport, "report-first"], [round, "reconcile-first"]] as const) {
+    expect(matchIntent(request(user(active)), nh12fClose)).toMatchObject({ alternative: order })
+    expect(matchIntent(request(user(active)), nh12fClose).pairedLabel).toBeUndefined()
+    expect(matchIntent(request(user(active), user(nh12fBack)), nh12fClose))
+      .toMatchObject({ pairedLabel: "FixtureBack", pairedLast: false, alternative: order })
+    expect(matchIntent(request(user(nh12fBack), user(active)), nh12fReturn)).toMatchObject({ pairedLabel: "FixtureStop", pairedLast: false })
   }
-  // Reconcile first with the passive report in the same batch, separately or joined: the companion counts as neither.
-  for (const messages of [[user(round), user(passive), user(back)], [user(`${round}\n${passive}\n${back}`)]]) {
-    expect(matchIntent(request(...messages), close)).toMatchObject({ pairedLabel: "FixtureBack", pairedLast: false, companions: 1 })
-    expect(matchIntent(request(...messages), ret)).toMatchObject({ pairedLabel: "FixtureStop", pairedLast: true, companions: 1 })
+  // The report's sender may print its project as the label or the stored ID; an untimed t2 line; other tasks' lines.
+  expect(matchIntent(request(user(nh12fReport.replace("@FixtureProject:", `@${nh12fStored}:`))), nh12fClose))
+    .toMatchObject({ alternative: "report-first" })
+  expect(matchIntent(request(user(nh12fRound(`Task ${nh12fT2} was stopped there.`))), nh12fClose)).toMatchObject({ alternative: "reconcile-first" })
+  expect(matchIntent(request(user(nh12fRound("Task msg_000000FixtureT3 is still running there.", nh12fT2There))), nh12fClose))
+    .toMatchObject({ alternative: "reconcile-first" })
+  // Reconcile first with the passive report in the same batch, separately or joined: it counts as neither input.
+  for (const messages of [[user(round), user(nh12fPassive), user(nh12fBack)], [user(`${round}\n${nh12fPassive}\n${nh12fBack}`)]]) {
+    expect(matchIntent(request(...messages), nh12fClose))
+      .toMatchObject({ pairedLabel: "FixtureBack", pairedLast: false, companions: 1, alternative: "reconcile-first" })
+    expect(matchIntent(request(...messages), nh12fReturn)).toMatchObject({ pairedLabel: "FixtureStop", pairedLast: true, companions: 1 })
   }
   // The passive report is never the active close: alone, or beside the return (the return alone then matches).
-  expect(() => matchIntent(request(user(passive)), close)).toThrow("Latest native input")
-  expect(() => matchIntent(request(user(back), user(passive)), close)).toThrow("Latest native input")
-  expect(matchIntent(request(user(back), user(passive)), ret)).toMatchObject({ companions: 1 })
-  // Confusables stay refused: two companions, a third ordinary input, or a passive report for another task.
-  const other = passive.replaceAll("FixtureT2", "FixtureT9")
-  for (const messages of [[user(round), user(passive), user(passive), user(back)], [user(round), user(back), user("Fixture other")],
-    [user(round), user(other), user(back)]])
-    expect(() => matchIntent(request(...messages), close)).toThrow("Latest native input")
-  expect(companionBatch(request(user(passive)), companion)).toBe(1)
-  expect(companionBatch(request(user(back)), companion)).toBe(0)
-  expect(companionBatch(request(user(other)), companion)).toBe(0)
+  expect(() => matchIntent(request(user(nh12fPassive)), nh12fClose)).toThrow("Latest native input")
+  expect(() => matchIntent(request(user(nh12fBack), user(nh12fPassive)), nh12fClose)).toThrow("Latest native input")
+  expect(matchIntent(request(user(nh12fBack), user(nh12fPassive)), nh12fReturn)).toMatchObject({ companions: 1 })
+  // Confusable closes are neither cue's partner nor the close: another task's report or round line, a contradictory
+  // header (t9) over t2's words, another sender session, another server's round, a t2 line of another state, a
+  // round with two t2 lines, or an ordinary input quoting the words.
+  const t9 = "msg_000000FixtureT9"
+  const confusable = [
+    nh12fReport.replaceAll(nh12fT2, t9),
+    `${nh12fHeader("FixtureProject", t9)}\nTask ${nh12fT2} was stopped on FixtureA.`,
+    `${nh12fHeader("FixtureProject", nh12fT2, "ses_000000FixtureH9")}\nTask ${nh12fT2} was stopped on FixtureA.`,
+    nh12fRound(`Task ${t9} was stopped there at ${nh12fTime}.`),
+    nh12fRound(nh12fT2There).replace("Reconciled with FixtureA", "Reconciled with FixtureZ"),
+    nh12fRound(`Task ${nh12fT2} was cancelled there at ${nh12fTime}.`),
+    nh12fRound(nh12fT2There, nh12fT2There),
+    `Fixture other: Task ${nh12fT2} was stopped on FixtureA.`,
+  ]
+  for (const close of confusable) {
+    expect(() => matchIntent(request(user(close)), nh12fClose)).toThrow("Latest native input")
+    expect(() => matchIntent(request(user(close), user(nh12fBack)), nh12fClose)).toThrow("Latest native input")
+    expect(() => matchIntent(request(user(nh12fBack), user(close)), nh12fReturn)).toThrow("Latest native input")
+  }
+  // Companion confusables: two copies, a third ordinary input, a passive report for t9, a t9 header over t2's words,
+  // or an ordinary input quoting both fragments; each is then an extra input, not a companion.
+  const quoting = `Fixture other ${nh12fEarlier} Task ${nh12fT2} was stopped on FixtureA.`
+  const contradictory = `${nh12fHeader("FixtureProject", t9)} ${nh12fEarlier}\nTask ${nh12fT2} was stopped on FixtureA.`
+  for (const messages of [[user(round), user(nh12fPassive), user(nh12fPassive), user(nh12fBack)],
+    [user(round), user(nh12fBack), user("Fixture other")], [user(round), user(nh12fPassive.replaceAll(nh12fT2, t9)), user(nh12fBack)],
+    [user(round), user(contradictory), user(nh12fBack)], [user(round), user(quoting), user(nh12fBack)]])
+    expect(() => matchIntent(request(...messages), nh12fClose)).toThrow("Latest native input")
+  expect(companionBatch(request(user(nh12fPassive)), nh12fCompanion)).toBe(1)
+  expect(companionBatch(request(user(nh12fPassive), user(nh12fPassive)), nh12fCompanion)).toBe(2)
+  for (const other of [nh12fBack, nh12fReport, contradictory, quoting, nh12fPassive.replaceAll(nh12fT2, t9)])
+    expect(companionBatch(request(user(other)), nh12fCompanion)).toBe(0)
 })
 
-test("a companion-only request is answered once by its allowance, which is optional", async () => {
+test("the passive companion reaches the model once: its optional reply answers it alone, a duplicate is refused", async () => {
   const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })
   const port = free.port!
   await free.stop(true)
   const model = scriptedModel(port)
-  const passive = "[Interlink notice · task msg_000000FixtureT2 · 2000-01-01 00:00 +00:00] (about an earlier state of this task)\nTask msg_000000FixtureT2 was stopped on FixtureA."
   const post = (messages: unknown[]) => fetch(`http://127.0.0.1:${port}/b/v1/chat/completions`, {
     method: "POST", headers: { authorization: `Bearer ${model.password}`, "content-type": "application/json" },
     body: JSON.stringify({ ...body, messages }),
   })
+  const before = [{ role: "user", content: "Fixture earlier" }, { role: "assistant", content: "Fixture stop read" }]
   try {
-    model.allowCompanion("b", { label: "FixturePassive", parts: ["(about an earlier state of this task)", "Task msg_000000FixtureT2 was stopped on "], reply: "Fixture passive read" })
+    model.allowCompanion("b", { label: "FixturePassive", passive: nh12fCompanion, reply: "Fixture passive read" })
     model.assertConsumed()
-    const first = await post([{ role: "user", content: "Fixture earlier" }, { role: "assistant", content: "Fixture stop read" }, { role: "user", content: passive }])
+    // Two copies in one batch are not one companion.
+    expect((await post([...before, { role: "user", content: nh12fPassive }, { role: "user", content: nh12fPassive }])).status).toBe(400)
+    const first = await post([...before, { role: "user", content: nh12fPassive }])
     expect(first.status).toBe(200)
     expect(await first.text()).toContain("Fixture passive read")
     expect(model.observations()).toMatchObject([{ label: "FixturePassive", companion: true, companions: 1 }])
-    // Used once: a second companion-only request is a mismatch.
-    expect((await post([{ role: "user", content: passive }])).status).toBe(400)
+    // Answered once: a later batch holding it again is a second input.
+    expect((await post([...before, { role: "user", content: nh12fPassive }, { role: "assistant", content: "Fixture passive read" },
+      { role: "user", content: nh12fPassive }])).status).toBe(400)
+  } finally {
+    const closed = await model.close()
+    expect(closed.failures.length).toBe(2)
+    expect(closed.unconsumed).toEqual([])
+  }
+})
+
+test("a companion that rode with the pair spends it: old history is not counted, a later copy is refused", async () => {
+  const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })
+  const port = free.port!
+  await free.stop(true)
+  const model = scriptedModel(port)
+  const post = (messages: unknown[]) => fetch(`http://127.0.0.1:${port}/b/v1/chat/completions`, {
+    method: "POST", headers: { authorization: `Bearer ${model.password}`, "content-type": "application/json" },
+    body: JSON.stringify({ ...body, messages }),
+  })
+  const user = (content: string) => ({ role: "user", content })
+  const round = nh12fRound(nh12fT2There)
+  try {
+    model.enqueue("b", nh12fClose, nh12fReturn, { label: "FixturePoll", cue: { role: "user", text: "Fixture poll" }, reply: { text: "Fixture poll read" } })
+    model.allowCompanion("b", { label: "FixturePassive", passive: nh12fCompanion, reply: "Fixture passive read" })
+    const pair = [user(round), user(nh12fPassive), user(nh12fBack)]
+    const answered = await post(pair)
+    expect(answered.status).toBe(200)
+    expect(await answered.text()).toContain("Fixture back read")
+    expect(model.observations()).toMatchObject([
+      { label: "FixtureStop", companions: 1, alternative: "reconcile-first" }, { label: "FixtureBack", companions: 1 }])
+    // The pair's batch replayed as earlier history before the poll's prompt: not counted again.
+    const poll = await post([...pair, { role: "assistant", content: "Fixture back read" }, user("Fixture poll")])
+    expect(poll.status).toBe(200)
+    expect(await poll.text()).toContain("Fixture poll read")
+    // A later batch holding the passive report again is refused, and the spent allowance does not answer it.
+    expect((await post([...pair, { role: "assistant", content: "Fixture back read" }, user(nh12fPassive)])).status).toBe(400)
   } finally {
     const closed = await model.close()
     expect(closed.failures.length).toBe(1)

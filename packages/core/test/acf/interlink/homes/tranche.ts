@@ -19,8 +19,8 @@ import { type ClockBeacon, controlled, countedCuts, enrolledReference, holdRegis
   liveIncarnation, peerHelper, signedFixtureAddress, windowCuts } from "./control"
 import { copyEnvironment, ForcedFixtureStop, type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
-import { type CancelText, isReconcileNotice, matchesFixtureInput, matchesHistoryInput, matchesNotice, matchesReconcileReturn,
-  type Intent, type Side, type Tool, type scriptedModel } from "./model"
+import { type CancelText, type ExactPeerInput, isReconcileNotice, matchesFixtureInput, matchesHistoryInput, matchesNotice, matchesReconcileReturn,
+  type Intent, type PassiveInput, type Side, type Tool, type scriptedModel } from "./model"
 import { cancelContinuation, cancelRetryWindow, cancelTexts, settleCancelOutcome } from "./cancel"
 import { CaseInconclusive, digest } from "./report"
 import { s74Timing } from "./s74-timing"
@@ -264,6 +264,8 @@ export class TrancheDriver {
 
   /** NH12 (f): the first of B's caller's two relink inputs, armed with its pair once the second is planned. */
   #nh12fFirst?: { readonly step: Extract<Step, { step: "reply" }>; readonly label: string }
+  /** NH12 (f)'s t2 close cue, the exact forms of A's report and whether its landing was settled before B's first poll. */
+  #nh12fClose?: { readonly label: string; readonly report: PassiveInput["cues"]; readonly holder: string; settled: boolean }
   /** NH12 (c): K's reply to A's cancel notice, armed before the helper can publish B's end (review 01-02, finding 2). */
   #preArmed?: Extract<Step, { step: "reply" }>
   #copyRestarted = false
@@ -1498,7 +1500,7 @@ export class TrancheDriver {
    * NH12 (f): B's caller's two relink inputs (A's return, its Stop's report), planned while A is stopped and armed
    * together once both are planned: each alone, or both in one promoted turn, answered and consumed once.
    */
-  private armNh12fPair(step: Extract<Step, { step: "reply" }>) {
+  private async armNh12fPair(step: Extract<Step, { step: "reply" }>) {
     requireFact(!step.hold && "text" in step.with && !this.boots.has("a"), "NH12 (f)'s relink inputs are plain replies planned while A is stopped")
     const label = this.#label()
     const first = this.#nh12fFirst
@@ -1507,25 +1509,78 @@ export class TrancheDriver {
       this.#nh12fFirst = { step, label }
       return
     }
-    requireFact(step.to === nh12fPair[1] && "text" in first.step.with, "Expected K's t2 close input (report or round) second")
+    requireFact(step.to === nh12fPair[1] && "text" in first.step.with && !this.#nh12fClose, "Expected K's t2 close input (report or round) second")
     const second = { step, label }
-    // Reconcile first, A's later report for t2 lands passive, about an earlier state: it wakes nothing, but native can
-    // promote it with the pending wakes, or into a continuation of B's caller's turn. It is never the active close (its
-    // label excludes it) and may accompany the pair as one companion; alone, it is answered once by its own optional
-    // reply. Stopped B attests which order arrived (K's verdict) and the harness joins the companion by its ID.
+    // t2's close at B is exactly one of two designed inputs (K's plan): A's report, "Task <t2> was stopped on <A>." from
+    // a.h2 on A for t2, or, reconcile first, A's round, "Reconciled with <A> ..." with one t2 line, "Task <t2> was stopped
+    // there ...". Reconcile first, A's report then lands passive, about an earlier state: it wakes nothing, but native
+    // can promote it with the pending wakes or into a continuation of B's caller's turn. That exact passive item may
+    // ride with the pair as one companion, and alone is answered once by its own optional reply; it reaches the model
+    // once at most. Before B's first status poll the harness waits for it to land (`settleNh12fReport`), so it can no
+    // longer arrive across a poll's prompt or tool continuation. A's sender may print its project as the label or the
+    // stored ID: both exact forms of a.h2 on A are admitted, nothing else.
     const t2 = outcomeItem(this.metadata, "t2")
+    const a = this.home("a").name
+    const holder = foundSession(this.sessions, "a.h2", "a").id
+    const project = await fixtureProjectID(this.home("a"), holder)
+    const report = ["FixtureProject", project].map((as) => ({ text: InterlinkText.peer.closed(t2, a, "stopped"),
+      peer: { kind: "notice" as const, from: this.fixtureSender("a.h2", "a", true, as), task: t2, clockLabel: a } }))
+    const time = InterlinkText.localTime(0)
+    const head = InterlinkText.peer.reconciled(a, 0, []).split(time)
+    const timed = InterlinkText.peer.reconcile.closed(t2, "stopped", 0).split(time)
+    requireFact(head.length === 2 && timed.length === 2, "Unexpected exact native reconcile round layout")
+    const exact: ExactPeerInput[] = [{ name: "report-first", kind: "item", cues: report },
+      { name: "reconcile-first", kind: "round", head, task: t2, lines: [timed, [InterlinkText.peer.reconcile.closed(t2, "stopped", undefined)]] }]
     const earlier = InterlinkText.peer.history.earlier
-    // The report's own words up to the server name, which B may render as a label or a ServiceID.
-    const companion = [earlier, InterlinkText.peer.closed(t2, "\u0000", "stopped").split("\u0000")[0]!]
+    const companion: PassiveInput = { cues: report, history: earlier }
+    const spec = (planned: typeof first) => ({ text: planned.step.to, excludes: earlier,
+      ...(planned === second ? { exact } : {}) })
     for (const [own, other] of [[first, second], [second, first]] as const) {
       const reply = own.step.with as { readonly text: string }
-      const cue = { role: "user" as const, text: own.step.to, paired: { label: other.label, text: other.step.to },
-        excludes: earlier, companion }
+      const cue = { role: "user" as const, ...spec(own), paired: { label: other.label, ...spec(other) }, companion }
       this.model.enqueue("b", { label: own.label, cue, reply })
       this.#replies.push({ side: "b", label: own.label, cue: own.step.to, text: reply.text, input: cue })
     }
-    this.model.allowCompanion("b", { label: this.#label(), parts: companion, reply: "Fixture passive read" })
+    this.model.allowCompanion("b", { label: this.#label(), passive: companion, reply: "Fixture passive read" })
+    this.#nh12fClose = { label: second.label, report, holder, settled: false }
     this.#nh12fFirst = undefined
+  }
+
+  /**
+   * NH12 (f), before B's first status poll on its caller: t2's report from a.h2 has landed at B (K admitted it and
+   * native holds its input under its ID: a labelled live wait input, inside the step's budget), and it is the input the
+   * close's designed order says: the active report (report first) or the exact passive item (reconcile first). Re-run
+   * on the stopped file. A report that never lands in the window is a failed step; one of the wrong kind is a FINDING.
+   */
+  private async settleNh12fReport(left: (what: string) => number) {
+    const close = this.#nh12fClose
+    requireFact(close && !close.settled, "NH12 (f)'s t2 report is settled once, after its close is armed")
+    const observed = this.model.observations().filter((entry) => entry.side === "b" && entry.label === close.label)
+    requireFact(observed.length === 1 && (observed[0]!.alternative === "report-first" || observed[0]!.alternative === "reconcile-first"),
+      "NH12 (f)'s t2 close matched neither designed order")
+    const order = observed[0]!.alternative as "report-first" | "reconcile-first"
+    const caller = foundSession(this.sessions, "b.caller", "b").id
+    const service = this.installed.a.service
+    const t2 = outcomeItem(this.metadata, "t2")
+    const landed = await peerNoticeLanded(this.home("b"), t2, service, close.holder, "stopped", left("t2's report landing at B"))
+    const input = async (source: Source) => {
+      const native = await nativePeerInput(source, landed.id)
+      const text = typeof native.text === "string" ? native.text : ""
+      const exact = order === "report-first"
+        ? close.report.some((cue) => matchesFixtureInput(text, cue))
+        : close.report.some((cue) => matchesHistoryInput(text, cue, InterlinkText.peer.history.earlier))
+      requireFact(native.session === caller && native.type === "synthetic" && native.channel === "interlink-peer" &&
+        native.attested.service === service && native.attested.session === close.holder && native.relation.kind === "notice" &&
+        native.relation.task === t2 && exact,
+        `FINDING: NH12 (f) ${order}, but A's t2 report is not B's caller's exact ${order === "report-first" ? "active" : "passive"} input`)
+      return { id: native.id, session: native.session, type: native.type, text }
+    }
+    this.#replay("b", `NH12 (f) ${order} t2 report`, await input(this.home("b")), input)
+    await idle(this.home("b"), caller)
+    left("B's caller idle after t2's report")
+    this.facts["nh12f.order"] = order
+    close.settled = true
+    await writeNew(path.join(this.homes.run.privateDir, "nh12f-t2-report.json"), { order, report: landed.id, caller, holder: close.holder })
   }
 
   #pending(side: Side, cue: string) {
@@ -2073,6 +2128,9 @@ export class TrancheDriver {
       for (const name of new Set(replies.map((reply) => this.slice8Recipient(side, reply.cue)!)))
         await idle(this.home(side), foundSession(this.sessions, name, side).id)
     })
+    // NH12 (f): t2's report lands before B's first poll on its caller, so it never arrives across a poll's turn.
+    if (this.caseID === nh12f && side === "b" && session === "b.caller" && this.#nh12fClose && !this.#nh12fClose.settled)
+      await this.settleNh12fReport(left)
   }
 
   private async retireWaitingA(as: string) {
