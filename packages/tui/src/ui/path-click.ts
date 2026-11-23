@@ -50,6 +50,7 @@ function offsetAt(input: CellText, method: WidthMethod) {
   const goal = info.lineStartCols[row]! + col
   const text = input.text()
   const tab = input.tab()
+  if (typeof text !== "string" || !Number.isInteger(tab)) return
   // Find the clicked row's line in the drawn text from the rows that start one (wrap index 0). lineSources is not
   // used: Code maps it to source lines, which differ from the drawn text where concealment hides code fences.
   let first = row

@@ -36,13 +36,19 @@ export function tableCellAt(target: unknown, x: number, y: number): CellText | u
     const view = cell.textBufferView
     const buffer = cell.textBuffer
     const info = view.lineInfo
-    return {
+    const result = {
       info,
       text: () => view.getPlainText(),
       tab: () => buffer.getTabWidth(),
       row: y - target.y - (table._layout.rowOffsets[hit.rowIdx]! + 1 + target.cellPaddingY),
       col: x - target.x - (table._layout.columnOffsets[hit.colIdx]! + 1 + target.cellPaddingX),
     }
+    // Numbers of another type would not throw, but could point the click at other text.
+    const valid =
+      Number.isInteger(result.row) &&
+      Number.isInteger(result.col) &&
+      [info.lineStartCols, info.lineWidthCols, info.lineWraps].every((list) => Array.isArray(list) && list.every(Number.isInteger))
+    return valid ? result : undefined
   } catch {
     return
   }

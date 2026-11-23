@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { CodeRenderable, MarkdownRenderable, SyntaxStyle, TextTableRenderable, type Renderable } from "@opentui/core"
-import { createTestRenderer, ManualClock } from "@opentui/core/testing"
+import { createTestRenderer, ManualClock, setRendererCapabilities } from "@opentui/core/testing"
 import { clickedPath, clickedText } from "../../src/ui/path-click"
 import { reveal } from "../../src/ui/reveal"
 import { tableCellAt } from "../../src/ui/table-cell"
@@ -38,11 +38,14 @@ async function draw(
     width?: number
     padding?: { x: number; y: number }
     platform?: "win32" | "linux"
+    /** The terminal's width method; set before anything is drawn, as a terminal reports it at startup. */
+    widthMethod?: "wcwidth"
   } = {},
 ) {
   const width = options.width ?? 50
   const clock = new ManualClock()
   const app = await createTestRenderer({ width, height: 24, clock })
+  if (options.widthMethod) setRendererCapabilities(app.renderer, { unicode: options.widthMethod })
   const style = SyntaxStyle.fromStyles({ default: { fg: "#ffffff" } }, app.renderer.nativeScene)
   const node =
     options.kind === "code"
@@ -132,7 +135,8 @@ test("OpenTUI 0.8.0 table internals that table-cell.ts reads are still there and
 test("missing internals make a table click do nothing, never throw", async () => {
   using view = await draw(table)
   const grid = view.grid! as unknown as Record<string, unknown>
-  const [x, y] = view.find("alpha.txt")
+  // The first character of the path: the cell's column 0.
+  const [x, y] = view.find(alpha)
   expect(tableCellAt(grid, x, y)).toBeDefined()
   for (const [key, value] of [
     ["getCellAtLocalPosition", undefined],
@@ -145,6 +149,10 @@ test("missing internals make a table click do nothing, never throw", async () =>
     ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: {}, getPlainText: () => "x" }, textBuffer: { getTabWidth: () => 2 } })))],
     ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: { lineStartCols: [0], lineWidthCols: [99], lineWraps: [0] }, getPlainText: () => undefined }, textBuffer: { getTabWidth: () => 2 } })))],
     ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: { lineStartCols: [0n], lineWidthCols: [99], lineWraps: [0] }, getPlainText: () => "x" }, textBuffer: { getTabWidth: () => 2 } })))],
+    // Strings would not throw but would point the click at other text.
+    ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: { lineStartCols: ["1"], lineWidthCols: [99], lineWraps: [0] }, getPlainText: () => "C:\\x.txt" }, textBuffer: { getTabWidth: () => 2 } })))],
+    ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: { lineStartCols: [0], lineWidthCols: [99], lineWraps: [0] }, getPlainText: () => "a\tC:\\x.txt" }, textBuffer: { getTabWidth: () => "2" } })))],
+    ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: { lineStartCols: [0], lineWidthCols: [99], lineWraps: [0] }, getPlainText: () => "C:\\x.txt" }, textBuffer: { getTabWidth: () => { throw new Error("changed") } } })))],
   ] as const) {
     const saved = grid[key]
     grid[key] = value
@@ -252,4 +260,20 @@ test("a table in reasoning text, drawn as text, is clicked as text", async () =>
   const [x, y] = view.find("alpha.txt")
   expect((await view.click(x, y))?.at(-1)).toBe(alpha)
   expect(await view.click(...view.find("alpha "))).toBeUndefined()
+})
+
+test("on a terminal that measures with wcwidth, clicks follow the cells it paints", async () => {
+  // A family emoji is two cells under "unicode" and more under "wcwidth".
+  const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}"
+  using view = await draw(`| Who |\n| --- |\n| ${family} ${alpha} |\n\nDone`, { width: 80, widthMethod: "wcwidth" })
+  expect(view.app.renderer.widthMethod).toBe("wcwidth")
+  const [, y] = view.find("alpha.txt")
+  const cells = (view.grid as unknown as { _cells: { textBufferView: { lineInfo: { lineWidthCols: number[] } } }[][] })
+    ._cells[1]![0]!.textBufferView.lineInfo.lineWidthCols[0]!
+  expect(cells).toBeGreaterThan(alpha.length + 3) // the emoji takes more than two cells
+  const left = view.grid!.x + 2 // border and padding
+  const at = left + cells - alpha.length
+  expect(await view.click(at - 1, y)).toBeUndefined()
+  expect((await view.click(at, y))?.at(-1)).toBe(alpha)
+  expect((await view.click(at + alpha.length - 1, y))?.at(-1)).toBe(alpha)
 })
