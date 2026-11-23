@@ -2,7 +2,8 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
 import { lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
-import { captureLaunch, checkCandidates, checkNativeBun, cleanCommit, gitDiagnostic, gitRead, linuxAttachRecipe, optionalPowerShellDirectory } from "../source.ts"
+import { fileURLToPath } from "node:url"
+import { captureLaunch, checkCandidates, checkNativeBun, cleanCommit, gitDiagnostic, gitRead, linuxAttachRecipe, optionalPowerShellDirectory, samePendingBuild, workingSource } from "../source.ts"
 import { assertFreshHome, assertOwnedLocation, assertTestPaths, ensureStateRoot, noRedirect, pathWithin, samePath, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, validateLaunch, viewerRootHints } from "../state.ts"
 import { TEST_ROOT, fixtureLaunch, fixtureScope } from "./fixtures.ts"
 
@@ -270,6 +271,112 @@ test("source-name scan distinguishes ignored load candidates from installed/data
   await expect(checkCandidates(root, git, { home })).rejects.toThrow("untracked load candidate packages/cli/src/.state/also-source.ts")
 })
 
+test("working-source receipt admits dirty and Git-less trees but preserves exact path custody", async () => {
+  const root = await temp(TEST_ROOT), skill = join(root, "acf", "skills", "sub-instance-interlink"), cli = join(root, "packages", "cli"), src = join(cli, "src")
+  const home = join(root, "fixture-git-home"), config = { home }
+  for (const path of [skill, src, home]) await mkdir(path, { recursive: true })
+  const git = Bun.which("git")
+  if (!git) throw new Error("Git required for the shipped source-test fixtures")
+  const run = (...args: string[]) => fixtureGit(git, root, config, ...args)
+  const entry = join(src, "index.ts"), extra = join(src, "runtime.asset"), docs = join(root, "README.md")
+  for (const [file, bytes] of [[entry, "export {}"], [join(cli, "package.json"), "{}"], [docs, "tracked"], [join(root, ".gitignore"), "*.asset\n"]])
+    await writeFile(file!, bytes!)
+  const snapshot = () => workingSource(root, git, config)
+  run("init", "--quiet"); run("add", "--", ".gitignore", "README.md", "packages")
+  const digest = expect.stringMatching(/^[a-f0-9]{64}$/)
+  expect(await snapshot()).toMatchObject({ commit: null, source: { state: "dirty", digest } })
+  run("-c", "user.name=Source fixture", "-c", "user.email=fixture@invalid", "commit", "--quiet", "-m", "source")
+  const clean = await snapshot()
+  expect(clean).toEqual({ commit: cleanCommit(root, git, config) })
+  const paths = { packageDir: cli, entry, preload: join(root, "node_modules", "fixture", "preload.js") }
+  expect(await workingSource(root, git, config, { candidateBytes: 1 })).toEqual(clean)
+  await writeFile(docs, "tracked change")
+  const edited = await snapshot()
+  expect(edited).toMatchObject({ commit: clean.commit, source: { state: "dirty", digest } })
+  const timed = await workingSource(root, git, config, { gitMs: 0 })
+  expect(timed).toEqual({ commit: null, source: { state: "dirty", digest: "unavailable", reason: "git-deadline" } })
+  if (process.platform === "linux") {
+    // A started Git child that exceeds the deadline must reach the same fallback, not just a pre-spawn check.
+    const slowGit = join(root, "slow-git"), entered = join(root, "git-entered")
+    await writeFile(slowGit, "#!/bin/sh\nprintf entered > git-entered\nexec /usr/bin/sleep 5\n", { mode: 0o700 })
+    expect(await workingSource(root, slowGit, config, { gitMs: 350 })).toEqual(timed)
+    expect(await readFile(entered, "utf8")).toBe("entered")
+  }
+  // A later look may add evidence, but can't make the original uncertain sample look clean or change the source paths.
+  expect(samePendingBuild({ ...paths, ...timed }, { ...paths, ...edited })).toBe(true)
+  expect(samePendingBuild({ ...paths, ...timed }, { ...paths, ...clean })).toBe(true)
+  expect(samePendingBuild({ ...paths, ...edited }, { ...paths, ...timed })).toBe(true)
+  expect(samePendingBuild({ ...paths, ...clean }, { ...paths, ...timed })).toBe(false)
+  expect(samePendingBuild({ ...paths, ...timed }, { ...paths, entry: join(src, "other.ts"), ...edited })).toBe(false)
+  run("add", "--", "README.md")
+  const staged = await snapshot()
+  expect(staged.source?.digest).not.toBe(edited.source?.digest)
+  await writeFile(extra, Buffer.from([0, 0xff, 1]))
+  const withExtra = await snapshot()
+  expect(withExtra.source?.digest).not.toBe(staged.source?.digest)
+  const capped = await workingSource(root, git, config, { candidateBytes: 2 })
+  expect(capped).toMatchObject({ commit: clean.commit, source: { state: "dirty", digest, partial: true, reason: "candidate-byte-limit" } })
+  expect(samePendingBuild({ ...paths, ...capped }, { ...paths, ...capped })).toBe(true)
+  expect(samePendingBuild({ ...paths, ...capped }, { ...paths, ...withExtra })).toBe(false)
+  await writeFile(extra, Buffer.from([0, 0xff, 2]))
+  expect((await snapshot()).source?.digest).not.toBe(withExtra.source?.digest)
+  run("update-index", "--assume-unchanged", "packages/cli/src/index.ts")
+  const hidden = await snapshot()
+  await writeFile(entry, "export const changed = true")
+  expect((await snapshot()).source?.digest).not.toBe(hidden.source?.digest)
+  const archive = () => workingSource(root, undefined)
+  const noGit = await archive()
+  expect(noGit).toMatchObject({ commit: null, source: { state: "no-git", digest } })
+  expect((await workingSource(root, undefined, undefined, { candidateBytes: 1 })).source).toMatchObject({ state: "no-git", partial: true })
+  await writeFile(entry, "export const changed = false")
+  expect((await archive()).source?.digest).not.toBe(noGit.source?.digest)
+  await symlink(src, join(skill, "redirected-source"), process.platform === "win32" ? "junction" : "dir")
+  await expect(snapshot()).rejects.toThrow("redirected in-scope path")
+  await expect(archive()).rejects.toThrow("redirected in-scope path")
+})
+
+test("a PATH without rg still captures a launch and notes it once, but Linux cannot proceed without ss", async () => {
+  const root = await temp(TEST_ROOT), tools = join(root, "selected-tools"), blank = join(root, "no-tools"), script = join(root, "capture.ts")
+  await mkdir(tools); await mkdir(blank)
+  const win = process.platform === "win32"
+  if (!win) {
+    const ss = Bun.which("ss")
+    if (!ss) throw new Error("The Linux positive control needs ss")
+    await symlink(ss, join(tools, "ss"))
+  }
+  await writeFile(script, `
+    import { captureLaunch, noteMissingRipgrep } from ${JSON.stringify(new URL("../source.ts", import.meta.url).href)}
+    try {
+      const launch = captureLaunch(${JSON.stringify(scope.scratch)})
+      noteMissingRipgrep(launch); noteMissingRipgrep(launch)
+      console.log(JSON.stringify({ missing: launch.ripgrepMissing ?? false, path: launch.path }))
+    } catch (error) { console.error(error.message); process.exitCode = 1 }
+  `)
+  const config = fileURLToPath(new URL("../../bunfig.toml", import.meta.url))
+  const run = (path: string) => Bun.spawnSync([process.execPath, `--config=${config}`, "--no-env-file", "--no-install", script], {
+    cwd: root, env: { PATH: path, SystemRoot: process.env.SystemRoot, TEMP: root, TMPDIR: root }, timeout: 8_000,
+  })
+  const missing = run(tools)
+  if (missing.exitCode !== 0) throw new Error(missing.stderr.toString())
+  expect(JSON.parse(missing.stdout.toString()).missing).toBe(true)
+  expect(missing.stderr.toString().trim().split(/\r?\n/)).toEqual([
+    "Interlink: ripgrep (rg) was not found on PATH. Launch continues; grep and glob will fail in a fresh scratch home.",
+  ])
+  if (!win) {
+    const refused = run(blank)
+    expect(refused.exitCode).toBe(1)
+    expect(refused.stdout.toString()).toBe("")
+    expect(refused.stderr.toString().trim()).toBe("required local ss executable not found on the installed toolchain PATH")
+  }
+  const search = join(tools, win ? "rg.exe" : "rg")
+  await writeFile(search, "fixture file only; never executed", { mode: 0o700 })
+  const present = run(tools)
+  if (present.exitCode !== 0) throw new Error(present.stderr.toString())
+  const selection = JSON.parse(present.stdout.toString())
+  expect(selection.missing).toBe(false); expect(selection.path.split(delimiter)).toContain(tools)
+  expect(present.stderr.toString()).toBe("")
+})
+
 test.skipIf(process.platform !== "linux")("only the known tracked type declaration alias is inventoried without following it", async () => {
   const root = await temp(), skill = join(root, "acf", "skills", "sub-instance-interlink"), app = join(root, "packages", "app")
   const home = join(root, "git fixture user")
@@ -306,4 +413,20 @@ test("only fresh setup is admitted; rebound global roots don't launder lexical p
   const alias = join(profile, "alternate project spelling")
   await symlink(dir, alias, process.platform === "win32" ? "junction" : "dir")
   await expect(assertOwnedLocation(home, alias)).rejects.toThrow(".opencode")
+})
+
+test("an ancestor can keep Claude settings and agent notes, not outside skill sources", async () => {
+  const root = await temp(TEST_ROOT), profile = join(root, "user profile"), project = join(profile, "project"), home = join(root, "owned")
+  for (const path of [project, home, join(profile, ".claude"), join(profile, ".agents")]) await mkdir(path, { recursive: true })
+  await writeFile(join(profile, ".claude", "settings.json"), "{}")
+  await writeFile(join(profile, ".agents", "notes.md"), "not a skill")
+  await expect(assertOwnedLocation(home, project)).resolves.toBeUndefined()
+  for (const name of [".claude", ".agents"]) {
+    const contained = join(home, name, "skills"), outside = join(profile, name, "skills")
+    await mkdir(contained, { recursive: true })
+    await expect(assertOwnedLocation(home, home)).resolves.toBeUndefined()
+    await mkdir(outside)
+    await expect(assertOwnedLocation(home, project)).rejects.toThrow(`Cannot isolate project configuration at ${outside}. Choose a project`)
+    await rm(outside, { recursive: true })
+  }
 })

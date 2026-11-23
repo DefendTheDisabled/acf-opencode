@@ -7,11 +7,12 @@ import { closeSync, openSync } from "node:fs"
 import { type Platform, type Registration, Target, bootInfo, endpoint, platformFor, readRegistration, unavailable } from "./target.ts"
 import { ContractError, type Fetcher, demand, record, stable } from "./wire.ts"
 import { type Build, type HomeState, type Identity, type LaunchDescription, type Lock, type ProcessProbe, type ServerLease, type Stamp,
-  PORT_TAKEN_BEFORE_LAUNCH, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, assertFreshHome, assertOwnedLocation, atomicJson, assertLock, currentServer,
-  ensureStateRoot, homeDirectory, id, nativeFile, noRedirect, pathWithin, processProbe, readHome, requireStateRoot,
-  samePath, sampleProcess, saveHome, scratchHome, scratchPort, scratchRoot, stateRoot, withLock } from "./state.ts"
-import { bunArgv, captureLaunch, checkoutRoot, driverRecipe, nativeArgv, requireManagedHost, shellQuote, validateBuild } from "./source.ts"
+  PORT_TAKEN_BEFORE_LAUNCH, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, assertCreatingDriver, assertFreshHome, assertOwnedLocation, atomicJson, assertLock, currentServer,
+  earlierLinuxLaunch, ensureStateRoot, homeDirectory, id, nativeFile, noRedirect, pathWithin, processProbe, readHome, requireStateRoot,
+  samePath, sampleProcess, saveHome, scratchHome, scratchPort, scratchRoot, sourceReceipt, stateRoot, withLock } from "./state.ts"
+import { bunArgv, captureLaunch, captureLinuxHost, checkoutRoot, driverRecipe, nativeArgv, noteMissingRipgrep, requireManagedHost, samePendingBuild, shellQuote, validateBuild } from "./source.ts"
 import { checkPowerShellPolicy, PowerShellPolicyError, windowsProof } from "./windows.ts"
+import { requireLocalLinuxPaths } from "./linux.ts"
 
 export { validateBuild }
 export const PORTS = Array.from({ length: 40 }, (_, index) => 28920 + index)
@@ -187,6 +188,7 @@ export function childMatches(lease: ServerLease, child: Identity): boolean {
 export async function predecessorsDead(state: HomeState, effects: Runtime): Promise<boolean> {
   for (const lease of state.generations) {
     if (lease.deathProven) continue // A later PID incarnation cannot resurrect positively dead history.
+    if (earlierLinuxLaunch(lease.launch)) continue // The owned local record predates this kernel. No comparison or signal to its old PIDs.
     // A spawn-intent crash without a recorded runner is indeterminate, not authority to replay boot recovery.
     if (lease.spawnIntent && !lease.runnerPid) return false
     if (lease.childSpawnIntent && !lease.childPid) return false // Crash after native spawn intent can hide an unregistered booting child.
@@ -205,8 +207,11 @@ async function proveDeaths(lock: Lock, state: HomeState, effects: Runtime): Prom
   await assertLock(lock)
   demand(lock.key === "home", "process death publication requires home admission lock")
   if (!await predecessorsDead(state, effects)) return false
-  if (state.generations.some((lease) => !lease.deathProven)) {
-    for (const lease of state.generations) lease.deathProven = true
+  // A prior boot can settle a missing-PID intent without inventing a sampled exit or changing its recorded evidence.
+  const recordable = state.generations.filter((lease) => !lease.deathProven &&
+    (!lease.spawnIntent || lease.runnerPid) && (!lease.childSpawnIntent || lease.childPid))
+  if (recordable.length) {
+    for (const lease of recordable) lease.deathProven = true
     await saveHome(lock, state)
   }
   return true
@@ -238,7 +243,8 @@ async function lifecycleAudit(lock: Lock, lease: ServerLease, operation: string,
 export function lifecycleReceipt(home: string, lease: ServerLease, owner: string | null = null): Record<string, unknown> {
   return { class: "agent-task", port: lease.port, home, instanceId: lease.instanceId, generation: lease.generation,
     nativeID: lease.nativeID, owner, state: lease.state, packageDir: lease.build.packageDir, commit: lease.build.commit,
-    driver: lease.launch.driver, checkoutRoot: checkoutRoot(lease.build),
+    driver: lease.launch.driver, checkoutRoot: checkoutRoot(lease.build), source: sourceReceipt(lease.build),
+    ...(lease.launch.ripgrepMissing ? { ripgrep: "unavailable" } : {}),
     registrationFile: nativeFile(home), runnerPid: lease.runnerPid, childPid: lease.childPid, ptyShutdownUnconfirmed: lease.ptyShutdownUnconfirmed,
     deathProven: lease.deathProven === true, childExitProven: lease.childExitProven === true,
     logs: [`${lease.generation}-runner.log`, `${lease.generation}-service.log`].map((name) => join(homeDirectory(home), name)),
@@ -266,6 +272,7 @@ function reservation(value: unknown): Reservation {
 }
 async function readReservation(file: string): Promise<Reservation | undefined> {
   await noRedirect(file)
+  if (process.platform === "linux") await requireLocalLinuxPaths([file])
   return readFile(file, "utf8").then((text) => reservation(JSON.parse(text))).catch((error: unknown) => {
     if (record(error)?.code === "ENOENT") return undefined
     throw new Error("ambiguous port reservation; not reclaimed by age")
@@ -287,10 +294,13 @@ async function releaseReservation(lock: Lock, home: string, lease: ServerLease):
 // The recorded generation whose exact child wrote this registration: its bound native ID, or (a child cancelled before
 // binding) an unbound child whose spawn-handle exit or death is already proven. Anything else is unrecorded.
 function writerOf(state: HomeState, found: Registration): ServerLease | undefined {
-  return state.generations.find((lease) => lease.childPid === found.pid && Number(endpoint(found.url).port) === lease.port &&
-    (lease.nativeID ? lease.nativeID === found.id : lease.childExitProven === true || lease.deathProven === true))
+  const at = Number(endpoint(found.url).port)
+  const matches = state.generations.filter((lease) => lease.childPid === found.pid && lease.port === at)
+  // A bound incarnation is stronger evidence than an older unbound row with recycled PID/port numbers.
+  return matches.find((lease) => lease.nativeID === found.id) ??
+    matches.find((lease) => !lease.nativeID && (lease.childExitProven === true || lease.deathProven === true))
 }
-async function noUnknownRegistration(home: string, state: HomeState, effects: Runtime): Promise<void> {
+async function noUnknownRegistration(home: string, state: HomeState, effects: Runtime): Promise<string | undefined> {
   await noRedirect(nativeFile(home))
   if (!await readFile(nativeFile(home), "utf8").then(() => true).catch((error: unknown) => {
     if (record(error)?.code === "ENOENT") return false
@@ -298,9 +308,19 @@ async function noUnknownRegistration(home: string, state: HomeState, effects: Ru
   })) return
   const found = await readRegistration(nativeFile(home))
   const prior = writerOf(state, found)
-  demand(prior && (prior.deathProven || prior.childExitProven || (prior.child && gone(await effects.death(prior.child.pid, prior.child.processStartedAtMs)))),
+  demand(prior, "unrecorded/live/unknown native registration; no adoption, removal or successor")
+  if (earlierLinuxLaunch(prior.launch)) {
+    // An unbound record has no incarnation ID to establish that the file belongs to the dead writer.
+    if (!prior.nativeID) demand(await effects.absent(found.pid),
+      `an unbound earlier-boot registration names a PID still present or unknown on this boot (PID ${found.pid}); keep it until that process has exited and the port is free; do not stop the process or edit the registration`)
+    const census = await effects.probes.listeners(prior.port)
+    demand(census.known, `earlier-boot registration port ${prior.port} has unknown listeners; no removal or successor`)
+    demand(!census.pids.includes(found.pid), `earlier-boot registration port ${prior.port} still has PID ${found.pid}; no removal or successor`)
+    return found.id // The pending runner must see a *new* registration even if its child gets the same PID.
+  }
+  demand(prior.deathProven || prior.childExitProven || (prior.child && gone(await effects.death(prior.child.pid, prior.child.processStartedAtMs))),
     "unrecorded/live/unknown native registration; no adoption, removal or successor")
-  // An unbound writer is matched by PID+port alone: its PID must not be a current listener on that port.
+  // Same-boot unbound writer: only PID+port are known, so do not accept one that could still be listening.
   const census = prior.nativeID ? undefined : await effects.probes.listeners(prior.port)
   demand(!census || (census.known && !census.pids.includes(found.pid)), "unbound registration PID may be live on its port; no successor")
 }
@@ -320,6 +340,7 @@ export async function serveScratch(input: { home: string; database: string; pack
   const effects = runtime(input.effects, launch)
   if (!input.effects && !launch.linux) await checkPowerShellPolicy(launch.powershell)
   const build = await effects.build(input.packageDir, launch)
+  noteMissingRipgrep(launch)
   demand(input.port === undefined || input.port === "auto" || scratchPort(input.port), "scratch ports are only 28920..28959")
   const selected = input.port === undefined || input.port === "auto" ? PORTS : [input.port]
   await ensureStateRoot() // Resolve the control marker before writing any home-lock artifact.
@@ -332,8 +353,11 @@ export async function serveScratch(input: { home: string; database: string; pack
         const state: HomeState = found ?? { schemaVersion: 2, home, database: declared.database, revision: 0, generations: [], clients: [] }
         demand(samePath(state.database, declared.database), "home database binding changed")
         const current = currentServer(state)
-        if (current?.state === "listening" && current.child && !gone(await effects.death(current.child.pid, current.child.processStartedAtMs))) {
+        if (current?.state === "listening" && current.child && !earlierLinuxLaunch(current.launch) &&
+          !gone(await effects.death(current.child.pid, current.child.processStartedAtMs))) {
           demand(await predecessorsDead({ ...state, generations: state.generations.filter((item) => item !== current) }, effects), "older recorded generation remains alive/unknown")
+          demand(![current.build, build].some((sample) => sample.source?.partial || sample.source?.digest === "unavailable"),
+            "source sample incomplete; cannot prove this is the running build. Use its existing generation to collect or retire it.")
           demand(exact(current.build, build) && (input.port === "auto" || input.port === undefined || current.port === input.port), "recorded home/build/port differs; no replacement")
           return portLock(root, current, async () => {
             await assertReservation(home, current)
@@ -369,7 +393,7 @@ export async function serveScratch(input: { home: string; database: string; pack
             demand(old, "unrecorded same-home reservation; refusing")
           }
           await assertOwnedLocation(home, input.directory ?? home)
-          demand(exact(build, await effects.build(input.packageDir, launch)), "source changed before runner launch")
+          demand(samePendingBuild(build, await effects.build(input.packageDir, launch)), "source changed before runner launch or its earlier clean sample could not be confirmed")
           // Mark every old process generation released, but preserve its identities and ALL work/hold evidence.
           for (const prior of state.generations) prior.state = "released"
           state.current = lease.generation; state.generations.push(lease)
@@ -438,9 +462,10 @@ export async function serverRunner(home: string, instanceId: string, generation:
   const declared = await scratchHome(home)
   const initial = await readHome(declared.home)
   const original = requireLease(initial, instanceId, generation)
+  assertCreatingDriver(original.launch) // Only the current launch may allocate or identify a live process.
   const effects = runtime(injected, original.launch)
   if (!injected && !original.launch.linux) await checkPowerShellPolicy(original.launch.powershell)
-  const owned: { child?: Child; publishing: boolean } = { publishing: false }
+  const owned: { child?: Child; publishing: boolean; earlierRegistration?: string } = { publishing: false }
   try {
     // The port namespace is bound in the home record; a different caller override cannot split admission.
     const child = await withLock(homeDirectory(home), expectation(original), async (lock) => portLock(original.controlRoot, original, async () => {
@@ -454,7 +479,7 @@ export async function serverRunner(home: string, instanceId: string, generation:
         await effects.death(lease.allocator.pid, lease.allocator.processStartedAtMs) === "alive-match" &&
         (lease.runnerPid === undefined || lease.runnerPid === runner.pid), "runner PID/start/source/allocator lineage unknown")
       const build = await effects.build(lease.build.packageDir, lease.launch, { quietBunNote: true })
-      demand(exact(build, lease.build), "source changed before child launch")
+      demand(samePendingBuild(lease.build, build), "source changed before child launch or its earlier clean sample could not be confirmed")
       lease.runnerPid = runner.pid; lease.runner = runner
       lease.state = "starting"; await saveHome(lock, state!)
       // Recheck EVERY predecessor, including a draining child whose native registration is already gone.
@@ -468,6 +493,9 @@ export async function serverRunner(home: string, instanceId: string, generation:
         await saveHome(lock, state!).catch(() => undefined)
       }
       demand(occupancy.known && occupancy.pids.length === 0, "listener appeared before owned child spawn")
+      if (prior.generations.some((item) => earlierLinuxLaunch(item.launch))) {
+        owned.earlierRegistration = await noUnknownRegistration(home, prior, effects)
+      }
       await assertOwnedLocation(home, home)
       await launchRoots(home, declared.database, build, lease.launch)
       lease.childSpawnIntent = true; await saveHome(lock, state!)
@@ -493,9 +521,11 @@ export async function serverRunner(home: string, instanceId: string, generation:
         if (!current.child) { owned.publishing = true; current.child = identity; await saveHome(lock, fresh!) }
         const registration = await readRegistration(nativeFile(home)).catch(() => undefined)
         if (!registration) return false
+        if (!current.nativeID && registration.id === owned.earlierRegistration) return false
         if (!current.nativeID && registration.pid !== child.pid) { // A recorded predecessor's stale file: only positive life refuses.
           const old = writerOf(fresh!, registration)
-          if (old && (old.deathProven || old.childExitProven || !old.child || await effects.death(old.child.pid, old.child.processStartedAtMs) !== "alive-match")) return false
+          if (old && (earlierLinuxLaunch(old.launch) || old.deathProven || old.childExitProven || !old.child ||
+            await effects.death(old.child.pid, old.child.processStartedAtMs) !== "alive-match")) return false
         }
         if (registration.pid !== child.pid || Number(endpoint(registration.url).port) !== current.port ||
           (current.nativeID && current.nativeID !== registration.id)) throw new BindingRefusal("native publication is not the actual spawned child")
@@ -573,31 +603,40 @@ export async function connectScratch(home: string, directory: string, expected: 
   return Target.connect(nativeFile(declared.home), directory, { ...expected, probes: injected?.probes, fetcher: effects.fetcher,
     ownedHome: true, stopping })
 }
-export async function recoverScratch(input: { home: string; instanceId: string; generation: string;
-  effects?: Runtime }): Promise<Record<string, unknown>> {
+type RecoverInput = { home: string; instanceId: string; generation: string; effects?: Runtime }
+async function recoverRecorded(input: RecoverInput, retiring?: { owner?: string; reason?: string }): Promise<Record<string, unknown>> {
   requireManagedHost()
   const declared = await scratchHome(input.home)
   const selected = requireLease(await readHome(declared.home), input.instanceId, input.generation)
-  const effects = runtime(input.effects, selected.launch)
+  const earlier = earlierLinuxLaunch(selected.launch)
+  demand(!retiring || earlier, "the earlier-boot generation changed; no retirement")
+  // A previous boot's ss path need not still exist. Probe current listeners with the current native tool, never the old path.
+  const effects = runtime(input.effects, earlier && !input.effects ? { ...selected.launch, linux: captureLinuxHost() } : selected.launch)
   if (!input.effects && !selected.launch.linux) await checkPowerShellPolicy(selected.launch.powershell)
   return withLock(homeDirectory(declared.home), EMPTY, async (homeLock) => {
     const state = await readHome(declared.home)
     const lease = requireLease(state, input.instanceId, input.generation)
     return portLock(lease.controlRoot, lease, async (lock) => {
+      const authority = retiring ? retirementAuthority(lease, state!, retiring.owner, retiring.reason) : undefined
+      demand(!retiring || earlierLinuxLaunch(lease.launch), "the earlier-boot generation changed; no retirement")
       demand(await proveDeaths(homeLock, state!, effects), "recorded process/runner alive or unknown; work and records kept")
       await noUnknownRegistration(declared.home, state!, effects)
       const listeners = await effects.probes.listeners(lease.port)
       demand(listeners.known && listeners.pids.length === 0, "recovery listener census not positively empty")
       const operation = id("op")
-      await lifecycleAudit(homeLock, lease, operation, "intent", "recover")
+      const facts = retiring ? { requested: "retire", authority, earlierBoot: true } : earlier ? { earlierBoot: true } : {}
+      await lifecycleAudit(homeLock, lease, operation, "intent", "recover", facts)
       await cleanProcessMarks(state!, effects)
       lease.state = "released"; await saveHome(homeLock, state!)
       await releaseReservation(lock, declared.home, lease)
-      await lifecycleAudit(homeLock, lease, operation, "outcome", "recover", { processReleased: true })
-      return { ...lifecycleReceipt(declared.home, lease), recovered: true }
+      await lifecycleAudit(homeLock, lease, operation, "outcome", "recover", { ...facts, processReleased: true })
+      return { ...lifecycleReceipt(declared.home, lease), recovered: true, ...(earlier ? { earlierBoot: true } : {}), ...(retiring ? {
+        retired: true, killed: false, rootKilled: false, descendantsTerminated: 0, skippedUnverified: 0, vanished: 0,
+        results: "The recorded service was already gone after the Linux kernel restarted. No service was contacted or stopped; the exact dead records were settled." } : {}) }
     })
   }, "home")
 }
+export const recoverScratch = (input: RecoverInput): Promise<Record<string, unknown>> => recoverRecorded(input)
 export type Acceptance = { dependencies: string[]; active: string[]; incomplete: string[] }
 export type UseReport = Acceptance & { revision: number }
 // CP-ocp-088: open viewers, sessions running now and unknown states. Interlink keeps no work records: replies nobody
@@ -651,6 +690,7 @@ export async function retireScratch(input: { home: string; directory: string; in
   const declared = await scratchHome(input.home)
   const captured = await readHome(declared.home)
   const lease = requireLease(captured, input.instanceId, input.generation)
+  if (earlierLinuxLaunch(lease.launch)) return recoverRecorded(input, { owner: input.owner, reason: input.reason })
   const effects = runtime(input.effects, lease.launch)
   if (!input.effects && !lease.launch.linux) await checkPowerShellPolicy(lease.launch.powershell)
   const target = await connectScratch(declared.home, input.directory, input, input.effects, true)

@@ -380,6 +380,20 @@ describe("explicit loopback fixture", () => {
     }
   }, 30000)
 
+  test.skipIf(process.platform !== "win32")("protected ACL permits built-in Administrators but not nearby built-in Users", async () => {
+    const directory = root()
+    setupAcl({ action: "allow", path: directory, sid: "S-1-5-32-544", rights: "Modify" })
+    const child = mkdtempSync(join(directory, "inherits-admin-"))
+    const before = JSON.parse(setupAcl({ action: "inspect", path: directory }))
+    expect(before.aces.some((ace: { sid: string; type: string }) => ace.sid === "S-1-5-32-544" && ace.type === "AccessAllowed")).toBe(true)
+    await expect(requirePrivateWindowsDirectory(directory)).resolves.toBeUndefined()
+    await expect(requirePrivateWindowsDirectory(child, false)).resolves.toBeUndefined()
+    expect(JSON.parse(setupAcl({ action: "inspect", path: directory }))).toEqual(before)
+    setupAcl({ action: "allow", path: directory, sid: "S-1-5-32-545", rights: "Modify" })
+    await expect(requirePrivateWindowsDirectory(directory)).rejects.toThrow("its ACL allows S-1-5-32-545")
+    await expect(requirePrivateWindowsDirectory(child, false)).rejects.toThrow("its ACL allows S-1-5-32-545")
+  }, 20000)
+
   test.skipIf(process.platform !== "win32")("refuses a shared run folder before invoking Bun.serve", async () => {
     const hook = join(testArea(), "intercept.js")
     const loaded = join(testArea(), "intercept-loaded")

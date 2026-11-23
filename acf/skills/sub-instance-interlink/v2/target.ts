@@ -4,8 +4,8 @@ import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { type Fetcher, HttpError, NativeClient, demand, infoShape, record, stable } from "./wire.ts"
-import { type LaunchDescription, type ServerLease, type ViewerRootHints, TEST_MODE_ENV, TEST_ROOT_ENV, checkoutRoot, currentServer, homeDirectory, nativeFile,
-  noRedirect, readHome, samePath, pathWithin, scratchHome, sampleProcess, viewerRootHints } from "./state.ts"
+import { type LaunchDescription, type ServerLease, type ViewerRootHints, EARLIER_LINUX_SERVICE, TEST_MODE_ENV, TEST_ROOT_ENV, checkoutRoot, currentServer,
+  earlierLinuxLaunch, homeDirectory, nativeFile, noRedirect, readHome, samePath, pathWithin, scratchHome, sampleProcess, viewerRootHints } from "./state.ts"
 import { PowerShellPolicyError, windowsProof } from "./windows.ts"
 import { linuxListeners } from "./linux.ts"
 
@@ -81,6 +81,7 @@ export async function homeBinding(file: string): Promise<{ home: string; lease: 
   await noRedirect(authority)
   const declared = await scratchHome(home)
   const state = await readHome(home), lease = state && currentServer(state)
+  demand(!lease || !earlierLinuxLaunch(lease.launch), EARLIER_LINUX_SERVICE)
   demand(state && samePath(state.database, declared.database) && lease && lease.nativeID && lease.child && lease.runner,
     "partial/conflicting Interlink home binding; no caller-local ledger fallback")
   return { home, lease }

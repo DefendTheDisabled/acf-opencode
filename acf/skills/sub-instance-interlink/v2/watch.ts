@@ -9,20 +9,21 @@ import { dirname, basename, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { type Ledger, readLedger, validateLedger } from "../oc-interlink-v2.ts"
 import { commandMatches, scratchEnvironment, validateBuild, windowsTokens } from "./lifecycle.ts"
-import { assertCreatingDriver, bunArgv, captureLaunch, checkoutRoot, nativeArgv } from "./source.ts"
+import { assertCreatingDriver, bunArgv, captureLaunch, checkoutRoot, nativeArgv, noteMissingRipgrep, samePendingBuild } from "./source.ts"
 import { type Platform, Target, platform, readRegistration } from "./target.ts"
 import { type Fetcher, demand, record, sid, stable } from "./wire.ts"
-import { checkPowerShellPolicy } from "./windows.ts"
+import { checkPowerShellPolicy, WINDOWS_ONLY } from "./windows.ts"
 import { ensureWorkOwner, requireWorkOwner, resolveWatchWorkDir, workBase } from "./work-dir.ts"
 import { type WindowEffects, captureWatchWindow, focusRecordedWatches, focusWatchWindow, watchWindowName } from "../watch-window.ts"
 import { type Build, type ClientMark, type HomeState, type Identity, type LaunchDescription, type Lock, type ProcessProbe, type WatchDescriptor,
   STATE_ROOT_ENV, VIEWER_ROOT_ENVS, TEST_MODE_ENV, TEST_ROOT_ENV, atomicJson, defaultProcessProbe, ensureStateRoot, homeDirectory, id, nativeFile,
-  noRedirect, pathWithin, readHome, requireStateRoot, samePath, saveHome, scratchRoot, stateRoot, validateClientMark, viewerRootHints, withLock } from "./state.ts"
+  noRedirect, pathWithin, readHome, requireStateRoot, samePath, saveHome, scratchRoot, sourceReceipt, stateRoot, validateClientMark, viewerRootHints, withLock } from "./state.ts"
 
 export const WATCH = fileURLToPath(import.meta.url)
 export const ATTACH = fileURLToPath(new URL("./launch/attach-watch.ps1", import.meta.url))
 export { VIEWER_STATE_HOME_ENV } from "./state.ts"
 const RELEASED_REPAIR_LIMIT = 4
+const TERMINAL_REPLY_MS = 15_000, WATCH_ACK_MS = 60_000, MAX_WATCH_ACK_MS = 120_000
 const EMPTY = { expectedInstanceId: null, expectedGeneration: null, expectedTransitionVersion: null }
 const gone = (value: string): boolean => value === "dead" || value === "alive-mismatch"
 export type WatchMark = ClientMark & { watch: WatchDescriptor }
@@ -46,9 +47,9 @@ function runtime(injected?: WatchEffects): WatchEffects {
       const child = Bun.spawn(command, { env, cwd, stdin: "ignore", stdout: "ignore", stderr: "ignore" })
       child.unref() // A slow terminal host must not pin the invoking CLI; never terminate it.
       return new Promise<number>((done) => {
-        const timer = setTimeout(() => done(-1), 5_000)
+        const timer = setTimeout(() => done(-1), TERMINAL_REPLY_MS)
         void child.exited.then((code) => { clearTimeout(timer); done(code) }, () => { clearTimeout(timer); done(-1) })
-      }) // Clear the deadline on early exit; no routine five-second residual timer.
+      })
     },
     spawn: (command, env, cwd) => Bun.spawn(command, { env, cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit" }) }
 }
@@ -306,7 +307,8 @@ export function watchReceipt(item: WatchMark, file: string, publicationVerified 
     instanceId: item.watch.instanceId, originAttachGeneration: item.originGeneration, currentAttachedGeneration: "UNVERIFIED",
     targetKey: item.watch.targetKey, registrationFile: item.watch.registrationFile, publicationVerified,
     ...(item.watch.workDir ? { workDir: item.watch.workDir } : {}),
-    clientBuild: item.watch.build, driver: item.watch.launch.driver, checkoutRoot: checkoutRoot(item.watch.build),
+    clientBuild: item.watch.build, source: sourceReceipt(item.watch.build), driver: item.watch.launch.driver, checkoutRoot: checkoutRoot(item.watch.build),
+    ...(item.watch.launch.ripgrepMissing ? { ripgrep: "unavailable" as const } : {}),
     ledgerFile: file, runner: item.runner, child: item.child, childPid: item.childPid,
     activeMeans: "Exact runner/native-child process acknowledgment, not renderer/first-attach or server loaded-commit acceptance.",
     owner: null, warning: basename(file) === "servers.json" ? "Closing this client leaves the service and jobs running. Server death/reconnect does not release this target-keyed client blocker." :
@@ -314,14 +316,17 @@ export function watchReceipt(item: WatchMark, file: string, publicationVerified 
     cleanup: "Private state retained; disposable root retained until repairWatch proves BOTH runner and child exited.", ...(note ? { note } : {}) }
 }
 export class WatchError extends Error {
-  constructor(readonly receipt: ReturnType<typeof watchReceipt>) { super("watch not acknowledged; the receipt shows whether the exact client mark is kept or released; never kill terminal host, image or port") }
+  constructor(readonly receipt: ReturnType<typeof watchReceipt>) { super("Viewer acknowledgment not observed; inspect the exact receipt before acting.") }
 }
+// Only an unavailable adapter can turn an implicit task viewer into headless work. Other preflight refusals stay exact.
+export class ViewerUnavailable extends Error {}
 // Terminal, launch and build checks the CLI runs BEFORE any session, service, ledger, root or window effect.
 export async function watchPreflight(input: { packageDir?: string; terminal: string; root?: string; effects?: WatchEffects }): Promise<WatchPlan> {
   demand(input.terminal === "wt", "unsupported declared terminal; continue headless or request another terminal; no alternate opened")
+  if (process.platform !== "win32") throw new ViewerUnavailable(WINDOWS_ONLY)
   const effects = runtime(input.effects)
   const terminal = effects.terminal()
-  demand(terminal, "declared Windows Terminal unavailable; continue headless; no listener or alternate terminal started")
+  if (!terminal) throw new ViewerUnavailable("Windows Terminal is unavailable for the requested viewer; run headless or install Windows Terminal. Nothing was started.")
   const launch = windowsLaunch(effects.launch()) // Captured once here; the mark records this exact value and never recomputes it.
   const control = stateRoot(input.root ? { ...process.env, [STATE_ROOT_ENV]: input.root } : process.env)
   assertWatchArguments({ PowerShell: launch.powershell, "attach script": ATTACH, Bun: launch.bun, "Bun config": bunConfig(launch), "control root": control,
@@ -329,6 +334,7 @@ export async function watchPreflight(input: { packageDir?: string; terminal: str
   await effects.policy(launch.powershell) // Shared read-only execution-policy check: a Group Policy block is named here, before any record exists.
   const build = await effects.build(input.packageDir, launch)
   demand(input.packageDir === undefined || samePath(build.packageDir, input.packageDir), "explicit native client source differs from the validated checkout; nothing started")
+  noteMissingRipgrep(launch)
   return { build, terminal, launch }
 }
 export async function watchManaged(target: Target, input: { sessionID: string; packageDir?: string; terminal: string;
@@ -370,9 +376,9 @@ export async function watchManaged(target: Target, input: { sessionID: string; p
     await target.verify() // A replaced/dead server cannot cause native missing-SID reservation at launch.
     demand(samePath((await target.client.getSession(input.sessionID)).location.directory, target.directory), "session changed before window launch")
     const command = [terminal, "-w", watchWindowName(item.dependencyId), "new-tab", "--", ...shellCommand(file, item)]
-    demand(await effects.open(command, clientEnvironment(paths, build, process.env, launch), paths.disposable) === 0,
-      "terminal launcher outcome unknown; no hidden fallback")
-    const deadline = effects.now() + Math.min(15_000, Math.max(1, input.timeoutMs ?? 15_000)) // Native walk: cold ACK took 7-8 s.
+    // wt.exe's exit is not the native client's ACK. A slow or uncertain launcher can still open the exact window.
+    await effects.open(command, clientEnvironment(paths, build, process.env, launch), paths.disposable)
+    const deadline = effects.now() + Math.min(MAX_WATCH_ACK_MS, Math.max(1, input.timeoutMs ?? WATCH_ACK_MS))
     do {
       const current = await readWatch(file, item.dependencyId)
       if (current.child) return watchReceipt(current, file, true, paths) // Acknowledged (active, or since exited).
@@ -381,8 +387,11 @@ export async function watchManaged(target: Target, input: { sessionID: string; p
     } while (effects.now() < deadline)
   } catch { /* The pending record may already have a live runner. Never compensate with stop/restart/release. */ }
   const kept = await update(file, item, (current) => { if (current.state === "pending") current.state = "lifecycle-ambiguous" }).catch(() => undefined)
-  throw new WatchError(watchReceipt(kept ?? item, file, !!kept, paths, "No runner acknowledgment before the deadline. The window may still be starting, or may show a PowerShell, Windows Terminal or " +
-    "Group Policy error. The mark is held, not released: close that window yourself if it stays, then repair-dependency once its processes are gone."))
+  if (kept?.child) return watchReceipt(kept, file, true, paths) // The runner may acknowledge as the deadline is handled.
+  const note = kept?.state === "released" ? "The viewer exited without an acknowledgment. No working viewer was proved." :
+    "No viewer acknowledgment was observed. This exact window may still attach; check it before taking any action. " +
+    "The mark stays held while its processes are unresolved. Do not close a working window or start another watch as a retry; use repair-dependency only after both processes are gone."
+  throw new WatchError(watchReceipt(kept ?? item, file, !!kept, paths, note))
 }
 export async function watchRunner(file: string, dependency: string, injected?: WatchEffects): Promise<void> {
   const effects = runtime(injected)
@@ -390,7 +399,7 @@ export async function watchRunner(file: string, dependency: string, injected?: W
   const paths = await prepare(initial, basename(file) === "servers.json")
   // Revalidate before the real spawn. The CLI's preflight already owns the advisory.
   const build = await effects.build(initial.watch.build.packageDir, initial.watch.launch, { quietBunNote: true })
-  demand(stable(build) === stable(initial.watch.build), "client build changed before attach")
+  demand(samePendingBuild(initial.watch.build, build), "client build changed before attach or its earlier clean sample could not be confirmed")
   const runner = await effects.probes.process(process.pid) as Identity | undefined
   const shell = runner?.parentPid ? await effects.probes.process(runner.parentPid) as Identity | undefined : undefined
   demand(runner && shell && runnerAcknowledged(initial, file, runner, shell), "actual watch runner/source/time/shell lineage unverified")

@@ -19,7 +19,7 @@ Use your host's native subagent delegation for ordinary same-service work and th
 
 ## OpenCode v2
 
-Use `oc-interlink-v2.ts` in this skill's directory (`$IL2`) with the `bunfig.toml` next to it (`$ILCFG`). It reaches a session by ID and never starts, restarts or stops an unowned home's service. For an owned scratch home, run the driver from the checkout you want to test and commit your source changes before launch. Run every command for that generation with the driver copy that created it, named in the receipt. See **Owned scratch homes** in `references/instance-lifecycle-v2.md`.
+Use `oc-interlink-v2.ts` in this skill's directory (`$IL2`) with its adjacent `bunfig.toml` (`$ILCFG`). It reaches a session by ID and never starts, restarts or stops an unowned home's service. For an owned scratch home, invoke the driver in the source tree you want to run; a launch receipt distinguishes clean, dirty and no-Git source. Use the exact driver copy in the receipt for that generation. See **Owned scratch homes** in `references/instance-lifecycle-v2.md`.
 
 In the PowerShell examples, set `$IL2` to the driver's absolute path and `$ILCFG` to `Join-Path (Split-Path -Parent $IL2) 'bunfig.toml'`. See [Source and Bun for local launches](references/instance-lifecycle-v2.md#source-and-bun-for-local-launches) for the Bun requirement.
 
@@ -85,7 +85,7 @@ On v2, scratch homes included, a busy session takes a message at its next step a
 
 ## Interrupt
 
-`interrupt --session <id>` stops that session's current turn, as OpenCode's interrupt key does. It exists for the user's console: **agents do not run it**, including on their own subagents, until native multi-caller provides that control. It stops no server and closes no window. V2 keeps queued prompts parked and may resume waiting steering input at once. `stopped` and `not-running` are observations, not proof of cause; `active` means activity was still observed after the request. On `unknown`, inspect before asking again. An interrupted turn can leave a `collect` unresolved and ISC's idle time unknown.
+`interrupt --session <id>` stops that session's current turn and its running subagents in one step through OpenCode's stable interrupt route. It exists for the user's console: **agents do not run it**, including on their own subagents, until native multi-caller provides that control. It stops no server and closes no window. V2 keeps queued prompts parked and may resume waiting steering input at once. `stopped` and `not-running` are observations, not proof of cause; `active` means activity was still observed after the request. On `unknown`, inspect before asking again. An interrupted turn can leave a `collect` unresolved and ISC's idle time unknown.
 
 ## Dev/test feedback loops
 

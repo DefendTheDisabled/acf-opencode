@@ -13,7 +13,7 @@ import { type ClientMark, TEST_MODE_ENV, assertOwnedLocation, noRedirect, requir
 import { type Address, Target, endpoint, ownTarget } from "./v2/target.ts"
 import { describeService, querySession, senderIdentity, senderMessage, sessionRoot, sessionReadFields, subtreeBusy } from "./v2/query.ts"
 import { type Runtime, LifecycleError, connectScratch, handoffScratch, recoverScratch, retireScratch, serveScratch, serverRunner } from "./v2/lifecycle.ts"
-import { type WatchEffects, WatchError, assertWatchArguments, focusManaged, repairWatch, watchManaged, watchPreflight } from "./v2/watch.ts"
+import { type WatchEffects, ViewerUnavailable, WatchError, assertWatchArguments, focusManaged, repairWatch, watchManaged, watchPreflight } from "./v2/watch.ts"
 import { inspectSession, rawRead, renderInspection, renderNativeProgress } from "./v2/diagnostics.ts"
 import { driverRecipe, requireManagedHost, shellQuote as quote } from "./v2/source.ts"
 import { requireWindows } from "./v2/windows.ts"
@@ -288,17 +288,18 @@ export function wantsFast(command: string, flags: Record<string, string>, compos
 const HELP = "oc-interlink-v2: a client of one v2 home's service. By default it uses your own home (your session must be running there); --service-file F names another home. " +
   "Sessions are addressed by ID: send --session S \"text\" (a message, taken in at S's next step); task --session S \"text\" (new work, waits until S is idle); task --directory D \"text\" (a new root session). " +
   "collect --session S --message M [--wait N]; busy --session S [--message M]; where --session S; status [--session S]; info/read/inspect --session S; watch --session S (opens S's root); focus --session S (existing root watch only, no watch fallback). " +
-  "interrupt --session S [--service-file F] [--json] serves the user's console only; agents do not run it. It stops a turn, never a server/window. Its receipt route is always null on v2. Unknown means inspect, not automatic retry. " +
+  "interrupt --session S [--service-file F] [--json] serves the user's console only; agents do not run it. OpenCode's stable interrupt route stops the turn and its running subagents in one step, never a server/window. Its receipt route is always null on v2. Unknown means inspect, not automatic retry. " +
   "--steer/--queue override delivery. --message-id M resends the SAME text under the same ID. --directory on a session command only checks it. IDs go to stderr before any effect. " +
-  "task is sync with a viewer by default; use --headless or --async on Linux. Tracked viewers are Windows-only (--terminal wt); on Ubuntu 24.04/WSL2, status --session S prints a native attach command for your isolated terminal, not a managed window. " +
+  "A synchronous task uses a viewer when available, otherwise continues headless. A requested viewer needs Windows Terminal (--terminal wt). On Linux, status --session S prints a native attach command for your isolated terminal, not a managed window. " +
   "read: --last 1..200 | --cursor C | --since N, --text-only, --wait S. inspect: --scan-messages 1..200. " +
-  "--fast applies only where a session is created. Owned scratch homes (Windows and Ubuntu 24.04/WSL2): serve/task --home H --db absoluteDB --port auto|28920..28959; --package-dir, if passed, must name this driver's containing checkout. Existing commands take exact --instance/--generation. Linux retirement is graceful only. " +
+  "--fast applies only where a session is created. Owned scratch homes (Windows and Linux): serve/task --home H --db absoluteDB --port auto|28920..28959; --package-dir, if passed, must name this driver's containing source tree. Existing commands take exact --instance/--generation. Linux retirement is graceful only. " +
   "repair-dependency --ledger L --dependency D cleans a viewer after its runner and client exit. retire-instance/recover-instance/handoff require --home. Interlink never starts, restarts or stops an unowned home's service; lifecycle is confined to marked owned scratch homes."
 async function runMain(args: string[], injected?: Runtime, watchEffects?: WatchEffects): Promise<number | void> {
   demand((!injected && !watchEffects) || process.env[TEST_MODE_ENV] === "1", "injected CLI lifecycle/watch effects are test-only")
   const parsed = parseArgs(args)
   const flags = parsed.flags
   const watching = wantsWatch(parsed.command, flags)
+  const implicitViewer = parsed.command === "task" && flags.watch === undefined && flags.terminal === undefined
   if (["help", "-h", "--help"].includes(parsed.command)) { console.log(HELP); return }
   const composed = parsed.command === "launch-instance" || (parsed.command === "serve" && watching)
   const lifecycle = !composed && ["serve", "server-runner", "stop", "retire-instance", "recover-instance", "handoff"].includes(parsed.command)
@@ -313,10 +314,11 @@ async function runMain(args: string[], injected?: Runtime, watchEffects?: WatchE
   demand(Number.isFinite(wait) && wait >= 0 && wait * 1_000 <= 2_147_483_647, "--wait must be bounded nonnegative seconds")
   if (flags.port && !(flags.home && flags.port === "auto")) demand(/^\d+$/.test(flags.port) && Number(flags.port) >= 1 && Number(flags.port) <= 65_535, "invalid diagnostic port")
   const print = (value: unknown) => console.log(JSON.stringify(value, null, 2))
-  if (watching || ["focus", "repair-dependency"].includes(parsed.command)) requireWindows()
+  if (["focus", "repair-dependency"].includes(parsed.command)) requireWindows()
   if (lifecycle || composed || flags.home) requireManagedHost()
-  if (watching) assertWatchArguments({ home: flags.home, directory: flags.directory, database: flags.db,
-    "service registration": flags["service-file"], "source directory": flags["package-dir"] })
+  const watchArguments = { home: flags.home, directory: flags.directory, database: flags.db,
+    "service registration": flags["service-file"], "source directory": flags["package-dir"] }
+  if (watching && !implicitViewer) assertWatchArguments(watchArguments)
   if (parsed.command === "repair-dependency") { // Exact recorded ledger: works after server death/successor; never a server action.
     demand(flags.ledger && isAbsolute(flags.ledger) && flags.dependency && Object.keys(flags).every((key) => ["ledger", "dependency", "json"].includes(key)),
       "repair-dependency takes only the exact --ledger/--dependency from a watch receipt")
@@ -361,8 +363,12 @@ async function runMain(args: string[], injected?: Runtime, watchEffects?: WatchE
   demand(!(flags.port && !flags.home && write), "an unmanaged --port is diagnostics-only")
   // Window flags, build and declared terminal are all checked BEFORE any service, session, ledger or window effect.
   const terminal = flags.terminal ?? (process.env.OPENCODE_INTERLINK_TERMINAL || "wt")
-  const plan = watching ? await watchPreflight({ packageDir: flags["package-dir"], terminal, effects: watchEffects }) : undefined
-  if (watching) assertWatchArguments({ "resolved directory": directory })
+  const plan = watching ? await watchPreflight({ packageDir: flags["package-dir"], terminal, effects: watchEffects }).catch((error: unknown) => {
+    if (!implicitViewer || !(error instanceof ViewerUnavailable)) throw error
+    console.warn("Interlink: no managed viewer is available; this task will continue headless.")
+    return undefined
+  }) : undefined
+  if (plan) assertWatchArguments({ ...(implicitViewer ? watchArguments : {}), "resolved directory": directory })
   const fresh = flags.home && (parsed.command === "task" || composed) && !flags.instance && !flags.generation
   demand(!composed || fresh, `${parsed.command} starts or exactly reuses an owned scratch service; use watch for an existing generation`)
   const service = fresh ? await (async () => {
