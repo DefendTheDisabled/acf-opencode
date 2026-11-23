@@ -56,7 +56,13 @@ export type ServerInfoOutput = {
   readonly paths: { readonly tmp: string }
   readonly capabilities?: { readonly persistentPty?: boolean | undefined } | undefined
   readonly experimental?:
-    | { readonly eventStreamClients?: number | undefined; readonly eventStreamIDs?: ReadonlyArray<string> | undefined }
+    | {
+        readonly eventStreamClients?: number | undefined
+        readonly eventStreamIDs?: ReadonlyArray<string> | undefined
+        readonly paths?:
+          | { readonly config: string; readonly state: string; readonly configDirs: ReadonlyArray<string> }
+          | undefined
+      }
     | undefined
 }
 export type ServerInfoOperation<E = never> = () => Effect.Effect<ServerInfoOutput, E>

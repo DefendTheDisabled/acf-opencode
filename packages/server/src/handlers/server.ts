@@ -33,7 +33,8 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
             urls: info.urls(),
             paths: info.paths,
             capabilities: { persistentPty: PersistentPty.available },
-            experimental: { eventStreamClients: streams.length, eventStreamIDs: streams },
+            // ACF: CP-int-015. The service's own folders, beside the stream count.
+            experimental: { eventStreamClients: streams.length, eventStreamIDs: streams, paths: info.folders },
           }
         }),
       )

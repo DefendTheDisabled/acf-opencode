@@ -25470,6 +25470,33 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "paths": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "config": {
+                            "type": "string"
+                          },
+                          "state": {
+                            "type": "string"
+                          },
+                          "configDirs": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "required": ["config", "state", "configDirs"],
+                        "additionalProperties": false,
+                        "description": "Experimental: may change without compatibility guarantees. Absolute folders this service resolved when it started. `config` and `state` are its `opencode` folders under XDG_CONFIG_HOME and XDG_STATE_HOME, or their defaults, where tools that follow those variables, plugins included, keep their settings and state. `configDirs` are the global folders Core reads its own configuration from, lowest priority first: the system folder, then OPENCODE_CONFIG_DIR when set, else `config`. Folder paths only, never file contents."
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "additionalProperties": false
