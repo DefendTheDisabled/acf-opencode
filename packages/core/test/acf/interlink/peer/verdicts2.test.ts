@@ -476,6 +476,7 @@ routes.live(
           "local.held.entered": NOW + 1_000,
           "peer.held.exists": false,
           release: NOW + 4_000,
+          "peer.linked.exists": true,
           "local.linked.hooked": true,
           "local.linked.prompted": false,
           "local.after.prompted": true,
@@ -501,8 +502,19 @@ routes.live(
       expectFail("K-FI-S74", withFacts(run, { "local.linked.hooked": false }), "still held in the hook")
       yield* setRow(made, S, { created_at: NOW + 3_000 })
       expectFail("K-FI-S74", withRows(run, { a: yield* rowsNow(made) }), "prepared after K's branch went on")
+      // The case the old timestamp check passed: the native prompt landed at +21 s but its settler stamped
+      // `time_admitted` at +40 s, and the peer session was made only at +30 s, after the landing. The held reading saw
+      // no session.
       yield* setRow(made, S, { created_at: NOW + 30_000 })
-      expectFail("K-FI-S74", withRows(run, { a: yield* rowsNow(made) }), "before the native start's first prompt")
+      yield* setRow(made, T, { time_admitted: NOW + 40_000 })
+      const late = withFacts(withRows(run, { a: yield* rowsNow(made) }), { "peer.linked.exists": false })
+      expectFail("K-FI-S74", late, "made while the native start's first prompt was still held")
+      // The session seen, but the native prompt read as already landed after it: not the claim either.
+      expectFail(
+        "K-FI-S74",
+        withFacts(run, { "local.linked.hooked": false, "local.linked.prompted": true }),
+        "still held in the hook",
+      )
       // The plan: A's second boot holds K's branch at the prepass's cut, the held probes come before the release, and
       // the release before the linked reading.
       const steps = plans["K-FI-S74"].steps
@@ -516,6 +528,11 @@ routes.live(
       const release = steps.findIndex((step) => step.step === "release" && step.cut === "k.branch.after-prepass")
       expect(second < release && index("local.held") < release && index("peer.held") < release).toBe(true)
       expect(index("local.held") > second && release < index("linked.own")).toBe(true)
+      // The witness: the peer start's session read after linking, then the native prompt read, both before the wait
+      // in which the prompts land.
+      const landing = steps.findIndex((step) => step.step === "elapse" && step.ms > 20_000)
+      expect(index("linked.own") < index("peer.linked") && index("peer.linked") < index("local.linked")).toBe(true)
+      expect(index("local.linked") < landing && landing < index("local.after")).toBe(true)
     }),
 )
 

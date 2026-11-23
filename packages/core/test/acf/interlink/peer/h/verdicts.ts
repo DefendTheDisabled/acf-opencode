@@ -899,9 +899,10 @@ export const s72Kept = verdict("K-FI-S72 control", (judge) => {
 
 /**
  * K-FI-S74: A links while a native first preparation is still held past the shortened stage bound; the peer start
- * pending at the same boot is prepared from `classified`, beside it, its session made before the native prompt lands.
- * Below `classified` (K's branch held at its prepass's cut) the stage passes the peer start without preparing it and
- * holds the native start's first prompt in the hook; a run where the stage holds the peer start instead fails.
+ * pending at the same boot is prepared from `classified`, beside it, by K's worker in its own fiber: its session is
+ * seen while the native start's first prompt is still held, not after the stage let that prompt go. Below `classified`
+ * (K's branch held at its prepass's cut) the stage passes the peer start without preparing it and holds the native
+ * start's first prompt in the hook; a run where the stage holds the peer start instead fails.
  */
 export const s74 = verdict("K-FI-S74", (judge) => {
   const peer = judge.id("peer")
@@ -934,12 +935,19 @@ export const s74 = verdict("K-FI-S74", (judge) => {
   )
   const atA = judge.rows("a")
   judge.that(judge.receipt(atA, peer)?.decision === "accepted", "A: the peer start's receipt accepted")
+  // Native's session-created time (`il/projectors.ts:94`), stamped at the creation: no session was made before the
+  // release, which closes the gap between the held probe and the release's clock.
   const created = judge.peerRow(atA, peer)?.created_at ?? null
-  const admitted = atA.localRows.find((row) => row.id === local[0]!.id)?.time_admitted ?? null
   judge.that(created !== null && created >= release, "A: the peer start prepared after K's branch went on")
+  // S74's claim, witnessed rather than inferred from times: the peer start's session existed at a reading taken before
+  // the native start's prompt was read still held in the hook, so the session was made before that prompt landed. The
+  // native row's `time_admitted` cannot show this: the presence settler stamps it when it runs (`il/rows.ts:97-101`),
+  // which can be after the landing.
   judge.that(
-    created !== null && admitted !== null && created < admitted,
-    "A: the peer start's session made before the native start's first prompt landed",
+    judge.fact("peer.linked.exists") === true &&
+      judge.fact("local.linked.hooked") === true &&
+      judge.fact("local.linked.prompted") === false,
+    "the peer start's session made while the native start's first prompt was still held in the hook",
   )
 })
 
