@@ -19,7 +19,7 @@ export function nRows(windows: boolean) {
     hang: {
       id: "H-LEASE-HANG", lane: "instrumented",
       qualification: qualified(windows, "holder and contender both on the fixture-ancestry child",
-        "instrumented holder, ordinary CLI contender"),
+        "instrumented holder, ordinary CLI contender: no contender cut stream, so its untaken lease is source-backed"),
     },
     hangRetry: { id: "H-LEASE-HANG retry", lane: start },
     target: { id: "H-HELPER-TARGET", lane: start,
@@ -35,7 +35,12 @@ export function nRows(windows: boolean) {
     },
     database: {
       id: "H-HELPER-TARGET DB path", lane: start,
-      qualification: qualified(windows, "helper refusal ordinary; real start on the fixture-ancestry child", "ordinary"),
+      // The fixture environment and the saved config name the same database, so this is not a saved-env precedence test.
+      qualification: qualified(windows,
+        "shape parity (one database-shape check in helper and start), not saved-env precedence; helper refusal " +
+          "ordinary; real start on the fixture-ancestry child",
+        "shape parity (one database-shape check in helper and start), not saved-env precedence; ordinary: no cut " +
+          "stream, so the start's untaken lease is source-backed"),
     },
     renamed: {
       id: "H-ROOTS C-4 rename", lane: start,
@@ -326,6 +331,22 @@ export type BusyLine = {
   readonly holder:
     | { readonly kind: "start" | "helper"; readonly pid: number; readonly birth: string; readonly executable: string }
     | "unreadable"
+}
+
+/**
+ * The busy line's holder against the lease's own diagnostic record read just before (`network/store.ts:924-941,984-990`:
+ * kind `service` or `helper`, pid, birth, executable): the fields that differ, none when the line repeats that record
+ * (`server/src/interlink-peer.ts:63-67` renders `service` as "another start"). The record's `home` is its canonical
+ * spelling and is not a busy-line field. This compares two product statements, not the holder's OS birth witness.
+ */
+export function holderMismatches(holder: BusyLine["holder"], record: Readonly<Record<string, unknown>>) {
+  if (holder === "unreadable") return ["unreadable"]
+  return [
+    ...(record.kind === (holder.kind === "start" ? "service" : "helper") ? [] : ["kind"]),
+    ...(record.pid === holder.pid ? [] : ["pid"]),
+    ...(record.birth === holder.birth ? [] : ["birth"]),
+    ...(record.executable === holder.executable ? [] : ["executable"]),
+  ]
 }
 
 /**

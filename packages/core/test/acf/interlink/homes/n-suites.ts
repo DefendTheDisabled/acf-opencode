@@ -14,7 +14,8 @@ import { type Home, type Homes, type Owned, until } from "./home"
 import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel } from "./model"
 import {
-  alreadyPrivate, foreignState, freshGrants, hardLinkProblem, leaseBusy, markerProblems, matchedObservation, noMatch, nRows,
+  alreadyPrivate, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
+  noMatch, nRows,
   outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registrationRefusal, renamedCause, repairRefused, restored,
   retiredObservation, shapeRefusal, wrongDisabled,
 } from "./n-operands"
@@ -224,35 +225,53 @@ async function leaseHang(kit: NKit) {
         "The Windows holder did not acknowledge the fixture-ancestry wrapper")
       const holder = await liveIncarnation(homes, child)
       requireFact(!(await entry(a.registration)), "The holder registered before its lease cut")
+      const leases = path.join(homes.run.vault, "leases")
       const before = await leaseRecords(homes)
+      const rawBefore = await vaultFiles(leases)
       requireFact(before.length === 1 && before[0]!.record.kind === "service" && before[0]!.record.pid === holder.pid,
         "A's one lease diagnostic does not name the held start")
       const contender = windows ? controlled(homes, { type: "boot", fixtureAncestry: true }) : undefined
       const result = await homes.contend(child, contender, 90_000)
-      const elapsed = result.exitedAt - result.child.startedAt
       const busy = parseBusy(result.stderr)
       const still = await liveIncarnation(homes, child)
       const after = await leaseRecords(homes)
+      const rawAfter = await vaultFiles(leases)
+      const mismatched = holderMismatches(busy.holder, before[0]!.record)
+      // Windows: the contender's carrier took its plan (so its cut stream is live) and shows no lease cut. Linux's
+      // ordinary start has no cut stream: that it took no lease is source-backed, since a leased start returns before
+      // any Busy and only Busy exits 75 (`server/src/interlink-peer.ts:72,87-89`; `cli/src/server-process.ts:121-124`).
+      const acknowledged = contender?.events.some((event) => event.type === "fixture-ancestry")
+      const leaseCut = contender
+        ? contender.events.some((event) => event.type === "cut" && event.name === "n.lease.acquired")
+          ? "observed" : "absent on the acknowledged carrier stream"
+        : "no cut stream (ordinary Linux start); no lease taken is source-backed ordering, not a recorded negative"
       await record(homes, "n-h-lease-hang", {
         holder: { ...holder, cut: cut.sequence }, contender: { pid: result.child.process.pid, birth: result.child.birth,
-          code: result.code, elapsed, stdout: result.stdout, stderr: result.stderr, events: contender?.events },
-        busy, leaseRecords: { before, after },
+          witness: result.witness, code: result.code, stdout: result.stdout, stderr: result.stderr, events: contender?.events },
+        endToEnd: { ms: result.endToEndMs, label: "controller monotonic span, spawn request to observed exit; includes " +
+          "process start, preparation, IPC and observation latency; no timing credit" },
+        busy, sidecar: before[0]!.record, mismatched, leaseCut, leaseRecords: { before, after }, raw: { before: rawBefore, after: rawAfter },
       })
       requireFact(result.code === 75, `The contender exited ${result.code}, not the enrolled start's lease-deadline 75`)
-      requireFact(elapsed >= 15_000, "The contender ended before its one 15 s window could elapse")
+      // Consistency only: the product's one window (`cli/src/server-process.ts:90-92`) lies inside this span.
+      requireFact(result.endToEndMs >= 15_000, "The contender's whole span was shorter than the product's one 15 s window")
       requireFact(busy.home === a.roots.home, "The busy line names another home")
+      requireFact(mismatched.length === 0,
+        `The busy line's holder is not the lease record read just before: ${mismatched.join(", ")}`)
       requireFact(busy.holder !== "unreadable" && busy.holder.kind === "start" && busy.holder.pid === holder.pid,
-        "The busy line does not name the exact owned holder start")
-      requireFact(!contender || !contender.events.some((event) => event.type === "cut" && event.name === "n.lease.acquired"),
-        "The contender's own cut stream shows a lease it should not have taken")
+        "The busy line does not name the owned holder start's witnessed PID")
+      requireFact(!contender || acknowledged, "The Windows contender's carrier did not take its plan, so no cut can be inferred")
+      requireFact(leaseCut !== "observed", "The contender's own cut stream shows a lease it should not have taken")
       requireFact(still.pid === holder.pid && still.born === holder.born && !(await entry(a.registration)),
         "The holder did not stay the one unregistered live start through the contention")
-      requireFact(JSON.stringify(after) === JSON.stringify(before), "The refused contender changed the lease diagnostic")
+      requireFact(same(after, before) && same(rawAfter, rawBefore),
+        "The refused contender changed a lease name, byte or the lease diagnostic")
       return proved(undefined,
-        "A real enrolled start met A's lease held by an owned start at its lease cut and exited 75 after its 15 s window",
-        "The tagged line names A and the exact holder PID as another start; the holder stayed live and unregistered, and " +
-          "the contender took no lease. An ordinary unverified failure (CP-ocp-114 row 141) is N's unit lane",
-        { exit: result.code, elapsedMs: elapsed, holderKind: busy.holder.kind })
+        "A real enrolled start met A's lease held by an owned start at its lease cut and exited 75 with the tagged line",
+        "The line repeats the lease record read just before (kind, PID, birth, executable) and names A and the witnessed " +
+          `holder PID; the holder stayed live and unregistered; lease cut: ${leaseCut}. The end-to-end span is a ` +
+          "consistency check, not timing credit. An ordinary unverified failure (CP-ocp-114 row 141) is N's unit lane",
+        { exit: result.code, endToEndMs: Math.round(result.endToEndMs), holderKind: busy.holder.kind })
     })
     await attempt(rows.hangRetry, async () => {
       requireFact(held, "No held start to release")
@@ -380,18 +399,26 @@ async function helperTarget(kit: NKit) {
       const after = await authority(homes, [a, b])
       const started = await observedStart(homes, b)
       const own = await ownLinks(b, "b", model, "FixtureTargetDatabase")
-      await record(homes, "n-h-helper-target-database", { second, refused, before, after, own, events: started.events })
+      // Windows: `observedStart` required the carrier's acknowledgement, so its stream is live. Linux: no stream; the
+      // database check precedes the lease in source (`network/bootstrap.ts:85-96` before `:103-115`).
+      const leaseCut = started.events
+        ? leased(started.events) ? "observed" : "absent on the acknowledged carrier stream"
+        : "no cut stream (ordinary Linux start); no lease taken is source-backed ordering, not a recorded negative"
+      await record(homes, "n-h-helper-target-database", { second, refused, before, after, own, leaseCut, events: started.events })
       requireFact(refusedWith(refused, shapeRefusal(hardLinkProblem, "renew")),
         "The helper did not refuse B's second-named database with the start's own reason")
       requireFact(same(before, after), "The refused helper changed the vault or a reference")
       requireFact(own.links.type === "links-off" &&
           own.links.cause === InterlinkNetworkText.failure("home-mismatch", hardLinkProblem),
         "The real start with that database did not report links off for the same reason")
-      requireFact(!leased(started.events), "The start took the home lease although its database check failed first")
+      requireFact(leaseCut !== "observed", "The start took the home lease although its database check failed first")
       await homes.stop(started.child)
       return proved(undefined,
-        "B's database given a second name: renew refused, and a real start ran native with links off for that reason",
-        "The same B with one database name linked in the running-target row; no lease was taken on this start")
+        "Shape parity: B's database given a second name made renew refuse, and a real start run native with links off, " +
+          "for the one database-shape reason",
+        "The same B with one database name linked in the running-target row. The fixture environment and saved config " +
+          `name the same database, so this is not a saved-env precedence test; lease cut: ${leaseCut}`,
+        { shapeParity: true })
     })
   })
 }

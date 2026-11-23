@@ -11,7 +11,7 @@ import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { links } from "../peer/h/verdicts"
 import { canonicalDatabase, registerSecondName, releaseSecondName } from "./manifest"
 import {
-  alreadyPrivate, bindingMismatch, foreignState, freshGrants, hardLinkProblem, leaseBusy, markerProblems, matchedObservation,
+  alreadyPrivate, bindingMismatch, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
   noMatch, nSchedule, outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registryGrants,
   registrationRefusal, renamedCause, repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, wrongDisabled,
 } from "./n-operands"
@@ -50,6 +50,26 @@ test("the busy line: the product's own rendering parses for a start or a helper,
   const helper = parseBusy(text.busy(home, `an enrollment helper, PID 7, started fixture-birth, executable ${JSON.stringify(executable)}`))
   expect(helper.holder).toEqual({ kind: "helper", pid: 7, birth: "fixture-birth", executable })
   expect(parseBusy(text.busy(home, "unreadable"))).toEqual({ home, holder: "unreadable" })
+})
+
+test("the busy line's holder repeats the lease record read just before, field by field; any other record differs", async () => {
+  const birth = "2026-11-23T01:02:03.004Z"
+  const record = { kind: "service", pid: 4242, birth, executable, home: String.raw`\\?\Volume{0a1b2c3d-0000-1111-2222-333344445555}\x` }
+  const start = parseBusy(text.busy(home, `another start, PID 4242, started ${birth}, executable ${JSON.stringify(executable)}`)).holder
+  expect(holderMismatches(start, record)).toEqual([])
+  const helper = parseBusy(text.busy(home, `an enrollment helper, PID 7, started b, executable ${JSON.stringify(executable)}`)).holder
+  expect(holderMismatches(helper, { kind: "helper", pid: 7, birth: "b", executable })).toEqual([])
+  // One changed field each: the line no longer repeats that record.
+  expect(holderMismatches(start, { ...record, kind: "helper" })).toEqual(["kind"])
+  expect(holderMismatches(helper, { kind: "service", pid: 7, birth: "b", executable })).toEqual(["kind"])
+  expect(holderMismatches(start, { ...record, pid: 4243 })).toEqual(["pid"])
+  expect(holderMismatches(start, { ...record, pid: "4242" })).toEqual(["pid"])
+  expect(holderMismatches(start, { ...record, birth: "2026-11-23T01:02:03.005Z" })).toEqual(["birth"])
+  expect(holderMismatches(start, { ...record, executable: String.raw`C:\runtime\BUN.exe` })).toEqual(["executable"])
+  expect(holderMismatches("unreadable", record)).toEqual(["unreadable"])
+  // The rendering compared is N's own (`server/src/interlink-peer.ts:63-67`).
+  expect(await source("server/src/interlink-peer.ts")).toContain(
+    '`${seen.kind === "helper" ? "an enrollment helper" : "another start"}, PID ${seen.pid}, started ${seen.birth}, executable ${JSON.stringify(seen.executable)}`')
 })
 
 test("the busy line: a missing or repeated tag, the ordinary unverified failure, or a changed template is refused", () => {

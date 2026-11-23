@@ -794,11 +794,15 @@ export class Homes {
         (await entry(home.registration)))
       throw new Error("A contender needs the home's one live, unbound and unregistered latest launch")
     if (launch) await this.#bind(launch)
+    // The controller's own monotonic span, from asking for the spawn to seeing the exit: end-to-end, so it includes
+    // process start, preparation, IPC and observation latency, and is no measure of the product's one lease window.
+    const from = performance.now()
     const child = await this.#spawn(home, launch ?? this.#managedStart())
     const code = await deadline(child.process.exited, boundMs)
+    const endToEndMs = performance.now() - from
     const exitedAt = Date.now()
     if (code === undefined) throw new Error("The contender did not exit within its bound")
-    return { child, exitedAt, ...(await this.#finished(child, code)) }
+    return { child, exitedAt, endToEndMs, ...(await this.#finished(child, code)) }
   }
 
   /**
