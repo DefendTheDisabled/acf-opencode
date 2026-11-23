@@ -7,12 +7,16 @@ import { isNSuite, isSuite, nSuites } from "../../../../../cli/script/interlink-
 import { InterlinkPeerStartup } from "../../../../../server/src/interlink-peer-startup"
 import { InterlinkNetworkStore } from "../../../../src/acf/interlink/network/store"
 import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/network/text"
+import { InterlinkText } from "../../../../src/acf/interlink/text"
+import { links } from "../peer/h/verdicts"
 import { canonicalDatabase, registerSecondName, releaseSecondName } from "./manifest"
 import {
-  hardLinkProblem, leaseBusy, nSchedule, outsideRoot, parseBusy, refusedWith, registrationRefusal, shapeRefusal,
+  bindingMismatch, hardLinkProblem, leaseBusy, nSchedule, outsideRoot, parseBusy, refusedWith, registrationRefusal,
+  renamedCause, shapeRefusal,
 } from "./n-operands"
 
-const source = (file: string) => Bun.file(path.resolve(import.meta.dir, "../../../../..", file)).text()
+const source = async (file: string) =>
+  (await Bun.file(path.resolve(import.meta.dir, "../../../../..", file)).text()).replace(/\r\n/g, "\n")
 async function scratch<T>(use: (root: string) => Promise<T>) {
   const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-n-operands-"))
   try {
@@ -110,6 +114,27 @@ test("the helper and CLI literals are pinned to their product source", async () 
   expect(helper).toContain('`${problem}. An enrolled start would turn this home\'s links off, so nothing was ${action === "enroll" ? "enrolled" : "renewed"}.`')
   expect(shapeRefusal("P", "enroll")).toBe("P. An enrolled start would turn this home's links off, so nothing was enrolled.")
   expect(shapeRefusal("P", "renew")).toBe("P. An enrolled start would turn this home's links off, so nothing was renewed.")
+})
+
+test("the rename causes: attach after a case-only rename, a detail-free home-mismatch when the old home is gone", async () => {
+  expect(renamedCause(true)).toBe(text.failure("attach", bindingMismatch))
+  expect(renamedCause(false)).toBe(text.off["home-mismatch"])
+  expect(renamedCause(false).includes("Observed:")).toBe(false)
+  expect(await source("core/src/acf/interlink/network/store.ts")).toContain(`new StoreError("home-mismatch", "${bindingMismatch}")`)
+  // The attach-time folder mismatch is reported as attach, not as an early copy refusal.
+  expect(await source("core/src/acf/interlink/network/bootstrap.ts")).toContain(
+    'if (error instanceof Store.StoreError && error.cause === "home-mismatch")\n            throw new Store.StoreError("attach", error.message, error.wrapped)')
+})
+
+test("K's own links line carries each expected N cause back exactly, and tells it from another", () => {
+  const since = Date.UTC(2026, 10, 23, 12, 0)
+  const causes = [renamedCause(true), renamedCause(false), text.failure("home-mismatch", hardLinkProblem)]
+  for (const cause of causes) {
+    const read = links(`Other line\n${InterlinkText.peer.status.links({ type: "links-off", since, cause })}`)
+    expect(read).toEqual({ type: "links-off", cause })
+    for (const other of causes.filter((item) => item !== cause)) expect(read).not.toEqual({ type: "links-off", cause: other })
+  }
+  expect(links(InterlinkText.peer.status.links(undefined))).toEqual({ type: "on" })
 })
 
 test("a refusal is exit 1, an empty stdout and the exact last stderr line; anything else is not that refusal", () => {

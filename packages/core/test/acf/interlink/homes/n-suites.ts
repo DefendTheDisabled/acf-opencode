@@ -13,7 +13,9 @@ import { controlled, enrolledReference, liveIncarnation, peerHelper } from "./co
 import { type Home, type Homes, type Owned, until } from "./home"
 import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel } from "./model"
-import { hardLinkProblem, nRows, outsideRoot, parseBusy, refusedWith, registrationRefusal, shapeRefusal } from "./n-operands"
+import {
+  hardLinkProblem, nRows, outsideRoot, parseBusy, refusedWith, registrationRefusal, renamedCause, shapeRefusal,
+} from "./n-operands"
 import { digest } from "./report"
 
 type Model = ReturnType<typeof scriptedModel>
@@ -317,11 +319,56 @@ async function helperTarget(kit: NKit) {
   })
 }
 
+/**
+ * H-ROOTS C-4: N binds the stored spelling and object of the enrolled folders, never a re-cased name
+ * (`network/store.ts:32-36`, `store.win32.ts:237-260`). The same enrolled A links first; after a rename (Windows: by
+ * case only, the same folder) a real start runs native with links off for the cause `renamedCause` names. Restored to
+ * its name and started through a junction or directory symlink, every root reaches the same final path, and it links.
+ */
+async function rootsCase(kit: NKit) {
+  const { homes, attempt, model } = kit
+  const { a } = await kit.provision()
+  await enrollRow(kit, a)
+  let home = a
+  await attempt(rows.renamed, async () => {
+    const control = await kit.plan.boot(home)
+    await kit.linked(home, "a", "FixtureRootsControl")
+    await homes.stop(control)
+    const renamed = await homes.renameHome(home, "fixtureA")
+    home = renamed
+    const started = await observedStart(homes, renamed)
+    const own = await ownLinks(renamed, "a", model, "FixtureRootsRenamed")
+    await liveIncarnation(homes, started.child)
+    await record(homes, "n-h-roots-renamed", { from: a.roots.home, to: renamed.roots.home, own, events: started.events })
+    await homes.stop(started.child)
+    home = await homes.renameHome(renamed, a.name)
+    requireFact(own.links.type === "links-off" && own.links.cause === renamedCause(windows),
+      "The renamed home's start did not report links off for the expected binding cause")
+    requireFact(!windows || leased(started.events), "The Windows case-only rename should fail at attach, after its lease")
+    return proved(undefined, "After a rename of the enrolled folder a real start ran native with links off",
+      `The same enrolled home linked under its own name just before; the cause is ${windows ? "attach (same folder, other stored spelling)" : "home-mismatch (the reference's home is gone)"}`,
+      { cause: own.links.cause })
+  })
+  await attempt(rows.aliased, async () => {
+    const alias = await homes.aliasHome(home, "FixtureAlias")
+    const child = await kit.plan.boot(alias)
+    // The status turn uses the real home's project and database: the service is the one started through the alias.
+    await kit.linked(home, "a", "FixtureRootsAlias")
+    const incarnation = await liveIncarnation(homes, child)
+    await record(homes, "n-h-roots-alias", { alias: alias.roots.home, target: home.roots.home, incarnation })
+    await homes.stop(child)
+    return proved(undefined, "Restored to its name and started with every root through an alias, the enrolled home linked",
+      "The renamed start above was links off: the alias reaches the bound folder's final path, a rename does not")
+  })
+}
+
 export async function nRun(suite: NSuite, kit: NKit) {
   switch (suite) {
     case "h-lease-hang":
       return leaseHang(kit)
     case "h-helper-target":
       return helperTarget(kit)
+    case "h-roots-case":
+      return rootsCase(kit)
   }
 }

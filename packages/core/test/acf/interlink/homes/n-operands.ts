@@ -33,8 +33,30 @@ export function nRows(windows: boolean) {
       id: "H-HELPER-TARGET DB path", lane: start,
       qualification: qualified(windows, "helper refusal ordinary; real start on the fixture-ancestry child", "ordinary"),
     },
+    renamed: {
+      id: "H-ROOTS C-4 rename", lane: start,
+      qualification: qualified(windows, "case-only rename (same folder, new stored spelling), fixture-ancestry child",
+        "rename (case-sensitive: another name), ordinary CLI"),
+    },
+    aliased: {
+      id: "H-ROOTS C-4 alias", lane: start,
+      qualification: qualified(windows, "junction, fixture-ancestry child", "directory symlink, ordinary CLI"),
+    },
   } as const satisfies Record<string, Case>
 }
+
+/** `network/store.ts:1523-1527`: the attach-time binding comparison of the stored spelling and object. */
+export const bindingMismatch = "The actual home, data or state folder does not match its binding"
+
+/**
+ * The links-off cause of an enrolled home started after its folder was renamed (`text.failure`, rendered by K verbatim).
+ * Windows (case-only): the reference's old spelling still opens the same folder, so the start leases and fails at
+ * attach, where the binding's stored spelling differs (`network/bootstrap.ts:160-170`, `store.ts:1523-1527`). Linux: the
+ * old name is gone, so the start's first comparison cannot open the reference's home: `home-mismatch` with no detail,
+ * since that failure is not a store error (`bootstrap.ts:85-96`).
+ */
+export const renamedCause = (windows: boolean) =>
+  windows ? text.failure("attach", bindingMismatch) : text.failure("home-mismatch")
 
 /** Each N suite's own cases, after the shared provision rows. */
 export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
@@ -44,6 +66,8 @@ export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
       return [rows.enrolledA, rows.hang, rows.hangRetry]
     case "h-helper-target":
       return [rows.target, rows.outside, rows.otherChannel, rows.live, rows.database]
+    case "h-roots-case":
+      return [rows.enrolledA, rows.renamed, rows.aliased]
   }
 }
 
