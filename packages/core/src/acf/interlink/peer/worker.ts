@@ -86,7 +86,7 @@ export const make = (
   outbox: InterlinkPeerOutbox.Part,
   reconcile: InterlinkPeerReconcile.Part,
   receive: Pick<InterlinkPeerReceive.Part, "resumePending">,
-  life: Pick<InterlinkPeerLife.Part, "apply">,
+  life: Pick<InterlinkPeerLife.Part, "apply" | "sweep">,
 ) =>
   Effect.gen(function* () {
     const db = base.db
@@ -173,10 +173,15 @@ export const make = (
     const reread = Effect.fnUntraced(function* (key: string) {
       const [service, context] = key.split("\u0000") as [string, string]
       const scope = yield* InterlinkPeerScope.scopeOf(db, service, context)
+      // ACF: CP-ocp-113 (slice 8): an ended scope's reread resumes its sweep, which a claim in flight kept waiting;
+      // carrying out a recorded end needs no N read (CP 2.17).
+      if (scope?.state === "ended") {
+        if (scope.swept !== true) yield* life.sweep(service, context)
+        return "dropped" as const
+      }
       const validity = peer.validity
       // With no `active` fact nothing is verified (K 2.8.2a): every scope stays parked, and no N read is made.
-      if (scope === undefined || scope.state === "ended" || validity === undefined || peer.fact.type !== "active")
-        return "dropped" as const
+      if (scope === undefined || validity === undefined || peer.fact.type !== "active") return "dropped" as const
       // The value is copied out and the guard released before anything is applied: the end handler takes the
       // database's permit and recipients' gates, never while holding N's guard (K 2.4a's lock order).
       const read = yield* Effect.acquireUseRelease(

@@ -7,7 +7,7 @@ import { eq } from "drizzle-orm"
 import { Effect } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import type { SessionID } from "@opencode/core/acf/interlink/contract"
-import type { EndEvidence, Validity } from "@opencode/core/acf/interlink/network/contract"
+import type { EndEvidence, TransportObservation, Validity } from "@opencode/core/acf/interlink/network/contract"
 import type { InterlinkPeerDispatch } from "@opencode/core/acf/interlink/peer/dispatch"
 import { SessionMessage } from "@opencode/core/session/message"
 import {
@@ -380,4 +380,84 @@ routes.live(
       expect(after.slice(1).some((text) => text.includes(owed.id))).toBe(true)
       expect(again).toEqual(after)
     }),
+)
+
+/**
+ * K-T-SWEEPCLAIM (slice 8, the cross-family re-review's item 3): the sweep's dispositions skip a row whose claim is in
+ * flight. When that claim's answer commits after them, before the sweep's completion test, an accepted answer leaves
+ * an open view. The completion test is the disposition's own predicate, so the scope stays unswept; the observation
+ * asks for the scope's reread, which resumes the sweep, and the view closes with its notice. Here the answer commits
+ * at `k.report.before-write`: the sweep's report for an inbound task it cancelled, between its dispositions and its test.
+ */
+const sweptWithClaim = (claim: boolean) =>
+  Effect.gen(function* () {
+    const caller = yield* session
+    const holder = yield* session
+    let during: Effect.Effect<void> | undefined
+    const made = yield* parts("linked", {
+      validity: validityDouble(() => valid).read,
+      cut: (name) => {
+        if (name !== "k.report.before-write" || during === undefined) return Effect.void
+        const once = during
+        during = undefined
+        return once
+      },
+    })
+    const inbound = `msg_fixture_sweep_${claim ? "claim" : "plain"}`
+    yield* peerRow(made.base, { id: inbound, kind: "task", recipient: holder, admitted: "read" })
+    yield* receipt(made.base, { id: inbound, kind: "task", decision: "accepted", sessionID: holder })
+    const row = yield* write(made, caller)
+    const accepted: TransportObservation = {
+      type: "decided",
+      decision: {
+        type: "accepted",
+        result: {
+          kind: "task-input",
+          sessionID: "ses_000000000000FixtureHold001",
+          started: false,
+          inputState: "admitted",
+          activity: null,
+          observedAt: new Date().toISOString(),
+          taskState: { state: "open" },
+        } as never,
+      },
+    }
+    if (claim) {
+      yield* set(made, row.id, { in_flight: 1, in_flight_at: Date.now(), attempts: 1, first_sent_at: Date.now() })
+      during = made.dispatch.observe(row.id, 1, accepted).pipe(Effect.asVoid)
+    }
+    const done = yield* made.lifetime.end(PEER, CONTEXT, "other", { what: "other" })
+    const about = () => texts(made, caller).pipe(Effect.map((all) => all.filter((text) => text.includes(row.id))))
+    return { made, row, done, about }
+  })
+
+routes.live(
+  "K-T-SWEEPCLAIM pair: a claim in flight across the sweep, answered accepted before its completion test, keeps the scope unswept; its observation resumes the sweep, which closes the view with its notice; with no claim the sweep is as before",
+  () =>
+    Effect.gen(function* () {
+      const { made, row, done, about } = yield* sweptWithClaim(true)
+      expect(done).toBe(false)
+      expect((yield* scopeRow(made))?.swept).not.toBe(true)
+      const open = (yield* outRow(made, row.id))!
+      expect([open.delivery, open.task_state, open.in_flight]).toEqual(["accepted", "open", null])
+      expect(yield* about()).toHaveLength(0)
+      expect(made.base.peer.rereads.has(KEY)).toBe(true)
+      // The worker's reread of the ended scope resumes its sweep.
+      yield* made.worker.pass
+      const closed = (yield* outRow(made, row.id))!
+      expect([closed.task_state, closed.task_local]).toEqual(["closed", "relationship-ended"])
+      expect(yield* about()).toHaveLength(1)
+      expect((yield* scopeRow(made))?.swept).toBe(true)
+    }),
+)
+
+routes.live("K-T-SWEEPCLAIM control: with no claim in flight, the sweep disposes the row and sweeps at once", () =>
+  Effect.gen(function* () {
+    const { made, row, done, about } = yield* sweptWithClaim(false)
+    expect(done).toBe(true)
+    expect((yield* outRow(made, row.id))?.delivery).toBe("ended")
+    expect(yield* about()).toHaveLength(1)
+    expect((yield* scopeRow(made))?.swept).toBe(true)
+    expect(made.base.peer.rereads.has(KEY)).toBe(false)
+  }),
 )

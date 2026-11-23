@@ -678,11 +678,20 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
             ? yield* cancelItem(after, "cancel", (row.cancel?.["reason"] as string | null) ?? "", at)
             : undefined
           const told = notice === undefined ? undefined : yield* tell(after, notice.text, notice.passive)
-          return { row: (yield* outRow(id))!, told, cancel, bound }
+          // Slice 8: an end whose sweep this claim kept waiting (K 3.8) resumes once the claim is resolved.
+          const scope = yield* InterlinkPeerScope.scopeOf(db, row.peer_service, row.context)
+          const resweep = scope?.state === "ended" && scope.swept !== true
+          return { row: (yield* outRow(id))!, told, cancel, bound, resweep }
         }),
       )
       if (decided === undefined) return undefined
       yield* admit([decided.told])
+      // After the commit, as C22 requires: the worker's reread of an ended scope resumes its sweep.
+      if (decided.resweep)
+        yield* InterlinkPeerScope.reread(
+          peer,
+          InterlinkPeerScope.scopeKey(decided.row.peer_service, decided.row.context),
+        )
       if (decided.cancel !== undefined) peer.latch.bump()
       if (decided.bound !== undefined) yield* bindPair(decided.row, decided.bound, at)
       return { row: decided.row, observation } satisfies Observed
@@ -940,6 +949,29 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       return "disposed" as const
     })
 
+    const scopeRows = (service: string, context: string) =>
+      db
+        .select()
+        .from(Out)
+        .where(and(eq(Out.peer_service, service), eq(Out.context, context)))
+        .all()
+        .pipe(Effect.orDie)
+    const liveRow = (row: OutRow) => row.delivery === "owed" || row.delivery === "uncertain"
+    /** K 3.8's disposition predicate at A: a row an end disposes, live (owed or uncertain) or an open view. */
+    const endable = (row: OutRow) => {
+      if (liveRow(row)) return true
+      if (!isView(row)) return false
+      const where = InterlinkPeerMerge.column(InterlinkPeerMerge.viewOf(row, stamp))
+      return where === "open" || where === "returnable-closed"
+    }
+    /**
+     * Whether an ended relationship still holds a row its end disposes (slice 8): the sweep's completion test, the
+     * same predicate as the disposition's, so a row a claim in flight kept, whether its observation leaves it live or
+     * an accepted open view, keeps the scope unswept until it is disposed.
+     */
+    const remaining = (service: string, context: string) =>
+      Effect.map(scopeRows(service, context), (rows) => rows.some(endable))
+
     /**
      * K 3.8's sweep at A, for one ended relationship: every outbox item not final ends `ended` (no K decided it), an
      * open task's view closes `closed (relationship ended)` through the merge, and each local party is told, once;
@@ -955,27 +987,16 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       at: number,
       cause: "peer" | "copy" | "other",
     ) {
-      const rows = yield* db
-        .select()
-        .from(Out)
-        .where(and(eq(Out.peer_service, service), eq(Out.context, context)))
-        .all()
-        .pipe(Effect.orDie)
-      const live = (row: OutRow) => row.delivery === "owed" || row.delivery === "uncertain"
-      const openView = (row: OutRow) => {
-        if (!isView(row)) return false
-        const where = InterlinkPeerMerge.column(InterlinkPeerMerge.viewOf(row, stamp))
-        return where === "open" || where === "returnable-closed"
-      }
+      const rows = yield* scopeRows(service, context)
       /** One row's disposition, inside its caller's transaction: the row as it was, or undefined when it is not due. */
       const dispose = Effect.fnUntraced(function* (id: string) {
         const row = yield* outRow(id)
-        if (row === undefined || row.in_flight !== null || (!live(row) && !openView(row))) return undefined
+        if (row === undefined || row.in_flight !== null || !endable(row)) return undefined
         const view = isView(row) ? merged(row, { kind: "relationship-end", at: stamp(at) }, at).set : {}
-        yield* setOut(row.id, { ...(live(row) ? { delivery: "ended" as const } : {}), ...view })
+        yield* setOut(row.id, { ...(liveRow(row) ? { delivery: "ended" as const } : {}), ...view })
         return row
       })
-      const due = rows.filter((row) => (live(row) || openView(row)) && row.in_flight === null)
+      const due = rows.filter((row) => endable(row) && row.in_flight === null)
       const told: (Notified | undefined)[] = []
       if (cause === "copy") {
         const owners = new Map<string, string[]>()
@@ -1021,6 +1042,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       withdraw,
       deletedOwner,
       endItems,
+      remaining,
       graceEligible,
       past,
       // For the reconcile rounds (slice 5): the same pair binding, notice admission and labels.

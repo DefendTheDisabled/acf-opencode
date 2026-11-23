@@ -45,7 +45,7 @@ export const make = (
   base: InterlinkBase.Part,
   rowPart: InterlinkRows.Part,
   sendPart: InterlinkSend.Part,
-  dispatch: Pick<InterlinkPeerDispatch.Part, "endItems">,
+  dispatch: Pick<InterlinkPeerDispatch.Part, "endItems" | "remaining">,
   receive: Pick<InterlinkPeerReceive.Part, "endPending">,
   reconcile: Pick<InterlinkPeerReconcile.Part, "mark">,
 ) =>
@@ -160,7 +160,8 @@ export const make = (
      * each open inbound task through the shared cancel entry with K's relationship-end reason, then the scope's
      * pending receipts settled from facts, then each row's report by §3.7's terminal-evidence rule. `swept` is set
      * only under K 2.8.5's safety predicate: every row final, no pending receipt or input, no report still due, and
-     * no admitted peer row keeping a replay copy.
+     * no admitted peer row keeping a replay copy. At A, "final" is the disposition's own test (`dispatch.remaining`):
+     * no outbox row still live or an open view, including one a claim in flight kept, whose observation resumes it.
      */
     const sweep = Effect.fnUntraced(function* (service: string, context: string) {
       const scope = yield* InterlinkPeerScope.scopeOf(db, service, context)
@@ -222,16 +223,10 @@ export const make = (
         .limit(1)
         .get()
         .pipe(Effect.orDie)
-      const owed = yield* db
-        .select({ id: Out.id })
-        .from(Out)
-        .where(
-          and(eq(Out.peer_service, service), eq(Out.context, context), inArray(Out.delivery, ["owed", "uncertain"])),
-        )
-        .limit(1)
-        .get()
-        .pipe(Effect.orDie)
-      if (!settled || !reported || rest !== undefined || owed !== undefined) return false
+      // ACF: CP-ocp-113 (slice 8): the disposition's own predicate, so a row a claim in flight kept, live or an
+      // accepted open view after its observation, keeps the scope unswept; that observation resumes the sweep.
+      const left = yield* dispatch.remaining(service, context)
+      if (!settled || !reported || rest !== undefined || left) return false
       yield* atomically(
         db
           .update(Scopes)
