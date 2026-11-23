@@ -509,7 +509,9 @@ const deferred: Plan = {
     { step: "stop", home: "a" },
     { step: "read", home: "a", as: "a.off" },
     { step: "reply", home: "b", to: "Fixture back", with: { text: "Fixture back read" } },
-    { step: "reply", home: "b", to: "was stopped by the user", with: { text: "Fixture stop read" } },
+    // B is t2's caller on another service: A's report says "Task <t2> was stopped on <A>" (`InterlinkText.peer.closed`;
+    // a Stop stores no reason). "was stopped by the user" is native's notice to a local caller.
+    { step: "reply", home: "b", to: "was stopped on", with: { text: "Fixture stop read" } },
     { step: "reply", home: "a", to: "Fixture late", with: { text: "Fixture late read" } },
     { step: "start", home: "a" },
     status("a", "a.h1", { links: "on" }),
@@ -618,6 +620,13 @@ const leave: Plan = {
  */
 const COPY_VAULT =
   "The copy shares the run's vault (outside every home folder) and its lock. Unenrolled, its boot finds home-mismatch and its links stay off before any lease; the helper's enrolment makes it a third home in the same vault, with its own ServiceID."
+/**
+ * The copy's holder notice when its enrolment ends an inherited task (`InterlinkText.notice.endedBy`, cause `copy`):
+ * "Task <t> was closed: this home is a copy of another, ... and the task belongs to the home that accepted it." Only
+ * the `peer` and `other` causes say "was cancelled"; the copy's caller notice (`outcome.copied`) says "belongs to the
+ * home that made it".
+ */
+export const COPY_CLOSED = "the task belongs to the home that accepted it"
 
 /** END-COPY-OWNER: a copy of the holder, enrolled afresh, beside the original that returns the task. */
 const owner: Plan = {
@@ -634,7 +643,8 @@ const owner: Plan = {
     { step: "copy", from: "b", to: "copy" },
     { step: "helper", home: "copy", action: "enroll", as: "enrolment" },
     { step: "start", home: "b" },
-    { step: "reply", home: "copy", to: "was cancelled", with: { text: "Fixture cancel read" } },
+    // The copy's holder notice is the `copy` cause's (`InterlinkText.notice.endedBy`): "was closed", never "cancelled".
+    { step: "reply", home: "copy", to: COPY_CLOSED, with: { text: "Fixture cancel read" } },
     { step: "start", home: "copy" },
     // The copy holds B's sessions under their own IDs.
     peers("copy", "b.holder", { scopes: "ended", cause: "copy" }),
@@ -710,7 +720,7 @@ const copied: Plan = {
       as: "a.expiry.off",
     },
     { step: "helper", home: "copy", action: "enroll", as: "enrolment" },
-    { step: "reply", home: "copy", to: "was cancelled", with: { text: "Fixture cancel read" } },
+    { step: "reply", home: "copy", to: COPY_CLOSED, with: { text: "Fixture cancel read" } },
     { step: "start", home: "copy" },
     peers("copy", "a.holder", { scopes: "ended", cause: "copy" }),
     { step: "stop", home: "copy" },

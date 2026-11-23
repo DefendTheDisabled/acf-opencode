@@ -30,7 +30,14 @@ import {
   valid,
   validityDouble,
 } from "./harness"
-import { H2D_CHECK_MS, H2D_CLOCK_STEP_TOLERANCE_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Step } from "./h/plans"
+import {
+  COPY_CLOSED,
+  H2D_CHECK_MS,
+  H2D_CLOCK_STEP_TOLERANCE_MS,
+  H2D_FINAL_SCAN_MARGIN_MS,
+  plans,
+  type Step,
+} from "./h/plans"
 import { offline, type KRows } from "./h/read"
 import { closeReservedStart } from "./h/seeds"
 import { RESTORE_CYCLE_MS, downgradeAllowed, meets, verdicts, type CaseName, type Observation } from "./h/verdicts"
@@ -1211,6 +1218,45 @@ routes.live(
         index((step) => step.step === "read" && step.home === "b" && step.as === "b") >
           index((step) => step.step === "read" && step.home === "copy" && step.as === "copy"),
       ).toBe(true)
+    }),
+)
+
+routes.live(
+  "every reply cue for a K notice in the plans is in the text K's producer renders for that home and cause, and the copy's matches no other cause",
+  () =>
+    Effect.sync(() => {
+      const peer = InterlinkText.peer
+      const ended = (cause: "peer" | "copy" | "other") => InterlinkText.notice.endedBy(T, "FixtureA", NOW, cause)
+      const item = { id: T, kind: "task", task: T, expires_at: NOW, first_sent_at: NOW, admission: null }
+      // What each home is told, by case: the producer and the cause the run's state gives it.
+      const told: Record<string, Partial<Record<"a" | "b" | "copy", readonly string[]>>> = {
+        "K-FI-NH12 (c)": { a: [ended("other")] },
+        // A Stop stores no reason, so B, t2's caller on another service, reads A's report with none.
+        "K-FI-NH12 (f)": { b: [peer.closed(T, "FixtureA", "stopped")] },
+        "K-FI-NH7 / BARRIER / H2a: commit": { a: [ended("other")] },
+        "K-FI-S83": { a: [peer.outcome.ended(item, "FixtureB", NOW, true, "other")], b: [ended("other")] },
+        "K-FI-END-COPY-OWNER": { copy: [ended("copy")] },
+        "K-FI-NH10": {
+          a: [peer.outcome.expired(item, "FixtureB", false, NOW, "the peer could not be reached (fixture)")],
+          copy: [peer.outcome.expired(item, "FixtureB", false, NOW, peer.linksOffNote("home-mismatch")), ended("copy")],
+        },
+      }
+      const cues = Object.entries(plans).flatMap(([name, plan]) =>
+        plan.steps.flatMap((step) =>
+          step.step === "reply" && !step.to.startsWith("Fixture") ? [{ name, home: step.home, to: step.to }] : [],
+        ),
+      )
+      expect(cues.length).toBe(9)
+      for (const cue of cues) {
+        const texts = told[cue.name]?.[cue.home] ?? []
+        expect({ ...cue, found: texts.some((text) => text.includes(cue.to)) }).toEqual({ ...cue, found: true })
+      }
+      // The copy's cue: in the `copy` cause's holder notice only, whatever the case of its letters.
+      const lower = COPY_CLOSED.toLowerCase()
+      expect(ended("copy").toLowerCase()).toContain(lower)
+      for (const other of [ended("peer"), ended("other"), peer.outcome.copied([T])])
+        expect(other.toLowerCase()).not.toContain(lower)
+      expect(ended("copy")).not.toContain("was cancelled")
     }),
 )
 
