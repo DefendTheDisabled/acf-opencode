@@ -736,8 +736,10 @@ export const passiveHeld = verdict("K-H-PASSIVE", (judge) => {
   )
   const stored = deliveryNotices(atA, id)
   judge.that(stored.length === 1 && stored[0]!.admitted !== "withdrawn", "A: one delivery notice for it")
+  // Passive by native's own record, by the notice's ID: its stored-notice marker (`il/rows.ts:609`), which promotion
+  // keeps; the row's `payload.wake` does not survive it.
   judge.that(
-    stored[0]!.payload?.wake === false && note!.told === stored[0]!.id,
+    atA.native[stored[0]!.id]?.stored === true && note!.told === stored[0]!.id,
     "A: the notice is passive (no wake), and the message's row names it (told)",
   )
   judge.that(judge.fact("delivered.count") === 1, "the session holds that one notice")
@@ -1486,9 +1488,8 @@ export const nh4p = verdict("K-FI-NH4 (p)", (judge) => {
   judge.that(absent(judge.rows("b.prek"), m), "B, after the pre-K boot: nothing re-admitted")
 })
 
-/** Whether a stored input's text contains `part`. */
-const says = (row: { readonly payload: { readonly text?: string } | null }, part: string) =>
-  (row.payload?.text ?? "").includes(part)
+/** Whether native's own copy of the input under `id`, in the inbox or once promoted in history, contains `part`. */
+const says = (rows: KRows, id: string, part: string) => (rows.native[id]?.text ?? "").includes(part)
 const CUT = "\u0000"
 /** K-CTL-6's notice texts at A, from K's producers (`InterlinkText.peer`). */
 const CTL6 = {
@@ -1519,26 +1520,32 @@ export const ctl6 = verdict("K-CTL-6", (judge) => {
   judge.that(judge.out(atA, t)?.task_state === "stopped", "A: T reads stopped")
   // A holds B's report under the report's own ID (`peer/receive.ts:1374-1405`). Two orders are designed (K 4.4, 5.3):
   // B's fresh hello can raise `address-changed` at A before the report lands, and a reconcile round then closes T's
-  // view first; the report that follows is passive, about an earlier state (`peer/merge.ts:295-300`).
+  // view first; the report that follows is passive, about an earlier state (`peer/merge.ts:295-300`). Every text and
+  // marker is native's, by the row's ID: A's caller ran a turn, and promotion clears a row's `payload`. The merge's
+  // waking admission carries no history label and its passive one always does (`peer/receive.ts:1362-1373`); a
+  // reconcile notice that woke carries no stored-notice marker (`peer/reconcile.ts:313-324`, `il/rows.ts:609`).
   const report = judge.peerRow(atA, reports[0]!.id)
   judge.that(
-    report?.kind === "notice" && report.notice === "stopped" && report.task === t && says(report, CTL6.closedOn(t)),
-    "A: B's report recorded under its own ID: T was stopped there",
+    report?.kind === "notice" &&
+      report.notice === "stopped" &&
+      report.task === t &&
+      says(atA, report.id, CTL6.closedOn(t)),
+    "A: B's report recorded under its own ID, and native holds its text: T was stopped there",
   )
-  const reconciled = atA.localRows.filter(
-    (row) => row.kind === "notice" && row.task === t && says(row, CTL6.reconciled) && says(row, CTL6.closedThere(t)),
-  )
-  if (report!.payload?.wake === true)
+  const rounds = atA.localRows.filter((row) => row.kind === "notice" && row.notice === "delivery" && row.task === t)
+  if (rounds.length === 0)
     judge.that(
-      reconciled.length === 0 && !says(report!, CTL6.earlier),
-      "A, report first: B's report closed T's view and woke the caller; no reconcile round closed it",
+      !says(atA, report!.id, CTL6.earlier),
+      "A, report first: B's report closed T's view and woke the caller (no history label); no reconcile round closed it",
     )
   else
     judge.that(
-      reconciled.length === 1 &&
-        reconciled[0]!.payload?.wake === true &&
-        reconciled[0]!.time_created <= report!.time_created &&
-        says(report!, CTL6.earlier),
+      rounds.length === 1 &&
+        says(atA, rounds[0]!.id, CTL6.reconciled) &&
+        says(atA, rounds[0]!.id, CTL6.closedThere(t)) &&
+        atA.native[rounds[0]!.id]?.stored === false &&
+        rounds[0]!.time_created <= report!.time_created &&
+        says(atA, report!.id, CTL6.earlier),
       "A, reconcile first: one round on B's new contact closed T's view and woke the caller; B's report then arrived passive, about an earlier state",
     )
 })
