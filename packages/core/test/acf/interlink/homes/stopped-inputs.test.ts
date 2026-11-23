@@ -85,14 +85,15 @@ test("the emitted scorecard withdraws every dependent PASS unless the stopped ro
   ]
   const pass = (id: string, lane: Case["lane"]): Receipt => ({ id, lane, result: "passed", observation: "seen", control: "compared" })
   const live = schedule.slice(0, 4).map((item) => pass(item.id, item.lane))
-  const dependents = new Set(["Fixture-Remote-Task-Return", "Fixture-Remote-Launch-Metadata"])
+  // As the canonical smoke registers them: recorded inputs, plus launch metadata and project-off by declaration.
+  const dependents = new Set(["Fixture-Remote-Task-Return", "Fixture-Remote-Launch-Metadata", "Fixture-Project-Interlink-Off-Control"])
   const print: Fingerprint = { pin: "p", tree: "t", runtime: "r", clean: true } as unknown as Fingerprint
   const card = (observed: Receipt[]) => score(schedule, settleProvisional(observed, gate, dependents), { start: print, end: print, unresolved: 0 })
   // One changed stopped part: the gate row failed with a finding.
   const failed = card([...live, { id: gate, lane: "instrumented", result: "failed", observation: "Assertion failed; see private case diagnostics" }])
   expect(Object.fromEntries(failed.result.map((item) => [item.id, item.result]))).toEqual({
     "Fixture-Plain-Provision": "passed", "Fixture-Remote-Task-Return": "invalidated", "Fixture-Remote-Launch-Metadata": "invalidated",
-    "Fixture-Project-Interlink-Off-Control": "passed", [gate]: "failed" })
+    "Fixture-Project-Interlink-Off-Control": "invalidated", [gate]: "failed" })
   expect(failed.result[1]!.invalidation).toBe(`the stopped re-read ${gate} failed`)
   expect(failed.complete).toBe(false)
   // Never reached: the dependents still lose credit.

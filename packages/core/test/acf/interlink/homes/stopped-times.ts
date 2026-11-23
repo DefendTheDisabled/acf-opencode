@@ -5,10 +5,13 @@
 // at insert. A user or synthetic history row's time is its *delivery*, not its enqueue: it bounds when the row reached
 // history, never when the input was first admitted.
 //
-// Every writer and every cut reads the one host wall clock, so an order between two wall readings holds only if that
-// clock did not step between them. Two instruments bound that: each process's own wall/monotonic readings (their
-// offset range), and the controller's continuous ClockWatch, which sees every step, including one that later steps
-// back, at the resolution of its tick. The comparison's band is their sum; past 200 ms it settles nothing.
+// Two kinds of order. A same-process monotonic fence compares two readings of one child's own monotonic clock (a hook
+// event and a control beacon): no wall clock is involved, and it is exact. A wall order compares wall readings (stored
+// times and stamps), which every writer takes from the one host wall clock; it holds only if that clock did not move
+// between them. Each process's own wall/monotonic readings bound that by their offset range, and the controller's
+// ClockWatch samples the clock every tick: its offset range over the interval bounds every excursion that lasted longer
+// than one tick gap. An excursion that both began and ended inside one gap is NOT seen; that residual is the watch's
+// stated limit (its gaps are kept, and a gap over `blindMs` leaves the interval unsettled). Past 200 ms nothing settles.
 import { Database } from "bun:sqlite"
 import { fixtureClock, type ClockStamp } from "../../../../../cli/script/interlink-homes-controls"
 
@@ -33,7 +36,7 @@ export function pairGuard(kind: string, readings: readonly ClockStamp[]): TimeGu
 
 /** A wall step the watch saw between two ticks: it happened somewhere in [from, to] (wall). */
 export type WatchStep = { readonly from: number; readonly to: number; readonly step: number }
-/** A span the watch could not observe (its event loop was held longer than the blind limit). */
+/** A span the watch did not sample within its blind limit. */
 export type WatchGap = { readonly from: number; readonly to: number; readonly gap: number }
 export type WatchRecord = {
   readonly started: number
@@ -45,21 +48,24 @@ export type WatchRecord = {
   readonly maxGapMs: number
   readonly steps: readonly WatchStep[]
   readonly blind: readonly WatchGap[]
+  /** Every sample's wall time and wall-minus-monotonic offset, in order. */
+  readonly series: readonly { readonly at: number; readonly offset: number }[]
 }
 
 /**
- * The controller's continuous wall-clock watch. Between successive ticks the wall and monotonic advances must agree;
- * any difference of at least `recordMs` is a step and is kept with its interval. An event-loop stall moves both alike
- * and is not a step, but a stall longer than `blindMs` is a span the watch did not see, so a comparison touching it is
- * unsettled. Unref'd: it never keeps the controller alive.
+ * The controller's wall-clock watch: a sample every tick. Between successive ticks the wall and monotonic advances must
+ * agree; a difference of at least `recordMs` is listed as a step. The offset series bounds the wall's movement over any
+ * interval at the tick's resolution; an event-loop stall moves wall and monotonic alike, but a gap over `blindMs` is a
+ * span sampled too coarsely to bound, and a comparison touching it is unsettled. Unref'd: it never keeps the
+ * controller alive.
  */
 export class ClockWatch {
   readonly #steps: WatchStep[] = []
   readonly #blind: WatchGap[] = []
+  readonly #series: { at: number; offset: number }[] = []
   #last: ClockStamp
   #started: number
   #ended: number | null = null
-  #samples = 0
   #maxGap = 0
   #timer: ReturnType<typeof setInterval> | undefined
 
@@ -67,10 +73,11 @@ export class ClockWatch {
     readonly read: () => ClockStamp = fixtureClock,
     readonly everyMs = 20,
     readonly recordMs = 3,
-    readonly blindMs = 1_000,
+    readonly blindMs = 250,
   ) {
     this.#last = read()
     this.#started = this.#last.at
+    this.#series.push({ at: this.#last.at, offset: this.#last.at - this.#last.mono })
   }
 
   start() {
@@ -88,8 +95,8 @@ export class ClockWatch {
     this.#maxGap = Math.max(this.#maxGap, gap)
     if (Math.abs(step) >= this.recordMs) this.#steps.push({ from: this.#last.at, to: now.at, step })
     if (gap > this.blindMs) this.#blind.push({ from: Math.min(this.#last.at, now.at), to: Math.max(this.#last.at, now.at), gap })
+    this.#series.push({ at: now.at, offset: now.at - now.mono })
     this.#last = now
-    this.#samples++
   }
 
   /** Ends the watch with one last tick; the record is what it saw. */
@@ -104,19 +111,35 @@ export class ClockWatch {
 
   record(): WatchRecord {
     return {
-      started: this.#started, ended: this.#ended, samples: this.#samples, everyMs: this.everyMs, recordMs: this.recordMs,
-      blindMs: this.blindMs, maxGapMs: this.#maxGap, steps: [...this.#steps], blind: [...this.#blind],
+      started: this.#started, ended: this.#ended, samples: this.#series.length, everyMs: this.everyMs, recordMs: this.recordMs,
+      blindMs: this.blindMs, maxGapMs: this.#maxGap, steps: [...this.#steps], blind: [...this.#blind], series: [...this.#series],
     }
   }
 }
 
-/** What the watch says about one wall interval: the steps that may lie inside it, their total, and whether it saw it. */
+/** The record without its sample series, for a written report. */
+export function watchSummary(record: WatchRecord) {
+  const { series, ...rest } = record
+  return { ...rest, series: series.length }
+}
+
+/**
+ * What the watch says about one wall interval: the offset range of its samples inside the interval and the one each
+ * side of it (any excursion longer than a tick gap lands in that range), the listed steps and blind gaps touching it,
+ * and whether the watch ran over all of it.
+ */
 export function watchOver(record: WatchRecord, low: number, high: number) {
   const touches = (from: number, to: number) => from <= high && to >= low
   const steps = record.steps.filter((step) => touches(Math.min(step.from, step.to), Math.max(step.from, step.to)))
   const blind = record.blind.filter((gap) => touches(gap.from, gap.to))
   const covered = record.started <= low && (record.ended === null || record.ended >= high)
-  return { steps, blind, covered, sum: steps.reduce((total, step) => total + Math.abs(step.step), 0) }
+  const first = record.series.findIndex((sample) => sample.at >= low)
+  const last = record.series.findLastIndex((sample) => sample.at <= high)
+  const from = Math.max(0, (first === -1 ? record.series.length : first) - 1)
+  const to = Math.min(record.series.length - 1, (last === -1 ? -1 : last) + 1)
+  const offsets = record.series.slice(from, to + 1).map((sample) => sample.offset)
+  const range = offsets.length ? Math.max(...offsets) - Math.min(...offsets) : 0
+  return { steps, blind, covered, range, samples: offsets.length }
 }
 
 export type TimeLabel = "stopped-timed" | "mismatch" | "missing" | "inconclusive"
@@ -129,40 +152,72 @@ export type TimedFact = {
   readonly margin: number | null
   readonly band: number | null
   readonly label: TimeLabel
+  /**
+   * `monotonic`: one child's own monotonic clock, exact. `wall`: an order on the host wall clock, bounded by the guards
+   * and watch. `anchor`: a consistency check that a stored row did not precede its own causal anchor; not an order claim.
+   */
+  readonly basis: "monotonic" | "wall" | "anchor"
   readonly why?: string
-  readonly anchor?: { readonly at: number; readonly label: string }
 }
 
 export type Clocks = { readonly guards: readonly TimeGuard[]; readonly watch: WatchRecord }
 
 /**
- * Is `later` after `earlier` on the host wall clock? Both are wall readings (a stored time or a stamp). The band is the
- * largest guard's offset range plus every step the watch may have seen between them. Settled only outside the band,
- * in either direction: a margin above it holds, one below its negative contradicts, anything within (an exact tie
- * included) is inconclusive. An anchor is an event the stored row must follow; a stored time earlier than it means the
- * clock went back, so nothing is settled.
+ * Is `later` after `earlier` on the host wall clock? The band is the largest guard's offset range plus the watch's
+ * offset range over the interval. Settled only outside the band, in either direction: a margin above it holds, one
+ * below its negative contradicts, anything within (an exact tie included) is inconclusive.
  */
-export function judgeOrder(fact: string, later: number | undefined, earlier: number | undefined, earlierLabel: string, clocks: Clocks,
-  anchor?: { readonly at: number; readonly label: string }): TimedFact {
-  const base = { fact, stored: later ?? null, cut: earlier ?? null, cutLabel: earlierLabel,
+export function judgeOrder(fact: string, later: number | undefined, earlier: number | undefined, earlierLabel: string,
+  clocks: Clocks): TimedFact {
+  const base = { fact, stored: later ?? null, cut: earlier ?? null, cutLabel: earlierLabel, basis: "wall" as const,
     margin: later === undefined || earlier === undefined ? null : later - earlier }
   if (later === undefined || earlier === undefined) return { ...base, band: null, label: "missing", why: "stored value absent" }
-  const low = Math.min(later, earlier, anchor?.at ?? later)
-  const high = Math.max(later, earlier, anchor?.at ?? later)
-  const watched = watchOver(clocks.watch, low, high)
+  const watched = watchOver(clocks.watch, Math.min(later, earlier), Math.max(later, earlier))
   const drift = Math.max(0, ...clocks.guards.map((guard) => guard.drift))
-  const band = drift + watched.sum
-  const settled = { ...base, band, ...(anchor ? { anchor } : {}) }
+  const band = drift + watched.range
+  const settled = { ...base, band }
   if (!watched.covered) return { ...settled, label: "inconclusive", why: "the controller's clock watch did not cover the interval" }
-  if (watched.blind.length) return { ...settled, label: "inconclusive", why: `the clock watch was blind for ${watched.blind[0]!.gap} ms in the interval` }
-  if (band > STOPPED_TIME_TOLERANCE_MS) return { ...settled, label: "inconclusive", why: `clock band ${band} ms (guard ${drift}, watch steps ${watched.sum})` }
-  if (anchor && later < anchor.at) return { ...settled, label: "inconclusive", why: "stored time precedes its causal anchor" }
+  if (watched.blind.length) return { ...settled, label: "inconclusive", why: `the clock watch sampled no tick for ${watched.blind[0]!.gap} ms in the interval` }
+  if (band > STOPPED_TIME_TOLERANCE_MS) return { ...settled, label: "inconclusive", why: `clock band ${band} ms (guard ${drift}, watch ${watched.range})` }
   const margin = later - earlier
   if (margin > band) return { ...settled, label: "stopped-timed" }
   if (margin < -band) return { ...settled, label: "mismatch", why: "the recorded order is contradicted outside the clock band" }
   return { ...settled, label: "inconclusive", why: "margin within the clock band or the clock's resolution" }
 }
 
+/**
+ * A same-process monotonic fence: `later` after `earlier`, both readings of ONE child's own monotonic clock. Exact: no
+ * wall clock is read. Not after it settles nothing (the fence is a sufficient witness, not a contradiction).
+ */
+export function monoFence(fact: string, later: ClockStamp | undefined, earlier: ClockStamp | undefined, earlierLabel: string): TimedFact {
+  const base = { fact, stored: later?.mono ?? null, cut: earlier?.mono ?? null, cutLabel: earlierLabel, basis: "monotonic" as const, band: 0,
+    margin: later === undefined || earlier === undefined ? null : later.mono - earlier.mono }
+  if (later === undefined || earlier === undefined) return { ...base, label: "missing", why: "fence reading absent" }
+  if (later.mono > earlier.mono) return { ...base, label: "stopped-timed" }
+  return { ...base, label: "inconclusive", why: "the event did not follow the fence on the child's monotonic clock" }
+}
+
+/**
+ * A presence bound: a stored time before the probe shows the row was there by then. A stored time after it does not
+ * contradict a live "present" (the live read may have found it queued, before its history row was written), so it
+ * settles nothing rather than failing.
+ */
+export function judgePresent(fact: string, probe: number, stored: number | undefined, storedLabel: string, clocks: Clocks): TimedFact {
+  const order = judgeOrder(fact, probe, stored, storedLabel, clocks)
+  return order.label === "mismatch" ? { ...order, label: "inconclusive", why: "stored after the probe: the live read may have found it queued" } : order
+}
+
+/**
+ * A causal anchor: a stored row that must follow `anchor` (its own hook's end, written by the same child). A stored
+ * time earlier than the anchor, by any amount, means the wall clock went back between them: nothing is settled.
+ */
+export function judgeAnchor(fact: string, stored: number | undefined, anchor: number | undefined, anchorLabel: string): TimedFact {
+  const base = { fact, stored: stored ?? null, cut: anchor ?? null, cutLabel: anchorLabel, basis: "anchor" as const, band: 0,
+    margin: stored === undefined || anchor === undefined ? null : stored - anchor }
+  if (stored === undefined || anchor === undefined) return { ...base, label: "missing", why: "stored value or anchor absent" }
+  if (stored >= anchor) return { ...base, label: "stopped-timed" }
+  return { ...base, label: "inconclusive", why: "stored time precedes its own causal anchor: the wall clock went back" }
+}
 export type StoredTimes = {
   readonly sessions: ReadonlyMap<string, number>
   readonly firstUser: ReadonlyMap<string, { readonly id: string; readonly time: number; readonly seq: number }>

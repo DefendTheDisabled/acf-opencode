@@ -262,6 +262,8 @@ export async function canonicalSmoke(
     )
   })
 
+  // Its control cites the normal project's linked status, the links row's attested tool part: provisional on the same gate.
+  inputs.depends(rows.projectOff)
   await projectPolicyControl(a.home, model, attempt)
 
   const taskEvidence = await attempt(rows.task, async () => {
