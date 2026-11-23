@@ -1,5 +1,5 @@
 // CP-ocp-115: scripted local model, not a replacement for the agent loop, permissions, or Interlink.
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { wrapSystemUpdate } from "../../../../../ai/src/protocols/shared"
 import { object, port } from "./manifest"
@@ -67,13 +67,16 @@ export type ExactPeerInput =
  * whole positive count and `after`;
  * `round`: a bare reconcile notice whose first body line is exactly `head`'s spans around one native time and whose one
  * other line names `task` and is exactly one of `lines`' span forms.
+ * `repeats`: the product may write several distinct inputs of this form (a round's notice is per round, not deduped);
+ * without it, at most one such input reaches the model on its side.
  */
-export type PassiveInput =
+export type PassiveInput = (
   | { readonly name: string; readonly kind: "peer"; readonly cues: PeerItemCues; readonly history: string }
   | { readonly name: string; readonly kind: "notice"; readonly task: string; readonly before: string; readonly between: string
     readonly after: string }
   | { readonly name: string; readonly kind: "round"; readonly head: readonly string[]; readonly task: string
     readonly lines: readonly (readonly string[])[] }
+) & { readonly repeats?: true }
 /** What makes an input a plain cue's own: its text, never `excludes`, and, when set, exactly one `exact` input. */
 type PlainSpec = { readonly text: string; readonly excludes?: string; readonly exact?: readonly ExactPeerInput[] }
 
@@ -323,18 +326,26 @@ export function isPassiveText(text: string, passive: PassiveInput) {
   return passiveAt(lines, 0, passive) === lines.length
 }
 
+/** The exact text of one served passive input, as a digest: what its stored native record is later compared with. */
+export function passiveDigest(text: string) {
+  return createHash("sha256").update(text, "utf8").digest("hex")
+}
+
 /**
  * A request with a side's allowed passive inputs removed from its unanswered batch (`allowPassive`): each is found by
- * its exact lines wherever it sits, as its own message or joined with others, and `found` names each occurrence. A
- * message holding nothing else is dropped; one holding other inputs keeps exactly their text. Earlier history (before
- * the last assistant or tool message) is never touched or counted. Messages without a passive input are unchanged.
+ * its exact lines wherever it sits, as its own message or joined with others, and `found` records each occurrence with
+ * its exact text. A message holding nothing else is dropped; one holding other inputs keeps exactly their text. Earlier
+ * history (before the last assistant or tool message) is never touched or counted. Messages without a passive input are
+ * unchanged. `onlyPassives`: a well-framed request whose whole unanswered batch was passive inputs after an assistant
+ * reply; never after a tool result, whose continuation must still meet its own exact completion cue.
  */
 export function stripPassives(input: unknown, passives: readonly PassiveInput[]) {
   const body = object(input)
-  if (!Array.isArray(body.messages)) return { body: input, found: [] as string[], emptied: false }
+  const none = { body: input, found: [] as { readonly name: string; readonly text: string }[], onlyPassives: false }
+  if (!Array.isArray(body.messages)) return none
   const messages = body.messages.map(object)
   const boundary = messages.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
-  const found: string[] = []
+  const found: { readonly name: string; readonly text: string }[] = []
   const kept: Record<string, unknown>[] = []
   let removed = false
   messages.forEach((message, index) => {
@@ -350,7 +361,7 @@ export function stripPassives(input: unknown, passives: readonly PassiveInput[])
       })
       if (matched.length > 1) throw new Error("A passive input matches more than one allowed form")
       if (matched.length === 1) {
-        found.push(matched[0]!.passive.name)
+        found.push({ name: matched[0]!.passive.name, text: lines.slice(at, at + matched[0]!.span).join("\n") })
         at += matched[0]!.span
         hit = true
         continue
@@ -362,8 +373,10 @@ export function stripPassives(input: unknown, passives: readonly PassiveInput[])
     removed = true
     if (left.length) kept.push({ ...message, content: left.join("\n") })
   })
-  const emptied = removed && kept.length === boundary + 1
-  return { body: found.length ? { ...body, messages: kept } : input, found, emptied }
+  if (!found.length) return none
+  const framed = body.model === fixtureModel.id && body.stream === true
+  const onlyPassives = framed && removed && kept.length === boundary + 1 && kept.at(-1)?.role === "assistant"
+  return { body: { ...body, messages: kept }, found, onlyPassives }
 }
 
 const noticeHeader =
@@ -559,20 +572,23 @@ export function scriptedModel(modelPort: number) {
   const queue: Record<Side, Intent[]> = { a: [], b: [], copy: [] }
   const observations: {
     side: Side; label: string; remoteField: boolean; call: number; noticeItem?: string; cancelShape?: CancelShape
-    alternative?: string; passives?: readonly string[]; passive?: true
+    alternative?: string; passives?: readonly { readonly name: string; readonly digest: string }[]; passive?: true
   }[] = []
   /** A side's allowed passive inputs (`allowPassive`) and the optional reply for a request that carries only them. */
   const passiveAllowance: Record<Side, { readonly label: string; readonly passives: readonly PassiveInput[]; readonly reply: string } | undefined> =
     { a: undefined, b: undefined, copy: undefined }
   /**
-   * Each passive input is one native input, so it is in an answered request's unanswered batch at most once per side,
-   * whatever it rode with. A later batch holding it again (after an answered boundary) is a second input, refused; the
-   * same input replayed as earlier history is before the boundary and never counted.
+   * A form the product writes at most once (no `repeats`) reaches the model at most once per side, whatever it rode
+   * with: a later batch holding it again (after an answered boundary) is a second input, refused. A repeating form may
+   * arrive any number of times, each a distinct native input; its stored records are counted when they are bound. Earlier
+   * history replayed before the boundary is never counted.
    */
   const passivesServed: Record<Side, Set<string>> = { a: new Set(), b: new Set(), copy: new Set() }
-  const servePassives = (side: Side, found: readonly string[]) => {
-    for (const name of found) passivesServed[side].add(name)
+  const servePassives = (side: Side, found: readonly { readonly name: string }[]) => {
+    for (const { name } of found) passivesServed[side].add(name)
   }
+  const servedRecord = (found: readonly { readonly name: string; readonly text: string }[]) =>
+    found.map(({ name, text }) => ({ name, digest: passiveDigest(text) }))
   const failures: { side: Side; expected?: string; reason: string }[] = []
   /** What was actually answered for a matched step, after any hold: a match alone is not a served response. */
   const responses: { side: Side; label: string; call: number; sent: "rejection" | "stream" | "closed" }[] = []
@@ -604,9 +620,11 @@ export function scriptedModel(modelPort: number) {
         // A side's allowed passive inputs ride with whatever native promotes; each is removed before any cue is
         // matched, once per side. With no allowance the request is matched exactly as sent.
         const allowance = passiveAllowance[side]
-        const stripped = allowance ? stripPassives(parsed, allowance.passives) : { body: parsed, found: [] as string[], emptied: false }
+        const stripped = allowance ? stripPassives(parsed, allowance.passives)
+          : { body: parsed, found: [] as { readonly name: string; readonly text: string }[], onlyPassives: false }
         const found = stripped.found
-        if (new Set(found).size !== found.length || found.some((name) => passivesServed[side].has(name)))
+        const once = found.filter(({ name }) => !allowance?.passives.find((passive) => passive.name === name)?.repeats)
+        if (new Set(once.map(({ name }) => name)).size !== once.length || once.some(({ name }) => passivesServed[side].has(name)))
           throw new Error("A passive input reached the model twice")
         const decoded = stripped.body
         // Independent sessions in one home can make concurrent model requests. The request itself must select one
@@ -638,18 +656,18 @@ export function scriptedModel(modelPort: number) {
           for (const match of matches.toReversed()) queue[side].splice(match.index, 1)
           for (const match of matches) observations.push({ side, label: match.step.label, remoteField: match.remoteField, call,
             ...(plain ? { paired: match.step.cue.role === "user" ? match.step.cue.paired?.label : undefined } : {}),
-            ...(found.length ? { passives: found } : {}),
+            ...(found.length ? { passives: servedRecord(found) } : {}),
             ...(match.alternative === undefined ? {} : { alternative: match.alternative }) })
           const answer = streamResponse(plain && second.pairedLast ? right : left, call)
           for (const match of matches) responses.push({ side, label: match.step.label, call, sent: "stream" })
           return answer
         }
-        if (matches.length === 0 && allowance && stripped.emptied) {
+        if (matches.length === 0 && allowance && stripped.onlyPassives) {
           // A request whose whole unanswered batch was allowed passive inputs (they arrived while the session's turn ran,
           // and native continued it): answered by the allowance's optional reply, never as an armed cue's input.
           servePassives(side, found)
           const call = next++
-          observations.push({ side, label: allowance.label, remoteField: false, call, passive: true, passives: found })
+          observations.push({ side, label: allowance.label, remoteField: false, call, passive: true, passives: servedRecord(found) })
           responses.push({ side, label: allowance.label, call, sent: "stream" })
           return streamResponse({ text: allowance.reply }, call)
         }
@@ -669,7 +687,7 @@ export function scriptedModel(modelPort: number) {
           ...(noticeItem === undefined ? {} : { noticeItem }),
           ...(cancelShape ? { cancelShape } : {}),
           ...(alternative === undefined ? {} : { alternative }),
-          ...(found.length ? { passives: found } : {}),
+          ...(found.length ? { passives: servedRecord(found) } : {}),
         })
         if (step.hold) {
           // A held request outlives Bun's default 10 s idle timer, which would reset it before any byte and reach

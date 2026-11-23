@@ -19,7 +19,7 @@ import { type ClockBeacon, controlled, countedCuts, enrolledReference, holdRegis
   liveIncarnation, peerHelper, signedFixtureAddress, windowCuts } from "./control"
 import { copyEnvironment, ForcedFixtureStop, type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
-import { type CancelText, type ExactPeerInput, isPassiveText, isReconcileNotice, matchesFixtureInput, matchesHistoryInput, matchesNotice, matchesReconcileReturn,
+import { type CancelText, type ExactPeerInput, isPassiveText, isReconcileNotice, passiveDigest, matchesFixtureInput, matchesHistoryInput, matchesNotice, matchesReconcileReturn,
   type Intent, type PassiveInput, type Side, type Tool, type scriptedModel } from "./model"
 import { cancelContinuation, cancelRetryWindow, cancelTexts, settleCancelOutcome } from "./cancel"
 import { CaseInconclusive, digest } from "./report"
@@ -266,7 +266,7 @@ export class TrancheDriver {
   #nh12fFirst?: { readonly step: Extract<Step, { step: "reply" }>; readonly label: string }
   /** NH12 (f)'s t2 close cue, the exact forms of A's report and whether its landing was settled before B's first poll. */
   #nh12fClose?: { readonly label: string; readonly report: Extract<PassiveInput, { kind: "peer" }>["cues"]; readonly holder: string
-    settled: boolean; readonly passives: readonly PassiveInput[] }
+    settled: boolean; readonly passives: readonly PassiveInput[]; landed?: { readonly id: string; readonly text: string } }
   /** NH12 (c): K's reply to A's cancel notice, armed before the helper can publish B's end (review 01-02, finding 2). */
   #preArmed?: Extract<Step, { step: "reply" }>
   #copyRestarted = false
@@ -1559,50 +1559,91 @@ export class TrancheDriver {
     const passives: PassiveInput[] = [
       { name: "t2-report-earlier", kind: "peer", cues: report, history: earlier },
       { name: "t3-delivered", kind: "notice", task: t3, before, between, after },
-      { name: "t3-round", kind: "round", head, task: t3, lines: [noRecord, conflict,
+      // A round's notice is per round (`peer/reconcile.ts:313-326`), and one relink can run more than one page.
+      { name: "t3-round", kind: "round", head, task: t3, repeats: true, lines: [noRecord, conflict,
         [InterlinkText.peer.reconcile.running(t3)], [InterlinkText.peer.reconcile.reserved(t3)]] },
     ]
+    await this.cleanNh12fSends()
     this.model.allowPassive("b", { label: this.#label(), passives, reply: "Fixture passive read" })
     this.#nh12fClose = { label: second.label, report, holder, settled: false, passives }
     this.#nh12fFirst = undefined
   }
 
   /**
-   * NH12 (f), before B stops: every passive input the model served at B (`allowPassive`) is bound to the one native
-   * record it was, in B's caller, with its exact text, and re-read on the stopped file. A served notice or round must be
-   * native's stored notice (its marker keyed by its own ID); t3's delivered notice must also be the one K told for t3
-   * after more than one counted attempt; t2's earlier-state report is served only in the reconcile-first order, where
-   * `settleNh12fReport` already bound it. A passive input that was never served needs nothing.
+   * NH12 (f), before B stops: every passive input occurrence the model served at B (`allowPassive`, one per answered
+   * request, by its exact text's digest) is bound to its own distinct native record in B's caller with that exact
+   * text, and the binding is re-read on the stopped file (identity and digest; placement in inbox or history may move).
+   * - t2's earlier-state report: only in the reconcile-first order, and only the input `settleNh12fReport` landed.
+   * - t3's delivered notice: native's stored notice for t3 (marker keyed by its own ID), and the one K told for t3
+   *   after more than one counted attempt.
+   * - a t3-only round: a stored notice; each served occurrence takes a distinct record with its exact text (rounds are
+   *   per round, and two can render alike, so equal digests are interchangeable and assigned in ID order).
+   * A passive input that was never served needs nothing.
    */
   private async bindNh12fPassives() {
     const close = this.#nh12fClose
-    requireFact(close?.settled, "NH12 (f)'s passive inputs are bound after t2's report was settled")
-    const served = [...new Set(this.model.observations().filter((entry) => entry.side === "b").flatMap((entry) => entry.passives ?? []))].sort()
-    requireFact(!served.includes("t2-report-earlier") || this.facts["nh12f.order"] === "reconcile-first",
-      "FINDING: NH12 (f) served t2's earlier-state report, but the close arrived report first")
+    requireFact(close?.settled && close.landed, "NH12 (f)'s passive inputs are bound after t2's report was settled")
+    // One record per answered request: a paired answer records its passives on both of its cues' observations.
+    const calls = new Map<number, readonly { readonly name: string; readonly digest: string }[]>()
+    for (const entry of this.model.observations())
+      if (entry.side === "b" && entry.passives?.length && !calls.has(entry.call)) calls.set(entry.call, entry.passives)
+    const served = [...calls.values()].flat().map(({ name, digest }) => ({ name, digest }))
+      .sort((x, y) => x.name.localeCompare(y.name) || x.digest.localeCompare(y.digest))
+    const t2 = served.filter((entry) => entry.name === "t2-report-earlier")
+    requireFact(!t2.length || (this.facts["nh12f.order"] === "reconcile-first" && t2.length === 1 &&
+      t2[0]!.digest === passiveDigest(close.landed.text)),
+      "FINDING: NH12 (f) served an earlier-state t2 report that is not the one passive report landed in the reconcile-first order")
     const caller = foundSession(this.sessions, "b.caller", "b").id
     const t3 = outcomeItem(this.metadata, "t3")
     const bind = async (source: Source) => {
-      const bound: { name: string; id: string; source: string }[] = []
-      for (const name of served) {
-        if (name === "t2-report-earlier") continue
+      const bound: { name: string; id: string; digest: string }[] = t2.length ? [{ name: t2[0]!.name, id: close.landed!.id, digest: t2[0]!.digest }] : []
+      for (const name of ["t3-delivered", "t3-round"] as const) {
+        const wanted = served.filter((entry) => entry.name === name)
+        if (!wanted.length) continue
         const passive = close.passives.find((entry) => entry.name === name)!
-        const stored = await nativeStoredNotices(source, caller, name === "t3-delivered" ? t3 : undefined, (text) => isPassiveText(text, passive))
-        requireFact(stored.length === 1, `FINDING: NH12 (f) served passive ${name} is not exactly one stored native notice in B's caller`)
+        const stored = (await nativeStoredNotices(source, caller, name === "t3-delivered" ? t3 : undefined, (text) => isPassiveText(text, passive)))
+          .map((row) => ({ id: row.id, digest: passiveDigest(row.text) })).sort((x, y) => x.id.localeCompare(y.id))
+        const taken = new Set<string>()
+        for (const { digest } of wanted) {
+          const row = stored.find((candidate) => candidate.digest === digest && !taken.has(candidate.id))
+          requireFact(row, `FINDING: NH12 (f) served passive ${name} has no distinct stored native notice with its exact text in B's caller`)
+          taken.add(row.id)
+          bound.push({ name, id: row.id, digest })
+        }
         if (name === "t3-delivered") {
           const out = (await kRowsOf(source)).outbox.filter((row) => row.id === t3)
-          requireFact(out.length === 1 && out[0]!.attempts > 1 && out[0]!.told === stored[0]!.id,
+          requireFact(wanted.length === 1 && out.length === 1 && out[0]!.attempts > 1 && out[0]!.told === bound.at(-1)!.id,
             "FINDING: NH12 (f) t3's served delivered notice is not the one K told after a retried attempt")
         }
-        bound.push({ name, id: stored[0]!.id, source: stored[0]!.source })
       }
-      // Where native holds it (inbox or history) may move between the live and stopped reads; the identity may not.
-      return bound.map(({ name, id }) => ({ name, id }))
+      return bound
     }
     const live = await bind(this.home("b"))
     this.#replay("b", "NH12 (f) served passive inputs", live, bind)
-    this.facts["nh12f.passives"] = served.join(",")
+    this.facts["nh12f.passives"] = served.map((entry) => entry.name).join(",")
     await writeNew(path.join(this.homes.run.privateDir, "nh12f-passives.json"), { served, bound: live })
+  }
+
+  /**
+   * NH12 (f), when its pair is armed (A stopped, B live): t1's and t2's sends were each decided accepted on one counted
+   * attempt, so neither has a retried-delivery notice and B's view already holds each task accepted (no reconcile
+   * finding can name them later). The passive inputs B's caller may still receive are then exactly those `allowPassive`
+   * names. A labelled live wait input, re-read on the stopped file; an unclean setup is INCONCLUSIVE, not a finding.
+   */
+  private async cleanNh12fSends() {
+    const tasks = (["t1", "t2"] as const).map((name) => ({ name, id: outcomeItem(this.metadata, name) }))
+    const read = async (source: Source) => {
+      const { outbox } = await kRowsOf(source)
+      return tasks.map(({ name, id }) => {
+        const row = outbox.find((entry) => entry.id === id)
+        return { name, attempts: row?.attempts ?? null, told: row?.told ?? null,
+          decided: row?.last_observation?.type === "decided" ? row.last_observation.observation : null }
+      })
+    }
+    const live = await read(this.home("b"))
+    if (!live.every((row) => row.attempts === 1 && row.told === null && row.decided === "accepted"))
+      throw new CaseInconclusive(`NH12 (f)'s first sends were not each accepted on one attempt: ${JSON.stringify(live)}`)
+    this.#replay("b", "NH12 (f) clean first sends", live, read)
   }
 
   /**
@@ -1634,10 +1675,12 @@ export class TrancheDriver {
         `FINDING: NH12 (f) ${order}, but A's t2 report is not B's caller's exact ${order === "report-first" ? "active" : "passive"} input`)
       return { id: native.id, session: native.session, type: native.type, text }
     }
-    this.#replay("b", `NH12 (f) ${order} t2 report`, await input(this.home("b")), input)
+    const report = await input(this.home("b"))
+    this.#replay("b", `NH12 (f) ${order} t2 report`, report, input)
     await idle(this.home("b"), caller)
     left("B's caller idle after t2's report")
     this.facts["nh12f.order"] = order
+    close.landed = { id: report.id, text: report.text }
     close.settled = true
     await writeNew(path.join(this.homes.run.privateDir, "nh12f-t2-report.json"), { order, report: landed.id, caller, holder: close.holder })
   }
