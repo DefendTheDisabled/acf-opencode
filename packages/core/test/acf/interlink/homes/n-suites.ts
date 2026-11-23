@@ -1,18 +1,19 @@
 // CP-ocp-115 §9.1: CP-ocp-114's N rows on real homes. Every child is owned through `Homes`; every scored value is an
 // exact observation (exit code and stderr/stdout, stored files, cut streams, native status), compared with the
 // product's own text. Pure operands and expected texts are in `n-operands.ts`.
-import { readdir, readFile } from "node:fs/promises"
+import { readdir, readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import type { NSuite } from "../../../../../cli/script/interlink-homes-suites"
 import type { CutEvent } from "../../../../../cli/script/interlink-homes-controls"
+import { InterlinkNetworkText } from "../../../../src/acf/interlink/network/text"
 import { links } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
 import type { Attempt, Pass } from "./cases"
-import { controlled, enrolledReference, liveIncarnation } from "./control"
+import { controlled, enrolledReference, liveIncarnation, peerHelper } from "./control"
 import { type Home, type Homes, type Owned, until } from "./home"
-import { canonical, entry, object, writeNew } from "./manifest"
+import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel } from "./model"
-import { nRows, parseBusy } from "./n-operands"
+import { hardLinkProblem, nRows, outsideRoot, parseBusy, refusedWith, registrationRefusal, shapeRefusal } from "./n-operands"
 import { digest } from "./report"
 
 type Model = ReturnType<typeof scriptedModel>
@@ -62,6 +63,47 @@ async function leaseRecords(homes: Homes) {
   return Promise.all(names.map(async (name) =>
     ({ name, record: object(JSON.parse(await readFile(await canonical(path.join(leases, name), "file"), "utf8"))) })))
 }
+
+async function digestOf(file: string) {
+  return (await entry(file)) ? digest(await readFile(await canonical(file, "file"))) : null
+}
+
+/**
+ * Everything a stopped-home helper could mutate: the shared registry's bytes, the vault's top-level names, the lease
+ * records, and the named homes' startup references. A refusal before mutation leaves all of it byte-identical.
+ */
+async function authority(homes: Homes, named: readonly Home[]) {
+  const vault = homes.run.vault
+  const present = Boolean(await entry(vault))
+  return {
+    registry: present ? await digestOf(path.join(vault, "registry.json")) : null,
+    vault: present ? (await readdir(await canonical(vault, "folder"))).sort() : null,
+    leases: present && (await entry(path.join(vault, "leases"))) ? await leaseRecords(homes) : null,
+    references: Object.fromEntries(await Promise.all(named.map(async (home) => [home.name, await digestOf(home.reference)] as const))),
+  }
+}
+const same = (x: unknown, y: unknown) => JSON.stringify(x) === JSON.stringify(y)
+
+/** A channel's registration file name, as the CLI and N derive it (`cli/src/services/service-config.ts:41-44`). */
+async function registrationName(channel: string) {
+  const { ServiceConfig } = await import("../../../../../cli/src/services/service-config")
+  return ServiceConfig.filename(channel)
+}
+
+/**
+ * A real start whose N half may stop before the lease: Windows on the fixture-ancestry child, its whole cut stream kept
+ * (no lease cut is awaited), Linux ordinary. The caller reads the outcome from native status.
+ */
+async function observedStart(homes: Homes, home: Home) {
+  if (!windows) return { child: await homes.start(home), events: undefined }
+  const carrier = controlled(homes, { type: "boot", fixtureAncestry: true })
+  const child = await homes.start(home, carrier)
+  requireFact(carrier.events.some((event) => event.type === "fixture-ancestry"),
+    "The Windows start did not acknowledge the fixture-ancestry wrapper")
+  return { child, events: carrier.events }
+}
+const leased = (events: readonly Record<string, unknown>[] | undefined) =>
+  events?.some((event) => event.type === "cut" && event.name === "n.lease.acquired")
 
 /** A real native session_status turn on the running home, repeated until its own links line has left `starting`. */
 export async function ownLinks(home: Home, side: "a" | "b", model: Model, prefix: string) {
@@ -159,9 +201,127 @@ async function leaseHang(kit: NKit) {
   }
 }
 
+/**
+ * H-HELPER-TARGET / N-T-HELPER: a caller running in A's environment names B's explicit resolved roots, saved database and
+ * channel (`cli/script/interlink-peer.ts:108-128`; nothing from the helper's own environment). B gets the grant and A is
+ * untouched. Refusals before any mutation: a root outside B, a running B or any channel's registration file in B's state
+ * folder (`interlink-peer-startup.ts:178-197`), and B's database with a second name, which a real start then reports
+ * as links off for the same reason (`network/store.ts:775-798`, `network/bootstrap.ts:85-96`).
+ */
+async function helperTarget(kit: NKit) {
+  const { homes, attempt, model } = kit
+  const { a, b } = await kit.provision()
+  const installed = await attempt(rows.target, async () => {
+    const aState = (await readdir(a.roots.state)).sort()
+    const aDatabase = await hashFile(await homes.offlineDatabase(a))
+    const before = await authority(homes, [a, b])
+    requireFact(before.registry === null && before.references[a.name] === null && before.references[b.name] === null,
+      "Expected a fresh vault and two unenrolled homes")
+    const enrolled = await peerHelper(homes, a, "enroll", { fixtureAncestry: windows, target: b })
+    requireFact(enrolled.code === 0, "The A-environment enrollment of B did not succeed")
+    const value = await enrolledReference(homes, b, enrolled.result)
+    const inspected = await peerHelper(homes, a, "inspect", { target: b })
+    const seen = inspected.result && object(inspected.result)
+    const target = seen && object(seen.target)
+    const aAfter = { state: (await readdir(a.roots.state)).sort(), database: await hashFile(await homes.offlineDatabase(a)) }
+    await record(homes, "n-h-helper-target", { enrolled: enrolled.result, inspected: inspected.result, aState, aAfter })
+    requireFact(seen && target && seen.type === "inspected" && target.homeRoot === b.roots.home &&
+        target.dataRoot === b.roots.data && target.stateRoot === b.roots.state && target.configRoot === b.roots.config &&
+        target.database === b.roots.database && target.vault === homes.run.vault && target.channel === homes.run.channel &&
+        seen.reference === "present" && seen.serviceID === value.service && seen.homeGrantID === value.grant &&
+        seen.observation === "The reference matches its verified home grant." && object(seen.savedDatabase).type === "consistent",
+      "The A-environment inspect did not read B's exact target, saved database and reference")
+    requireFact(!(await entry(a.reference)) && same(aState, aAfter.state) && aDatabase === aAfter.database,
+      "The A-environment helper changed A's state folder or database")
+    return proved(value, "A helper in A's environment enrolled and then inspected B through B's explicit operands",
+      "B's stored reference and inspect name B's roots, saved database and grant; A's state folder, database and missing " +
+        "reference are unchanged", { service: digest(value.service) })
+  })
+  await attempt(rows.outside, async () => {
+    const before = await authority(homes, [a, b])
+    const refused = await peerHelper(homes, a, "renew", { target: b, replace: { "--data-root": a.roots.data } })
+    const after = await authority(homes, [a, b])
+    await record(homes, "n-h-helper-target-outside", { refused, before, after })
+    requireFact(refusedWith(refused, outsideRoot), "A data root outside B was not refused with N's containment text")
+    requireFact(same(before, after), "The refused helper changed the vault or a reference")
+    return proved(undefined, "B named with A's data root was refused before any vault or lease was opened",
+      "The same caller with B's own resolved roots enrolled B (H-HELPER-TARGET)")
+  })
+  await attempt(rows.otherChannel, async () => {
+    const plantedName = await registrationName("FixtureOther")
+    requireFact(plantedName !== (await registrationName(homes.run.channel)), "The confusable channel must differ")
+    const planted = path.join(b.roots.state, plantedName)
+    const confusable = path.join(b.roots.state, "services.json")
+    const before = await authority(homes, [a, b])
+    await writeFile(planted, "{}", { flag: "wx", mode: 0o600 })
+    const refused = await peerHelper(homes, a, "renew", { target: b }).finally(() => unlink(planted))
+    const after = await authority(homes, [a, b])
+    await writeFile(confusable, "{}", { flag: "wx", mode: 0o600 })
+    const renewed = await peerHelper(homes, a, "renew", { fixtureAncestry: windows, target: b }).finally(() => unlink(confusable))
+    const control = await authority(homes, [a, b])
+    const out = renewed.result && object(renewed.result)
+    await record(homes, "n-h-helper-target-other-channel", { planted, refused, renewed: renewed.result, before, after, control })
+    requireFact(refusedWith(refused, registrationRefusal(planted)),
+      "Another channel's registration file in B's state folder was not refused by name")
+    requireFact(same(before, after), "The refused helper changed the vault or a reference")
+    requireFact(renewed.code === 0 && out?.type === "renewed" && out.homeGrantID === installed.grant &&
+        out.serviceID === installed.service && control.registry !== before.registry &&
+        control.references[b.name] === before.references[b.name],
+      "With a confusable non-registration file instead, the same renew did not proceed")
+    return proved(undefined, "A stopped B with another channel's registration file in its state folder refused renewal",
+      "The same renew beside a confusable services.json renewed B's exact grant; its reference stayed unchanged",
+      { channel: plantedName })
+  })
+  await attempt(rows.live, async () => {
+    const child = await kit.plan.boot(b)
+    await kit.linked(b, "b", "FixtureTargetLinked")
+    const live = path.join(b.roots.state, await registrationName(homes.run.channel))
+    const before = await authority(homes, [a, b])
+    const refused = await peerHelper(homes, a, "renew", { target: b })
+    const anyChannel = await peerHelper(homes, a, "renew", { target: b, channel: "FixtureOther" })
+    const after = await authority(homes, [a, b])
+    await liveIncarnation(homes, child)
+    await record(homes, "n-h-helper-target-live", { live, refused, anyChannel, before, after })
+    await homes.stop(child)
+    requireFact(refusedWith(refused, registrationRefusal(live)), "A running B was not refused by its registration")
+    requireFact(refusedWith(anyChannel, registrationRefusal(live)),
+      "Naming another channel hid the running B's actual registration")
+    requireFact(same(before, after), "A refused helper changed the vault or a reference")
+    return proved(undefined, "While B ran linked, renew naming B's channel or another channel refused, naming B's registration",
+      "The same B, stopped, renewed in the other-channel row; the live service kept running", { anyChannel: true })
+  })
+  await attempt(rows.database, async () => {
+    const second = await homes.nameDatabase(b)
+    let started: Awaited<ReturnType<typeof observedStart>> | undefined
+    try {
+      const before = await authority(homes, [a, b])
+      const refused = await peerHelper(homes, a, "renew", { target: b })
+      const after = await authority(homes, [a, b])
+      started = await observedStart(homes, b)
+      const own = await ownLinks(b, "b", model, "FixtureTargetDatabase")
+      await record(homes, "n-h-helper-target-database", { second, refused, before, after, own, events: started.events })
+      requireFact(refusedWith(refused, shapeRefusal(hardLinkProblem, "renew")),
+        "The helper did not refuse B's second-named database with the start's own reason")
+      requireFact(same(before, after), "The refused helper changed the vault or a reference")
+      requireFact(own.links.type === "links-off" &&
+          own.links.cause === InterlinkNetworkText.failure("home-mismatch", hardLinkProblem),
+        "The real start with that database did not report links off for the same reason")
+      requireFact(!leased(started.events), "The start took the home lease although its database check failed first")
+      await homes.stop(started.child)
+      return proved(undefined,
+        "B's database given a second name: renew refused, and a real start ran native with links off for that reason",
+        "The same B with one database name linked in the running-target row; no lease was taken on this start")
+    } finally {
+      if (!started || !alive(started.child)) await homes.unnameDatabase(b)
+    }
+  })
+}
+
 export async function nRun(suite: NSuite, kit: NKit) {
   switch (suite) {
     case "h-lease-hang":
       return leaseHang(kit)
+    case "h-helper-target":
+      return helperTarget(kit)
   }
 }

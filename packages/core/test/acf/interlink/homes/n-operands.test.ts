@@ -1,8 +1,26 @@
 // CP-ocp-115 §9.1: the N suites' pure operands, against the product's own texts.
 import { expect, test } from "bun:test"
+import { link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import path from "node:path"
 import { isNSuite, isSuite, nSuites } from "../../../../../cli/script/interlink-homes-suites"
+import { InterlinkPeerStartup } from "../../../../../server/src/interlink-peer-startup"
+import { InterlinkNetworkStore } from "../../../../src/acf/interlink/network/store"
 import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/network/text"
-import { nSchedule, parseBusy } from "./n-operands"
+import { canonicalDatabase, registerSecondName, releaseSecondName } from "./manifest"
+import {
+  hardLinkProblem, leaseBusy, nSchedule, outsideRoot, parseBusy, refusedWith, registrationRefusal, shapeRefusal,
+} from "./n-operands"
+
+const source = (file: string) => Bun.file(path.resolve(import.meta.dir, "../../../../..", file)).text()
+async function scratch<T>(use: (root: string) => Promise<T>) {
+  const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-n-operands-"))
+  try {
+    return await use(root)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
 
 const home = String.raw`C:\Fixture runs\cp115\FixtureA`
 const executable = String.raw`C:\runtime\bun.exe`
@@ -36,4 +54,71 @@ test("the busy line: a missing or repeated tag, the ordinary unverified failure,
   expect(() => parseBusy(valid.replace("Registration controls", "Registry controls"))).toThrow("template")
   expect(() => parseBusy(valid.replace("another start, PID", "a stranger, PID"))).toThrow("holder record")
   expect(() => parseBusy(valid.replace("PID 1", "PID 01"))).toThrow("holder record")
+})
+
+test("the registration refusal is the product's, for any channel's file; a confusable state file is not one", async () => {
+  await scratch(async (state) => {
+    await writeFile(path.join(state, "services.json"), "{}")
+    await InterlinkPeerStartup.requireNoRegistration(state, ["service-local.json"])
+    const other = path.join(state, "service-FixtureOther.json")
+    await writeFile(other, "{}")
+    const message = await InterlinkPeerStartup.requireNoRegistration(state, ["service-local.json"]).then(
+      () => "accepted", (error: Error) => error.message)
+    expect(message).toBe(registrationRefusal(other))
+  })
+})
+
+test("the second-name problem is the product's own database check; one name is accepted", async () => {
+  await scratch(async (home) => {
+    const data = path.join(home, "data", "opencode")
+    await mkdir(data, { recursive: true })
+    const database = path.join(data, "Fixture.db")
+    await writeFile(database, "")
+    expect(await InterlinkNetworkStore.checkDatabase(home, database)).toBeUndefined()
+    await link(database, path.join(data, "Fixture-second.db"))
+    expect(await InterlinkNetworkStore.checkDatabase(home, database)).toBe(hardLinkProblem)
+  })
+})
+
+test("the harness binding accepts only the one registered second name of a fixture database", async () => {
+  await scratch(async (root) => {
+    const database = path.join(root, "Fixture.db")
+    const second = path.join(root, "Fixture-second.db")
+    await writeFile(database, "")
+    expect(await canonicalDatabase(database)).toBe(database)
+    await link(database, second)
+    // Unregistered, the second name is refused as before.
+    await expect(canonicalDatabase(database)).rejects.toThrow("one link")
+    expect(() => registerSecondName(database, path.join(root, "other", "Fixture-second.db"))).toThrow("second name")
+    registerSecondName(database, second)
+    try {
+      expect(await canonicalDatabase(database)).toBe(database)
+      await link(database, path.join(root, "Fixture-third.db"))
+      await expect(canonicalDatabase(database)).rejects.toThrow("not intact")
+    } finally {
+      releaseSecondName(database)
+    }
+    await expect(canonicalDatabase(database)).rejects.toThrow("one link")
+  })
+})
+
+test("the helper and CLI literals are pinned to their product source", async () => {
+  const cli = await source("cli/script/interlink-peer.ts")
+  const helper = await source("server/src/interlink-peer-helper.ts")
+  expect(cli).toContain(`new InputError("${outsideRoot}")`)
+  expect(helper).toContain(`new startup.OperatorError("${leaseBusy}")`)
+  expect(helper).toContain('`${problem}. An enrolled start would turn this home\'s links off, so nothing was ${action === "enroll" ? "enrolled" : "renewed"}.`')
+  expect(shapeRefusal("P", "enroll")).toBe("P. An enrolled start would turn this home's links off, so nothing was enrolled.")
+  expect(shapeRefusal("P", "renew")).toBe("P. An enrolled start would turn this home's links off, so nothing was renewed.")
+})
+
+test("a refusal is exit 1, an empty stdout and the exact last stderr line; anything else is not that refusal", () => {
+  const exact = { code: 1, stdout: "", stderr: `bun warning\n${outsideRoot}\r\n` }
+  expect(refusedWith(exact, outsideRoot)).toBe(true)
+  expect(refusedWith({ ...exact, code: 0 }, outsideRoot)).toBe(false)
+  expect(refusedWith({ ...exact, code: 75 }, outsideRoot)).toBe(false)
+  expect(refusedWith({ ...exact, stdout: "{}" }, outsideRoot)).toBe(false)
+  expect(refusedWith({ ...exact, stderr: `${outsideRoot} More.` }, outsideRoot)).toBe(false)
+  expect(refusedWith({ ...exact, stderr: `${outsideRoot}\nlater line` }, outsideRoot)).toBe(false)
+  expect(refusedWith(exact, leaseBusy)).toBe(false)
 })

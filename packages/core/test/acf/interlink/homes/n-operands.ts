@@ -18,6 +18,21 @@ export function nRows(windows: boolean) {
         "instrumented holder, ordinary CLI contender"),
     },
     hangRetry: { id: "H-LEASE-HANG retry", lane: start },
+    target: { id: "H-HELPER-TARGET", lane: start,
+      qualification: qualified(windows, "A-environment enroll on the fixture-ancestry child, inspect ordinary", "ordinary") },
+    outside: { id: "H-HELPER-TARGET outside root", lane: "ordinary" },
+    otherChannel: {
+      id: "H-HELPER-TARGET other-channel registration", lane: "ordinary",
+      qualification: qualified(windows, "refusal ordinary; renew comparison on the fixture-ancestry child", "ordinary"),
+    },
+    live: {
+      id: "H-HELPER-TARGET running target", lane: "ordinary",
+      qualification: qualified(windows, "refusals ordinary; B's start on the fixture-ancestry child", "ordinary"),
+    },
+    database: {
+      id: "H-HELPER-TARGET DB path", lane: start,
+      qualification: qualified(windows, "helper refusal ordinary; real start on the fixture-ancestry child", "ordinary"),
+    },
   } as const satisfies Record<string, Case>
 }
 
@@ -27,7 +42,33 @@ export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
   switch (suite) {
     case "h-lease-hang":
       return [rows.enrolledA, rows.hang, rows.hangRetry]
+    case "h-helper-target":
+      return [rows.target, rows.outside, rows.otherChannel, rows.live, rows.database]
   }
+}
+
+// N's operator texts that have no exported constant. Each is pinned to its product source by `n-operands.test.ts`.
+/** `server/src/interlink-peer-startup.ts:194-196`, for every channel's registration file in the target's state folder. */
+export const registrationRefusal = (file: string) =>
+  `The target's service registration ${JSON.stringify(file)} is present or unreadable. Use its existing lifecycle procedure; this helper stops nothing and cannot clear a stale registration.`
+/** `cli/script/interlink-peer.ts:122-123`. */
+export const outsideRoot = "The resolved data, state, config and database paths must belong to the exact home."
+/** `core/src/acf/interlink/network/store.ts:776,784`: a database file with another name. */
+export const hardLinkProblem =
+  "The service database file has other names (hard links). In 1a the database must be one regular file under one name inside this home"
+/** `server/src/interlink-peer-helper.ts:97-102`: the start's own database check, refused before enroll or renew. */
+export const shapeRefusal = (problem: string, action: "enroll" | "renew") =>
+  `${problem}. An enrolled start would turn this home's links off, so nothing was ${action === "enroll" ? "enrolled" : "renewed"}.`
+/** `server/src/interlink-peer-helper.ts:132`. */
+export const leaseBusy = "The exact home lease is busy; no mutation was attempted"
+
+/**
+ * An ordinary-lane refusal as the real CLI prints it (`cli/script/interlink-peer.ts:134-141`): exit 1, nothing on
+ * stdout, and the operator text as the last stderr line, exactly. A success, another exit, or a different text is not it.
+ */
+export function refusedWith(result: { readonly code: number; readonly stdout: string; readonly stderr: string }, expected: string) {
+  const last = result.stderr.split(/\r?\n/).filter((line) => line.trim() !== "").at(-1)
+  return result.code === 1 && result.stdout.trim() === "" && last === expected
 }
 
 // `text.busy`'s fixed parts, split from the product's own rendering around two markers, so no wording is copied here.

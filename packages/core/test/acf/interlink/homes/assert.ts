@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite"
 import path from "node:path"
 import { rows as readKRows } from "../peer/h/read"
 import { type Home, request, until } from "./home"
-import { beneath, canonical, object } from "./manifest"
+import { beneath, canonicalDatabase, object } from "./manifest"
 import { type CancelText, fixtureAgent, fixtureModel, type Intent, nativeRestartText, type Side, type Tool, type scriptedModel } from "./model"
 
 type Model = ReturnType<typeof scriptedModel>
@@ -59,7 +59,7 @@ function settle<T>(source: Source, read: () => Promise<T | undefined>, ms: numbe
 async function fixtureRead<T>(source: Source, read: (database: Database) => T) {
   const home = homeOf(source)
   requireFact(beneath(home.roots.home, home.roots.database), "Fixture database path escaped its home")
-  const file = await canonical(home.roots.database, "file")
+  const file = await canonicalDatabase(home.roots.database)
   requireFact(!isStopped(source) || source.stopped === file, "A stopped read must use the home's proven stopped file")
   const database = new Database(file, {
     readonly: true,

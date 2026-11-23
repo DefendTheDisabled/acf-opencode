@@ -1,6 +1,6 @@
 // Controller-side only. The ordinary lane invokes the prepared native CLI, not a server import.
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { appendFile, lstat, mkdir, open, readdir, readFile, unlink, writeFile } from "node:fs/promises"
+import { appendFile, link, lstat, mkdir, open, readdir, readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -12,7 +12,10 @@ import {
   signalLinuxFixture,
 } from "../../../../../cli/test/fixture/owned-process"
 import { s74PluginName, s74PluginSource } from "../../../../../cli/script/interlink-homes-first-prompt"
-import { beneath, canonical, entry, hashFile, homeEnv, homeRoots, object, type Roots, type Run, writeNew } from "./manifest"
+import {
+  beneath, canonical, canonicalDatabase, entry, hashFile, homeEnv, homeRoots, object, registerSecondName, releaseSecondName,
+  type Roots, type Run, secondName, writeNew,
+} from "./manifest"
 
 export type Registration = {
   readonly pid: number
@@ -179,7 +182,7 @@ export async function verifyHome(run: Run, home: Home) {
       throw new Error("Home tuple escaped or changed")
   }
   const db = await entry(home.roots.database)
-  if (db) await canonical(home.roots.database, "file")
+  if (db) await canonicalDatabase(home.roots.database)
   for (const file of [home.serviceConfig, home.configuration]) await canonical(file, "file")
   if (home.offProject) {
     await noAncestorConfig(home.roots.project, home.s74Project)
@@ -227,7 +230,11 @@ export function cliArgv(run: Run, script: string, args: readonly string[], build
   ]
 }
 
-export function helperArgs(run: Run, home: Home, action: "enroll" | "retire" | "inspect", grant?: string) {
+/** N's stopped-home helper actions that take the full explicit target (`cli/script/interlink-peer.ts`). */
+export type HelperAction = "enroll" | "retire" | "inspect" | "renew" | "repair-permissions"
+
+/** `channel`: the target channel operand, the run's own unless a case names a confusable one. */
+export function helperArgs(run: Run, home: Home, action: HelperAction, grant?: string, channel = run.channel) {
   if (action === "retire" && !grant?.match(/^grt_[A-Za-z0-9_-]{22}$/))
     throw new Error("Supply the original exact grant")
   return [
@@ -245,9 +252,15 @@ export function helperArgs(run: Run, home: Home, action: "enroll" | "retire" | "
     "--vault",
     run.vault,
     "--channel",
-    run.channel,
+    channel,
     ...(action === "retire" ? ["--grant", grant!] : []),
   ]
+}
+
+/** N's FFI-free startup escape (`interlink-peer-startup.ts` `recover`): only the home, its state, the vault, the channel. */
+export function escapeArgs(run: Run, home: Home, action: "disable-startup" | "enable-startup", channel = run.channel) {
+  return [action, "--home-root", home.roots.home, "--state-root", home.roots.state, "--vault", run.vault, "--channel", channel,
+    "--confirm-stopped"]
 }
 
 /** A poll's clock and pause: the real monotonic clock by default; a test supplies its own. */
@@ -631,7 +644,7 @@ export class Homes {
           throw new Error("Authenticated native ready check selected a different fixture")
         if (!sameBirth(child.birth, await readBirth(child.process.pid, this.run.systemRoot)))
           throw new Error("Birth changed before native ready")
-        await canonical(home.roots.database, "file")
+        await canonicalDatabase(home.roots.database)
         return seen
       },
       45_000,
@@ -719,7 +732,35 @@ export class Homes {
   async offlineDatabase(home: Home) {
     await this.assertStopped(home)
     await verifyHome(this.run, home)
-    return canonical(home.roots.database, "file")
+    return canonicalDatabase(home.roots.database)
+  }
+
+  /**
+   * N's DB-path sanity case: give a stopped home's existing database exactly one second name, beside it, owned by this
+   * run. The product refuses that shape (`network/store.ts` `databaseProblem`); this binding accepts only it.
+   */
+  async nameDatabase(home: Home) {
+    await this.assertStopped(home)
+    await verifyHome(this.run, home)
+    const database = await canonical(home.roots.database, "file")
+    const second = path.join(path.dirname(database), "Fixture-second.db")
+    if (await entry(second)) throw new Error("The database's second name already exists")
+    await link(database, second)
+    registerSecondName(database, second)
+    await canonicalDatabase(database)
+    return second
+  }
+
+  /** Remove exactly that one owned second name again, with the home stopped; the database keeps its one name. */
+  async unnameDatabase(home: Home) {
+    await this.assertStopped(home)
+    const database = home.roots.database
+    const second = secondName(database)
+    if (second === undefined) throw new Error("No owned second name to remove")
+    await canonicalDatabase(database)
+    await unlink(second)
+    releaseSecondName(database)
+    return canonical(database, "file")
   }
 
   private async assertStopped(home: Home) {

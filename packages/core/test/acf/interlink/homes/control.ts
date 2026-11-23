@@ -5,7 +5,7 @@ import type { AddressPlan, AddressReceipt } from "../../../../../server/test/fix
 import type { ProfileEndReceipt } from "../../../../../server/test/fixture/interlink-homes-profile-end"
 import { readBirth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
 import { isServiceID } from "../../../../src/acf/interlink/network/format"
-import { cliArgv, helperArgs, Homes, type Home, type Launch, type Owned, until } from "./home"
+import { cliArgv, helperArgs, type HelperAction, Homes, type Home, type Launch, type Owned, until } from "./home"
 import { absolute, allocate, canonical, entry, object, parseInput, type Run } from "./manifest"
 import { type OwnedCredential, type Receipt } from "./report"
 
@@ -329,22 +329,50 @@ async function guardHold(homes: Homes, launch: ReturnType<typeof controlled>, ch
   return { heldAt, pid: identity.pid, born: identity.born, release: () => released ??= release() }
 }
 
-/** The test cannot call the stopped-home helper until the matching home is stopped. */
-export async function peerHelper(
-  homes: Homes,
-  home: Home,
-  action: "enroll" | "retire" | "inspect",
-  options?: { fixtureAncestry?: boolean; grant?: string },
-) {
+type HelperOptions = {
+  fixtureAncestry?: boolean
+  grant?: string
+  /** N's H-HELPER-TARGET: the helper runs in `home`'s environment but names this other fixture home's operands. */
+  target?: Home
+  /** A confusable target channel operand. */
+  channel?: string
+  /** Operand flags replaced by an explicit value (an outside root, for example), for an ordinary-lane refusal. */
+  replace?: Readonly<Record<string, string>>
+}
+
+/** The stopped-home helper's argument list for `home`'s own operands or `options.target`'s, before any spawn. */
+export function helperOperands(run: Run, home: Home, action: HelperAction, options?: HelperOptions) {
+  const args = helperArgs(run, options?.target ?? home, action, options?.grant, options?.channel)
+  const replace = options?.replace ?? {}
+  for (const flag of Object.keys(replace)) if (!args.includes(flag)) throw new Error("Replace only an existing operand")
+  return args.map((item, at) => (at > 0 && Object.hasOwn(replace, args[at - 1]!) ? replace[args[at - 1]!]! : item))
+}
+
+/** The test cannot call the stopped-home helper until the matching (caller's) home is stopped. */
+export async function peerHelper(homes: Homes, home: Home, action: HelperAction, options?: HelperOptions) {
   const run = homes.run
-  const args = helperArgs(run, home, action, options?.grant)
+  const args = helperOperands(run, home, action, options)
   if (options?.fixtureAncestry) {
-    const fixture = controlled(homes, { type: "helper", fixtureAncestry: true, args })
+    if (options.replace || options.channel) throw new Error("The fixture child runs only exact fixture operands")
+    const target = options.target && options.target !== home ? { target: options.target.name } : {}
+    const fixture = controlled(homes, { type: "helper", fixtureAncestry: true, args, ...target })
     const child = await homes.helper(home, fixture)
     if (!fixture.events.some((event) => event.type === "fixture-ancestry"))
       throw new Error("Instrumented helper did not acknowledge the existing Windows fixture wrapper")
     return { ...child, result: child.code === 0 ? await fixture.helperResult() : undefined }
   }
+  return ordinaryHelper(homes, home, args)
+}
+
+/** N's startup escape on the ordinary lane: it never walks the vault's ancestors, on Windows either. */
+export function escapeHelper(homes: Homes, home: Home, args: readonly string[]) {
+  if (args[0] !== "disable-startup" && args[0] !== "enable-startup") throw new Error("Not a startup-escape action")
+  return ordinaryHelper(homes, home, args)
+}
+
+/** The real CLI entry `cli/script/interlink-peer.ts` in `home`'s environment; its answer parsed only on exit 0. */
+async function ordinaryHelper(homes: Homes, home: Home, args: readonly string[]) {
+  const run = homes.run
   const script = "script/interlink-peer.ts"
   const child = await homes.helper(home, {
     argv: cliArgv(run, script, args),

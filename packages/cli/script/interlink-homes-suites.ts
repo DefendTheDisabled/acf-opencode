@@ -61,7 +61,7 @@ export const preKSuites: readonly string[] = ["h-r1h2", "h-r1h2-hazard", "h-nh4p
 
 export type InitialSuite = keyof typeof initialCases
 /** CP-ocp-114's N rows in CP-ocp-115 §9.1, on real homes: standalone suites with their own cases, not K plans. */
-export const nSuites = ["h-lease-hang"] as const
+export const nSuites = ["h-lease-hang", "h-helper-target"] as const
 export type NSuite = (typeof nSuites)[number]
 export const isNSuite = (input: string): input is NSuite => (nSuites as readonly string[]).includes(input)
 const standalone = [
