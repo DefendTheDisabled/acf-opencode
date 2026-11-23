@@ -1675,8 +1675,9 @@ function ownSlot(L: Layout, clone: string, slot: Slot, state: State | undefined)
     if (!admin || common.code !== 0) return false
     const folder = fs.realpathSync.native(path.resolve(dir, admin))
     if (!same(path.dirname(folder), path.join(fs.realpathSync.native(common.text.trim()), "worktrees"))) return false
+    // Each link is relative to the folder of the file that holds it when Git writes relative links.
     const back = fs.readFileSync(path.join(folder, "gitdir"), "utf8").trim()
-    return same(path.resolve(dir, back), file)
+    return same(path.resolve(folder, back), file)
   } catch {
     return false
   }
@@ -2070,7 +2071,7 @@ async function install(args: string[]) {
   }
   // An unfinished first install continues only from the clone it began from: its slot is a worktree of that clone, and
   // launcher.json would otherwise be rewritten before the slot is checked.
-  const recorded = state ? readJson<Config>(L.configFile)?.clone : undefined
+  const recorded = state && !state.current ? readJson<Config>(L.configFile)?.clone : undefined
   if (recorded !== undefined && !same(recorded, clone))
     refuse(`this home's install was started from the clone ${recorded}; nothing was changed. Run install again from that clone:${installAgain(L, state?.pending?.to.ref ?? ref)}`)
   // An interrupted first install is handled before anything else, and only for the release it was installing.
@@ -2091,6 +2092,9 @@ async function install(args: string[]) {
     if (found.kind === "held") refuse(`held: ${found.reason}`, 3)
     if (found.kind === "ok") {
       if (found.slot !== to.slot) refuse(`held: a service of slot ${found.slot} is running, which this install did not start; stop it through the route that started it (acf-update stop does not stop it), then run install again`, 3)
+      // Its slot must still be the worktree this install made before the launcher commits it or runs its stop command.
+      if (!ownSlot(L, cfg.clone, to.slot, state))
+        refuse(`held: slot ${to.slot} is not the worktree this install made, and a service runs from it (process ${found.reg.pid}); nothing was changed. End that process, move the folder out of the home, then run install again.`, 3)
       // A ready service of the build being installed is kept only if every check of a boot holds for it now.
       if (found.state === "ready" && (await settle(L, found)).ok && readyCheck(L, state, to, found) === undefined) {
         commit(L, state, to)
@@ -2506,4 +2510,4 @@ if (import.meta.main) {
   )
 }
 
-export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, cmdRefusal, command, Stop, homeReferences, installAgain }
+export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, cmdRefusal, command, Stop, homeReferences, installAgain, ownSlot }

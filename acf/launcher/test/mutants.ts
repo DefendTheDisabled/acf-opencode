@@ -100,7 +100,10 @@ const mutants: Mutant[] = [
   { id: "M88 the disk note comes only below the slot's own size", test: "T-DISK-1", find: "  if (room !== undefined && room < (typical + cache) * 1024 ** 3)\n    say(", replace: "  if (room !== undefined && room < typical * 1024 ** 3)\n    say(" },
   { id: "M89 a release named <release> is printed as the placeholder", test: "T-HINT-1", find: "${ref === undefined ? \"<release>\" : arg(ref)}", replace: "${ref === undefined || ref === \"<release>\" ? \"<release>\" : arg(ref)}" },
   { id: "M90 an interrupted install continues from another clone", test: "T-INSTALL-4", find: "  if (recorded !== undefined && !same(recorded, clone))\n    refuse(", replace: "  if (false)\n    refuse(" },
-  { id: "M91 ownSlot does not check the worktree record names the slot back", test: "T-INSTALL-13", find: "    return same(path.resolve(dir, back), file)\n", replace: "    return true\n" },
+  { id: "M91 ownSlot does not check the worktree record names the slot back", test: "T-INSTALL-13", find: "    return same(path.resolve(folder, back), file)\n", replace: "    return true\n" },
+  { id: "M92 the worktree record's link is read from the slot, not its own folder", test: "T-SLOT-2", find: "    return same(path.resolve(folder, back), file)\n", replace: "    return same(path.resolve(path.dirname(file), back), file)\n" },
+  { id: "M93 a ready resume commits a slot that is not the worktree the install made", test: "T-INSTALL-4", find: "      if (!ownSlot(L, cfg.clone, to.slot, state))\n        refuse(`held: slot", replace: "      if (false)\n        refuse(`held: slot" },
+  { id: "M94 the clone check sends an interrupted switch to install", test: "T-INSTALL-4", find: "  const recorded = state && !state.current ? readJson<Config>(L.configFile)?.clone : undefined\n", replace: "  const recorded = state ? readJson<Config>(L.configFile)?.clone : undefined\n" },
 ]
 
 const dirOf = path.resolve(import.meta.dir, "..")

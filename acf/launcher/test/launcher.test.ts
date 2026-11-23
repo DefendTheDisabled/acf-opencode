@@ -250,6 +250,50 @@ describe("install", () => {
       expect(h.state().current.commit).toBe(commits.A)
       expect(h.state().pending).toBeUndefined()
 
+      // A ready service whose slot no longer is the worktree this install made (its .git names another worktree of the
+      // clone, at the same commit): install holds, commits nothing and stops nothing.
+      const h3 = track(home("install-ready-replaced"))
+      const clear3 = exitAt(h3, "switch-ready")
+      expect((await h3.install(c, "v1.0.0-acf.1")).code).toBe(137)
+      clear3()
+      const pid = registration(h3)?.pid
+      expect(pid).toBeDefined()
+      const made = path.join(dir("ready-replaced"), "wt")
+      git(c.root, "worktree", "add", "--quiet", "--detach", made, commits.A)
+      const dotgit = path.join(h3.home, "slots", "a", ".git")
+      const own = fs.readFileSync(dotgit, "utf8")
+      fs.writeFileSync(dotgit, fs.readFileSync(path.join(made, ".git"), "utf8"))
+      try {
+        const held = await h3.install(c, "v1.0.0-acf.1")
+        expect(held.code, held.out).toBe(3)
+        expect(held.out).toContain("is not the worktree this install made")
+        expect(h3.state().current).toBeUndefined()
+        expect(h3.state().pending.operation).toBe("install")
+        expect(registration(h3)?.pid).toBe(pid)
+      } finally {
+        fs.writeFileSync(dotgit, own)
+        git(c.root, "worktree", "remove", "--force", made)
+      }
+      // The same slot intact again: install commits the ready service.
+      ok(await h3.install(c, "v1.0.0-acf.1"))
+      expect(h3.state().current.commit).toBe(commits.A)
+      // During an interrupted switch, install from another clone goes to status first, not to an install that would refuse.
+      const h4 = await prepared("install-clone-pending")
+      const clear4 = exitAt(h4, "switch-stopped")
+      expect((await h4.run(["apply", "--yes"])).code).toBe(137)
+      clear4()
+      const config4 = path.join(h4.home, "launcher", "launcher.json")
+      const saved4 = fs.readFileSync(config4, "utf8")
+      fs.writeFileSync(config4, JSON.stringify({ ...JSON.parse(saved4), clone: path.join(path.dirname(h4.home), "another-clone") }))
+      try {
+        const switching = await h4.install(c, "v1.0.0-acf.2")
+        expect(switching.code, switching.out).toBe(1)
+        expect(switching.out).toContain("a switch was interrupted in this home; run acf-update status")
+        expect(switching.out).not.toContain("was started from the clone")
+      } finally {
+        fs.writeFileSync(config4, saved4)
+      }
+
       const h2 = track(home("install-killed-early"))
       // Before the start was recorded (the record at "stopped"): nothing could have created a database yet.
       const clear2 = exitAt(h2, "switch-stopped")
@@ -1981,6 +2025,39 @@ describe("second review fixes", () => {
       }
       ok(await h.run(["stop"]))
       expect(registration(h)).toBeUndefined()
+    },
+    T,
+  )
+})
+
+describe("slot ownership", () => {
+  test(
+    "T-SLOT-2 a slot whose worktree links Git wrote relative is the launcher's; one whose links name another place is not",
+    async () => {
+      const { internal } = await import(SOURCE)
+      const base = dir("relative-links")
+      const repo = path.join(base, "repo")
+      fs.mkdirSync(repo)
+      git(repo, "init", "--quiet", "-b", "main")
+      git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "one")
+      // The slot sits one level deeper below the base than the worktree folder does, so the two bases differ.
+      const L = internal.layout(path.join(base, "deeper", "still", "home"))
+      const slot = path.join(L.slots, "a")
+      fs.mkdirSync(L.slots, { recursive: true })
+      git(repo, "worktree", "add", "--quiet", "--detach", slot, "HEAD")
+      const state = { schema: 1, fresh_db: true, migrated: [], slots: { a: "ready" } }
+      expect(internal.ownSlot(L, repo, "a", state)).toBe(true)
+      // As Git writes them with worktree.useRelativePaths: the slot's .git relative to the slot, the worktree folder's
+      // gitdir relative to that folder.
+      const dotgit = path.join(slot, ".git")
+      const admin = path.resolve(slot, /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotgit, "utf8"))![1])
+      fs.writeFileSync(dotgit, `gitdir: ${path.relative(slot, admin).replace(/\\/g, "/")}\n`)
+      fs.writeFileSync(path.join(admin, "gitdir"), `${path.relative(admin, dotgit).replace(/\\/g, "/")}\n`)
+      expect(internal.ownSlot(L, repo, "a", state)).toBe(true)
+      // Without this home's record, or with the worktree folder's gitdir naming another place, it is not.
+      expect(internal.ownSlot(L, repo, "a", { ...state, slots: {} })).toBe(false)
+      fs.writeFileSync(path.join(admin, "gitdir"), `${path.join(base, "elsewhere", ".git").replace(/\\/g, "/")}\n`)
+      expect(internal.ownSlot(L, repo, "a", state)).toBe(false)
     },
     T,
   )
