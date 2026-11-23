@@ -156,7 +156,9 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
       throw new startup.OperatorError(
         `The grant ${result.reference.homeGrantID} is committed in the vault this helper opened, and the startup reference names ${Store.display(result.reference.vault)}, but that path no longer leads to the same vault. Do not retry or retire; restore the vault to that path, then inspect.`,
       )
-    return { type: "enrolled" as const, ...result }
+    // The folders the grant binds and the file the start reads, as resolved: an operator can see a wrong root at once.
+    const bound = { dataRoot: target.data, stateRoot: target.state }
+    return { type: "enrolled" as const, ...result, bound, lookup: path.join(target.state, startup.lookupName) }
   }
   if (action === "retire") {
     if (originalGrant === undefined) throw new startup.OperatorError("Retirement requires the original home-grant ID")

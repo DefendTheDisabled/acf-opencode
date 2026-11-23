@@ -92,6 +92,18 @@ const registrations = (channel: string): Target["registrations"] => {
   ]
 }
 
+/**
+ * Whether the declared folder, or the folder it resolves to, is the `opencode` entry of its own parent: any spelling
+ * of native's folder (another case where the namespace ignores case, an alias) and an `opencode` link both qualify.
+ */
+async function nativeFolder(declared: string, resolved: string) {
+  for (const folder of [declared, resolved]) {
+    const entry = await realpath(path.join(path.dirname(folder), "opencode")).catch(() => undefined)
+    if (entry !== undefined && startup.samePath(entry, resolved)) return true
+  }
+  return false
+}
+
 async function recoveryTarget(values: ReadonlyMap<string, string>, channel: string) {
   const [home, state] = await Promise.all(["--home-root", "--state-root"].map((flag) => directory(values, flag)))
   // The vault is compared with the recorded locator: resolved when it can be, otherwise exactly as recorded.
@@ -121,6 +133,18 @@ async function resolveTarget(values: ReadonlyMap<string, string>, channel: strin
   const vault = absolute(values, "--vault")
   if (![data, state, ...(retire ? [] : [config, database])].every((item) => startup.beneath(home, item)))
     throw new InputError("The resolved data, state, config and database paths must belong to the exact home.")
+  // Native's data and state folders are always the `opencode` folder in their base folder (util's global-roots). A raw
+  // base or another folder would hide a live service's registration from the stopped check and bind folders and place
+  // a reference that native never uses. Retirement keeps the folders a grant already binds, so it can end any grant.
+  if (!retire)
+    for (const [flag, resolved] of [
+      ["--data-root", data],
+      ["--state-root", state],
+    ] as const)
+      if (!(await nativeFolder(absolute(values, flag), resolved)))
+        throw new InputError(
+          `${flag} must be the "opencode" folder inside its base folder, as OpenCode itself resolves it; ${JSON.stringify(absolute(values, flag))} is not.`,
+        )
   const name = ServiceConfig.filename(channel)
   const legacy = ServiceConfig.legacyFilename(channel)
   const configFiles: Target["configFiles"] = legacy === undefined ? [name] : [name, legacy]
