@@ -6,7 +6,7 @@ import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { toSessionError } from "../../../../src/session/to-session-error"
 import {
   acceptedCancelReply, cancelFollowup, type Intent, isReconcileNotice, matchesNotice, matchIntent, modelConfig, nativeRestartText,
-  rejectionResponse, resolveReply, scriptedModel, scriptedRejectionMessage, streamResponse,
+  rejectionResponse, resolveReply, restartInput, scriptedModel, scriptedRejectionMessage, streamResponse,
 } from "./model"
 import { jsonChanges } from "./home"
 
@@ -114,6 +114,27 @@ test("the exact native restart cue must be the new tail and name the earlier iss
     [{ ...tool, tool_call_id: "FixtureCall8" }, restart], [tool, { ...restart, content: `${nativeRestartText}\nextra` }],
     [tool, { role: "tool", content: nativeRestartText }]])
     expect(() => matchIntent({ ...body, messages }, step, 7)).toThrow("Latest native input")
+})
+
+test("a copy's restart cue: the marker then native's exact changed-environment update, in the chat route's two lowerings", () => {
+  const environment = "The environment you are running in is now:\n<env>\n  Working directory: FixtureSource\n</env>"
+  const step: Intent = { label: "FixtureRestart", cue: { role: "native-restart", after: "FixtureOriginal", environment },
+    reply: { text: "Fixture resume acknowledged" } }
+  const tool = { role: "tool", tool_call_id: "FixtureCall7", content: "Tool execution interrupted: interlink" }
+  // The chat route escapes and wraps a mid-conversation system message (`ai/src/protocols/shared.ts:188-198`).
+  const update = "<system-update>\nThe environment you are running in is now:\n&lt;env&gt;\n  Working directory: FixtureSource\n&lt;/env&gt;\n</system-update>"
+  expect(restartInput(`${nativeRestartText}\n${update}`, environment)).toBe(true)
+  expect(restartInput([{ type: "text", text: nativeRestartText }, { type: "text", text: update, cache_control: {} }], environment)).toBe(true)
+  expect(matchIntent({ ...body, messages: [tool, { role: "user", content: `${nativeRestartText}\n${update}` }] }, step, 7).remoteField).toBe(true)
+  // Near misses: the bare marker, an unwrapped or changed update, another order, and an extra part.
+  for (const content of [nativeRestartText, `${nativeRestartText}\n${environment}`, `${nativeRestartText}\n${update.replace("FixtureSource", "FixtureCopy")}`,
+    `${update}\n${nativeRestartText}`, `${nativeRestartText}\n${update}\n`,
+    [{ type: "text", text: nativeRestartText }, { type: "text", text: update }, { type: "text", text: "extra" }]]) {
+    expect(restartInput(content, environment)).toBe(false)
+    expect(() => matchIntent({ ...body, messages: [tool, { role: "user", content }] }, step, 7)).toThrow("Latest native input")
+  }
+  // Without an environment the update is refused: the ordinary cue stays the bare marker.
+  expect(restartInput(`${nativeRestartText}\n${update}`)).toBe(false)
 })
 
 test("a notice's fixed spans: exact with no timestamp, with two, and the one-timestamp form unchanged", () => {

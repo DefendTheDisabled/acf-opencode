@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { Homes, jsonChanges, redactedDigest } from "./home"
+import { copyEnvironment, type Home, Homes, jsonChanges, redactedDigest } from "./home"
 import { canonical, type Run } from "./manifest"
 
 async function fixture() {
@@ -103,6 +103,28 @@ test("a copy's rewritten documents: only the allowed paths change, and their rec
   } finally {
     await rm(parent, { recursive: true, force: true })
   }
+})
+
+test("a copy's changed-environment update: native's stored wording, the source's project and the copy's own folders", () => {
+  // Native's row from the first NH10 exposed diagnostic, its run folders replaced by these placeholders.
+  const stored = [
+    "The environment you are running in is now:",
+    "<env>",
+    "  Working directory: FixtureSourceProject",
+    "  Workspace root folder: FixtureSourceProject",
+    "  Is directory a git repo: no",
+    `  Platform: ${process.platform}`,
+    "  Working files: FixtureCopyWork is the default for your working files: run roots and their outputs and dependencies, notes, data copies and evidence. Project deliverables and worktrees keep their usual places. OpenCode does not age-clean this folder or back it up: save files you cannot regenerate to durable, backed-up storage.",
+    `  Temporary files: ${path.join("FixtureCopyTmp", "opencode")} is for programs' own temporary files and files you delete in the same command; the operating system may remove its contents.`,
+    "</env>",
+  ].join("\n")
+  const home = (roots: Record<string, string>) => ({ roots }) as unknown as Home
+  const source = home({ project: "FixtureSourceProject", work: "FixtureSourceWork", tmp: "FixtureSourceTmp" })
+  const copy = home({ project: "FixtureCopyProject", work: "FixtureCopyWork", tmp: "FixtureCopyTmp" })
+  expect(copyEnvironment(source, copy)).toBe(stored)
+  // The session's project is the source's, never the copy's; the folders are the copy's, never the source's.
+  expect(copyEnvironment(copy, copy)).not.toBe(stored)
+  expect(copyEnvironment(source, source)).not.toBe(stored)
 })
 
 test("a copy refuses a home that is not proved stopped, a busy tmp folder and a run with no copy port", async () => {

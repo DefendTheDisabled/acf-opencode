@@ -12,12 +12,12 @@ import { downgradeAllowed, links, meets, verdicts, type Observation } from "../p
 import {
   armTool, type Attested, attestedRecord, canonicalJSON, countedNotices, firstTurn, fixtureProjectID, idle, liveNoticeFacts, nativeNotice,
   nativeNoticeCandidates, nativeNoticeReceipt,
-  nativePeerRecipient, nativeStoredNotices, outboxDelivery, peerNoticeLanded, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
+  fixtureRows, nativePeerRecipient, nativeStoredNotices, outboxDelivery, peerNoticeLanded, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
   peerStartCreated, type Source, startedInHomeProject, startedInProject, stopFixtureTurn, type StoppedHome, stoppedAttestation, stoppedRestartReceipt, userMessageByText, waitForFirstNoSend,
 } from "./assert"
 import { type ClockBeacon, controlled, countedCuts, enrolledReference, holdRegistry, holdRegistryStopped, laterProfileEnd,
   liveIncarnation, peerHelper, signedFixtureAddress, windowCuts } from "./control"
-import { ForcedFixtureStop, type Home, type Homes, type Owned, until } from "./home"
+import { copyEnvironment, ForcedFixtureStop, type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
 import { type CancelText, isReconcileNotice, matchesFixtureInput, matchesNotice, matchesReconcileReturn,
   type Intent, type Side, type Tool, type scriptedModel } from "./model"
@@ -235,6 +235,7 @@ export class TrancheDriver {
   readonly #copyNotices: CopyNotice[] = []
   /** NH10 exposed: the killed task u's own stored in-flight claim and the reserved start r, from A's stopped file. */
   #nh10?: { readonly u: string; readonly r: string }
+  #exposedRestart?: { readonly unserved: Response; readonly call: string }
   #copyRestarted = false
   #serial = 0
 
@@ -594,16 +595,22 @@ export class TrancheDriver {
       : `fixture:scripted@${project}:${id}`
   }
 
-  /** `from`: NH10 exposed's copy resumes the turn its source A was killed in; the call was A's, on A's address. */
-  private armNativeRestart(side: Side, unfinished: Response, call: string, from?: Pair) {
-    requireFact(unfinished.recipient && !this.#wakeRestart && (from === undefined || side === "copy"),
-      "The interrupted call needs its one original native session")
+  /**
+   * `from`: NH10 exposed's copy resumes the turn its source A was killed in; the call was A's, on A's address.
+   * `environment`: the copy's exact changed-environment update, which native adds after the restart marker there.
+   */
+  private armNativeRestart(side: Side, unfinished: Response, call: string, from?: Pair, environment?: string) {
+    requireFact(unfinished.recipient && !this.#wakeRestart && (from === undefined) === (environment === undefined) &&
+      (from === undefined || side === "copy"), "The interrupted call needs its one original native session")
     this.model.abandonCompletion(from ?? side, unfinished.label)
     unfinished.consumed = true
     const label = this.#label()
     const reply = "Fixture resume acknowledged"
-    this.model.enqueue(side, { label, cue: { role: "native-restart", after: unfinished.label, ...(from ? { from } : {}) },
-      reply: { text: reply } })
+    this.model.enqueue(side, {
+      label,
+      cue: { role: "native-restart", after: unfinished.label, ...(from ? { from } : {}), ...(environment ? { environment } : {}) },
+      reply: { text: reply },
+    })
     this.#wakeRestart = { label, session: unfinished.recipient, call, reply }
   }
 
@@ -951,6 +958,12 @@ export class TrancheDriver {
     const files = record.files.filter((file) => file.path === relative || file.path === `${relative}-wal`)
     requireFact(files.some((file) => file.path === relative), "The copy record must hash the source's main database file")
     this.#copy = { home, source: from, record, inherited, boots: [], rows }
+    if (this.caseID === nh10Exposed) {
+      const pending = this.#exposedRestart
+      requireFact(pending && from === "a", "NH10 exposed's copy resumes A's one killed turn")
+      this.#exposedRestart = undefined
+      this.armNativeRestart("copy", pending.unserved, pending.call, "a", copyEnvironment(source, home))
+    }
     this.facts["copy.project"] = home.roots.project
     this.facts["copy.at"] = record.endedAt
     await writeNew(path.join(this.homes.run.privateDir, "copy-binding.json"), {
@@ -981,7 +994,16 @@ export class TrancheDriver {
     if (this.caseID === nh10Exposed) {
       const restarted = this.#wakeRestart
       requireFact(restarted && this.#copyRestarted && !this.boots.has("copy"), "NH10 exposed's copy must have resumed A's killed turn")
-      restart = await stoppedRestartReceipt(this.home("copy"), restarted.session, restarted.call, restarted.reply, "kill")
+      const receipt = await stoppedRestartReceipt(this.home("copy"), restarted.session, restarted.call, restarted.reply, "kill")
+      // The changed-environment update the model saw after the marker is native's own stored row, between the marker and
+      // the reply: one, with exactly the copy's rendering.
+      const updates = (await fixtureRows<{ seq: number; data: string }>(this.home("copy"),
+        "SELECT seq, data FROM session_message WHERE session_id = ? AND type = 'system' AND seq > ? ORDER BY seq",
+        restarted.session, receipt.markerSeq)).map((row) => ({ seq: row.seq, data: object(JSON.parse(row.data)) }))
+      const expected = copyEnvironment(this.home(copy.source), copy.home)
+      requireFact(updates.length === 1 && updates[0]!.data.text === expected && object(updates[0]!.data.metadata).notice === "instructions",
+        "The copy's stored changed-environment update is not the one exact rendering after the restart marker")
+      restart = { ...receipt, environment: { seq: updates[0]!.seq, digest: digest(expected) } }
     }
     await writeNew(path.join(this.homes.run.privateDir, "copy-proof.json"), {
       boots: copy.boots.map(({ enrolled, leased, child }) => ({ enrolled, leased, pid: child.process.pid, birth: child.birth })),
@@ -2117,8 +2139,11 @@ export class TrancheDriver {
         if (unserved) {
           const issued = await seen(this.model, unserved.label)
           const call = `FixtureCall${issued.call}`
-          if (exposed) await this.bindExposedClaim(retired.database, unserved.recipient!, call)
-          this.armNativeRestart(exposed ? "copy" : side, unserved, call, exposed ? "a" : undefined)
+          if (exposed) {
+            await this.bindExposedClaim(retired.database, unserved.recipient!, call)
+            // The copy resumes this turn; its exact input names the copy's folders, so it is armed once the copy exists.
+            this.#exposedRestart = { unserved, call }
+          } else this.armNativeRestart(side, unserved, call)
         }
         if (stop) {
           const response = await stop.answer

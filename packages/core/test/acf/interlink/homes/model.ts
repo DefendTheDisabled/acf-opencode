@@ -1,6 +1,7 @@
 // CP-ocp-115: scripted local model, not a replacement for the agent loop, permissions, or Interlink.
 import { randomBytes } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
+import { wrapSystemUpdate } from "../../../../../ai/src/protocols/shared"
 import { object, port } from "./manifest"
 
 /** `copy`: a copied third home, which reaches the model on its own address (CP-115 copy plans, labelled deviation). */
@@ -53,8 +54,12 @@ export type Intent = {
     | { readonly role: "user"; readonly text: string }
     | { readonly role: "title"; readonly text: string; readonly peer?: FixtureInputCue["peer"] }
     | { readonly role: "tool"; readonly after: string }
-    /** `from`: a copy resumes its source's interrupted call; the call was observed on the source's own address. */
-    | { readonly role: "native-restart"; readonly after: string; readonly from?: Side }
+    /**
+     * `from`: a copy resumes its source's interrupted call; the call was observed on the source's own address.
+     * `environment`: native's exact changed-environment update (`instructions/builtins.ts:66-70`), which follows the
+     * restart marker when the resuming home's folders differ from the session's last recorded ones (a copy's do).
+     */
+    | { readonly role: "native-restart"; readonly after: string; readonly from?: Side; readonly environment?: string }
     | CancelContinuation
     | AcceptedCancelNotice
     | NoticeCue
@@ -84,6 +89,20 @@ function exactToolText(value: unknown) {
   if (!Array.isArray(value) || value.length !== 1) return undefined
   const part = object(value[0])
   return part.type === "text" && typeof part.text === "string" ? part.text : undefined
+}
+
+/**
+ * The restart marker as the whole user input, or, with `environment`, the marker followed by native's changed-environment
+ * update exactly as the chat route lowers a mid-conversation system message: appended to the preceding user text with one
+ * newline, or as its own text part when it carries cache control (`ai/src/protocols/openai-chat.ts:697-738`).
+ */
+export function restartInput(value: unknown, environment?: string) {
+  if (environment === undefined) return exactToolText(value) === nativeRestartText
+  const update = wrapSystemUpdate([{ text: environment }])
+  if (typeof value === "string") return value === `${nativeRestartText}\n${update}`
+  if (!Array.isArray(value) || value.length !== 2) return false
+  const texts = value.map(object).map((part) => part.type === "text" && typeof part.text === "string" ? part.text : undefined)
+  return texts[0] === nativeRestartText && texts[1] === update
 }
 
 /** Inspect actual product requests. A marker in earlier history, or a named but unavailable tool, is not evidence. */
@@ -144,7 +163,7 @@ function matchOne(input: unknown, step: Intent, previousCall?: number) {
       case "user": return !title && text.includes(cue.text)
       case "fixture-input": return !title && matchesFixtureInput(exactToolText(tail?.content) ?? "", cue) && tail?.role === "user"
       case "tool": return matchedCall(tail)
-      case "native-restart": return tail?.role === "user" && exactToolText(tail.content) === nativeRestartText &&
+      case "native-restart": return tail?.role === "user" && restartInput(tail.content, cue.environment) &&
         matchedCall(messages.findLast((message) => message.role === "tool"))
       case "reconcile-return": return tail?.role === "user" && matchesReconcileReturn(exactToolText(tail.content) ?? "", cue.spans)
       case "notice": {

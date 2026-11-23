@@ -73,6 +73,11 @@ async function fixtureRead<T>(source: Source, read: (database: Database) => T) {
   }
 }
 
+/** One read-only statement on a fixture file, finalized and closed (a labelled wait input when live). */
+export function fixtureRows<T>(home: Source, sql: string, ...args: (string | number | null)[]) {
+  return rows<T>(home, sql, ...args)
+}
+
 function rows<T>(home: Source, sql: string, ...args: (string | number | null)[]) {
   return fixtureRead(home, (database) => {
     const statement = database.query<T, (string | number | null)[]>(sql)

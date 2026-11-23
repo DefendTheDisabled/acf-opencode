@@ -113,6 +113,26 @@ export const copyRewrites = {
 } as const
 
 /** A document's SHA-256 with every named secret string replaced, keys sorted: comparable, and no password recorded. */
+/**
+ * Native's changed-environment update when a copy resumes a session it inherited (`instructions/builtins.ts:44-70`, the
+ * `changed` render). The inherited session keeps its source's absolute project folder; the work and temporary folders
+ * are the copy's own (observed on the copy's stored row in the first NH10 exposed diagnostic). The fixture project is
+ * not a Git repository and the copy runs on the controller's platform.
+ */
+export function copyEnvironment(source: Home, copy: Home) {
+  return [
+    "The environment you are running in is now:",
+    "<env>",
+    `  Working directory: ${source.roots.project}`,
+    `  Workspace root folder: ${source.roots.project}`,
+    "  Is directory a git repo: no",
+    `  Platform: ${process.platform}`,
+    `  Working files: ${copy.roots.work} is the default for your working files: run roots and their outputs and dependencies, notes, data copies and evidence. Project deliverables and worktrees keep their usual places. OpenCode does not age-clean this folder or back it up: save files you cannot regenerate to durable, backed-up storage.`,
+    `  Temporary files: ${path.join(copy.roots.tmp, "opencode")} is for programs' own temporary files and files you delete in the same command; the operating system may remove its contents.`,
+    "</env>",
+  ].join("\n")
+}
+
 export function redactedDigest(value: unknown, secrets: readonly string[]) {
   const stable = (item: unknown): string => {
     if (typeof item === "string") return JSON.stringify(secrets.includes(item) ? "<redacted>" : item)
