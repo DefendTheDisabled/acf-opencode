@@ -608,8 +608,11 @@ export const copyOwner = verdict("K-FI-END-COPY-OWNER", (judge) => {
 })
 
 /**
- * K-FI-NH10: a full copy of A runs `links-off`: nothing ended and its owed item expires unsent ("not delivered"). After
- * its fresh enrolment every inherited scope ends `copy` and nothing is sent; the original A keeps its relationship.
+ * K-FI-NH10: a full copy of A runs `links-off`: nothing ended, it sends nothing, and its owed item expires unexposed
+ * ("not delivered"). The original A's own attempts at the stopped B, made before the copy, are the copy's inheritance,
+ * not its sending. Each home tells its caller of the expiry in its own words: the copy names its links being off, A its
+ * last attempt. After its fresh enrolment every inherited scope ends `copy` and nothing is sent; the original A keeps
+ * its relationship.
  */
 export const copyHeld = verdict("K-FI-NH10", (judge) => {
   const b = String(judge.fact("b.service"))
@@ -621,11 +624,30 @@ export const copyHeld = verdict("K-FI-NH10", (judge) => {
     "the copy, off: nothing ended",
   )
   const item = judge.out(off, owed)
+  const copied = judge.out(judge.rows("a.copied"), owed)
   judge.that(
-    item?.delivery === "expired" && item.attempts === 0 && item.first_sent_at === null,
-    'the copy, off: the owed item expired, never sent ("not delivered")',
+    item?.delivery === "expired" && item.task_state === "closed" && item.task_local === "not-delivered",
+    'the copy, off: the owed item expired unexposed, its view closed "not delivered"',
+  )
+  judge.that(
+    copied?.delivery === "owed" && item?.attempts === copied.attempts,
+    "the copy, off: it sent nothing (its attempts are the original's at the copy)",
   )
   judge.that(judge.peerRow(off, held)?.state === "open", "the copy, off: the inbound task untouched")
+  // A home started after the item's period ended tells of it in the restart form, which names neither cause.
+  const ends = copied?.expires_at ?? 0
+  judge.unless(
+    ends < Number(judge.fact("a.started")) || ends < Number(judge.fact("copy.started")),
+    "a home started after the owed item's period ended, so its notice may take the restart form: inconclusive, rerun",
+  )
+  judge.that(
+    judge.fact("copy.expiry") === 1 && judge.fact("copy.expiry.off") === 1,
+    "the copy: one expiry notice, naming its links off",
+  )
+  judge.that(
+    judge.fact("a.expiry") === 1 && judge.fact("a.expiry.last") === 1 && judge.fact("a.expiry.off") === 0,
+    "the original A: one expiry notice, naming its last attempt, not links off",
+  )
   judge.that(judge.fact("copy.service") !== judge.fact("a.service"), "the enrolled copy has its own ServiceID")
   const atCopy = judge.rows("copy")
   judge.that(
@@ -633,7 +655,7 @@ export const copyHeld = verdict("K-FI-NH10", (judge) => {
     "the enrolled copy: every inherited scope ended (copy) and swept",
   )
   judge.that(
-    atCopy.outbox.every((row) => row.attempts === 0),
+    atCopy.outbox.every((row) => row.attempts === off.outbox.find((was) => was.id === row.id)?.attempts),
     "the enrolled copy: nothing sent",
   )
   const atA = judge.rows("a")
@@ -1404,14 +1426,19 @@ export const waitingRestored = verdict("K-H-WAITING restored", (judge) => {
 export const downgradeAllowed = (text: string | undefined) =>
   text !== undefined && links(text)?.type === "retired" && completion(text) === "done"
 
-/** K-FI-R1H2, the crash side: refused downgrade; the K-aware boot settles the start; pre-K then creates nothing. */
+/**
+ * K-FI-R1H2, the crash side: refused downgrade; the K-aware boot settles the start; pre-K then creates nothing. While
+ * the sweep is held after its fence, the boot is in its prepass, below `classified` (`il/peer/boot.ts:56-61,103-110`),
+ * so the links line reads `starting`; `retired` cannot be reached there. The retired fact shows in the completion line,
+ * which only a retired fact renders (`peer/status.ts:326-345`), reading not done.
+ */
 export const r1h2 = verdict("K-FI-R1H2", (judge) => {
   const s = judge.id("s")
   reservedStart(judge, judge.rows("b.before"), s, "B, before")
   const held = judge.status("b.proof.held")
   judge.that(
-    links(held)?.type === "retired" && completion(held) === "not-done" && !downgradeAllowed(held),
-    "the downgrade check refused while B's sweep was held after its fence (a reading, not done)",
+    links(held)?.type === "starting" && completion(held) === "not-done" && !downgradeAllowed(held),
+    "the downgrade check refused while B's sweep was held after its fence (links starting, the retired fact's completion not done)",
   )
   judge.that(downgradeAllowed(judge.status("b.done")), "after B's K-aware boot's sweep the downgrade check allows it")
   tombstoned(judge, judge.rows("b.k"), s, "B, K-aware")
@@ -1426,9 +1453,10 @@ export const r1h2 = verdict("K-FI-R1H2", (judge) => {
 export const r1h2Hazard = verdict("K-FI-R1H2 hazard", (judge) => {
   const s = judge.id("s")
   reservedStart(judge, judge.rows("b.before"), s, "B, before")
+  const created = judge.peerRow(judge.rows("b.prek"), s)?.created_at
   judge.that(
-    judge.peerRow(judge.rows("b.prek"), s)?.created_at !== null,
-    "the pre-K build created the start's session on the unswept state",
+    typeof created === "number",
+    "the pre-K build created the start's session on the unswept state (the stopped row, its creation time a number)",
   )
 })
 
@@ -1458,7 +1486,25 @@ export const nh4p = verdict("K-FI-NH4 (p)", (judge) => {
   judge.that(absent(judge.rows("b.prek"), m), "B, after the pre-K boot: nothing re-admitted")
 })
 
-/** K-CTL-6 (a labelled unsafe bypass): a Stop on the pre-K build; the re-upgraded K's backstop writes the one report. */
+/** Whether a stored input's text contains `part`. */
+const says = (row: { readonly payload: { readonly text?: string } | null }, part: string) =>
+  (row.payload?.text ?? "").includes(part)
+const CUT = "\u0000"
+/** K-CTL-6's notice texts at A, from K's producers (`InterlinkText.peer`). */
+const CTL6 = {
+  /** B's report, in A's words: "Task T was stopped on <server>". */
+  closedOn: (t: string) => InterlinkText.peer.closed(t, CUT, "stopped").split(CUT)[0]!,
+  /** A reconcile round's finding: "Task T was stopped there". */
+  closedThere: (t: string) => InterlinkText.peer.reconcile.closed(t, "stopped", undefined).replace(/\.$/, ""),
+  reconciled: InterlinkText.peer.reconciled(CUT, 0, []).split(CUT)[0]!,
+  earlier: InterlinkText.peer.history.earlier,
+}
+
+/**
+ * K-CTL-6 (a labelled unsafe bypass): a Stop on the pre-K build; the re-upgraded K's backstop writes the one report.
+ * At A either designed order closes T's view, and the checks name which: B's report first (it wakes the caller), or a
+ * reconcile round on B's new contact first, the report then passive.
+ */
 export const ctl6 = verdict("K-CTL-6", (judge) => {
   const t = judge.id("t")
   const prek = judge.rows("b.prek")
@@ -1469,12 +1515,38 @@ export const ctl6 = verdict("K-CTL-6", (judge) => {
     reports.length === 1 && reports[0]!.delivery === "accepted" && reports[0]!.attempts === 1,
     "B, re-upgraded: the backstop wrote the one missing report, sent once",
   )
-  judge.that(judge.out(judge.rows("a"), t)?.task_state === "stopped", "A: T reads stopped")
+  const atA = judge.rows("a")
+  judge.that(judge.out(atA, t)?.task_state === "stopped", "A: T reads stopped")
+  // A holds B's report under the report's own ID (`peer/receive.ts:1374-1405`). Two orders are designed (K 4.4, 5.3):
+  // B's fresh hello can raise `address-changed` at A before the report lands, and a reconcile round then closes T's
+  // view first; the report that follows is passive, about an earlier state (`peer/merge.ts:295-300`).
+  const report = judge.peerRow(atA, reports[0]!.id)
+  judge.that(
+    report?.kind === "notice" && report.notice === "stopped" && report.task === t && says(report, CTL6.closedOn(t)),
+    "A: B's report recorded under its own ID: T was stopped there",
+  )
+  const reconciled = atA.localRows.filter(
+    (row) => row.kind === "notice" && row.task === t && says(row, CTL6.reconciled) && says(row, CTL6.closedThere(t)),
+  )
+  if (report!.payload?.wake === true)
+    judge.that(
+      reconciled.length === 0 && !says(report!, CTL6.earlier),
+      "A, report first: B's report closed T's view and woke the caller; no reconcile round closed it",
+    )
+  else
+    judge.that(
+      reconciled.length === 1 &&
+        reconciled[0]!.payload?.wake === true &&
+        reconciled[0]!.time_created <= report!.time_created &&
+        says(report!, CTL6.earlier),
+      "A, reconcile first: one round on B's new contact closed T's view and woke the caller; B's report then arrived passive, about an earlier state",
+    )
 })
 
 /**
  * K-FI-NH10's remaining checks: a copy's inherited uncertain and reserved items expire as "may have reached", never
- * "not delivered"; after its fresh enrolment one notice per session holding inherited work.
+ * "not delivered": their views stay open (an unexposed expiry closes its view "not delivered"). After its fresh
+ * enrolment, one notice per session holding inherited work. B, stopped at the end, never received the task.
  */
 export const nh10Exposed = verdict("K-FI-NH10 exposed", (judge) => {
   judge.that(links(judge.status("copy.off.own"))?.type === "links-off", "the copy's links line reads off")
@@ -1484,13 +1556,19 @@ export const nh10Exposed = verdict("K-FI-NH10 exposed", (judge) => {
     start?.kind === "start" &&
       start.delivery === "expired" &&
       start.admission === "reserved" &&
-      start.first_sent_at !== null,
+      start.task_state === "open",
     "the copy: the reserved start expired, exposed",
   )
   const tasks = off.outbox.filter((row) => row.kind === "task")
   judge.that(
-    tasks.length === 1 && tasks[0]!.delivery === "expired" && tasks[0]!.first_sent_at !== null,
+    tasks.length === 1 && tasks[0]!.delivery === "expired" && tasks[0]!.task_state === "open",
     "the copy: the task found in flight expired, exposed",
+  )
+  const atB = judge.rows("b")
+  const u = tasks[0]?.id
+  judge.that(
+    u !== undefined && judge.peerRow(atB, u) === undefined && judge.receipt(atB, u) === undefined,
+    "B: the task never arrived (no row, no receipt)",
   )
   judge.that(judge.fact("unknown") === 1 && judge.fact("reserved") === 1, "one 'may have reached' notice for each")
   judge.that(judge.fact("not") === 0, 'never "not delivered"')

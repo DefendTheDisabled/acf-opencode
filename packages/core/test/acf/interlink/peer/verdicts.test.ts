@@ -577,53 +577,106 @@ routes.live("K-FI-END-COPY-OWNER over K's real copy end: passes; an inherited sc
   }),
 )
 
-routes.live("K-FI-NH10 over K's real expiry and copy end: passes; an inherited item that was sent fails", () =>
-  Effect.gen(function* () {
-    const made = yield* parts("classified", {
-      validity: validityDouble(() => valid).read,
-      peer: { ordinaryPeriodMs: 1, restartGraceMs: 0 },
-    })
-    // The copy while its links are off: its inbound task untouched and its owed item expired by K's own expiry.
-    const holder = yield* session
-    yield* scope(made.base)
-    yield* peerRow(made.base, { id: TASK, kind: "task", recipient: holder, admitted: "read" })
-    yield* outItem(made, {
-      id: LATE,
-      kind: "task",
-      delivery: "owed",
-      attempts: 0,
-      expires_at: 1,
-      local_session: holder,
-    })
-    expect(yield* made.dispatch.expire()).toBe(1)
-    const off = yield* snapshot(made)
-    expect(off.outbox.find((row) => row.id === LATE)?.delivery).toBe("expired")
-    yield* made.base.db
-      .update(Out)
-      .set({ attempts: 1, first_sent_at: 1 })
-      .where(eq(Out.id, LATE as never))
-      .run()
-      .pipe(Effect.orDie)
-    const exposed = yield* snapshot(made)
-    yield* reset(made)
-    // The copy after its fresh enrolment: K's copy rule.
-    const copy = (yield* holderEnd(made, "copy")).after
-    yield* reset(made)
-    // The original A: its relationship and the task it holds.
-    yield* scope(made.base)
-    yield* peerRow(made.base, { id: TASK, kind: "task", recipient: holder, admitted: "read" })
-    const original = yield* snapshot(made)
-    const run = observe({
-      status: {
-        "copy.off.own": words.links({ type: "links-off", since: NOW, cause: "this home is a copy (fixture)" }),
-      },
-      rows: { "copy.off": off, copy, a: original },
-      metadata: { inbound: metadata.launch(TASK, "service-fixture-b"), owed: metadata.launch(LATE) },
-      facts: { "b.service": PEER, "a.service": "service-fixture-a", "copy.service": "service-fixture-a-copy" },
-    })
-    expectPass("K-FI-NH10", run)
-    expectFail("K-FI-NH10", observe({ ...run, rows: { ...run.rows, "copy.off": exposed } }), "never sent")
-  }),
+routes.live(
+  "K-FI-NH10 over K's real expiry and copy end: passes; the copy sending, an exposed expiry, either home's notice in the other's form, or a late boot fails or is inconclusive",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* parts("classified", {
+        validity: validityDouble(() => valid).read,
+        peer: { ordinaryPeriodMs: 1, restartGraceMs: 0 },
+      })
+      // The original A at the copy: its owed item, its inline attempt at the stopped B claimed (counted, with its claim
+      // time) and refused before any byte. Then the copy while its links are off: its inbound task untouched and the
+      // owed item expired by K's own expiry, unexposed, its view closed "not delivered".
+      const holder = yield* session
+      const owedAs = (delivery: "owed" | "uncertain") =>
+        Effect.gen(function* () {
+          yield* reset(made)
+          yield* scope(made.base)
+          yield* peerRow(made.base, { id: TASK, kind: "task", recipient: holder, admitted: "read" })
+          yield* outItem(made, {
+            id: LATE,
+            kind: "task",
+            delivery,
+            task_state: "open",
+            attempts: 1,
+            first_sent_at: NOW - 5_000,
+            expires_at: NOW + 60_000,
+            local_session: holder,
+          })
+        })
+      const expired = Effect.gen(function* () {
+        yield* made.base.db
+          .update(Out)
+          .set({ expires_at: 1 })
+          .where(eq(Out.id, LATE as never))
+          .run()
+          .pipe(Effect.orDie)
+        expect(yield* made.dispatch.expire()).toBe(1)
+      })
+      yield* owedAs("owed")
+      const copied = yield* snapshot(made)
+      yield* expired
+      const off = yield* snapshot(made)
+      expect(off.outbox.find((row) => row.id === LATE)?.task_local).toBe("not-delivered")
+      // Confusables: the copy made an attempt of its own; an item exposed (uncertain) at its expiry keeps its view open.
+      yield* made.base.db
+        .update(Out)
+        .set({ attempts: 2 })
+        .where(eq(Out.id, LATE as never))
+        .run()
+        .pipe(Effect.orDie)
+      const sent = yield* snapshot(made)
+      yield* owedAs("uncertain")
+      yield* expired
+      const exposed = yield* snapshot(made)
+      expect(exposed.outbox.find((row) => row.id === LATE)?.task_state).toBe("open")
+      yield* reset(made)
+      // The copy after its fresh enrolment: K's copy rule.
+      const copy = (yield* holderEnd(made, "copy")).after
+      yield* reset(made)
+      // The original A: its relationship and the task it holds.
+      yield* scope(made.base)
+      yield* peerRow(made.base, { id: TASK, kind: "task", recipient: holder, admitted: "read" })
+      const original = yield* snapshot(made)
+      const run = observe({
+        status: {
+          "copy.off.own": words.links({ type: "links-off", since: NOW, cause: "this home is a copy (fixture)" }),
+        },
+        rows: { "a.copied": copied, "copy.off": off, copy, a: original },
+        metadata: { inbound: metadata.launch(TASK, "service-fixture-b"), owed: metadata.launch(LATE) },
+        facts: {
+          "b.service": PEER,
+          "a.service": "service-fixture-a",
+          "copy.service": "service-fixture-a-copy",
+          "a.started": NOW + 10_000,
+          "copy.started": NOW + 20_000,
+          "copy.expiry": 1,
+          "copy.expiry.off": 1,
+          "a.expiry": 1,
+          "a.expiry.last": 1,
+          "a.expiry.off": 0,
+        },
+      })
+      const facts = (more: Observation["facts"]) => observe({ ...run, facts: { ...run.facts, ...more } })
+      expectPass("K-FI-NH10", run)
+      expectFail("K-FI-NH10", observe({ ...run, rows: { ...run.rows, "copy.off": sent } }), "it sent nothing")
+      expectFail("K-FI-NH10", observe({ ...run, rows: { ...run.rows, "copy.off": exposed } }), "expired unexposed")
+      expectFail("K-FI-NH10", facts({ "copy.expiry.off": 0 }), "naming its links off")
+      expectFail("K-FI-NH10", facts({ "a.expiry.off": 1 }), "not links off")
+      expectFail("K-FI-NH10", facts({ "a.expiry.last": 0 }), "naming its last attempt")
+      expectFail("K-FI-NH10", facts({ "a.expiry": 2 }), "one expiry notice")
+      // A boot after the period ended: its notice may take the restart form, so the run is judged inconclusive.
+      const late = verdicts["K-FI-NH10"](facts({ "copy.started": NOW + 70_000 }))
+      expect(late.pass).toBe(false)
+      expect(late.reason).toBeUndefined()
+      expect(late.inconclusive).toContain("restart form")
+      // The plan arms the expiry reply at both homes.
+      const replies = plans["K-FI-NH10"].steps.filter(
+        (step) => step.step === "reply" && step.to === "was not delivered",
+      )
+      expect(replies.map((step) => (step.step === "reply" ? step.home : undefined)).sort()).toEqual(["a", "copy"])
+    }),
 )
 
 routes.live("a verdict names the record its run did not make", () =>

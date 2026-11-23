@@ -8,7 +8,8 @@ import path from "node:path"
 import { eq, sql } from "drizzle-orm"
 import { Effect, Exit } from "effect"
 import { peerDefaults } from "@opencode/core/acf/interlink/contract"
-import type { EndEvidence, Validity } from "@opencode/core/acf/interlink/network/contract"
+import type { EndEvidence, EnrollmentFact, Validity } from "@opencode/core/acf/interlink/network/contract"
+import { InterlinkPeerStatus } from "@opencode/core/acf/interlink/peer/status"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { SessionInboxTable } from "@opencode/core/session/sql"
 import { tmpdir } from "../../../fixture/tmpdir"
@@ -188,6 +189,13 @@ const endNow = (made: Made) =>
   })
 const home = parts("linked", { validity: validityDouble(() => valid).read })
 const ZERO = { scopes: 1, unswept: 0, receipts: 0, pending: 0, open: 0, due: 0, copies: 0 }
+/** N's retired fact on this home; K's status reads only its kind and `revokedAt`. */
+const RETIRED = {
+  type: "retired",
+  own: { serviceID: "service-fixture-a", hostID: "host-fixture-a", admission: "admission-own-fixture" },
+  endRecordID: "record-fixture-end",
+  revokedAt: NOW,
+} as unknown as EnrollmentFact
 
 routes.live("tranche 2's plans: every killed, reached or released cut was armed, counts name marks, guards pair", () =>
   Effect.sync(() => {
@@ -992,12 +1000,28 @@ routes.live(
       yield* waitingAndReserved(made)
       yield* setRow(made, S, { created_at: NOW, admitted: "read" })
       const created = yield* rowsNow(made)
-      const done = [words.links({ type: "retired", at: NOW }), words.completion(NOW, true, ZERO)].join("\n")
-      // K §16 step 3's reading while the sweep is held after its fence: the scope ended, not swept.
-      const held = [
-        words.links({ type: "retired", at: NOW }),
-        words.completion(NOW, false, { ...ZERO, unswept: 1, pending: 1 }),
-      ].join("\n")
+      yield* made.base.db
+        .delete(Rows)
+        .where(eq(Rows.id, S as never))
+        .run()
+        .pipe(Effect.orDie)
+      const missing = yield* rowsNow(made)
+      // K §16 step 3's readings from K's own `peers`, with the retired fact: while the retired boot's sweep is held
+      // after its fence, in the prepass below `classified` (the scope ended, not swept, the start pending), and after
+      // the sweep, `retired`.
+      const reading = (readiness: InterlinkPeerScope.Readiness, swept: boolean) =>
+        Effect.gen(function* () {
+          const at = yield* parts(readiness, { validity: validityDouble(() => valid).read, fact: RETIRED })
+          yield* reset(at)
+          if (swept) yield* scope(at.base)
+          else yield* waitingAndReserved(at)
+          yield* setScope(at, { state: "ended", end_cause: "other", swept })
+          const status = yield* InterlinkPeerStatus.make(at.base, at.sendPart.outbox)
+          return (yield* status.peers()).join("\n")
+        })
+      const held = yield* reading("stored", false)
+      const done = yield* reading("retired", true)
+      expect(held).toContain(words.links({ type: "starting", since: 0 }).split(" (")[0]!)
       const crash = observe({
         status: { "b.proof.held": held, "b.done": done },
         rows: { "b.before": before, "b.k": swept, "b.prek": swept },
@@ -1014,9 +1038,17 @@ routes.live(
       expectFail("K-FI-R1H2", swap(crash, { status: { "b.done": done } }), 'status "b.proof.held"')
       expectFail("K-FI-R1H2", withStatus(crash, { "b.proof.held": done }), "the downgrade check refused")
       expectFail("K-FI-R1H2", withStatus(crash, { "b.done": held }), "allows it")
+      // The links line `retired` cannot be read at the hold: a reading claiming it fails.
+      const retiredHeld = [
+        words.links({ type: "retired", at: NOW }),
+        words.completion(NOW, false, { ...ZERO, unswept: 1, pending: 1 }),
+      ].join("\n")
+      expectFail("K-FI-R1H2", withStatus(crash, { "b.proof.held": retiredHeld }), "links starting")
       const hazard = withRows(crash, { "b.prek": created })
       expectPass("K-FI-R1H2 hazard", hazard)
       expectFail("K-FI-R1H2 hazard", crash, "created the start's session")
+      // The stopped row missing is not a creation (`undefined !== null` passed before).
+      expectFail("K-FI-R1H2 hazard", withRows(crash, { "b.prek": missing }), "created the start's session")
       // Done: an accepted, prepared start swept by the real end.
       yield* reset(made)
       const holder = yield* session
@@ -1059,48 +1091,127 @@ routes.live(
       const prek = yield* rowsNow(made)
       yield* outItem(made, { id: N, kind: "notice", notice_key: "close", task: T, peer_service: A })
       const reported = yield* rowsNow(made)
-      yield* reset(made)
-      yield* outItem(made, { id: T, kind: "task", task_state: "stopped" })
-      const atA = yield* rowsNow(made)
+      // A in each designed order, its notices in K's words (`InterlinkText.peer`): B's report under its own ID N, and
+      // in the reconcile-first order the round's notice before it, the report then passive, about an earlier state.
+      const notice = (value: { id: string; text: string; wake: boolean; at: number; peer?: boolean }) =>
+        local(made, {
+          id: value.id,
+          kind: "notice",
+          notice: value.peer === true ? "stopped" : "delivery",
+          task: T,
+          sender_session: null,
+          recipient_session: LOCAL,
+          admitted: "admitted",
+          time_created: value.at,
+          ...(value.peer === true ? { peer_service: PEER, peer_context: CONTEXT } : {}),
+          payload: {
+            type: "synthetic",
+            text: value.text,
+            description: "Interlink: fixture",
+            metadata: {},
+            delivery: "steer",
+            wake: value.wake,
+          },
+        })
+      const label = "[Interlink notice · fixture]"
+      const closedOn = `${label}\n${InterlinkText.peer.closed(T, "FixtureB", "stopped")}`
+      const earlier = `${label} ${InterlinkText.peer.history.earlier}\n${InterlinkText.peer.closed(T, "FixtureB", "stopped")}`
+      const round = InterlinkText.peer.reconciled("FixtureB", NOW, [
+        InterlinkText.peer.reconcile.closed(T, "stopped", NOW),
+      ])
+      const atA = (order: "report" | "reconcile" | "both" | "late-round" | "elsewhere") =>
+        Effect.gen(function* () {
+          yield* reset(made)
+          yield* outItem(made, { id: T, kind: "task", task_state: "stopped" })
+          if (order === "report" || order === "both")
+            yield* notice({ id: N, text: closedOn, wake: true, at: NOW + 1_000, peer: true })
+          if (order === "elsewhere") yield* notice({ id: Q, text: closedOn, wake: true, at: NOW + 1_000, peer: true })
+          if (order === "reconcile" || order === "late-round") {
+            yield* notice({ id: C, text: round, wake: true, at: order === "reconcile" ? NOW : NOW + 2_000 })
+            yield* notice({ id: N, text: earlier, wake: false, at: NOW + 1_000, peer: true })
+          }
+          if (order === "both") yield* notice({ id: C, text: round, wake: true, at: NOW + 2_000 })
+          return yield* rowsNow(made)
+        })
       const ctl = observe({
-        rows: { "b.prek": prek, b: reported, a: atA },
+        rows: { "b.prek": prek, b: reported, a: yield* atA("report") },
         metadata: { t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" } },
       })
-      expectPass("K-CTL-6", ctl)
+      expect(expectPass("K-CTL-6", ctl).checks.at(-1)).toContain("A, report first")
+      const reconciledFirst = withRows(ctl, { a: yield* atA("reconcile") })
+      expect(expectPass("K-CTL-6", reconciledFirst).checks.at(-1)).toContain("A, reconcile first")
       expectFail("K-CTL-6", withRows(ctl, { b: prek }), "the one missing report")
       expectFail("K-CTL-6", withRows(ctl, { "b.prek": reported }), "no report written")
+      expectFail("K-CTL-6", withRows(ctl, { a: yield* atA("both") }), "A, report first")
+      expectFail("K-CTL-6", withRows(ctl, { a: yield* atA("late-round") }), "A, reconcile first")
+      expectFail("K-CTL-6", withRows(ctl, { a: yield* atA("elsewhere") }), "recorded under its own ID")
     }),
 )
 
-routes.live("K-FI-NH10 exposed: may-have-reached, never not-delivered; a never-exposed item or two notices fails", () =>
-  Effect.gen(function* () {
-    const made = yield* home
-    yield* scope(made.base)
-    yield* outItem(made, {
-      id: S,
-      kind: "start",
-      delivery: "expired",
-      admission: "reserved",
-      first_sent_at: NOW - 60_000,
-    })
-    yield* outItem(made, { id: T, kind: "task", delivery: "expired", first_sent_at: NOW - 60_000 })
-    const off = yield* rowsNow(made)
-    yield* setOut(made, T, { first_sent_at: null, attempts: 0 })
-    const never = yield* rowsNow(made)
-    yield* setOut(made, T, { first_sent_at: NOW - 60_000, attempts: 1 })
-    yield* setScope(made, { state: "ended", end_cause: "copy", swept: true })
-    const enrolled = yield* rowsNow(made)
-    const run = observe({
-      status: { "copy.off.own": words.links({ type: "links-off", since: NOW, cause: "home-mismatch (fixture)" }) },
-      rows: { "copy.off": off, copy: enrolled },
-      metadata: { r: { id: S, kind: "task", task: S, service: PEER, delivery: "accepted" } },
-      facts: { unknown: 1, reserved: 1, not: 0, copied: 1 },
-    })
-    expectPass("K-FI-NH10 exposed", run)
-    expectFail("K-FI-NH10 exposed", withRows(run, { "copy.off": never }), "the task found in flight expired, exposed")
-    expectFail("K-FI-NH10 exposed", withFacts(run, { not: 1 }), 'never "not delivered"')
-    expectFail("K-FI-NH10 exposed", withFacts(run, { copied: 2 }), "one notice for the session")
-  }),
+routes.live(
+  "K-FI-NH10 exposed over K's real expiry: may-have-reached, never not-delivered; an unexposed item, two notices, or B holding the task fails",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* home
+      const holder = yield* session
+      // The copy, links off: the reserved start and the task found in flight, both uncertain, expired by K's expiry.
+      // Each was claimed at A, so each carries a counted attempt and its claim time whatever reached B.
+      type Delivery = "uncertain" | "owed"
+      const inherited = (start: Delivery, task: Delivery) =>
+        Effect.gen(function* () {
+          yield* reset(made)
+          yield* scope(made.base)
+          const at = {
+            task_state: "open",
+            expires_at: 1,
+            attempts: 1,
+            first_sent_at: NOW - 5_000,
+            local_session: holder,
+          }
+          yield* outItem(made, { id: S, kind: "start", delivery: start, admission: "reserved", ...at })
+          yield* outItem(made, { id: T, kind: "task", delivery: task, ...at })
+          expect(yield* made.dispatch.expire()).toBe(2)
+        })
+      yield* inherited("uncertain", "uncertain")
+      const off = yield* rowsNow(made)
+      yield* setScope(made, { state: "ended", end_cause: "copy", swept: true })
+      const enrolled = yield* rowsNow(made)
+      // Never exposed (owed at its expiry): K closes the view "not delivered", whatever its claim time says.
+      yield* inherited("uncertain", "owed")
+      const never = yield* rowsNow(made)
+      expect(never.outbox.find((row) => row.id === T)?.task_local).toBe("not-delivered")
+      yield* inherited("owed", "uncertain")
+      const startNever = yield* rowsNow(made)
+      // B, stopped at the end: nothing of the task; its confusable, B holding it.
+      yield* reset(made)
+      yield* scope(made.base)
+      const atB = yield* rowsNow(made)
+      yield* peerRow(made.base, { id: T, kind: "task", recipient: holder })
+      yield* receipt(made.base, { id: T, kind: "task", decision: "accepted" })
+      const held = yield* rowsNow(made)
+      const run = observe({
+        status: { "copy.off.own": words.links({ type: "links-off", since: NOW, cause: "home-mismatch (fixture)" }) },
+        rows: { "copy.off": off, copy: enrolled, b: atB },
+        metadata: { r: { id: S, kind: "task", task: S, service: PEER, delivery: "accepted" } },
+        facts: { unknown: 1, reserved: 1, not: 0, copied: 1 },
+      })
+      expectPass("K-FI-NH10 exposed", run)
+      expectFail("K-FI-NH10 exposed", withRows(run, { "copy.off": never }), "the task found in flight expired, exposed")
+      expectFail("K-FI-NH10 exposed", withRows(run, { "copy.off": startNever }), "the reserved start expired, exposed")
+      expectFail("K-FI-NH10 exposed", withFacts(run, { not: 1 }), 'never "not delivered"')
+      expectFail("K-FI-NH10 exposed", withFacts(run, { copied: 2 }), "one notice for the session")
+      expectFail("K-FI-NH10 exposed", withRows(run, { b: held }), "B: the task never arrived")
+      // The plan: no reply is armed at B for the task, and B is stopped and read after the copy.
+      const steps = plans["K-FI-NH10 exposed"].steps
+      expect(steps.some((step) => step.step === "reply" && step.home === "b" && step.to === "Fixture NH10 task")).toBe(
+        false,
+      )
+      const index = (find: (step: Step) => boolean) => steps.findIndex(find)
+      expect(
+        index((step) => step.step === "read" && step.home === "b" && step.as === "b") >
+          index((step) => step.step === "read" && step.home === "copy" && step.as === "copy"),
+      ).toBe(true)
+    }),
 )
 
 routes.live(

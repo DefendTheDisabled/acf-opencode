@@ -608,6 +608,17 @@ const leave: Plan = {
   notes: "The helper's retirement record alone is not K's completion: A's own line and rows are judged.",
 }
 
+/**
+ * The copy step's N vault, for every copy plan: the copy shares the run's vault and its lock, as a user's copy of a
+ * home folder does. The vault sits outside every home folder (CP-ocp-115 §2.2), and only the enrolment reference names
+ * it, by absolute path, with the original's home folder. So an unenrolled copy's boot finds `home-mismatch` and its
+ * links stay off before any lease is taken (`network/bootstrap.ts:66-96`); the helper's fresh enrolment adds it to the
+ * same vault as a third home with its own ServiceID. The verdicts read the copy's links line as off whatever N's cause.
+ * A separately vaulted copy would be a different case.
+ */
+const COPY_VAULT =
+  "The copy shares the run's vault (outside every home folder) and its lock. Unenrolled, its boot finds home-mismatch and its links stay off before any lease; the helper's enrolment makes it a third home in the same vault, with its own ServiceID."
+
 /** END-COPY-OWNER: a copy of the holder, enrolled afresh, beside the original that returns the task. */
 const owner: Plan = {
   case: "K-FI-END-COPY-OWNER",
@@ -638,6 +649,7 @@ const owner: Plan = {
     { step: "stop", home: "a" },
     { step: "read", home: "a", as: "a" },
   ],
+  notes: `The copy is enrolled before its first start, so it never boots on the original's reference. ${COPY_VAULT}`,
 }
 
 /** NH10: a full copy of A, started before and after its fresh enrolment, with the original A running beside it. */
@@ -656,14 +668,47 @@ const copied: Plan = {
     { step: "stop", home: "b" },
     send("a", "a.caller", task("b", "b.holder", "Fixture owed"), "owed"),
     { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a.copied" },
     { step: "copy", from: "a", to: "copy" },
+    // Both homes hold the owed item with its stored period, and K's expiry runs with links on or off: each tells its
+    // own a.caller, with its own account of what held the item back.
+    { step: "reply", home: "a", to: "was not delivered", with: { text: "Fixture expiry read" } },
     { step: "start", home: "a" },
+    { step: "clock", as: "a.started" },
     { step: "reply", home: "copy", to: "was not delivered", with: { text: "Fixture expiry read" } },
     { step: "start", home: "copy" },
+    { step: "clock", as: "copy.started" },
     status("copy", "a.holder", { links: "links-off" }, "copy.off.own"),
     peers("copy", "a.caller", { items: 0 }, undefined, 4 * MINUTE),
+    {
+      step: "notices",
+      home: "copy",
+      session: "a.caller",
+      item: "owed",
+      contains: "was not delivered",
+      as: "copy.expiry",
+    },
+    {
+      step: "notices",
+      home: "copy",
+      session: "a.caller",
+      item: "owed",
+      contains: "links to other services are off",
+      as: "copy.expiry.off",
+    },
     { step: "stop", home: "copy" },
     { step: "read", home: "copy", as: "copy.off" },
+    peers("a", "a.caller", { items: 0 }, undefined, 4 * MINUTE),
+    { step: "notices", home: "a", session: "a.caller", item: "owed", contains: "was not delivered", as: "a.expiry" },
+    { step: "notices", home: "a", session: "a.caller", item: "owed", contains: "(last: ", as: "a.expiry.last" },
+    {
+      step: "notices",
+      home: "a",
+      session: "a.caller",
+      item: "owed",
+      contains: "links to other services are off",
+      as: "a.expiry.off",
+    },
     { step: "helper", home: "copy", action: "enroll", as: "enrolment" },
     { step: "reply", home: "copy", to: "was cancelled", with: { text: "Fixture cancel read" } },
     { step: "start", home: "copy" },
@@ -673,8 +718,7 @@ const copied: Plan = {
     { step: "stop", home: "a" },
     { step: "read", home: "a", as: "a" },
   ],
-  notes:
-    "The owed item expires before the copy's enrolment, so its one-notice-per-session check and the uncertain/reserved 'may have reached' negative are tranche 2's.",
+  notes: `The owed item expires before the copy's enrolment, so its one-notice-per-session check and the uncertain/reserved 'may have reached' negative are tranche 2's. Both homes' expiry notices are armed: the original A's names its last attempt, the copy's its links being off. ${COPY_VAULT}`,
 }
 
 // --- Tranche 2 -------------------------------------------------------------------------------------------------------
@@ -1690,7 +1734,7 @@ const ctl6: Plan = {
     { step: "read", home: "a", as: "a" },
   ],
   notes:
-    "A labelled unsafe bypass (CP-ocp-115 §5): on the pre-K build the user's Stop closes T natively with no peer notice; the re-upgraded K's backstop writes the one missing report.",
+    'A labelled unsafe bypass (CP-ocp-115 §5): on the pre-K build the user\'s Stop closes T natively with no peer notice; the re-upgraded K\'s backstop writes the one missing report. At A two orders are designed and both pass, named in the verdict\'s checks: the report first (it wakes A\'s caller: "Task <t> was stopped on <B>"), or, when B\'s fresh hello raises address-changed at A first, a reconcile round ("Reconciled with <B> ..." / "Task <t> was stopped there ..." wakes the caller) and then the report, passive and labelled "(about an earlier state of this task)". A\'s copy of the report carries the report\'s own ID.',
 }
 
 /** NH10's remaining checks: an uncertain and a reserved item inherited by a copy, then its fresh enrolment. */
@@ -1705,7 +1749,7 @@ const nh10Exposed: Plan = {
     { step: "session", home: "b", as: "b.h" },
     { step: "reply", home: "b", to: "Fixture NH10 start", with: { text: "Fixture NH10 start read" } },
     send("a", "a.caller", start("b", "Fixture NH10 start"), "r"),
-    { step: "reply", home: "b", to: "Fixture NH10 task", with: { text: "Fixture NH10 task read" } },
+    // No reply for u at B: A dies after u's claim commits and before any byte, and stays down; the copy never sends.
     { step: "arm", home: "a", cut: { cut: "k.claim.after-commit", action: "kill", fire: "once" } },
     ...inTurn("a", "a.caller", task("b", "b.h", "Fixture NH10 task"), "u", "Fixture begin u"),
     { step: "killed", home: "a", cut: "k.claim.after-commit" },
@@ -1731,9 +1775,10 @@ const nh10Exposed: Plan = {
     { step: "notices", home: "copy", session: "a.caller", contains: "This home is a copy of another", as: "copied" },
     { step: "stop", home: "copy" },
     { step: "read", home: "copy", as: "copy" },
+    { step: "stop", home: "b" },
+    { step: "read", home: "b", as: "b" },
   ],
-  notes:
-    "B answers the start `reserved` at once (`coldLoadWaitMs: 0`); A dies after the task's claim commits, so the copy's prepass finds it in flight and it becomes uncertain. A stays down. The copy's notices are the harness's to answer.",
+  notes: `B answers the start \`reserved\` at once (\`coldLoadWaitMs: 0\`); A dies after the task's claim commits, so the copy's prepass finds it in flight and it becomes uncertain. A stays down, and B, stopped and read at the end, holds no row or receipt for the task. The copy's notices are the harness's to answer. ${COPY_VAULT}`,
 }
 
 /** Co-owner check 1 (CP-ocp-115 H-CUTOVER): N's old-profile reader must let K end the scope positively. */
