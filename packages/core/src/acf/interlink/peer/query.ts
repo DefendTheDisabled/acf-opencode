@@ -22,6 +22,7 @@ import type {
   TaskSnapshot,
   TaskSummary,
 } from "../network/contract.js"
+import { InterlinkNetworkCodec } from "../network/codec.js"
 import type { InterlinkPeerFacts } from "./facts.js"
 import { InterlinkPeerItems } from "./items.js"
 import type { InterlinkPeerReceive } from "./receive.js"
@@ -43,8 +44,14 @@ const OPEN_LIMIT = 20
 /** `list`'s page bound, and the newest top-level sessions it pages through. */
 const LIST_LIMIT = 50
 const LIST_CANDIDATES = 200
-/** A return's text above this is answered unavailable; N's per-ID bound is 2 MiB. */
-const TEXT_LIMIT = 1_000_000
+
+// ACF: CP-ocp-113 (slice 8, the guard-fitness review's finding 5). A return's text is answered while it meets the
+// wire's own bounds, measured as N's codec measures them: its UTF-8 within an item's bound (the codec's `payloadText`),
+// and the whole per-ID answer within N's per-ID bound (its `PerTaskAnswer`). A frozen return always meets both, its
+// canonical frozen item being within the item bound; a holder's transcript text, or a legacy one, may not.
+const encoder = new TextEncoder()
+const utf8 = (text: string) => encoder.encode(text).byteLength
+const fits = (answer: PerTaskAnswer) => utf8(JSON.stringify(answer)) <= InterlinkNetworkCodec.MAX_RESULT_BYTES
 
 export const make = (
   base: InterlinkBase.Part,
@@ -189,7 +196,9 @@ export const make = (
     const returnText = Effect.fnUntraced(function* (out: typeof Out.$inferSelect | undefined) {
       if (out === undefined) return { type: "unavailable", code: "record-missing" } satisfies ReturnText as ReturnText
       const bounded = (text: string, source: "outbox" | "holder-transcript"): ReturnText =>
-        text.length > TEXT_LIMIT ? { type: "unavailable", code: "oversize" } : { type: "available", text, source }
+        utf8(text) > InterlinkNetworkCodec.MAX_ITEM_BYTES
+          ? { type: "unavailable", code: "oversize" }
+          : { type: "available", text, source }
       // The outbox keeps the frozen Item itself (`records.ts` `outValues`), its digest in its own column.
       const item = out.payload as unknown as Item | null
       if (item !== null && item.kind === "return") return bounded(item.payload.text, "outbox")
@@ -278,13 +287,21 @@ export const make = (
         receipt.kind === "cancel" || receipt.row_id === null
           ? undefined
           : yield* db.select().from(Rows).where(eq(Rows.id, receipt.row_id)).get().pipe(Effect.orDie)
-      return {
+      const task = row === undefined || row.kind !== "task" ? null : yield* taskOf(row, wantReturn)
+      const decided: Extract<PerTaskAnswer, { type: "decided" }> = {
         type: "decided",
         id: id as ItemID,
         receipt: evidence,
-        task: row === undefined || row.kind !== "task" ? null : yield* taskOf(row, wantReturn),
+        task,
         observedAt,
-      } satisfies PerTaskAnswer as PerTaskAnswer
+      }
+      // Only an available return text can carry the answer past N's per-ID bound; it is then answered unavailable.
+      return (task === null || task.returnText.type !== "available" || fits(decided)
+        ? decided
+        : {
+            ...decided,
+            task: { ...task, returnText: { type: "unavailable", code: "oversize" } },
+          }) satisfies PerTaskAnswer as PerTaskAnswer
     })
 
     /** K 3.2 step 1's local-host predicate, for a query: this host, the member's host, N's same-host provider. */
