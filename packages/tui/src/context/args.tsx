@@ -34,9 +34,12 @@ export const { use: useArgs, provider: ArgsProvider } = createSimpleContext({
       launchHome() {
         return home
       },
-      /** `--continue` found no session to resume: the start-up message goes to the next Home, as before. */
+      /**
+       * `--continue` found no session to resume: the start-up message goes to the next Home, as before, unless the
+       * launch also named a session (`--session`), which keeps it.
+       */
       giveLaunchHome() {
-        home = true
+        if (props.sessionID === undefined) home = true
       },
       takeNewSessionID() {
         const id = pending
