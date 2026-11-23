@@ -524,7 +524,9 @@ function bunVersion(bin: string) {
 
 // The Bun that may run a build: the range OpenCode's own build and release scripts accept (packages/script/src/index.ts),
 // `^<declared>`, the declared version or a later one of the same major version. A later one runs a build tested on the
-// declared one; an older one, or another major version, is refused.
+// declared one, with a note. An earlier Bun may lack what the build uses, and another major version may change what it
+// relies on; the build's own scripts refuse both, and so does the launcher. Nothing in a switch needs the exact version:
+// a build that cannot run on the Bun it gets fails prepare's test start, or its start in a switch, which falls back.
 const bunFits = (declared: string, runs: string | undefined) => runs !== undefined && Bun.semver.satisfies(runs, `^${declared}`)
 function bunNeeds(declared: string) {
   const [major, minor] = declared.split(".")
@@ -1593,7 +1595,9 @@ function requireHome() {
 }
 
 function platformCheck() {
-  if (process.platform === "darwin") refuse("macOS is not supported yet")
+  // The launcher identifies the service it stops from each process's command line, read on Windows from CIM and on Linux
+  // from /proc; it has no such reader for macOS, so a switch there could not tell this home's service from another.
+  if (process.platform === "darwin") refuse("macOS is not supported yet: the launcher identifies the service it stops by reading process command lines, which it can do only on Windows and Linux")
 }
 
 function resolveRef(clone: string, ref: string) {
@@ -1649,7 +1653,9 @@ async function prepareSlot(L: Layout, cfg: Config, state: State, ref: string, sl
     if (status.text) refuse(`slot ${slot} has changes to tracked files; nothing was changed:\n${status.text}`)
   } else if (fs.existsSync(dir) && fs.readdirSync(dir).length) refuse(`${dir} exists but is not a worktree; remove it and run again`)
   const room = freeSpace(L.home)
-  if (room !== undefined && room < 3 * 1024 ** 3) refuse(`about 3 GB of free disk is needed for a build; ${(room / 1024 ** 3).toFixed(1)} GB is free`)
+  // A slot's checkout and packages take up to about 3 GB (Windows copies packages rather than linking them); an install that
+  // runs out of disk part-way leaves the slot incomplete and the disk full.
+  if (room !== undefined && room < 3 * 1024 ** 3) refuse(`about 3 GB of free disk is needed for a build (its checkout and packages); ${(room / 1024 ** 3).toFixed(1)} GB is free`)
   const bun = declaredBun(cfg.clone, resolved.commit, cfg.bun, installAgain(L, state.current?.ref ?? ref))
   if (bunVersion(cfg.bun) !== bun) say(`Note: ${ref} was tested on Bun ${bun}; the launcher runs Bun ${bunVersion(cfg.bun)}.`)
   const migrations = commitMigrations(cfg.clone, resolved.commit)
@@ -1913,7 +1919,7 @@ async function freePort(start: number) {
 const INSTALL_USAGE = "usage: launcher.ts install <release> [--home <folder>] [--fresh] [--yes]"
 
 async function install(args: string[]) {
-  if (inShell()) refuse("run acf-update install in a terminal of your own, not in a shell inside OpenCode")
+  if (inShell()) refuse("run install in a terminal of your own, not in a shell inside OpenCode: the ACF service it starts would be started from that shell and could end with it")
   const parsed = parseArgs(args, { flags: ["--fresh", "--yes"], values: ["--home"], positional: 1, usage: INSTALL_USAGE })
   userContent()
   const ref = parsed.positional[0]
@@ -1935,7 +1941,7 @@ async function install(args: string[]) {
   const checkHome = (home: string) => {
     if (WIN && /[%"^&!]/.test(home)) refuse(`the home folder ${home} contains a character cmd treats specially (% " ^ & !); choose another with --home`)
     if (WIN && !cmdPath(home)) refuse(`the home folder ${home} has characters a .cmd file cannot carry; choose another with --home`)
-    if (inside(home, clone) || same(home, clone)) refuse("the launcher home cannot be inside the clone")
+    if (inside(home, clone) || same(home, clone)) refuse("the launcher home cannot be inside the clone: its slots are worktrees of the clone, and its data would sit in the clone's working tree, where Git commands such as git clean can delete it")
     homeReferences(home)
   }
   const requested = path.resolve(parsed.values["--home"] ?? path.join(os.homedir(), "acf-oc-home"))
@@ -2115,7 +2121,8 @@ async function prepare(args: string[]) {
 
 async function switchCommand(verb: "apply" | "rollback", args: string[]) {
   platformCheck()
-  if (inShell()) refuse(`run ${verb === "apply" ? "acf-update apply" : "acf-rollback"} in a terminal of your own, not in a shell inside OpenCode`)
+  if (inShell())
+    refuse(`run ${verb === "apply" ? "acf-update apply" : "acf-rollback"} in a terminal of your own, not in a shell inside OpenCode: stopping ACF's service ends a shell of this home mid-switch, and the service the switch starts would be started from that shell and could end with it`)
   if (verb === "rollback" && args.includes("--migrate")) refuse("acf-rollback does not accept --migrate")
   userContent()
   const parsed = parseArgs(
@@ -2228,7 +2235,11 @@ async function run(args: string[]) {
   const passed = args.length === 0 ? [caller] : args[0] === "." ? [caller, ...args.slice(1)] : args
   const session = passed.indexOf("--session")
   if (session === 1 && !passed[0].startsWith("-")) {
-    if (!path.isAbsolute(passed[0]) || !fs.existsSync(passed[0]) || !fs.statSync(passed[0]).isDirectory()) refuse(`${passed[0]} is not an existing full folder path`)
+    // The ISC console's form, `<folder> --session <id>`. OpenCode runs in the caller's folder, so a relative folder is read
+    // from there, as OpenCode reads it. A folder that does not exist is refused here: OpenCode would otherwise start the
+    // service only to fail changing to it.
+    const folder = path.resolve(fs.existsSync(caller) ? caller : os.homedir(), passed[0])
+    if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) refuse(`${folder} is not an existing folder`)
   }
   await hook("run-spawning")
   const child = Bun.spawn({

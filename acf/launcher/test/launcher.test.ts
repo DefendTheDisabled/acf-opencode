@@ -263,6 +263,36 @@ describe("install", () => {
   )
 
   test(
+    "T-INSTALL-12 install refuses inside an OpenCode shell and into a home inside the clone; from a plain terminal, beside the clone, it runs",
+    async () => {
+      const h = track(home("install-guards"))
+      const run = async (homeDir: string, env: Record<string, string> = {}) => {
+        const child = Bun.spawn({
+          cmd: [process.execPath, "--no-env-file", "--no-install", path.join(c.root, "acf", "launcher", "launcher.ts"), "install", "v1.0.0-acf.1", "--home", homeDir],
+          cwd: c.root,
+          env: { ...h.env, ...env },
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+        const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
+        return { code: await child.exited, out: out + err }
+      }
+      const shell = await run(h.home, { OPENCODE_SESSION_ID: "ses_x" })
+      expect(shell.code, shell.out).toBe(1)
+      expect(shell.out).toContain("could end with it")
+      expect(fs.existsSync(path.join(h.home, "launcher"))).toBe(false)
+      const insideDir = path.join(c.root, "inside-home")
+      const inside = await run(insideDir)
+      expect(inside.code, inside.out).toBe(1)
+      expect(inside.out).toContain("git clean")
+      expect(fs.existsSync(insideDir)).toBe(false)
+      ok(await run(h.home))
+      expect(h.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
+
+  test(
     "T-INSTALL-5 a database deleted after the first start: acf and apply refuse 'database missing'",
     async () => {
       const h = await prepared("install-deleted")
@@ -1081,8 +1111,12 @@ describe("run and wrappers", () => {
       h.setControl({ A: { clientExit: 7 } })
       expect((await h.run(["run", "models"])).code).toBe(7)
       h.setControl({})
-      const relative = await h.run(["run", "relative", "--session", "ses_abc"])
-      expect(relative.code).toBe(1)
+      // The console's form: a relative folder is read from the caller's folder, as OpenCode reads it; a missing one refuses.
+      fs.mkdirSync(path.join(caller, "relative"), { recursive: true })
+      expect(await args("relative", "--session", "ses_abc")).toEqual(["relative", "--session", "ses_abc"])
+      const missing = await h.run(["run", "missing-folder", "--session", "ses_abc"], { env: { ACF_CALLER_CWD: caller } })
+      expect(missing.code, missing.out).toBe(1)
+      expect(missing.out).toContain("is not an existing folder")
     },
     T,
   )
