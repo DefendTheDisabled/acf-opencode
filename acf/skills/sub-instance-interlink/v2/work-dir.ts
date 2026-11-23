@@ -40,7 +40,7 @@ function configured(raw: unknown): string | undefined {
   }
   return undefined
 }
-async function confineTestCandidate(value: string): Promise<string> {
+async function confineTestCandidate(value: string): Promise<{ location: string; check?: (actual: string) => Promise<void> }> {
   const testing = process.env[TEST_MODE_ENV] === "1", suffix: string[] = []
   if (testing) {
     const root = process.env[TEST_ROOT_ENV]
@@ -53,11 +53,13 @@ async function confineTestCandidate(value: string): Promise<string> {
     const actual = await realpath(ancestor).catch((e: NodeJS.ErrnoException) => { if (e.code === "ENOENT") return undefined; throw e })
     if (actual !== undefined) {
       demand(!actual.includes(";"), "Windows Terminal would split the resolved viewer work folder at ';'; choose a path without ';' or go headless explicitly")
-      if (!testing) return value
+      if (!testing) return { location: value }
       const location = join(actual, ...suffix)
       // A fixture may exercise a contained alias. Never give its mutable spelling to mkdir after checking its target.
       await assertTestPaths([location])
-      return location
+      return { location, check: async (actual) => {
+        demand(actual === await realpath(location), "TEST SAFETY: requested work folder no longer resolves to the confined location")
+      } }
     }
     demand(dirname(ancestor) !== ancestor, "viewer work folder has no inspectable existing ancestor")
     if (testing) suffix.unshift(basename(ancestor))
@@ -69,14 +71,15 @@ async function canonical(value: string, system: string, key: string): Promise<Re
   if (!isAbsolute(value)) return { retry: false, path: ignored(value, "not an absolute path") }
   if (overlaps(resolve(value), system)) return { retry: false, path: ignored(value, "overlaps the OS temp folder") }
   const requested = value
-  value = await confineTestCandidate(value)
-  const real = await mkdir(value, { recursive: true }).then(() => realpath(value)).catch(() => undefined)
+  const { location, check } = await confineTestCandidate(requested)
+  const real = await mkdir(location, { recursive: true }).then(() => realpath(requested)).catch(() => undefined)
   if (real === undefined) {
     if (!unavailable.has(key)) console.warn("Interlink agent work folder could not be created; retried on later requests", { value: requested })
     unavailable.add(key)
     return { retry: true }
   }
   unavailable.delete(key)
+  if (check) await check(real)
   await assertTestPaths([real])
   if (overlaps(real, system)) return { retry: false, path: ignored(requested, "overlaps the OS temp folder") }
   return { retry: false, path: real }
