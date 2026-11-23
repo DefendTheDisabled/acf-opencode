@@ -2,8 +2,10 @@
 // real tools: a call carrying `service` while `publishing` and the same Location's call once `linked` (K-FI-NH11 (f),
 // (g)); an ask that spans a `dispatch-off` (NH11 (j), A side); the holder's settlement recorded `owed` while the links
 // are off, beside explicit routing refused (K-T-SITES, plugin side); T-17's linked part and PREDECODE's native
-// unknown-ID control; the production graph's seams (K-T-SEAMS); and N's observation text kept out of K's words
-// (K-T-OBSERVATION-TEXT). One discriminating pair per condition. Synthetic IDs only.
+// unknown-ID control; and N's observation text kept out of K's words (K-T-OBSERVATION-TEXT). One discriminating pair
+// per condition. Synthetic IDs only. (K-T-SEAMS on the constructed production graph is the CLI's
+// `interlink-production-lifecycle.test.ts`; a walk of the service object here could not see the port, which lives in
+// the peer state the service closes over, so it could not fail and was removed.)
 import { expect, test } from "bun:test"
 import { Deferred, Effect, Exit, Fiber } from "effect"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
@@ -181,26 +183,6 @@ enabled.live("K-T-T17 (a), the control: never joined, the descriptions carry no 
       expect(tools.find((tool) => tool.id === "session_status")?.description).toBe(InterlinkText.status.description)
     }),
   ),
-)
-
-// ---- K-T-SEAMS, the production graph ------------------------------------------------------------------------
-enabled.live(
-  "K-T-SEAMS (graph): the service as the harness's production graph constructs it exposes no test port or cut",
-  () =>
-    Effect.gen(function* () {
-      const service = yield* AcfInterlink.Service
-      const names: string[] = []
-      const walk = (value: unknown, depth: number) => {
-        if (depth > 3 || value === null || typeof value !== "object") return
-        for (const [key, child] of Object.entries(value)) {
-          names.push(key)
-          walk(child, depth + 1)
-        }
-      }
-      walk(service, 0)
-      expect(names.length).toBeGreaterThan(10)
-      expect(names.filter((name) => /^(test|cut|cuts|kernel)$/.test(name))).toEqual([])
-    }),
 )
 
 // ---- K-T-OBSERVATION-TEXT ---------------------------------------------------------------------------------
