@@ -45,8 +45,11 @@ const proved = <A>(value: A, observation: string, control: string, facts?: Pass[
 
 const alive = (child: Owned) => child.process.exitCode === null && child.process.signalCode === null
 
-/** Run `body` while a started child lives, then stop it through `Homes`; a stop failure never hides the body's own. */
-async function whileRunning<A>(homes: Homes, child: Owned, body: () => Promise<A>) {
+/**
+ * Run `body`, then `cleanup` whatever it needed. When `body` failed, its own error stands and a cleanup that cannot run
+ * yet (a child still alive, say) is left to `Homes.close`, which stops the children first and then retries or holds it.
+ */
+export async function thenCleanup<A>(cleanup: () => Promise<unknown>, body: () => Promise<A>) {
   let failed = false
   try {
     return await body()
@@ -54,11 +57,14 @@ async function whileRunning<A>(homes: Homes, child: Owned, body: () => Promise<A
     failed = true
     throw error
   } finally {
-    await homes.stop(child).catch((error: unknown) => {
+    await cleanup().catch((error: unknown) => {
       if (!failed) throw error
     })
   }
 }
+
+/** Run `body` while a started child lives, then stop it through `Homes`. */
+const whileRunning = <A>(homes: Homes, child: Owned, body: () => Promise<A>) => thenCleanup(() => homes.stop(child), body)
 
 /** The private evidence record of one row, beside the run's other private diagnostics. */
 const record = (homes: Homes, name: string, value: unknown) => writeNew(path.join(homes.run.privateDir, `${name}.json`), value)
@@ -333,12 +339,12 @@ async function helperTarget(kit: NKit) {
   })
   await attempt(rows.database, async () => {
     const second = await homes.nameDatabase(b)
-    let started: Awaited<ReturnType<typeof observedStart>> | undefined
-    try {
+    // The one link goes again after the row, once no child can still be using the database (else `close` does it).
+    return thenCleanup(() => homes.unnameDatabase(b), async () => {
       const before = await authority(homes, [a, b])
       const refused = await peerHelper(homes, a, "renew", { target: b })
       const after = await authority(homes, [a, b])
-      started = await observedStart(homes, b)
+      const started = await observedStart(homes, b)
       const own = await ownLinks(b, "b", model, "FixtureTargetDatabase")
       await record(homes, "n-h-helper-target-database", { second, refused, before, after, own, events: started.events })
       requireFact(refusedWith(refused, shapeRefusal(hardLinkProblem, "renew")),
@@ -352,9 +358,7 @@ async function helperTarget(kit: NKit) {
       return proved(undefined,
         "B's database given a second name: renew refused, and a real start ran native with links off for that reason",
         "The same B with one database name linked in the running-target row; no lease was taken on this start")
-    } finally {
-      if (!started || !alive(started.child)) await homes.unnameDatabase(b)
-    }
+    })
   })
 }
 
@@ -391,14 +395,17 @@ async function rootsCase(kit: NKit) {
   })
   await attempt(rows.aliased, async () => {
     const alias = await homes.aliasHome(home, "FixtureAlias")
-    const child = await kit.plan.boot(alias)
-    // The status turn uses the real home's project and database: the service is the one started through the alias.
-    await kit.linked(home, "a", "FixtureRootsAlias")
-    const incarnation = await liveIncarnation(homes, child)
-    await record(homes, "n-h-roots-alias", { alias: alias.roots.home, target: home.roots.home, incarnation })
-    await homes.stop(child)
-    return proved(undefined, "Restored to its name and started with every root through an alias, the enrolled home linked",
-      "The renamed start above was links off: the alias reaches the bound folder's final path, a rename does not")
+    // The alias link goes again after the row (never its target); if the row fails with a child alive, `close` does it.
+    return thenCleanup(() => homes.unaliasHome(alias), async () => {
+      const child = await kit.plan.boot(alias)
+      // The status turn uses the real home's project and database: the service is the one started through the alias.
+      await kit.linked(home, "a", "FixtureRootsAlias")
+      const incarnation = await liveIncarnation(homes, child)
+      await record(homes, "n-h-roots-alias", { alias: alias.roots.home, target: home.roots.home, incarnation })
+      await homes.stop(child)
+      return proved(undefined, "Restored to its name and started with every root through an alias, the enrolled home linked",
+        "The renamed start above was links off: the alias reaches the bound folder's final path, a rename does not")
+    })
   })
 }
 

@@ -1,6 +1,6 @@
 // Controller-side only. The ordinary lane invokes the prepared native CLI, not a server import.
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { appendFile, link, lstat, mkdir, open, readdir, readFile, realpath, rename, symlink, unlink, writeFile } from "node:fs/promises"
+import { appendFile, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -387,6 +387,30 @@ export function witnessOf(child: Owned) {
 
 export class ForcedFixtureStop extends Error {}
 
+type Identity = { readonly dev: bigint; readonly ino: bigint }
+
+/**
+ * A journaled fixture filesystem change of N's suites, open until exactly undone. `made`: its link exists (a rename
+ * finds its folder by object identity instead, at whichever journaled name holds it).
+ */
+type Change = { readonly seq: number; made: boolean } & (
+  | {
+      readonly kind: "rename"
+      readonly from: Home
+      readonly to: Home
+      readonly through: string | undefined
+      readonly config: { readonly original: string; readonly written: string }
+    }
+  | { readonly kind: "alias"; readonly alias: Home; readonly target: Home }
+  | { readonly kind: "second-name"; readonly home: Home; readonly database: string; readonly second: string }
+)
+
+function changePaths(change: Change) {
+  if (change.kind === "rename") return { from: change.from.roots.home, through: change.through ?? null, to: change.to.roots.home }
+  if (change.kind === "alias") return { alias: change.alias.roots.home, target: change.target.roots.home }
+  return { database: change.database, second: change.second }
+}
+
 export class Homes {
   #homes = new Set<Home>()
   #passwords = new Set<string>()
@@ -402,7 +426,10 @@ export class Homes {
   /** N's C-4 alias homes, each to the real home its link names. */
   #aliases = new Map<Home, Home>()
   /** Each real home's folder object as this controller created it (a rename keeps it): what a helper target must be. */
-  #identities = new Map<Home, { readonly dev: bigint; readonly ino: bigint }>()
+  #identities = new Map<Home, Identity>()
+  /** N's fixture filesystem changes not yet undone, oldest first; `close` undoes or holds them newest first. */
+  #open: Change[] = []
+  #settled = 0
   /** Helper launches whose operands were bound, each spawned at most once. */
   #bound = new WeakSet<Launch>()
   constructor(readonly run: Run) {}
@@ -938,7 +965,8 @@ export class Homes {
 
   /**
    * N's DB-path sanity case: give a stopped home's existing database exactly one second name, beside it, owned by this
-   * run. The product refuses that shape (`network/store.ts` `databaseProblem`); this binding accepts only it.
+   * run. The product refuses that shape (`network/store.ts` `databaseProblem`); this binding accepts only it. Journaled
+   * before the link exists; if anything here fails, exactly that link is removed again, or held for `close`.
    */
   async nameDatabase(home: Home) {
     await this.assertStopped(home)
@@ -946,22 +974,126 @@ export class Homes {
     const database = await canonical(home.roots.database, "file")
     const second = path.join(path.dirname(database), "Fixture-second.db")
     if (await entry(second)) throw new Error("The database's second name already exists")
-    await link(database, second)
-    registerSecondName(database, second)
-    await canonicalDatabase(database)
+    const change = await this.#plan<Extract<Change, { kind: "second-name" }>>({ kind: "second-name", home, database, second })
+    try {
+      await link(database, second)
+      change.made = true
+      await registerSecondName(database, second)
+      await canonicalDatabase(database)
+    } catch (error) {
+      // Undone now if it can be; otherwise it stays open, and `close` undoes or reports it.
+      await this.#settle(change).catch(() => undefined)
+      throw error
+    }
+    await this.#journal(change, "made")
     return second
   }
 
-  /** Remove exactly that one owned second name again, with the home stopped; the database keeps its one name. */
+  /**
+   * Remove exactly that one owned second name again; the database keeps its one name. Only once no child of this
+   * controller is alive: a helper running in another home's environment can use this database while its home looks
+   * stopped, and so can a native writer whose stop did not complete. Otherwise it stays for `close`.
+   */
   async unnameDatabase(home: Home) {
-    await this.assertStopped(home)
-    const database = home.roots.database
-    const second = secondName(database)
-    if (second === undefined) throw new Error("No owned second name to remove")
-    await canonicalDatabase(database)
-    await unlink(second)
-    releaseSecondName(database)
-    return canonical(database, "file")
+    const change = this.#open.find((item) => item.kind === "second-name" && item.home === home)
+    if (!change) throw new Error("No owned second name to remove")
+    await this.#settle(change)
+    return canonical(home.roots.database, "file")
+  }
+
+  /** Record a fixture filesystem change before its effect: in memory for its undo, and in the run's private journal. */
+  async #plan<C extends Change>(change: Omit<C, "seq" | "made">) {
+    const planned = { ...change, seq: this.#open.length + this.#settled++ + 1, made: false } as unknown as C
+    this.#open.push(planned)
+    await this.#journal(planned, "planned")
+    return planned
+  }
+
+  async #journal(change: Change, phase: "planned" | "made" | "undone" | "held", detail?: string) {
+    await appendFile(path.join(this.run.privateDir, "fixture-changes.jsonl"),
+      `${JSON.stringify({ seq: change.seq, kind: change.kind, phase, paths: changePaths(change), at: Date.now(), ...(detail ? { detail } : {}) })}\n`)
+  }
+
+  /**
+   * Undo one journaled change exactly, once no child of this controller is alive: the one link it made, the alias link
+   * it made (never its target), or the renamed folder object back to its first name with its original service config.
+   * Anything not as the change left it is never forced, deleted or overwritten: the change stays open and is reported.
+   */
+  async #settle(change: Change) {
+    if (this.#children.some((child) => alive(child)))
+      throw new Error("A child of this controller is still alive, so the fixture change is held")
+    if (change.kind === "second-name") {
+      if (change.made && (await entry(change.second))) {
+        // Exactly the name this change made: still a name of the database's own file object.
+        const [x, y] = await Promise.all([lstat(change.database, { bigint: true }), lstat(change.second, { bigint: true })])
+        if (!y.isFile() || x.dev !== y.dev || x.ino !== y.ino)
+          throw new Error("The second name is no longer a link to the database's own file")
+        await unlink(change.second)
+      }
+      if (secondName(change.database) === change.second) releaseSecondName(change.database)
+    } else if (change.kind === "alias") {
+      if (change.made && (await entry(change.alias.roots.home))) {
+        if (!(await lstat(change.alias.roots.home)).isSymbolicLink() ||
+            (await realpath(change.alias.roots.home)) !== change.target.roots.home)
+          throw new Error("The alias no longer names its home")
+        // Only the link: `rmdir` removes a junction itself on Windows, `unlink` a symlink on Linux.
+        await (process.platform === "win32" ? rmdir(change.alias.roots.home) : unlink(change.alias.roots.home))
+      }
+      this.#aliases.delete(change.alias)
+      this.#homes.delete(change.alias)
+    } else await this.#unrename(change)
+    this.#open.splice(this.#open.indexOf(change), 1)
+    await this.#journal(change, "undone")
+  }
+
+  /** Whether `place` holds the home's own folder object under exactly that on-disk name. */
+  async #holds(place: string | undefined, known: Identity) {
+    if (place === undefined || !(await entry(place))) return false
+    const info = await lstat(place, { bigint: true })
+    return !info.isSymbolicLink() && info.dev === known.dev && info.ino === known.ino && (await realpath(place)) === place
+  }
+
+  /**
+   * Whether the name `to` is free for the folder now at `from`: absent, or (a case-only change on a case-insensitive
+   * folder) the very same object still named `from` on disk. A distinct object there, a case twin in a case-sensitive
+   * folder included, is never replaced.
+   */
+  async #slot(from: string, to: string, known: Identity) {
+    if (!(await entry(to))) return false
+    const info = await lstat(to, { bigint: true })
+    if (info.isSymbolicLink() || info.dev !== known.dev || info.ino !== known.ino || (await realpath(to)) !== from)
+      throw new Error("The new home name is not free")
+    return true
+  }
+
+  async #unrename(change: Extract<Change, { kind: "rename" }>) {
+    const known = this.#identities.get(change.to) ?? this.#identities.get(change.from)
+    if (!known) throw new Error("No recorded folder object for the renamed home")
+    const first = change.from.roots.home
+    const at = await (async () => {
+      for (const place of [change.to.roots.home, change.through, first]) if (await this.#holds(place, known)) return place
+    })()
+    if (!at) throw new Error("The renamed folder is not at any name its journal gives")
+    // The saved service config, checked where it is before anything moves: exactly what the rename wrote, or the
+    // original. Anything else is held with the folder where it is.
+    const config = await readFile(path.join(at, path.relative(first, change.from.serviceConfig)), "utf8")
+    if (config !== change.config.written && config !== change.config.original)
+      throw new Error("The renamed home's service config is not what the rename wrote")
+    if (at !== first) {
+      const through = (await this.#slot(at, first, known)) ? path.join(this.run.root, `${change.from.name}-restore-${randomUUID()}`) : undefined
+      await this.#journal(change, "planned", `restore ${JSON.stringify({ from: at, through: through ?? null, to: first })}`)
+      if (through) {
+        await rename(at, through)
+        await rename(through, first)
+      } else await rename(at, first)
+    }
+    // Its original bytes again, only over exactly what the rename wrote.
+    if (config === change.config.written) await writeFile(change.from.serviceConfig, change.config.original, { flag: "w", mode: 0o600 })
+    this.#homes.delete(change.to)
+    this.#homes.add(change.from)
+    this.#identities.delete(change.to)
+    this.#identities.set(change.from, known)
+    await verifyHome(this.run, change.from)
   }
 
   private async assertStopped(home: Home) {
@@ -992,9 +1124,11 @@ export class Homes {
   }
 
   /**
-   * N's C-4 rename case: move a stopped home's whole folder to a new name in the run root (on Windows a case-only change
-   * goes through a temporary name), rewriting only the saved database path to the new spelling, as an operator moving a
-   * home would. The new name is a new home here; the old one is no longer usable.
+   * N's C-4 rename case: move a stopped home's whole folder to a new name in the run root, rewriting only the saved
+   * database path to the new spelling, as an operator moving a home would. The new name is a new home here; the old one
+   * is no longer usable. A case-only change on a case-insensitive folder, whose new name already resolves to this very
+   * object, goes through a temporary name. Journaled before any effect; renaming back to the first name of an open
+   * rename is that rename's exact undo and returns the original home.
    */
   async renameHome(home: Home, name: string) {
     if (!this.#homes.has(home) || this.#aliases.has(home) || [...this.#aliases.values()].includes(home) || home.s74Project)
@@ -1002,36 +1136,41 @@ export class Homes {
     await this.assertStopped(home)
     await verifyHome(this.run, home)
     const roots = homeRoots(this.run.root, name)
-    const caseOnly = roots.home !== home.roots.home && roots.home.toLowerCase() === home.roots.home.toLowerCase()
-    if (roots.home === home.roots.home || ((!caseOnly || process.platform !== "win32") && (await entry(roots.home))))
-      throw new Error("The new home name is not free")
-    const step = process.platform === "win32" ? path.join(this.run.root, `${home.name}-rename-${randomUUID()}`) : undefined
-    if (step) {
-      await rename(home.roots.home, step)
-      await rename(step, roots.home)
-    } else await rename(home.roots.home, roots.home)
-    const serviceConfig = path.join(roots.config, path.basename(home.serviceConfig))
-    const service = { hostname: "127.0.0.1", port: home.port, password: home.password, env: { OPENCODE_DB: roots.database } }
-    await writeFile(serviceConfig, `${JSON.stringify(service, null, 2)}\n`, { flag: "w", mode: 0o600 })
+    const back = this.#open.find((item): item is Extract<Change, { kind: "rename" }> =>
+      item.kind === "rename" && item.to === home && item.from.roots.home === roots.home)
+    if (back) {
+      await this.#settle(back)
+      return back.from
+    }
+    const known = this.#identities.get(home)
+    if (!known || roots.home === home.roots.home) throw new Error("The new home name is not free")
+    const through = (await this.#slot(home.roots.home, roots.home, known))
+      ? path.join(this.run.root, `${home.name}-rename-${randomUUID()}`) : undefined
     const renamed = this.#named(home, name, roots)
+    const service = { hostname: "127.0.0.1", port: home.port, password: home.password, env: { OPENCODE_DB: roots.database } }
+    const config = { original: await readFile(home.serviceConfig, "utf8"), written: `${JSON.stringify(service, null, 2)}\n` }
+    const change = await this.#plan<Extract<Change, { kind: "rename" }>>({ kind: "rename", from: home, to: renamed, through, config })
+    change.made = true
+    if (through) {
+      await rename(home.roots.home, through)
+      await rename(through, roots.home)
+    } else await rename(home.roots.home, roots.home)
+    await writeFile(renamed.serviceConfig, config.written, { flag: "w", mode: 0o600 })
     this.#homes.delete(home)
     this.#homes.add(renamed)
-    await verifyHome(this.run, renamed)
     // The same folder object under its new name: what binds the home's helpers from here on.
-    const known = this.#identities.get(home)
-    const { dev, ino } = await lstat(roots.home, { bigint: true })
-    if (!known || known.dev !== dev || known.ino !== ino) throw new Error("The renamed folder is not the home's own object")
     this.#identities.set(renamed, known)
     this.#identities.delete(home)
-    await writeNew(path.join(this.run.privateDir, `rename-${home.name}-${name}-${randomUUID()}.json`), {
-      from: home.roots.home, to: roots.home, through: step ?? null, serviceConfig: { path: serviceConfig, rewritten: ["env.OPENCODE_DB"] },
-    })
+    if (!(await this.#holds(roots.home, known))) throw new Error("The renamed folder is not the home's own object")
+    await verifyHome(this.run, renamed)
+    await this.#journal(change, "made")
     return renamed
   }
 
   /**
    * N's C-4 alias start: a junction (Windows) or directory symlink (Linux) beside a stopped home, naming it. Launching
    * the returned alias home gives the start every root through the alias; files are still checked at the real home.
+   * Journaled before the link exists; `unaliasHome` removes it, and `close` does if a case could not.
    */
   async aliasHome(target: Home, name: string) {
     if (!this.#homes.has(target) || this.#aliases.has(target)) throw new Error("Alias only a real home created here")
@@ -1039,13 +1178,22 @@ export class Homes {
     await verifyHome(this.run, target)
     const roots = homeRoots(this.run.root, name)
     if (await entry(roots.home)) throw new Error("The alias name is not free")
-    await symlink(target.roots.home, roots.home, process.platform === "win32" ? "junction" : "dir")
     const alias = this.#named(target, name, roots)
+    const change = await this.#plan<Extract<Change, { kind: "alias" }>>({ kind: "alias", alias, target })
+    await symlink(target.roots.home, roots.home, process.platform === "win32" ? "junction" : "dir")
+    change.made = true
     this.#aliases.set(alias, target)
     this.#homes.add(alias)
     await this.#verify(alias)
-    await writeNew(path.join(this.run.privateDir, `alias-${name}.json`), { alias: roots.home, target: target.roots.home })
+    await this.#journal(change, "made")
     return alias
+  }
+
+  /** Remove the alias link again (never its target), once no child of this controller is alive. */
+  async unaliasHome(alias: Home) {
+    const change = this.#open.find((item) => item.kind === "alias" && item.alias === alias)
+    if (!change) throw new Error("Not an open alias of this controller")
+    await this.#settle(change)
   }
 
   /** A home's frozen record under other root spellings: same port, password and fixture project shape. */
@@ -1144,8 +1292,15 @@ export class Homes {
         unresolved.push({ pid: 0, reason: `Loopback port ${home.port} not released` }),
       )
     }
+    // N's journaled fixture changes, newest first: each exactly undone now that the children have ceased, or held.
+    for (const change of this.#open.toReversed())
+      await this.#settle(change).catch(async (error: Error) => {
+        await this.#journal(change, "held", error.message).catch(() => undefined)
+        unresolved.push({ pid: 0, reason: `Fixture ${change.kind} held: ${JSON.stringify(changePaths(change))}: ${error.message}` })
+      })
     await writeNew(path.join(this.run.privateDir, "cleanup.json"), {
-      scope: "Direct child exit, home port and registration; vault/descendants need case evidence",
+      scope: "Direct child exit, home port and registration, and N's journaled renames, aliases and second names; " +
+        "vault/descendants need case evidence",
       unresolved,
     })
     return unresolved

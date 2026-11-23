@@ -94,8 +94,8 @@ test("the harness binding accepts only the one registered second name of a fixtu
     await link(database, second)
     // Unregistered, the second name is refused as before.
     await expect(canonicalDatabase(database)).rejects.toThrow("one link")
-    expect(() => registerSecondName(database, path.join(root, "other", "Fixture-second.db"))).toThrow("second name")
-    registerSecondName(database, second)
+    await expect(registerSecondName(database, path.join(root, "other", "Fixture-second.db"))).rejects.toThrow("second name")
+    await registerSecondName(database, second)
     try {
       expect(await canonicalDatabase(database)).toBe(database)
       await link(database, path.join(root, "Fixture-third.db"))
