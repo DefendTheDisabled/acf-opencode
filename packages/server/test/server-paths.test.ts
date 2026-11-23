@@ -31,7 +31,7 @@ async function reported(env: Record<string, string>): Promise<Paths | null> {
   return JSON.parse(line.slice("PATHS ".length)) as Paths | null
 }
 
-const home = (dir: string) => (process.platform === "win32" ? { USERPROFILE: dir, HOME: dir } : { HOME: dir })
+const home = (dir: string): Record<string, string> => (process.platform === "win32" ? { USERPROFILE: dir, HOME: dir } : { HOME: dir })
 
 test("the side-by-side launcher home and the default XDG home each report their own folders, not the other's or this process's", async () => {
   try {
