@@ -9,17 +9,22 @@ defines it.
   `acf service restart`. Restart tries to close the service's persistent terminals and interrupts every session using
   the service, so check with anyone else using it first; it refuses if it cannot confirm which process holds the
   service's address.
-- **"The background service registration … exists but could not be read"**: while that file can't be read, normal
-  startup and stop refuse to act on the service it names. `acf service status` can't tell you whether one is running: it
-  reads the same file and reports `stopped`. Close every window and command that uses this state folder and make sure
-  nothing is starting the service. Then look in your system's process list, with command lines shown (on Windows, Task
-  Manager's Details tab), for an OpenCode or Bun process whose command line has both `serve` and `--service`; they are
-  usually together, but other options can come between them. If you run more than one OpenCode installation, such a
-  process may belong to another one. A service that can't read its own registration shuts itself down; it checks about
-  every five seconds, and stopping can take longer. If you can't confirm that the service for this state folder has
-  exited, leave the file alone; once it has, delete only the named file and try again.
-- **Session tabs:** the TUI saves them in `tabs.json` under `<channel>/tui` in OpenCode's state folder (`acf debug paths
-  state`; the channel is `local` for a source run). If `tabs.json` can't be read at startup, the TUI shows a usable
+- **"The background service registration … exists but could not be read"**: when the background service starts, it
+  writes a registration file in OpenCode's state folder, which `acf debug paths state` prints: `service-local.json` for
+  a source run, `service.json` for a release build. The file holds the service's address, process ID, password and
+  version, and windows and commands read it to find the service; the message names it. The service writes the file in
+  one step, by renaming a finished copy into place, so a file that can't be read points to a disk fault or a hand edit.
+  While that file can't be read, normal startup and stop refuse to act on the service it names. `acf service status`
+  can't tell you whether one is running: it reads the same file and reports `stopped`. Close every window and command
+  that uses this state folder and make sure nothing is starting the service. Then look in your system's process list,
+  with command lines shown (on Windows, Task Manager's Details tab), for an OpenCode or Bun process whose command line
+  has both `serve` and `--service`; they are usually together, but other options can come between them. If you run more
+  than one OpenCode installation, such a process may belong to another one. A service that can't read its own
+  registration shuts itself down; it checks about every five seconds, and stopping can take longer. If you can't confirm
+  that the service for this state folder has exited, leave the file alone; once it has, delete only the named file and
+  try again.
+- **Session tabs:** the TUI saves them in `tabs.json` under `<channel>/tui` in OpenCode's state folder, described above
+  (the channel is `local` for a source run). If `tabs.json` can't be read at startup, the TUI shows a usable
   last-good copy if there is one, otherwise an empty layout, and doesn't save over the file. Before each save it tries
   to keep the previous layout as `tabs.last-good.json` beside it; that copy may be missing, unusable or older than your
   latest tabs. To restore it, close every TUI window that uses this state folder and check that `tabs.last-good.json`
