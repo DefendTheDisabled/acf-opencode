@@ -221,7 +221,27 @@ export async function checkCandidates(root: string, git: string, config?: Launch
   } finally { clearTimeout(timer) }
 }
 
-export async function validateBuild(directory?: string, selected?: LaunchDescription): Promise<Build> {
+// The tested version is an advisory baseline, not the checkout's launch floor.
+const RELEASE_TESTED_BUN = "1.4.4"
+const BUN_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+function isBunVersion(version: string): boolean {
+  const match = BUN_VERSION.exec(version)
+  return match?.[0] === version && !match[1]?.split(".").some((part) => /^0\d+$/.test(part))
+}
+let notedNewerBun = false
+export function checkNativeBun(packageManager: unknown, actual: string, quiet = false): void {
+  const minimum = typeof packageManager === "string" && packageManager.startsWith("bun@") ? packageManager.slice(4) : ""
+  demand(isBunVersion(minimum), "native launch needs a Bun version (bun@x.y.z) in the checkout's packageManager declaration")
+  const range = `^${minimum.split("+")[0]}` // Build metadata does not contribute to SemVer precedence.
+  // Match the fork's build scripts' caret and default prerelease policy without importing an installed package.
+  demand(isBunVersion(actual) && Bun.semver.satisfies(actual, range), `native launch requires Bun ${minimum} or newer within ${range}; found Bun ${actual}`)
+  if (!quiet && !notedNewerBun && Bun.semver.order(actual, RELEASE_TESTED_BUN) > 0) {
+    notedNewerBun = true
+    console.warn(`Interlink: Bun ${actual} is newer than the release-tested Bun ${RELEASE_TESTED_BUN}.`)
+  }
+}
+
+export async function validateBuild(directory?: string, selected?: LaunchDescription, options?: { quietBunNote?: boolean }): Promise<Build> {
   const launch = selected ?? captureLaunch(scratchRoot())
   assertCreatingDriver(launch)
   demand(samePath(await realpath(process.execPath), launch.bun) && Bun.version === launch.bunVersion, "launch must use its recorded canonical Bun executable/version")
@@ -239,7 +259,7 @@ export async function validateBuild(directory?: string, selected?: LaunchDescrip
     demand((await lstat(full)).isFile(), `source custody: missing/non-regular tracked file ${file}`)
   }
   const workspace = record(JSON.parse(await readFile(join(root, "package.json"), "utf8")))
-  demand(workspace?.packageManager === `bun@${launch.bunVersion}`, "native launch requires the Bun version declared by this checkout (the first release uses Bun 1.4.4)")
+  checkNativeBun(workspace?.packageManager, launch.bunVersion, options?.quietBunNote)
   const manifest = record(JSON.parse(await readFile(join(packageDir, "package.json"), "utf8")))
   demand(manifest?.name === "@opencode/cli", "containing checkout must provide @opencode/cli source")
   const preload = await realpath(join(root, "packages", "tui", "node_modules", "@opentui", "solid", "scripts", "preload.js"))

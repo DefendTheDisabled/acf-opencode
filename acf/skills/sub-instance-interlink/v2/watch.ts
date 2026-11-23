@@ -28,7 +28,7 @@ const gone = (value: string): boolean => value === "dead" || value === "alive-mi
 export type WatchMark = ClientMark & { watch: WatchDescriptor }
 /** What the CLI's preflight established once, before any session, service, ledger, root or window effect. */
 export type WatchPlan = { build: Build; terminal: string; launch: LaunchDescription }
-export type WatchEffects = { probes: Platform; death: ProcessProbe; build: (directory: string | undefined, launch: LaunchDescription) => Promise<Build>;
+export type WatchEffects = { probes: Platform; death: ProcessProbe; build: (directory: string | undefined, launch: LaunchDescription, options?: { quietBunNote?: boolean }) => Promise<Build>;
   launch: () => LaunchDescription; policy: (powershell: string) => Promise<void>;
   repairStart?: (length: number) => number;
   window?: typeof captureWatchWindow;
@@ -388,7 +388,8 @@ export async function watchRunner(file: string, dependency: string, injected?: W
   const effects = runtime(injected)
   const initial = await readWatch(file, dependency)
   const paths = await prepare(initial, basename(file) === "servers.json")
-  const build = await effects.build(initial.watch.build.packageDir, initial.watch.launch) // Revalidated before the real spawn; this does not freeze a checkout.
+  // Revalidate before the real spawn. The CLI's preflight already owns the advisory.
+  const build = await effects.build(initial.watch.build.packageDir, initial.watch.launch, { quietBunNote: true })
   demand(stable(build) === stable(initial.watch.build), "client build changed before attach")
   const runner = await effects.probes.process(process.pid) as Identity | undefined
   const shell = runner?.parentPid ? await effects.probes.process(runner.parentPid) as Identity | undefined : undefined
