@@ -32,7 +32,7 @@ import {
   MouseEvent,
   type KeyEvent,
 } from "@opentui/core"
-import { Prompt, type PromptRef } from "../../component/prompt"
+import { Prompt, type PromptOrigin, type PromptRef } from "../../component/prompt"
 import {
   isSessionNotFoundError,
   mediaHashFromUri,
@@ -179,6 +179,7 @@ import { interlinkInput, interlinkOn } from "../../util/interlink"
 import { openTaskLine } from "../../util/interlink-view"
 import { useInterlinkAsks } from "../../context/interlink"
 import { INTERLINK_ICON, InterlinkRow, InterlinkSessionLink } from "./interlink-row"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { interlinkPeerLabel, interlinkSent, userTaskCall } from "../../util/interlink-sent"
 export { InlineToolRow } from "./message-parts"
@@ -529,7 +530,8 @@ export function Session(props: {
   )
 
   let seeded = false
-  let sent = false
+  // ACF CP-ocp-104 2.1: whether this composer was given the start-up message; see Args.launchPrompt.
+  const [given, setGiven] = createSignal(false)
   let restored = false
   let scroll: ScrollBoxRenderable
   // Keeps the reader's place while content above changes height, whenever the transcript is not following its bottom.
@@ -562,6 +564,8 @@ export function Session(props: {
     if (seeded || !route.prompt || !r) return
     seeded = true
     r.set(route.prompt)
+    // Set after the text is in, so a check never sees the draft empty and takes that for a change.
+    if (route.prompt.text === args.launchPrompt()) setGiven(true)
   }
 
   /** Runs after the next frame's layout and before it paints, unless the transcript was torn down. */
@@ -782,13 +786,20 @@ export function Session(props: {
     restore()
   }
 
+  // ACF CP-ocp-104 2.1: the start-up message goes by itself only from the draft it was put into, while that draft is
+  // unchanged, once per launch (Args); this session opened again, or its draft changed, never sends it by itself.
   createEffect(() => {
     const current = prompt()
-    if (sent || !current || !synced() || !local.model.ready || !local.model.catalogReady) return
+    if (!current || !given()) return
+    const text = current.current.text
+    const launch = args.launchPrompt()
+    if (!launch) return
+    if (text !== launch) return args.endLaunchPrompt()
+    if (!synced() || !local.model.ready || !local.model.catalogReady) return
     if (!local.agent.current() || !local.model.current()) return
-    if (!args.prompt || route.prompt?.text !== args.prompt || current.current.text !== args.prompt) return
-    sent = true
-    current.submit()
+    args.endLaunchPrompt()
+    // No one typed the start-up message, so it names OpenCode's command line, not the terminal.
+    current.submit(AcfOrigin.channels.command)
   })
   const dialog = useDialog()
   const storage = useStorage()
@@ -872,6 +883,9 @@ export function Session(props: {
         if (!item || item.type === "shell" || item.type === "idle") break
         if (item.type === "user" && !data.session.input.has(route.sessionID, item.id)) recalled = item
       }
+      // ACF CP-ocp-104 2.1: Subscribe sends the recalled message again without anyone pressing Enter on it, so that
+      // request never names the terminal (replayRoute).
+      const replay = recalled ? replayRoute(recalled.metadata) : undefined
       const restored = recalled
         ? await restorePrompt(recalled).catch((error) => {
             toast.show({ message: errorMessage(error), variant: "error", duration: 5000 })
@@ -954,7 +968,7 @@ export function Session(props: {
                 }).catch(() => undefined)
               }}
               onSubscribe={() => {
-                prompt()?.submit()
+                prompt()?.submit(replay)
               }}
             />
           ))
@@ -4704,4 +4718,17 @@ export function parseDiagnostics(value: unknown, filePath: string) {
       return [{ range: { start: { line, character } }, message }]
     })
     .slice(0, 3)
+}
+
+/**
+ * ACF CP-ocp-104 2.1: the route of a recalled message that Subscribe sends again. Only a composer submission names the
+ * terminal: User Tasks and the maintainers' desk read the terminal's route as the person's deliberate act, and this
+ * resend is a new admission at a new time, caused by an account action whose dialog does not say it sends anything.
+ * So a message OpenCode's command line sent goes again by that route, and any other, typed ones included, goes as an
+ * unidentified program's.
+ */
+function replayRoute(metadata: Readonly<Record<string, unknown>> | undefined): PromptOrigin {
+  return AcfOrigin.read(metadata)?.channel === AcfOrigin.channels.command
+    ? AcfOrigin.channels.command
+    : AcfOrigin.channels.api
 }

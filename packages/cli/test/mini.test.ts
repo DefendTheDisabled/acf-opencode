@@ -79,6 +79,43 @@ describe("mini command", () => {
     }
   })
 
+  // ACF CP-ocp-104 2.1: Mini is a terminal composer; what is typed into it names the terminal's route on both clients.
+  test("the first client and the reconnect client both send x-acf-client: tui", async () => {
+    const seen: Array<{ server: string; client: string | null }> = []
+    const serve = (name: string) =>
+      Bun.serve({
+        port: 0,
+        fetch(request) {
+          seen.push({ server: name, client: request.headers.get("x-acf-client") })
+          return Response.json({
+            version: OPENCODE_VERSION,
+            pid: process.pid,
+            urls: [],
+            paths: { tmp: "/tmp/opencode" },
+          })
+        },
+      })
+    const initial = serve("initial")
+    const replacement = serve("replacement")
+    try {
+      const connection = createMiniConnection({
+        endpoint: { url: initial.url.toString() },
+        reconnect: async () => ({ url: replacement.url.toString() }),
+      })
+      await connection.sdk.server.info()
+      const client = await connection.reconnect?.(new AbortController().signal)
+      if (!client) throw new Error("Expected a replacement client")
+      await client.server.info()
+      expect(seen).toEqual([
+        { server: "initial", client: "tui" },
+        { server: "replacement", client: "tui" },
+      ])
+    } finally {
+      initial.stop(true)
+      replacement.stop(true)
+    }
+  })
+
   test("re-resolves a managed target when the endpoint moves before transport construction", async () => {
     const initial = OpenCode.make({ baseUrl: "https://initial.opencode.test" })
     const replacement = OpenCode.make({ baseUrl: "https://replacement.opencode.test" })
@@ -147,6 +184,70 @@ describe("mini command", () => {
 
     expect(result.exitCode).toBe(1)
     expect(result.stderr).not.toContain("You must provide a message")
+  })
+
+  // ACF CP-ocp-104 2.1: `run` names OpenCode's command line, never the terminal: a script may run it as well as the user.
+  test("run's prompt names OpenCode's command line; the connection check before it names nothing", async () => {
+    const seen: Array<{ path: string; client: string | null }> = []
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url)
+        seen.push({ path: `${request.method} ${url.pathname}`, client: request.headers.get("x-acf-client") })
+        if (url.pathname === "/api/info")
+          return Response.json({
+            version: OPENCODE_VERSION,
+            pid: process.pid,
+            urls: [],
+            paths: { tmp: "/tmp/opencode" },
+          })
+        if (url.pathname === "/api/location")
+          return Response.json({ directory: process.cwd(), project: { id: "global", directory: process.cwd() } })
+        if (url.pathname === "/api/session" && request.method === "POST") {
+          const input = (await request.json()) as { id?: string }
+          return Response.json({
+            data: {
+              id: input.id ?? "ses_run",
+              title: "Run",
+              projectID: "global",
+              location: { directory: process.cwd() },
+              cost: 0,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              time: { created: 0, updated: 0 },
+            },
+          })
+        }
+        // An open event stream that says it connected, so the run goes on to its prompt.
+        if (url.pathname === "/api/event")
+          return new Response(
+            new ReadableStream({
+              start: (stream) =>
+                stream.enqueue(
+                  new TextEncoder().encode(
+                    `data: ${JSON.stringify({ id: "evt_connected", created: 0, type: "server.connected", data: {} })}\n\n`,
+                  ),
+                ),
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          )
+        // The run stops at its prompt: refusing it ends the command without a model.
+        if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) return new Response("boom", { status: 500 })
+        return new Response(undefined, { status: 404 })
+      },
+    })
+
+    try {
+      const result = await cli(["run", "--server", server.url.toString(), "hi"])
+
+      expect(result.exitCode).toBe(1)
+      const prompts = seen.filter((item) => /^POST \/api\/session\/[^/]+\/prompt$/.test(item.path))
+      expect(prompts.map((item) => item.client)).toEqual(["command-line"])
+      const own = seen.filter((item) => item.path !== "GET /api/info")
+      expect(own.every((item) => item.client === "command-line")).toBe(true)
+      expect(seen.filter((item) => item.path === "GET /api/info").map((item) => item.client)).toEqual([null])
+    } finally {
+      server.stop(true)
+    }
   })
 
   test("passes explicit selections to session creation without catalog preflight", async () => {
