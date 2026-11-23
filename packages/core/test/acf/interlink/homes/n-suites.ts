@@ -45,6 +45,21 @@ const proved = <A>(value: A, observation: string, control: string, facts?: Pass[
 
 const alive = (child: Owned) => child.process.exitCode === null && child.process.signalCode === null
 
+/** Run `body` while a started child lives, then stop it through `Homes`; a stop failure never hides the body's own. */
+async function whileRunning<A>(homes: Homes, child: Owned, body: () => Promise<A>) {
+  let failed = false
+  try {
+    return await body()
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    await homes.stop(child).catch((error: unknown) => {
+      if (!failed) throw error
+    })
+  }
+}
+
 /** The private evidence record of one row, beside the run's other private diagnostics. */
 const record = (homes: Homes, name: string, value: unknown) => writeNew(path.join(homes.run.privateDir, `${name}.json`), value)
 
@@ -109,7 +124,11 @@ async function observedStart(homes: Homes, home: Home) {
 const leased = (events: readonly Record<string, unknown>[] | undefined) =>
   events?.some((event) => event.type === "cut" && event.name === "n.lease.acquired")
 
-/** A real native session_status turn on the running home, repeated until its own links line has left `starting`. */
+/**
+ * A real native session_status turn on the running home, repeated until its own links line has left `starting`. The
+ * `peers` mode exists only on a home whose enrolment fact is present (`core/plugin.ts:58-87,1176-1185`); a home whose
+ * fact is absent (a disable marker, or never enrolled) is read through `ownView`.
+ */
 export async function ownLinks(home: Home, side: "a" | "b", model: Model, prefix: string) {
   const caller = await session(home, `${prefix} Fixture`)
   let call = 0
@@ -118,6 +137,24 @@ export async function ownLinks(home: Home, side: "a" | "b", model: Model, prefix
     const read = links(status.output)
     return read && read.type !== "starting" ? { links: read, output: status.output } : undefined
   }, 30_000, `${side}'s own links line`)
+}
+
+/**
+ * The native own view (`session_status {}`, valid with or without the enrolment fact): its links part is K's
+ * `remoteOwn` (`core/src/acf/interlink/status.ts:138-157`), which below `stored` is the links line alone, the
+ * disable marker's diagnostic in its place, and no line at all for a never-enrolled home (`peer/status.ts:51-69,97-100`).
+ * `remoteField` is the exact schema observation: the remote `service` field exists only with the fact present
+ * (`core/src/acf/interlink/service.ts:365`). Repeated until `settled` accepts the reading (`null`: no links line).
+ */
+export async function ownView(home: Home, side: "a" | "b", model: Model, prefix: string, remoteField: boolean,
+    settled: (read: NonNullable<ReturnType<typeof links>> | null) => boolean) {
+  const caller = await session(home, `${prefix} Fixture`)
+  let call = 0
+  return until(async () => {
+    const status = await tool(home, side, caller, model, `${prefix}-${++call}`, "session_status", {}, remoteField)
+    const read = links(status.output) ?? null
+    return settled(read) ? { links: read, output: status.output, calls: call } : undefined
+  }, 30_000, `${side}'s own view`)
 }
 
 /**
@@ -517,11 +554,13 @@ const faulted = (homes: Homes) =>
   controlled(homes, { type: "boot", fixtureAncestry: windows, cuts: [{ name: "n.lease.acquired", action: "kill", repeat: "once" }] })
 
 /**
- * H-CRASH-RECOVERY / N-T-STARTUP-RECOVERY. The escape's refusals: another home's state folder, another vault, enable
- * without a marker, and a running home under its own or another channel's name. Then a start that dies at N's lease cut
- * every time (an abrupt-kill surrogate, before any registration) is disabled through the FFI-free escape; with the fault
- * still armed the next start runs native, reaches no N cut and reports the marker's own diagnostic. Enable restores the
- * exact original bytes and the home links again. The present-but-dead registration case is owed (`nRows`).
+ * H-CRASH-RECOVERY / N-T-STARTUP-RECOVERY. The commissioned escape refusals first, each set its own row: with A stopped,
+ * another home's state folder, another vault and enable without a marker; with A running, its own or another channel's
+ * name. Then the labelled SURROGATE positive: a start killed at N's lease cut (before any registration; no ABI fault,
+ * parked work or sibling observation) is disabled through the FFI-free escape, and with that fault still armed the next
+ * start runs native, reaches no N cut and its native own view shows the marker's diagnostic, where never-enrolled B's
+ * shows no marker line. Enable restores the exact original bytes; the same own view then reads links on. The
+ * present-but-dead registration case is owed (`nRows`).
  */
 async function crashRecovery(kit: NKit) {
   const { homes, attempt, model } = kit
@@ -530,8 +569,17 @@ async function crashRecovery(kit: NKit) {
   const run = homes.run
   const original = await startupFiles(a)
   requireFact(original.lookup && original.names.length === 1, "Expected A's one enrollment reference")
-  await attempt(rows.escapeRefusals, async () => {
-    const refusals: Record<string, { readonly result: Awaited<ReturnType<typeof escapeHelper>>; readonly expected: string }> = {}
+  type Refusals = Record<string, { readonly result: Awaited<ReturnType<typeof escapeHelper>>; readonly expected: string }>
+  const refusalRow = async (name: string, refusals: Refusals) => {
+    const after = await startupFiles(a)
+    await record(homes, name, { refusals, before: original.names, after: after.names })
+    for (const [label, { result, expected }] of Object.entries(refusals))
+      requireFact(refusedWith(result, expected), `The escape did not refuse ${label} with N's text`)
+    requireFact(after.lookup?.equals(original.lookup!) && same(after.names, original.names),
+      "A refused escape changed A's reference or left a capture")
+  }
+  await attempt(rows.escapeStopped, async () => {
+    const refusals: Refusals = {}
     const refuse = async (name: string, args: string[], expected: string) => {
       refusals[name] = { result: await escapeHelper(homes, b, args), expected }
     }
@@ -540,20 +588,23 @@ async function crashRecovery(kit: NKit) {
     await refuse("other vault", escapeArgs(run, a, "disable-startup").map((item) => (item === run.vault ? `${run.vault}Other` : item)),
       noMatch)
     await refuse("enable without marker", escapeArgs(run, a, "enable-startup"), noMatch)
+    await refusalRow("n-h-crash-recovery-refusals-stopped", refusals)
+    return proved(undefined, "With A stopped, the startup escape refused another home's state, another vault and an enable " +
+        "with no marker", "A's reference bytes were unchanged and nothing was captured")
+  })
+  await attempt(rows.escapeRunning, async () => {
+    const refusals: Refusals = {}
     const child = await kit.plan.boot(a)
-    const live = path.join(a.roots.state, await registrationName(run.channel))
-    await refuse("running", escapeArgs(run, a, "disable-startup"), registrationRefusal(live))
-    await refuse("running, another channel", escapeArgs(run, a, "disable-startup", "FixtureOther"), registrationRefusal(live))
-    await liveIncarnation(homes, child)
-    await homes.stop(child)
-    const after = await startupFiles(a)
-    await record(homes, "n-h-crash-recovery-refusals", { refusals, before: original.names, after: after.names })
-    for (const [name, { result, expected }] of Object.entries(refusals))
-      requireFact(refusedWith(result, expected), `The escape did not refuse ${name} with N's text`)
-    requireFact(after.lookup?.equals(original.lookup!) && same(after.names, original.names),
-      "A refused escape changed A's reference or left a capture")
-    return proved(undefined, "The startup escape refused another home's state, another vault, an enable with no marker, " +
-        "and a running A under its own or another channel's name", "A's reference bytes were unchanged and nothing was captured")
+    await whileRunning(homes, child, async () => {
+      const live = path.join(a.roots.state, await registrationName(run.channel))
+      for (const [name, channel] of [["running", run.channel], ["running, another channel", "FixtureOther"]] as const)
+        refusals[name] = { result: await escapeHelper(homes, b, escapeArgs(run, a, "disable-startup", channel)),
+          expected: registrationRefusal(live) }
+      await liveIncarnation(homes, child)
+    })
+    await refusalRow("n-h-crash-recovery-refusals-running", refusals)
+    return proved(undefined, "While A ran, the startup escape refused under A's own or another channel's name, naming A's " +
+        "registration", "A's reference bytes were unchanged and nothing was captured")
   })
   const marker = await attempt(rows.disabled, async () => {
     const crashes = []
@@ -574,12 +625,11 @@ async function crashRecovery(kit: NKit) {
     const again = await escapeHelper(homes, a, escapeArgs(run, a, "disable-startup"))
     const wrong = await escapeHelper(homes, a, escapeArgs(run, a, "enable-startup", "FixtureOther"))
     const held = await startupFiles(a)
-    const carrier = faulted(homes)
-    const child = await homes.start(a, carrier)
-    const own = await ownLinks(a, "a", model, "FixtureDisabledStatus")
-    const reached = carrier.events.filter((event) => event.type === "cut" && String(event.name).startsWith("n."))
-    await homes.stop(child)
-    await record(homes, "n-h-crash-recovery-disabled", { crashes, marker: value, again: again.result, wrong, names: held.names, own, reached })
+    // The marker and its placement are recorded and scored before any later, fallible boot or model turn.
+    await record(homes, "n-h-crash-recovery-marker", {
+      crashes, from, to, disabled: { code: disabled.code, stderr: disabled.stderr }, marker: value, again: again.result, wrong,
+      placed: placed.names, held: held.names, captured: captured ? digest(captured) : null,
+    })
     const problems = markerProblems(value, { home: a.roots.home, channel: run.channel, from, to, sha256: digest(original.lookup!) })
     requireFact(disabled.code === 0 && problems.length === 0, `The disable-startup marker is wrong: ${problems.join(", ")}`)
     requireFact(captured?.equals(original.lookup!) && placed.lookup?.equals(Buffer.from(`${JSON.stringify(value)}\n`)),
@@ -587,16 +637,29 @@ async function crashRecovery(kit: NKit) {
     requireFact(again.code === 0 && same(again.result, value), "Disabling again did not return the same marker")
     requireFact(refusedWith(wrong, wrongDisabled), "Enable under another channel was not refused")
     requireFact(held.lookup?.equals(placed.lookup!) && same(held.names, placed.names), "A repeat or refused escape changed the files")
+    // The control: never-enrolled B's own view, the same call on a home whose fact is also absent, shows no marker.
+    const absent = await whileRunning(homes, await homes.start(b), () =>
+      ownView(b, "b", model, "FixtureAbsentStatus", false, (read) => read === null || read.type !== "starting"))
+    const carrier = faulted(homes)
+    const own = await whileRunning(homes, await homes.start(a, carrier), () =>
+      ownView(a, "a", model, "FixtureDisabledStatus", false, (read) => read !== null && read.type !== "starting"))
+    const acknowledged = carrier.events.some((event) => event.type === "ready") &&
+      (!windows || carrier.events.some((event) => event.type === "fixture-ancestry"))
+    const reached = carrier.events.filter((event) => event.type === "cut" && String(event.name).startsWith("n."))
+    await record(homes, "n-h-crash-recovery-disabled", { absent, own, acknowledged, reached })
+    requireFact(absent.links?.type !== "disabled", "Never-enrolled B's own view showed a disable marker")
+    requireFact(acknowledged, "The armed start's carrier did not acknowledge its plan, so no cut can be inferred")
     requireFact(reached.length === 0, "The disabled start reached an N startup cut")
-    requireFact(own.links.type === "disabled", "The disabled start's links line is not the marker's diagnostic")
+    requireFact(own.links?.type === "disabled", "The disabled start's own view does not show the marker's diagnostic")
     const shown = readDisabled(own.links.diagnostic)
     const at = Number(object(value).disabledAt)
     requireFact(shown.target === a.roots.home && shown.minute === at - (at % 60_000),
       "The diagnostic does not give the marker's own target and time")
-    return proved(object(value), "A start killed at N's lease cut twice; after the FFI-free disable, the same armed start ran native",
-      "It reached no N cut and its links line gave the marker's own target and time; the original reference is quarantined " +
-        "byte-for-byte, a repeat disable returns the same marker and an enable under another channel refuses",
-      { crashes: crashes.length })
+    return proved(object(value), "SURROGATE (kill at N's lease cut before registration): after the FFI-free disable, the " +
+        "same armed start ran native and its own view gave the marker's own target and time",
+      "It reached no N cut on its acknowledged carrier; never-enrolled B's same own view showed no marker. The original is " +
+        "quarantined byte-for-byte, a repeat disable returns the same marker and an enable under another channel refuses",
+      { crashes: crashes.length, surrogate: "abrupt kill at n.lease.acquired; no ABI fault, parked work or sibling observation" })
   })
   await attempt(rows.enabled, async () => {
     const before = await startupFiles(a)
@@ -606,16 +669,21 @@ async function crashRecovery(kit: NKit) {
     const markerName = String(object(marker.reference).basename)
     const capturedMarker = typeof out?.capturedMarker === "string" && after.names.includes(out.capturedMarker)
       ? await after.bytes(out.capturedMarker) : undefined
-    const child = await kit.plan.boot(a)
-    await kit.linked(a, "a", "FixtureEnabledLinked")
-    await homes.stop(child)
     await record(homes, "n-h-crash-recovery-enabled", { enabled: enabled.result, names: after.names })
     requireFact(enabled.code === 0 && out?.type === "enabled" && out.observation === restored, "Enable did not report the restore")
     requireFact(after.lookup?.equals(original.lookup!), "Enable did not restore the original reference bytes")
     requireFact(capturedMarker?.equals(before.lookup!) && after.names.includes(markerName) &&
         (await after.bytes(markerName)).equals(original.lookup!), "Enable lost the captured marker or the original's quarantine")
+    const active = await whileRunning(homes, await kit.plan.boot(a), async () => {
+      await kit.linked(a, "a", "FixtureEnabledLinked")
+      // The active control of the disabled row: the same own view, now with the fact present, reads links on.
+      return ownView(a, "a", model, "FixtureEnabledOwn", true, (read) => read !== null && read.type !== "starting")
+    })
+    await record(homes, "n-h-crash-recovery-enabled-own", { active })
+    requireFact(active.links?.type === "on", "The enabled start's own view did not read links on")
     return proved(undefined, "Enable restored the exact original reference and the home linked again",
-      "The captured marker and the earlier quarantine both remain; no identity was repaired or replaced")
+      "The captured marker and the earlier quarantine both remain; no identity was repaired or replaced. The own view " +
+        "that showed the marker now reads links on")
   })
 }
 

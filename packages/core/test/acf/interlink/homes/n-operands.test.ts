@@ -138,6 +138,22 @@ test("K's own links line carries each expected N cause back exactly, and tells i
   expect(links(InterlinkText.peer.status.links(undefined))).toEqual({ type: "on" })
 })
 
+test("the own view's three readings stay apart: the marker's diagnostic, links on, and no links line at all", () => {
+  const since = Date.UTC(2026, 10, 23, 12, 0)
+  const diagnostic = text.disabled(since, home)
+  // K's own view renders the marker's diagnostic in place of the links line (`peer/status.ts:62-69`).
+  const marker = links(`Open tasks you hold: none\n${InterlinkText.peer.status.disabled(since, diagnostic)}`)
+  expect(marker).toEqual({ type: "disabled", diagnostic })
+  expect(readDisabled((marker as { diagnostic: string }).diagnostic).target).toBe(home)
+  // The active control and the never-enrolled control: neither is a marker.
+  expect(links(`Open tasks you hold: none\n${InterlinkText.peer.status.links(undefined)}`)).toEqual({ type: "on" })
+  expect(links("Open tasks you hold: none\nRecently finished: none")).toBeUndefined()
+  // The views the rows require: only the marker's reading is `disabled`, only the active one is `on`.
+  const settledDisabled = (read: ReturnType<typeof links> | null) => read !== null && read !== undefined && read.type !== "starting"
+  expect(settledDisabled(links(InterlinkText.peer.status.links({ type: "starting", since })) ?? null)).toBe(false)
+  expect(settledDisabled(marker ?? null)).toBe(true)
+})
+
 test("the first-enrolment race: one fresh grant and a busy or reusing other; anything else fails", () => {
   const reference = { serviceID: "srv_x", homeGrantID: "grt_x" }
   const fresh = { code: 0, stdout: "", stderr: "", result: { type: "enrolled", reused: false, reference } }

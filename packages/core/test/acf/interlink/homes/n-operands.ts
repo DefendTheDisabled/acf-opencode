@@ -66,12 +66,18 @@ export function nRows(windows: boolean) {
       qualification: qualified(windows, "refusal on the scratch vault's ancestor chain only",
         "owner-private vault, nothing to tighten"),
     },
-    escapeRefusals: { id: "H-CRASH-RECOVERY escape refusals", lane: "ordinary" },
+    escapeStopped: { id: "H-CRASH-RECOVERY escape refusals, stopped target", lane: "ordinary" },
+    escapeRunning: {
+      id: "H-CRASH-RECOVERY escape refusals, running target", lane: "ordinary",
+      qualification: qualified(windows, "refusals ordinary; A's start on the fixture-ancestry child", "ordinary"),
+    },
     disabled: {
-      id: "H-CRASH-RECOVERY fault and disable", lane: "instrumented",
+      id: "H-CRASH-RECOVERY fault and disable (surrogate)", lane: "instrumented",
       qualification: qualified(windows,
-        "abrupt-kill surrogate at n.lease.acquired on the fixture-ancestry child (no ABI fault); escape ordinary",
-        "abrupt-kill surrogate at n.lease.acquired on the owned child (no ABI fault); escape ordinary"),
+        "SURROGATE: abrupt kill at n.lease.acquired before registration on the fixture-ancestry child (no ABI fault, " +
+          "parked work or sibling observation); escape ordinary; native own view, absent-marker control on B",
+        "SURROGATE: abrupt kill at n.lease.acquired before registration on the owned child (no ABI fault, parked work " +
+          "or sibling observation); escape ordinary; native own view, absent-marker control on B"),
     },
     enabled: {
       id: "H-CRASH-RECOVERY enable", lane: start,
@@ -112,7 +118,8 @@ export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
     case "h-offline-acts":
       return [rows.race, rows.liveActs, rows.held, rows.replay, rows.inspect, rows.repair]
     case "h-crash-recovery":
-      return [rows.enrolledA, rows.escapeRefusals, rows.disabled, rows.enabled, rows.deadRegistration]
+      // The commissioned refusals come first, each its own row: a later failure of the surrogate positive leaves them.
+      return [rows.enrolledA, rows.escapeStopped, rows.escapeRunning, rows.disabled, rows.enabled, rows.deadRegistration]
   }
 }
 
