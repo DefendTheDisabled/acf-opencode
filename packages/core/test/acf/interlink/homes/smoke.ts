@@ -455,7 +455,7 @@ export async function canonicalSmoke(
           peer_service: row.peer_service, delivery: row.delivery }))
       const outcome = await settleCancelOutcome(a.home, caller, model, "FixturePeerCancel", expected, shape, call.message, cancelRetryWindow)
       requireFact(outcome.item === cancel.id, "Model's native outcome did not name the exact accepted cancel item")
-      inputs.notice(rows.cancel, a.home, "FixturePeerCancel accepted notice", caller, { id: outcome.notice.id, text: outcome.notice.text })
+      await inputs.notice(rows.cancel, a.home, "FixturePeerCancel accepted notice", caller, { id: outcome.notice.id, text: outcome.notice.text })
       inputs.replay(rows.cancel, a.home, "FixturePeerCancel notice receipt and reply", outcome.notice,
         async (at) => cancelOutcomeNotice(await at(a.home), caller, outcome.item, expected, shape, call.message), same)
       const ended = await terminalTask(a.home, waiting, "cancelled")
@@ -602,14 +602,14 @@ export async function canonicalSmoke(
     requireFact(!missing.length && !differences.length,
       `FINDING: ${[...missing.map((phase) => `the ${phase} inputs were never re-read`), ...differences].join("; ")}`)
     // The cancel's stored delivery history, for either shape: created, first sent, decided and its notice's stored time.
-    const timing = storedCancelTiming(await homes.offlineDatabase(a.home), cancelEvidence.cancel, cancelEvidence.notice)
+    const timing = storedCancelTiming(await homes.offlineDatabase(a.home), cancelEvidence.cancel, cancelEvidence.notice, cancelEvidence.shape)
     await writeNew(path.join(homes.run.privateDir, "cancel-shape.json"), { shape: cancelEvidence.shape, ...timing })
     return finished(
       undefined,
       "Every verdict-bearing smoke tool part, notice and live predicate, re-read or re-run on the stopped homes, equalled its live read",
       "Both homes proved stopped before each read; the same-service inputs re-read at the unenrolled homes' stop",
       { inputs: count, cancelShape: cancelEvidence.shape, cancelAttempts: Number(timing.attempts),
-        cancelFirstSentAfterCreatedMs: Number(timing.firstSent) - Number(timing.created),
+        cancelFirstClaimAfterCreatedMs: Number(timing.firstClaim) - Number(timing.created),
         cancelNoticeAfterCreatedMs: Number(timing.notice) - Number(timing.created) },
     )
   })

@@ -61,16 +61,20 @@ export async function cancelOutcomeNotice(source: Source, caller: string, item: 
   const notice = await nativeNoticeReceipt(source, caller, item,
     (text) => cancelOutcomeItem(text, expected.task, expected.accepted) === item,
     shape === "inline" ? "Fixture completed" : acceptedCancelReply)
-  if (shape === "pending") await nativeReplyBetween(source, caller, toolMessage, notice.seq, "Fixture completed")
-  return notice
+  // The pending shape's separate acknowledgement, by its own row ID, so a stopped replay compares that exact row.
+  const acknowledgement = shape === "pending"
+    ? await nativeReplyBetween(source, caller, toolMessage, notice.seq, "Fixture completed")
+    : null
+  return { ...notice, acknowledgement }
 }
 
 /**
  * The stored delivery history of the accepted cancel row and its notice, from a stopped caller's file (read-only,
- * finalized). K stores no record of a busy inline claim (it commits nothing), so these rows cannot by themselves name
- * why an inline claim missed; the cause is reported as not established, never inferred from the timing.
+ * finalized). `first_sent_at` is the first committed claim, not a byte witness. Inline, the tool's own claim decided
+ * the cancel, so no missed-claim cause applies. Pending, K stores no record of a busy inline claim (it commits
+ * nothing), so these rows cannot name why the tool did not decide it: the cause is not established, never inferred.
  */
-export function storedCancelTiming(file: string, cancel: string, notice: string) {
+export function storedCancelTiming(file: string, cancel: string, notice: string, shape: CancelShape) {
   const database = new Database(file, { readonly: true, create: false, strict: true })
   try {
     const out = database.query<Record<string, unknown>, [string]>(
@@ -85,10 +89,12 @@ export function storedCancelTiming(file: string, cancel: string, notice: string)
       const row = rows[0]!
       const observation = typeof row.last_observation === "string" ? JSON.parse(row.last_observation) : row.last_observation
       return {
-        created: row.time_created, firstSent: row.first_sent_at, lastAttempt: row.last_attempt_at, nextAttempt: row.next_attempt_at,
+        created: row.time_created, firstClaim: row.first_sent_at, lastAttempt: row.last_attempt_at, nextAttempt: row.next_attempt_at,
         decided: row.decided_at, attempts: row.attempts, inFlight: row.in_flight, delivery: row.delivery, lastObservation: observation,
         notice: notices[0]!.time_created,
-        cause: "not established: no stored record names why the inline claim did not send",
+        cause: shape === "inline"
+          ? "not applicable: the tool's inline attempt decided the cancel"
+          : "not established: no stored record names why the tool's inline attempt did not decide the cancel",
       }
     } finally {
       out.finalize()

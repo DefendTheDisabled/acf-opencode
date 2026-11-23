@@ -33,12 +33,13 @@ async function withCancel(run: (file: string) => void, rows: (db: Database) => v
   }
 }
 
-test("stored cancel timing reads the row's history and its notice, and never names a cause", async () => {
+test("stored cancel timing reads the row's history and its notice; inline needs no cause, pending names none", async () => {
   await withCancel((file) => {
-    const timing = storedCancelTiming(file, "msg_cancel", "msg_notice")
-    expect(timing).toMatchObject({ created: 1000, firstSent: 2008, decided: 2044, attempts: 1, inFlight: null, delivery: "accepted",
+    const timing = storedCancelTiming(file, "msg_cancel", "msg_notice", "pending")
+    expect(timing).toMatchObject({ created: 1000, firstClaim: 2008, decided: 2044, attempts: 1, inFlight: null, delivery: "accepted",
       lastObservation: { type: "decided", observation: "accepted" }, notice: 2051 })
     expect(timing.cause.startsWith("not established")).toBe(true)
+    expect(storedCancelTiming(file, "msg_cancel", "msg_notice", "inline").cause.startsWith("not applicable")).toBe(true)
   }, (db) => {
     db.query("INSERT INTO _acf_interlink_out VALUES ('msg_cancel', 'cancel', 1000, 2008, 2008, NULL, 2044, 1, NULL, 'accepted', ?)")
       .run(JSON.stringify({ type: "decided", observation: "accepted", at: 2044 }))
@@ -55,5 +56,5 @@ test("a missing cancel row, a non-cancel row or a missing notice is refused", as
     },
     (db: Database) => db.run("INSERT INTO _acf_interlink_out VALUES ('msg_cancel', 'cancel', 1000, 1004, 1004, NULL, 1040, 1, NULL, 'accepted', NULL)"),
   ])
-    await withCancel((file) => expect(() => storedCancelTiming(file, "msg_cancel", "msg_notice")).toThrow(), edit)
+    await withCancel((file) => expect(() => storedCancelTiming(file, "msg_cancel", "msg_notice", "pending")).toThrow(), edit)
 })

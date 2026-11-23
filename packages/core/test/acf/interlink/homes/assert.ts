@@ -227,13 +227,16 @@ function successfulReply(row: { data: string } | undefined, reply: string) {
   )
 }
 
+/** The one successful reply between a tool message and a later notice, by its native row ID and position. */
 export async function nativeReplyBetween(home: Source, session: string, toolMessage: string, noticeSeq: number, reply: string) {
-  const candidates = await rows<{ data: string }>(home,
-    `SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant'
+  const candidates = await rows<{ id: string; seq: number; data: string }>(home,
+    `SELECT id, seq, data FROM session_message WHERE session_id = ? AND type = 'assistant'
      AND seq > (SELECT seq FROM session_message WHERE id = ? AND session_id = ?) AND seq < ?`,
     session, toolMessage, session, noticeSeq)
-  requireFact(candidates.filter((row) => successfulReply(row, reply)).length === 1,
+  const replies = candidates.filter((row) => successfulReply(row, reply))
+  requireFact(replies.length === 1,
     "The pending acknowledgement must succeed separately before admission of the accepted cancel notice")
+  return { id: replies[0]!.id, seq: replies[0]!.seq }
 }
 
 export async function nativeNoticeReceipt(
