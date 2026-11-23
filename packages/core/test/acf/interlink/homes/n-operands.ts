@@ -29,6 +29,13 @@ export function nRows(windows: boolean) {
       id: "H-HELPER-TARGET other-channel registration", lane: "ordinary",
       qualification: qualified(windows, "refusal ordinary; renew comparison on the fixture-ancestry child", "ordinary"),
     },
+    nativeRoots: {
+      id: "H-HELPER-TARGET native-folder roots", lane: "ordinary",
+      qualification: qualified(windows,
+        "every case ordinary (refusals before the helper loads; valid cases are read-only inspect); junctions; another " +
+          "case of opencode included",
+        "every case ordinary; directory symlinks; no case variant (case-sensitive: another case is another name)"),
+    },
     live: {
       id: "H-HELPER-TARGET running target", lane: "ordinary",
       qualification: qualified(windows, "refusals ordinary; B's start on the fixture-ancestry child", "ordinary"),
@@ -116,7 +123,7 @@ export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
     case "h-lease-hang":
       return [rows.enrolledA, rows.hang, rows.hangRetry]
     case "h-helper-target":
-      return [rows.target, rows.outside, rows.otherChannel, rows.live, rows.database]
+      return [rows.target, rows.outside, rows.otherChannel, rows.nativeRoots, rows.live, rows.database]
     case "h-roots-case":
       return [rows.enrolledA, rows.renamed, rows.aliased]
     case "h-offline-acts":
@@ -133,6 +140,13 @@ export const registrationRefusal = (file: string) =>
   `The target's service registration ${JSON.stringify(file)} is present or unreadable. Use its existing lifecycle procedure; this helper stops nothing and cannot clear a stale registration.`
 /** `cli/script/interlink-peer.ts:122-123`. */
 export const outsideRoot = "The resolved data, state, config and database paths must belong to the exact home."
+/**
+ * `cli/script/interlink-peer.ts:139-147` (b4deb4ca31): enroll, inspect, renew and repair-permissions refuse a data or
+ * state root that is not native's `opencode` folder by its declared spelling or its real path, quoting the declared,
+ * normalised operand. Retirement, the startup escape and the config root are not subject to it.
+ */
+export const nativeFolderRefusal = (flag: "--data-root" | "--state-root", declared: string) =>
+  `${flag} must be the "opencode" folder inside its base folder, as OpenCode itself resolves it; ${JSON.stringify(declared)} is not.`
 /** `core/src/acf/interlink/network/store.ts:776,784`: a database file with another name. */
 export const hardLinkProblem =
   "The service database file has other names (hard links). In 1a the database must be one regular file under one name inside this home"

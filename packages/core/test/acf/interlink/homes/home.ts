@@ -282,7 +282,17 @@ export type Allowance =
   | { readonly type: "live-target" }
   /** The escape's `--confirm-stopped` for a home this controller is running: the deliberate false attestation. */
   | { readonly type: "false-attestation" }
+  /**
+   * Another spelling or folder inside the target home in place of one of its folder roots, for N's native-folder shape
+   * rows: it must resolve to one of the target's own roots, their base folders or a fixture folder made here, and pass
+   * through no link but one made here (`Homes.fixtureEntries`).
+   */
+  | { readonly type: "root-variant"; readonly flag: VariantFlag; readonly value: string }
 export type Operands = { readonly args: readonly string[]; readonly allow: readonly Allowance[] }
+/** The folder roots a root variant may replace; never the database. */
+export type VariantFlag = "--data-root" | "--state-root" | "--config-root"
+/** A fixture folder, or (with `link`) a junction or directory symlink naming that folder, made inside a home. */
+export type FixtureEntry = { readonly path: string; readonly link?: string }
 
 /** N's FFI-free startup escape (`interlink-peer-startup.ts` `recover`): only the home, its state, the vault, the channel. */
 export function escapeArgs(run: Run, home: Home, action: "disable-startup" | "enable-startup", channel = run.channel) {
@@ -403,11 +413,14 @@ type Change = { readonly seq: number; made: boolean } & (
     }
   | { readonly kind: "alias"; readonly alias: Home; readonly target: Home }
   | { readonly kind: "second-name"; readonly home: Home; readonly database: string; readonly second: string }
+  /** `done`: how many of `entries`, in order, exist now. */
+  | { readonly kind: "entries"; readonly home: Home; readonly entries: readonly FixtureEntry[]; done: number }
 )
 
 function changePaths(change: Change) {
   if (change.kind === "rename") return { from: change.from.roots.home, through: change.through ?? null, to: change.to.roots.home }
   if (change.kind === "alias") return { alias: change.alias.roots.home, target: change.target.roots.home }
+  if (change.kind === "entries") return { home: change.home.roots.home, entries: change.entries }
   return { database: change.database, second: change.second }
 }
 
@@ -509,6 +522,12 @@ export class Homes {
       if (value !== target.roots[key]) {
         const foreign = take(allow.find((item): item is Extract<Allowance, { type: "foreign-root" }> =>
           item.type === "foreign-root" && item.flag === flag && item.from !== target && item.from.roots[key] === value))
+        const variant = foreign || key === "database" ? undefined : take(allow.find((item) =>
+          item.type === "root-variant" && item.flag === flag && item.value === value))
+        if (variant) {
+          await this.#variant(target, value)
+          continue
+        }
         if (!foreign) throw new Error(`The helper's ${flag} is not its target's own`)
         if (this.#created(foreign.from.roots.home) !== foreign.from) throw new Error("The foreign root's home was not created here")
         await this.#identity(foreign.from)
@@ -1045,6 +1064,22 @@ export class Homes {
       }
       this.#aliases.delete(change.alias)
       this.#homes.delete(change.alias)
+    } else if (change.kind === "entries") {
+      // Newest first, each exactly as made: a link still naming its folder, or a plain folder `rmdir` can remove,
+      // which it never does for a folder holding anything. Progress is kept, so `close` resumes where this stopped.
+      for (; change.done > 0; change.done--) {
+        const item = change.entries[change.done - 1]!
+        const info = await entry(item.path)
+        if (!info) continue
+        if (item.link !== undefined) {
+          if (!info.isSymbolicLink() || (await realpath(item.path)) !== (await realpath(item.link)))
+            throw new Error("A fixture link no longer names its folder")
+          await (process.platform === "win32" ? rmdir(item.path) : unlink(item.path))
+        } else {
+          if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("A fixture folder is no longer a plain folder")
+          await rmdir(item.path)
+        }
+      }
     } else await this.#unrename(change)
     this.#open.splice(this.#open.indexOf(change), 1)
     await this.#journal(change, "undone")
@@ -1198,6 +1233,78 @@ export class Homes {
     const change = this.#open.find((item) => item.kind === "alias" && item.alias === alias)
     if (!change) throw new Error("Not an open alias of this controller")
     await this.#settle(change)
+  }
+
+  /**
+   * N's native-folder shape rows: plain folders and links made inside a stopped real home, in order, each name free
+   * beforehand, each link naming a folder inside that home. Journaled before the first exists; `removeFixtureEntries`
+   * removes exactly them, and `close` does if a case could not. Returns the change's handle.
+   */
+  async fixtureEntries(home: Home, entries: readonly FixtureEntry[]) {
+    if (!this.#homes.has(home) || this.#aliases.has(home)) throw new Error("Fixture entries go only in a real home created here")
+    await this.assertStopped(home)
+    await this.#identity(home)
+    const real = await realpath(home.roots.home)
+    const made = new Set<string>()
+    for (const item of entries) {
+      if (!path.isAbsolute(item.path) || path.normalize(item.path) !== item.path || !beneath(home.roots.home, item.path))
+        throw new Error("A fixture entry must be a normalized path inside its home")
+      if (await entry(item.path)) throw new Error("A fixture entry's name is not free")
+      const parent = path.dirname(item.path)
+      if (!made.has(parent) && (await canonical(parent, "folder")) !== parent)
+        throw new Error("A fixture entry's parent is not a plain folder of its home")
+      if (item.link !== undefined) {
+        if (!beneath(home.roots.home, item.link) || !beneath(real, await realpath(item.link)) ||
+            !(await lstat(item.link)).isDirectory())
+          throw new Error("A fixture link must name a folder inside its home")
+      } else made.add(item.path)
+    }
+    const change = await this.#plan<Extract<Change, { kind: "entries" }>>({ kind: "entries", home, entries: [...entries], done: 0 })
+    try {
+      for (const item of entries) {
+        if (item.link === undefined) await mkdir(item.path)
+        else await symlink(item.link, item.path, process.platform === "win32" ? "junction" : "dir")
+        change.done++
+        change.made = true
+      }
+    } catch (error) {
+      // Undo what exists now; what cannot be undone stays open for `close`.
+      await this.#settle(change).catch(() => undefined)
+      throw error
+    }
+    await this.#journal(change, "made")
+    return change as object
+  }
+
+  /** Remove exactly the entries a `fixtureEntries` call made, once no child of this controller is alive. */
+  async removeFixtureEntries(handle: object) {
+    const change = this.#open.find((item) => item === handle && item.kind === "entries")
+    if (!change) throw new Error("Not open fixture entries of this controller")
+    await this.#settle(change)
+  }
+
+  /**
+   * A root variant's own proof: a normalized path strictly inside the target home; below the home every component a
+   * plain folder or a link one of this home's open fixture entries made; resolving to one of the target's own folder
+   * roots, the base folder of one, or a fixture folder made in it. The helper itself then decides its shape.
+   */
+  async #variant(target: Home, value: string) {
+    if (!path.isAbsolute(value) || path.normalize(value) !== value || !beneath(target.roots.home, value))
+      throw new Error("A root variant must be a normalized path inside its target home")
+    const entries = this.#open.flatMap((item) => (item.kind === "entries" && item.home === target ? item.entries.slice(0, item.done) : []))
+    const links = new Set(entries.flatMap((item) => (item.link === undefined ? [] : [item.path])))
+    let at = target.roots.home
+    for (const part of path.relative(target.roots.home, value).split(path.sep)) {
+      at = path.join(at, part)
+      const info = await lstat(at)
+      if (info.isSymbolicLink() ? !links.has(at) : !info.isDirectory())
+        throw new Error("A root variant passes through something other than a plain folder or a link made here")
+    }
+    const resolved = await realpath(value)
+    const own = await Promise.all([target.roots.data, target.roots.state, target.roots.config].map((root) => realpath(root)))
+    const folders = await Promise.all(entries.flatMap((item) => (item.link === undefined ? [realpath(item.path)] : [])))
+    if (![...own, ...own.map((root) => path.dirname(root)), ...folders].includes(resolved))
+      throw new Error("A root variant resolves to no root, base folder or fixture folder of its target")
   }
 
   /** A home's frozen record under other root spellings: same port, password and fixture project shape. */

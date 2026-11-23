@@ -76,6 +76,50 @@ test("a helper's own, or another created home's, exact operands bind; each allow
   })
 })
 
+test("a root variant binds only by its typed allowance: inside the target, through links made here, to a root, base or fixture folder", async () => {
+  await using(async ({ run, homes, a, b }) => {
+    const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
+    const made = await homes.fixtureEntries(b, [
+      { path: at("xdg-data") }, { path: at("xdg-data", "opencode") },
+      { path: at("state-alias"), link: b.roots.state },
+      { path: at("linked-data") }, { path: at("linked-data", "opencode"), link: b.roots.data },
+    ])
+    const bind = (variant: Partial<Record<"--data-root" | "--state-root" | "--config-root", string>>) =>
+      outcome(homes, helperOperands(run, a, "inspect", { target: b, variant }))
+    // Valid but different: a base folder, a fixture folder, a link made here to a root, (Windows) another case.
+    expect(await bind({ "--data-root": at("data") })).toBe("FixtureB")
+    expect(await bind({ "--config-root": at("config") })).toBe("FixtureB")
+    expect(await bind({ "--data-root": at("xdg-data", "opencode"), "--state-root": at("state-alias") })).toBe("FixtureB")
+    expect(await bind({ "--data-root": at("linked-data", "opencode") })).toBe("FixtureB")
+    if (windows) expect(await bind({ "--state-root": path.join(at("state"), "OPENCODE") })).toBe("FixtureB")
+    expect(await outcome(homes, escapeOperands(run, b, "disable-startup", { stateVariant: at("state") }))).toBe("FixtureB")
+    // The same departure without its allowance, or with one for another flag, is refused; an unused one is a plan error.
+    const variant = helperOperands(run, a, "inspect", { target: b, variant: { "--data-root": at("data") } })
+    expect(await outcome(homes, { ...variant, allow: [] })).toContain("--data-root is not its target's own")
+    expect(await outcome(homes, { ...variant, allow: [{ type: "root-variant", flag: "--state-root", value: at("data") }] }))
+      .toContain("--data-root is not its target's own")
+    expect(await outcome(homes, { ...helperOperands(run, a, "inspect", { target: b }),
+      allow: [{ type: "root-variant", flag: "--data-root", value: at("data") }] })).toBe("An allowance this launch did not need")
+    // Outside the target, unnormalised, through a link not made here, or to a folder that is none of those: refused.
+    expect(await bind({ "--data-root": a.roots.data })).toContain("inside its target home")
+    expect(await bind({ "--data-root": [at("data"), "..", "data"].join(path.sep) })).toContain("normalized")
+    await linkTo(b.roots.data, at("stranger"))
+    expect(await bind({ "--data-root": at("stranger") })).toContain("plain folder or a link made here")
+    await unlinkFolder(at("stranger"))
+    await mkdir(at("stray"))
+    expect(await bind({ "--data-root": at("stray") })).toContain("resolves to no root")
+    await rmdir(at("stray"))
+    // Never the database.
+    const plain = helperOperands(run, a, "inspect", { target: b })
+    const database = at("data", "Other.db")
+    expect(await outcome(homes, { args: plain.args.map((item, index) => (plain.args[index - 1] === "--database" ? database : item)),
+      allow: [{ type: "root-variant", flag: "--data-root", value: database }] })).toContain("--database is not its target's own")
+    // Once removed, a link made here no longer binds.
+    await homes.removeFixtureEntries(made)
+    expect(await bind({ "--state-root": at("state-alias") })).not.toBe("FixtureB")
+  })
+})
+
 test("only a home this controller created binds: a foreign, aliased, redirected or replaced target is refused", async () => {
   await using(async ({ run, homes, a, b }) => {
     // A Fixture-named folder in the run root the controller never created.

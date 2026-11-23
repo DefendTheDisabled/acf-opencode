@@ -1,6 +1,6 @@
 // CP-ocp-115 §9.1: the N suites' pure operands, against the product's own texts.
 import { expect, test } from "bun:test"
-import { link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
+import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { isNSuite, isSuite, nSuites } from "../../../../../cli/script/interlink-homes-suites"
@@ -12,7 +12,7 @@ import { links } from "../peer/h/verdicts"
 import { canonicalDatabase, registerSecondName, releaseSecondName } from "./manifest"
 import {
   alreadyPrivate, copyMismatch, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
-  noMatch, nSchedule, outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registryGrants,
+  nativeFolderRefusal, noMatch, nSchedule, outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registryGrants,
   registrationRefusal, renamedCause, repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, wrongDisabled,
 } from "./n-operands"
 import { vaultFiles } from "./n-suites"
@@ -297,6 +297,37 @@ test.skipIf(process.platform !== "win32")("the controller reads a drive's own vo
   expect(vaultVolume(String.raw`${read.drive}\fx-root`)).toEqual(read)
   expect(() => vaultVolume(String.raw`\\server\share\Vault`)).toThrow("drive-letter")
   expect(() => vaultVolume("Vault")).toThrow("drive-letter")
+})
+
+test("the native-folder refusal is N's own, for a raw base, another folder or a link to one; native's folder by any spelling passes", async () => {
+  await scratch(async (root) => {
+    // N's CLI entry, loaded by path so the core typecheck does not follow it; every call below ends in its input
+    // refusal, before the helper module loads.
+    const { run } = await import(path.resolve(import.meta.dir, "../../../../..", "cli/script/interlink-peer.ts"))
+    const home = path.join(root, "Fixture")
+    const [data, state, config] = ["data", "state", "config"].map((base) => path.join(home, base, "opencode"))
+    for (const folder of [data!, state!, config!, path.join(home, "data", "elsewhere"), path.join(home, "xdg", "opencode")])
+      await mkdir(folder, { recursive: true })
+    const link = (target: string, at: string) => symlink(target, at, process.platform === "win32" ? "junction" : "dir")
+    await link(data!, path.join(home, "data-alias"))
+    await link(path.join(home, "data", "elsewhere"), path.join(home, "elsewhere-alias"))
+    await mkdir(path.join(home, "linked"))
+    await link(data!, path.join(home, "linked", "opencode"))
+    const args = (values: Record<string, string>) => ["inspect", ...Object.entries({
+      "--home-root": home, "--data-root": data!, "--state-root": state!, "--config-root": config!,
+      "--database": path.join(data!, "Fixture.db"), "--vault": path.join(root, "Vault"), "--channel": "local", ...values,
+    }).flat()]
+    const message = (values: Record<string, string>) => run(args(values)).then(() => "ran", (error: Error) => error.message)
+    const rawState = { "--state-root": path.join(home, "state") }
+    // Invalid: the data root is refused with exactly the expected text.
+    for (const value of [path.join(home, "data"), path.join(home, "data", "elsewhere"), path.join(home, "elsewhere-alias")])
+      expect(await message({ ...rawState, "--data-root": value })).toBe(nativeFolderRefusal("--data-root", value))
+    // Valid but different data roots pass the rule: the same call then refuses the raw state base instead.
+    const variants = [path.join(home, "data-alias"), path.join(home, "linked", "opencode"), path.join(home, "xdg", "opencode"),
+      ...(process.platform === "win32" ? [path.join(home, "DATA", "OPENCODE")] : [])]
+    for (const value of variants)
+      expect(await message({ ...rawState, "--data-root": value })).toBe(nativeFolderRefusal("--state-root", rawState["--state-root"]))
+  })
 })
 
 test("the retirement, inspect, repair and ancestor texts are pinned to their product source", async () => {

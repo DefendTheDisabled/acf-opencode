@@ -7,7 +7,7 @@ import { readBirth, sameBirth } from "../../../../../cli/test/fixture/owned-proc
 import { isServiceID } from "../../../../src/acf/interlink/network/format"
 import {
   type Allowance, cliArgv, escapeArgs, helperArgs, type HelperAction, Homes, type Home, type Launch, type Operands, type Owned,
-  type RootFlag, rootOf, until,
+  type RootFlag, rootOf, until, type VariantFlag,
 } from "./home"
 import { absolute, allocate, canonical, entry, object, parseInput, type Run } from "./manifest"
 import type { HelperRefusal } from "./n-operands"
@@ -361,15 +361,23 @@ type HelperOptions = {
   foreign?: { readonly flag: RootFlag; readonly from: Home }
   /** The target is a home this controller is running: a running-target refusal row's deliberate aim. */
   live?: true
+  /** Other spellings or folders inside the target home in place of its own folder roots (N's native-folder rows). */
+  variant?: Partial<Record<VariantFlag, string>>
 }
+
+/** Replace the value after each named flag. */
+const replaced = (args: readonly string[], values: Partial<Record<string, string>>) =>
+  args.map((item, at) => (at > 0 && values[args[at - 1]!] !== undefined ? values[args[at - 1]!]! : item))
 
 /** The stopped-home helper's operands for `home`'s own target or `options.target`, with each allowance they need. */
 export function helperOperands(run: Run, home: Home, action: HelperAction, options?: HelperOptions): Operands {
   const plain = helperArgs(run, options?.target ?? home, action, options?.grant, options?.channel)
   const foreign = options?.foreign
-  const args = foreign ? plain.map((item, at) => (at > 0 && plain[at - 1] === foreign.flag ? rootOf(foreign.from, foreign.flag) : item)) : plain
+  const variant = options?.variant ?? {}
+  const args = replaced(plain, { ...(foreign ? { [foreign.flag]: rootOf(foreign.from, foreign.flag) } : {}), ...variant })
   const allow: Allowance[] = [
     ...(foreign ? [{ type: "foreign-root" as const, flag: foreign.flag, from: foreign.from }] : []),
+    ...Object.entries(variant).map(([flag, value]) => ({ type: "root-variant" as const, flag: flag as VariantFlag, value: value! })),
     ...(options?.channel !== undefined && options.channel !== run.channel ? [{ type: "channel" as const, channel: options.channel }] : []),
     ...(options?.live ? [{ type: "live-target" as const }] : []),
   ]
@@ -429,15 +437,21 @@ type EscapeOptions = {
   readonly absentVault?: true
   /** `--confirm-stopped` for a target this controller is running: the deliberate false attestation of a refusal row. */
   readonly falseAttestation?: true
+  /** Another spelling or folder inside the target home as its state root (N's native-folder exemption row). */
+  readonly stateVariant?: string
 }
 
 /** The startup escape's operands for `target`, with each allowance they need. */
 export function escapeOperands(run: Run, target: Home, action: "disable-startup" | "enable-startup", options: EscapeOptions = {}): Operands {
-  const plain = escapeArgs(run, target, action, options.channel)
-  const args = plain.map((item, at) => (at > 0 && plain[at - 1] === "--state-root" && options.foreignState
-    ? options.foreignState.roots.state : at > 0 && plain[at - 1] === "--vault" && options.absentVault ? `${run.vault}Other` : item))
+  if (options.foreignState && options.stateVariant !== undefined) throw new Error("One state root departure at a time")
+  const args = replaced(escapeArgs(run, target, action, options.channel), {
+    ...(options.foreignState ? { "--state-root": options.foreignState.roots.state } : {}),
+    ...(options.stateVariant !== undefined ? { "--state-root": options.stateVariant } : {}),
+    ...(options.absentVault ? { "--vault": `${run.vault}Other` } : {}),
+  })
   const allow: Allowance[] = [
     ...(options.foreignState ? [{ type: "foreign-root" as const, flag: "--state-root" as const, from: options.foreignState }] : []),
+    ...(options.stateVariant !== undefined ? [{ type: "root-variant" as const, flag: "--state-root" as const, value: options.stateVariant }] : []),
     ...(options.absentVault ? [{ type: "absent-vault" as const }] : []),
     ...(options.channel !== undefined && options.channel !== run.channel ? [{ type: "channel" as const, channel: options.channel }] : []),
     ...(options.falseAttestation ? [{ type: "false-attestation" as const }] : []),

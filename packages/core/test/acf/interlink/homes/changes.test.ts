@@ -2,7 +2,7 @@
 // before their effect and exactly undone by the case or by close(), or held and reported; never forced, deleted or
 // written over. Synthetic stopped homes in a temporary root; no process runs.
 import { expect, test } from "bun:test"
-import { link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { Homes } from "./home"
@@ -133,6 +133,55 @@ test("close() holds what is not as its change left it, writes over and moves not
     expect(await names(run.root)).toEqual(["FixtureA", "FixtureB", "FixtureMoved"])
     expect(JSON.parse(await readFile(renamed.serviceConfig, "utf8")).env.OPENCODE_DB).toBe(renamed.roots.database)
     expect((await journal()).at(-1)?.phase).toBe("held")
+  })
+})
+
+test("fixture entries inside a home: journaled first, made in order, removed exactly newest first; a taken or outside name is refused", async () => {
+  await using(async ({ homes, a, b, journal }) => {
+    const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
+    const before = await readdir(b.roots.home)
+    const made = await homes.fixtureEntries(b, [
+      { path: at("xdg-data") }, { path: at("xdg-data", "opencode") }, { path: at("state-alias"), link: b.roots.state },
+    ])
+    expect((await lstat(at("state-alias"))).isSymbolicLink()).toBe(true)
+    expect(await realpath(at("state-alias"))).toBe(await realpath(b.roots.state))
+    expect((await journal()).map((line) => [line.kind, line.phase])).toEqual([["entries", "planned"], ["entries", "made"]])
+    await homes.removeFixtureEntries(made)
+    expect((await readdir(b.roots.home)).sort()).toEqual(before.sort())
+    expect(await readdir(b.roots.state)).toBeDefined()
+    expect((await journal()).at(-1)?.phase).toBe("undone")
+    // Refused before any effect: a name already taken (another case of one on Windows), a path outside the home, a
+    // link to a folder outside it, a parent that is a link, a missing parent.
+    const refused = async (entries: Parameters<Homes["fixtureEntries"]>[1]) =>
+      homes.fixtureEntries(b, entries).then(() => "made", (error: Error) => error.message)
+    expect(await refused([{ path: at("data") }])).toContain("not free")
+    if (windows) expect(await refused([{ path: at("DATA") }])).toContain("not free")
+    expect(await refused([{ path: path.join(a.roots.home, "Fixture-elsewhere") }])).toContain("inside its home")
+    expect(await refused([{ path: at("other-alias"), link: a.roots.data }])).toContain("must name a folder inside its home")
+    expect(await refused([{ path: at("missing", "inner") }])).not.toBe("made")
+    const link = await homes.fixtureEntries(b, [{ path: at("alias"), link: b.roots.state }])
+    expect(await refused([{ path: at("alias", "inner") }])).toContain("Linked path")
+    await homes.removeFixtureEntries(link)
+    expect((await readdir(b.roots.home)).sort()).toEqual(before.sort())
+    expect((await journal()).filter((line) => line.phase === "planned").length).toBe(2)
+  })
+})
+
+test("close() removes open fixture entries, and holds a folder that now holds something or a link that names another folder", async () => {
+  await using(async ({ homes, b }) => {
+    const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
+    await homes.fixtureEntries(b, [{ path: at("moved-link"), link: b.roots.state }])
+    await homes.fixtureEntries(b, [{ path: at("kept") }])
+    await homes.fixtureEntries(b, [{ path: at("gone") }])
+    await writeFile(at("kept", "Fixture-note"), "something")
+    await (windows ? rmdir(at("moved-link")) : unlink(at("moved-link")))
+    await symlink(b.roots.data, at("moved-link"), windows ? "junction" : "dir")
+    const unresolved = (await homes.close()).map((item) => item.reason)
+    // The untouched entry went; the folder now holding a file and the link now naming another folder are held.
+    expect(await entry(at("gone"))).toBeUndefined()
+    expect(unresolved.filter((reason) => reason.includes("Fixture entries held")).length).toBe(2)
+    expect(await readFile(at("kept", "Fixture-note"), "utf8")).toBe("something")
+    expect(await realpath(at("moved-link"))).toBe(await realpath(b.roots.data))
   })
 })
 

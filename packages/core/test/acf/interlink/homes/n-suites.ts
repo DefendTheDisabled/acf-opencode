@@ -1,7 +1,7 @@
 // CP-ocp-115 §9.1: CP-ocp-114's N rows on real homes. Every child is owned through `Homes`; every scored value is an
 // exact observation (exit code and stderr/stdout, stored files, cut streams, native status), compared with the
 // product's own text. Pure operands and expected texts are in `n-operands.ts`.
-import { lstat, readdir, readFile, unlink, writeFile } from "node:fs/promises"
+import { lstat, readdir, readFile, realpath, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import type { NSuite } from "../../../../../cli/script/interlink-homes-suites"
 import type { CutEvent } from "../../../../../cli/script/interlink-homes-controls"
@@ -15,7 +15,7 @@ import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel } from "./model"
 import {
   alreadyPrivate, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
-  noMatch, nRows,
+  nativeFolderRefusal, noMatch, nRows,
   outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registrationRefusal, renamedCause, repairRefused, restored,
   retiredObservation, shapeRefusal, wrongDisabled,
 } from "./n-operands"
@@ -303,10 +303,12 @@ async function leaseHang(kit: NKit) {
 
 /**
  * H-HELPER-TARGET / N-T-HELPER: a caller running in A's environment names B's explicit resolved roots, saved database and
- * channel (`cli/script/interlink-peer.ts:108-128`; nothing from the helper's own environment). B gets the grant and A is
- * untouched. Refusals before any mutation: a root outside B, a running B or any channel's registration file in B's state
- * folder (`interlink-peer-startup.ts:178-197`), and B's database with a second name, which a real start then reports
- * as links off for the same reason (`network/store.ts:775-798`, `network/bootstrap.ts:85-96`).
+ * channel (`cli/script/interlink-peer.ts:120-152`; nothing from the helper's own environment). B gets the grant and A is
+ * untouched. Refusals before any mutation: a root outside B, a data or state root that is not native's `opencode`
+ * folder (`:136-147`), a running B or any channel's registration file in B's state folder
+ * (`interlink-peer-startup.ts:178-197`), and B's database with a second name, which a real start then reports as links
+ * off for the same reason (`network/store.ts`, `network/bootstrap.ts:85-96`). No wrong-channel row: a stopped home
+ * started under another channel has no named failure (it runs with links off for its true reason).
  */
 async function helperTarget(kit: NKit) {
   const { homes, attempt, model } = kit
@@ -371,6 +373,75 @@ async function helperTarget(kit: NKit) {
     return proved(undefined, "A stopped B with another channel's registration file in its state folder refused renewal",
       "The same renew beside a confusable services.json renewed B's exact grant; its reference stayed unchanged",
       { channel: plantedName })
+  })
+  await attempt(rows.nativeRoots, async () => {
+    // Folders and links inside stopped, enrolled B, journaled before they exist; removed after the row, else by `close`.
+    const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
+    const made = await homes.fixtureEntries(b, [
+      { path: at("data", "elsewhere") },
+      { path: at("state", "elsewhere") },
+      { path: at("alias-elsewhere"), link: at("state", "elsewhere") },
+      { path: at("xdg-data") }, { path: at("xdg-data", "opencode") },
+      { path: at("xdg-state") }, { path: at("xdg-state", "opencode") },
+      { path: at("state-alias"), link: b.roots.state },
+      { path: at("linked-data") }, { path: at("linked-data", "opencode"), link: b.roots.data },
+    ])
+    return thenCleanup(() => homes.removeFixtureEntries(made), async () => {
+      type Variant = Partial<Record<"--data-root" | "--state-root" | "--config-root", string>>
+      const before = await authority(homes, [a, b])
+      // The named failure's shapes (`cli/script/interlink-peer.ts:136-147`): a raw base folder, another folder in the
+      // base, and a link to another folder. Each refuses before the helper loads, whatever the action.
+      const refusals: [string, "enroll" | "inspect" | "renew" | "repair-permissions", "--data-root" | "--state-root", string][] = [
+        ["enroll, raw data base", "enroll", "--data-root", at("data")],
+        ["inspect, raw state base", "inspect", "--state-root", at("state")],
+        ["renew, raw state base", "renew", "--state-root", at("state")],
+        ["repair-permissions, another data folder", "repair-permissions", "--data-root", at("data", "elsewhere")],
+        ["enroll, a link to another state folder", "enroll", "--state-root", at("alias-elsewhere")],
+      ]
+      const refused = []
+      for (const [label, action, flag, value] of refusals)
+        refused.push({ label, flag, value,
+          result: await peerHelper(homes, a, action, { target: b, variant: { [flag]: value } as Variant }) })
+      // Valid but different, read-only: each layout native could resolve passes the rule and reaches the folders named.
+      // It does not prove the operand is B's configured root (decision A), so the non-default layout reads no reference.
+      const valid: [string, Variant, "present" | "absent"][] = [
+        ["non-default layout", { "--data-root": at("xdg-data", "opencode"), "--state-root": at("xdg-state", "opencode") }, "absent"],
+        ["state through a link to it", { "--state-root": at("state-alias") }, "present"],
+        ...(windows ? [["state in another case", { "--state-root": path.join(at("state"), "OPENCODE") }, "present"] as
+          [string, Variant, "present"]] : []),
+        ["an opencode link to the data folder", { "--data-root": at("linked-data", "opencode") }, "present"],
+        ["raw config base (not subject to the rule)", { "--config-root": at("config") }, "present"],
+      ]
+      const passed = []
+      for (const [label, variant, reference] of valid)
+        passed.push({ label, variant, reference, result: await peerHelper(homes, a, "inspect", { target: b, variant }) })
+      // The startup escape is not subject to the rule: a raw state base reaches the escape's own lookup refusal.
+      const escape = await escapeHelper(homes, a, b, "disable-startup", { stateVariant: at("state") })
+      const after = await authority(homes, [a, b])
+      await record(homes, "n-h-helper-target-native-roots", { refused, passed, escape, before, after })
+      for (const { label, flag, value, result } of refused)
+        requireFact(refusedWith(result, nativeFolderRefusal(flag, value)), `The helper did not refuse ${label} with N's text`)
+      for (const { label, variant, reference, result } of passed) {
+        const out = result.result && object(result.result)
+        const target = out && object(out.target)
+        const resolvedOf = async (flag: keyof Variant, own: string) => realpath(variant[flag] ?? own)
+        requireFact(result.code === 0 && out?.type === "inspected" && target?.homeRoot === b.roots.home &&
+            target.dataRoot === (await resolvedOf("--data-root", b.roots.data)) &&
+            target.stateRoot === (await resolvedOf("--state-root", b.roots.state)) &&
+            target.configRoot === (await resolvedOf("--config-root", b.roots.config)) && out.reference === reference &&
+            (reference === "absent" || (out.homeGrantID === installed.grant && out.observation === matchedObservation)),
+          `Inspect with ${label} did not pass the rule and read the folders it named`)
+      }
+      requireFact(refusedWith(escape, noMatch), "The escape with a raw state base did not reach its own lookup refusal")
+      requireFact(same(before, after), "A refused or read-only helper changed a vault, key or lease file, or a startup file")
+      return proved(undefined,
+        "From A's environment, enroll, inspect, renew and repair-permissions naming a raw base folder, another folder or a " +
+          "link to another folder as B's data or state root each refused with N's native-folder text",
+        "Read-only inspect with a non-default layout, a link to B's state, " + (windows ? "another case of opencode, " : "") +
+          "an opencode link to B's data and a raw config base passed and read the folders named; the escape with a raw " +
+          "state base reached its own refusal; nothing in the vault or either home's startup files changed",
+        { refusals: refused.length, valid: passed.length })
+    })
   })
   await attempt(rows.live, async () => {
     const child = await kit.plan.boot(b)
