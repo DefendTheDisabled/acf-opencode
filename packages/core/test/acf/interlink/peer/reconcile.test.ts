@@ -354,3 +354,29 @@ routes.live(
       expect(yield* about()).toHaveLength(3)
     }),
 )
+
+routes.live(
+  "K-T-NOTICECLASS, a clock step (the re-review's finding 4): an answer read at a wall time before its round's stamp, as after a backward step, still ends the round; its notice is told once",
+  () =>
+    Effect.gen(function* () {
+      const caller = yield* session
+      const made = yield* setup({
+        current: ((ids) => page(ids.map((id) => ({ type: "no-record", id, observedAt: iso(Date.now()) })))) as Answer,
+      })
+      const task = yield* sent(made, caller, { delivery: "uncertain", admission: "unknown" })
+      expect(yield* made.reconcile.mark(PEER, CONTEXT, Date.now())).toBe(true)
+      // The round's stamp ahead of the clock its answer is read by: the wall clock stepped back 5 s after the mark.
+      yield* made.base.db
+        .update(Scopes)
+        .set({ reconcile_due: Date.now() + 5_000 })
+        .run()
+        .pipe(Effect.orDie)
+      yield* made.worker.pass
+      expect(made.pages).toEqual([[task]])
+      expect(yield* due(made)).toBeNull()
+      yield* made.worker.pass
+      yield* made.worker.pass
+      expect(made.pages).toEqual([[task]])
+      expect((yield* texts(made, caller)).filter((text) => text.includes(task))).toHaveLength(1)
+    }),
+)

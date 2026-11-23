@@ -566,14 +566,17 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
           }
           let evidence: InterlinkPeerMerge.Evidence | undefined
           let notice: { readonly text: string; readonly passive: boolean } | undefined
+          // Slice 8: a delivery already final (acceptance a peer's return proved while this claim was in flight) is
+          // never lowered by an attempt that reports only uncertainty.
+          const uncertain = FINAL.has(row.delivery) ? row.delivery : "uncertain"
           switch (observation.type) {
             case "unknown":
-              delivery = "uncertain"
+              delivery = uncertain
               update = { ...update, next_attempt_at: nextAt(row.attempts, at) }
               break
             case "reserved":
               // B holds a pending receipt: possibly admitted, never `owed` again (7-H1).
-              delivery = "uncertain"
+              delivery = uncertain
               evidence = { kind: "reserved" }
               update = { ...update, next_attempt_at: nextAt(row.attempts, at, observation.retryAfter) }
               break
@@ -678,20 +681,20 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
             ? yield* cancelItem(after, "cancel", (row.cancel?.["reason"] as string | null) ?? "", at)
             : undefined
           const told = notice === undefined ? undefined : yield* tell(after, notice.text, notice.passive)
-          // Slice 8: an end whose sweep this claim kept waiting (K 3.8) resumes once the claim is resolved.
+          // Slice 8: an end whose sweep this claim kept waiting (K 3.8) resumes once the claim is resolved. The request
+          // is recorded in this transaction, which holds the database's only permit, so the worker's reread reads the
+          // committed outcome; the cell wakes it on the commit, or on an interruption that may follow the commit
+          // (C22), whatever runs after. A rollback leaves only a harmless resumed sweep.
           const scope = yield* InterlinkPeerScope.scopeOf(db, row.peer_service, row.context)
-          const resweep = scope?.state === "ended" && scope.swept !== true
-          return { row: (yield* outRow(id))!, told, cancel, bound, resweep }
+          if (scope?.state === "ended" && scope.swept !== true) {
+            peer.rereads.add(InterlinkPeerScope.scopeKey(row.peer_service, row.context))
+            yield* InterlinkPeerScope.mark
+          }
+          return { row: (yield* outRow(id))!, told, cancel, bound }
         }),
       )
       if (decided === undefined) return undefined
       yield* admit([decided.told])
-      // After the commit, as C22 requires: the worker's reread of an ended scope resumes its sweep.
-      if (decided.resweep)
-        yield* InterlinkPeerScope.reread(
-          peer,
-          InterlinkPeerScope.scopeKey(decided.row.peer_service, decided.row.context),
-        )
       if (decided.cancel !== undefined) peer.latch.bump()
       if (decided.bound !== undefined) yield* bindPair(decided.row, decided.bound, at)
       return { row: decided.row, observation } satisfies Observed
@@ -965,12 +968,12 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       return where === "open" || where === "returnable-closed"
     }
     /**
-     * Whether an ended relationship still holds a row its end disposes (slice 8): the sweep's completion test, the
-     * same predicate as the disposition's, so a row a claim in flight kept, whether its observation leaves it live or
-     * an accepted open view, keeps the scope unswept until it is disposed.
+     * Whether an ended relationship still holds work its end must settle (slice 8): the sweep's completion test. A row
+     * the disposition's own predicate still holds (live, or an open view), and any row whose claim is in flight, which
+     * the dispositions skip and whose observation may still make it live; that observation resumes the sweep.
      */
     const remaining = (service: string, context: string) =>
-      Effect.map(scopeRows(service, context), (rows) => rows.some(endable))
+      Effect.map(scopeRows(service, context), (rows) => rows.some((row) => endable(row) || row.in_flight !== null))
 
     /**
      * K 3.8's sweep at A, for one ended relationship: every outbox item not final ends `ended` (no K decided it), an

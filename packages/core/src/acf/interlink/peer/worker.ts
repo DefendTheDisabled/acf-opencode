@@ -174,10 +174,13 @@ export const make = (
       const [service, context] = key.split("\u0000") as [string, string]
       const scope = yield* InterlinkPeerScope.scopeOf(db, service, context)
       // ACF: CP-ocp-113 (slice 8): an ended scope's reread resumes its sweep, which a claim in flight kept waiting;
-      // carrying out a recorded end needs no N read (CP 2.17).
+      // carrying out a recorded end needs no N read (CP 2.17). The request is consumed before the sweep runs, so one
+      // a claim's observation adds meanwhile is kept for the next scan, not cleared after the sweep.
       if (scope?.state === "ended") {
-        if (scope.swept !== true) yield* life.sweep(service, context)
-        return "dropped" as const
+        if (scope.swept === true) return "dropped" as const
+        peer.rereads.delete(key)
+        yield* life.sweep(service, context)
+        return peer.rereads.has(key) ? ("again" as const) : ("dropped" as const)
       }
       const validity = peer.validity
       // With no `active` fact nothing is verified (K 2.8.2a): every scope stays parked, and no N read is made.
@@ -348,6 +351,7 @@ export const make = (
           Effect.map(reread(key), (read) => {
             if (read === "busy") return "retry" as const
             // A restore's re-trigger (K 2.4a): the scope is reread at once, now `valid`, and what waited is re-driven.
+            // Slice 8: likewise a request a claim's observation made while an ended scope's sweep ran.
             if (read === "again") return "done" as const
             peer.rereads.delete(key)
             return read === "verified" ? ("done" as const) : ("dropped" as const)
