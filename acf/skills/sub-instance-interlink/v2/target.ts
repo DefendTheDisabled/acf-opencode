@@ -4,8 +4,8 @@ import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { type Fetcher, HttpError, NativeClient, demand, infoShape, record, stable } from "./wire.ts"
-import { type LaunchDescription, type ServerLease, type ViewerRootHints, TEST_MODE_ENV, TEST_ROOT_ENV, checkoutRoot, currentServer, homeDirectory, nativeFile,
-  noRedirect, readHome, samePath, pathWithin, scratchHome, sampleProcess, viewerRootHints } from "./state.ts"
+import { type LaunchDescription, type ServerLease, type ViewerRootHints, EARLIER_LINUX_SERVICE, TEST_MODE_ENV, TEST_ROOT_ENV, checkoutRoot, currentServer,
+  earlierLinuxLaunch, homeDirectory, nativeFile, noRedirect, readHome, samePath, pathWithin, scratchHome, sampleProcess, viewerRootHints } from "./state.ts"
 import { PowerShellPolicyError, windowsProof } from "./windows.ts"
 import { linuxListeners } from "./linux.ts"
 
@@ -20,7 +20,9 @@ export type Address = { class: "external-service" | "agent-task"; owner: null; t
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex")
 export function endpoint(value: string): URL {
   const url = (() => { try { return new URL(value) } catch { throw new Error("invalid loopback service endpoint") } })()
-  demand(url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) &&
+  // Match revalidated ISC registration: a parsed numeric IPv4 hostname already has four valid octets.
+  const loopback = url.hostname === "localhost" || url.hostname === "[::1]" || /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(url.hostname)
+  demand(url.protocol === "http:" && loopback &&
     !url.username && !url.password && !url.search && !url.hash && url.pathname === "/", "service endpoint must be credential-free loopback HTTP")
   return url
 }
@@ -81,6 +83,7 @@ export async function homeBinding(file: string): Promise<{ home: string; lease: 
   await noRedirect(authority)
   const declared = await scratchHome(home)
   const state = await readHome(home), lease = state && currentServer(state)
+  demand(!lease || !earlierLinuxLaunch(lease.launch), EARLIER_LINUX_SERVICE)
   demand(state && samePath(state.database, declared.database) && lease && lease.nativeID && lease.child && lease.runner,
     "partial/conflicting Interlink home binding; no caller-local ledger fallback")
   return { home, lease }

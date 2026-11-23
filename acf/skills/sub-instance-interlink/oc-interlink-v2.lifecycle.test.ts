@@ -3,17 +3,19 @@
 // The shared lock helper can query THIS test process's creation time; ordinary units need no host admission.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
-import { chmod, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises"
+import { chmod, mkdir, readFile, readdir, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { type HomeState, type Identity, type ServerLease, DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, VIEWER_STATE_HOME_ENV,
-  LockConflict, assertFreshHome, currentServer, ensureStateRoot, homeDirectory, nativeFile, readHome, saveHome, scratchHome, validateHomeState, withLock } from "./v2/state.ts"
+  LockConflict, acquireLock, assertFreshHome, canonicalJson, currentServer, ensureStateRoot, homeDirectory, nativeFile, readHome, releaseLock, saveHome,
+  scratchHome, validateHomeState, withLock } from "./v2/state.ts"
 import { type Runtime, type ProcessRow, LifecycleError, accepts, childMatches, commandMatches, connectScratch, handoffScratch, killOwnedTree, ownedTree,
   lifecycleReceipt, predecessorsDead, recoverScratch, retireScratch, retirementAuthority, runnerCommand, scratchEnvironment,
   serveScratch, serverRunner, serviceCommand, windowsTokens } from "./v2/lifecycle.ts"
 import { Target, bootInfo } from "./v2/target.ts"
 import { record } from "./v2/wire.ts"
 import { bunArgv, nativeArgv } from "./v2/source.ts"
+import { linuxProcess } from "./v2/linux.ts"
 import { describeService } from "./v2/query.ts"
 import { collectHome, main, parseArgs, sendHome } from "./oc-interlink-v2.ts"
 import { ROOT, TEST_ROOT, assistant, fixtureBuild, fixtureLaunch, fixtureScope, idle, memoryTransport, user } from "./v2/test/fixtures.ts"
@@ -168,6 +170,146 @@ async function fixture(ready = true, fresh = false) {
     target, retire, recover, writeState, writeRegistration, registration }
 }
 
+const otherBoot = (boot: string) => `${boot[0] === "0" ? "1" : "0"}${boot.slice(1)}`
+const useEarlierBoot = (lease: ServerLease) => {
+  const linux = lease.launch.linux!
+  lease.launch = { ...lease.launch, linux: { ...linux, bootId: otherBoot(linux.bootId), pidNamespace: "pid:[1]" } }
+}
+
+linuxTest("a prior boot settles exact death, not a same-boot namespace, live listener, or HTTP target", async () => {
+  const f = await fixture(), former = f.lease.launch.linux!
+  f.lease.launch = { ...f.lease.launch, linux: { ...former, pidNamespace: "pid:[1]" } }
+  await f.writeState()
+  await expect(f.recover()).rejects.toThrow("pidNamespace differs on the same boot")
+  expect(existsSync(join(f.root, "ports", "port_28920.json"))).toBe(true)
+  f.lease.launch = { ...f.launch, linux: former }; useEarlierBoot(f.lease)
+  // The earlier lease's PID/start now names this live test process. Its own /proc sample is a real, confusable contrast.
+  const self = await linuxProcess(process.pid)
+  if (!self.present || !self.identity) throw new Error("test process incarnation could not be sampled")
+  f.lease.runnerPid = process.pid; f.lease.runner = self.identity
+  await f.writeState()
+  let pidSamples = 0, nativeCalls = 0
+  f.effects.death = async () => { pidSamples++; return "alive-match" }
+  f.effects.probes.process = async () => { pidSamples++; return self.identity }
+  f.effects.fetcher = async () => { nativeCalls++; throw new Error("No historical route may issue native requests") }
+  await expect(f.target()).rejects.toThrow("before the Linux kernel restarted")
+  f.control.foreign = true
+  await expect(f.recover()).rejects.toThrow("recovery listener census not positively empty")
+  expect(existsSync(join(f.root, "ports", "port_28920.json"))).toBe(true)
+  f.control.foreign = false; f.control.dropListener = true
+  expect(await f.recover()).toMatchObject({ recovered: true, earlierBoot: true, state: "released", deathProven: true })
+  expect(existsSync(join(f.root, "ports", "port_28920.json"))).toBe(false)
+  expect(existsSync(nativeFile(f.home))).toBe(true) // Historical registration is not unlinked by recovery.
+  expect([pidSamples, nativeCalls, f.control.spawns.length, f.control.killed.length]).toEqual([0, 0, 0, 0])
+  expect(await linuxProcess(process.pid)).toEqual(self)
+})
+
+linuxTest("unbound earlier-boot registration cannot claim a current PID; exact retire preserves authority and uses no stop", async () => {
+  const unbound = await fixture()
+  useEarlierBoot(unbound.lease)
+  unbound.lease.state = "starting" // The child wrote a registration, but the runner has not bound it to a listening lease.
+  unbound.lease.nativeID = null // Keep the earlier registration's unique ID; this record never bound it.
+  unbound.control.dropListener = true
+  await unbound.writeState()
+  await expect(unbound.recover()).rejects.toThrow("unbound earlier-boot registration names a PID still present")
+  unbound.processes.delete(unbound.child.pid)
+  expect(await unbound.recover()).toMatchObject({ recovered: true, earlierBoot: true, state: "released" })
+
+  const bound = await fixture()
+  useEarlierBoot(bound.lease); bound.control.dropListener = true
+  bound.effects.fetcher = async () => { throw new Error("historical retirement must not contact a service") }
+  await bound.writeState()
+  await expect(bound.retire({ owner: "owner_fixture-wrong" })).rejects.toThrow("creator ineligible")
+  const retired = await bound.retire()
+  expect(retired).toMatchObject({ retired: true, state: "released", earlierBoot: true, killed: false })
+  expect(retired).not.toHaveProperty("stoppingKept")
+  expect(bound.control.pty).toBe(0); expect(bound.control.killed).toEqual([])
+})
+
+linuxTest("earlier-boot proof can settle an unrecorded PID intent without fabricating its exit stamp", async () => {
+  for (const missing of ["runner", "child"] as const) {
+    const f = await fixture()
+    f.lease.state = "starting"
+    delete f.lease[missing]; delete f.lease[`${missing}Pid`]
+    f.control.dropListener = true
+    // If the child is known, keep its bound registration: earlier-boot proof must not fall back to the recycled PID.
+    if (missing === "child") { f.lease.nativeID = null; await unlink(nativeFile(f.home)) }
+    await f.writeState()
+    await expect(f.recover()).rejects.toThrow("recorded process/runner alive or unknown")
+    useEarlierBoot(f.lease); await f.writeState()
+    let pidSamples = 0
+    f.effects.death = async () => { pidSamples++; return "alive-match" }
+    f.effects.absent = async () => { pidSamples++; return false }
+    const prior = await f.recover()
+    expect(prior).toMatchObject({ recovered: true, earlierBoot: true, state: "released", deathProven: false })
+    expect(pidSamples).toBe(0)
+    const row = currentServer((await readHome(f.home))!)!
+    expect(row[`${missing}Pid`]).toBeUndefined()
+    expect(row.deathProven).toBe(false)
+    expect(existsSync(nativeFile(f.home))).toBe(missing === "runner")
+  }
+})
+
+linuxTest("serve after an earlier boot checks the old port, does not reuse its live-looking PID or lose history", async () => {
+  const f = await fixture(), prior = f.lease.generation
+  const listeners = f.effects.probes.listeners, death = f.effects.death, avoided: number[] = []
+  useEarlierBoot(f.lease)
+  f.effects.death = async (pid, stamp) => {
+    if ([f.child.pid, f.runner.pid].includes(pid)) { avoided.push(pid); return "alive-match" }
+    return death(pid, stamp)
+  }
+  let oldPort: "registered" | "unknown" | "unrelated" = "registered"
+  f.effects.probes.listeners = (...args) => currentServer(f.state)?.generation === prior ? Promise.resolve({
+    known: args[0] !== 28920 || oldPort !== "unknown",
+    pids: args[0] !== 28920 || oldPort === "unknown" ? [] : [oldPort === "registered" ? f.child.pid : 999991],
+  }) : listeners(...args)
+  f.control.publishOnSleep = true
+  await f.writeState()
+  const serve = () => serveScratch({ home: f.home, database: f.database, port: 28921, effects: f.effects })
+  for (const [condition, message] of [["registered", `still has PID ${f.child.pid}`], ["unknown", "has unknown listeners"]] as const) {
+    oldPort = condition
+    await expect(serve()).rejects.toThrow(message)
+    expect(f.control.spawns).toEqual([])
+    expect(existsSync(join(f.root, "ports", "port_28920.json"))).toBe(true)
+    expect((await readHome(f.home))!.generations).toHaveLength(1)
+  }
+  oldPort = "unrelated" // Old socket has an inspectable different PID; the NEW port still has to be empty.
+  const receipt = await serve()
+  expect(receipt).toMatchObject({ reused: false, state: "listening", source: { state: "clean" } })
+  const records = (await readHome(f.home))!.generations
+  expect(records).toHaveLength(2)
+  expect(records[0]).toMatchObject({ generation: prior, deathProven: true, state: "released", launch: { linux: f.lease.launch.linux } })
+  expect(avoided).toEqual([]); expect(f.control.killed).toEqual([])
+  expect(f.control.spawns.map(({ kind }) => kind)).toEqual(["runner"])
+})
+
+linuxTest("only a local exact prior-boot lock intent can replace a lock without sampling its old PID", async () => {
+  for (const change of ["none", "namespace", "boot"] as const) {
+    const path = join(scope.root, `epoch-lock-${randomUUID()}`)
+    const first = await acquireLock(path, "home", empty)
+    const epoch = first.record.writerEpoch!
+    const boot = epoch.split(":")[1]!
+    const stamped = { ...first.record, writerEpoch: change === "boot" ? epoch.replace(boot, otherBoot(boot)) :
+      change === "namespace" ? epoch.replace(/pid:\[\d+\]/, "pid:[1]") : epoch }
+    if (change !== "none") for (const file of [first.canonicalPath, first.intentPath]) await writeFile(file, canonicalJson(stamped))
+    let sampled = 0
+    const compete = () => acquireLock(path, "home", empty, { attempts: 3, retryMs: 1,
+      processProbe: async () => { sampled++; return "alive-match" } })
+    if (change === "boot") {
+      const next = await compete()
+      expect(next.record.lockId).not.toBe(first.record.lockId)
+      expect(sampled).toBe(0)
+      await releaseLock(next)
+    } else {
+      if (change === "none") { await expect(compete()).rejects.toThrow(LockConflict); expect(sampled).toBeGreaterThan(0) }
+      else { await expect(compete()).rejects.toThrow("ambiguous lock"); expect(sampled).toBe(0) }
+      expect(await readFile(first.canonicalPath, "utf8")).toBe(canonicalJson(stamped))
+      expect(await readFile(first.intentPath, "utf8")).toBe(canonicalJson(stamped))
+      await releaseLock({ ...first, record: stamped }) // Exact fixture writer only.
+    }
+  }
+})
+
 describe("C3 confinement, source command grammar and secret boundary", () => {
   test("owned native attach hints require the same positively verified current generation", async () => {
     const f = await fixture(), target = await f.target()
@@ -201,6 +343,31 @@ describe("C3 confinement, source command grammar and secret boundary", () => {
     await assertFreshHome(home)
     await writeFile(join(home, "unexpected-data"), "fixture")
     await expect(assertFreshHome(home)).rejects.toThrow("fresh scratch home")
+  })
+  test("first serve accepts a pre-made empty project but not a populated or redirected project or existing data", async () => {
+    const f = await fixture(true, true), project = join(f.home, "project"), share = join(f.home, "share")
+    const serve = () => serveScratch({ home: f.home, database: f.database, directory: project, effects: f.effects })
+    const other = join(scope.scratch, `other-project-${randomUUID()}`)
+    await mkdir(other, { mode: 0o700 })
+    await symlink(other, project, process.platform === "win32" ? "junction" : "dir")
+    await expect(serve()).rejects.toThrow("fresh scratch home")
+    if (process.platform === "win32") await rmdir(project); else await unlink(project)
+    await mkdir(project, { mode: 0o700 })
+    const data = join(project, "not-fresh.txt")
+    await writeFile(data, "retain me")
+    await expect(serve()).rejects.toThrow("empty project directory")
+    expect(await readFile(data, "utf8")).toBe("retain me")
+    await unlink(data)
+    await mkdir(share, { mode: 0o700 })
+    await expect(serve()).rejects.toThrow("do not adopt another home's data")
+    expect(await readdir(share)).toEqual([])
+    expect(await readHome(f.home)).toBeUndefined()
+    expect(f.control.spawns).toEqual([])
+    await rmdir(share)
+    f.control.publishOnSleep = true
+    expect(await serve()).toMatchObject({ state: "listening", reused: false })
+    expect(f.control.spawns.map(({ kind }) => kind)).toEqual(["runner"])
+    expect(await readdir(project)).toEqual([])
   })
   test("marked absolute DB succeeds; unmarked credential/DB escape and v1 ports refuse before spawn", async () => {
     const f = await fixture()
@@ -369,6 +536,61 @@ describe("one home across callers, exact binding and crash-safe spawn admission"
     expect(receipt).toMatchObject({ service: { generation: lease.generation, owner: lease.creator, reused: false },
       generation: lease.generation, admission: "accepted", messageId: f.pending[0]!.id, sessionId: f.pending[0]!.sessionID })
     expect(receipt).not.toHaveProperty("watch")
+  })
+  test("an implicit unavailable viewer sends a plain task headless; explicit watch or terminal refuses before effects", async () => {
+    const f = await fixture(), file = join(homeDirectory(f.home), "servers.json"), bytes = await readFile(file, "utf8")
+    const handles = ["--home", f.home, "--instance", f.lease.instanceId, "--generation", f.lease.generation, "--session", ROOT, "--wait", "0", "--json"]
+    const viewer = { terminal: () => undefined } as WatchEffects // An unavailable terminal must not read any other effect.
+    const original = { log: console.log, warn: console.warn }
+    const notes: string[] = [], logs: string[] = [], native: string[] = []
+    const apply = f.effects.fetcher!
+    f.effects.fetcher = (url, input) => { native.push(`${input?.method ?? "GET"} ${new URL(url).pathname}`); return apply(url, input) }
+    const env = process.env.OPENCODE_INTERLINK_HEADLESS, terminalEnv = process.env.OPENCODE_INTERLINK_TERMINAL
+    console.log = (value: unknown) => { logs.push(String(value)) }; console.warn = (value: unknown) => { notes.push(String(value)) }
+    delete process.env.OPENCODE_INTERLINK_HEADLESS; delete process.env.OPENCODE_INTERLINK_TERMINAL
+    try {
+      const refusal = process.platform === "win32" ? "Windows Terminal is unavailable for the requested viewer" : "Tracked viewers require Windows"
+      for (const flags of [["--watch"], ["--terminal", "wt"]])
+        await expect(main(["task", ...handles, ...flags, "not admitted"], f.effects, viewer)).rejects.toThrow(refusal)
+      expect(native).toEqual([]); expect(notes).toEqual([]); expect(logs).toEqual([])
+      await main(["task", ...handles, "admitted once"], f.effects, viewer)
+      expect(native.filter((call) => call.startsWith("POST"))).toEqual([`POST /api/session/${ROOT}/prompt`])
+      expect(notes).toEqual(["Interlink: no managed viewer is available; this task will continue headless."])
+      expect(logs).toHaveLength(1)
+      expect(JSON.parse(logs[0]!)).toMatchObject({ sessionId: ROOT, admission: "accepted" })
+      expect(JSON.parse(logs[0]!)).not.toHaveProperty("watch")
+      expect(await readFile(file, "utf8")).toBe(bytes)
+      expect(f.control.spawns).toEqual([])
+    } finally {
+      console.log = original.log; console.warn = original.warn
+      if (env === undefined) delete process.env.OPENCODE_INTERLINK_HEADLESS; else process.env.OPENCODE_INTERLINK_HEADLESS = env
+      if (terminalEnv === undefined) delete process.env.OPENCODE_INTERLINK_TERMINAL; else process.env.OPENCODE_INTERLINK_TERMINAL = terminalEnv
+    }
+  })
+  test("fresh serve records incomplete source provenance without claiming a clean or reusable build", async () => {
+    const samples = [build, { ...build, commit: null, source: { state: "dirty", digest: "unavailable", reason: "git-deadline" } },
+      { ...build, source: { state: "dirty", digest: "a".repeat(64), partial: true, reason: "candidate-byte-limit" } }] as const
+    for (const [index, sampled] of samples.entries()) {
+      const f = await fixture(true, true)
+      f.control.publishOnSleep = true
+      let calls = 0
+      // A second sample can be known when the first timed out; it must not turn that launch record into a clean one.
+      f.effects.build = async () => ++calls === 2 && index === 1 ? build : sampled
+      const serve = () => serveScratch({ home: f.home, database: f.database, port: 28920, effects: f.effects })
+      const receipt = await serve()
+      const source = "source" in sampled ? sampled.source : { state: "clean" }
+      expect(receipt).toMatchObject({ state: "listening", reused: false, commit: sampled.commit, source })
+      expect(currentServer((await readHome(f.home))!)?.build).toEqual(sampled)
+      if (index) await expect(serve()).rejects.toThrow("source sample incomplete; cannot prove this is the running build")
+      else expect(await serve()).toMatchObject({ reused: true, source: { state: "clean" } })
+      expect(f.control.spawns.map(({ kind }) => kind)).toEqual(["runner"])
+    }
+    const changed = await fixture(true, true)
+    let calls = 0
+    changed.effects.build = async () => ++calls === 1 ? samples[1] : { ...build, entry: join(build.packageDir, "elsewhere.ts") }
+    await expect(serveScratch({ home: changed.home, database: changed.database, port: 28920, effects: changed.effects }))
+      .rejects.toThrow("source changed before runner launch")
+    expect(changed.control.spawns).toEqual([])
   })
   linuxTest("Q6 Linux production scratch privacy rejects each 0750 boundary before parsing marker or ledger", async () => {
     const f = await fixture()
@@ -723,6 +945,44 @@ describe("actual C3 TS runner publication with source-shaped process/native evid
     expect(p.f.control.spawns[0]!.env.OPENCODE_DB).toBe(p.f.database)
     p.f.processes.delete(p.birth.child!.pid); p.finish(0); await running
     expect(currentServer((await readHome(p.f.home))!)!.state).toBe("listening") // Exit alone still does not certify work.
+  })
+  linuxTest("a child reusing an earlier boot's PID waits for a new registration ID before it binds", async () => {
+    const p = await prepared(), got = serial + 1
+    const stale: ServerLease = { ...p.f.lease, instanceId: `inst_${randomUUID()}`, generation: `gen_${randomUUID()}`,
+      state: "released", nativeID: "native-prior-boot", childSpawnIntent: true, childPid: got, deathProven: true }
+    useEarlierBoot(stale)
+    p.f.state.generations.unshift(stale); await p.f.writeState()
+    const old = JSON.stringify({ id: stale.nativeID, pid: got, version: "local", url: `http://127.0.0.1:${stale.port}`, password })
+    await writeFile(nativeFile(p.f.home), old)
+    const spawn = p.f.effects.spawn, fetcher = p.f.effects.fetcher!, sleep = p.f.effects.sleep
+    let contactedOld = 0, publishedNew = false
+    p.f.effects.spawn = (...args) => {
+      const child = spawn(...args)
+      p.birth.registration = p.birth.registration!.then(() => writeFile(nativeFile(p.f.home), old))
+      return child
+    }
+    p.f.effects.fetcher = async (url, input) => {
+      if (new URL(url).pathname === "/api/info" && !publishedNew) contactedOld++
+      return fetcher(url, input) // Deliberately valid PID/auth/port replies even while the old file is still present.
+    }
+    p.f.effects.sleep = async (ms) => {
+      await sleep(ms)
+      if (!publishedNew && p.birth.child) {
+        publishedNew = true
+        await writeFile(nativeFile(p.f.home), JSON.stringify({ ...JSON.parse(old), id: "native-owned-child" }))
+      }
+    }
+    const running = serverRunner(p.f.home, p.f.lease.instanceId, p.f.lease.generation, p.f.effects)
+    try {
+      for (let count = 0; count < 100 && !p.birth.waiting; count++) await Bun.sleep(5)
+      expect(p.birth.child?.pid).toBe(got)
+      expect(p.birth.waiting).toBe(true)
+      expect(currentServer((await readHome(p.f.home))!)?.nativeID).toBe("native-owned-child")
+      expect(contactedOld).toBe(0)
+    } finally {
+      if (p.birth.child) p.f.processes.delete(p.birth.child.pid)
+      p.finish(0); await running
+    }
   })
   test("entry path only as -e data and wrong allocator birth do not spawn a native child", async () => {
     for (const bad of ["source-as-data", "parent-reused"]) {

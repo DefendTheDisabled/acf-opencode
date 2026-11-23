@@ -130,6 +130,32 @@ beforeAll(async () => {
 })
 afterAll(() => { scope.restore() })
 describe("CP-086 one-home resolution and observation substrate", () => {
+  test("an exact registration accepts the full IPv4 loopback range but never contacts non-loopback", async () => {
+    reset()
+    const selected = join(root, "explicit-loopback.json")
+    const inspected: string[] = []
+    const inspect: Fetcher = async (url, init) => {
+      inspected.push(url)
+      expect(init.redirect).toBe("error")
+      return fetcher(url, init)
+    }
+    const write = (url: string, pid = state.pid) => writeFile(selected, JSON.stringify({ id: "native-loopback", url, pid, version: "local" }))
+    const connect = () => Target.connect(selected, "", { probes, fetcher: inspect })
+    for (const host of ["127.0.0.2", "127.255.255.254", "localhost", "[::1]"]) {
+      const origin = `http://${host}:28940`
+      await write(origin)
+      expect((await connect()).address).toMatchObject({ registrationFile: selected, url: origin, nativeID: "native-loopback", owner: null })
+      expect(inspected.at(-1)).toBe(`${origin}/api/info`)
+    }
+    const before = inspected.length
+    for (const url of ["http://128.0.0.2:28940/", "http://127.0.0.2.example.invalid:28940/", "http://name@127.0.0.2:28940/"]) {
+      await write(url)
+      await expect(connect()).rejects.toThrow("service endpoint must be credential-free loopback HTTP")
+    }
+    expect(inspected).toHaveLength(before)
+    await write("http://127.0.0.2:28940/", state.pid + 1)
+    await expect(connect()).rejects.toThrow("authenticated info differs from the native home registration")
+  })
   test("external targets get no viewer roots, even from a process with an owned fixture namespace", async () => {
     reset()
     expect(await (await connect()).viewerHints()).toEqual({})

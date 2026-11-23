@@ -260,6 +260,56 @@ describe("C4 native explicit-client path and external-service boundary", () => {
     expect(f.control.opens).toHaveLength(1); expect(f.control.spawns).toEqual([])
     expect(await readFile(f.registrationFile, "utf8")).toBe(before)
   })
+  test("a slow exact ACK after fifteen seconds is accepted; after the deadline the held mark can still become active", async () => {
+    for (const timeoutMs of [undefined, 1_000]) {
+      const f = await fixture()
+      f.control.openCode = -1 // An ambiguous WT reply is not an exact native-client refusal.
+      const start = f.effects.now(), advance = f.effects.sleep
+      const file = join(await (await f.target()).ledgerDirectory(f.root), "work.json")
+      f.effects.sleep = async () => {
+        await advance(5_000)
+        if (f.effects.now() - start === 20_000) {
+          const item = (JSON.parse(await readFile(file, "utf8")).clients as WatchMark[]).at(-1)!
+          await f.startRunner(file, item)
+          await f.waitState(file, item.dependencyId, "active")
+        }
+      }
+      const outcome = await watchManaged(await f.target(), { sessionID: SID, terminal: "wt", root: f.root, timeoutMs, effects: f.effects })
+        .catch((error: unknown) => error)
+      if (timeoutMs === undefined) {
+        expect(outcome).toMatchObject({ dependencyState: "active", publicationVerified: true, source: { state: "clean" } })
+        expect(f.effects.now() - start).toBe(20_000)
+      } else {
+        expect(outcome).toBeInstanceOf(WatchError)
+        const receipt = (outcome as WatchError).receipt
+        expect(receipt.dependencyState).toBe("lifecycle-ambiguous")
+        expect(receipt.note).toContain("This exact window may still attach")
+        expect(receipt.note).toContain("Do not close a working window")
+        expect(f.control.spawns).toHaveLength(0)
+        await f.startRunner(file, await readWatch(file, receipt.dependencyId))
+        await f.waitState(file, receipt.dependencyId, "active")
+      }
+      expect(f.control.opens).toHaveLength(1); expect(f.control.spawns).toHaveLength(1)
+      f.control.finish!(); await f.control.run
+    }
+  })
+
+  test("no rg does not prevent a watch; a real source mismatch still refuses before effects", async () => {
+    const f = await fixture(), notes: unknown[][] = [], warn = console.warn
+    f.control.launch = { ...f.launch, ripgrepMissing: true }
+    f.control.badBuild = true
+    await expect(f.watch()).rejects.toThrow("explicit native client source differs")
+    expect(f.control.opens).toHaveLength(0)
+    f.control.badBuild = false
+    try {
+      console.warn = (...args: unknown[]) => { notes.push(args) }
+      const outcome = await f.watch().catch((error: unknown) => error)
+      expect(outcome).toBeInstanceOf(WatchError) // Fake WT never opens; prove the actual launch passed preflight and recorded one attempt.
+      expect((outcome as WatchError).receipt.ripgrep).toBe("unavailable")
+      expect(f.control.opens).toHaveLength(1)
+      expect(notes.filter(([line]) => typeof line === "string" && line.includes("ripgrep (rg)")).length).toBeLessThanOrEqual(1)
+    } finally { console.warn = warn }
+  })
   test("CP-086: a viewer asked for a child session opens its root, where the TUI shows the child's permission asks", async () => {
     const f = await fixture(); f.control.openCode = -1
     const error = await main(["watch", "--service-file", f.registrationFile, "--session", CHILD_SID, "--package-dir", f.build.packageDir, "--terminal", "wt"],

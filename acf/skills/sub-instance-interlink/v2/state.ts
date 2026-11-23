@@ -10,7 +10,8 @@ import { fileURLToPath } from "node:url"
 import { demand, record, sid, stable } from "./wire.ts"
 import { validateWatchWindow } from "../watch-window.ts"
 import { PowerShellPolicyError, requirePrivateWindowsDirectories, windowsProof } from "./windows.ts"
-import { type LinuxHost, assertLinuxHost, linuxEpoch, linuxProcess, requirePrivateLinuxRoot } from "./linux.ts"
+import { type LinuxHost, assertLinuxHost, linuxEpoch, linuxProcess, linuxRecordVerdict, requireLocalLinuxPaths, requirePrivateLinuxRoot,
+  validLinuxBootId, writerEpochVerdict } from "./linux.ts"
 
 export const DRIVER = fileURLToPath(new URL("../oc-interlink-v2.ts", import.meta.url))
 export const STATE_ROOT_ENV = "OPENCODE_INTERLINK_V2_STATE_ROOT"
@@ -259,8 +260,12 @@ async function recoverStaleLockWithIntentClaim(location: ReturnType<typeof paths
   const candidate = inventory.valid[0]!
   if (existing.record && canonicalJson(candidate.record) !== canonicalJson(existing.record)) return "ambiguous"
   if (!candidate.record.writerIdentityVerified) return "ambiguous"
-  if (candidate.record.writerEpoch !== (process.platform === "linux" ? linuxEpoch() : undefined)) return "ambiguous"
-  const state = await processProbe(candidate.record.writerPid, candidate.record.writerProcessStartedAtMs)
+  let earlier = false
+  if (process.platform === "linux") {
+    try { earlier = writerEpochVerdict(candidate.record.writerEpoch) === "earlier-boot" } catch { return "ambiguous" }
+    if (earlier) await requireLocalLinuxPaths([location.lockPath, candidate.path])
+  } else if (candidate.record.writerEpoch !== undefined) return "ambiguous"
+  const state = earlier ? "dead" : await processProbe(candidate.record.writerPid, candidate.record.writerProcessStartedAtMs)
   if (state === "alive-match" || state === "unknown") return "wait"
   if (state !== "dead" && state !== "alive-mismatch") return "ambiguous"
   await beforeRecoveryClaim?.(candidate.record)
@@ -288,6 +293,7 @@ export async function acquireLock(directory: string, key: string, expectation: E
   const seams = options.processProbe || options.writerPid || options.writerStartMs || options.hooks || options.writerIdentityVerified !== undefined
   demand(!seams || process.env[TEST_MODE_ENV] === "1", "injected lock probes/identity/hooks are test-only")
   await noRedirect(directory)
+  if (process.platform === "linux") await requireLocalLinuxPaths([directory])
   await mkdir(directory, { recursive: true })
   await noRedirect(directory)
   const location = paths(directory, key)
@@ -435,18 +441,23 @@ export async function withLock<T>(directory: string, expectation: Expectation, r
 // C3 home authority: generations and viewer marks. Work is not recorded here; the home's own rows are its record.
 export type Stamp = { pid: number; processStartedAtMs: number }
 export type Identity = Stamp & { executable: string; commandLine: string; parentPid?: number }
-export type Build = { packageDir: string; entry: string; preload: string; commit: string }
+type WorkingSource = { state: "dirty" | "no-git"; digest: string; partial?: true; reason?: "git-deadline" | "candidate-byte-limit" }
+export type Build = { packageDir: string; entry: string; preload: string; commit: string | null; source?: WorkingSource }
+// Previously shipped records have a commit and no source field because their runtime only admitted clean Git trees.
+export const sourceReceipt = (build: Build) => build.source ?? { state: "clean" as const }
 export const GIT_PROFILE_PATHS = { home: "HOME", xdgConfig: "XDG_CONFIG_HOME", userProfile: "USERPROFILE", homeDrive: "HOMEDRIVE", homePath: "HOMEPATH" } as const
 type GitProfilePaths = Partial<Record<keyof typeof GIT_PROFILE_PATHS, string>>
-export type LaunchDescription = { version: 1; driver: string; bun: string; bunVersion: string; git: string; powershell: string;
-  path: string; scratchRoot: string; gitConfig?: GitProfilePaths; linux?: LinuxHost }
+export type LaunchDescription = { version: 1; driver: string; bun: string; bunVersion: string; git?: string; powershell: string;
+  path: string; scratchRoot: string; gitConfig?: GitProfilePaths; ripgrepMissing?: true; linux?: LinuxHost }
 export const checkoutRoot = (build: Build) => resolve(build.packageDir, "..", "..")
 export function validateLaunch(value: unknown): LaunchDescription {
   const launch = record(value)
-  demand(launch?.version === 1 && ["driver", "bun", "git", "scratchRoot"].every((key) => typeof launch[key] === "string" && isLocalAbsolute(launch[key] as string)) &&
+  demand(launch?.version === 1 && ["driver", "bun", "scratchRoot"].every((key) => typeof launch[key] === "string" && isLocalAbsolute(launch[key] as string)) &&
+    (launch.git === undefined || (typeof launch.git === "string" && isLocalAbsolute(launch.git))) &&
     typeof launch.bunVersion === "string" && /^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?$/i.test(launch.bunVersion) && typeof launch.path === "string" &&
     launch.path.split(process.platform === "win32" ? ";" : ":").every(isLocalAbsolute) &&
-    Object.keys(launch).every((key) => ["version", "driver", "bun", "bunVersion", "git", "powershell", "path", "scratchRoot", "gitConfig", "linux"].includes(key)),
+    (launch.ripgrepMissing === undefined || launch.ripgrepMissing === true) &&
+    Object.keys(launch).every((key) => ["version", "driver", "bun", "bunVersion", "git", "powershell", "path", "scratchRoot", "gitConfig", "ripgrepMissing", "linux"].includes(key)),
     "missing/malformed public launch description; no daily or foreign record adoption")
   const git = record(launch.gitConfig)
   demand(launch.gitConfig === undefined || (git && Object.entries(git).every(([key, value]) =>
@@ -455,22 +466,36 @@ export function validateLaunch(value: unknown): LaunchDescription {
   const linux = record(launch.linux)
   demand((process.platform === "win32" && typeof launch.powershell === "string" && isLocalAbsolute(launch.powershell) && launch.linux === undefined) ||
     (process.platform === "linux" && launch.powershell === "" && linux && typeof linux.ss === "string" && isLocalAbsolute(linux.ss) &&
-      typeof linux.bootId === "string" && /^[a-f0-9-]{36}$/.test(linux.bootId) && typeof linux.pidNamespace === "string" &&
+      validLinuxBootId(linux.bootId) && typeof linux.pidNamespace === "string" &&
       typeof linux.netNamespace === "string" && /^pid:\[\d+\]$/.test(linux.pidNamespace) && /^net:\[\d+\]$/.test(linux.netNamespace) &&
       Number.isSafeInteger(linux.uid) && (linux.uid as number) >= 0 && Object.keys(linux).length === 5), "public launch platform/namespace differs")
   return launch as LaunchDescription
 }
-export function assertCreatingDriver(launch: LaunchDescription): void {
+export const earlierLinuxLaunch = (launch: LaunchDescription): boolean => !!launch.linux && linuxRecordVerdict(launch.linux) === "earlier-boot"
+export const EARLIER_LINUX_SERVICE = "This owned service ran before the Linux kernel restarted; serve the same home to collect its results, or recover-instance to settle its records without starting it."
+export function assertCreatingDriver(launch: LaunchDescription, history = false): void {
   validateLaunch(launch)
   demand(samePath(realpathSync.native(DRIVER), launch.driver), `record belongs to its creating driver: ${launch.driver}; use that exact checkout`)
   demand(samePath(scratchRoot(), launch.scratchRoot), `record's scratch parent differs: set ${SCRATCH_ROOT_ENV} to ${launch.scratchRoot}`)
-  if (launch.linux) assertLinuxHost(launch.linux)
+  if (launch.linux && !(history && earlierLinuxLaunch(launch))) assertLinuxHost(launch.linux)
 }
 function validateSourceBinding(build: Build, launch: LaunchDescription): void {
   demand(samePath(join(checkoutRoot(build), "acf", "skills", "sub-instance-interlink", "oc-interlink-v2.ts"), launch.driver) &&
     samePath(join(build.packageDir, "src", "index.ts"), build.entry) &&
     (pathWithin(join(checkoutRoot(build), "node_modules"), build.preload) ||
       pathWithin(join(checkoutRoot(build), "packages", "tui", "node_modules"), build.preload)), "recorded build and creating driver/checkout differ")
+}
+function validBuild(value: unknown): value is Build {
+  const build = record(value), source = record(build?.source)
+  if (!build || !["packageDir", "entry", "preload"].every((key) => typeof build[key] === "string" && isAbsolute(build[key] as string)) ||
+      Object.keys(build).some((key) => !["packageDir", "entry", "preload", "commit", "source"].includes(key))) return false
+  const hasCommit = typeof build.commit === "string" && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(build.commit)
+  if (build.source === undefined) return hasCommit
+  return !!source && Object.keys(source).every((key) => ["state", "digest", "partial", "reason"].includes(key)) &&
+    ((source.state === "no-git" && build.commit === null) || (source.state === "dirty" && (hasCommit || build.commit === null))) &&
+    (source.digest === "unavailable" ? source.state === "dirty" && source.reason === "git-deadline" && source.partial === undefined :
+      typeof source.digest === "string" && /^[0-9a-f]{64}$/.test(source.digest) &&
+      (source.partial === true ? source.reason === "candidate-byte-limit" : source.partial === undefined && source.reason === undefined))
 }
 export const PORT_TAKEN_BEFORE_LAUNCH = "port-taken-before-launch"
 export type ServerLease = { instanceId: string; generation: string; creator: string; port: number; build: Build; launch: LaunchDescription; controlRoot: string; spawnOperation: string;
@@ -497,14 +522,13 @@ export function validateClientMark(value: unknown): ClientMark {
   demand(watch && /^[a-f0-9]{64}$/.test(String(watch.targetKey)) && sid(watch.sessionId) &&
     ["registrationFile", "directory", "controlRoot"].every((key) => typeof watch[key] === "string" && isAbsolute(watch[key] as string)) &&
     typeof watch.instanceId === "string" && typeof watch.url === "string" && Number.isSafeInteger(watch.createdAtMs) && (watch.createdAtMs as number) > 0 &&
-    build && /^[a-f0-9]{40}$/.test(String(build.commit)) && ["packageDir", "entry", "preload"].every((key) => typeof build[key] === "string" && isAbsolute(build[key] as string)) &&
-    Object.keys(build).every((key) => ["packageDir", "entry", "preload", "commit"].includes(key)) &&
+    validBuild(build) &&
     (watch.testRoot === undefined || (typeof watch.testRoot === "string" && isAbsolute(watch.testRoot))) &&
     (watch.workDir === undefined || (typeof watch.workDir === "string" && isAbsolute(watch.workDir) &&
       watch.workDir === resolve(watch.workDir))) &&
     Object.keys(watch).every((key) => WATCH_KEYS.includes(key)), "client has no source-bound watch descriptor")
   demand(!validateLaunch(watch.launch).linux, "tracked viewer records require the creating Windows driver")
-  validateSourceBinding(build as Build, watch.launch as LaunchDescription)
+  validateSourceBinding(build, watch.launch as LaunchDescription)
   if (mark.window !== undefined) { demand(mark.watch, "window requires source-bound watch"); validateWatchWindow(mark.window, mark.dependencyId as string) }
   demand(Object.keys(mark).every((key) => ["dependencyId", "originGeneration", "state", "runner", "child", "childPid", "watch", "window"].includes(key)), "unexpected client field")
   return mark as ClientMark
@@ -547,10 +571,8 @@ export function validateHomeState(value: unknown): HomeState {
       typeof lease.spawnIntent === "boolean" && typeof lease.childSpawnIntent === "boolean" && typeof lease.handed === "boolean" &&
       typeof lease.ptyShutdownUnconfirmed === "boolean" && typeof lease.createdAt === "string" && build,
       "malformed scratch generation")
-    for (const key of ["packageDir", "entry", "preload"]) demand(typeof build[key] === "string" && isAbsolute(build[key] as string), "invalid recorded source path")
-    demand(typeof build.commit === "string" && /^[a-f0-9]{40}$/.test(build.commit) &&
-      Object.keys(build).every((key) => ["packageDir", "entry", "preload", "commit"].includes(key)), "invalid recorded build")
-    validateSourceBinding(build as Build, validateLaunch(lease.launch))
+    demand(validBuild(build), "invalid recorded build")
+    validateSourceBinding(build, validateLaunch(lease.launch))
     validateStamp(lease.allocator)
     for (const key of ["runner", "child"]) if (lease[key] !== undefined) validateStamp(lease[key], true)
     for (const key of ["runnerPid", "childPid"]) demand(lease[key] === undefined ||
@@ -608,24 +630,32 @@ export async function scratchHome(home: string, database?: string): Promise<{ ho
   if (process.env[TEST_MODE_ENV] !== "1") await requireScratchPrivacy(parent, resolve(home))
   const markerPath = join(home, "test-root-owner.json")
   await noRedirect(markerPath)
+  if (process.platform === "linux") await requireLocalLinuxPaths([markerPath])
   const marker = record(JSON.parse(await readFile(markerPath, "utf8")))
   demand((marker?.owner || marker?.owner_session) && marker?.purpose && marker.retention && marker.credential_free === true &&
     typeof marker.database === "string" && isLocalAbsolute(marker.database) && pathWithin(home, marker.database) &&
     !samePath(home, marker.database), "home marker must explicitly declare ownership, retention, credential_free:true and absolute contained database")
   demand(database === undefined || (isAbsolute(database) && samePath(database, marker.database)), "explicit DB differs from marked home")
   await noRedirect(marker.database)
+  if (process.platform === "linux") {
+    const files = [nativeFile(home), `${marker.database}-wal`, `${marker.database}-shm`]
+    await Promise.all(files.map(noRedirect))
+    await requireLocalLinuxPaths([marker.database, ...files])
+  }
   return { home: resolve(home), database: resolve(marker.database) }
 }
 const setupRootHint = () => process.platform === "win32" ?
-  "In the documented Windows private-directory setup choose D:\\acf-test\\scratch, then set $env:OPENCODE_INTERLINK_V2_SCRATCH_ROOT = 'D:\\acf-test\\scratch'" :
-  "In an assigned private 0700 ext4 workspace: mkdir -m 700 \"/srv/acf-test/$(id -un)/scratch\"; export OPENCODE_INTERLINK_V2_SCRATCH_ROOT=\"/srv/acf-test/$(id -un)/scratch\""
+  "Use the documented private-directory setup outside your profile, then point OPENCODE_INTERLINK_V2_SCRATCH_ROOT at the new scratch parent." :
+  "In an assigned private 0700 workspace: mkdir -m 700 \"/srv/acf-test/$(id -u)/scratch\"; export OPENCODE_INTERLINK_V2_SCRATCH_ROOT=\"/srv/acf-test/$(id -u)/scratch\""
 export async function assertOwnedLocation(home: string, location: string): Promise<void> {
   demand(isLocalAbsolute(location), "owned project must be an absolute local directory")
   const names = [".opencode", ".claude", ".agents", "opencode.json", "opencode.jsonc"]
   const seen = new Set<string>()
-  const refuse = (candidate: string): never => { throw new Error(`Cannot isolate project configuration at ${candidate}. Choose a clean project/location. ${setupRootHint()}`) }
   // The spelling handed to Core can have a different parent chain than its real path (junctions, subst, symlinks).
-  for (const start of [dirname(home), location]) {
+  for (const [start, project] of [[dirname(home), false], [location, true]] as const) {
+    const refuse = (candidate: string): never => { throw new Error(`Cannot isolate project configuration at ${candidate}. ${project ?
+      "Choose a project whose parent path does not load that outside configuration or skills." :
+      `Choose a scratch parent whose parent path does not load that outside configuration or skills. ${setupRootHint()}`}`) }
     const final = await realpath(start).catch(() => refuse(start))
     for (const first of [resolve(start), final]) for (let at = first; ; at = dirname(at)) {
       const parent = await realpath(at).catch(() => refuse(at))
@@ -633,15 +663,21 @@ export async function assertOwnedLocation(home: string, location: string): Promi
       if (!seen.has(key)) {
         seen.add(key)
         for (const name of names) {
-          const file = join(parent, name)
-          const item = await lstat(file).catch((error: unknown) => {
-            if (record(error)?.code === "ENOENT") return undefined
-            return refuse(file)
+          const compatibility = name === ".claude" || name === ".agents"
+          const candidate = compatibility ? join(parent, name, "skills") : join(parent, name)
+          const item = await lstat(candidate).catch((error: unknown) => {
+            const code = record(error)?.code
+            if (code === "ENOENT" || (compatibility && code === "ENOTDIR")) return undefined
+            return refuse(candidate)
           })
           if (!item) continue
-          if ((name === ".claude" || name === ".agents") && samePath(parent, home) && item.isDirectory() && !item.isSymbolicLink() &&
-            samePath(await realpath(file).catch(() => refuse(file)), join(home, name))) continue
-          refuse(file) // Presence suffices. Never read any candidate config or allow an escaping global alias.
+          if (compatibility) {
+            // Core's compatibility plugin scans only the skills directory, not the rest of either tree.
+            if (!item.isDirectory() && !item.isSymbolicLink()) continue
+            if (samePath(parent, home) && item.isDirectory() && !item.isSymbolicLink() &&
+              samePath(await realpath(candidate).catch(() => refuse(candidate)), candidate)) continue
+          }
+          refuse(candidate) // Never read an outside config or skills file.
         }
       }
       if (dirname(at) === at) break
@@ -649,8 +685,8 @@ export async function assertOwnedLocation(home: string, location: string): Promi
   }
 }
 export async function assertFreshHome(home: string, lock?: Lock, database?: string): Promise<void> {
-  const allowed = new Set(["test-root-owner.json", "config", ...(lock ? ["interlink-v2"] : [])])
-  const refusal = "fresh scratch home may contain only its marker and contained config/opencode setup; do not adopt another home's data"
+  const allowed = new Set(["test-root-owner.json", "config", "project", ...(lock ? ["interlink-v2"] : [])])
+  const refusal = "fresh scratch home may contain only its marker, contained config/opencode setup, and an empty project directory; do not adopt another home's data"
   if (database) demand(!await lstat(database).then(() => true, (error: unknown) => { if (record(error)?.code === "ENOENT") return false; throw error }),
     "fresh scratch home database already exists; no adoption")
   for (const item of await readdir(home, { withFileTypes: true })) {
@@ -659,6 +695,7 @@ export async function assertFreshHome(home: string, lock?: Lock, database?: stri
     await noRedirect(folder)
     if (item.name === "test-root-owner.json") { demand(item.isFile(), refusal); continue }
     demand(item.isDirectory(), refusal)
+    if (item.name === "project") { demand((await readdir(folder)).length === 0, refusal); continue }
     if (item.name === "interlink-v2") {
       demand(lock && (await readdir(folder)).every((name) => name === basename(lock.canonicalPath) || name === basename(lock.intentPath)), refusal)
       continue
@@ -687,12 +724,13 @@ export async function readHome(home: string): Promise<HomeState | undefined> {
   if (!present) return undefined // A fresh home has no ledger to read.
   demand(present.isFile() && !present.isSymbolicLink(), "home authority is not a regular file")
   const declared = await scratchHome(home) // Includes scratch privacy, before parsing owned ledger data.
+  if (process.platform === "linux") await requireLocalLinuxPaths([path])
   const bytes = await readFile(path, "utf8").catch(() => { throw new Error("home authority cannot be read") })
   const state = validateHomeState(JSON.parse(bytes))
   demand(samePath(state.home, home) && state.generations.length, "home authority path or public generations missing")
   demand(samePath(declared.database, state.database), "home marker and recorded database differ")
   for (const lease of state.generations) {
-    assertCreatingDriver(lease.launch)
+    assertCreatingDriver(lease.launch, true) // Historical boots are readable; only current bindings can talk to a process.
     demand(samePath(stateRoot(), lease.controlRoot), "recorded control root differs; no port/lock namespace fallback")
   }
   await requireStateRoot(state.generations[0]!.controlRoot)

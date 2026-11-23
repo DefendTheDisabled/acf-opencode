@@ -21,7 +21,7 @@ function Row($rowValue) {
     if ($rowValue.birth -isnot [string] -or $rowValue.birth -cnotmatch '^[1-9][0-9]{0,18}$') { throw 'Invalid birth' }
     return @{pid=$foundId; parentPid=$parentId; birth=$rowValue.birth}
 }
-function DirectoryAcl($folder, $protectedRoot, $user, $system) {
+function DirectoryAcl($folder, $protectedRoot, $user, $system, $administrators) {
     # Inspect the raw DACL, not localized names or a filtered list of familiar groups.
     if ($folder -isnot [string] -or $folder -cnotmatch '^[A-Za-z]:\\' -or
         $protectedRoot -isnot [bool] -or $folder -match '[\x00-\x1f*?<>|"/]' -or
@@ -65,8 +65,10 @@ function DirectoryAcl($folder, $protectedRoot, $user, $system) {
              $ace.AceType -ne [Security.AccessControl.AceType]::AccessDenied) -or
             (([int]$ace.AceFlags -band 0xe0) -ne 0) -or
             $null -eq $ace.SecurityIdentifier) { throw 'Unexpected DACL entry' }
+        # Local Administrators can already take ownership; permit that exact built-in SID, not another group or owner.
         if ($ace.AceType -eq [Security.AccessControl.AceType]::AccessAllowed -and
-            -not $ace.SecurityIdentifier.Equals($user) -and -not $ace.SecurityIdentifier.Equals($system)) {
+            -not $ace.SecurityIdentifier.Equals($user) -and -not $ace.SecurityIdentifier.Equals($system) -and
+            -not $ace.SecurityIdentifier.Equals($administrators)) {
             $otherSid = $ace.SecurityIdentifier.Value
         }
     }
@@ -89,11 +91,12 @@ try {
             try { $user = $identity.User } finally { $identity.Dispose() }
             if ($null -eq $user) { throw 'Caller SID unavailable' }
             $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+            $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
             $result = @{checked=0}
             foreach ($directory in $request.folders) {
                 $index = $result.checked
                 try {
-                    $otherSid = DirectoryAcl $directory.folder $directory.protectedRoot $user $system
+                    $otherSid = DirectoryAcl $directory.folder $directory.protectedRoot $user $system $administrators
                 } catch { $result = @{refused=$index}; break }
                 if ($otherSid) { $result = @{refused=$index; otherSid=$otherSid}; break }
                 $result.checked++

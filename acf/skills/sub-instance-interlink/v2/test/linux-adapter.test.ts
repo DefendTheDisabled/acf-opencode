@@ -4,8 +4,8 @@ import { describe, expect, test } from "bun:test"
 import { chmodSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs"
 import { type AddressInfo, createServer } from "node:net"
 import { LINUX_ONLY, type ProcIo, type RawEpoch, type RootFacts, assertLinuxHost, assertPrivateLinuxRoot, coveringFileSystem, linuxEpoch,
-  linuxEpochFrom, linuxHost, linuxListeners, linuxProcess, parseLinuxCmdline, parseLinuxStat, parseSsListeners,
-  requirePrivateLinuxRoot, sampleLinuxProcess } from "../linux.ts"
+  linuxEpochFrom, linuxHost, linuxListeners, linuxProcess, linuxRecordVerdict, parseLinuxCmdline, parseLinuxStat, parseSsListeners,
+  requirePrivateLinuxRoot, sampleLinuxProcess, writerEpochVerdict } from "../linux.ts"
 
 const PID = 1234, PARENT = 1200, START = 8675309, UID = 1000
 const NS = { pid: "pid:[4026531836]", net: "net:[4026531840]" }
@@ -199,23 +199,41 @@ describe("host epoch", () => {
     expect(() => linuxEpochFrom({ ...raw, pidNamespace: NS.net })).toThrow("namespace identity")
     expect(() => linuxEpochFrom({ ...raw, netNamespace: "net:[x]" })).toThrow("namespace identity")
   })
+  test("earlier boot is not a shorthand for a foreign same-boot namespace, owner, or malformed epoch", () => {
+    const now = linuxEpochFrom(raw), old = { ...now, bootId: "908274aa-9ac7-4b25-b804-a5630b341af3", pidNamespace: "pid:[1]", netNamespace: "net:[2]" }
+    const row = (epoch: typeof now) => `linux:${epoch.bootId}:${epoch.pidNamespace}:${epoch.netNamespace}:uid:${epoch.uid}`
+    expect(linuxRecordVerdict(now, now)).toBe("current")
+    expect(writerEpochVerdict(row(now), now)).toBe("current")
+    expect(linuxRecordVerdict(old, now)).toBe("earlier-boot")
+    expect(writerEpochVerdict(row(old), now)).toBe("earlier-boot")
+    for (const [other, reason] of [[{ ...now, pidNamespace: old.pidNamespace }, "pidNamespace"],
+      [{ ...now, netNamespace: old.netNamespace }, "netNamespace"], [{ ...old, uid: now.uid + 1 }, "uid"]] as const) {
+      expect(() => linuxRecordVerdict(other, now)).toThrow(reason)
+      expect(() => writerEpochVerdict(row(other), now)).toThrow(reason)
+    }
+    expect(() => linuxRecordVerdict({ ...old, bootId: "-".repeat(36) }, now)).toThrow("boot identity")
+    expect(() => writerEpochVerdict(row({ ...old, bootId: "-".repeat(36) }), now)).toThrow("epoch unavailable")
+  })
 })
 
 describe("private scratch root", () => {
   const ROOT = "/var/tmp/acf-test-1000/scratch"
   const facts: RootFacts = { real: ROOT, directory: true, uid: UID, mode: 0o40700, filesystem: 0xef53, mountType: "ext4" }
 
-  test("same ext-family magic is not ext4 proof: select the closest covering mount, not a lexical prefix", () => {
+  test("select the unique closest covering mount, not a lexical prefix or a particular ext release", () => {
     const root = "1 0 8:0 / / rw - ext4 /dev/sda rw\n"
     const filesystems = root + "2 1 8:1 / /var/tmp/with\\040space rw - ext3 /dev/sdb rw\n"
     expect(coveringFileSystem("/var/tmp/with space/private", filesystems)).toBe("ext3")
     expect(coveringFileSystem("/var/tmp/with spaces/private", filesystems)).toBe("ext4")
     expect(coveringFileSystem("/var/tmp/with space/private", filesystems + "3 1 8:2 / /var/tmp/with\\040space rw - ext4 /dev/sdc rw\n")).toBeUndefined()
     expect(coveringFileSystem("/var/tmp", filesystems + "truncated")).toBeUndefined()
-    expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mountType: "ext3" }, UID)).toThrow("ext4")
+    expect(coveringFileSystem("/var/tmp/with space/private", filesystems + "3 1 8:2 / /var/tmp/with\\040space rw - ext3 /dev/sdc rw\n")).toBe("ext3")
+    expect(coveringFileSystem("/var/tmp/with space/private", filesystems + "3 1 8:2 / /var/tmp/with\\040space rw - ext4 /dev/sdc rw\n" +
+      "4 1 8:2 / /var/tmp/with\\040space rw - ext3 /dev/sdc rw\n")).toBeUndefined()
+    expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mountType: "ext3" }, UID)).not.toThrow()
   })
   test("own 0700 directory on ext", () => { expect(() => assertPrivateLinuxRoot(ROOT, facts, UID)).not.toThrow() })
-  test("refuses shared, foreign, redirected, non-directory and non-ext roots", () => {
+  test("refuses shared, foreign, redirected and non-directory roots independently of the filesystem", () => {
     expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mode: 0o40750 }, UID)).toThrow("0700")
     expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mode: 0o40701 }, UID)).toThrow("0700")
     expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mode: 0o40500 }, UID)).toThrow("0700")
@@ -223,8 +241,14 @@ describe("private scratch root", () => {
     expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, real: "/srv/elsewhere/scratch" }, UID)).toThrow("canonical")
     expect(() => assertPrivateLinuxRoot("scratch", { ...facts, real: "scratch" }, UID)).toThrow("canonical")
     expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, directory: false }, UID)).toThrow("not a directory")
-    for (const filesystem of [0x01021994, 0x01021997, 0x794c7630, 0x6969]) // tmpfs, 9p (Windows drives), overlay, NFS
-      expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, filesystem }, UID)).toThrow("ext4")
+  })
+  test("local writable filesystem evidence is not a network, overlay or unknown mount", () => {
+    for (const [mountType, filesystem] of [["ext2", 0xef53], ["xfs", 0x58465342], ["btrfs", 0x9123683e], ["f2fs", 0xf2f52010],
+      ["tmpfs", 0x01021994]] as const) expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mountType, filesystem }, UID)).not.toThrow()
+    for (const [mountType, filesystem, reason] of [["9p", 0x01021997, "host or Windows drive"], ["overlay", 0x794c7630, "backing files"],
+      ["nfs4", 0x6969, "another kernel"], ["ceph", 0x00c36400, "another kernel"], ["fuse.sshfs", 0x65735546, "FUSE ownership"],
+      ["unknown-user-fs", 42, "cannot establish"], [undefined, 0xef53, "unknown or ambiguous"], ["xfs", 0xef53, "probe disagree"]] as const)
+      expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mountType, filesystem }, UID)).toThrow(reason)
   })
 })
 

@@ -20,12 +20,14 @@ function unprivileged(uid: number, euid: number): number {
 export type LinuxHost = { ss: string; bootId: string; pidNamespace: string; netNamespace: string; uid: number }
 type Epoch = Omit<LinuxHost, "ss">
 export type RawEpoch = { uid: number; euid: number; pid: number; bootId: string; pidNamespace: string; netNamespace: string; status: string }
+const BOOT_ID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+export const validLinuxBootId = (value: unknown): value is string => typeof value === "string" && new RegExp(`^${BOOT_ID}$`).exec(value)?.[0] === value
 
 // Pure validation of the facts epoch() reads, so the refusals can be tested without a Linux host.
 export function linuxEpochFrom(raw: RawEpoch): Epoch {
   const uid = unprivileged(raw.uid, raw.euid)
   const bootId = raw.bootId.trim()
-  demand(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(bootId), "Linux boot identity unavailable")
+  demand(validLinuxBootId(bootId), "Linux boot identity unavailable")
   demand(/^pid:\[\d+\]$/.test(raw.pidNamespace) && /^net:\[\d+\]$/.test(raw.netNamespace), "Linux namespace identity unavailable")
   // Exactly one NSpid value, equal to getpid(): this /proc numbers processes in the caller's own PID namespace.
   // A /proc mounted from an outer namespace lists two or more values and would describe other processes.
@@ -56,6 +58,24 @@ export function assertLinuxHost(host: LinuxHost): void {
   const now = linuxHost(host.ss)
   for (const key of ["ss", "bootId", "pidNamespace", "netNamespace", "uid"] as const)
     demand(now[key] === host[key], `Linux host ${key} differs from the recorded launch host; its records stay held`)
+}
+
+// Only callers with locally confined records may use earlier-boot as death evidence. Never compare their numeric PIDs.
+export function linuxRecordVerdict(recorded: Epoch, current: Epoch = epoch()): "current" | "earlier-boot" {
+  demand(validLinuxBootId(recorded.bootId) && validLinuxBootId(current.bootId), "Linux boot identity unavailable; records stay held")
+  demand(Number.isSafeInteger(recorded.uid) && recorded.uid > 0 && recorded.uid === current.uid,
+    "Linux host uid differs from the recorded launch host; its records stay held")
+  demand(/^pid:\[\d+\]$/.test(recorded.pidNamespace) && /^net:\[\d+\]$/.test(recorded.netNamespace), "Linux namespace identity unavailable; records stay held")
+  if (recorded.bootId !== current.bootId) return "earlier-boot"
+  for (const key of ["pidNamespace", "netNamespace"] as const)
+    demand(recorded[key] === current[key], `Linux host ${key} differs on the same boot; records stay held. Use the original namespace if it is still available, or prepare a separate home. An actual kernel restart can settle previous-boot records; restarting a single WSL distro may not restart the kernel.`)
+  return "current"
+}
+
+export function writerEpochVerdict(value: string | undefined, current: Epoch = epoch()): ReturnType<typeof linuxRecordVerdict> {
+  const match = value && new RegExp(`^linux:(${BOOT_ID}):(pid:\\[\\d+\\]):(net:\\[\\d+\\]):uid:([1-9]\\d*)$`).exec(value)
+  demand(match && match[0] === value, "Linux lock writer epoch unavailable")
+  return linuxRecordVerdict({ bootId: match[1]!, pidNamespace: match[2]!, netNamespace: match[3]!, uid: Number(match[4]) }, current)
 }
 
 // ---- Process: /proc/<pid>/stat, exe and cmdline ----
@@ -208,10 +228,14 @@ export async function linuxListeners(port: number, ss: string, signal?: AbortSig
   return { known: true, pids: [...new Set(samples.flatMap((sample) => sample.pids))].sort((a, b) => a - b) }
 }
 
-// ---- Scratch parent: a real directory of the caller's own, closed to others, on local ext4 ----
+// ---- Scratch state: real, private, and not shared by independent host kernels ----
 
-// ext2/3/4 share the magic. Bind the path to the deepest covering mount as well; do not accept 9p, overlay or unknown.
-const EXT_MAGIC = 0xef53
+// Kernel-owned filesystems with local VFS lock/rename and permission semantics, not shared/network/FUSE mounts.
+// ext2/3/4 share the magic. Match the deepest mount AND statfs; a file alone cannot prove the mount is local.
+const LOCAL_FILESYSTEMS = new Map([
+  ["ext2", 0xef53], ["ext3", 0xef53], ["ext4", 0xef53], ["xfs", 0x58465342], ["btrfs", 0x9123683e],
+  ["f2fs", 0xf2f52010], ["tmpfs", 0x01021994],
+])
 export function coveringFileSystem(path: string, rows: string): string | undefined {
   if (!posix.isAbsolute(path) || rows.length > 1024 * 1024 || !rows.endsWith("\n")) return undefined
   let mount = "", type: string | undefined
@@ -223,17 +247,27 @@ export function coveringFileSystem(path: string, rows: string): string | undefin
     const prefix = encoded.replace(/\\(040|011|012|134)/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)))
     if (!(path === prefix || path.startsWith(prefix === "/" ? "/" : `${prefix}/`))) continue
     if (prefix.length > mount.length) { mount = prefix; type = fs }
-    else if (prefix === mount && type !== fs) type = undefined // Ambiguous overmount, never upgrade evidence.
+    else if (prefix === mount && type !== fs) type = undefined // Same-type overmounts do not make the filesystem type ambiguous.
   }
   return type
 }
 export type RootFacts = { real: string; directory: boolean; uid: number; mode: number; filesystem: number; mountType: string | undefined }
+function assertLocalLinuxFs(path: string, type: string | undefined, magic: number): void {
+  const expected = type === undefined ? undefined : LOCAL_FILESYSTEMS.get(type)
+  if (expected === (magic >>> 0)) return
+  const reason = !type ? "the covering mount is unknown or ambiguous" : expected !== undefined ? "mount and filesystem probe disagree" :
+    /^(?:9p|drvfs|virtiofs|vboxsf|hostfs)$/.test(type) ? "a host or Windows drive can change the files outside this kernel" :
+      /^(?:nfs4?|cifs|smb[23]?|ceph|afs|gfs2|ocfs2|lustre)$/.test(type) ? "another kernel can share this filesystem; a recorded writer may still be live" :
+        type === "overlay" ? "the overlay's backing files may be shared" : /^fuse(?:\.|$)/.test(type) ? "FUSE ownership and locking are not established" :
+          "cannot establish that independent kernels cannot share this filesystem and its lock files"
+  throw new Error(`Linux scratch state requires a local POSIX filesystem (tested on ext4): ${path} (${type ?? "unknown"}); ${reason}. Choose a private directory on a local Linux filesystem.`)
+}
 export function assertPrivateLinuxRoot(path: string, facts: RootFacts, uid: number): void {
   demand(posix.isAbsolute(path) && facts.real === path, "scratch root must be an absolute canonical path: no symlink, no relative part")
   demand(facts.directory, "scratch root is not a directory")
   demand(facts.uid === uid, "scratch root is owned by another user; it is never adopted, create your own")
   demand((facts.mode & 0o777) === 0o700, "scratch root must be mode 0700: your own directory, closed to group and others")
-  demand(facts.filesystem === EXT_MAGIC && facts.mountType === "ext4", "scratch root must be on a verified local ext4 filesystem")
+  assertLocalLinuxFs(path, facts.mountType, facts.filesystem)
 }
 // For an existing path. Checks only: it never creates, chmods or adopts anything, and it does not vouch for the
 // directories above this one.
@@ -244,4 +278,22 @@ export async function requirePrivateLinuxRoot(path: string): Promise<void> {
   const [info, real, filesystem, mounts] = await Promise.all([lstat(path), realpath(path), statfs(path), readFile("/proc/self/mountinfo", "utf8")])
   assertPrivateLinuxRoot(path, { real, directory: info.isDirectory(), uid: info.uid, mode: info.mode,
     filesystem: Number(filesystem.type), mountType: coveringFileSystem(path, mounts) }, uid)
+}
+
+/** The private outer directory is not evidence for a nested mount containing the journal, locks, DB or registration. */
+export async function requireLocalLinuxPaths(paths: readonly string[]): Promise<void> {
+  requireLinux()
+  const mounts = await readFile("/proc/self/mountinfo", "utf8")
+  await Promise.all(paths.map(async (path) => {
+    demand(posix.isAbsolute(path), "Linux scratch-state path must be absolute")
+    // A not-yet-created file inherits the deepest existing parent's statfs. ENOENT alone warrants a parent sample.
+    for (let at = path; ; at = posix.dirname(at)) {
+      const found = await statfs(at).catch((error: unknown) => {
+        if (errno(error) === "ENOENT" && posix.dirname(at) !== at) return undefined
+        throw new Error(`Cannot inspect the Linux filesystem for ${path}`)
+      })
+      if (!found) continue
+      assertLocalLinuxFs(path, coveringFileSystem(path, mounts), Number(found.type)); return
+    }
+  }))
 }

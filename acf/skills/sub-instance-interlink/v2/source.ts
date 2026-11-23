@@ -1,4 +1,5 @@
 import { realpathSync, statSync } from "node:fs"
+import { createHash } from "node:crypto"
 import { lstat, readFile, readdir, readlink, realpath } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { type Build, type LaunchDescription, type ViewerRootHints, DRIVER, GIT_PROFILE_PATHS, VIEWER_ROOT_ENVS, assertCreatingDriver, checkoutRoot, isLocalAbsolute,
@@ -24,12 +25,20 @@ const repoPath = (root: string, file: string) => process.platform === "win32" ? 
 const pathKey = (path: string) => process.platform === "win32" ? path.toLowerCase() : path
 
 export function requireManagedHost(): void {
-  demand(process.platform === "win32" || process.platform === "linux", "Managed scratch requires Windows or Ubuntu 24.04 on WSL2 for this release")
+  demand(process.platform === "win32" || process.platform === "linux", "Managed scratch supports Windows and Linux (tested on Windows 10 and Ubuntu 24.04 under WSL2)")
 }
 function executable(found: string | undefined, name: string): string {
   demand(found && isLocalAbsolute(found), `required local ${name} executable not found on the installed toolchain PATH`)
   return realpathSync.native(found)
 }
+function optionalExecutable(found: string | null): string | undefined {
+  try {
+    if (!found || !isLocalAbsolute(found)) return
+    const path = realpathSync.native(found)
+    if (isLocalAbsolute(path) && statSync(path).isFile()) return path
+  } catch { /* No tool available through that path. */ }
+}
+export const captureLinuxHost = () => linuxHost(executable(Bun.which("ss") ?? undefined, "ss"))
 // A Store App Execution Alias is not a local PowerShell binary; adding its parent would expose every other alias.
 export function optionalPowerShellDirectory(candidates: Array<() => string | null | undefined>): string | undefined {
   const store = /(?:^|[\\/])WindowsApps(?:[\\/]|$)/i
@@ -45,22 +54,29 @@ export function captureLaunch(scratchParent: string): LaunchDescription {
   requireManagedHost()
   const win = process.platform === "win32"
   const bun = executable(process.execPath, "Bun")
-  const git = executable(Bun.which(win ? "git.exe" : "git") ?? undefined, "Git")
-  const rg = executable(Bun.which(win ? "rg.exe" : "rg") ?? undefined, "rg")
+  const git = optionalExecutable(Bun.which(win ? "git.exe" : "git"))
+  const rg = optionalExecutable(Bun.which(win ? "rg.exe" : "rg"))
   const powershell = win ? systemPowerShell() : ""
   const pwsh = win ? optionalPowerShellDirectory([() => Bun.which("pwsh.exe"),
     () => process.env.ProgramFiles && join(process.env.ProgramFiles, "PowerShell", "7", "pwsh.exe")]) : undefined
-  const linux = win ? undefined : linuxHost(executable(Bun.which("ss") ?? undefined, "ss"))
+  const linux = win ? undefined : captureLinuxHost()
   const system = win ? dirname(dirname(dirname(powershell))) : "/usr/bin"
-  const dirs = [dirname(bun), dirname(git), dirname(rg), ...(pwsh ? [pwsh] : []),
+  const dirs = [dirname(bun), ...(git ? [dirname(git)] : []), ...(rg ? [dirname(rg)] : []), ...(pwsh ? [pwsh] : []),
     ...(win ? [dirname(powershell), system, dirname(system)] : [dirname(linux!.ss), system, "/bin"])]
   const delimiter = win ? ";" : ":"
   demand(dirs.every((dir) => isLocalAbsolute(dir) && !dir.includes(delimiter)), "tool directories cannot be represented by a literal child PATH")
   const gitConfig = Object.fromEntries(Object.entries(GIT_PROFILE_PATHS).flatMap(([key, name]) =>
     process.env[name] === undefined ? [] : [[key, process.env[name]]]))
-  return validateLaunch({ version: 1, driver: realpathSync.native(DRIVER), bun, bunVersion: Bun.version, git, powershell,
+  return validateLaunch({ version: 1, driver: realpathSync.native(DRIVER), bun, bunVersion: Bun.version, ...(git ? { git } : {}), powershell,
     path: dirs.filter((dir, index) => dirs.findIndex((other) => samePath(dir, other)) === index).join(delimiter), scratchRoot: scratchParent,
-    gitConfig, ...(linux ? { linux } : {}) })
+    gitConfig, ...(rg ? {} : { ripgrepMissing: true }), ...(linux ? { linux } : {}) })
+}
+let notedMissingRipgrep = false
+export function noteMissingRipgrep(launch: LaunchDescription): void {
+  if (launch.ripgrepMissing && !notedMissingRipgrep) {
+    notedMissingRipgrep = true
+    console.warn("Interlink: ripgrep (rg) was not found on PATH. Launch continues; grep and glob will fail in a fresh scratch home.")
+  }
 }
 // Bun 1.4.4 direct invocation requires --config=<file>; the separated spelling can exit 0 without running the entry.
 const configArg = (driver: string) => `--config=${join(dirname(driver), "bunfig.toml")}`
@@ -88,7 +104,8 @@ export function gitDiagnostic(stderr: string): string | undefined {
   const line = (lines.find((item) => /^(?:fatal|error):/i.test(item)) || lines[0])?.replace(/[\x00-\x1f\x7f]/g, " ")
   return line && line.length > 240 ? `${line.slice(0, 110)} … ${line.slice(-127)}` : line || undefined
 }
-export function gitRead(git: string, root: string, args: string[], timeout = 10_000, config?: LaunchDescription["gitConfig"]): string {
+class GitSampleDeadline extends Error {}
+function gitBytes(git: string, root: string, args: string[], timeout: number, config?: LaunchDescription["gitConfig"], unborn = false): Buffer {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)))
   if (config) {
     const names = Object.entries(GIT_PROFILE_PATHS) as Array<[keyof typeof GIT_PROFILE_PATHS, string]>
@@ -105,10 +122,14 @@ export function gitRead(git: string, root: string, args: string[], timeout = 10_
         { cwd: root, env, windowsHide: true, timeout, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
     } catch { throw new Error(`${label} could not start; check the selected executable and checkout`) }
   })()
+  if (result.exitedDueToTimeout) throw new GitSampleDeadline(`${label} did not finish within ${timeout} ms`)
+  if (unborn && result.exitCode === 1 && result.stdout.length === 0 && result.stderr.length === 0) return result.stdout
   const diagnostic = result.exitCode === 0 ? undefined : gitDiagnostic(result.stderr.toString())
   demand(result.exitCode === 0, `${label} ${result.exitCode === null ? `did not finish within ${timeout} ms` : `failed (exit ${result.exitCode})`}${diagnostic ? `: ${diagnostic}` : ""}`)
-  return result.stdout.toString()
+  return result.stdout
 }
+export const gitRead = (git: string, root: string, args: string[], timeout = 10_000, config?: LaunchDescription["gitConfig"]): string =>
+  gitBytes(git, root, args, timeout, config).toString()
 
 export function cleanCommit(root: string, git: string, config?: LaunchDescription["gitConfig"]): string {
   const commit = gitRead(git, root, ["rev-parse", "--verify", "HEAD^{commit}"], 10_000, config).trim()
@@ -123,11 +144,11 @@ async function listed(directory: string, optional: boolean) {
     throw error
   }
 }
-/** Filesystem name inventory only; do not descend through installed workspace links or into project data. */
-export async function checkCandidates(root: string, git: string, config?: LaunchDescription["gitConfig"]): Promise<{ elapsedMs: number; scanned: string[] }> {
+/** The source/load scan, held constant for Git and archive launches. Never descend into installed workspace links. */
+async function inventory(root: string) {
   const start = performance.now()
   const remaining = () => Math.floor(10_000 - (performance.now() - start))
-  const tick = () => demand(remaining() > 0, "source custody: candidate walk/tracked comparison exceeded 10 seconds")
+  const tick = () => demand(remaining() > 0, "source custody: candidate walk exceeded 10 seconds")
   const trackedScope = new Set<string>([SKILL, ...TRACKED])
   const candidate = new Map<string, string>()
   const add = (directory: string, name: string) => {
@@ -170,10 +191,8 @@ export async function checkCandidates(root: string, git: string, config?: Launch
         }
         demand(!item.isSymbolicLink(), `source custody: redirected in-scope path ${rel}`)
         if (item.isDirectory()) { if (await checkDirectory(path, false)) stack.push(path); continue }
-        if (CONFIG.test(item.name) || LOAD.test(item.name)) {
-          demand(item.isFile(), `source custody: unreadable/non-regular load candidate ${rel}`)
-          add(current, item.name)
-        }
+        if (CONFIG.test(item.name) || LOAD.test(item.name)) demand(item.isFile(), `source custody: unreadable/non-regular load candidate ${rel}`)
+        if (item.isFile()) add(current, item.name)
       }
     }
     trackedScope.add(repoPath(root, directory))
@@ -196,17 +215,8 @@ export async function checkCandidates(root: string, git: string, config?: Launch
           await configs(folder); await walk(join(folder, "src"), true)
         }
       }
-      place = "tracked comparison"; tick()
-      const paths = gitRead(git, root, ["ls-files", "--cached", "-z", "--", ...trackedScope], remaining(), config).split("\0").filter(Boolean)
-      const tracked = new Map<string, string>()
-      for (const path of paths) {
-        const key = pathKey(path)
-        demand(!tracked.has(key) || tracked.get(key) === path, `source custody: ambiguous tracked path ${path}`)
-        tracked.set(key, path)
-      }
-      for (const [key, path] of candidate) demand(tracked.has(key), `source custody: untracked load candidate ${path}`)
       tick()
-      return { elapsedMs: performance.now() - start, scanned: [...trackedScope] }
+      return { scanned: [...trackedScope], candidate }
     } catch (error) {
       if (error instanceof Error && error.message.startsWith("source custody:")) throw error
       throw new Error(`source custody: cannot inspect ${place}; untracked load candidates unresolved`)
@@ -219,6 +229,103 @@ export async function checkCandidates(root: string, git: string, config?: Launch
       timer = setTimeout(() => reject(new Error(`source custody: candidate walk timed out at ${place}`)), 10_000)
     })])
   } finally { clearTimeout(timer) }
+}
+
+function compareCandidates(candidate: Map<string, string>, index: string) {
+  const tracked = new Map<string, string>(), hidden = new Set<string>()
+  for (const row of index.split("\0").filter(Boolean)) {
+    const path = row.slice(2), status = row[0]!
+    const key = pathKey(path)
+    demand(!tracked.has(key) || tracked.get(key) === path, `source custody: ambiguous tracked path ${path}`)
+    tracked.set(key, path)
+    if (status === "S" || status !== status.toUpperCase()) hidden.add(key) // skip-worktree and assume-unchanged.
+  }
+  return { untracked: [...candidate].filter(([key]) => !tracked.has(key)).map(([, path]) => path),
+    excludedFromStatus: [...candidate].filter(([key]) => hidden.has(key)).map(([, path]) => path) }
+}
+
+/** Qualification only: do not hide an untracked source candidate in a clean release proof. */
+export async function checkCandidates(root: string, git: string, config?: LaunchDescription["gitConfig"]): Promise<{ elapsedMs: number; scanned: string[] }> {
+  const start = performance.now(), { scanned, candidate } = await inventory(root)
+  const left = Math.floor(10_000 - (performance.now() - start))
+  demand(left > 0, "source custody: candidate walk/tracked comparison exceeded 10 seconds")
+  const { untracked, excludedFromStatus } = compareCandidates(candidate, gitRead(git, root, ["ls-files", "-v", "-z", "--", ...scanned], left, config))
+  demand(!untracked.length, `source custody: untracked load candidate ${untracked[0]}`)
+  demand(!excludedFromStatus.length, `source custody: Git status excludes load candidate ${excludedFromStatus[0]}`)
+  return { scanned, elapsedMs: performance.now() - start }
+}
+
+const SOURCE_SAMPLE_MS = 10_000, CANDIDATE_HASH_LIMIT = 64 * 1024 * 1024
+export async function workingSource(root: string, git: string | undefined, config?: LaunchDescription["gitConfig"],
+  budget: { gitMs?: number; candidateBytes?: number } = {}): Promise<Pick<Build, "commit" | "source">> {
+  const { scanned, candidate } = await inventory(root) // A Git timeout cannot bypass the filesystem custody check.
+  let files = [...candidate.values()]
+  let commit: string | null = null
+  const digest = createHash("sha256")
+  const add = (bytes: string | Buffer) => { digest.update(`${Buffer.byteLength(bytes)}:`); digest.update(bytes) }
+  if (git) {
+    const deadline = performance.now() + (budget.gitMs ?? SOURCE_SAMPLE_MS)
+    const sample = (args: string[], unborn = false) => {
+      const left = Math.floor(deadline - performance.now())
+      if (left < 1) throw new GitSampleDeadline("source sampling deadline")
+      return gitBytes(git, root, args, left, config, unborn)
+    }
+    try {
+      demand(samePath(sample(["rev-parse", "--show-toplevel"]).toString().trim(), root), "driver is not in its own checkout")
+      const head = sample(["rev-parse", "--quiet", "--verify", "HEAD^{commit}"], true).toString().trim()
+      if (head) {
+        demand(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(head), "source receipt could not identify the checkout's Git commit")
+        commit = head
+      }
+      const { untracked, excludedFromStatus } = compareCandidates(candidate, sample(["ls-files", "-v", "-z", "--", ...scanned]).toString())
+      files = [...untracked, ...excludedFromStatus]
+      const status = sample(["status", "--porcelain=v1", "-z", "--untracked-files=no"])
+      if (commit && !status.length && !files.length) return { commit }
+      add(status)
+      if (status.length) {
+        const diff = ["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"]
+        add(sample([...diff, "--cached", ...(commit ? [commit] : []), "--"]))
+        add(sample([...diff, "--"]))
+      }
+    } catch (error) {
+      if (!(error instanceof GitSampleDeadline)) throw error
+      return { commit, source: { state: "dirty", digest: "unavailable", reason: "git-deadline" } }
+    }
+  }
+  const state = git ? "dirty" : "no-git"
+  add(JSON.stringify([state, commit]))
+  let left = budget.candidateBytes ?? CANDIDATE_HASH_LIMIT, partial = false
+  for (const relativePath of files.sort()) {
+    const file = join(root, relativePath)
+    const hash = createHash("sha256")
+    if (relativePath === APP_DECLARATION && (await lstat(file)).isSymbolicLink()) {
+      const target = await readlink(file)
+      demand(target === APP_DECLARATION_LINK, `source custody: redirected in-scope path ${relativePath}`)
+      hash.update(`link:${target}`)
+    } else {
+      await noRedirect(file)
+      const size = (await lstat(file)).size
+      if (size > left) {
+        partial = true; add(JSON.stringify([relativePath, "not hashed", size])); continue
+      }
+      left -= size
+      for await (const chunk of Bun.file(file).slice(0, size).stream()) hash.update(chunk)
+    }
+    add(JSON.stringify([relativePath, hash.digest("hex")]))
+  }
+  return { commit, source: { state, digest: digest.digest("hex"), ...(partial ? { partial: true, reason: "candidate-byte-limit" } : {}) } }
+}
+
+// A new launch is not a freeze: a bounded snapshot may be incomplete, but cannot erase evidence of a changed input
+// or replace the containing tree. A clean admission requires a second clean sample; an incomplete one is never clean.
+export function samePendingBuild(expected: Build, observed: Build): boolean {
+  if (!(samePath(expected.packageDir, observed.packageDir) && samePath(expected.entry, observed.entry) && samePath(expected.preload, observed.preload))) return false
+  if (expected.source?.digest === "unavailable") return observed.source?.state !== "no-git" &&
+    !(expected.commit && observed.commit && expected.commit !== observed.commit)
+  if (!expected.source || !observed.source) return !expected.source && !observed.source && expected.commit === observed.commit
+  if (expected.source.state !== observed.source.state || (expected.commit && observed.commit && expected.commit !== observed.commit)) return false
+  if (observed.source.digest === "unavailable") return true
+  return expected.commit === observed.commit && expected.source.digest === observed.source.digest && expected.source.partial === observed.source.partial
 }
 
 // The tested version is an advisory baseline, not the checkout's launch floor.
@@ -247,16 +354,19 @@ export async function validateBuild(directory?: string, selected?: LaunchDescrip
   demand(samePath(await realpath(process.execPath), launch.bun) && Bun.version === launch.bunVersion, "launch must use its recorded canonical Bun executable/version")
   const root = resolve(dirname(launch.driver), "..", "..", "..")
   demand(samePath(launch.driver, join(root, SKILL, "oc-interlink-v2.ts")), "driver is not in the bundled checkout layout")
-  demand(samePath(gitRead(launch.git, root, ["rev-parse", "--show-toplevel"], 10_000, launch.gitConfig).trim(), root), "driver is not in its own checkout")
+  // Only the containing checkout may claim a commit. An archive nested in someone's Git repo is still an archive.
+  const hasGit = await lstat(join(root, ".git")).then(() => true, (error: unknown) => {
+    if (record(error)?.code === "ENOENT") return false
+    throw error
+  })
+  const git = hasGit ? launch.git : undefined
   const packageDir = join(root, "packages", "cli"), entry = join(packageDir, "src", "index.ts")
   if (directory !== undefined) demand(isAbsolute(directory) && samePath(await realpath(directory).catch(() => ""), packageDir),
     "--package-dir must match this driver's checkout; invoke the other checkout's own driver")
-  const commit = cleanCommit(root, launch.git, launch.gitConfig)
-  gitRead(launch.git, root, ["ls-files", "--error-unmatch", "--", ...TRACKED], 10_000, launch.gitConfig)
   for (const file of TRACKED) {
     const full = join(root, file)
     await noRedirect(full)
-    demand((await lstat(full)).isFile(), `source custody: missing/non-regular tracked file ${file}`)
+    demand(await lstat(full).then((item) => item.isFile(), () => false), `source custody: missing/non-regular launch file ${file}`)
   }
   const workspace = record(JSON.parse(await readFile(join(root, "package.json"), "utf8")))
   checkNativeBun(workspace?.packageManager, launch.bunVersion, options?.quietBunNote)
@@ -266,6 +376,6 @@ export async function validateBuild(directory?: string, selected?: LaunchDescrip
   demand(pathWithin(join(root, "node_modules"), preload) || pathWithin(join(root, "packages", "tui", "node_modules"), preload),
     "installed native preload escapes the containing checkout; perform the fork's frozen install there")
   demand((await lstat(preload)).isFile(), "installed native preload is not a regular file")
-  await checkCandidates(root, launch.git, launch.gitConfig)
-  return { packageDir, entry, preload, commit }
+  const source = await workingSource(root, git, launch.gitConfig)
+  return { packageDir, entry, preload, ...source }
 }

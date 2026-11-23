@@ -1804,13 +1804,13 @@ describe("C1 managed external HTTP and generation isolation; zero server lifecyc
       expect(fixture.calls).toHaveLength(setup)
     } finally { Target.connect = connect }
   })
-  linuxTest("Linux managed watch paths refuse before HTTP or ledger effects rather than silently changing modality", async () => {
+  linuxTest("explicit Linux managed watch paths refuse before HTTP or ledger effects", async () => {
     const fixture = await serviceFixture("linux-watch-refusal")
     const before = fixture.calls.length
     const handles = ["--service-file", fixture.file, "--instance", fixture.target.address.instanceId,
       "--generation", fixture.target.address.generation, "--directory", PROJECT]
     const bytes = await readFile(join(homeDirectory(fixture.folder), "servers.json"), "utf8")
-    for (const args of [["task", ...handles, "--session", ROOT, "fixture"], ["watch", ...handles, "--session", ROOT],
+    for (const args of [["task", ...handles, "--session", ROOT, "--watch", "fixture"], ["watch", ...handles, "--session", ROOT],
       ["focus", ...handles, "--session", ROOT], ["repair-dependency", "--ledger", join(homeDirectory(fixture.folder), "servers.json"), "--dependency", "dep_fixture"]])
       await expect(main(args)).rejects.toThrow("Windows")
     expect(fixture.calls).toHaveLength(before)
@@ -1851,7 +1851,7 @@ describe("C1 managed external HTTP and generation isolation; zero server lifecyc
     const effects: WatchEffects = { probes: fixture.probes, death: async () => "unknown", build: async () => build, terminal: () => "fixture-wt.exe",
       launch: () => fixtureLaunch(scope.scratch), policy: async () => {},
       open: async () => { order.push(`open-before-prompts:${prompts()}`); return 0 }, spawn: () => { throw new Error("no runner in this fixture") },
-      sleep: async (ms) => { clock.now += ms }, now: () => clock.now, fetcher: fixture.fetcher }
+      sleep: async () => { clock.now += 120_000 }, now: () => clock.now, fetcher: fixture.fetcher }
     const connect = Target.connect
     Target.connect = async () => fixture.target
     const printed: string[] = []
@@ -1863,7 +1863,7 @@ describe("C1 managed external HTTP and generation isolation; zero server lifecyc
       const result = JSON.parse(printed[0]!)
       expect(order).toEqual(["open-before-prompts:0"])
       expect(prompts()).toBe(1)
-      expect(result.watch.unavailable).toContain("watch not acknowledged")
+      expect(result.watch.unavailable).toContain("Viewer acknowledgment not observed")
       expect(result.watch.receipt.dependencyState).toBe("lifecycle-ambiguous") // A viewer mark, not a work record.
       expect(result).toMatchObject({ admission: "accepted", delivery: "queue", generation: fixture.target.address.generation })
       expect(existsSync(fixture.ledger)).toBe(false)
@@ -1878,7 +1878,7 @@ describe("C1 managed external HTTP and generation isolation; zero server lifecyc
       const clock = { now: 1_800_000_000_000 } // The acknowledgement wait ends on this clock.
       const effects: WatchEffects = { probes: fixture.probes, death: async () => "unknown", terminal: () => "fixture-wt.exe", open: async () => 0,
         build: async () => fixtureBuild(), launch: () => fixtureLaunch(scope.scratch), policy: async () => {},
-        spawn: () => { throw new Error("no runner in this fixture") }, sleep: async (ms) => { clock.now += ms }, now: () => clock.now, fetcher: fixture.fetcher }
+        spawn: () => { throw new Error("no runner in this fixture") }, sleep: async () => { clock.now += 120_000 }, now: () => clock.now, fetcher: fixture.fetcher }
       if (failAt === "sample") fixture.state.activeFailures = 1 // Nothing is posted.
       if (failAt === "prompt") fixture.state.beforePrompt = async () => { await retiring(fixture) } // Lands; admission unknown.
       const connect = Target.connect

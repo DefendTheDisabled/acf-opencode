@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { demand, record } from "./wire.ts"
 
-export const WINDOWS_ONLY = "Tracked viewers require Windows. On Linux use --headless or --async for tasks, or status --session for a native attach recipe."
+export const WINDOWS_ONLY = "Tracked viewers require Windows. Run without a requested viewer, or use status --session for a native Linux attach recipe."
 export function requireWindows(): void { demand(process.platform === "win32", WINDOWS_ONLY) }
 export class PowerShellPolicyError extends Error {
   constructor() { super("PowerShell script execution blocked by Group Policy") }
@@ -83,7 +83,7 @@ export async function requirePrivateWindowsDirectories(directories: readonly Pri
     return { folder: folder.replace(/\//g, "\\").replace(/\\+$/, ""), protectedRoot }
   })
   const unavailable = ({ folder, protectedRoot }: PrivateDirectory) => new Error(
-    `cannot prove a private Windows directory: ${folder}; require a local fixed NTFS/ReFS folder owned by you, with only your SID and SYSTEM allowed${protectedRoot ? " and inheritance disabled" : ""}`)
+    `cannot prove a private Windows directory: ${folder}; require a local fixed NTFS/ReFS folder owned by you, with only your SID, SYSTEM and optionally built-in Administrators allowed${protectedRoot ? " and inheritance disabled" : ""}`)
   const evidence = await windowsProof("acl", { folders }, shell).catch((error: unknown) => {
     if (error instanceof PowerShellPolicyError) throw error
     throw directories.length === 1 ? unavailable(directories[0]!) :
