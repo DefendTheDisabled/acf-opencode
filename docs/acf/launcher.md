@@ -21,7 +21,9 @@ state/  cache/  tmp/                            OpenCode's state and cache; temp
 
 Each slot is a worktree of your clone, detached at one commit, with its own installed packages. One slot holds the
 _current_ build, the one that runs. The other holds the _previous_ build, or a _prepared_ one waiting to be applied.
-These are the folders the [first-run guide](first-run.md) uses, so the launcher can take over a home the guide made.
+These are the folders the [first-run guide](first-run.md) uses, so the launcher can take over a home made with the
+guide's steps, its `OPENCODE_DB` line included. Without that line the home's database is at
+`data/opencode/opencode-local.db`, and `install` refuses the home, saying how to copy the database to `data/acf.db`.
 
 ## Commands
 
