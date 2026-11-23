@@ -419,8 +419,19 @@ changes.
   write if the lock is held longer. Upstream can block every session for up to 5 seconds, then fails the write if the
   lock is still held.
 - **Bundled Interlink skill:** `acf/skills` ships the `/sub-instance-interlink` skill and its own command-line client,
-  separate from native Interlink. With them, agents reach a session by its ID, on their own service or another one, and
-  set up isolated test homes ([registering it](docs/acf/configuration.md#skills-bundled-with-the-fork)).
+  `oc-interlink-v2.ts`, separate from native Interlink. An agent loads the skill when it needs it and runs the client
+  with Bun. The client talks to a service over its HTTP interface, so it works whether or not native Interlink is on,
+  and it does not enforce native Interlink's permission rules: the skill tells agents not to use it to get around them.
+  With them, agents send messages and tasks to a session by its ID and collect a task's reply, on their own OpenCode
+  service or another one running on the same computer, and set up test homes: separate OpenCode folders, a new database
+  and a service, which the client starts for testing ([registering the
+  skill](docs/acf/configuration.md#skills-bundled-with-the-fork)). Test homes the client starts have no model-provider
+  credentials. For tests with a real provider, set up a separate home with the [first-run guide](docs/acf/first-run.md),
+  but instead of `acf auth login`, sign in with `/connect` only inside that home's own OpenCode window, titled
+  `ACF TEST HOME`; the client then reaches that home's service through the registration file the running service writes
+  in the home's state folder. The skill's [lifecycle
+  reference](acf/skills/sub-instance-interlink/references/instance-lifecycle-v2.md) describes this route. _Requirements_
+  lists what the client needs, and _Platform status_ how it was tested.
 - **For plugin authors:** the _Plugin API_ section of ACF-CHANGES.md lists what ACF adds. TUI plugins should read
   `ctx.client` each time they make a call: after a managed reconnect to a service that moved, it uses the new address
   and credentials, while a client kept in a variable, or a call already in flight, stays with the old service.
@@ -439,7 +450,15 @@ premise. ACF's plugins have their own repositories:
   is off until you name the project folders it covers:
   <https://github.com/DefendTheDisabled/stateful-agentic-modeling-system>
 - ISC, InterSession Coordination, which gives cooperating sessions on one machine a shared plan, an append-only message
-  log and a queue for work that needs to reserve machine time:
+  log and a queue for work that needs to reserve machine time. Installing ISC also installs its coordination console, a
+  view inside acf-opencode's terminal interface (TUI). Its jobs (a job is a group of sessions coordinating related work)
+  appear in the window's sidebar and in `/jobs`, with each job's messages and plan, and you can post to a job's message
+  log. It also lists the sessions of the window's service that are open in a tab or running, with actions such as going
+  to a session's tab, interrupting it or copying its ID. ISC's one `plugins` entry in the home-wide `opencode.jsonc`
+  gives the console to that home's TUI windows, on Windows and Linux, once you have closed the home's windows, restarted
+  its service and opened a window again. The console's _Open in new window_ action is Windows-only. ISC's README covers
+  the setup, where the console appears, the conditions it needs and how to leave it out with the TUI's own settings
+  file, `cli.json`:
   <https://github.com/DefendTheDisabled/intersession-coordination>
 
 ISC and Interlink do different jobs. The Interlink tool, part of this fork, sends messages or tasks to another top-level
@@ -465,11 +484,35 @@ existing OpenCode database.
 ## Requirements
 
 - [Git](https://git-scm.com).
-- [Bun](https://bun.sh) 1.4.4, the version `package.json` declares (`packageManager`). The source run described here
-  also works with Bun 1.4.2 (see _Platform status_), but the build and release scripts require `^1.4.4` and `bun run
-  typecheck` uses `bun check`, so use 1.4.4 for those. The launcher prepares a build only with the Bun version that
-  build declares.
+- [Bun](https://bun.sh) 1.4.4, the version `package.json` declares (`packageManager`) and the version this release was
+  tested with. The scripts that build or package OpenCode, such as `bun run build` in `packages/cli`, refuse Bun
+  versions before 1.4.4; `bun run typecheck` uses `bun check`, which Bun 1.4.2 lacks; the launcher prepares a build only
+  with the Bun version that build declares ([details](docs/acf/launcher.md)); and the bundled Interlink client starts
+  test homes and viewers only when it runs on Bun 1.4.4 itself, refusing before it sends anything. Installing packages,
+  running OpenCode from source and the client's commands that only contact a running service do not check the version.
 - [Node.js](https://nodejs.org) on `PATH` if you run the test suites; a few tests start it (tested with 24.12).
+- For the bundled Interlink client (see _Also changed_), only if you use it:
+  - [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`), and on Linux `ss` (from `iproute2`), on the `PATH` the
+    client runs with, for the test homes it starts itself. Without one of them it refuses to start the test home, with
+    `required local rg executable not found on the installed toolchain PATH` (or `ss` in place of `rg`); install it and
+    run the command again.
+  - On Windows, [Windows Terminal](https://github.com/microsoft/terminal) for tracked viewers. A tracked viewer is a
+    Windows Terminal tab in which the client opens OpenCode's terminal interface on a session; the client waits for the
+    tab to report that OpenCode has started there, and keeps a record of the tab until it closes. Tracked viewers are
+    Windows-only. On Windows, a `task` that waits for its result opens a viewer unless you pass `--headless` or
+    `--async` (or set `OPENCODE_INTERLINK_HEADLESS=1`). Without Windows Terminal, the client refuses such a `task`
+    before it sends anything, with
+    `declared Windows Terminal unavailable; continue headless; no listener or alternate terminal started`. Run it again
+    with `--headless`, which still waits for the reply, or with `--async`, which returns once the session has accepted
+    the task and leaves the reply for the client's `collect` command.
+  - On Windows, permission to run the client's bundled PowerShell scripts. The commands that start or retire (stop) test
+    homes, such as `serve`, `retire-instance` and a `task` that starts its own test home, and the viewer commands,
+    `watch`, `focus`, `repair-dependency` and a `task` that opens a viewer, run them to identify processes, the ports
+    they listen on and folder permissions. If a Group Policy setting stops those scripts from running, these commands
+    refuse with `PowerShell script execution blocked by Group Policy`; `watch` and a `task` that opens a viewer refuse
+    before they start or send anything. The client does not change machine or user policy, so these commands stay
+    unavailable until the policy allows the scripts. The skill's lifecycle reference covers retiring a test home, the
+    records the client keeps, and a test home or viewer left in an uncertain state.
 
 ## Get the source
 
@@ -576,9 +619,42 @@ run on upstream OpenCode v2.2.5.
   full run and passed 5 times alone, as it does on upstream v2.2.5.
 - The type check passes in every package.
 
-**Bun 1.4.2:** running from source works. The suites also ran with Bun 1.4.2 on both platforms, before this
-release's last code changes. Apart from the timeouts above, the only differences were 4 tests in `packages/script`
-that check for Bun 1.4.4 and fail on 1.4.2.
+**Bun 1.4.2:** before this release's last code changes, the suites also ran with Bun 1.4.2 on both platforms. Compared
+by failing test name with the Bun 1.4.4 runs, the only differences, apart from the timeouts above, were 4 tests in
+`packages/script` that check for Bun 1.4.4 and fail on 1.4.2. That was an earlier observation, not a supported setup:
+this release was tested with Bun 1.4.4 only (see _Requirements_ for which commands check the Bun version).
+
+**Bundled Interlink client** (`acf/skills/sub-instance-interlink`): its tests and test home runs are separate from the
+counts above. The full runs used Bun 1.4.4 on an earlier private copy of the client code this release ships, not on this
+release's tag; the Linux run was on a later revision of that copy than the Windows run, with more tests. Later changes,
+to how the client collects replies and to a test that its database readers close, were checked only with the tests they
+affect: on Windows, 250 pass, 2 skipped as Linux-only, 0 fail; on Linux, 57 pass and 0 fail in each of five runs. The
+live runs below were not repeated after those changes; one new run, the launcher install at the end of the Windows
+bullet, came after them.
+
+- Windows 10: 429 tests pass, 13 are skipped as tests for other platforms, 0 fail. A real test home was started with no
+  viewer (headless); the client gave it a task for a credential-free local test model that returns a fixed reply,
+  collected the reply and retired the test home. With a `.claude` or `.opencode` folder planted in a parent folder of
+  the test home or its project, where OpenCode could read it as configuration, the client refused before creating
+  anything; the fix is a location with no such folder above it. A later run, after those changes, used this repository's
+  code, installed through the launcher on a Windows user profile whose folders were redirected and whose path contains
+  spaces, starting with an empty Bun cache: the skill appeared in the list of available skills, its instructions loaded
+  only when an agent activated it, and the client stopped the test home it had started, after checking that its process
+  still matched the recorded process ID, start time, executable and arguments.
+- Ubuntu 24.04 under WSL 2 (ext4, an ordinary user, Linux Bun): 344 pass, 104 are skipped as Windows-only tests, 0 fail.
+  The same headless run passed, and so did an interrupt of a busy session and OpenCode's terminal interface attached by
+  hand to the test service with `--server`, which showed the reply; that is not a tracked viewer. On Linux the client
+  stops a test home's service only gracefully: if it cannot prove the process has exited, it does not kill it, and keeps
+  the test home recorded as held for the session that started it; the skill's lifecycle reference covers what that
+  session does next. Tests cover that case.
+- Tracked viewers (Windows only) have not passed their check. In the one real run, the Windows Terminal tab opened but
+  did not report within the client's 15-second limit that OpenCode had started there, so the client reported the outcome
+  as uncertain (`lifecycle-ambiguous`) and kept its record of the viewer; the skill's lifecycle reference covers
+  clearing that record. A `task` whose viewer's outcome is uncertain still sends its prompt and waits for the reply, so
+  don't send it again.
+
+TODO(release): rerun the client's tests, its test home runs and the redirected-profile install on the release tag, and
+the Windows Terminal viewer check, which has not passed yet.
 
 In a shallow clone, 2 tests that compare a file with an earlier ACF commit are skipped.
 
