@@ -1,19 +1,17 @@
 import { afterAll, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import os from "node:os"
 import path from "node:path"
 import { CodeRenderable, MarkdownRenderable, SyntaxStyle, TextTableRenderable, type Renderable } from "@opentui/core"
 import { createTestRenderer, ManualClock, setRendererCapabilities } from "@opentui/core/testing"
 import { clickedPath, clickedText } from "../../src/ui/path-click"
 import { reveal } from "../../src/ui/reveal"
 import { tableCellAt } from "../../src/ui/table-cell"
+import { fakeFiles, fixturePath } from "../fixture/fake-files"
 
-const root = mkdtempSync(path.join(os.tmpdir(), "table-paths-"))
-const folder = path.join(root, "my notes")
-mkdirSync(folder)
-const spaced = path.join(folder, "x y.txt")
-writeFileSync(spaced, "x")
-afterAll(() => rmSync(root, { recursive: true, force: true }))
+// A path this test controls, so what is drawn does not depend on the temp folder. A folder name starts with "_" on
+// purpose: outside code formatting, a table cell reads "\_" as an escape.
+const spaced = fixturePath("table", "_under", "my notes", "x y.txt")
+const fake = fakeFiles({ files: [spaced] })
+afterAll(() => fake[Symbol.dispose]())
 
 const alpha = "C:\\work\\notes\\alpha.txt"
 const beta = "C:\\work\\notes\\a very long folder name here\\beta.txt"
@@ -208,10 +206,12 @@ test("cells with padding on both axes", async () => {
   expect(await view.click(x, y - 1)).toBeUndefined() // padding row
 })
 
-test("a quoted path with spaces in a cell is read exactly and found", async () => {
+test("a quoted path with spaces in a cell's code span is read exactly and found", async () => {
   const where = process.platform === "win32" ? "win32" : "linux"
-  using view = await draw(`| File |\n| --- |\n| "${spaced}" |\n\nDone`, { width: 160, platform: where })
+  // Backticks keep every character as written, the backslash before "_under" included.
+  using view = await draw(`| File |\n| --- |\n| \`"${spaced}"\` |\n\nDone`, { width: 160, platform: where })
   const [x, y] = view.find("x y.txt")
+  expect(view.rows[y - 1]! + view.rows[y]!).toContain(`${path.sep}_under`)
   const candidates = await view.click(x, y)
   expect(candidates).toEqual([spaced])
   expect(await reveal(candidates!, { platform: where, run: async () => true })).toEqual({ type: "shown", path: spaced })
