@@ -1,12 +1,18 @@
 // ACF CP-ocp-104 §2.4: the asks list. The entry builder is pure; the rest runs the whole application against a fake
 // server: off reads nothing new, on lists only the questions this view's own prompt does not show, a chosen question
 // is answered in place for the session that asked, and a reconnection re-reads every active session's questions.
-import type { PermissionRequest, SessionInfo } from "@opencode/client"
+import type { FormInfo, PermissionRequest, SessionInfo } from "@opencode/client"
 import { describe, expect, test } from "bun:test"
 import { TextareaRenderable } from "@opentui/core"
-import { pendingAskLine, pendingAsks } from "../../../src/routes/session/pending-asks"
+import {
+  formTitle,
+  pendingAskLine,
+  pendingAsks,
+  pendingFormLine,
+  pendingForms,
+} from "../../../src/routes/session/pending-asks"
 import { createAppFixture } from "../../fixture/app"
-import { json } from "../../fixture/tui-client"
+import { createEventStream, json } from "../../fixture/tui-client"
 
 function info(id: string, title: string, input: { parentID?: string; agent?: string; projectID?: string } = {}) {
   return {
@@ -79,16 +85,92 @@ describe("pendingAsks", () => {
   })
 })
 
+function form(id: string, sessionID: string, input: Partial<FormInfo> = {}): FormInfo {
+  return {
+    id,
+    sessionID,
+    title: "Questions",
+    fields: [{ key: "q0", type: "string", title: "Deploy target", description: "Which environment should it go to?" }],
+    ...input,
+  }
+}
+
+describe("pendingForms", () => {
+  const sessions = new Map(
+    [
+      info("ses_root", "Root"),
+      info("ses_child", "Child work (@explore subagent)", { parentID: "ses_root", agent: "explore" }),
+      info("ses_peer", "Peer", { agent: "principal", projectID: "proj_other" }),
+      info("ses_peer_child", "Peer child (@explore subagent)", { parentID: "ses_peer", agent: "explore" }),
+    ].map((item) => [item.id, item]),
+  )
+  const lists = new Map<string, FormInfo[]>([
+    ["ses_child", [form("frm_child", "ses_child")]],
+    ["ses_peer", [form("frm_peer", "ses_peer")]],
+    ["ses_peer_child", [form("frm_peer_child", "ses_peer_child")]],
+  ])
+  const source = {
+    sessions: () => [...lists.keys()],
+    list: (id: string) => lists.get(id),
+    session: (id: string) => sessions.get(id),
+    project: (id: string) => (id === "proj_other" ? { canonical: "/work/other", name: "Other project" } : undefined),
+    root: (id: string) => sessions.get(id)?.parentID ?? id,
+  }
+
+  test("the notice banner lists forms outside this view's family, each with the root view that shows it", () => {
+    const forms = pendingForms(source, new Set(["ses_root", "ses_child"]))
+    expect(forms.map((item) => [item.form.id, item.root, item.place])).toEqual([
+      ["frm_peer", "ses_peer", "Peer"],
+      ["frm_peer_child", "ses_peer", "Peer › Peer child"],
+    ])
+    expect(pendingFormLine(forms[0]!)).toBe("Peer (principal) · Other project · Questions: Deploy target")
+  })
+
+  test("a subagent view shows no forms, so the notice banner lists its own family's too", () => {
+    expect(pendingForms(source, new Set()).map((item) => item.form.id)).toEqual([
+      "frm_child",
+      "frm_peer",
+      "frm_peer_child",
+    ])
+  })
+
+  test("what a form asks: its title, then its first shown question's header or the question itself", () => {
+    expect(formTitle(form("a", "s"))).toBe("Questions: Deploy target")
+    expect(formTitle(form("b", "s", { fields: [{ key: "q", type: "string", description: "Which\n  one?" }] }))).toBe(
+      "Questions: Which one?",
+    )
+    expect(
+      formTitle(
+        form("c", "s", {
+          title: "Connect Slack",
+          fields: [
+            { key: "token", type: "string", title: "Hidden", hidden: true },
+            { key: "workspace", type: "string", title: "Workspace" },
+          ],
+        }),
+      ),
+    ).toBe("Connect Slack: Workspace")
+    expect(
+      formTitle(form("d", "s", { title: "Approve", fields: [{ key: "ok", type: "boolean", title: "Approve" }] })),
+    ).toBe("Approve")
+  })
+})
+
 // The view is a root with one running child; a second root is running elsewhere. Both the child and the other root
-// have a question pending unless a test gives its own lists.
+// have a question pending unless a test gives its own lists. Forms wait only where a test gives them; a session given
+// forms is running.
 function server(
   state: { late: boolean; requests: string[]; replies: { path: string; body: unknown }[] },
-  lists: { mine?: PermissionRequest[]; peer?: PermissionRequest[] } = {},
+  lists: { mine?: PermissionRequest[]; peer?: PermissionRequest[]; forms?: Record<string, FormInfo[]> } = {},
 ) {
   const sessions: Record<string, SessionInfo> = {
     ses_view: info("ses_view", "My session"),
     ses_mine: info("ses_mine", "My child (@explore subagent)", { parentID: "ses_view", agent: "explore" }),
     ses_peer: info("ses_peer", "Peer work", { agent: "principal" }),
+    ses_peer_child: info("ses_peer_child", "Peer child (@explore subagent)", {
+      parentID: "ses_peer",
+      agent: "explore",
+    }),
   }
   const permissions = (): Record<string, PermissionRequest[]> => ({
     ses_view: [],
@@ -103,7 +185,13 @@ function server(
   return async (url: URL, request: Request) => {
     state.requests.push(url.pathname)
     if (url.pathname === "/api/session/active")
-      return json({ data: { ses_mine: { type: "running" }, ses_peer: { type: "running" } } })
+      return json({
+        data: {
+          ses_mine: { type: "running" },
+          ses_peer: { type: "running" },
+          ...Object.fromEntries(Object.keys(lists.forms ?? {}).map((id) => [id, { type: "running" }])),
+        },
+      })
     if (request.method === "POST" && url.pathname.endsWith("/reply")) {
       state.replies.push({ path: url.pathname, body: await request.json() })
       return new Response(null, { status: 204 })
@@ -114,7 +202,8 @@ function server(
     if (!match[2]) return json({ data: session })
     if (match[2] === "message") return json({ data: [], cursor: {} })
     if (match[2] === "permission") return json({ data: permissions()[session.id] ?? [] })
-    if (match[2] === "inbox" || match[2] === "form") return json({ data: [] })
+    if (match[2] === "form") return json({ data: lists.forms?.[session.id] ?? [] })
+    if (match[2] === "inbox") return json({ data: [] })
     return undefined
   }
 }
@@ -492,4 +581,188 @@ test("audit B4-01: foreign native grep consent shows the request's scope", async
   )
   expect(frame).toContain("path: private-root")
   expect(frame).toContain("include: *.case")
+})
+
+// Questions (forms) in the notice banner. A form row starts with "? ", names its place and continues after " · ";
+// the tab strip's own "?" (a tab waiting on a question) and the in-view form's question text are not rows.
+const questionRows = (frame: string) => frame.split("\n").filter((line) => /\? (My |Peer ).* · /.test(line))
+const QUESTION = "Which environment should it go to?"
+
+/** The server's announcement of a form, as `form()` builds it (the event feed's form type is its own). */
+function announced(
+  created: number,
+  input: { id: string; sessionID: string; title?: string },
+): Parameters<ReturnType<typeof createEventStream>["emit"]>[0] {
+  return {
+    id: `evt_${input.id}`,
+    created,
+    type: "form.created",
+    location: { directory: "/tmp/asks" },
+    data: {
+      form: {
+        id: input.id,
+        sessionID: input.sessionID,
+        title: input.title ?? "Questions",
+        fields: [{ key: "q0", type: "string", title: "Deploy target", description: QUESTION }],
+      },
+    },
+  }
+}
+
+test("notice banner: a question waiting in another session shows a row", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] }
+  await using app = await createAppFixture({
+    width: 120,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, { peer: [], forms: { ses_peer: [form("frm_peer", "ses_peer")] } }),
+  })
+  const frame = await app.waitForFrame((value) => questionRows(value).length > 0 && value.includes("mine.txt"), {
+    maxPasses: 200,
+  })
+  expect(questionRows(frame)).toHaveLength(1)
+  expect(questionRows(frame)[0]).toContain("? Peer work (principal) · Questions: Deploy target")
+  // The view's own child's permission is still this view's prompt, not a row.
+  expect(listed(frame)).toEqual([])
+})
+
+test("notice banner: a question in this view's own family is shown by the view, not as a row", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] }
+  await using app = await createAppFixture({
+    width: 120,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, { mine: [], forms: { ses_mine: [form("frm_mine", "ses_mine")] } }),
+  })
+  // The control: the other session's permission is a row; the child's question is the view's own form.
+  const frame = await app.waitForFrame(
+    (value) => value.includes("△ Peer work (principal)") && value.includes(QUESTION),
+    { maxPasses: 200 },
+  )
+  expect(questionRows(frame)).toEqual([])
+  expect(listed(frame)).toHaveLength(1)
+})
+
+test("notice banner: with no questions elsewhere, no question row", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] }
+  await using app = await createAppFixture({
+    width: 120,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state),
+  })
+  const frame = await app.waitForFrame((value) => value.includes("△ Peer work (principal)"), { maxPasses: 200 })
+  expect(questionRows(frame)).toEqual([])
+  expect(listed(frame)).toHaveLength(1)
+})
+
+// Off, the application reads no other session's questions; a question announced by event still reaches the client,
+// so only the switch keeps it out of the notice banner. On is the control. The server lists the question from the
+// moment it is announced, as a real one does.
+for (const on of [true, false])
+  test(`notice banner: pending_asks ${on ? "on lists" : "off gives no row for"} a question the client holds`, async () => {
+    const state = { late: false, requests: [] as string[], replies: [] }
+    const forms: Record<string, FormInfo[]> = {}
+    await using app = await createAppFixture({
+      width: 120,
+      config: { animations: false, ...(on ? { session: { pending_asks: true } } : {}) },
+      args: { sessionID: "ses_view" },
+      fetch: server(state, { peer: [], forms }),
+    })
+    await app.waitForFrame((value) => value.includes("mine.txt"), { maxPasses: 200 })
+    forms.ses_peer = [form("frm_peer", "ses_peer")]
+    app.events.emit(announced(1, { id: "frm_peer", sessionID: "ses_peer" }))
+    if (on) {
+      const frame = await app.waitForFrame((value) => questionRows(value).length > 0, { maxPasses: 200 })
+      expect(questionRows(frame)[0]).toContain("Questions: Deploy target")
+      return
+    }
+    await Bun.sleep(500)
+    const frame = await app.waitForFrame((value) => value.includes("mine.txt"), { maxPasses: 200 })
+    expect(questionRows(frame)).toEqual([])
+  })
+
+// A subagent's question is answered in its family's root view, so its row opens the root, in that root's tab: a new
+// tab the first time, the same tab again after.
+test("notice banner: choosing a question row opens the asking session's root, opening or focusing its tab", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] }
+  await using app = await createAppFixture({
+    width: 120,
+    height: 40,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, {
+      mine: [],
+      peer: [],
+      forms: { ses_peer_child: [form("frm_peer_child", "ses_peer_child")] },
+    }),
+  })
+  const choose = async () => {
+    const frame = await app.waitForFrame(
+      (value) => questionRows(value).some((line) => line.includes("Peer work › Peer child")),
+      { maxPasses: 200 },
+    )
+    const rows = frame.split("\n")
+    const y = rows.findIndex((line) => line.includes("Peer work › Peer child"))
+    await app.mockMouse.click(rows[y]!.indexOf("Peer work") + 1, y)
+  }
+  // The tab strip is the frame's first line.
+  const strip = (frame: string) => frame.split("\n")[0] ?? ""
+  await choose()
+  // Only the peer family's root view shows the child's question; the child's own view shows none.
+  const opened = await app.waitForFrame(
+    (value) => value.includes(QUESTION) && questionRows(value).length === 0 && strip(value).includes("Peer work"),
+    { maxPasses: 200 },
+  )
+  // Back to this view's tab: the row is there again; choosing it focuses the peer's tab rather than adding one.
+  const line = strip(opened)
+  await app.mockMouse.click(line.indexOf("My session") + 1, 0)
+  await choose()
+  const again = await app.waitForFrame(
+    (value) => value.includes(QUESTION) && questionRows(value).length === 0 && strip(value).includes("Peer work"),
+    { maxPasses: 200 },
+  )
+  expect(strip(again).split("Peer work").length - 1).toBe(1)
+  expect(strip(again).split("My session").length - 1).toBe(1)
+})
+
+test("notice banner: permission rows come first and the count covers question rows", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] }
+  await using app = await createAppFixture({
+    width: 120,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, {
+      mine: [],
+      peer: ["one.txt", "two.txt", "three.txt"].map((file, index) =>
+        ask(`per_peer_${index}`, "ses_peer", { action: "read", resources: [file] }),
+      ),
+      forms: { ses_peer: [form("frm_peer", "ses_peer")] },
+    }),
+  })
+  const frame = await app.waitForFrame((value) => listed(value).length === 3 && value.includes("+1 more"), {
+    maxPasses: 200,
+  })
+  expect(questionRows(frame)).toEqual([])
+})
+
+test("notice banner: a location's global form is the view's own, never a row", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] }
+  const forms: Record<string, FormInfo[]> = {}
+  await using app = await createAppFixture({
+    width: 120,
+    config: { animations: false, session: { pending_asks: true } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, { mine: [], forms }),
+  })
+  await app.waitForFrame((value) => value.includes("△ Peer work (principal)"), { maxPasses: 200 })
+  app.events.emit(announced(1, { id: "frm_global", sessionID: "global", title: "Global sign-in" }))
+  forms.ses_peer = [form("frm_peer", "ses_peer")]
+  app.events.emit(announced(2, { id: "frm_peer", sessionID: "ses_peer" }))
+  // The global form shows in this view, as before; the other session's question is the one row.
+  const frame = await app.waitForFrame((value) => value.includes("Global sign-in") && questionRows(value).length > 0, {
+    maxPasses: 200,
+  })
+  expect(questionRows(frame)).toHaveLength(1)
+  expect(frame).not.toContain("? global")
 })

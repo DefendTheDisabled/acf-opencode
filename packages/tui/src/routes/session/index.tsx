@@ -2053,6 +2053,7 @@ export function Session(props: {
             <box flexShrink={0}>
               <PendingAsksList
                 asks={foreignAsks().filter((ask) => ask.request.id !== answering())}
+                formOwners={formMembers()}
                 onSelect={(ask) => setAnswering(ask.request.id)}
               />
               {/* ACF CP-ocp-121 C19: open User Tasks, of other sessions and of this one. While a permission or form
