@@ -104,10 +104,15 @@ it started asynchronously still owe it results, that turn end is not its answer:
 subagent writes once those results are in is what reaches its caller. A background shell command the subagent starts
 counts the same way if the subagent marks it as one to wait for (`attach: true`). Upstream fixed the lost answer in
 v2.3.0 with a different design: a subagent reports to its caller each time it goes idle, and a report sent before its
-work is done is labelled as still running. Stopping a session also stops the subagents running under it; upstream's
-interrupt leaves background subagents running. [ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the full rules.
-
-<!-- TODO(release): CP-ocp-122 two-step interrupt: reword the Stop sentence above when it lands. -->
+work is done is labelled as still running. In the full TUI and in `opencode mini`, interrupting can take two steps. When
+the client can see that a running session has subagents working in the background, the first interrupt stops the
+session, and any subagent it is waiting on, but not those background subagents: they keep working, and a result sent
+back to the session can start it again. If the session is then idle and the client still sees subagents running under
+it, interrupting again stops them; the hint can say `interrupt subagents` (or `stop subagents` in `opencode mini`). If a
+result has already started the session again, the next interrupt follows these rules afresh. Otherwise, and always in
+the desktop app, an interrupt stops the session and its running subagents in one step. Upstream's interrupt stops only
+the session and leaves its background subagents running. [ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the full
+rules.
 
 #### Model profiles
 
@@ -161,10 +166,9 @@ need to see what each is doing and which one is waiting for you. Upstream's bott
 inactive subagents of a session, up to five rows high. The Sessions window shows the session tree, from the top session
 through its agents' tasks and subagents, ordered by recent activity, and marks sessions with a permission request or
 question waiting for you. Its other views list the background shell commands of the session and its subagents, and the
-current session's terminals. You can stop a running subagent or command from the window
+current session's terminals. From the window you can interrupt a shell command, a running subagent, or the subagents
+still running under an idle one; session rows follow the same interrupt rules as the prompt
 ([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)).
-
-<!-- TODO(release): CP-ocp-122: the window's Stop becomes Interrupt in both views; reword when it lands. -->
 
 ### Unattended work
 
