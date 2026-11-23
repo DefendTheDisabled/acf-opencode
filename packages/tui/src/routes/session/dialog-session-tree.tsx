@@ -18,6 +18,7 @@ import { useToast } from "../../ui/toast"
 import { useConfig } from "../../config"
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
+import { interruptStep } from "../../util/session-interrupt"
 import { formatSessionIdShort } from "../../util/session-id"
 import { stringWidth } from "../../util/string-width"
 import { sessionStatusGutter } from "../../component/dialog-session-list"
@@ -530,6 +531,9 @@ export function DialogSessionTree(
   const rowValue = (row: WindowRow) =>
     row.more ? MORE + row.more.key : row.fold ? FOLD + row.fold.key : row.session.id
   const synthetic = (id: string) => id.startsWith(FOLD) || id.startsWith(MORE)
+  // ACF CP-ocp-122: a running session, or an idle one with subagents still running under it.
+  const interruptible = (id: string) =>
+    data.session.status(id) === "running" || interruptStep(data.session, id) === "subagents"
   const toggle = (key: string, expand = !unfolded().has(key)) => {
     if (unfolded().has(key) === expand) return
     const next = new Set(unfolded())
@@ -963,19 +967,24 @@ export function DialogSessionTree(
         },
         {
           command: "session.tree.interrupt",
-          title: "stop",
+          // ACF CP-ocp-122: one word, "interrupt", in every view (CP-ocp-101 §4 item 9). A running session first, alone
+          // while subagents that would outlast it run under it; then those subagents, named in the title.
+          title: (option) =>
+            option && interruptStep(data.session, option.value) === "subagents" ? "interrupt subagents" : "interrupt",
           disabled: (option) =>
-            !option ||
-            synthetic(option.value) ||
-            option.value === rootID() ||
-            data.session.status(option.value) !== "running",
+            !option || synthetic(option.value) || option.value === rootID() || !interruptible(option.value),
           onTrigger: (option) => {
-            if (synthetic(option.value) || option.value === rootID() || data.session.status(option.value) !== "running")
-              return
-            // A failed stop is shown rather than left looking successful (CP-ocp-066 C-2).
-            void client.api.session
-              .interrupt({ sessionID: option.value })
-              .catch((error) => toast.show({ title: "Stop failed", message: errorMessage(error), variant: "error" }))
+            if (synthetic(option.value) || option.value === rootID() || !interruptible(option.value)) return
+            // A failed interrupt is shown rather than left looking successful (CP-ocp-066 C-2).
+            // The session-only interrupt resumes pending input as the prompt's does; the branch stop is called as before.
+            const sessionID = option.value
+            void (
+              interruptStep(data.session, sessionID) === "session"
+                ? client.api.experimental.session.interruptOwn({ sessionID, resume: true })
+                : client.api.session.interrupt({ sessionID })
+            ).catch((error) =>
+              toast.show({ title: "Interrupt failed", message: errorMessage(error), variant: "error" }),
+            )
           },
         },
         {

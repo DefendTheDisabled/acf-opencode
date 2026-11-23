@@ -294,6 +294,17 @@ export function createData(config: CreateDataInput) {
     })
   }
 
+  // ACF: CP-ocp-122. A subagent call's progress or result that lands while the session's transcript read is out can be
+  // overwritten by that read's older copy of the same row, and the interrupt key takes such calls as evidence once the
+  // transcript is current (`message.current`). Read again behind it, as a revert does: until a read has seen the call,
+  // the transcript is not current and the key keeps the branch stop. Other events leave the read alone.
+  function rereadAfterSubagentCall(sessionID: string, metadata: unknown) {
+    const key = `session.message:${sessionID}`
+    if (!isRecord(metadata) || typeof metadata.sessionID !== "string" || !sync.pending(key)) return
+    sync.invalidate(key)
+    refresh(() => result.session.message.sync(sessionID))
+  }
+
   // Runs `load` once a burst of same-key events goes quiet, so N events cost one refetch.
   const settling = new Map<string, ReturnType<typeof setTimeout>>()
   onCleanup(() => settling.forEach((timer) => clearTimeout(timer)))
@@ -1291,6 +1302,7 @@ export function createData(config: CreateDataInput) {
         message.editTool(event.data.sessionID, event.data.assistantMessageID, event.data.id, (tool) => {
           if (tool.state.status === "running") tool.state.metadata = event.data.metadata
         })
+        rereadAfterSubagentCall(event.data.sessionID, event.data.metadata)
         return
       case "session.tool.success":
         message.editTool(event.data.sessionID, event.data.assistantMessageID, event.data.id, (tool) => {
@@ -1305,6 +1317,7 @@ export function createData(config: CreateDataInput) {
           if (event.data.native) tool.native = { ...tool.native, ...event.data.native }
           tool.time.completed = event.created
         })
+        rereadAfterSubagentCall(event.data.sessionID, event.data.metadata)
         return
       case "session.tool.failed":
         message.editTool(event.data.sessionID, event.data.assistantMessageID, event.data.id, (tool) => {
@@ -2152,6 +2165,13 @@ export function createData(config: CreateDataInput) {
       message: {
         list(sessionID: string) {
           return store.session.message[sessionID] ?? []
+        },
+        // ACF: CP-ocp-122. Whether the session's transcript was read since the connection last came up, or the session
+        // was created on it, so events have kept it whole. A transcript held from an earlier connection may lack what
+        // happened while the stream was down; a disconnect clears this until the next read. Not reactive.
+        current(sessionID: string) {
+          const key = `session.message:${sessionID}`
+          return sync.has(key) && !sync.pending(key)
         },
         get(sessionID: string, messageID: string) {
           const messages = store.session.message[sessionID]

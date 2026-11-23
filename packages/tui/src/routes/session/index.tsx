@@ -94,7 +94,7 @@ import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
 import { denied, retrySessionSync } from "../../util/session-sync"
 import { abort } from "@opencode/util/abort"
-import { needsInterruptConfirmation } from "../../util/session-interrupt"
+import { interruptStep, needsInterruptConfirmation } from "../../util/session-interrupt"
 import { useToast } from "../../ui/toast"
 import stripAnsi from "strip-ansi"
 import { usePromptRef } from "../../context/prompt"
@@ -1773,14 +1773,20 @@ export function Session(props: {
   // dispatches stop its branch at once. Esc navigates here; the shared classifier retains the root prompt's Esc guard.
   // The route is keyed by session, so a first press never carries over to another session.
   const [stopArmedAt, setStopArmedAt] = createSignal(0)
+  const interruptTitle = () =>
+    interruptStep(data.session, route.sessionID) === "subagents" ? "Interrupt subagents" : "Interrupt session"
   const stopSubagent = (_input: string | undefined, event?: KeyEvent) => {
     const now = Date.now()
     const armed = stopArmedAt()
     if (!needsInterruptConfirmation(event) || (armed && now - armed < 5000)) {
       setStopArmedAt(0)
-      void client.api.session
-        .interrupt({ sessionID: route.sessionID, resume: true })
-        .catch((error) => toast.show({ title: "Stop failed", message: errorMessage(error), variant: "error" }))
+      // ACF CP-ocp-122: the subagent alone while subagents that would outlast it run under it; else its branch.
+      const input = { sessionID: route.sessionID, resume: true }
+      void (
+        interruptStep(data.session, route.sessionID) === "session"
+          ? client.api.experimental.session.interruptOwn(input)
+          : client.api.session.interrupt(input)
+      ).catch((error) => toast.show({ title: "Interrupt failed", message: errorMessage(error), variant: "error" }))
       return
     }
     setStopArmedAt(now)
@@ -1791,7 +1797,7 @@ export function Session(props: {
   Keymap.createLayer(() => ({
     enabled: subagentKeys,
     priority: 1,
-    commands: [{ id: "session.interrupt", title: "Interrupt session", group: "Session", run: stopSubagent }],
+    commands: [{ id: "session.interrupt", title: interruptTitle(), group: "Session", run: stopSubagent }],
   }))
   // That layer is off while a dialog is open, which the command palette is, so the palette cannot list it. With
   // upstream's default keys the interrupt is Esc, which goes to the parent here: this entry stops the subagent on screen.
@@ -1800,8 +1806,11 @@ export function Session(props: {
     commands: [
       {
         id: "session.interrupt",
-        title: "Interrupt session",
-        description: "Stop the subagent on screen",
+        title: interruptTitle(),
+        description:
+          interruptTitle() === "Interrupt subagents"
+            ? "Interrupt the subagents running under the subagent on screen"
+            : "Interrupt the subagent on screen",
         group: "Session",
         palette: true,
         bind: false,
