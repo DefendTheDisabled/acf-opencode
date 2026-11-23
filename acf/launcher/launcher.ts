@@ -912,10 +912,10 @@ function userContent(): { doc: Record<string, unknown>; text: string } | undefin
   })()
   const skills = value && typeof value === "object" ? (value as Record<string, unknown>).skills : undefined
   if (!value || typeof value !== "object" || Array.isArray(value) || (skills !== undefined && !(Array.isArray(skills) && skills.every((item) => typeof item === "string"))))
-    refuse(`OPENCODE_CONFIG_CONTENT in your environment is not a JSON object the launcher can add its skills entry to; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
+    refuse(`OPENCODE_CONFIG_CONTENT in your environment is not a JSON object whose skills, if any, is a list of strings: the launcher passes OpenCode the build's bundled skills by adding them to that document, and it can do that only to such an object. Move these settings into opencode.jsonc in the configuration folder that acf-update status prints, and unset the variable`)
   const doc = value as Record<string, unknown>
   if (opener.test(text) || opener.test(JSON.stringify(doc)))
-    refuse(`OPENCODE_CONFIG_CONTENT in your environment uses OpenCode's {env:...} or {file:...} references, which the launcher cannot carry through the document it rewrites; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
+    refuse(`OPENCODE_CONFIG_CONTENT in your environment uses OpenCode's {env:...} or {file:...} references: the launcher adds the build's bundled skills by rewriting that document, and OpenCode resolves those references in the text as you wrote it, so a rewrite could change what they resolve to. Move the settings that use them into opencode.jsonc in the configuration folder that acf-update status prints, where OpenCode resolves them as written, and keep only plain settings in the variable`)
   return { doc, text }
 }
 
@@ -1597,7 +1597,8 @@ function requireHome() {
 function platformCheck() {
   // The launcher identifies the service it stops from each process's command line, read on Windows from CIM and on Linux
   // from /proc; it has no such reader for macOS, so a switch there could not tell this home's service from another.
-  if (process.platform === "darwin") refuse("macOS is not supported yet: the launcher identifies the service it stops by reading process command lines, which it can do only on Windows and Linux")
+  if (process.platform === "darwin")
+    refuse("macOS is not supported: the launcher identifies the service it stops by process discovery. It implements Windows and Linux process discovery and was tested on Windows 10 and Ubuntu 24.04 under WSL 2. It does not implement macOS process discovery.")
 }
 
 function resolveRef(clone: string, ref: string) {
@@ -1873,6 +1874,15 @@ function cmdPath(file: string) {
   return inside(file, profile) ? `%USERPROFILE%${rest}` : rest
 }
 
+// Why a path cannot go into a .cmd file, for refusals: the characters at fault and the way round them. Deferred past acf.1:
+// a wrapper that keeps paths out of batch source (CP-ocp-118 §13).
+function cmdRefusal(what: string, file: string, remedy: string) {
+  const profile = os.homedir()
+  const rest = inside(file, profile) ? file.slice(profile.length) : file
+  const bad = [...new Set([...file].filter((ch) => /[%"^&!]/.test(ch)).concat([...rest].filter((ch) => /[^\x20-\x7e]/.test(ch))))]
+  return `${what} ${file} contains ${bad.map((ch) => `"${ch}"`).join(", ")}: the launcher's .cmd files run through cmd, which reads % ^ & ! and " itself and reads other characters in the console's code page, so they could not reach that path. ${remedy}`
+}
+
 function writeAtomic(file: string, text: string, mode?: number) {
   const temp = `${file}.${process.pid}.tmp`
   fs.writeFileSync(temp, text, mode === undefined ? undefined : { mode })
@@ -1884,8 +1894,8 @@ function writeWrappers(L: Layout, bun: string) {
   const entry = path.join(L.launcher, "launcher.ts")
   if (WIN) {
     const [b, launcher, script] = [cmdPath(bun), cmdPath(L.launcher), cmdPath(entry)]
-    if (!b) refuse(`Bun's path ${bun} has characters a .cmd file cannot carry; install Bun in a folder with plain letters and run install again`)
-    if (!launcher || !script) refuse(`the home folder ${L.home} has characters a .cmd file cannot carry; choose another with --home`)
+    if (!b) refuse(cmdRefusal("Bun's path", bun, "Install Bun in a folder whose path uses plain letters, digits, spaces and punctuation, and run install with that Bun."))
+    if (!launcher || !script) refuse(cmdRefusal("the home folder", L.home, "Choose a home folder with such characters only, with --home, for example C:\\acf-oc-home."))
     const head = `@echo off\r\nsetlocal DisableDelayedExpansion\r\n`
     const call = (verb: string) => `"${b}" --cwd "${launcher}" --no-env-file --no-install "${script}" ${verb}`
     writeAtomic(path.join(L.home, "acf.cmd"), `${head}set "ACF_CALLER_CWD=%CD%"\r\n${call("run")} %*\r\nexit /b %ERRORLEVEL%\r\n`)
@@ -1939,14 +1949,15 @@ async function install(args: string[]) {
   if (top.code !== 0 || !same(real(path.resolve(top.text)), clone))
     refuse(`run install from your clone of acf-opencode: bun --no-env-file --no-install acf/launcher/launcher.ts install <release>`)
   const checkHome = (home: string) => {
-    if (WIN && /[%"^&!]/.test(home)) refuse(`the home folder ${home} contains a character cmd treats specially (% " ^ & !); choose another with --home`)
-    if (WIN && !cmdPath(home)) refuse(`the home folder ${home} has characters a .cmd file cannot carry; choose another with --home`)
+    if (WIN && (/[%"^&!]/.test(home) || !cmdPath(home)))
+      refuse(cmdRefusal("the home folder", home, "Choose a home folder with plain letters, digits, spaces and punctuation only, with --home, for example C:\\acf-oc-home."))
     if (inside(home, clone) || same(home, clone)) refuse("the launcher home cannot be inside the clone: its slots are worktrees of the clone, and its data would sit in the clone's working tree, where Git commands such as git clean can delete it")
     homeReferences(home)
   }
   const requested = path.resolve(parsed.values["--home"] ?? path.join(os.homedir(), "acf-oc-home"))
   checkHome(requested)
-  if (WIN && !cmdPath(process.execPath)) refuse(`Bun's path ${process.execPath} has characters a .cmd file cannot carry; install Bun in a folder with plain letters`)
+  if (WIN && !cmdPath(process.execPath))
+    refuse(cmdRefusal("Bun's path", process.execPath, "Install Bun in a folder whose path uses plain letters, digits, spaces and punctuation, and run install with that Bun."))
   fs.mkdirSync(requested, { recursive: true })
   // The launcher records and checks the real folder, so a link changed later cannot point the home at other data.
   const home = real(requested)
@@ -2374,4 +2385,4 @@ if (import.meta.main) {
   )
 }
 
-export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, command, Stop, homeReferences }
+export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, cmdRefusal, command, Stop, homeReferences }

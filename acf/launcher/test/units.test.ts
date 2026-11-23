@@ -140,6 +140,16 @@ describe("small rules", () => {
     expect(() => internal.parseArgs(["ref", "other"], spec)).toThrow("usage")
     expect(() => internal.parseArgs(["ref", "--note"], spec)).toThrow("needs a value")
   })
+  test("cmdRefusal names the characters at fault and the way round them", () => {
+    const os = require("node:os") as typeof import("node:os")
+    const amp = internal.cmdRefusal("the home folder", "C:\\R&D\\acf", "Choose another.")
+    expect(amp).toContain('contains "&"')
+    expect(amp).toContain("Choose another.")
+    expect(internal.cmdRefusal("the home folder", "C:\\caf\u00e9 50%\\acf", "x")).toContain('contains "%", "\u00e9"')
+    // Inside the profile folder only the part below it counts for letters; cmd's own characters count anywhere.
+    expect(internal.cmdRefusal("the home folder", path.join(os.homedir(), "caf\u00e9"), "x")).toContain('contains "\u00e9"')
+  })
+
   test("cmdPath: plain paths pass, the profile prefix becomes %USERPROFILE%, characters cmd would change refuse", () => {
     const os = require("node:os") as typeof import("node:os")
     expect(internal.cmdPath("C:\\tools\\bun.exe")).toBe("C:\\tools\\bun.exe")
