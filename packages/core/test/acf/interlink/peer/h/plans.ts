@@ -1059,6 +1059,11 @@ const s74: Plan = {
     { step: "session", home: "a", as: "a.view" },
     own("a", "a.view", { links: "on" }, "linked.own"),
     { step: "clock", as: "linked.at" },
+    // The witness of S74's claim: the peer start's session, read first, then the native start's prompt, read still
+    // held, so the session was made before that prompt landed. K's worker prepares the peer start beside the resume, so
+    // the reading waits a moment after linking; the native prompt stays held until SLOW after it entered the hook.
+    { step: "elapse", ms: 2_000, why: "the worker's preparation runs beside K's resume; its session is made at once" },
+    { step: "probe", home: "a", item: "peer", as: "peer.linked" },
     { step: "probe", home: "a", prompt: "Fixture S74 local", as: "local.linked" },
     { step: "elapse", ms: SLOW + 5_000, why: "both held first prompts land" },
     { step: "probe", home: "a", prompt: "Fixture S74 local", as: "local.after" },
