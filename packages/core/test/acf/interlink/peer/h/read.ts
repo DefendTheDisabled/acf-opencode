@@ -6,6 +6,7 @@ import { inArray, isNotNull, isNull } from "drizzle-orm"
 import { drizzle } from "drizzle-orm/bun-sqlite"
 import { InterlinkPeerTables } from "@opencode/core/acf/interlink/peer/tables"
 import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
+import { SessionNotice } from "@opencode/core/session/notice"
 import { SessionInboxTable, SessionMessageTable } from "@opencode/core/session/sql"
 
 export type Scope = typeof InterlinkPeerTables.ScopeTable.$inferSelect
@@ -34,6 +35,12 @@ export interface KRows {
    * ID, in the session inbox or the transcript, read through native's declarations (K-FI-NH4 (p)'s absence).
    */
   readonly peerInputs: readonly PeerInput[]
+  /**
+   * Native's own record of each `_acf_interlink` row's input, by the row's ID: its entry in the session inbox, or
+   * once promoted its stored message. Promotion clears the row's `payload` (`il/projectors.ts:58-65`, the presence
+   * settler `il/rows.ts:92-110`), so a verdict reads an input's text and markers here, never from the row.
+   */
+  readonly native: Readonly<Record<string, NativeInput>>
 }
 
 export interface PeerInput {
@@ -41,6 +48,20 @@ export interface PeerInput {
   readonly inbox: boolean
   readonly transcript: boolean
 }
+
+export interface NativeInput {
+  readonly where: "inbox" | "transcript"
+  readonly text: string
+  /** Native's stored-notice marker (`SessionNotice.KEY`): set only for a passive notice, which never wakes. */
+  readonly stored: boolean
+}
+
+type Carried = { readonly text?: unknown; readonly metadata?: Readonly<Record<string, unknown>> } | null
+const nativeOf = (where: NativeInput["where"], carried: Carried): NativeInput => ({
+  where,
+  text: typeof carried?.text === "string" ? carried.text : "",
+  stored: carried?.metadata?.[SessionNotice.KEY] !== undefined,
+})
 
 /** K's rows from an open connection. Every statement is K's declaration; nothing is written. */
 export function rows(client: Database): KRows {
@@ -87,18 +108,36 @@ export function rows(client: Database): KRows {
       .where(inArray(SessionMessageTable.id, inputIDs))
       .all(),
   )
+  const localRows = !tables.has("_acf_interlink")
+    ? []
+    : present.peerColumns
+      ? db.select().from(table).where(isNull(table.peer_service)).all()
+      : db.select().from(native).all()
+  const ids = [...peerRows, ...localRows].map((row) => row.id)
+  const entries: Record<string, NativeInput> = {}
+  if (ids.length > 0 && tables.has("session_message"))
+    for (const row of db
+      .select({ id: SessionMessageTable.id, data: SessionMessageTable.data })
+      .from(SessionMessageTable)
+      .where(inArray(SessionMessageTable.id, ids))
+      .all())
+      entries[row.id] = nativeOf("transcript", row.data as Carried)
+  if (ids.length > 0 && tables.has("session_inbox"))
+    for (const row of db
+      .select({ id: SessionInboxTable.id, payload: SessionInboxTable.payload })
+      .from(SessionInboxTable)
+      .where(inArray(SessionInboxTable.id, ids))
+      .all())
+      entries[row.id] = nativeOf("inbox", row.payload as Carried)
   return {
     present,
     scopes: present.scope ? db.select().from(InterlinkPeerTables.ScopeTable).all() : [],
     receipts: present.receipts ? db.select().from(InterlinkPeerTables.ReceiptTable).all() : [],
     outbox: present.outbox ? db.select().from(InterlinkPeerTables.OutboxTable).all() : [],
     peerRows,
-    localRows: !tables.has("_acf_interlink")
-      ? []
-      : present.peerColumns
-        ? db.select().from(table).where(isNull(table.peer_service)).all()
-        : db.select().from(native).all(),
+    localRows,
     peerInputs: inputIDs.map((id) => ({ id, inbox: inbox.has(id), transcript: transcript.has(id) })),
+    native: entries,
   }
 }
 

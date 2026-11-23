@@ -5,13 +5,16 @@
 // from a snapshot of the database. Synthetic IDs only.
 import { expect } from "bun:test"
 import path from "node:path"
-import { eq, sql } from "drizzle-orm"
+import { eq, inArray, sql } from "drizzle-orm"
 import { Effect, Exit } from "effect"
 import { peerDefaults } from "@opencode/core/acf/interlink/contract"
 import type { EndEvidence, EnrollmentFact, Validity } from "@opencode/core/acf/interlink/network/contract"
 import { InterlinkPeerStatus } from "@opencode/core/acf/interlink/peer/status"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
-import { SessionInboxTable } from "@opencode/core/session/sql"
+import { Bus } from "@opencode/core/bus"
+import { Database } from "@opencode/core/database/database"
+import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionInboxTable, SessionMessageTable } from "@opencode/core/session/sql"
 import { tmpdir } from "../../../fixture/tmpdir"
 import {
   CONTEXT,
@@ -194,6 +197,24 @@ const endNow = (made: Made) =>
   Effect.gen(function* () {
     expect(yield* made.lifetime.apply(PEER, CONTEXT, ENDED)).toBe("ended")
   })
+/**
+ * Native's real admission of an Interlink row, then native's real promotion, as the recipient's next turn does: the
+ * row reads `read` with its `payload` cleared (`il/projectors.ts:58-65`), and only native's record keeps the input.
+ */
+const delivered = (made: Made, recipient: string, id: string) =>
+  Effect.gen(function* () {
+    yield* made.rowPart.admitUnder(recipient as never, id as never)
+    const { db } = yield* Database.Service
+    const bus = yield* Bus.Service
+    yield* SessionInbox.promote(db, bus, recipient as never, "steer")
+    const row = yield* made.base.db
+      .select()
+      .from(Rows)
+      .where(eq(Rows.id, id as never))
+      .get()
+      .pipe(Effect.orDie)
+    expect([row?.admitted, row?.payload]).toEqual(["read", null])
+  })
 const home = parts("linked", { validity: validityDouble(() => valid).read })
 const ZERO = { scopes: 1, unswept: 0, receipts: 0, pending: 0, open: 0, due: 0, copies: 0 }
 /** N's retired fact on this home; K's status reads only its kind and `revokedAt`. */
@@ -280,27 +301,30 @@ routes.live(
 routes.live("K-H-PASSIVE and its control: one passive delivery notice after a retry, none after a first success", () =>
   Effect.gen(function* () {
     const made = yield* home
+    const holder = yield* session
+    // The notice through K's own producer, native's real admission and native's real promotion (as A's caller's
+    // next turn would): the row's `payload` is gone, so passiveness is read from native's record by the notice's ID.
     const atA = (attempts: number, wake: boolean | undefined) =>
       Effect.gen(function* () {
         yield* reset(made)
-        yield* outItem(made, { id: M, kind: "message", attempts, ...(wake === undefined ? {} : { told: N }) })
-        if (wake !== undefined)
-          yield* local(made, {
-            id: N,
-            kind: "notice",
-            notice: "delivery",
-            task: M,
-            recipient_session: LOCAL,
-            admitted: "admitted",
-            payload: {
-              type: "synthetic",
-              text: "x",
-              description: "Interlink: delivery",
-              metadata: {},
-              delivery: "steer",
-              wake,
-            },
-          })
+        const id =
+          wake === undefined
+            ? undefined
+            : yield* made.rowPart.notice({
+                kind: "delivery",
+                recipient: holder,
+                task: M as never,
+                text: "Interlink message was delivered (fixture)",
+                passive: !wake,
+              })
+        yield* outItem(made, {
+          id: M,
+          kind: "message",
+          attempts,
+          local_session: holder,
+          ...(id === undefined ? {} : { told: id }),
+        })
+        if (id !== undefined) yield* delivered(made, holder, id)
         return yield* rowsNow(made)
       })
     yield* reset(made)
@@ -1098,46 +1122,82 @@ routes.live(
       const prek = yield* rowsNow(made)
       yield* outItem(made, { id: N, kind: "notice", notice_key: "close", task: T, peer_service: A })
       const reported = yield* rowsNow(made)
-      // A in each designed order, its notices in K's words (`InterlinkText.peer`): B's report under its own ID N, and
-      // in the reconcile-first order the round's notice before it, the report then passive, about an earlier state.
-      const notice = (value: { id: string; text: string; wake: boolean; at: number; peer?: boolean }) =>
-        local(made, {
-          id: value.id,
-          kind: "notice",
-          notice: value.peer === true ? "stopped" : "delivery",
-          task: T,
-          sender_session: null,
-          recipient_session: LOCAL,
-          admitted: "admitted",
-          time_created: value.at,
-          ...(value.peer === true ? { peer_service: PEER, peer_context: CONTEXT } : {}),
-          payload: {
-            type: "synthetic",
-            text: value.text,
-            description: "Interlink: fixture",
-            metadata: {},
-            delivery: "steer",
-            wake: value.wake,
-          },
+      // A in each designed order, every input through K's producers and native's real admission and promotion (A's
+      // caller ran a turn, so each row's `payload` is cleared): B's report under its own ID N, its text in K's words
+      // (`InterlinkText.peer.closed`, with the merge's history label when passive), and in the reconcile-first order
+      // the round's notice from K's own producer (`rowPart.notice`, waking).
+      const caller = yield* session
+      const report = (id: string, passive: boolean, at: number) =>
+        Effect.gen(function* () {
+          const text = InterlinkText.peer.closed(T, "FixtureB", "stopped")
+          const history = passive ? ` ${InterlinkText.peer.history.earlier}` : ""
+          yield* local(made, {
+            id,
+            kind: "notice",
+            notice: "stopped",
+            task: T,
+            sender_session: null,
+            recipient_session: caller,
+            admitted: "pending",
+            time_created: at,
+            peer_service: PEER,
+            peer_context: CONTEXT,
+            payload: {
+              type: "synthetic",
+              text: `[Interlink notice · from FixtureB · task ${T}]${history}\n${text}`,
+              description: "Interlink: notice FixtureB",
+              metadata: {},
+              delivery: "steer",
+              wake: !passive,
+            },
+          })
+          yield* delivered(made, caller, id)
         })
-      const label = "[Interlink notice · fixture]"
-      const closedOn = `${label}\n${InterlinkText.peer.closed(T, "FixtureB", "stopped")}`
-      const earlier = `${label} ${InterlinkText.peer.history.earlier}\n${InterlinkText.peer.closed(T, "FixtureB", "stopped")}`
-      const round = InterlinkText.peer.reconciled("FixtureB", NOW, [
-        InterlinkText.peer.reconcile.closed(T, "stopped", NOW),
-      ])
-      const atA = (order: "report" | "reconcile" | "both" | "late-round" | "elsewhere") =>
+      const round = (at: number, passive = false) =>
+        Effect.gen(function* () {
+          const id = yield* made.rowPart.notice({
+            kind: "delivery",
+            recipient: caller,
+            task: T as never,
+            text: InterlinkText.peer.reconciled("FixtureB", NOW, [
+              InterlinkText.peer.reconcile.closed(T, "stopped", NOW),
+            ]),
+            passive,
+            bare: true,
+          })
+          yield* setRow(made, id, { time_created: at })
+          yield* delivered(made, caller, id)
+        })
+      const atA = (
+        order:
+          | "report"
+          | "reconcile"
+          | "both"
+          | "late-round"
+          | "elsewhere"
+          | "woke-twice"
+          | "quiet-round"
+          | "passive-only",
+      ) =>
         Effect.gen(function* () {
           yield* reset(made)
-          yield* outItem(made, { id: T, kind: "task", task_state: "stopped" })
-          if (order === "report" || order === "both")
-            yield* notice({ id: N, text: closedOn, wake: true, at: NOW + 1_000, peer: true })
-          if (order === "elsewhere") yield* notice({ id: Q, text: closedOn, wake: true, at: NOW + 1_000, peer: true })
-          if (order === "reconcile" || order === "late-round") {
-            yield* notice({ id: C, text: round, wake: true, at: order === "reconcile" ? NOW : NOW + 2_000 })
-            yield* notice({ id: N, text: earlier, wake: false, at: NOW + 1_000, peer: true })
+          // Each order is its own home: native's record of an earlier order's report under the same ID goes too, or its
+          // first admission would win by ID.
+          for (const table of [SessionInboxTable, SessionMessageTable])
+            yield* made.base.db
+              .delete(table)
+              .where(inArray(table.id, [N, Q] as never))
+              .run()
+              .pipe(Effect.orDie)
+          yield* outItem(made, { id: T, kind: "task", task_state: "stopped", local_session: caller })
+          if (order === "report" || order === "both") yield* report(N, false, NOW + 1_000)
+          if (order === "elsewhere") yield* report(Q, false, NOW + 1_000)
+          if (order === "passive-only") yield* report(N, true, NOW + 1_000)
+          if (order === "reconcile" || order === "late-round" || order === "woke-twice" || order === "quiet-round") {
+            yield* round(order === "late-round" ? NOW + 2_000 : NOW, order === "quiet-round")
+            yield* report(N, order !== "woke-twice", NOW + 1_000)
           }
-          if (order === "both") yield* notice({ id: C, text: round, wake: true, at: NOW + 2_000 })
+          if (order === "both") yield* round(NOW + 2_000)
           return yield* rowsNow(made)
         })
       const ctl = observe({
@@ -1149,9 +1209,16 @@ routes.live(
       expect(expectPass("K-CTL-6", reconciledFirst).checks.at(-1)).toContain("A, reconcile first")
       expectFail("K-CTL-6", withRows(ctl, { b: prek }), "the one missing report")
       expectFail("K-CTL-6", withRows(ctl, { "b.prek": reported }), "no report written")
-      expectFail("K-CTL-6", withRows(ctl, { a: yield* atA("both") }), "A, report first")
+      expectFail("K-CTL-6", withRows(ctl, { a: yield* atA("both") }), "A, reconcile first")
       expectFail("K-CTL-6", withRows(ctl, { a: yield* atA("late-round") }), "A, reconcile first")
+      expectFail("K-CTL-6", withRows(ctl, { a: yield* atA("woke-twice") }), "A, reconcile first")
+      expectFail("K-CTL-6", withRows(ctl, { a: yield* atA("quiet-round") }), "A, reconcile first")
+      expectFail("K-CTL-6", withRows(ctl, { a: yield* atA("passive-only") }), "A, report first")
       expectFail("K-CTL-6", withRows(ctl, { a: yield* atA("elsewhere") }), "recorded under its own ID")
+      // Every A input above is promoted: no row keeps its payload, so nothing read it from there.
+      const promoted = yield* atA("reconcile")
+      expect([...promoted.peerRows, ...promoted.localRows].every((row) => row.payload === null)).toBe(true)
+      expect(Object.values(promoted.native).map((entry) => entry.where)).toEqual(["transcript", "transcript"])
     }),
 )
 
