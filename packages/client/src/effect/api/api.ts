@@ -1824,6 +1824,15 @@ export type ExperimentalSessionLogOperation<E = never> = (
   input: ExperimentalSessionLogInput,
 ) => Stream.Stream<ExperimentalSessionLogOutput, E>
 
+export type ExperimentalSessionInterruptOwnInput = {
+  readonly sessionID: Session.ID
+  readonly resume?: boolean | undefined
+}
+export type ExperimentalSessionInterruptOwnOutput = { readonly interrupted: boolean }
+export type ExperimentalSessionInterruptOwnOperation<E = never> = (
+  input: ExperimentalSessionInterruptOwnInput,
+) => Effect.Effect<ExperimentalSessionInterruptOwnOutput, E>
+
 export interface ExperimentalSessionApi<E = never> {
   readonly stats: ExperimentalSessionStatsOperation<E>
   readonly import: ExperimentalSessionImportOperation<E>
@@ -1839,6 +1848,7 @@ export interface ExperimentalSessionApi<E = never> {
     }
   }
   readonly log: ExperimentalSessionLogOperation<E>
+  readonly interruptOwn: ExperimentalSessionInterruptOwnOperation<E>
 }
 
 export type MessageListInput = {

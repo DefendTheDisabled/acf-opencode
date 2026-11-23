@@ -50,6 +50,8 @@ export const execution = {
   wakes: [] as string[],
   interrupts: [] as { readonly sessionID: string; readonly resume: boolean }[],
   hold: undefined as Deferred.Deferred<void> | undefined,
+  /** ACF CP-ocp-122: sessions whose interrupt reports that it stopped a run; any other interrupt stopped nothing. */
+  accepts: new Set<string>(),
 }
 
 const executionNode = makeGlobalNode({
@@ -70,7 +72,7 @@ const executionNode = makeGlobalNode({
         Effect.gen(function* () {
           execution.interrupts.push({ sessionID, resume: options?.resume === true })
           if (execution.hold !== undefined) yield* Deferred.await(execution.hold)
-          return false
+          return execution.accepts.has(sessionID)
         }),
       awaitIdle: () => Effect.void,
     }),

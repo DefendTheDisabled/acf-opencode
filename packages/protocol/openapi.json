@@ -4465,6 +4465,83 @@
         "summary": "Interrupt session execution"
       }
     },
+    "/api/experimental/session/{sessionID}/interrupt-own": {
+      "post": {
+        "tags": ["session"],
+        "operationId": "experimental.session.interruptOwn",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "resume",
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": ["true", "false"]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "SessionInterruptOwnResponse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInterruptOwnResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Interrupt this session's own execution and leave running the subagents under it that it is not waiting on: their results are delivered to the session as usual and may start it again. A subagent call the session is waiting on is interrupted with it. Returns interrupted=true when an active execution was interrupted and false for the idle no-op. When resume=true, execution resumes pending steering input, subagent results included.",
+        "summary": "Interrupt only the session's own execution"
+      }
+    },
     "/api/session/{sessionID}/background": {
       "post": {
         "tags": ["session"],
@@ -26852,6 +26929,17 @@
           }
         },
         "required": ["data"],
+        "additionalProperties": false
+      },
+      "SessionInterruptOwnResponse": {
+        "type": "object",
+        "properties": {
+          "interrupted": {
+            "type": "boolean",
+            "description": "Whether an active execution owned by this OpenCode process was interrupted."
+          }
+        },
+        "required": ["interrupted"],
         "additionalProperties": false
       },
       "SessionInterruptResponse": {
