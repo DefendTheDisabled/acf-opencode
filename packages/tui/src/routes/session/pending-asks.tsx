@@ -3,13 +3,14 @@
 // from wherever they are. Selecting one opens the native permission prompt for that request; its reply goes to the
 // asking session. Questions (forms) waiting elsewhere are listed too: a form is answered only in its family's root
 // view, so selecting one opens that view rather than answering here, finding the root when it is selected.
-import { createMemo, createSignal, For, Show } from "solid-js"
+import { createMemo, createSignal, For, onCleanup, Show } from "solid-js"
 import type { FormInfo, PermissionRequest, SessionInfo } from "@opencode/client"
 import { useConfig } from "../../config"
 import { useData } from "../../context/data"
 import { useRoute } from "../../context/route"
 import { useTheme } from "../../context/theme"
 import { SplitBorder } from "../../ui/border"
+import { useToast } from "../../ui/toast"
 import { permissionPresentation } from "../../util/permission"
 import { projectName } from "../../util/project"
 import { oneLine } from "../../util/user-tasks"
@@ -168,15 +169,16 @@ export function usePendingForms(own: () => readonly string[] | undefined) {
 /**
  * The family root of `sessionID`, loading through the client's session read any ancestor it has no info for. The
  * cached walk (`data.session.root`) stops at the first ancestor still loading and names it, a subagent that cannot
- * show the form; this walk waits for it. An ancestor that cannot be read ends the walk at the last session it read.
+ * show the form; this walk waits for it. It names a root only on reaching a loaded session with no parent: when an
+ * ancestor cannot be read, or the ancestry loops, there is no root to open and it returns nothing.
  */
 export async function familyRoot(
   source: { get: (sessionID: string) => SessionInfo | undefined; sync: (sessionID: string) => Promise<void> },
   sessionID: string,
 ) {
   const seen = new Set<string>()
-  const walk = async (current: string, found: string): Promise<string> => {
-    if (seen.has(current)) return found
+  const walk = async (current: string): Promise<string | undefined> => {
+    if (seen.has(current)) return undefined
     seen.add(current)
     const info =
       source.get(current) ??
@@ -184,29 +186,35 @@ export async function familyRoot(
         () => source.get(current),
         () => undefined,
       ))
-    if (!info) return found
+    if (!info) return undefined
     if (!info.parentID) return current
-    return walk(info.parentID, current)
+    return walk(info.parentID)
   }
-  return walk(sessionID, sessionID)
+  return walk(sessionID)
 }
 
 /**
  * Opens a question's view: the asking session's family root, found when it is selected, so a row or a dialog entry
- * shown while that family was still loading still opens the view that shows the form. Only the latest selection
- * opens, should an earlier one resolve after it.
+ * shown while that family was still loading still opens the view that shows the form. One opener per session view,
+ * shared by its notice banner and its command: only the latest selection opens, should an earlier one resolve after
+ * it, and leaving the view drops a selection still waiting, so it cannot take the window back. When there is no root
+ * to open the view stays where it is and says so; choosing the question again tries again.
  */
 export function useOpenPendingForm() {
   const data = useData()
   const route = useRoute()
+  const toast = useToast()
   const latest = { turn: 0 }
+  onCleanup(() => latest.turn++)
   return (item: PendingForm) => {
     const turn = ++latest.turn
     void familyRoot(
       { get: (id) => data.session.get(id), sync: (id) => data.session.sync(id) },
       item.form.sessionID,
     ).then((root) => {
-      if (turn === latest.turn) route.navigate({ type: "session", sessionID: root })
+      if (turn !== latest.turn) return
+      if (root) return route.navigate({ type: "session", sessionID: root })
+      toast.show({ message: "Couldn't open this question's session", variant: "error", duration: 3000 })
     })
   }
 }
@@ -240,15 +248,16 @@ export function pendingOption(item: PendingItem) {
 /**
  * Up to three rows of the notice banner's questions, each permission row with an optional compact held-work line,
  * then a count. Permission rows come first and answer in place (`onSelect`); form rows follow and open the asking
- * session's root view. `forms` are the questions waiting outside this view (`usePendingForms`). No pending: no rows.
+ * session's root view through the view's one opener (`openForm`, from `useOpenPendingForm`). `forms` are the
+ * questions waiting outside this view (`usePendingForms`). No pending: no rows.
  */
 export function PendingAsksList(props: {
   asks: readonly PendingAsk[]
   forms?: readonly PendingForm[]
   onSelect: (ask: PendingAsk) => void
+  openForm: (item: PendingForm) => void
 }) {
   const theme = useTheme()
-  const openForm = useOpenPendingForm()
   const forms = () => props.forms ?? []
   const total = () => props.asks.length + forms().length
   const [hover, setHover] = createSignal<string>()
@@ -307,7 +316,7 @@ export function PendingAsksList(props: {
                   <box
                     onMouseOver={() => setHover(id)}
                     onMouseOut={() => setHover(undefined)}
-                    onMouseUp={() => openForm(item())}
+                    onMouseUp={() => props.openForm(item())}
                     backgroundColor={
                       hover() === id ? theme.decrease(theme.background.raised.base) : theme.background.raised.base
                     }

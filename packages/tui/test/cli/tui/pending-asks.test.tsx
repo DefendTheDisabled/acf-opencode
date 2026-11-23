@@ -208,20 +208,17 @@ describe("familyRoot", () => {
     expect(reads).toEqual(["ses_middle", "ses_top"])
   })
 
-  test("an ancestor that cannot be read ends the walk at the last session read; a cycle ends it too", async () => {
-    const failing = familyRoot(
-      {
-        get: (id) => (id === "ses_asker" ? sessions.get(id) : undefined),
-        sync: () => Promise.reject(new Error("unavailable")),
-      },
-      "ses_asker",
+  test("names no root when an ancestor cannot be read, or reads as missing, or the ancestry loops", async () => {
+    const asker = (id: string) => (id === "ses_asker" ? sessions.get(id) : undefined)
+    expect(await familyRoot({ get: asker, sync: () => Promise.reject(new Error("unavailable")) }, "ses_asker")).toBe(
+      undefined,
     )
-    expect(await failing).toBe("ses_asker")
+    expect(await familyRoot({ get: asker, sync: () => Promise.resolve() }, "ses_asker")).toBe(undefined)
     const loop = new Map([
       ["ses_a", info("ses_a", "A", { parentID: "ses_b" })],
       ["ses_b", info("ses_b", "B", { parentID: "ses_a" })],
     ])
-    expect(await familyRoot({ get: (id) => loop.get(id), sync: () => Promise.resolve() }, "ses_a")).toBe("ses_b")
+    expect(await familyRoot({ get: (id) => loop.get(id), sync: () => Promise.resolve() }, "ses_a")).toBe(undefined)
   })
 })
 
@@ -968,7 +965,23 @@ const shownAt =
     return y < 0 ? undefined : { x: lines[y]!.indexOf(at) + offset, y }
   }
 
-function deepFamily(input: { held?: boolean; long?: boolean; headers?: readonly string[]; other?: boolean } = {}) {
+function deepFamily(
+  input: {
+    held?: boolean
+    long?: boolean
+    headers?: readonly string[]
+    // Another family's question: in a top-level session, or ("held") two levels down, its middle's read held too.
+    other?: boolean | "held"
+    // The middle ancestor's first read answers 500; later reads answer.
+    failOnce?: boolean
+    // The middle ancestor's parent is the asking session: the ancestry loops and reaches no root.
+    cycle?: boolean
+  } = {},
+) {
+  const failing = { left: input.failOnce ? 1 : 0 }
+  const releaseOther = Promise.withResolvers<void>()
+  const holdingOther = Promise.withResolvers<void>()
+  const otherAsker = input.other === "held" ? "ses_otherask" : "ses_otherroot"
   const release = Promise.withResolvers<void>()
   const holding = Promise.withResolvers<void>()
   const requests: string[] = []
@@ -981,9 +994,12 @@ function deepFamily(input: { held?: boolean; long?: boolean; headers?: readonly 
   const sessions = [
     session(DEEP.viewer, "Viewer work"),
     session(DEEP.root, long("Remote root")),
-    session(DEEP.middle, long("Middle work"), DEEP.root),
+    session(DEEP.middle, long("Middle work"), input.cycle ? DEEP.asker : DEEP.root),
     session(DEEP.asker, long("Asking child"), DEEP.middle),
     ...(input.other ? [session("ses_otherroot", "Other root")] : []),
+    ...(input.other === "held"
+      ? [session("ses_othermid", "Other middle", "ses_otherroot"), session(otherAsker, "Other asking", "ses_othermid")]
+      : []),
   ]
   const forms = (input.headers ?? ["Decide the filing date"]).map((header, index) => ({
     id: `frm_deep_${index}`,
@@ -995,7 +1011,7 @@ function deepFamily(input: { held?: boolean; long?: boolean; headers?: readonly 
     {
       ...forms[0]!,
       id: "frm_other",
-      sessionID: "ses_otherroot",
+      sessionID: otherAsker,
       fields: [{ key: "q0", type: "string", title: "Other header", description: OTHER_QUESTION }],
     },
   ]
@@ -1003,7 +1019,7 @@ function deepFamily(input: { held?: boolean; long?: boolean; headers?: readonly 
     const route = url.pathname
     if (route === "/api/session/active")
       return json({
-        data: { [DEEP.asker]: { type: "running" }, ...(input.other ? { ses_otherroot: { type: "running" } } : {}) },
+        data: { [DEEP.asker]: { type: "running" }, ...(input.other ? { [otherAsker]: { type: "running" } } : {}) },
       })
     if (route === "/api/session" && url.searchParams.has("parentID"))
       return json({ data: sessions.filter((item) => item.parentID === url.searchParams.get("parentID")), cursor: {} })
@@ -1021,14 +1037,22 @@ function deepFamily(input: { held?: boolean; long?: boolean; headers?: readonly 
         holding.resolve()
         await release.promise
       }
+      if (found.id === "ses_othermid" && input.other === "held") {
+        holdingOther.resolve()
+        await releaseOther.promise
+      }
+      if (found.id === DEEP.middle && failing.left > 0) {
+        failing.left--
+        return json({ name: "InternalServerError", data: { message: "Ancestor unavailable" } }, { status: 500 })
+      }
       return json({ data: found })
     }
     if (match[2] === "message") return json({ data: [], cursor: {} })
     if (match[2] === "permission" || match[2] === "inbox") return json({ data: [] })
     if (match[2] === "form")
-      return json({ data: found.id === DEEP.asker ? forms : found.id === "ses_otherroot" ? other : [] })
+      return json({ data: found.id === DEEP.asker ? forms : found.id === otherAsker ? other : [] })
   }
-  return { fetch, requests, replies, release, holding }
+  return { fetch, requests, replies, release, holding, releaseOther, holdingOther }
 }
 
 for (const action of ["banner", "command"] as const)
@@ -1226,6 +1250,141 @@ test("notice banner: only the latest choice opens, should an earlier one's famil
   } finally {
     fake.release.resolve()
   }
+})
+
+// Review M1a (asks-questions): the view's notice banner and its command share one opener, so a later choice made in
+// either wins over an earlier one still waiting; and leaving the view drops a choice still waiting, so it cannot take
+// the window back when its family loads.
+// Both families are held, and the earlier choice's family loads first: only the later choice, made by the command,
+// opens.
+test("notice banner: a question chosen by the command after one chosen in the banner wins over it", async () => {
+  const fake = deepFamily({ held: true, other: "held" })
+  await using app = await createAppFixture({
+    width: 125,
+    height: 35,
+    args: { sessionID: DEEP.viewer },
+    config: deepConfig,
+    fetch: fake.fetch,
+  })
+  try {
+    await app.ready
+    await Promise.all([fake.holding.promise, fake.holdingOther.promise])
+    await app.waitForFrame(
+      (value) =>
+        deepRows(value).some((line) => line.includes(DEEP.middle)) &&
+        deepRows(value).some((line) => line.includes("ses_othermid")),
+      { maxPasses: 180 },
+    )
+    await clickShown(app, shownAt(["? ", DEEP.middle]))
+    app.mockInput.pressKey("F7")
+    await app.waitForFrame(
+      (value) => value.includes("Pending questions") && value.includes("? Questions: Other header"),
+      {
+        maxPasses: 120,
+      },
+    )
+    await clickShown(app, shownAt(["? Questions: Other header"], "? Questions:", 4))
+    await app.waitForFrame((value) => !value.includes("Pending questions"), { maxPasses: 120 })
+    fake.release.resolve()
+    await app.waitFor(() => fake.requests.includes(`/api/session/${DEEP.root}`), { maxPasses: 120 })
+    await Bun.sleep(300)
+    const between = app.captureCharFrame()
+    expect(between).not.toContain(DEEP_QUESTION)
+    expect(fake.requests).not.toContain(`/api/session/${DEEP.root}/message`)
+    fake.releaseOther.resolve()
+    const landed = await app.waitForFrame((value) => value.includes(OTHER_QUESTION), { maxPasses: 120 })
+    expect(landed).toContain("Other root")
+    expect(fake.requests).not.toContain(`/api/session/${DEEP.root}/message`)
+  } finally {
+    fake.release.resolve()
+    fake.releaseOther.resolve()
+  }
+})
+
+test("notice banner: a question chosen in a view that is left before its family loads does not open", async () => {
+  const fake = deepFamily({ held: true })
+  await using app = await createAppFixture({
+    width: 125,
+    height: 35,
+    args: { sessionID: DEEP.viewer },
+    config: deepConfig,
+    fetch: fake.fetch,
+  })
+  try {
+    await app.ready
+    await fake.holding.promise
+    await app.waitForFrame((value) => deepRows(value).some((line) => line.includes(DEEP.middle)), { maxPasses: 180 })
+    await clickShown(app, shownAt(["? ", DEEP.middle]))
+    app.mockInput.pressKey("p", { ctrl: true })
+    await app.waitForFrame((value) => value.includes("Commands"), { maxPasses: 120 })
+    await app.mockInput.typeText("New session")
+    await app.waitForFrame((value) => value.includes("New session"), { maxPasses: 120 })
+    app.mockInput.pressEnter()
+    await app.waitForFrame((value) => value.includes("Ask anything") && !value.includes("Commands"), { maxPasses: 120 })
+    fake.release.resolve()
+    await app.waitFor(() => fake.requests.includes(`/api/session/${DEEP.root}`), { maxPasses: 120 })
+    await Bun.sleep(300)
+    expect(app.captureCharFrame()).not.toContain(DEEP_QUESTION)
+    expect(fake.requests).not.toContain(`/api/session/${DEEP.root}/message`)
+  } finally {
+    fake.release.resolve()
+  }
+})
+
+// Review M1b (asks-questions): with no root to open, the view stays where it is and says so; choosing the question
+// again tries again.
+test("notice banner: a question whose ancestor cannot be read stays put and says so, and opens when chosen again", async () => {
+  const fake = deepFamily({ held: true, failOnce: true })
+  await using app = await createAppFixture({
+    width: 125,
+    height: 35,
+    args: { sessionID: DEEP.viewer },
+    config: deepConfig,
+    fetch: fake.fetch,
+  })
+  try {
+    await app.ready
+    await fake.holding.promise
+    await app.waitForFrame((value) => deepRows(value).some((line) => line.includes(DEEP.middle)), { maxPasses: 180 })
+    await clickShown(app, shownAt(["? ", DEEP.middle]))
+    fake.release.resolve()
+    const failed = await app.waitForFrame((value) => value.includes("Couldn't open this question's session"), {
+      maxPasses: 120,
+    })
+    expect(failed).toContain("Viewer work")
+    expect(failed).not.toContain(DEEP_QUESTION)
+    for (const id of [DEEP.asker, DEEP.middle, DEEP.root])
+      expect(fake.requests).not.toContain(`/api/session/${id}/message`)
+    app.mockInput.pressKey("F7")
+    const landed = await app.waitForFrame((value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0, {
+      maxPasses: 120,
+    })
+    expect(landed).toContain("Remote root")
+  } finally {
+    fake.release.resolve()
+  }
+})
+
+test("notice banner: a question whose ancestry loops opens nothing and says so", async () => {
+  const fake = deepFamily({ cycle: true })
+  await using app = await createAppFixture({
+    width: 125,
+    height: 35,
+    args: { sessionID: DEEP.viewer },
+    config: deepConfig,
+    fetch: fake.fetch,
+  })
+  await app.ready
+  await app.waitForFrame((value) => deepRows(value).some((line) => line.includes("Decide the filing")), {
+    maxPasses: 180,
+  })
+  app.mockInput.pressKey("F7")
+  const failed = await app.waitForFrame((value) => value.includes("Couldn't open this question's session"), {
+    maxPasses: 120,
+  })
+  expect(failed).toContain("Viewer work")
+  expect(failed).not.toContain(DEEP_QUESTION)
+  for (const id of [DEEP.asker, DEEP.middle]) expect(fake.requests).not.toContain(`/api/session/${id}/message`)
 })
 
 // Review M3 (asks-questions): a question announced while its session's form list is being read stays listed when the

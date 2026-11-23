@@ -2085,6 +2085,7 @@ export function Session(props: {
                 asks={foreignAsks().filter((ask) => ask.request.id !== answering())}
                 forms={foreignForms()}
                 onSelect={(ask) => setAnswering(ask.request.id)}
+                openForm={openForm}
               />
               {/* ACF CP-ocp-121 C19: open User Tasks, of other sessions and of this one. While a permission or form
                   question is shown, each group takes its one-line count, so the question's choices keep the space
