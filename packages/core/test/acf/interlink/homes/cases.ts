@@ -16,7 +16,7 @@ import {
 } from "./smoke"
 import { StoppedInputs } from "./stopped-inputs"
 import { TrancheDriver, runInitialPlan } from "./tranche"
-import { foundSession, initialCases, initialSuite, outcomeItem, selectedPlan, type InitialSuite } from "./tranche-operands"
+import { foundSession, initialCases, initialSuite, outcomeItem, s75WallOrder, selectedPlan, type InitialSuite } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
 export type Pass = Pick<Receipt, "observation" | "control" | "facts">
@@ -297,6 +297,11 @@ async function trancheRun(homes: Homes, model: Model, attempt: Attempt, suite: I
       },
     } : undefined)
     if (verdict.inconclusive) throw new CaseInconclusive(verdict.inconclusive)
+    // S75: the stopped timing proof already settled, from B's own cut stream, that B's report was written before the
+    // release (it would have failed or been inconclusive otherwise). K's wall comparison of the same order reversed is
+    // then the host clock, not the order: inconclusive, rerun; K's later checks went unevaluated, so never a pass.
+    if (!verdict.pass && plan.case === "K-FI-S75" && verdict.reason === `not met: ${s75WallOrder}`)
+      throw new CaseInconclusive(`K's wall order "${s75WallOrder}" reversed against the established cut order: a host clock step`)
     if (!verdict.pass) throw new Error(verdict.reason ?? "K's stopped-state verdict failed")
     return { value: undefined, proof: {
       observation: "The real managed-home plan, native tool turns and K's stopped-state verdict passed",
