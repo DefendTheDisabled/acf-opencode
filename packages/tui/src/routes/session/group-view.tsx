@@ -9,7 +9,13 @@ import { usePathClick } from "../../ui/path-click"
 import { Locale } from "../../util/locale"
 import { EntryAnchor, GroupAnchor, visitEntries } from "./anchor-view"
 import { groupID } from "./anchors"
-import { instructionPaths, type PartRef, type SessionEntry, type SessionGroup, type SessionNode } from "./grouping/session"
+import {
+  instructionPaths,
+  type PartRef,
+  type SessionEntry,
+  type SessionGroup,
+  type SessionNode,
+} from "./grouping/session"
 import { summarizeActivity } from "./activity-summary"
 import { InlineToolRow, reasoningContent, toolDisplay } from "./message-parts"
 import { use } from "./render-context"
@@ -227,9 +233,35 @@ function ActivityGroup(props: GroupProps) {
           </box>
         </Show>
       </Show>
+      <Show when={!disclosure.expanded()}>
+        <UserTaskEntries {...props} entries={entries()} />
+      </Show>
       <PendingEntries {...props} entries={entries()} />
     </GroupAnchor>
   )
+}
+
+/**
+ * ACF CP-ocp-121 §14.4: a User Task call stays visible below a collapsed group, as permission-blocked tools do, so its
+ * explanation is never folded away and "go to message" lands on its row. Low detail groups every tool call when its
+ * input starts, before the call is known to be a User Task, so this is decided here from the part's current input.
+ * Only activity groups can hold one: an `interlink` call joins no other kind.
+ */
+function UserTaskEntries(props: GroupProps & { entries: readonly SessionEntry[] }) {
+  const calls = createMemo(() =>
+    props.entries.filter((entry) => {
+      if (entry.type !== "part" || isPending(entry, props.pending)) return false
+      const message = props.message(entry.ref.messageID)
+      if (message?.type !== "assistant") return false
+      return userTaskCall(resolvePart(message, entry.ref.partID))
+    }),
+  )
+  return <For each={calls()}>{(entry) => <EntryAnchor entry={entry}>{props.entry(entry)}</EntryAnchor>}</For>
+}
+
+function userTaskCall(part: ReturnType<typeof resolvePart>) {
+  if (part?.type !== "tool" || part.name !== "interlink" || part.state.status === "error") return false
+  return typeof part.state.input !== "string" && part.state.input.user === true
 }
 
 /** Consecutive instruction loads, summarized by the number of distinct files. */

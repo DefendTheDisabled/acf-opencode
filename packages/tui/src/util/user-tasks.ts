@@ -28,14 +28,23 @@ export function userTaskAgent(task: AcfUserTasks.Task) {
   return task.sender?.agentID ?? "an agent"
 }
 
-/** A strip row, for a task of another session: `agent · "session title" · subject · age`. */
-export function userTaskLine(task: AcfUserTasks.Task, now: number) {
+/**
+ * A strip row, for a task of another session (§14.4 F4): `project folder · "session title" · subject · age`, ending
+ * `· tab here` when that session is already a tab in this window. The agent is left out: since one-agent roles, every
+ * Principal reads `principal` (the list keeps it).
+ */
+export function userTaskLine(
+  task: AcfUserTasks.Task,
+  now: number,
+  where: { readonly project?: string; readonly tab?: boolean } = {},
+) {
   const title = oneLine(task.title ?? "")
   return [
-    userTaskAgent(task),
+    where.project || undefined,
     title ? JSON.stringify(title) : undefined,
     oneLine(task.subject),
     userTaskAge(task.created, now),
+    where.tab ? "tab here" : undefined,
   ]
     .filter((item) => item !== undefined)
     .join(" · ")
@@ -107,10 +116,9 @@ export type UserTaskLanding =
   | { readonly type: "staged" }
 
 /**
- * Where "go to message" lands in the loaded history, oldest first (C18 steps 3-5). A message at or after a staged
- * undo's point is hidden, as the transcript hides it. A pointed step with no text of its own (a tool call alone) lands
- * on the nearest earlier assistant text of the same turn, paging older across a page boundary; the turn starts after
- * the last user or idle row. With none, it lands on the pointed message itself, never on another turn's text.
+ * Where "go to message" lands in the loaded history, oldest first (C18 steps 3-5). It lands on the pointed message:
+ * the step that made the call, whose row shows the explanation the call carries (§14.4). A message at or after a
+ * staged undo's point is hidden, as the transcript hides it; one not yet loaded pages older history first.
  */
 export function userTaskLanding(input: {
   messages: readonly SessionMessageInfo[]
@@ -122,12 +130,6 @@ export function userTaskLanding(input: {
   if (index === -1) return input.more ? { type: "older" } : { type: "missing" }
   const revert = input.revert ? input.messages.findIndex((message) => message.id === input.revert) : -1
   if (revert !== -1 && index >= revert) return { type: "staged" }
-  if (written(input.messages[index]!)) return { type: "message", messageID: input.messageID }
-  const before = input.messages.slice(0, index)
-  const start = before.findLastIndex((message) => message.type === "user" || message.type === "idle")
-  const text = before.findLastIndex((message, position) => position > start && written(message))
-  if (text !== -1) return { type: "message", messageID: before[text]!.id }
-  if (start === -1 && input.more) return { type: "older" }
   return { type: "message", messageID: input.messageID }
 }
 
@@ -136,8 +138,4 @@ export function userTaskLandingNotice(type: "missing" | "staged") {
   return type === "staged"
     ? "The message this User Task points to is hidden by this session's staged undo."
     : "The message this User Task points to is no longer in this session."
-}
-
-function written(message: SessionMessageInfo) {
-  return message.type === "assistant" && message.content.some((part) => part.type === "text" && part.text.trim() !== "")
 }

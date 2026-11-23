@@ -179,6 +179,20 @@ export function TextPart(props: {
   part: SessionMessageAssistantText
   message: SessionMessageAssistant
 }) {
+  return (
+    <Show when={props.part.text.trim()}>
+      <box paddingLeft={3} flexShrink={0}>
+        <AssistantMarkdown content={props.part.text.trim()} streaming={props.message.time.completed === undefined} />
+      </box>
+    </Show>
+  )
+}
+
+/**
+ * Markdown rendered as an assistant reply is: the reply's own text, and (ACF CP-ocp-121 §14.4) the explanation a User
+ * Task call carries, so headings, lists, code blocks, theme colours and path clicks match.
+ */
+export function AssistantMarkdown(props: { content: string; streaming: boolean }) {
   const ctx = use()
   const theme = useTheme()
   const { currentSyntax: syntax } = useThemes()
@@ -186,23 +200,21 @@ export function TextPart(props: {
   // ACF: a plain click on an absolute path shows it in the file manager (ui/path-click.ts).
   const onPathClick = usePathClick()
   return (
-    <Show when={props.part.text.trim()}>
-      <box paddingLeft={3} flexShrink={0}>
-        {/* Configure custom nodes before parsing; apply content before streaming so completion keeps the final tokens. */}
-        <markdown
-          syntaxStyle={syntax()}
-          renderNode={plugins.markdown()}
-          content={props.part.text.trim()}
-          streaming={props.message.time.completed === undefined}
-          internalBlockMode="top-level"
-          tableOptions={{ style: "grid", cellPaddingX: 1 }}
-          conceal={ctx.markdownMode() === "rendered"}
-          fg={theme.markdown.text}
-          bg={theme.background.base}
-          onMouseUp={onPathClick}
-        />
-      </box>
-    </Show>
+    <>
+      {/* Configure custom nodes before parsing; apply content before streaming so completion keeps the final tokens. */}
+      <markdown
+        syntaxStyle={syntax()}
+        renderNode={plugins.markdown()}
+        content={props.content}
+        streaming={props.streaming}
+        internalBlockMode="top-level"
+        tableOptions={{ style: "grid", cellPaddingX: 1 }}
+        conceal={ctx.markdownMode() === "rendered"}
+        fg={theme.markdown.text}
+        bg={theme.background.base}
+        onMouseUp={onPathClick}
+      />
+    </>
   )
 }
 

@@ -1,11 +1,14 @@
 // ACF CP-ocp-121 C19, C22: above the composer, the strip (open User Tasks of other sessions) and the bubble (this
 // session's), informational rather than a warning; and the sent row's link to the list. A row is "go to message";
 // "+N more", or either line when the terminal is short, opens the list.
-import { createSignal, For, Show } from "solid-js"
+import { createEffect, createSignal, For, Show } from "solid-js"
 import { useRenderer } from "@opentui/solid"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
+import { useData } from "../../context/data"
+import { useSessionTabs } from "../../context/session-tabs"
 import { useTheme } from "../../context/theme"
 import { SplitBorder } from "../../ui/border"
+import { projectName } from "../../util/project"
 import { userTaskCountLine, userTaskLine, userTaskOwnLine, VISIBLE_USER_TASKS } from "../../util/user-tasks"
 
 export function UserTasksList(props: {
@@ -15,15 +18,29 @@ export function UserTasksList(props: {
   onSelect: (task: AcfUserTasks.Task) => void
   onOpen: () => void
 }) {
+  const data = useData()
+  const sessionTabs = useSessionTabs()
   const foreign = () => props.tasks.filter((task) => task.sessionID !== props.sessionID)
   const own = () => props.tasks.filter((task) => task.sessionID === props.sessionID)
+  // §14.4 F4: a strip row names its project's folder, and says when its session is already a tab in this window.
+  const tabbed = (sessionID: string) =>
+    sessionTabs.enabled() && sessionTabs.tabs().some((tab) => tab.sessionID === data.session.root(sessionID))
+  const stripLine = (task: AcfUserTasks.Task, now: number) =>
+    userTaskLine(task, now, {
+      project: projectName(data.project.get(task.projectID)) || undefined,
+      tab: tabbed(task.sessionID),
+    })
+  // The window may not know another project's folder yet; the project list loads once, as the Open dialog loads it.
+  createEffect(() => {
+    if (foreign().some((task) => !data.project.get(task.projectID))) void data.project.sync()
+  })
   return (
     <>
       <Group
         id="session.user_tasks.strip"
         tasks={foreign()}
         compact={props.compact}
-        line={userTaskLine}
+        line={stripLine}
         count={(count) => userTaskCountLine(count, "other")}
         onSelect={props.onSelect}
         onOpen={props.onOpen}

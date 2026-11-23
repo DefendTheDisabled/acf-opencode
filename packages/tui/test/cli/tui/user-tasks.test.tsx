@@ -3,8 +3,11 @@
 // the bubble above the composer, the list and its command, the home count and the sent row.
 import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
+import { mkdirSync, writeFileSync } from "node:fs"
+import path from "node:path"
 import { InputRenderable, TextareaRenderable } from "@opentui/core"
+import { planReveal, platform } from "../../../src/ui/reveal"
 import { interlinkSent } from "../../../src/util/interlink-sent"
 import {
   USER_TASK_FOLLOW_UNKNOWN,
@@ -13,8 +16,10 @@ import {
   userTaskGroups,
   userTaskLanding,
   userTaskLine,
+  userTaskOwnLine,
 } from "../../../src/util/user-tasks"
 import { createAppFixture } from "../../fixture/app"
+import { tmpdir } from "../../fixture/fixture"
 import { waitForHighlightedFrame } from "../../fixture/frame"
 import { directory, json, worktree } from "../../fixture/tui-client"
 
@@ -41,7 +46,14 @@ function said(prefix: string, text: string, at: number) {
 function called(
   prefix: string,
   at: number,
-  tool: { input: Record<string, unknown>; metadata?: Record<string, unknown>; running?: boolean },
+  tool: {
+    input: Record<string, unknown>
+    metadata?: Record<string, unknown>
+    running?: boolean
+    error?: string
+    /** Text the step holds before its call. */
+    narration?: string
+  },
 ) {
   return {
     id: id(prefix, at),
@@ -53,27 +65,39 @@ function called(
     cost: 0,
     tokens,
     content: [
+      ...(tool.narration === undefined ? [] : [{ type: "text", text: tool.narration }]),
       {
         type: "tool",
         id: `call_${prefix}_${at}`,
         name: "interlink",
         state: tool.running
           ? { status: "running", input: tool.input, metadata: {} }
-          : {
-              status: "completed",
-              input: tool.input,
-              content: [{ type: "text", text: "done" }],
-              metadata: tool.metadata ?? {},
-            },
+          : tool.error !== undefined
+            ? { status: "error", input: tool.input, error: { type: "unknown", message: tool.error } }
+            : {
+                status: "completed",
+                input: tool.input,
+                content: [{ type: "text", text: "done" }],
+                metadata: tool.metadata ?? {},
+              },
         time: { created: at, ran: at, completed: at + 1 },
       },
     ],
   }
 }
-const sentCall = (prefix: string, at: number, subject: string, taskID: string) =>
+/** A sent User Task call (§14.2): the subject in `description`, the explanation in `prompt`. */
+const sentCall = (
+  prefix: string,
+  at: number,
+  subject: string,
+  taskID: string,
+  explanation = subject,
+  narration?: string,
+) =>
   called(prefix, at, {
-    input: { kind: "task", user: true, prompt: subject },
+    input: { kind: "task", user: true, prompt: explanation, description: subject },
     metadata: { title: "User Task", user_task: { id: taskID, action: "sent" } },
+    narration,
   })
 
 function task(
@@ -97,33 +121,30 @@ function task(
 describe("User Task helpers", () => {
   const list = (...items: unknown[]) => items as SessionMessageInfo[]
 
-  test("landing: a step with text lands on itself; a tool-only step on the earlier text of its turn", () => {
-    const messages = list(user("t", "Request", 1), said("t", "Explanation", 2), called("t", 3, { input: {} }))
-    expect(userTaskLanding({ messages, messageID: id("t", 2), more: false })).toEqual({
-      type: "message",
-      messageID: id("t", 2),
-    })
-    expect(userTaskLanding({ messages, messageID: id("t", 3), more: false })).toEqual({
-      type: "message",
-      messageID: id("t", 2),
-    })
+  // §14.4: the pointed step is where the explanation is (the call's row), so landing never looks elsewhere.
+  test("landing: on the pointer, whether it is a tool-only retry or holds narration, with text before or after", () => {
+    const messages = list(
+      user("t", "Request", 1),
+      said("t", "Earlier text in the turn", 2),
+      called("t", 3, { input: {}, narration: "Narration before the call" }),
+      // A retry: the first call was refused, and this tool-only step became the pointer.
+      called("t", 4, { input: {} }),
+      said("t", "Later text in the turn", 5),
+    )
+    for (const at of [3, 4])
+      expect(userTaskLanding({ messages, messageID: id("t", at), more: true })).toEqual({
+        type: "message",
+        messageID: id("t", at),
+      })
   })
 
-  test("landing: never another turn's text; a turn with none lands on the step itself", () => {
-    const messages = list(said("t", "Earlier turn", 1), user("t", "Request", 2), called("t", 3, { input: {} }))
-    expect(userTaskLanding({ messages, messageID: id("t", 3), more: true })).toEqual({
-      type: "message",
-      messageID: id("t", 3),
-    })
-  })
-
-  test("landing: a tool-only first row of the loaded history pages older; exhausted, it lands on itself", () => {
+  test("landing: a tool-only first row of the loaded history lands on itself; it pages only for an unloaded one", () => {
     const messages = list(called("t", 3, { input: {} }), user("t", "Later", 4))
-    expect(userTaskLanding({ messages, messageID: id("t", 3), more: true })).toEqual({ type: "older" })
-    expect(userTaskLanding({ messages, messageID: id("t", 3), more: false })).toEqual({
-      type: "message",
-      messageID: id("t", 3),
-    })
+    for (const more of [true, false])
+      expect(userTaskLanding({ messages, messageID: id("t", 3), more })).toEqual({
+        type: "message",
+        messageID: id("t", 3),
+      })
   })
 
   test("landing: not loaded pages older, then is missing; at or after a staged undo it is hidden", () => {
@@ -157,7 +178,17 @@ describe("User Task helpers", () => {
 
   test("rows, counts and follow outcomes", () => {
     const row = task("msg_r1", "ses_r", "msg_m", "Pick  a\ndeadline", { title: "Far work", minutes: 5 })
-    expect(userTaskLine(row, Date.now())).toBe('an agent · "Far work" · Pick a deadline · 5m')
+    // §14.4 F4: the strip names the project's folder, not the agent, and says when the session is a tab here.
+    expect(userTaskLine(row, Date.now(), { project: "far-project" })).toBe(
+      'far-project · "Far work" · Pick a deadline · 5m',
+    )
+    expect(userTaskLine(row, Date.now(), { project: "far-project", tab: true })).toBe(
+      'far-project · "Far work" · Pick a deadline · 5m · tab here',
+    )
+    // The bubble is unchanged: the agent, the subject and the age.
+    expect(userTaskOwnLine({ ...row, sender: { agentID: "principal" } } as AcfUserTasks.Task, Date.now())).toBe(
+      "principal · Pick a deadline · 5m",
+    )
     expect(userTaskCountLine(1, "other")).toBe("1 User Task in another session")
     expect(userTaskCountLine(4, "here")).toBe("4 User Tasks here")
     expect(userTaskFollowNotice({ followed: true })).toBeUndefined()
@@ -193,12 +224,13 @@ describe("User Task helpers", () => {
   })
 })
 
-// The viewed session is ses_view. ses_far is not loaded until the window opens it: its first page holds the agent's
-// User Task call (a tool-only step) and later turns; its explanation is the last message of the page before.
+// The viewed session is ses_view. ses_far is not loaded until the window opens it: its first page holds later turns;
+// the page before holds the agent's User Task call (§14.2: a tool-only step whose prompt is the explanation), with
+// text before it in the same turn and text after it.
 const EXPLANATION = ["EXPLANATION START", ...Array.from({ length: 18 }, (_, i) => `Explanation detail ${i + 1}.`)].join(
   "\n\n",
 )
-const TARGET = id("far", 400)
+const TARGET = id("far", 300)
 /** The far project's directory, with the `apart` option. */
 const FAR = "/tmp/far-project"
 
@@ -206,7 +238,8 @@ type Options = {
   tasks?: readonly AcfUserTasks.Task[]
   enabled?: boolean
   interlink?: boolean
-  explanation?: boolean
+  /** Text the pointed step holds before its call. */
+  narration?: string
   revert?: string
   older?: Promise<void>
   follow?: (taskID: string) => Response | Promise<Response>
@@ -253,10 +286,11 @@ function server(options: Options = {}) {
     user("far", "Older question", 100),
     said("far", "Older answer", 101),
     user("far", "Original request", 200),
-    ...(options.explanation === false ? [] : [said("far", EXPLANATION, 300)]),
+    said("far", "Earlier text in the turn", 250),
+    sentCall("far", 300, "Pick a filing deadline", "msg_utask0001", EXPLANATION, options.narration),
+    said("far", "Later text in the turn", 350),
   ]
   const newest = [
-    sentCall("far", 400, "Pick a filing deadline", "msg_utask0001"),
     called("far", 450, { input: { kind: "task", user: true, prompt: "Second question" } }),
     ...Array.from({ length: 12 }, (_, i) => [
       user("far", `Filler question ${i + 1}`, 500 + i * 2),
@@ -292,6 +326,13 @@ function server(options: Options = {}) {
       return json([{ type: "document", info: { interlink: { enabled: options.interlink ?? true } } }])
     if (url.pathname === "/api/experimental/interlink/user-tasks")
       return json({ enabled: options.enabled ?? true, tasks: options.tasks ?? [] })
+    if (url.pathname === "/api/project")
+      return json(
+        [
+          { id: "proj_test", canonical: worktree },
+          { id: "proj_far", canonical: FAR },
+        ].map((project) => ({ ...project, time: { created: 1, updated: 1 }, sandboxes: [] })),
+      )
     // B5's window reads, with Interlink on: no peer tasks or contacts here.
     const view = /^\/api\/experimental\/interlink\/session\/([^/]+)(\/contacts)?$/.exec(url.pathname)
     if (view) return json(view[2] ? { root: view[1], contacts: [] } : { root: view[1], counts: {}, tasks: [] })
@@ -355,7 +396,7 @@ const olderPage = (request: string) =>
   request.includes("/api/session/ses_far/message") && request.includes("cursor=older")
 
 for (const tabs of [false, true])
-  test(`22: go to message (tabs ${tabs ? "on" : "off"}) follows first, pages older and lands on the explanation`, async () => {
+  test(`22: go to message (tabs ${tabs ? "on" : "off"}) follows first, pages older and lands on the call's row`, async () => {
     const fake = server({
       apart: true,
       tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
@@ -380,11 +421,15 @@ for (const tabs of [false, true])
     // The destination first: the view reads the far session's own Location, and its history.
     await app.waitFor(() => far().some((request) => request.path === "/api/config"))
     await app.waitFor(() => fake.state.requests.some(olderPage))
+    // §14.4: it lands on the pointed step, the call's row, whose body is the explanation the call carries.
     const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
       maxPasses: 300,
     })
+    expect(frame).toContain("Interlink: User Task to the user")
     // The target row's top in view means the newest turns are not: the view moved, it did not merely load.
     expect(frame).not.toContain("Filler answer 12")
+    // The pointer is a tool-only step: landing does not look back to the text before it in the turn (v0.7 did).
+    expect(frame).not.toContain("Earlier text in the turn")
     expect(fake.state.follows).toEqual(["msg_utask0001"])
     const follow = index(fake.state.requests, followed("msg_utask0001"))
     expect(follow).toBeGreaterThan(-1)
@@ -393,15 +438,14 @@ for (const tabs of [false, true])
     expect(index(fake.state.requests, olderPage)).toBeGreaterThan(follow)
   })
 
-test("23: a tool-only step whose turn has no text lands on the step itself, after paging to the turn's start", async () => {
+test("23: at Low detail the call's row and body stay below its collapsed group, and go to message lands on them", async () => {
   const fake = server({
-    explanation: false,
     tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
   })
   await using app = await createAppFixture({
     width: 100,
     height: 30,
-    config: keyed({ tabs: { mode: "off" } }),
+    config: keyed({ tabs: { mode: "off" }, session: { verbosity: "low" } }),
     args: { sessionID: "ses_view" },
     fetch: fake.handler,
   })
@@ -409,13 +453,16 @@ test("23: a tool-only step whose turn has no text lands on the step itself, afte
   await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
   await openList(app)
   app.mockInput.pressEnter()
-  const frame = await waitForHighlightedFrame(
-    app,
-    (value) => value.includes("Interlink: User Task to the user") && !value.includes("Filler answer 12"),
-    { maxPasses: 300 },
-  )
+  // Low groups every tool call; the User Task's row registers the step's anchor below the collapsed group, so the
+  // jump has a visible target (without it the step has no mounted part and the jump does nothing).
+  const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
+    maxPasses: 300,
+  })
   expect(index(fake.state.requests, olderPage)).toBeGreaterThan(-1)
-  expect(frame).not.toContain("EXPLANATION START")
+  expect(frame).toContain("Interlink: User Task to the user")
+  expect(frame).not.toContain("Filler answer 12")
+  // The group the call belongs to stays collapsed: its summary row is drawn with its "+" disclosure.
+  expect(frame.split("\n").some((row) => /^\s*\+ \d+ /.test(row))).toBe(true)
 })
 
 test("22: a refused follow says the next reply closes nothing; a failed one says the outcome is unknown", async () => {
@@ -738,6 +785,45 @@ test("25: the list groups by session with distinct labels; the home count reads 
   expect(frame).toContain("bbbbbb")
 })
 
+// §14.4 F4: a strip row names its project's folder rather than the agent, and says "tab here" when its session is
+// already a tab in this window. Go to a task in ses_far: there the strip shows ses_view's task (a tab since the window
+// opened on it) and a task of a session never opened.
+for (const tabs of [true, false])
+  test(`F4 (tabs ${tabs ? "on" : "off"}): a strip row is folder, title, subject and age; "tab here" only for a tab`, async () => {
+    const fake = server({
+      tasks: [
+        task("msg_f4far", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work", minutes: 1 }),
+        task("msg_f4view", "ses_view", id("view", 10), "Alpha subject", { title: "Home work", projectID: "proj_test" }),
+        task("msg_f4other", "ses_other", "msg_o", "Other subject", { title: "Other work", projectID: "proj_test" }),
+      ],
+    })
+    await using app = await createAppFixture({
+      width: 120,
+      height: 30,
+      config: keyed(tabs ? {} : { tabs: { mode: "off" } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+    // The list is newest first: the far task is chosen.
+    await openList(app)
+    app.mockInput.pressEnter()
+    const frame = await waitForHighlightedFrame(
+      app,
+      (value) =>
+        value.includes("EXPLANATION START") && value.includes("Alpha subject") && value.includes("Other subject"),
+      { maxPasses: 300 },
+    )
+    const strip = (subject: string) => rowsWith(frame, subject)[0] ?? ""
+    expect(strip("Alpha subject")).toContain('opencode · "Home work" · Alpha subject · 5m')
+    expect(strip("Other subject")).toContain('opencode · "Other work" · Other subject · 5m')
+    // No agent on a strip row.
+    expect(strip("Alpha subject")).not.toContain("an agent")
+    expect(strip("Alpha subject").endsWith("tab here")).toBe(tabs)
+    expect(strip("Other subject")).not.toContain("tab here")
+  })
+
 test("26: the sent row names the user and opens the list; closed is an ordinary row; pending is not a link", async () => {
   const fake = server({
     tasks: [task("msg_view0001", "ses_view", id("view", 10), "Pick a filing deadline", { title: "Home work" })],
@@ -767,6 +853,203 @@ test("26: the sent row names the user and opens the list; closed is an ordinary 
   const y = rows.findIndex((row) => row.includes("Interlink: User Task to the user"))
   await app.mockMouse.click(rows[y]!.indexOf("the user") + 1, y)
   await app.waitForFrame(() => app.renderer.currentFocusedRenderable instanceof InputRenderable, { maxPasses: 200 })
+})
+
+// §14.4 C22: the call's row shows the subject, and the explanation in full below it, open, rendered as a reply is.
+const LAYOUT = [
+  "## Layout options",
+  "",
+  "- First layout",
+  "- Second layout",
+  "",
+  "```ts",
+  "const answer = 42",
+  "```",
+].join("\n")
+const rowsWith = (frame: string, needle: string) =>
+  frame
+    .split("\n")
+    .filter((row) => row.includes(needle))
+    .map((row) => row.trim())
+
+for (const [width, height] of [
+  [120, 40],
+  [60, 20],
+] as const)
+  test(`C22 at ${width}x${height}: the row shows the subject and the whole explanation, open, as a reply renders`, async () => {
+    const wide = width === 120
+    const fake = server({
+      view: [
+        user("view", "Start", 5),
+        // Wide: the same Markdown as an ordinary reply, to compare the two renderings line by line.
+        ...(wide ? [said("view", LAYOUT, 8)] : []),
+        sentCall("view", 10, "Choose a layout", "msg_view0002", LAYOUT),
+      ],
+    })
+    await using app = await createAppFixture({
+      width,
+      height,
+      config: keyed({ tabs: { mode: "off" } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    // Markdown text is drawn once highlighting settles.
+    const frame = await waitForHighlightedFrame(
+      app,
+      (value) =>
+        value.includes("Interlink: User Task to the user") &&
+        rowsWith(value, "First layout").length === (wide ? 2 : 1) &&
+        rowsWith(value, "Layout options").length === (wide ? 2 : 1),
+      { maxPasses: 300 },
+    )
+    const rows = frame.split("\n")
+    const row = rows.findIndex((value) => value.includes("Interlink: User Task to the user"))
+    // The subject sits on the row (its second line); the explanation follows without expanding anything.
+    expect(rows[row + 1]).toContain("Choose a layout")
+    // Markdown, not source: no heading marks or code fences, as an assistant reply draws it.
+    expect(frame).not.toContain("## Layout options")
+    expect(frame).not.toContain("```")
+    for (const needle of ["Layout options", "First layout", "Second layout", "const answer = 42"]) {
+      const drawn = rowsWith(frame, needle)
+      expect(drawn.length).toBe(wide ? 2 : 1)
+      // The body draws each line exactly as the reply above it does.
+      if (wide) expect(drawn[1]).toBe(drawn[0])
+    }
+  })
+
+for (const notices of ["show", undefined] as const)
+  test(`C22 (notices ${notices ?? "unset"}): each body starts open; a click on a row collapses only that one, a second reopens it`, async () => {
+    const fake = server({
+      view: [
+        user("view", "Start", 5),
+        sentCall("view", 10, "First subject", "msg_view0003", "FIRST BODY TEXT"),
+        sentCall("view", 20, "Second subject", "msg_view0004", "SECOND BODY TEXT"),
+      ],
+    })
+    await using app = await createAppFixture({
+      width: 120,
+      height: 30,
+      config: keyed({ tabs: { mode: "off" }, ...(notices ? { session: { notices } } : {}) }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    // Markdown settles after its first draw; place the click on the settled layout.
+    await waitForHighlightedFrame(
+      app,
+      (value) => value.includes("FIRST BODY TEXT") && value.includes("SECOND BODY TEXT"),
+      {
+        maxPasses: 300,
+      },
+    )
+    // The row's own click, not its "the user" link (which opens the list): its subject line, or its first line. Two
+    // clicks on one cell in quick succession would be a double-click, which selects a word instead.
+    const clickRow = async (subject: string, line: "subject" | "first") => {
+      const rows = app.captureCharFrame().split("\n")
+      const at = rows.findIndex((value) => value.includes(subject))
+      const y = line === "subject" ? at : at - 1
+      await app.mockMouse.click(rows[y]!.indexOf(line === "subject" ? subject : "Interlink") + 1, y)
+    }
+    await clickRow("First subject", "subject")
+    // Markdown redraws after the layout changes; wait for the settled frame.
+    const collapsed = await waitForHighlightedFrame(
+      app,
+      (value) => !value.includes("FIRST BODY TEXT") && value.includes("SECOND BODY TEXT"),
+      { maxPasses: 300 },
+    )
+    expect(collapsed).toContain("First subject")
+    // No raw-input expansion: it would repeat `prompt`.
+    expect(collapsed).not.toContain("prompt:")
+    expect(collapsed).not.toContain("kind:")
+    await Bun.sleep(600)
+    await clickRow("First subject", "first")
+    const reopened = await waitForHighlightedFrame(
+      app,
+      (value) => value.includes("FIRST BODY TEXT") && value.includes("SECOND BODY TEXT"),
+      { maxPasses: 300 },
+    )
+    expect(reopened).not.toContain("prompt:")
+  })
+
+test("C22: a click on a path in the body shows it in the file manager; elsewhere in the body, nothing happens", async () => {
+  await using state = await tmpdir()
+  const folder = path.join(state.path, "task notes")
+  mkdirSync(folder)
+  const file = path.join(folder, "layout-report.md")
+  writeFileSync(file, "x")
+  const spawn = Bun.spawn
+  const reveals: string[][] = []
+  // Every file-manager launch is recorded and faked, so a regression cannot open a window here.
+  const launcher = /(?:^|[\\/])(?:explorer\.exe|powershell\.exe|dbus-send|xdg-open|open)$/i
+  using _spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[], options?: object) => {
+    if (!Array.isArray(cmd) || !launcher.test(String(cmd[0]))) return spawn(cmd as never, options as never)
+    reveals.push(cmd)
+    return { exited: Promise.resolve(0) } as never
+  }) as never)
+  const fake = server({
+    view: [
+      user("view", "Start", 5),
+      sentCall("view", 10, "Review the report", "msg_view0005", `Report saved at \`${file}\`.\n\nPlease review it.`),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 140,
+    height: 30,
+    state: state.path,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  await waitForHighlightedFrame(app, (value) => value.includes("layout-report.md") && value.includes("Please review"), {
+    maxPasses: 300,
+  })
+  const click = async (needle: string) => {
+    const rows = app.captureCharFrame().split("\n")
+    const y = rows.findIndex((value) => value.includes(needle))
+    await app.mockMouse.click(rows[y]!.indexOf(needle) + 1, y)
+    await Bun.sleep(100)
+  }
+  await click("Please review")
+  // Not a path: no reveal, and the body stays open (only the row's own click collapses it).
+  expect(reveals).toEqual([])
+  expect(app.captureCharFrame()).toContain("Please review")
+  await click("layout-report.md")
+  await app.waitFor(() => reveals.length === 1, { maxPasses: 300 })
+  expect(reveals).toEqual([planReveal(file, platform())!.cmd])
+  expect(app.captureCharFrame()).toContain("Please review")
+})
+
+test("C22: a refused or failed User Task call keeps the generic row, with no subject line and no body", async () => {
+  const fake = server({
+    view: [
+      user("view", "Start", 5),
+      called("view", 10, {
+        input: { kind: "task", user: true, prompt: "REFUSED BODY TEXT", description: "Refused subject" },
+        error: "Permission denied: you may not send User Tasks.",
+      }),
+      sentCall("view", 20, "Accepted subject", "msg_view0006", "ACCEPTED BODY TEXT"),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  // Until the project's configuration arrives every interlink call draws as a generic row whose summary lists its
+  // input; wait for both rows to be drawn as User Task rows.
+  const frame = await waitForHighlightedFrame(
+    app,
+    (value) => rowsWith(value, "Interlink: User Task to").length === 2 && value.includes("ACCEPTED BODY TEXT"),
+    { maxPasses: 300 },
+  )
+  expect(frame).not.toContain("REFUSED BODY TEXT")
+  expect(frame).not.toContain("Refused subject")
+  expect(rowsWith(frame, "Interlink: User Task to")).toHaveLength(2)
 })
 
 test("27: the command is reachable from home and session, unbound by default, and absent while not offered", async () => {

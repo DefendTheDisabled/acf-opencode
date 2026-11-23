@@ -147,7 +147,14 @@ import { createHistoryPrepend } from "./history"
 import { anchorScroll } from "../../util/scroll-anchor"
 import { readSubagentSummary, type SubagentSummary } from "./subagent-history"
 import { context, use, type PendingAction } from "./render-context"
-import { INLINE_TOOL_ICON_WIDTH, InlineToolRow, ReasoningPart, TextPart, toolDisplay } from "./message-parts"
+import {
+  AssistantMarkdown,
+  INLINE_TOOL_ICON_WIDTH,
+  InlineToolRow,
+  ReasoningPart,
+  TextPart,
+  toolDisplay,
+} from "./message-parts"
 import { defaultVerbosity, type GroupKind, type SessionEntry } from "./grouping/session"
 import { SessionGroupView } from "./group-view"
 import { useEntryAnchor } from "./anchor-view"
@@ -159,6 +166,7 @@ import { interlinkInput, interlinkOn } from "../../util/interlink"
 import { openTaskLine } from "../../util/interlink-view"
 import { useInterlinkAsks } from "../../context/interlink"
 import { INTERLINK_ICON, InterlinkRow, InterlinkSessionLink } from "./interlink-row"
+import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { interlinkPeerLabel, interlinkSent } from "../../util/interlink-sent"
 export { InlineToolRow } from "./message-parts"
 export { toolDisplay } from "./message-parts"
@@ -1130,7 +1138,31 @@ export function Session(props: {
         if (landing.type === "older") return void prependHistory(0, land)
         if (landing.type !== "message")
           return toast.show({ message: userTaskLandingNotice(landing.type), variant: "info", duration: 5000 })
-        jumpToMessage(landing.messageID)
+        // As jumpToMessage, except for a User Task row drawn below a collapsed group (§14.4): it has no measured
+        // height until it has been drawn once, so the jump brings the nearest measured message before it into view,
+        // and measures again on the next pass.
+        const align = (attempt: number) =>
+          ensureAllRows(() => {
+            if (token !== messageRoute || route.sessionID !== routed || !scroll || scroll.isDestroyed) return
+            const top = messageTop(landing.messageID)
+            if (top !== undefined) return alignMessage(landing.messageID, top)
+            if (attempt >= 5) return
+            const list = messages()
+            const near = list
+              .slice(
+                0,
+                list.findIndex((message) => message.id === landing.messageID),
+              )
+              .reverse()
+              .map((message) => messageTop(message.id))
+              .find((value) => value !== undefined)
+            if (near !== undefined) {
+              scroll.stickyScroll = false
+              scroll.scrollTo(near)
+            }
+            afterLayout(() => align(attempt + 1))
+          })
+        align(0)
       }
       land()
     }),
@@ -3251,6 +3283,23 @@ function GenericTool(props: ToolProps) {
       sent()!.recipient ? data.session.get(sent()!.recipient!)?.title : undefined,
       Math.max(0, rowTextWidth(ctx) - stringWidth(prefix()) - 1),
     )
+  // ACF CP-ocp-121 §14.4: a User Task call carries its explanation in `prompt`. Its row shows the subject, and the
+  // explanation is shown in full below the row, open, rendered as an assistant reply is. A refused or failed call keeps
+  // the generic row. The body sits outside the row, so a click in it (a path) never collapses it.
+  const userTask = createMemo(() => sent()?.user === true && props.part.state.status !== "error")
+  const inputText = (key: string) => (typeof props.input[key] === "string" ? (props.input[key] as string) : undefined)
+  const userSubject = createMemo(() => {
+    if (!userTask()) return undefined
+    const subject = AcfUserTasks.subject({ prompt: inputText("prompt"), description: inputText("description") })
+    return subject === "" ? undefined : subject
+  })
+  const userBody = createMemo(() => (userTask() ? inputText("prompt")?.trim() || undefined : undefined))
+  // Open unless the reader closed it: a click on the row collapses or reopens this body only, whatever
+  // `session.notices` says. The row has no raw-input expansion, which would repeat `prompt`. The flag lives in the
+  // session's disclosure store under this call's own key, so it survives the row being drawn again (a rebuild, or
+  // its group opening).
+  const collapsedKey = () => JSON.stringify(["user-task-collapsed", props.part.id])
+  const bodyOpen = () => !ctx.groupExpanded(collapsedKey(), "activity")
 
   return (
     <>
@@ -3270,7 +3319,16 @@ function GenericTool(props: ToolProps) {
             )
           ) : undefined
         }
-        onClick={expandable() ? () => setExpanded((value) => !value) : undefined}
+        detail={userSubject()}
+        onClick={
+          userTask()
+            ? userBody()
+              ? () => ctx.setGroupExpanded(collapsedKey(), bodyOpen())
+              : undefined
+            : expandable()
+              ? () => setExpanded((value) => !value)
+              : undefined
+        }
       >
         {sent()
           ? sent()!.verified && props.part.state.status === "completed"
@@ -3278,7 +3336,14 @@ function GenericTool(props: ToolProps) {
             : `${prefix()} ${recipient()}`
           : genericToolSummary(props.tool, props.input, rowTextWidth(ctx))}
       </InlineTool>
-      <Show when={expanded()}>
+      <Show when={bodyOpen() ? userBody() : undefined}>
+        {(body) => (
+          <box id={`user-task-body-${props.part.id}`} paddingLeft={3 + INLINE_TOOL_ICON_WIDTH} flexShrink={0}>
+            <AssistantMarkdown content={body()} streaming={loading()} />
+          </box>
+        )}
+      </Show>
+      <Show when={expanded() && !userTask()}>
         <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
           <For each={input()}>
             {([key, value]) => (
