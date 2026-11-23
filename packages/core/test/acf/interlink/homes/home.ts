@@ -665,6 +665,20 @@ export class Homes {
     return { code, stdout: await Bun.file(child.log.stdout).text(), stderr: await Bun.file(child.log.stderr).text() }
   }
 
+  /**
+   * N's H-OFFLINE-ACTS race: several stopped-home helpers for one stopped home, spawned together after one stopped-home
+   * check (each later one would otherwise meet the first as a live child), each awaited within the helper bound.
+   */
+  async helpers(home: Home, launches: readonly Launch[]) {
+    await this.assertStopped(home)
+    const children = await Promise.all(launches.map((launch) => this.#spawn(home, launch)))
+    return Promise.all(children.map(async (child) => {
+      const code = await deadline(child.process.exited, 40_000)
+      if (code === undefined) throw new Error("Stopped-home helper did not exit within its bound")
+      return { code, stdout: await Bun.file(child.log.stdout).text(), stderr: await Bun.file(child.log.stderr).text() }
+    }))
+  }
+
   async proveStoppedBoot(child: Owned) {
     if (this.#recentBoot.get(child.home) !== child || !child.binding || !child.birth || child.intendedCrash ||
         child.process.exitCode !== 0 || child.process.signalCode !== null)

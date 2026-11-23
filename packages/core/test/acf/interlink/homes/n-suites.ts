@@ -9,12 +9,13 @@ import { InterlinkNetworkText } from "../../../../src/acf/interlink/network/text
 import { links } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
 import type { Attempt, Pass } from "./cases"
-import { controlled, enrolledReference, liveIncarnation, peerHelper } from "./control"
+import { controlled, enrolledReference, helperLaunch, liveIncarnation, peerHelper } from "./control"
 import { type Home, type Homes, type Owned, until } from "./home"
 import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel } from "./model"
 import {
-  hardLinkProblem, nRows, outsideRoot, parseBusy, refusedWith, registrationRefusal, renamedCause, shapeRefusal,
+  alreadyPrivate, hardLinkProblem, leaseBusy, matchedObservation, nRows, outsideRoot, parseBusy, raceOutcome, refusedWith,
+  registrationRefusal, renamedCause, repairRefused, retiredObservation, shapeRefusal,
 } from "./n-operands"
 import { digest } from "./report"
 
@@ -362,6 +363,146 @@ async function rootsCase(kit: NKit) {
   })
 }
 
+/** The vault's private-key file names (never contents): one more per fresh grant, one for the first enrolment's signer. */
+async function keyNames(homes: Homes) {
+  const keys = path.join(homes.run.vault, "keys")
+  return (await entry(keys)) ? (await readdir(await canonical(keys, "folder"))).filter((name) => name.endsWith(".pk8")).sort() : []
+}
+
+/**
+ * H-OFFLINE-ACTS: each private act holds A's actual home lease (`interlink-peer-helper.ts:121-139`). Two first
+ * enrolments of A race for it; while A runs every private act refuses on its registration, under any channel name; a
+ * start held at its lease cut makes a helper refuse before any write, and once it has released, the same retirement
+ * succeeds. A replay of that exact retirement after a fresh grant G2 returns the original end and changes nothing
+ * (`network/local.ts:294`); inspect writes nothing; repair-permissions is the Windows scratch chain's refusal or, on
+ * Linux, an owner-private vault's no-op.
+ */
+async function offlineActs(kit: NKit) {
+  const { homes, attempt } = kit
+  const { a, b } = await kit.provision()
+  const first = await attempt(rows.race, async () => {
+    // B enrols first, so the vault and registry exist and A's two enrolments meet only A's own lease.
+    const peer = await enrolledReference(homes, b, (await kit.plan.enroll(b)).result)
+    const keysBefore = await keyNames(homes)
+    const sides = [helperLaunch(homes, a, "enroll", { fixtureAncestry: windows }),
+      helperLaunch(homes, a, "enroll", { fixtureAncestry: windows })] as const
+    const exits = await homes.helpers(a, sides.map((side) => side.launch))
+    const results = await Promise.all(exits.map(async (exit, index) => ({ ...exit, result: await sides[index]!.answer(exit) })))
+    const keysAfter = await keyNames(homes)
+    await record(homes, "n-h-offline-acts-race", { peer: digest(peer.service), results, keysBefore, keysAfter })
+    const outcome = raceOutcome([results[0]!, results[1]!], windows)
+    const value = await enrolledReference(homes, a, results[outcome.winner]!.result)
+    requireFact(keysAfter.length === keysBefore.length + 1 && keysBefore.every((name) => keysAfter.includes(name)),
+      "The race did not add exactly one home key")
+    return proved(value, "Two first enrolments of A over its one lease left exactly one fresh grant and reference",
+      outcome.loser === "busy" ? "The other refused at the held lease before any write" :
+        "The other ran after it and reused that same grant: no contention was observed this run",
+      { contended: outcome.loser === "busy", keysAdded: keysAfter.length - keysBefore.length })
+  })
+  await attempt(rows.liveActs, async () => {
+    const child = await kit.plan.boot(a)
+    const live = path.join(a.roots.state, await registrationName(homes.run.channel))
+    const before = await authority(homes, [a, b])
+    // B, stopped, is the caller: the harness runs no helper in the environment of a running home.
+    const acts = {
+      enroll: await peerHelper(homes, b, "enroll", { target: a }),
+      renew: await peerHelper(homes, b, "renew", { target: a }),
+      "repair-permissions": await peerHelper(homes, b, "repair-permissions", { target: a }),
+      retire: await peerHelper(homes, b, "retire", { target: a, grant: first.grant }),
+      "renew, another channel": await peerHelper(homes, b, "renew", { target: a, channel: "FixtureOther" }),
+    }
+    const after = await authority(homes, [a, b])
+    await liveIncarnation(homes, child)
+    await record(homes, "n-h-offline-acts-live", { live, acts, before, after })
+    await homes.stop(child)
+    for (const [name, act] of Object.entries(acts))
+      requireFact(refusedWith(act, registrationRefusal(live)), `The ${name} act was not refused on A's registration`)
+    requireFact(same(before, after), "A refused act changed the vault or a reference")
+    return proved(undefined, "While A ran, enroll, renew, repair-permissions and retire each refused on A's registration",
+      "Naming another channel still found A's actual registration (any-channel rule); nothing in the vault changed")
+  })
+  const retired = await attempt(rows.held, async () => {
+    const carrier = controlled(homes, {
+      type: "boot", fixtureAncestry: windows, cuts: [{ name: "n.lease.acquired", action: "hold", repeat: "once" }],
+    })
+    const holder = await homes.launch(a, carrier)
+    const cut = await carrier.cut("n.lease.acquired", 0, "hold")
+    let released = false
+    try {
+      requireFact(!(await entry(a.registration)), "The held start registered before its lease cut")
+      const before = await authority(homes, [a, b])
+      const busy = await homes.contend(holder, helperLaunch(homes, a, "retire", { grant: first.grant }).launch, 60_000)
+      const after = await authority(homes, [a, b])
+      carrier.resume(cut)
+      released = true
+      await homes.ready(a, holder)
+      await homes.stop(holder)
+      const ended = await peerHelper(homes, a, "retire", { grant: first.grant })
+      const out = ended.result && object(ended.result)
+      const final = await authority(homes, [a, b])
+      await record(homes, "n-h-offline-acts-held", { busy, before, after, ended: ended.result, final })
+      requireFact(refusedWith(busy, leaseBusy), "The helper did not refuse on the start's held lease")
+      requireFact(same(before, after), "The refused helper changed the vault, its lease record or a reference")
+      requireFact(ended.code === 0 && out?.type === "retired" && out.homeGrantID === first.grant &&
+          out.serviceID === first.service && out.observation === retiredObservation && final.registry !== after.registry,
+        "After the held start released, the same retirement did not end the exact grant")
+      return proved(out, "A start held at its lease cut made a retirement refuse before any write; after it released, " +
+          "the same retirement ended the exact grant", "The lease record and registry were byte-identical across the refusal")
+    } finally {
+      if (!released && alive(holder)) {
+        carrier.resume(cut)
+        await homes.ready(a, holder).then(() => homes.stop(holder)).catch(() => undefined)
+      }
+    }
+  })
+  const second = await attempt(rows.replay, async () => {
+    const g2 = await enrolledReference(homes, a, (await kit.plan.enroll(a)).result)
+    requireFact(g2.grant !== first.grant && g2.service !== first.service, "The fresh enrolment reused the retired identity")
+    const before = await authority(homes, [a, b])
+    const replay = await peerHelper(homes, a, "retire", { grant: first.grant })
+    const after = await authority(homes, [a, b])
+    await record(homes, "n-h-offline-acts-replay", { g2: { service: digest(g2.service) }, replay: replay.result, before, after })
+    const { generation: _old, ...original } = retired
+    const { generation: _now, ...repeated } = replay.result ?? {}
+    requireFact(replay.code === 0 && same(original, repeated), "The replay did not return the original end of G")
+    requireFact(after.registry === before.registry && same(after.references, before.references),
+      "The replay of G's retirement changed the registry or G2's reference")
+    return proved(g2, "Replaying the exact retirement of G after a fresh grant G2 returned G's original end",
+      "The registry and A's reference to G2 were byte-identical across the replay")
+  })
+  await attempt(rows.inspect, async () => {
+    const snapshot = async () => ({ ...(await authority(homes, [a, b])), state: (await readdir(a.roots.state)).sort(),
+      keys: await keyNames(homes) })
+    const before = await snapshot()
+    const inspected = await peerHelper(homes, a, "inspect")
+    const after = await snapshot()
+    const out = inspected.result && object(inspected.result)
+    await record(homes, "n-h-offline-acts-inspect", { inspected: inspected.result, before, after })
+    requireFact(out?.type === "inspected" && out.reference === "present" && out.serviceID === second.service &&
+        out.homeGrantID === second.grant && out.observation === matchedObservation, "Inspect did not name G2 as A's current grant")
+    requireFact(same(before, after), "Inspect changed the vault, its lease records, keys, a reference or A's state folder")
+    return proved(undefined, "Inspect read A's reference and current grant G2", "Every vault, lease, key and state name and byte was unchanged")
+  })
+  await attempt(rows.repair, async () => {
+    const before = await authority(homes, [a, b])
+    const repaired = await peerHelper(homes, a, "repair-permissions")
+    const after = await authority(homes, [a, b])
+    const out = repaired.result && object(repaired.result)
+    await record(homes, "n-h-offline-acts-repair", { repaired, before, after })
+    requireFact(same(before, after), "repair-permissions changed the registry, the lease records or a reference")
+    if (windows) {
+      const ancestor = repairRefused(repaired, homes.run.vault)
+      requireFact(ancestor, "Windows repair-permissions did not refuse the scratch vault's unsafe ancestor by name")
+      return proved(undefined, "Windows repair-permissions refused the scratch vault's ancestor chain for the vault owner",
+        "No vault object changed; a repair on a safe chain is N's unit lane", { ancestor: digest(ancestor) })
+    }
+    requireFact(repaired.code === 0 && out?.type === "permissions-checked" && out.registryTightened === false &&
+      out.keyTightened === false && out.observation === alreadyPrivate, "Linux repair-permissions did not report the owner-private vault unchanged")
+    return proved(undefined, "repair-permissions under A's lease found the registry and A's key already private",
+      "No byte, lease record or reference changed; it claims nothing about past secrecy")
+  })
+}
+
 export async function nRun(suite: NSuite, kit: NKit) {
   switch (suite) {
     case "h-lease-hang":
@@ -370,5 +511,7 @@ export async function nRun(suite: NSuite, kit: NKit) {
       return helperTarget(kit)
     case "h-roots-case":
       return rootsCase(kit)
+    case "h-offline-acts":
+      return offlineActs(kit)
   }
 }

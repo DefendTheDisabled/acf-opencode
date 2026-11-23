@@ -11,8 +11,9 @@ import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { links } from "../peer/h/verdicts"
 import { canonicalDatabase, registerSecondName, releaseSecondName } from "./manifest"
 import {
-  bindingMismatch, hardLinkProblem, leaseBusy, nSchedule, outsideRoot, parseBusy, refusedWith, registrationRefusal,
-  renamedCause, shapeRefusal,
+  alreadyPrivate, bindingMismatch, hardLinkProblem, leaseBusy, matchedObservation, nSchedule, outsideRoot, parseBusy,
+  raceOutcome, refusedWith, registrationRefusal, renamedCause, repairRefused, retiredObservation, shapeRefusal,
+  unsafeAncestor,
 } from "./n-operands"
 
 const source = async (file: string) =>
@@ -135,6 +136,46 @@ test("K's own links line carries each expected N cause back exactly, and tells i
     for (const other of causes.filter((item) => item !== cause)) expect(read).not.toEqual({ type: "links-off", cause: other })
   }
   expect(links(InterlinkText.peer.status.links(undefined))).toEqual({ type: "on" })
+})
+
+test("the first-enrolment race: one fresh grant and a busy or reusing other; anything else fails", () => {
+  const reference = { serviceID: "srv_x", homeGrantID: "grt_x" }
+  const fresh = { code: 0, stdout: "", stderr: "", result: { type: "enrolled", reused: false, reference } }
+  const reused = { code: 0, stdout: "", stderr: "", result: { type: "enrolled", reused: true, reference } }
+  const busy = { code: 1, stdout: "", stderr: `${leaseBusy}\n` }
+  expect(raceOutcome([fresh, busy], false)).toEqual({ winner: 0, loser: "busy" })
+  expect(raceOutcome([reused, fresh], false)).toEqual({ winner: 1, loser: "reused" })
+  // The Windows fixture child's refusal is its failing test's stderr.
+  expect(raceOutcome([fresh, { ...busy, stderr: `error: ${leaseBusy}\n    at act (helper.ts:132)\n(fail) child` }], true))
+    .toEqual({ winner: 0, loser: "busy" })
+  expect(() => raceOutcome([fresh, fresh], false)).toThrow("exactly one fresh grant")
+  expect(() => raceOutcome([fresh, { ...reused, result: { ...reused.result, reference: { ...reference, homeGrantID: "grt_y" } } }], false))
+    .toThrow("neither refused nor reused")
+  expect(() => raceOutcome([fresh, { ...busy, stderr: `${outsideRoot}\n` }], false)).toThrow("another reason")
+  expect(() => raceOutcome([busy, busy], false)).toThrow("exactly one fresh grant")
+})
+
+test("the Windows repair refusal names an ancestor of this vault with the unsafe-ancestor problem only", () => {
+  const vault = String.raw`C:\fx-root\scratch\cp115-run\Vault`
+  const refusal = (shown: string, problem = unsafeAncestor) => ({
+    code: 1, stdout: "", stderr: `${new InterlinkNetworkStore.RepairRefused(shown, problem).message}\n`,
+  })
+  const volume = String.raw`\\?\Volume{0a1b2c3d-0000-1111-2222-333344445555}`
+  expect(repairRefused(refusal(String.raw`${volume}\fx-root\scratch`), vault)).toBe(String.raw`${volume}\fx-root\scratch`)
+  expect(repairRefused(refusal(String.raw`C:\FX-ROOT`), vault)).toBe(String.raw`C:\FX-ROOT`)
+  expect(repairRefused(refusal(String.raw`${volume}\fx-root\scratch`, "uncertain ancestor ACE"), vault)).toBeUndefined()
+  expect(repairRefused(refusal(String.raw`${volume}\fx-root\scratch-other`), vault)).toBeUndefined()
+  expect(repairRefused(refusal(String.raw`${volume}\fx-root\scratch\cp115-run\Vault`), vault)).toBeUndefined()
+  expect(repairRefused({ ...refusal(String.raw`C:\fx-root`), code: 0 }, vault)).toBeUndefined()
+})
+
+test("the retirement, inspect, repair and ancestor texts are pinned to their product source", async () => {
+  const local = await source("core/src/acf/interlink/network/local.ts")
+  expect(local).toContain(`observation: "${retiredObservation}"`)
+  expect(local).toContain(`: "${matchedObservation}"`)
+  expect(local).toContain(`"${alreadyPrivate.slice(0, alreadyPrivate.indexOf(" The host"))}"`)
+  expect(local).toContain(`"${alreadyPrivate.slice(alreadyPrivate.indexOf(" The host"))}"`)
+  expect(await source("core/src/acf/interlink/network/store.win32.ts")).toContain(`"${unsafeAncestor}"`)
 })
 
 test("a refusal is exit 1, an empty stdout and the exact last stderr line; anything else is not that refusal", () => {

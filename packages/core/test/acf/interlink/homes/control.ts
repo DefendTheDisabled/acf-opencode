@@ -348,37 +348,49 @@ export function helperOperands(run: Run, home: Home, action: HelperAction, optio
   return args.map((item, at) => (at > 0 && Object.hasOwn(replace, args[at - 1]!) ? replace[args[at - 1]!]! : item))
 }
 
-/** The test cannot call the stopped-home helper until the matching (caller's) home is stopped. */
-export async function peerHelper(homes: Homes, home: Home, action: HelperAction, options?: HelperOptions) {
-  const run = homes.run
-  const args = helperOperands(run, home, action, options)
+type Exited = { readonly code: number; readonly stdout: string }
+
+/**
+ * One stopped-home helper's launch in `home`'s environment, and how to read its answer once it exits: through the
+ * Windows fixture-ancestry child, or the real CLI entry `cli/script/interlink-peer.ts`. Nothing is spawned here.
+ */
+export function helperLaunch(homes: Homes, home: Home, action: HelperAction, options?: HelperOptions) {
+  const args = helperOperands(homes.run, home, action, options)
   if (options?.fixtureAncestry) {
     if (options.replace || options.channel) throw new Error("The fixture child runs only exact fixture operands")
     const target = options.target && options.target !== home ? { target: options.target.name } : {}
     const fixture = controlled(homes, { type: "helper", fixtureAncestry: true, args, ...target })
-    const child = await homes.helper(home, fixture)
-    if (!fixture.events.some((event) => event.type === "fixture-ancestry"))
-      throw new Error("Instrumented helper did not acknowledge the existing Windows fixture wrapper")
-    return { ...child, result: child.code === 0 ? await fixture.helperResult() : undefined }
+    return {
+      launch: fixture as Launch,
+      async answer(child: Exited) {
+        if (!fixture.events.some((event) => event.type === "fixture-ancestry"))
+          throw new Error("Instrumented helper did not acknowledge the existing Windows fixture wrapper")
+        return child.code === 0 ? await fixture.helperResult() : undefined
+      },
+    }
   }
-  return ordinaryHelper(homes, home, args)
+  return ordinaryLaunch(homes.run, args)
+}
+
+function ordinaryLaunch(run: Run, args: readonly string[]) {
+  const script = "script/interlink-peer.ts"
+  const launch: Launch = { argv: cliArgv(run, script, args), entry: path.join(run.build, "packages", "cli", script) }
+  return { launch, answer: async (child: Exited) => (child.code === 0 ? object(JSON.parse(child.stdout)) : undefined) }
+}
+
+/** The test cannot call the stopped-home helper until the matching (caller's) home is stopped. */
+export async function peerHelper(homes: Homes, home: Home, action: HelperAction, options?: HelperOptions) {
+  const { launch, answer } = helperLaunch(homes, home, action, options)
+  const child = await homes.helper(home, launch)
+  return { ...child, result: await answer(child) }
 }
 
 /** N's startup escape on the ordinary lane: it never walks the vault's ancestors, on Windows either. */
-export function escapeHelper(homes: Homes, home: Home, args: readonly string[]) {
+export async function escapeHelper(homes: Homes, home: Home, args: readonly string[]) {
   if (args[0] !== "disable-startup" && args[0] !== "enable-startup") throw new Error("Not a startup-escape action")
-  return ordinaryHelper(homes, home, args)
-}
-
-/** The real CLI entry `cli/script/interlink-peer.ts` in `home`'s environment; its answer parsed only on exit 0. */
-async function ordinaryHelper(homes: Homes, home: Home, args: readonly string[]) {
-  const run = homes.run
-  const script = "script/interlink-peer.ts"
-  const child = await homes.helper(home, {
-    argv: cliArgv(run, script, args),
-    entry: path.join(run.build, "packages", "cli", script),
-  })
-  return { ...child, result: child.code === 0 ? object(JSON.parse(child.stdout)) : undefined }
+  const { launch, answer } = ordinaryLaunch(homes.run, args)
+  const child = await homes.helper(home, launch)
+  return { ...child, result: await answer(child) }
 }
 
 export async function enrolledReference(homes: Homes, home: Home, result: unknown) {

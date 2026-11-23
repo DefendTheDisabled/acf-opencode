@@ -42,6 +42,26 @@ export function nRows(windows: boolean) {
       id: "H-ROOTS C-4 alias", lane: start,
       qualification: qualified(windows, "junction, fixture-ancestry child", "directory symlink, ordinary CLI"),
     },
+    race: { id: "H-OFFLINE-ACTS first-enrolment race", lane: start },
+    liveActs: {
+      id: "H-OFFLINE-ACTS live target", lane: "ordinary",
+      qualification: qualified(windows, "refusals ordinary; A's start on the fixture-ancestry child", "ordinary"),
+    },
+    held: {
+      id: "H-OFFLINE-ACTS start holds lease", lane: "instrumented",
+      qualification: qualified(windows, "held start on the fixture-ancestry child; retire ordinary",
+        "instrumented held start; retire ordinary"),
+    },
+    replay: {
+      id: "H-OFFLINE-ACTS exact-G replay", lane: start,
+      qualification: qualified(windows, "G2 enrolled on the fixture-ancestry child; replay ordinary", "ordinary"),
+    },
+    inspect: { id: "H-OFFLINE-ACTS inspect read-only", lane: "ordinary" },
+    repair: {
+      id: "H-OFFLINE-ACTS repair-permissions", lane: "ordinary",
+      qualification: qualified(windows, "refusal on the scratch vault's ancestor chain only",
+        "owner-private vault, nothing to tighten"),
+    },
   } as const satisfies Record<string, Case>
 }
 
@@ -68,6 +88,8 @@ export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
       return [rows.target, rows.outside, rows.otherChannel, rows.live, rows.database]
     case "h-roots-case":
       return [rows.enrolledA, rows.renamed, rows.aliased]
+    case "h-offline-acts":
+      return [rows.race, rows.liveActs, rows.held, rows.replay, rows.inspect, rows.repair]
   }
 }
 
@@ -85,6 +107,63 @@ export const shapeRefusal = (problem: string, action: "enroll" | "renew") =>
   `${problem}. An enrolled start would turn this home's links off, so nothing was ${action === "enroll" ? "enrolled" : "renewed"}.`
 /** `server/src/interlink-peer-helper.ts:132`. */
 export const leaseBusy = "The exact home lease is busy; no mutation was attempted"
+
+/** `network/local.ts:292`: a retirement receipt claims only the signed registry record. */
+export const retiredObservation = "Signed retirement in the local registry only; no K completion or process state is proved."
+/** `network/local.ts:343`: inspect of a reference that names its current, verified grant. */
+export const matchedObservation = "The reference matches its verified home grant."
+/** `network/local.ts:379-387`: repair-permissions found nothing to tighten. */
+export const alreadyPrivate =
+  "The shared registry and the home key were already private; nothing was changed. The host's shared enrollment signer key is outside this repair and was not inspected; its custody is the vault owner's to verify by hand."
+/** `store.win32.ts:228`, the ancestor problem the provision row's Windows enroll refusal already meets. */
+export const unsafeAncestor = "other accounts can write to the ancestor"
+
+type Exit = { readonly code: number; readonly stdout: string; readonly stderr: string }
+const lastLine = (stderr: string) => stderr.split(/\r?\n/).filter((line) => line.trim() !== "").at(-1)
+const enrolled = (value: unknown) =>
+  typeof value === "object" && value !== null && (value as { type?: unknown }).type === "enrolled"
+    ? (value as { readonly reused?: unknown; readonly reference?: unknown })
+    : undefined
+
+/**
+ * Two first enrolments of one home over its one home lease: exactly one fresh grant; the other either refused at the
+ * held lease (`interlink-peer-helper.ts:132`) or, serialised after it, reused that very grant (`network/local.ts:78-94`).
+ * On the Windows fixture child a refusal is the failing child's stderr, not the CLI's one line.
+ */
+export function raceOutcome(sides: readonly [Exit & { readonly result?: unknown }, Exit & { readonly result?: unknown }],
+    instrumented: boolean) {
+  const winners = sides.flatMap((side, index) => (side.code === 0 && enrolled(side.result)?.reused === false ? [index] : []))
+  if (winners.length !== 1) throw new Error("Expected exactly one fresh grant from the two first enrolments")
+  const winner = winners[0]!
+  const loser = sides[1 - winner]!
+  if (loser.code === 0) {
+    const other = enrolled(loser.result)
+    if (other?.reused === true && JSON.stringify(other.reference) === JSON.stringify(enrolled(sides[winner]!.result)!.reference))
+      return { winner, loser: "reused" as const }
+    throw new Error("The other enrolment neither refused nor reused the one fresh grant")
+  }
+  if (instrumented ? loser.code === 1 && loser.stderr.includes(leaseBusy) : refusedWith(loser, leaseBusy))
+    return { winner, loser: "busy" as const }
+  throw new Error("The other enrolment failed for another reason than the held home lease")
+}
+
+/** A path's spelling below its volume: a Windows volume-GUID, extended or drive prefix removed, folded to lower case. */
+const belowVolume = (value: string) =>
+  value.replace(/^\\\\\?\\Volume\{[0-9a-fA-F-]+\}/, "").replace(/^\\\\\?\\/, "").replace(/^[A-Za-z]:/, "").replace(/\\+$/, "").toLowerCase()
+
+/**
+ * repair-permissions' refusal on Windows' scratch chain (`network/store.ts:199-215`, `open` keeps the repair form): the
+ * manual-owner text naming an ancestor of this run's vault, with the provision row's own ancestor problem.
+ */
+export function repairRefused(result: Exit, vault: string) {
+  const match = /^Cannot repair (".*"): (.+)\. The vault owner must correct custody by hand before retrying\.$/.exec(lastLine(result.stderr) ?? "")
+  if (result.code !== 1 || result.stdout.trim() !== "" || !match) return undefined
+  const shown: unknown = JSON.parse(match[1]!)
+  if (typeof shown !== "string" || match[2] !== unsafeAncestor) return undefined
+  const parent = belowVolume(shown)
+  const child = belowVolume(vault)
+  return (parent === "" ? child.startsWith("\\") : child.startsWith(`${parent}\\`)) ? shown : undefined
+}
 
 /**
  * An ordinary-lane refusal as the real CLI prints it (`cli/script/interlink-peer.ts:134-141`): exit 1, nothing on
