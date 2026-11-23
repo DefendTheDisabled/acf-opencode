@@ -124,16 +124,17 @@ export function createEmbeddedRoutes(
 /**
  * ACF: CP-int-015. The service's own folders for server info, as absolute paths. `config` and `state` are the
  * XDG-rooted folders (`Global.Path`), where plugins that follow XDG keep their settings, even when OPENCODE_CONFIG_DIR
- * moves Core's own configuration. `configDirs` are the global folders Core's configuration discovery reads, in the
+ * moves Core's own configuration. `configDirs` are the global folders Core's configuration discovery looks in, in the
  * order Core applies them, lowest priority first: the global folder, then the system folder, whose managed settings
- * load last and override it (config.ts). A relative folder is given resolved against this process's working folder,
- * as Core's own reads resolve it.
+ * load last and override it (config.ts). They are candidates: each is listed whether or not it exists. A relative
+ * folder (OPENCODE_CONFIG_DIR, or ProgramData on Windows) is given resolved against this process's working folder, as
+ * Core's own reads resolve it.
  */
 function folders(global: Global.Interface): ServerInfo.Folders {
   return {
     config: path.resolve(Global.Path.config),
     state: path.resolve(global.state),
-    configDirs: [path.resolve(global.config), systemDirectory()],
+    configDirs: [path.resolve(global.config), path.resolve(systemDirectory())],
   }
 }
 

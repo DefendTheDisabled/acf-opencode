@@ -20,12 +20,15 @@ const temporary = (label: string) => {
   return dir
 }
 
-/** Runs the fixture with only these variables beside what the platform needs: its reported paths and `/api/config`'s list. */
-async function served(env: Record<string, string>, folder = cwd): Promise<{ paths: Paths | null; entries: Entry[] }> {
+/**
+ * Runs the fixture with only these variables beside what the platform needs: its reported paths and, only when
+ * `config` asks for it, `/api/config`'s list (empty otherwise), so ordinary layouts never load managed configuration.
+ */
+async function served(env: Record<string, string>, folder = cwd, config = false): Promise<{ paths: Paths | null; entries: Entry[] }> {
   const temp = temporary("tmp")
   const base: Record<string, string> = { PATH: process.env.PATH ?? "", TEMP: temp, TMP: temp, TMPDIR: temp }
   if (process.platform === "win32") for (const key of ["SystemRoot", "SystemDrive", "windir", "ComSpec"]) if (process.env[key]) base[key] = process.env[key]!
-  const child = Bun.spawn([process.execPath, fixture], { cwd: folder, env: { ...base, ...env }, stdout: "pipe", stderr: "pipe" })
+  const child = Bun.spawn([process.execPath, fixture, ...(config ? ["--config"] : [])], { cwd: folder, env: { ...base, ...env }, stdout: "pipe", stderr: "pipe" })
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
   if (code !== 0) throw new Error(`fixture exited ${code}: ${err.slice(-2000)}`)
   const line = (mark: string) => {
@@ -33,7 +36,7 @@ async function served(env: Record<string, string>, folder = cwd): Promise<{ path
     if (found === undefined) throw new Error(`fixture printed no ${mark}: ${out.slice(-2000)}`)
     return JSON.parse(found.slice(mark.length + 1)) as unknown
   }
-  return { paths: line("PATHS") as Paths | null, entries: line("CONFIG") as Entry[] }
+  return { paths: line("PATHS") as Paths | null, entries: config ? (line("CONFIG") as Entry[]) : [] }
 }
 const reported = async (env: Record<string, string>) => (await served(env)).paths
 
@@ -91,6 +94,11 @@ test("OPENCODE_CONFIG_DIR moves Core's own configuration folder, given first in 
     const working = temporary("working")
     const named = await served({ ...home(temporary("user")), ...xdg, OPENCODE_CONFIG_DIR: "cfg" }, working)
     expect(named.paths!.configDirs).toEqual([path.join(working, "cfg"), systemDirectory()])
+    // On Windows the system folder comes from ProgramData, which may be relative too; it is listed resolved, existing or not.
+    if (process.platform === "win32") {
+      const system = await served({ ...home(temporary("user")), ...xdg, OPENCODE_CONFIG_DIR: moved, ProgramData: "pd" }, working)
+      expect(system.paths!.configDirs).toEqual([moved, path.join(working, "pd", "opencode")])
+    }
   } finally {
     for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true })
   }
@@ -115,7 +123,7 @@ test.skipIf(process.platform !== "win32")(
         XDG_CACHE_HOME: path.join(root, "cache"),
         OPENCODE_CONFIG_DIR: global,
         ProgramData: programData,
-      })
+      }, cwd, true)
       // Core's own list, lowest priority first: the document that sets username last is the one that applies.
       const setting = entries.filter((entry) => entry.type === "document" && entry.info?.username !== undefined)
       expect(setting.map((entry) => entry.info!.username)).toEqual(["from-global", "from-system"])
