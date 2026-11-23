@@ -16,7 +16,7 @@ import {
   registrationRefusal, renamedCause, repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, unverifiedMetadata,
   wrongDisabled,
 } from "./n-operands"
-import { vaultFiles } from "./n-suites"
+import { unchanged, unreadIn, vaultFiles } from "./n-suites"
 import { vaultVolume } from "./volume"
 
 const source = async (file: string) =>
@@ -289,6 +289,21 @@ test("the raw vault listing sees what a parsed lease record cannot: an added loc
     }
     expect(await vaultFiles(path.join(root, "absent"))).toBeNull()
   })
+})
+
+test("an unread reading is never equal bytes: only a lease lock's bytes may be left unproved; anything else leaves the claim unproved", () => {
+  const lease = (bytes: unknown) => ({ leases: { "home.json": { size: 9, bytes: "aa" }, "home.lock": { size: 0, bytes } } })
+  // Valid: everything read and equal; a held lock unread on both sides is equal in name and size, its bytes unproved.
+  expect(unchanged(lease("bb"), lease("bb"))).toEqual({ equal: true, unproved: [], unread: [] })
+  expect(unchanged(lease({ unread: "EBUSY" }), lease({ unread: "EBUSY" })))
+    .toEqual({ equal: true, unproved: ["/leases/home.lock/bytes"], unread: [] })
+  // Invalid: the same failed reading of a key or diagnostic on both sides proves nothing; a lock read on one side only differs.
+  const keys = (bytes: unknown) => ({ keys: { "k.pk8": { size: 32, bytes } } })
+  expect(unchanged(keys({ unread: "EACCES" }), keys({ unread: "EACCES" })).unread).toEqual(["/keys/k.pk8/bytes"])
+  expect(unchanged({ leases: { "home.json": { unread: "EBUSY" } } }, { leases: { "home.json": { unread: "EBUSY" } } }).unread)
+    .toEqual(["/leases/home.json"])
+  expect(unchanged(lease({ unread: "EBUSY" }), lease("bb")).equal).toBe(false)
+  expect(unreadIn({ a: { unread: "X", other: 1 } })).toEqual([])
 })
 
 test.skipIf(process.platform !== "win32")("the controller reads a drive's own volume GUID, and refuses a path with no drive", () => {

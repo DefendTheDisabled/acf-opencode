@@ -129,17 +129,19 @@ async function digestOf(file: string) {
 }
 
 /**
- * One folder's files, raw: each name with its size and the SHA-256 of its bytes, or why they could not be read (a lease
- * lock a live holder has open exclusively on Windows, `store.win32.ts:455-480`), and on Linux its permission bits. A
- * folder is listed by name only. Windows ACLs are not read here.
+ * One folder's files, raw: each name with its size and the SHA-256 of its bytes, and on Linux its permission bits. What
+ * could not be read is `{ unread: <code> }` (a lease lock a live holder has open exclusively on Windows,
+ * `store.win32.ts:455-480`): that is no reading, and `unchanged` never counts two of them as equal bytes. A folder is
+ * listed by name only. Windows ACLs are not read here.
  */
 export async function vaultFiles(folder: string) {
   if (!(await entry(folder))) return null
+  const unread = (error: NodeJS.ErrnoException) => ({ unread: String(error.code) })
   const listed: Record<string, unknown> = {}
   for (const name of (await readdir(await canonical(folder, "folder"))).sort()) {
     const file = path.join(folder, name)
-    const stat = await lstat(file).catch((error: NodeJS.ErrnoException) => `unreadable: ${error.code}`)
-    if (typeof stat === "string") {
+    const stat = await lstat(file).catch(unread)
+    if ("unread" in stat) {
       listed[name] = stat
       continue
     }
@@ -148,10 +150,37 @@ export async function vaultFiles(folder: string) {
       continue
     }
     if (!stat.isFile()) throw new Error(`${file} is neither a file nor a folder`)
-    const bytes = await readFile(file).then((data) => digest(data), (error: NodeJS.ErrnoException) => `unreadable: ${error.code}`)
+    const bytes = await readFile(file).then((data) => digest(data), unread)
     listed[name] = { size: stat.size, bytes, ...(windows ? {} : { mode: stat.mode & 0o777 }) }
   }
   return listed
+}
+
+/** Where in a snapshot a reading failed (`{ unread }`), as `/`-joined keys. */
+export function unreadIn(value: unknown, at = ""): string[] {
+  if (typeof value !== "object" || value === null) return []
+  const keys = Object.keys(value)
+  if (keys.length === 1 && keys[0] === "unread") return [at]
+  return keys.flatMap((key) => unreadIn((value as Record<string, unknown>)[key], `${at}/${key}`))
+}
+
+/**
+ * Two snapshots compared for a refusal or read-only claim: equal, with every reading present on both sides. A failed
+ * reading is never equal bytes. A lease lock's bytes may be unread while a live holder has it open: those are returned
+ * as `unproved` (their names and sizes still compared); any other unread reading leaves the claim unproved.
+ */
+export function unchanged(before: unknown, after: unknown) {
+  const unread = [...new Set([...unreadIn(before), ...unreadIn(after)])].sort()
+  const lock = (at: string) => /\.lock(?:\/bytes)?$/.test(at)
+  return { equal: same(before, after), unproved: unread.filter(lock), unread: unread.filter((at) => !lock(at)) }
+}
+
+/** Require `unchanged`'s claim; returns the lease-lock bytes left unproved, as a fact ("none" when all were read). */
+function requireUnchanged(before: unknown, after: unknown, message: string) {
+  const compared = unchanged(before, after)
+  requireFact(compared.unread.length === 0, `Not proved unchanged: these could not be read: ${compared.unread.join(", ")}`)
+  requireFact(compared.equal, message)
+  return compared.unproved.length ? compared.unproved.join(", ") : "none"
 }
 
 /**
@@ -300,14 +329,14 @@ async function leaseHang(kit: NKit) {
       requireFact(leaseCut !== "observed", "The contender's own cut stream shows a lease it should not have taken")
       requireFact(still.pid === holder.pid && still.born === holder.born && !(await entry(a.registration)),
         "The holder did not stay the one unregistered live start through the contention")
-      requireFact(same(after, before) && same(rawAfter, rawBefore),
-        "The refused contender changed a lease name, byte or the lease diagnostic")
+      requireFact(same(after, before), "The refused contender changed the lease diagnostic")
+      const unprovedLockBytes = requireUnchanged(rawBefore, rawAfter, "The refused contender changed a lease name, size or byte")
       return proved(undefined,
         "A real enrolled start met A's lease held by an owned start at its lease cut and exited 75 with the tagged line",
         "The line repeats the lease record read just before (kind, PID, birth, executable) and names A and the witnessed " +
           `holder PID; the holder stayed live and unregistered; lease cut: ${leaseCut}. The end-to-end span is a ` +
           "consistency check, not timing credit. An ordinary unverified failure (CP-ocp-114 row 141) is N's unit lane",
-        { exit: result.code, endToEndMs: Math.round(result.endToEndMs), holderKind: busy.holder.kind })
+        { exit: result.code, endToEndMs: Math.round(result.endToEndMs), holderKind: busy.holder.kind, unprovedLockBytes })
     })
     await attempt(rows.hangRetry, async () => {
       requireFact(held, "No held start to release")
@@ -383,7 +412,7 @@ async function helperTarget(kit: NKit) {
     const after = await authority(homes, [a, b])
     await record(homes, "n-h-helper-target-outside", { refused, before, after })
     requireFact(refusedWith(refused, outsideRoot), "A data root outside B was not refused with N's containment text")
-    requireFact(same(before, after), "The refused helper changed the vault or a reference")
+    requireUnchanged(before, after, "The refused helper changed the vault or a reference")
     return proved(undefined, "B named with A's data root was refused before any vault or lease was opened",
       "The same caller with B's own resolved roots enrolled B (H-HELPER-TARGET)")
   })
@@ -403,7 +432,7 @@ async function helperTarget(kit: NKit) {
     await record(homes, "n-h-helper-target-other-channel", { planted, refused, renewed: renewed.result, before, after, control })
     requireFact(refusedWith(refused, registrationRefusal(planted)),
       "Another channel's registration file in B's state folder was not refused by name")
-    requireFact(same(before, after), "The refused helper changed the vault or a reference")
+    requireUnchanged(before, after, "The refused helper changed the vault or a reference")
     requireFact(renewed.code === 0 && out?.type === "renewed" && out.homeGrantID === installed.grant &&
         out.serviceID === installed.service && control.registry !== before.registry &&
         control.references[b.name] === before.references[b.name],
@@ -418,6 +447,13 @@ async function helperTarget(kit: NKit) {
     const made = await homes.fixtureEntries(b, nativeRootEntries(b))
     return thenCleanup(() => homes.removeFixtureEntries(made), async () => {
       type Variant = Partial<Record<"--data-root" | "--state-root" | "--config-root", string>>
+      // Every data or state folder other than B's own that a helper below addresses (directly or through a link): its
+      // names and bytes, beside `authority`'s vault and both homes' own startup files.
+      const addressedFolders = [at("data"), at("data", "elsewhere"), at("xdg-data", "opencode"), at("state"),
+        at("state", "elsewhere"), at("xdg-state", "opencode")]
+      const addressed = async () =>
+        Object.fromEntries(await Promise.all(addressedFolders.map(async (folder) => [folder, await vaultFiles(folder)] as const)))
+      const addressedBefore = await addressed()
       const before = await authority(homes, [a, b])
       // The named failure's shapes (`cli/script/interlink-peer.ts:136-147`): a raw base folder, another folder in the
       // base, and a link to another folder. Each refuses before the helper loads, whatever the action.
@@ -447,11 +483,10 @@ async function helperTarget(kit: NKit) {
         passed.push({ label, variant, reference, result: await peerHelper(homes, a, "inspect", { target: b, variant }) })
       // The startup escape is not subject to the rule: a raw state base passes the CLI and reaches the escape's own
       // lookup read, which finds no verifiable metadata there; the base it addressed is unchanged.
-      const rawBase = await vaultFiles(at("state"))
       const escape = await escapeHelper(homes, a, b, "disable-startup", { stateVariant: at("state") })
-      const rawBaseAfter = await vaultFiles(at("state"))
+      const addressedAfter = await addressed()
       const after = await authority(homes, [a, b])
-      await record(homes, "n-h-helper-target-native-roots", { refused, passed, escape, rawBase, rawBaseAfter, before, after })
+      await record(homes, "n-h-helper-target-native-roots", { refused, passed, escape, addressedBefore, addressedAfter, before, after })
       for (const { label, flag, value, result } of refused)
         requireFact(refusedWith(result, nativeFolderRefusal(flag, value)), `The helper did not refuse ${label} with N's text`)
       for (const { label, variant, reference, result } of passed) {
@@ -467,15 +502,15 @@ async function helperTarget(kit: NKit) {
       }
       requireFact(refusedWith(escape, unverifiedMetadata),
         "The escape with a raw state base did not reach its own refusal of the missing lookup there")
-      requireFact(same(rawBase, rawBaseAfter), "The escape changed the raw state base it addressed")
-      requireFact(same(before, after), "A refused or read-only helper changed a vault, key or lease file, or a startup file")
+      requireUnchanged(addressedBefore, addressedAfter, "A helper or the escape changed a data or state folder it addressed")
+      requireUnchanged(before, after, "A refused or read-only helper changed a vault, key or lease file, or a startup file")
       return proved(undefined,
         "From A's environment, enroll, inspect, renew and repair-permissions naming a raw base folder, another folder or a " +
           "link to another folder as B's data or state root each refused with N's native-folder text",
         "Read-only inspect with a non-default layout, a link to B's state, " + (windows ? "another case of opencode, " : "") +
           "an opencode link to B's data and a raw config base passed and read the folders named; the escape with a raw " +
-          "state base passed the CLI and refused the unverifiable lookup there, leaving that base unchanged; nothing in " +
-          "the vault or either home's startup files changed",
+          "state base passed the CLI and refused the unverifiable lookup there; no name or byte changed in any data or " +
+          "state folder they addressed, the vault or either home's startup files",
         { refusals: refused.length, valid: passed.length })
     })
   })
@@ -493,9 +528,9 @@ async function helperTarget(kit: NKit) {
     requireFact(refusedWith(refused, registrationRefusal(live)), "A running B was not refused by its registration")
     requireFact(refusedWith(anyChannel, registrationRefusal(live)),
       "Naming another channel hid the running B's actual registration")
-    requireFact(same(before, after), "A refused helper changed the vault or a reference")
+    const unprovedLockBytes = requireUnchanged(before, after, "A refused helper changed the vault or a reference")
     return proved(undefined, "While B ran linked, renew naming B's channel or another channel refused, naming B's registration",
-      "The same B, stopped, renewed in the other-channel row; the live service kept running", { anyChannel: true })
+      "The same B, stopped, renewed in the other-channel row; the live service kept running", { anyChannel: true, unprovedLockBytes })
   })
   await attempt(rows.database, async () => {
     const second = await homes.nameDatabase(b)
@@ -514,7 +549,7 @@ async function helperTarget(kit: NKit) {
       await record(homes, "n-h-helper-target-database", { second, refused, before, after, own, leaseCut, events: started.events })
       requireFact(refusedWith(refused, shapeRefusal(hardLinkProblem, "renew")),
         "The helper did not refuse B's second-named database with the start's own reason")
-      requireFact(same(before, after), "The refused helper changed the vault or a reference")
+      requireUnchanged(before, after, "The refused helper changed the vault or a reference")
       requireFact(own.links.type === "links-off" &&
           own.links.cause === InterlinkNetworkText.failure("home-mismatch", hardLinkProblem),
         "The real start with that database did not report links off for the same reason")
@@ -649,10 +684,11 @@ async function offlineActs(kit: NKit) {
     await homes.stop(child)
     for (const [name, act] of Object.entries(acts))
       requireFact(refusedWith(act, registrationRefusal(live)), `The ${name} act was not refused on A's registration`)
-    requireFact(same(before, after), "A refused act changed a vault, key or lease file, or a home's startup file")
+    const unprovedLockBytes = requireUnchanged(before, after, "A refused act changed a vault, key or lease file, or a home's startup file")
     return proved(undefined, "While A ran linked, enroll, renew, repair-permissions and retire each refused on A's registration",
-      "Naming another channel still found A's actual registration (any-channel rule); every vault, key and lease name, " +
-        "size and readable byte and both homes' startup files were unchanged")
+      "Naming another channel still found A's actual registration (any-channel rule); every vault, key and lease name and " +
+        "size, every byte but a held lock's (listed as unproved), and both homes' startup files were unchanged",
+      { unprovedLockBytes })
   })
   const retired = await attempt(rows.held, async () => {
     const carrier = controlled(homes, {
@@ -675,13 +711,14 @@ async function offlineActs(kit: NKit) {
       const final = await authority(homes, [a, b])
       await record(homes, "n-h-offline-acts-held", { busy, before, after, ended: ended.result, final })
       requireFact(refusedWith(busy, leaseBusy), "The helper did not refuse on the start's held lease")
-      requireFact(same(before, after), "The refused helper changed a vault, key or lease file, or a home's startup file")
+      const unprovedLockBytes = requireUnchanged(before, after,
+        "The refused helper changed a vault, key or lease file, or a home's startup file")
       requireFact(ended.code === 0 && out?.type === "retired" && out.homeGrantID === first.grant &&
           out.serviceID === first.service && out.observation === retiredObservation && final.registry !== after.registry,
         "After the held start released, the same retirement did not end the exact grant")
       return proved(out, "A start held at its lease cut made a retirement refuse before any write; after it released, " +
-          "the same retirement ended the exact grant", "Every vault, key and lease name, size and readable byte (a held " +
-          "Windows lock is not readable) and both homes' startup files were unchanged across the refusal")
+          "the same retirement ended the exact grant", "Every vault, key and lease name and size, every byte but a held " +
+          "lock's (listed as unproved), and both homes' startup files were unchanged across the refusal", { unprovedLockBytes })
     } finally {
       if (!released && alive(holder)) {
         carrier.resume(cut)
@@ -715,7 +752,7 @@ async function offlineActs(kit: NKit) {
     await record(homes, "n-h-offline-acts-inspect", { inspected: inspected.result, before, after })
     requireFact(out?.type === "inspected" && out.reference === "present" && out.serviceID === second.service &&
         out.homeGrantID === second.grant && out.observation === matchedObservation, "Inspect did not name G2 as A's current grant")
-    requireFact(same(before, after), "Inspect changed a vault, key or lease file, a startup file or A's state folder names")
+    requireUnchanged(before, after, "Inspect changed a vault, key or lease file, a startup file or A's state folder names")
     return proved(undefined, "Inspect read A's reference and current grant G2",
       "Every vault, key and lease name, size and byte, both homes' startup files and A's state folder names were unchanged")
   })
@@ -725,7 +762,7 @@ async function offlineActs(kit: NKit) {
     const after = await authority(homes, [a, b])
     const out = repaired.result && object(repaired.result)
     await record(homes, "n-h-offline-acts-repair", { repaired, before, after })
-    requireFact(same(before, after), "repair-permissions changed a vault, key or lease file, or a home's startup file")
+    requireUnchanged(before, after, "repair-permissions changed a vault, key or lease file, or a home's startup file")
     if (windows) {
       const volume = vaultVolume(homes.run.vault)
       const ancestor = repairRefused(repaired, homes.run.vault, volume)
@@ -781,10 +818,12 @@ async function crashRecovery(kit: NKit) {
     await record(homes, name, { refusals, before, after, original: original.names, names: current.names })
     for (const [label, { result, expected }] of Object.entries(refusals))
       requireFact(refusedWith(result, expected), `The escape did not refuse ${label} with N's text`)
-    requireFact(!before.otherVault && same(before, after),
+    requireFact(!before.otherVault, "The other vault existed before the refusals")
+    const unproved = requireUnchanged(before, after,
       "A refused escape changed a startup file of A or B, a vault, key or lease file, or created the other vault")
     requireFact(current.lookup?.equals(original.lookup!) && same(current.names, original.names),
       "A's reference is not the original one enrolment reference")
+    return unproved
   }
   await attempt(rows.escapeStopped, async () => {
     const refusals: Refusals = {}
@@ -814,10 +853,10 @@ async function crashRecovery(kit: NKit) {
       await liveIncarnation(homes, child)
       return [before, after] as const
     })
-    await refusalRow("n-h-crash-recovery-refusals-running", refusals, before, after)
+    const unprovedLockBytes = await refusalRow("n-h-crash-recovery-refusals-running", refusals, before, after)
     return proved(undefined, "While A ran linked, the startup escape refused under A's own or another channel's name, " +
-        "naming A's registration", "A's and B's startup files and every vault, key and lease name, size and readable " +
-        "byte were unchanged")
+        "naming A's registration", "A's and B's startup files and every vault, key and lease name and size, and every " +
+        "byte but a held lock's (listed as unproved), were unchanged", { unprovedLockBytes })
   })
   const marker = await attempt(rows.disabled, async () => {
     const crashes = []
