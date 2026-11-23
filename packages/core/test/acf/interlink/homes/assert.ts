@@ -356,9 +356,10 @@ export async function peerInputReceipt(
   match: (text: string) => boolean,
   reply: string,
 ) {
+  // Native writes every peer input as a synthetic row (`il/rows.ts:358-367`).
   const inputs = await rows<{ seq: number; time: number; data: string }>(source,
-    "SELECT seq, time_created AS time, data FROM session_message WHERE id = ? AND session_id = ?", id, recipient)
-  requireFact(inputs.length === 1, "The peer item is not one native input in its recipient's history")
+    "SELECT seq, time_created AS time, data FROM session_message WHERE id = ? AND session_id = ? AND type = 'synthetic'", id, recipient)
+  requireFact(inputs.length === 1, "The peer item is not one synthetic native input in its recipient's history")
   const input = inputs[0]!
   const data = object(JSON.parse(input.data))
   const acf = object(object(data.metadata).acf)
@@ -373,6 +374,31 @@ export async function peerInputReceipt(
     recipient, input.seq)
   requireFact(successfulReply(answers[0], reply), "The first reply after the native peer input is not the successful scripted one")
   return { id, seq: input.seq, time: input.time, reply: { id: answers[0]!.id, seq: answers[0]!.seq } }
+}
+
+/**
+ * A peer item's one native input by its own ID, wherever native holds it (its recipient's inbox, or history once
+ * promoted): recipient session, type, whole text, attested origin and relation. A labelled wait input when live.
+ */
+export async function nativePeerInput(source: Source, id: string) {
+  const history = await rows<{ session: string; type: string; data: string }>(source,
+    "SELECT session_id AS session, type, data FROM session_message WHERE id = ?", id)
+  const inbox = await rows<{ session: string; payload: string }>(source,
+    "SELECT session_id AS session, payload FROM session_inbox WHERE id = ?", id)
+  requireFact(history.length + inbox.length === 1, "The peer item is not exactly one native input")
+  const where = history.length ? "history" as const : "inbox" as const
+  const session = history[0]?.session ?? inbox[0]!.session
+  const data = object(JSON.parse(history[0]?.data ?? inbox[0]!.payload))
+  const type = history[0]?.type ?? data.type
+  const acf = object(object(data.metadata).acf)
+  const origin = object(acf.origin)
+  return {
+    id, where, session, type,
+    text: typeof data.text === "string" ? data.text : undefined,
+    channel: origin.channel,
+    attested: { service: object(origin.attested).service, session: object(origin.attested).sessionID },
+    relation: object(acf.interlink),
+  }
 }
 
 /** The one successful reply between a tool message and a later notice, by its native row ID and position. */
@@ -462,7 +488,7 @@ export const interruptedText = {
 } as const
 
 /** In a stopped witness, tie the host restart marker to the same authored call, terminalized as interrupted. */
-export async function stoppedRestartReceipt(home: Home, session: string, call: string, reply: string, ended: keyof typeof interruptedText) {
+export async function stoppedRestartReceipt(home: Source, session: string, call: string, reply: string, ended: keyof typeof interruptedText) {
   const native = await rows<{ id: string; seq: number; type: string; data: string }>(home,
     `SELECT id, seq, type, data FROM session_message WHERE session_id = ? AND type IN ('synthetic','assistant') ORDER BY seq`, session)
   const callRows = native.flatMap((row) => {
@@ -486,7 +512,7 @@ export async function stoppedRestartReceipt(home: Home, session: string, call: s
   const marker = markers[0]!
   const answer = native.find((candidate) => candidate.type === "assistant" && candidate.seq > marker.seq)
   requireFact(successfulReply(answer, reply), "Expected a native text-only reply after restart without another call")
-  return { session, call, toolMessage: row.id, marker: marker.id, markerSeq: marker.seq, answer: answer!.id }
+  return { session, call, toolMessage: row.id, marker: marker.id, markerSeq: marker.seq, answer: answer!.id, answerSeq: answer!.seq }
 }
 
 /** A native 404 must name the exact intended session; an auth, routing, transport or parse error is not absence. */

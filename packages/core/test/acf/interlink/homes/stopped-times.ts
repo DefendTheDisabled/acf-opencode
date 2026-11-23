@@ -177,7 +177,10 @@ export function judgeOrder(fact: string, later: number | undefined, earlier: num
   const band = drift + watched.range
   const settled = { ...base, band }
   if (!watched.covered) return { ...settled, label: "inconclusive", why: "the controller's clock watch did not cover the interval" }
-  if (watched.blind.length) return { ...settled, label: "inconclusive", why: `the clock watch sampled no tick for ${watched.blind[0]!.gap} ms in the interval` }
+  // Any blind gap anywhere in the watch vetoes a wall order: a transient offset inside a long gap can move an endpoint
+  // outside the gap's sampled wall range, so a gap cannot be placed by its wall endpoints alone.
+  if (clocks.watch.blind.length)
+    return { ...settled, label: "inconclusive", why: `the clock watch sampled no tick for ${clocks.watch.blind[0]!.gap} ms during the run` }
   if (band > STOPPED_TIME_TOLERANCE_MS) return { ...settled, label: "inconclusive", why: `clock band ${band} ms (guard ${drift}, watch ${watched.range})` }
   const margin = later - earlier
   if (margin > band) return { ...settled, label: "stopped-timed" }

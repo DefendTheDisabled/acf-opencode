@@ -226,6 +226,17 @@ export function matchesReconcileReturn(input: string, [before, between, after]: 
 }
 
 /** Full native input, not a substring cue. Only the producer's fresh item and clock fields vary. */
+/**
+ * A passive peer input, stored and never sent to the model: native appends its history phrase to the label line
+ * (`il/rows.ts:360`, `${label} ${history}\n${prompt}`); apart from that phrase, exactly the cue.
+ */
+export function matchesHistoryInput(input: string, cue: Pick<FixtureInputCue, "text" | "peer">, history: string) {
+  const line = input.indexOf("\n")
+  const suffix = ` ${history}`
+  if (line < 0 || !input.slice(0, line).endsWith(suffix)) return false
+  return matchesFixtureInput(`${input.slice(0, line - suffix.length)}${input.slice(line)}`, cue)
+}
+
 export function matchesFixtureInput(input: string, cue: Pick<FixtureInputCue, "text" | "peer">) {
   const peer = cue.peer
   if (!peer) return input === cue.text

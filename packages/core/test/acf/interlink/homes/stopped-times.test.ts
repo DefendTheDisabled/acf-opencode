@@ -83,6 +83,9 @@ test("a gap over the blind limit, as in the review's 300 ms example, settles not
   const coarse = watched([{ at: 1_000, mono: 0 }, { at: 1_300, mono: 300 }, { at: 1_800, mono: 800 }, { at: 1_820, mono: 820 }])
   expect(coarse.blind.map((gap) => gap.gap)).toEqual([300, 500])
   expect(judgeOrder("row stamped during the excursion", 1_620, 1_350, "cut", { guards: [], watch: coarse }).why).toContain("sampled no tick")
+  // A blind gap outside the compared interval vetoes it too: its wall endpoints cannot place it.
+  expect(judgeOrder("interval after the gaps", 1_819, 1_801, "cut", { guards: [], watch: coarse })).toMatchObject({
+    label: "inconclusive", why: expect.stringContaining("during the run") })
   expect(judgeOrder("uncovered", 6_030, 6_000, "cut", { guards: [steady], watch: steadyWatch(6_010) }).why).toContain("did not cover")
   expect(judgeOrder("open-ended watch", 6_030, 6_000, "cut", { guards: [steady], watch: { ...quiet, ended: null } }).label).toBe("stopped-timed")
 })

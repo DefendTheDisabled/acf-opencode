@@ -5,7 +5,7 @@ import { httpFailure } from "../../../../../ai/src/route/executor"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { toSessionError } from "../../../../src/session/to-session-error"
 import {
-  acceptedCancelReply, cancelFollowup, type Intent, isReconcileNotice, matchesNotice, matchIntent, modelConfig, nativeRestartText,
+  acceptedCancelReply, cancelFollowup, type Intent, isReconcileNotice, matchesHistoryInput, matchesNotice, matchIntent, modelConfig, nativeRestartText,
   rejectionResponse, resolveReply, restartInput, scriptedModel, scriptedRejectionMessage, streamResponse,
 } from "./model"
 import { jsonChanges } from "./home"
@@ -103,6 +103,24 @@ test("a local recovery input cannot impersonate the attested close report or car
   expect(matchIntent(request(wakeInput), wake).remoteField).toBe(true)
   expect(() => matchIntent(request(wakeInput.replace("]", ` · sent ${at} (FixtureB's clock)]`)), wake)).toThrow("Latest native input")
   expect(() => matchIntent(request(wakeInput.replace(local, peer)), wake)).toThrow("Latest native input")
+})
+
+test("a passive peer input: the history phrase on the label line, otherwise exactly the cue", () => {
+  const peer = "fixture:fixture%2Fscripted%3Adefault@0000000000000000000000000000000000000000:ses_000000:Local%20device:FixtureB"
+  const at = "2000-01-01 00:00 +00:00"
+  const task = "msg_000000"
+  const earlier = InterlinkText.peer.history.earlier
+  const cue = { text: "Fixture exact close", peer: { kind: "notice" as const, task, from: peer, clockLabel: "FixtureB" } }
+  const label = `[Interlink notice · from ${peer} · task ${task} · ${at}]`
+  expect(matchesHistoryInput(`${label} ${earlier}\nFixture exact close`, cue, earlier)).toBe(true)
+  for (const bad of [
+    `${label}\nFixture exact close`, // no phrase: the waking form
+    `${label}\nFixture exact close ${earlier}`, // the phrase in the body, not on the label line
+    `${label} ${InterlinkText.peer.history["earlier-since-returned"]}\nFixture exact close`, // another phrase
+    `${label} ${earlier}\nFixture other close`, // another body
+    `${label.replace(task, "msg_000001")} ${earlier}\nFixture exact close`, // another task
+    `${label} ${earlier}\nFixture exact close\nextra`,
+  ]) expect(matchesHistoryInput(bad, cue, earlier)).toBe(false)
 })
 
 test("the exact native restart cue must be the new tail and name the earlier issued tool call", () => {

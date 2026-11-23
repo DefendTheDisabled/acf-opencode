@@ -12,14 +12,14 @@ import { downgradeAllowed, links, meets, verdicts, type Observation } from "../p
 import {
   armTool, type Attested, attestedRecord, canonicalJSON, countedNotices, firstTurn, fixtureProjectID, idle, liveNoticeFacts, nativeNotice,
   nativeNoticeCandidates, nativeNoticeReceipt,
-  fixtureRows, nativePeerRecipient, nativeStoredNotices, outboxDelivery, peerInputReceipt, peerNoticeLanded, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
+  fixtureRows, nativePeerInput, nativePeerRecipient, nativeStoredNotices, outboxDelivery, peerInputReceipt, peerNoticeLanded, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
   peerStartCreated, type Source, startedInHomeProject, startedInProject, stopFixtureTurn, type StoppedHome, stoppedAttestation, stoppedRestartReceipt, userMessageByText, waitForFirstNoSend,
 } from "./assert"
 import { type ClockBeacon, controlled, countedCuts, enrolledReference, holdRegistry, holdRegistryStopped, laterProfileEnd,
   liveIncarnation, peerHelper, signedFixtureAddress, windowCuts } from "./control"
 import { copyEnvironment, ForcedFixtureStop, type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
-import { type CancelText, isReconcileNotice, matchesFixtureInput, matchesNotice, matchesReconcileReturn,
+import { type CancelText, isReconcileNotice, matchesFixtureInput, matchesHistoryInput, matchesNotice, matchesReconcileReturn,
   type Intent, type Side, type Tool, type scriptedModel } from "./model"
 import { cancelContinuation, cancelRetryWindow, cancelTexts, settleCancelOutcome } from "./cancel"
 import { CaseInconclusive, digest } from "./report"
@@ -1046,15 +1046,16 @@ export class TrancheDriver {
     if (this.caseID === nh10Exposed) {
       const restarted = this.#wakeRestart
       requireFact(restarted && this.#copyRestarted && !this.boots.has("copy"), "NH10 exposed's copy must have resumed A's killed turn")
-      const receipt = await stoppedRestartReceipt(this.home("copy"), restarted.session, restarted.call, restarted.reply, "kill")
-      // The changed-environment update the model saw after the marker is native's own stored row, between the marker and
-      // the reply: one, with exactly the copy's rendering.
-      const updates = (await fixtureRows<{ seq: number; data: string }>(this.home("copy"),
-        "SELECT seq, data FROM session_message WHERE session_id = ? AND type = 'system' AND seq > ? ORDER BY seq",
-        restarted.session, receipt.markerSeq)).map((row) => ({ seq: row.seq, data: object(JSON.parse(row.data)) }))
+      const stoppedCopy: StoppedHome = { home: copy.home, stopped: await this.homes.offlineDatabase(copy.home) }
+      const receipt = await stoppedRestartReceipt(stoppedCopy, restarted.session, restarted.call, restarted.reply, "kill")
+      // The changed-environment update the model saw after the marker is native's own stored row, strictly between the
+      // marker and the successful reply: one system row there, with exactly the copy's rendering.
+      const updates = (await fixtureRows<{ seq: number; data: string }>(stoppedCopy,
+        "SELECT seq, data FROM session_message WHERE session_id = ? AND type = 'system' AND seq > ? AND seq < ? ORDER BY seq",
+        restarted.session, receipt.markerSeq, receipt.answerSeq)).map((row) => ({ seq: row.seq, data: object(JSON.parse(row.data)) }))
       const expected = copyEnvironment(this.home(copy.source), copy.home)
       requireFact(updates.length === 1 && updates[0]!.data.text === expected && object(updates[0]!.data.metadata).notice === "instructions",
-        "The copy's stored changed-environment update is not the one exact rendering after the restart marker")
+        "The copy's stored changed-environment update is not the one exact rendering between the restart marker and its reply")
       restart = { ...receipt, environment: { seq: updates[0]!.seq, digest: digest(expected) } }
     }
     if (this.caseID === nh10 || this.caseID === nh10Exposed) await this.proveExpiryBoots()
@@ -1090,7 +1091,7 @@ export class TrancheDriver {
         ],
         watch,
       }
-      const own: TimedFact[] = [
+      const judged: TimedFact[] = [
         span.covered && !span.blind.length
           ? judgeOrder(`${boot.side}'s boot ran forward on the host clock`, boot.late.at, boot.launched.at, "controller launch", clocks)
           : { fact: `${boot.side}'s boot ran forward on the host clock`, stored: boot.late.at, cut: boot.launched.at, cutLabel: "controller launch",
@@ -1099,6 +1100,12 @@ export class TrancheDriver {
         ...boot.ends.map((end) =>
           judgeOrder(`${boot.side}'s native start before the stored period end`, end, boot.late.at, `${boot.side} child's ready beacon`, clocks)),
       ]
+      const own: TimedFact[] = judged.map((fact) => fact.label !== "mismatch" ? fact : {
+        // Neither reading contradicts native: the ready beacon is only a later bound on native's own start, and a boot
+        // that reads backwards is a clock step. Either leaves the boot-before-end claim unsettled, never failed.
+        ...fact, label: "inconclusive" as const,
+        why: "a later upper bound crossing the period end, or a boot reading backwards, settles nothing about native's start",
+      })
       facts.push(...own)
       return { side: boot.side, launched: boot.launched, early: boot.early, ready: boot.ready, late: boot.late, ends: boot.ends, facts: own }
     })
@@ -1688,8 +1695,19 @@ export class TrancheDriver {
       // own ID (a labelled live wait input; the stopped join and K's verdict score it). Its history label, in native's
       // own text, is what marks it passive (`peer/receive.ts:1362-1373`); it wakes nothing, so no model request follows.
       const report = await peerNoticeLanded(this.home("a"), proof.task, service, proof.holder, "stopped")
-      requireFact(report.native.text.includes(InterlinkText.peer.history.earlier),
-        "FINDING: reconcile first, but B's later report does not carry its earlier-state label")
+      // The passive report itself, by its ID, wherever native holds it: the caller's synthetic peer input from B's
+      // holder for T, its label line carrying the earlier-state phrase and otherwise exactly the report's cue. Re-run
+      // unchanged on the stopped file; its location (inbox or history) is not compared.
+      const passive = async (source: Source) => {
+        const input = await nativePeerInput(source, report.id)
+        requireFact(input.session === proof.caller && input.type === "synthetic" && input.channel === "interlink-peer" &&
+          input.attested.service === service && input.attested.session === proof.holder && input.relation.kind === "notice" &&
+          input.relation.task === proof.task && typeof input.text === "string" &&
+          matchesHistoryInput(input.text, proof.cue, InterlinkText.peer.history.earlier),
+          "FINDING: reconcile first, but B's later report is not the caller's exact passive input about an earlier state")
+        return { id: input.id, session: input.session, type: input.type, text: input.text }
+      }
+      this.#replay("a", "K-CTL-6 reconcile-first passive report", await passive(this.home("a")), passive)
       proof.report = report
       proof.item = report.id
       await idle(this.home("a"), proof.caller)
@@ -2147,9 +2165,13 @@ export class TrancheDriver {
           await this.settle(side, id)
         }
         const result = await until(async () => {
+          // A copy plan's poll starts only within K's window, and a true reading counts only if it returned within it.
+          if (copied) left("the status polls")
           const { result } = await this.call(side, prepared(step.session), "session_status", args)
           requireFact(result.state === "completed", "Native status poll did not complete")
-          return meets(step.until, result.output) ? result : undefined
+          if (!meets(step.until, result.output)) return undefined
+          if (copied) left("the last status poll")
+          return result
         }, copied ? left("settling the polled session") : step.within, "K's status predicate")
         if (copied) this.#untilSpans.push({ as: step.as ?? null, session: step.session, budget: step.within,
           spent: Math.round(performance.now() - started) })
