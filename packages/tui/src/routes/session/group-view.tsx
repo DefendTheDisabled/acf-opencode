@@ -6,10 +6,17 @@ import { createSyntaxStyleMemo, useTheme, useThemes } from "../../context/theme"
 import { reasoningSummary } from "../../context/thinking"
 import { SplitBorder } from "../../ui/border"
 import { usePathClick } from "../../ui/path-click"
+import { userTaskCall } from "../../util/interlink-sent"
 import { Locale } from "../../util/locale"
 import { EntryAnchor, GroupAnchor, visitEntries } from "./anchor-view"
 import { groupID } from "./anchors"
-import { instructionPaths, type PartRef, type SessionEntry, type SessionGroup, type SessionNode } from "./grouping/session"
+import {
+  instructionPaths,
+  type PartRef,
+  type SessionEntry,
+  type SessionGroup,
+  type SessionNode,
+} from "./grouping/session"
 import { summarizeActivity } from "./activity-summary"
 import { InlineToolRow, reasoningContent, toolDisplay } from "./message-parts"
 import { use } from "./render-context"
@@ -227,9 +234,33 @@ function ActivityGroup(props: GroupProps) {
           </box>
         </Show>
       </Show>
+      <Show when={!disclosure.expanded()}>
+        <UserTaskEntries {...props} entries={entries()} />
+      </Show>
       <PendingEntries {...props} entries={entries()} />
     </GroupAnchor>
   )
+}
+
+/**
+ * ACF CP-ocp-121 §14.4: a User Task call stays visible below a collapsed group, as permission-blocked tools do, so its
+ * explanation is never folded away and "go to message" lands on its row. Low detail groups every tool call when its
+ * input starts, before the call is known to be a User Task, so this is decided here, by the rule the row itself uses
+ * (§14.11). Only activity groups can hold one: an `interlink` call joins no other kind.
+ */
+function UserTaskEntries(props: GroupProps & { entries: readonly SessionEntry[] }) {
+  const ctx = use()
+  const listed = (messageID: string, callID: string) => ctx.userTaskListed?.(messageID, callID) === true
+  const calls = createMemo(() =>
+    props.entries.filter((entry) => {
+      if (entry.type !== "part" || isPending(entry, props.pending)) return false
+      const message = props.message(entry.ref.messageID)
+      if (message?.type !== "assistant") return false
+      const part = resolvePart(message, entry.ref.partID)
+      return userTaskCall(part?.type === "tool" ? part : undefined, (callID) => listed(entry.ref.messageID, callID))
+    }),
+  )
+  return <For each={calls()}>{(entry) => <EntryAnchor entry={entry}>{props.entry(entry)}</EntryAnchor>}</For>
 }
 
 /** Consecutive instruction loads, summarized by the number of distinct files. */

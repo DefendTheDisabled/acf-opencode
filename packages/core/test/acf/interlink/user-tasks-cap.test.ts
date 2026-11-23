@@ -260,7 +260,9 @@ describe("CP-ocp-121 U2: session_status", () => {
         const quiet = yield* party(where, "principal")
         expect(text(yield* call(principal, "session_status", {}))).not.toContain("Open User Tasks")
         const first = idOf(yield* userTask(principal, "Approve the merge order"))
-        const second = idOf(yield* userTask(principal, 'Pick "the"\n name'))
+        const second = idOf(
+          yield* userTask(principal, "The full explanation of the choice.", { description: 'Pick "the"\n name' }),
+        )
         const closed = idOf(yield* userTask(principal, "closed one"))
         expect(text(yield* call(principal, "interlink", { cancel: closed }))).toBe(
           InterlinkText.receipt.userClosed(closed),

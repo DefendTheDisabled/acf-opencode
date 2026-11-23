@@ -7,6 +7,7 @@ import { Cause, Effect, Schema, Scope, Stream } from "effect"
 import path from "path"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
+import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
 import { Config } from "../../config.js"
@@ -55,31 +56,22 @@ export const Input = Schema.Struct({
 export type Input = typeof Input.Type
 
 /**
- * CP-ocp-121 C5: `Input` where this Location's `interlink.user_tasks` is on. `prompt` keeps its place with the
- * subject added to its text, and `user` comes last; everywhere else `Input` is registered unchanged (C26).
+ * CP-ocp-121 C5 (14.3): `Input` where this Location's `interlink.user_tasks` is on, with `user` added last and
+ * every other field's text unchanged; everywhere else `Input` is registered unchanged (C26).
  */
 export const UserInput = Schema.Struct({
   ...Input.fields,
-  prompt: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.userPrompt }),
   user: Schema.optionalKey(Schema.Boolean).annotate({ description: InterlinkText.field.user }),
 })
 export type UserInput = typeof UserInput.Type
 
 /** CP-ocp-121: the reserved resource a User Task is authorized over; agent resources encode `@` as `%40`. */
 const USER = "@user"
-/** CP-ocp-121 P14: a User Task's subject, in characters. */
-const SUBJECT_LIMIT = 200
-/** CP-ocp-121 C6 step 5.2: the fields that address or shape a session send, which a User Task refuses. */
-const sessionOnly = [
-  "sessionID",
-  "target_project",
-  "agent",
-  "model_profile",
-  "model",
-  "task",
-  "delivery",
-  "description",
-] as const
+/**
+ * CP-ocp-121 C6 step 5.2 (§14.3): the fields that address or shape a session send, which a User Task refuses.
+ * `description` is its subject, so it is not among them.
+ */
+const sessionOnly = ["sessionID", "target_project", "agent", "model_profile", "model", "task", "delivery"] as const
 
 export const StatusInput = Schema.Struct({
   mode: Schema.optionalKey(Schema.Literals(["session", "active", "task", "report"])).annotate({
@@ -482,8 +474,10 @@ export const Plugin = {
       if (input.kind !== "task") return yield* fail(InterlinkText.refusal.userKind)
       const fields = sessionOnly.filter((field) => input[field] !== undefined)
       if (fields.length > 0) return yield* fail(InterlinkText.refusal.userFields(fields))
-      if (input.prompt === undefined || input.prompt.length === 0) return yield* fail(InterlinkText.refusal.prompt)
-      if ([...input.prompt].length > SUBJECT_LIMIT) return yield* fail(InterlinkText.refusal.userSubject(SUBJECT_LIMIT))
+      // `prompt` is the explanation the user opens the task to read; a title in `description` cannot stand in for it,
+      // so a prompt of only whitespace is refused like an empty one, whatever `description` says.
+      if (input.prompt === undefined || input.prompt.trim().length === 0)
+        return yield* fail(InterlinkText.refusal.prompt)
       yield* senderOn(caller)
       if (!(yield* contactable(context, [USER]))) return yield* fail(InterlinkText.refusal.userDenied)
       yield* authorizeOver(context, [USER], { kind: "task", target: "the user" })
@@ -491,7 +485,8 @@ export const Plugin = {
       const sent = yield* service.userTasks.send({
         ref: sender,
         identity: sender.identity,
-        subject: input.prompt,
+        // §14.3: a long subject is cut, not refused; a refusal costs a retry, and the retry becomes the pointer.
+        subject: AcfUserTasks.subject(input),
         perTurn,
       })
       if (sent.type === "per-turn") return yield* fail(InterlinkText.refusal.perTurn(sent.limit))
@@ -666,10 +661,13 @@ export const Plugin = {
       const sender = { ...ref, identity }
 
       if (input.cancel !== undefined) {
-        const extra = (["kind", "sessionID", "task", "delivery", "description", "user", ...creation] as const).filter(
+        // A cancel that also names a session, a task, a delivery or a new session's fields could be read as a send
+        // as well, so it is refused, naming those fields. description, kind and user change nothing a cancel does,
+        // and models add them unprompted: they are ignored.
+        const ambiguous = (["sessionID", "task", "delivery", ...creation] as const).filter(
           (field) => input[field] !== undefined,
         )
-        if (extra.length > 0) return yield* fail(InterlinkText.refusal.cancelAlone)
+        if (ambiguous.length > 0) return yield* fail(InterlinkText.refusal.cancelAlone(ambiguous))
         // CP-ocp-121 C6 step 4: a User Task of this session's is closed here; any other ID goes on to the peer cancel.
         const own = yield* service.userTasks.get(input.cancel)
         if (own !== undefined) {

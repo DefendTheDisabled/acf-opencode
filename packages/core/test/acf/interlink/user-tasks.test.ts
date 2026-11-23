@@ -90,7 +90,8 @@ describe("CP-ocp-121 U1: User Tasks", () => {
             withUser.find((definition) => definition.name === InterlinkText.name)?.inputSchema,
           )
           expect(schema).toContain(USER_PROPERTY)
-          expect(schema).toContain(JSON.stringify(InterlinkText.field.userPrompt))
+          // §14.3: `prompt` keeps the text it has with the switch off.
+          expect(schema).toContain(JSON.stringify(InterlinkText.field.prompt))
           expect(schema).toContain('"additionalProperties":false')
           // Only the interlink tool's input schema changed: every other definition, and its own name and description.
           const before = JSON.parse(absent) as { name: string; description: string; inputSchema: unknown }[]
@@ -101,10 +102,8 @@ describe("CP-ocp-121 U1: User Tasks", () => {
             if (definition.name !== InterlinkText.name)
               expect(JSON.stringify(definition)).toBe(JSON.stringify(previous))
           }
-          // The exact difference: `user` added last, `prompt`'s description replaced.
-          const restored = schema
-            .replace(`,${USER_PROPERTY}`, "")
-            .replace(JSON.stringify(InterlinkText.field.userPrompt), JSON.stringify(InterlinkText.field.prompt))
+          // The exact difference (§14.5): `user` added last, nothing else.
+          const restored = schema.replace(`,${USER_PROPERTY}`, "")
           expect(restored).toBe(
             JSON.stringify(before.find((definition) => definition.name === InterlinkText.name)?.inputSchema),
           )
@@ -218,14 +217,13 @@ describe("CP-ocp-121 U1: User Tasks", () => {
         const [row] = yield* rows()
         const foreign = yield* call(b, "interlink", { cancel: row!.id })
         expect(text(foreign)).toBe(InterlinkText.refusal.notCaller(row!.id))
-        const closed = yield* call(a, "interlink", { cancel: row!.id })
+        // The standards check (ISC 1728): user beside cancel is ignored, and the agent's own User Task closes.
+        const closed = yield* call(a, "interlink", { cancel: row!.id, user: true })
         expect(text(closed)).toBe(InterlinkText.receipt.userClosed(row!.id))
         expect(closed.metadata).toEqual({ title: "User Task", user_task: { id: row!.id, action: "closed" } })
         const again = yield* call(a, "interlink", { cancel: row!.id })
         expect(text(again)).toBe(InterlinkText.receipt.alreadyClosed(row!.id, "closed"))
         expect((yield* rows())[0]?.state).toBe("closed")
-        const alone = yield* call(a, "interlink", { cancel: row!.id, user: true })
-        expect(text(alone)).toBe(InterlinkText.refusal.cancelAlone)
       }),
     ),
   )
@@ -336,17 +334,30 @@ describe("CP-ocp-121 U1: User Tasks", () => {
           ["model", "test/parent"],
           ["task", "msg_x"],
           ["delivery", "queue"],
-          ["description", "a title"],
         ] as const) {
           const result = yield* userTask(principal, "x", { [field]: value })
           expect(text(result)).toBe(InterlinkText.refusal.userFields([field]))
+          // It names the field and says why it does not apply.
+          expect(text(result)).toContain(field)
+          expect(text(result)).toContain("A User Task goes to the user, not to a session.")
         }
         expect(text(yield* userTask(principal, ""))).toBe(InterlinkText.refusal.prompt)
-        expect(text(yield* userTask(principal, "y".repeat(201)))).toBe(InterlinkText.refusal.userSubject(200))
+        // §14.11 (S1): `prompt` is the explanation the user opens the task to read. Whitespace is not one, even when
+        // `description` gives a title.
+        expect(text(yield* userTask(principal, " \n\t "))).toBe(InterlinkText.refusal.prompt)
+        expect(text(yield* userTask(principal, " \r\n\t ", { description: "A title" }))).toBe(
+          InterlinkText.refusal.prompt,
+        )
         expect(yield* rows()).toEqual([])
-        // The limit counts characters, not code units: 200 emoji pass.
-        yield* userTask(principal, "\u{1F600}".repeat(200))
-        expect(yield* rows()).toHaveLength(1)
+        // Real text after blank lines is an explanation; a title of only whitespace falls back to its first line.
+        expect(text(yield* userTask(principal, "\r\n\r\nThe real explanation.", { description: "   " }))).toContain(
+          "Accepted User Task",
+        )
+        // §14.3: `description` is the subject now, not a refused field.
+        expect(text(yield* userTask(principal, "The explanation.", { description: "a title" }))).toContain(
+          "Accepted User Task",
+        )
+        expect((yield* rows()).map((row) => row.subject).sort()).toEqual(["The real explanation.", "a title"])
       }),
     ),
   )
