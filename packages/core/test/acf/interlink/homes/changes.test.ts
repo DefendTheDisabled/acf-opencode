@@ -2,7 +2,7 @@
 // before their effect and exactly undone by the case or by close(), or held and reported; never forced, deleted or
 // written over. Synthetic stopped homes in a temporary root; no process runs.
 import { expect, test } from "bun:test"
-import { link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
+import { link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { Homes } from "./home"
@@ -187,6 +187,30 @@ test("the native-folder row's own layout is made in one call (a link to a folder
       .toContain("must name a folder inside its home")
     expect((await readdir(b.roots.home)).sort()).toEqual(before)
     expect(await entry(at("state", "elsewhere"))).toBeUndefined()
+  })
+})
+
+test("undo re-proves each entry: a replaced folder, or a parent redirected through a link, is held and nothing is removed", async () => {
+  await using(async ({ homes, b }) => {
+    const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
+    // Valid: an intact entry is removed.
+    await homes.removeFixtureEntries(await homes.fixtureEntries(b, [{ path: at("intact") }]))
+    expect(await entry(at("intact"))).toBeUndefined()
+    // A distinct empty folder now at the made name (the made one moved aside, so the two never share an inode).
+    const replaced = await homes.fixtureEntries(b, [{ path: at("replaced") }])
+    await rename(at("replaced"), at("replaced-original"))
+    await mkdir(at("replaced"))
+    expect(await homes.removeFixtureEntries(replaced).then(() => "removed", (error: Error) => error.message)).toContain("another object")
+    expect([await entry(at("replaced")) !== undefined, await entry(at("replaced-original")) !== undefined]).toEqual([true, true])
+    // The made parent swapped for a link to where it now lies: the child's name still reaches the made child, but
+    // through a link, so it is held rather than removed.
+    const parent = await homes.fixtureEntries(b, [{ path: at("parent") }, { path: at("parent", "inner") }])
+    await rename(at("parent"), at("parent-moved"))
+    await symlink(at("parent-moved"), at("parent"), windows ? "junction" : "dir")
+    expect(await homes.removeFixtureEntries(parent).then(() => "removed", (error: Error) => error.message))
+      .toContain("parent is no longer the plain folder")
+    expect(await entry(at("parent-moved", "inner"))).toBeDefined()
+    expect((await lstat(at("parent"))).isSymbolicLink()).toBe(true)
   })
 })
 

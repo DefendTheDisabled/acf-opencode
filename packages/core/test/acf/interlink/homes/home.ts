@@ -413,8 +413,17 @@ type Change = { readonly seq: number; made: boolean } & (
     }
   | { readonly kind: "alias"; readonly alias: Home; readonly target: Home }
   | { readonly kind: "second-name"; readonly home: Home; readonly database: string; readonly second: string }
-  /** `done`: how many of `entries`, in order, exist now. */
-  | { readonly kind: "entries"; readonly home: Home; readonly entries: readonly FixtureEntry[]; done: number }
+  /**
+   * `done`: how many of `entries`, in order, were made; `proofs[i]`: the object entry `i` was made as and the path it
+   * resolved to then (missing if that reading failed, which holds the entry).
+   */
+  | {
+      readonly kind: "entries"
+      readonly home: Home
+      readonly entries: readonly FixtureEntry[]
+      done: number
+      readonly proofs: { readonly dev: bigint; readonly ino: bigint; readonly resolved: string }[]
+    }
 )
 
 function changePaths(change: Change) {
@@ -1065,18 +1074,26 @@ export class Homes {
       this.#aliases.delete(change.alias)
       this.#homes.delete(change.alias)
     } else if (change.kind === "entries") {
-      // Newest first, each exactly as made: a link still naming its folder, or a plain folder `rmdir` can remove,
-      // which it never does for a folder holding anything. Progress is kept, so `close` resumes where this stopped.
+      // Newest first, each exactly as made. Its parent must still be the plain, link-free folder it was made in (so the
+      // name cannot lead elsewhere), and the name must still hold the very object made there: the link, still resolving
+      // where it did, or the plain folder, which `rmdir` never removes while it holds anything. A replacement, a
+      // redirected parent or a missing proof is held. Progress is kept, so `close` resumes where this stopped.
       for (; change.done > 0; change.done--) {
         const item = change.entries[change.done - 1]!
-        const info = await entry(item.path)
-        if (!info) continue
+        const proof = change.proofs[change.done - 1]
+        const parent = path.dirname(item.path)
+        if ((await canonical(parent, "folder").catch(() => undefined)) !== parent)
+          throw new Error("A fixture entry's parent is no longer the plain folder it was made in")
+        if (!(await entry(item.path))) continue
+        if (!proof) throw new Error("A fixture entry was made but never proved")
+        const now = await lstat(item.path, { bigint: true })
+        if (now.dev !== proof.dev || now.ino !== proof.ino) throw new Error("A fixture entry's name now holds another object")
         if (item.link !== undefined) {
-          if (!info.isSymbolicLink() || (await realpath(item.path)) !== (await realpath(item.link)))
+          if (!now.isSymbolicLink() || (await realpath(item.path)) !== proof.resolved)
             throw new Error("A fixture link no longer names its folder")
           await (process.platform === "win32" ? rmdir(item.path) : unlink(item.path))
         } else {
-          if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("A fixture folder is no longer a plain folder")
+          if (now.isSymbolicLink() || !now.isDirectory()) throw new Error("A fixture folder is no longer a plain folder")
           await rmdir(item.path)
         }
       }
@@ -1264,7 +1281,9 @@ export class Homes {
           throw new Error("A fixture link must name a folder inside its home")
       } else made.add(item.path)
     }
-    const change = await this.#plan<Extract<Change, { kind: "entries" }>>({ kind: "entries", home, entries: [...entries], done: 0 })
+    const change = await this.#plan<Extract<Change, { kind: "entries" }>>({
+      kind: "entries", home, entries: [...entries], done: 0, proofs: [],
+    })
     try {
       for (const item of entries) {
         if (item.link === undefined) await mkdir(item.path)
@@ -1274,6 +1293,9 @@ export class Homes {
         }
         change.done++
         change.made = true
+        // What exactly was made: the object at the name, and where it resolves.
+        const { dev, ino } = await lstat(item.path, { bigint: true })
+        change.proofs.push({ dev, ino, resolved: await realpath(item.path) })
       }
     } catch (error) {
       // Undo what exists now; what cannot be undone stays open for `close`.
@@ -1293,25 +1315,33 @@ export class Homes {
 
   /**
    * A root variant's own proof: a normalized path strictly inside the target home; below the home every component a
-   * plain folder or a link one of this home's open fixture entries made; resolving to one of the target's own folder
-   * roots, the base folder of one, or a fixture folder made in it. The helper itself then decides its shape.
+   * plain folder or a link one of this home's open fixture entries made, still that very object resolving where it did;
+   * the whole resolving inside the real home, to one of the target's own folder roots, the base folder of one, or a
+   * fixture folder made in it and still that folder. The helper itself then decides its shape.
    */
   async #variant(target: Home, value: string) {
     if (!path.isAbsolute(value) || path.normalize(value) !== value || !beneath(target.roots.home, value))
       throw new Error("A root variant must be a normalized path inside its target home")
-    const entries = this.#open.flatMap((item) => (item.kind === "entries" && item.home === target ? item.entries.slice(0, item.done) : []))
-    const links = new Set(entries.flatMap((item) => (item.link === undefined ? [] : [item.path])))
+    const made = this.#open.flatMap((item) => (item.kind === "entries" && item.home === target
+      ? item.entries.slice(0, item.done).flatMap((one, index) => (item.proofs[index] ? [{ ...one, proof: item.proofs[index]! }] : []))
+      : []))
+    const same = (info: { dev: bigint; ino: bigint }, proof: { dev: bigint; ino: bigint }) => info.dev === proof.dev && info.ino === proof.ino
     let at = target.roots.home
     for (const part of path.relative(target.roots.home, value).split(path.sep)) {
       at = path.join(at, part)
-      const info = await lstat(at)
-      if (info.isSymbolicLink() ? !links.has(at) : !info.isDirectory())
+      const info = await lstat(at, { bigint: true })
+      const link = info.isSymbolicLink() ? made.find((item) => item.link !== undefined && item.path === at) : undefined
+      if (info.isSymbolicLink()
+          ? !link || !same(info, link.proof) || (await realpath(at)) !== link.proof.resolved
+          : !info.isDirectory())
         throw new Error("A root variant passes through something other than a plain folder or a link made here")
     }
     const resolved = await realpath(value)
+    if (!beneath(await realpath(target.roots.home), resolved)) throw new Error("A root variant resolves outside its target home")
     const own = await Promise.all([target.roots.data, target.roots.state, target.roots.config].map((root) => realpath(root)))
-    const folders = await Promise.all(entries.flatMap((item) => (item.link === undefined ? [realpath(item.path)] : [])))
-    if (![...own, ...own.map((root) => path.dirname(root)), ...folders].includes(resolved))
+    const folder = made.find((item) => item.link === undefined && item.proof.resolved === resolved)
+    if (![...own, ...own.map((root) => path.dirname(root))].includes(resolved) &&
+        !(folder && same(await lstat(resolved, { bigint: true }), folder.proof)))
       throw new Error("A root variant resolves to no root, base folder or fixture folder of its target")
   }
 

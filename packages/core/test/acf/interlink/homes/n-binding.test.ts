@@ -114,6 +114,17 @@ test("a root variant binds only by its typed allowance: inside the target, throu
     const database = at("data", "Other.db")
     expect(await outcome(homes, { args: plain.args.map((item, index) => (plain.args[index - 1] === "--database" ? database : item)),
       allow: [{ type: "root-variant", flag: "--data-root", value: database }] })).toContain("--database is not its target's own")
+    // A link at a made link's name that is not that object, though it names the same folder, does not bind.
+    await unlinkFolder(at("state-alias"))
+    await linkTo(b.roots.state, at("state-alias"))
+    expect(await bind({ "--state-root": at("state-alias") })).toContain("plain folder or a link made here")
+    // A made fixture folder replaced by another folder at its name does not bind either.
+    await rename(at("xdg-data", "opencode"), at("xdg-data", "opencode-moved"))
+    await mkdir(at("xdg-data", "opencode"))
+    expect(await bind({ "--data-root": at("xdg-data", "opencode") })).toContain("resolves to no root")
+    await rmdir(at("xdg-data", "opencode"))
+    await rename(at("xdg-data", "opencode-moved"), at("xdg-data", "opencode"))
+    await unlinkFolder(at("state-alias"))
     // Once removed, a link made here no longer binds.
     await homes.removeFixtureEntries(made)
     expect(await bind({ "--state-root": at("state-alias") })).not.toBe("FixtureB")
