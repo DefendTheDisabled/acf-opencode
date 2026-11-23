@@ -156,11 +156,21 @@ const enrolled = (value: unknown) =>
     : undefined
 
 /**
- * Two first enrolments of one home over its one home lease: exactly one fresh grant; the other either refused at the
- * held lease (`interlink-peer-helper.ts:132`) or, serialised after it, reused that very grant (`network/local.ts:78-94`).
- * On the Windows fixture child a refusal is the failing child's stderr, not the CLI's one line.
+ * The Windows fixture child's structured report of the error its helper call threw, sent before the child fails:
+ * `operator` when it is N's `OperatorError`, whose message the CLI prints as its one line (`cli/script/interlink-peer.ts:
+ * 130-141`). The instrumented lane has no CLI catch, so its stderr is a test runner's failure report, not that line.
  */
-export function raceOutcome(sides: readonly [Exit & { readonly result?: unknown }, Exit & { readonly result?: unknown }],
+export type HelperRefusal = { readonly operator: boolean; readonly message: string }
+
+/**
+ * Two first enrolments of one home over its one home lease: exactly one fresh grant; the other either refused at the
+ * held lease (`interlink-peer-helper.ts:132`: an `OperatorError` with exactly that message) or, serialised after it,
+ * reused that very grant (`network/local.ts:78-94`). Ordinary: the CLI's exact one-line refusal. Instrumented: the
+ * child's structured refusal, exactly; text merely quoting the lease message elsewhere in stderr is not that refusal.
+ */
+export function raceOutcome(
+    sides: readonly [Exit & { readonly result?: unknown; readonly refusal?: HelperRefusal },
+      Exit & { readonly result?: unknown; readonly refusal?: HelperRefusal }],
     instrumented: boolean) {
   const winners = sides.flatMap((side, index) => (side.code === 0 && enrolled(side.result)?.reused === false ? [index] : []))
   if (winners.length !== 1) throw new Error("Expected exactly one fresh grant from the two first enrolments")
@@ -172,27 +182,69 @@ export function raceOutcome(sides: readonly [Exit & { readonly result?: unknown 
       return { winner, loser: "reused" as const }
     throw new Error("The other enrolment neither refused nor reused the one fresh grant")
   }
-  if (instrumented ? loser.code === 1 && loser.stderr.includes(leaseBusy) : refusedWith(loser, leaseBusy))
-    return { winner, loser: "busy" as const }
+  const busy = instrumented
+    ? loser.code === 1 && loser.refusal?.operator === true && loser.refusal.message === leaseBusy
+    : refusedWith(loser, leaseBusy)
+  if (busy) return { winner, loser: "busy" as const }
   throw new Error("The other enrolment failed for another reason than the held home lease")
 }
 
-/** A path's spelling below its volume: a Windows volume-GUID, extended or drive prefix removed, folded to lower case. */
-const belowVolume = (value: string) =>
-  value.replace(/^\\\\\?\\Volume\{[0-9a-fA-F-]+\}/, "").replace(/^\\\\\?\\/, "").replace(/^[A-Za-z]:/, "").replace(/\\+$/, "").toLowerCase()
+/**
+ * The home grants a stopped registry holds (`network/store.ts:103-131,273-295`): each local profile's `homeGrants`
+ * names its `home-grant` records, whose data carry the grant and service IDs. Grant IDs are never reissued (`:291-292`).
+ */
+export function registryGrants(text: string) {
+  const registry = JSON.parse(text) as { profiles?: unknown }
+  if (!registry.profiles || typeof registry.profiles !== "object") throw new Error("The registry has no profiles")
+  return Object.entries(registry.profiles as Record<string, unknown>).flatMap(([profile, value]) => {
+    const { homeGrants, records } = value as { homeGrants?: unknown; records?: Record<string, unknown> }
+    if (!Array.isArray(homeGrants) || !records || typeof records !== "object") throw new Error("A profile lacks its grant index")
+    return homeGrants.map((record) => {
+      const body = (records[String(record)] as { body?: { type?: unknown; data?: Record<string, unknown> } } | undefined)?.body
+      if (body?.type !== "home-grant" || typeof body.data?.grantID !== "string" || typeof body.data.serviceID !== "string")
+        throw new Error("A grant index names no home-grant record")
+      return { profile, record: String(record), grantID: body.data.grantID, serviceID: body.data.serviceID }
+    })
+  })
+}
+
+/** The grants `after` holds that `before` did not, by grant ID. */
+export function freshGrants(before: string, after: string) {
+  const old = new Set(registryGrants(before).map((grant) => grant.grantID))
+  return registryGrants(after).filter((grant) => !old.has(grant.grantID))
+}
+
+/**
+ * A Windows path split at its volume, which must be the vault's own: N shows the real chain in the volume-GUID form
+ * (`network/store.ts:634-636`, `store.win32.ts:237-253,482-502`), so a GUID prefix must be the GUID the controller
+ * established for the vault's drive, and a drive prefix that very drive. Below the volume it is folded to lower case
+ * (the scratch chain is case-insensitive); an unrecognised or other volume gives `undefined`.
+ */
+function onVolume(value: string, volume: { readonly drive: string; readonly guid: string }) {
+  const guid = /^\\\\\?\\Volume\{([0-9a-fA-F-]+)\}(.*)$/.exec(value)
+  const drive = /^(?:\\\\\?\\)?([A-Za-z]):(.*)$/.exec(value)
+  const own = /^\\\\\?\\Volume\{([0-9a-fA-F-]+)\}\\?$/.exec(volume.guid)
+  if (!own || !/^[A-Za-z]:$/.test(volume.drive)) throw new Error("The vault's volume was not established")
+  const rest = guid
+    ? guid[1]!.toLowerCase() === own[1]!.toLowerCase() ? guid[2]! : undefined
+    : drive && `${drive[1]!}:`.toLowerCase() === volume.drive.toLowerCase() ? drive[2]! : undefined
+  return rest === undefined ? undefined : rest.replace(/\\+$/, "").toLowerCase()
+}
 
 /**
  * repair-permissions' refusal on Windows' scratch chain (`network/store.ts:199-215`, `open` keeps the repair form): the
- * manual-owner text naming an ancestor of this run's vault, with the provision row's own ancestor problem.
+ * manual-owner text naming a proper ancestor of this run's vault on the vault's own volume, with the provision row's
+ * own ancestor problem.
  */
-export function repairRefused(result: Exit, vault: string) {
+export function repairRefused(result: Exit, vault: string, volume: { readonly drive: string; readonly guid: string }) {
   const match = /^Cannot repair (".*"): (.+)\. The vault owner must correct custody by hand before retrying\.$/.exec(lastLine(result.stderr) ?? "")
   if (result.code !== 1 || result.stdout.trim() !== "" || !match) return undefined
   const shown: unknown = JSON.parse(match[1]!)
   if (typeof shown !== "string" || match[2] !== unsafeAncestor) return undefined
-  const parent = belowVolume(shown)
-  const child = belowVolume(vault)
-  return (parent === "" ? child.startsWith("\\") : child.startsWith(`${parent}\\`)) ? shown : undefined
+  const parent = onVolume(shown, volume)
+  const child = onVolume(vault, volume)
+  if (parent === undefined || child === undefined || !child.startsWith("\\")) return undefined
+  return (parent === "" || child.startsWith(`${parent}\\`)) ? shown : undefined
 }
 
 /** `server/src/interlink-peer-startup.ts:325`. */

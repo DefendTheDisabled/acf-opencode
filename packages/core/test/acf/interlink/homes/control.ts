@@ -10,6 +10,7 @@ import {
   type RootFlag, rootOf, until,
 } from "./home"
 import { absolute, allocate, canonical, entry, object, parseInput, type Run } from "./manifest"
+import type { HelperRefusal } from "./n-operands"
 import { type OwnedCredential, type Receipt } from "./report"
 
 export function workerObservations(events: readonly Record<string, unknown>[]) {
@@ -97,7 +98,8 @@ export function controlled(homes: Homes, plan: ControlPlan) {
       const event = object(message)
       events.push(event)
       if (subprocess === created?.process) {
-        if (event.type === "helper-result" && plan.type === "helper") subprocess.send({ type: "received-helper-result" })
+        if ((event.type === "helper-result" || event.type === "helper-refused") && plan.type === "helper")
+          subprocess.send({ type: `received-${event.type}` })
         if ((event.type === "registry-released" || event.type === "registry-probe") && plan.type === "registry-guard")
           subprocess.send({ type: "received-registry-result" })
         if (event.type === "fixture-address-result" && plan.type === "fixture-address")
@@ -243,6 +245,18 @@ export function controlled(homes: Homes, plan: ControlPlan) {
       const event = await wait(() => events.find((event) => event.type === "helper-result"), "helper completion")
       return object(event.result)
     },
+    /**
+     * The helper's structured refusal, if it threw. The child awaits the controller's acknowledgement before it fails,
+     * so once it has exited the event is either here or was never sent.
+     */
+    helperRefusal(): HelperRefusal | undefined {
+      const event = events.find((event) => event.type === "helper-refused")
+      if (!event) return undefined
+      const refusal = object(event.refusal)
+      if (typeof refusal.operator !== "boolean" || typeof refusal.message !== "string")
+        throw new Error("The helper's refusal report is malformed")
+      return { operator: refusal.operator, message: refusal.message }
+    },
     async addressResult() {
       if (plan.type !== "fixture-address") throw new Error("Not a commissioned fixture address child")
       const event = await wait(() => events.find((entry) => entry.type === "fixture-address-result"), "signed fixture address receipt")
@@ -382,6 +396,8 @@ export function helperLaunch(homes: Homes, home: Home, action: HelperAction, opt
           throw new Error("Instrumented helper did not acknowledge the existing Windows fixture wrapper")
         return child.code === 0 ? await fixture.helperResult() : undefined
       },
+      /** The child's structured refusal (instrumented only; the ordinary lane's is its exact stderr line). */
+      refusal: (child: Exited) => (child.code === 0 ? undefined : fixture.helperRefusal()),
     }
   }
   return ordinaryLaunch(homes.run, operands)
@@ -390,7 +406,11 @@ export function helperLaunch(homes: Homes, home: Home, action: HelperAction, opt
 function ordinaryLaunch(run: Run, operands: Operands) {
   const script = "script/interlink-peer.ts"
   const launch: Launch = { argv: cliArgv(run, script, operands.args), entry: path.join(run.build, "packages", "cli", script), operands }
-  return { launch, answer: async (child: Exited) => (child.code === 0 ? object(JSON.parse(child.stdout)) : undefined) }
+  return {
+    launch,
+    answer: async (child: Exited) => (child.code === 0 ? object(JSON.parse(child.stdout)) : undefined),
+    refusal: (_child: Exited): HelperRefusal | undefined => undefined,
+  }
 }
 
 /** The test cannot call the stopped-home helper until the matching (caller's) home is stopped. */

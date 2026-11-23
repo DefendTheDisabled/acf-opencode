@@ -1,7 +1,7 @@
 // CP-ocp-115 §9.1: CP-ocp-114's N rows on real homes. Every child is owned through `Homes`; every scored value is an
 // exact observation (exit code and stderr/stdout, stored files, cut streams, native status), compared with the
 // product's own text. Pure operands and expected texts are in `n-operands.ts`.
-import { readdir, readFile, unlink, writeFile } from "node:fs/promises"
+import { lstat, readdir, readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import type { NSuite } from "../../../../../cli/script/interlink-homes-suites"
 import type { CutEvent } from "../../../../../cli/script/interlink-homes-controls"
@@ -14,11 +14,12 @@ import { type Home, type Homes, type Owned, until } from "./home"
 import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel } from "./model"
 import {
-  alreadyPrivate, foreignState, hardLinkProblem, leaseBusy, markerProblems, matchedObservation, noMatch, nRows, outsideRoot,
-  parseBusy, raceOutcome, readDisabled, refusedWith, registrationRefusal, renamedCause, repairRefused, restored,
+  alreadyPrivate, foreignState, freshGrants, hardLinkProblem, leaseBusy, markerProblems, matchedObservation, noMatch, nRows,
+  outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registrationRefusal, renamedCause, repairRefused, restored,
   retiredObservation, shapeRefusal, wrongDisabled,
 } from "./n-operands"
 import { digest } from "./report"
+import { vaultVolume } from "./volume"
 
 type Model = ReturnType<typeof scriptedModel>
 const windows = process.platform === "win32"
@@ -94,17 +95,50 @@ async function digestOf(file: string) {
 }
 
 /**
- * Everything a stopped-home helper could mutate: the shared registry's bytes, the vault's top-level names, the lease
- * records, and the named homes' startup references. A refusal before mutation leaves all of it byte-identical.
+ * One folder's files, raw: each name with its size and the SHA-256 of its bytes, or why they could not be read (a lease
+ * lock a live holder has open exclusively on Windows, `store.win32.ts:455-480`), and on Linux its permission bits. A
+ * folder is listed by name only. Windows ACLs are not read here.
+ */
+export async function vaultFiles(folder: string) {
+  if (!(await entry(folder))) return null
+  const listed: Record<string, unknown> = {}
+  for (const name of (await readdir(await canonical(folder, "folder"))).sort()) {
+    const file = path.join(folder, name)
+    const stat = await lstat(file).catch((error: NodeJS.ErrnoException) => `unreadable: ${error.code}`)
+    if (typeof stat === "string") {
+      listed[name] = stat
+      continue
+    }
+    if (stat.isDirectory()) {
+      listed[name] = "folder"
+      continue
+    }
+    if (!stat.isFile()) throw new Error(`${file} is neither a file nor a folder`)
+    const bytes = await readFile(file).then((data) => digest(data), (error: NodeJS.ErrnoException) => `unreadable: ${error.code}`)
+    listed[name] = { size: stat.size, bytes, ...(windows ? {} : { mode: stat.mode & 0o777 }) }
+  }
+  return listed
+}
+
+/**
+ * Everything a stopped-home helper or the startup escape could mutate, raw: the vault's own files (registry, its lock),
+ * its `keys` and its `leases` (locks and diagnostics alike), and each named home's startup files (the reference and
+ * any `interlink-peer.*` capture beside it). A refusal before mutation leaves every name and byte as it was. Final
+ * equality is not proof that no write was attempted and restored.
  */
 async function authority(homes: Homes, named: readonly Home[]) {
   const vault = homes.run.vault
-  const present = Boolean(await entry(vault))
   return {
-    registry: present ? await digestOf(path.join(vault, "registry.json")) : null,
-    vault: present ? (await readdir(await canonical(vault, "folder"))).sort() : null,
-    leases: present && (await entry(path.join(vault, "leases"))) ? await leaseRecords(homes) : null,
+    registry: (await entry(vault)) ? await digestOf(path.join(vault, "registry.json")) : null,
+    vault: await vaultFiles(vault),
+    keys: await vaultFiles(path.join(vault, "keys")),
+    leases: await vaultFiles(path.join(vault, "leases")),
     references: Object.fromEntries(await Promise.all(named.map(async (home) => [home.name, await digestOf(home.reference)] as const))),
+    startup: Object.fromEntries(await Promise.all(named.map(async (home) => {
+      const names = (await readdir(await canonical(home.roots.state, "folder"))).filter((name) => name.startsWith("interlink-peer."))
+      return [home.name, Object.fromEntries(await Promise.all(names.sort().map(async (name) =>
+        [name, await digestOf(path.join(home.roots.state, name))] as const)))] as const
+    }))),
   }
 }
 const same = (x: unknown, y: unknown) => JSON.stringify(x) === JSON.stringify(y)
@@ -430,23 +464,34 @@ async function offlineActs(kit: NKit) {
     // B enrols first, so the vault and registry exist and A's two enrolments meet only A's own lease.
     const peer = await enrolledReference(homes, b, (await kit.plan.enroll(b)).result)
     const keysBefore = await keyNames(homes)
+    const registry = path.join(homes.run.vault, "registry.json")
+    const registryBefore = await readFile(await canonical(registry, "file"), "utf8")
     const sides = [helperLaunch(homes, a, "enroll", { fixtureAncestry: windows }),
       helperLaunch(homes, a, "enroll", { fixtureAncestry: windows })] as const
     const exits = await homes.helpers(a, sides.map((side) => side.launch))
-    const results = await Promise.all(exits.map(async (exit, index) => ({ ...exit, result: await sides[index]!.answer(exit) })))
+    const results = await Promise.all(exits.map(async (exit, index) =>
+      ({ ...exit, result: await sides[index]!.answer(exit), refusal: sides[index]!.refusal(exit) })))
     const keysAfter = await keyNames(homes)
-    await record(homes, "n-h-offline-acts-race", { peer: digest(peer.service), results, keysBefore, keysAfter })
+    // Both helpers have exited: the registry is read stopped.
+    const fresh = freshGrants(registryBefore, await readFile(await canonical(registry, "file"), "utf8"))
+    await record(homes, "n-h-offline-acts-race", { peer: digest(peer.service), results, keysBefore, keysAfter, fresh })
     const outcome = raceOutcome([results[0]!, results[1]!], windows)
     const value = await enrolledReference(homes, a, results[outcome.winner]!.result)
     requireFact(keysAfter.length === keysBefore.length + 1 && keysBefore.every((name) => keysAfter.includes(name)),
       "The race did not add exactly one home key")
+    requireFact(fresh.length === 1 && fresh[0]!.grantID === value.grant && fresh[0]!.serviceID === value.service,
+      "The stopped registry does not hold exactly one new home grant, the winner's")
     return proved(value, "Two first enrolments of A over its one lease left exactly one fresh grant and reference",
-      outcome.loser === "busy" ? "The other refused at the held lease before any write" :
-        "The other ran after it and reused that same grant: no contention was observed this run",
-      { contended: outcome.loser === "busy", keysAdded: keysAfter.length - keysBefore.length })
+      (outcome.loser === "busy" ? "The other refused at the held lease before any write" :
+        "The other ran after it and reused that same grant: no contention was observed this run") +
+        "; the stopped registry gained exactly that one home grant and the vault one key",
+      { contended: outcome.loser === "busy", keysAdded: keysAfter.length - keysBefore.length, grantsAdded: fresh.length })
   })
   await attempt(rows.liveActs, async () => {
     const child = await kit.plan.boot(a)
+    // READY precedes N's address publication, which may still rewrite the registry (`network/transport.ts:794-831`):
+    // the snapshot waits for A's links line, after which this fixture has no other registry writer.
+    await kit.linked(a, "a", "FixtureActsLinked")
     const live = path.join(a.roots.state, await registrationName(homes.run.channel))
     const before = await authority(homes, [a, b])
     // B, stopped, is the caller: the harness runs no helper in the environment of a running home.
@@ -463,9 +508,10 @@ async function offlineActs(kit: NKit) {
     await homes.stop(child)
     for (const [name, act] of Object.entries(acts))
       requireFact(refusedWith(act, registrationRefusal(live)), `The ${name} act was not refused on A's registration`)
-    requireFact(same(before, after), "A refused act changed the vault or a reference")
-    return proved(undefined, "While A ran, enroll, renew, repair-permissions and retire each refused on A's registration",
-      "Naming another channel still found A's actual registration (any-channel rule); nothing in the vault changed")
+    requireFact(same(before, after), "A refused act changed a vault, key or lease file, or a home's startup file")
+    return proved(undefined, "While A ran linked, enroll, renew, repair-permissions and retire each refused on A's registration",
+      "Naming another channel still found A's actual registration (any-channel rule); every vault, key and lease name, " +
+        "size and readable byte and both homes' startup files were unchanged")
   })
   const retired = await attempt(rows.held, async () => {
     const carrier = controlled(homes, {
@@ -488,12 +534,13 @@ async function offlineActs(kit: NKit) {
       const final = await authority(homes, [a, b])
       await record(homes, "n-h-offline-acts-held", { busy, before, after, ended: ended.result, final })
       requireFact(refusedWith(busy, leaseBusy), "The helper did not refuse on the start's held lease")
-      requireFact(same(before, after), "The refused helper changed the vault, its lease record or a reference")
+      requireFact(same(before, after), "The refused helper changed a vault, key or lease file, or a home's startup file")
       requireFact(ended.code === 0 && out?.type === "retired" && out.homeGrantID === first.grant &&
           out.serviceID === first.service && out.observation === retiredObservation && final.registry !== after.registry,
         "After the held start released, the same retirement did not end the exact grant")
       return proved(out, "A start held at its lease cut made a retirement refuse before any write; after it released, " +
-          "the same retirement ended the exact grant", "The lease record and registry were byte-identical across the refusal")
+          "the same retirement ended the exact grant", "Every vault, key and lease name, size and readable byte (a held " +
+          "Windows lock is not readable) and both homes' startup files were unchanged across the refusal")
     } finally {
       if (!released && alive(holder)) {
         carrier.resume(cut)
@@ -517,8 +564,7 @@ async function offlineActs(kit: NKit) {
       "The registry and A's reference to G2 were byte-identical across the replay")
   })
   await attempt(rows.inspect, async () => {
-    const snapshot = async () => ({ ...(await authority(homes, [a, b])), state: (await readdir(a.roots.state)).sort(),
-      keys: await keyNames(homes) })
+    const snapshot = async () => ({ ...(await authority(homes, [a, b])), state: (await readdir(a.roots.state)).sort() })
     const before = await snapshot()
     const inspected = await peerHelper(homes, a, "inspect")
     const after = await snapshot()
@@ -526,8 +572,9 @@ async function offlineActs(kit: NKit) {
     await record(homes, "n-h-offline-acts-inspect", { inspected: inspected.result, before, after })
     requireFact(out?.type === "inspected" && out.reference === "present" && out.serviceID === second.service &&
         out.homeGrantID === second.grant && out.observation === matchedObservation, "Inspect did not name G2 as A's current grant")
-    requireFact(same(before, after), "Inspect changed the vault, its lease records, keys, a reference or A's state folder")
-    return proved(undefined, "Inspect read A's reference and current grant G2", "Every vault, lease, key and state name and byte was unchanged")
+    requireFact(same(before, after), "Inspect changed a vault, key or lease file, a startup file or A's state folder names")
+    return proved(undefined, "Inspect read A's reference and current grant G2",
+      "Every vault, key and lease name, size and byte, both homes' startup files and A's state folder names were unchanged")
   })
   await attempt(rows.repair, async () => {
     const before = await authority(homes, [a, b])
@@ -535,17 +582,21 @@ async function offlineActs(kit: NKit) {
     const after = await authority(homes, [a, b])
     const out = repaired.result && object(repaired.result)
     await record(homes, "n-h-offline-acts-repair", { repaired, before, after })
-    requireFact(same(before, after), "repair-permissions changed the registry, the lease records or a reference")
+    requireFact(same(before, after), "repair-permissions changed a vault, key or lease file, or a home's startup file")
     if (windows) {
-      const ancestor = repairRefused(repaired, homes.run.vault)
-      requireFact(ancestor, "Windows repair-permissions did not refuse the scratch vault's unsafe ancestor by name")
+      const volume = vaultVolume(homes.run.vault)
+      const ancestor = repairRefused(repaired, homes.run.vault, volume)
+      await record(homes, "n-h-offline-acts-repair-volume", { volume, ancestor: ancestor ?? null })
+      requireFact(ancestor, "Windows repair-permissions did not refuse an unsafe ancestor of the vault on its own volume")
       return proved(undefined, "Windows repair-permissions refused the scratch vault's ancestor chain for the vault owner",
-        "No vault object changed; a repair on a safe chain is N's unit lane", { ancestor: digest(ancestor) })
+        "The refused ancestor is a proper ancestor of the vault on the volume the controller read for its drive; every " +
+          "vault, key and lease name, size and byte was unchanged (ACLs are not compared); a repair on a safe chain is N's " +
+          "unit lane", { ancestor: digest(ancestor) })
     }
     requireFact(repaired.code === 0 && out?.type === "permissions-checked" && out.registryTightened === false &&
       out.keyTightened === false && out.observation === alreadyPrivate, "Linux repair-permissions did not report the owner-private vault unchanged")
     return proved(undefined, "repair-permissions under A's lease found the registry and A's key already private",
-      "No byte, lease record or reference changed; it claims nothing about past secrecy")
+      "Every vault, key and lease name, size, byte and permission mode was unchanged; it claims nothing about past secrecy")
   })
 }
 
@@ -577,38 +628,53 @@ async function crashRecovery(kit: NKit) {
   const original = await startupFiles(a)
   requireFact(original.lookup && original.names.length === 1, "Expected A's one enrollment reference")
   type Refusals = Record<string, { readonly result: Awaited<ReturnType<typeof escapeHelper>>; readonly expected: string }>
-  const refusalRow = async (name: string, refusals: Refusals) => {
-    const after = await startupFiles(a)
-    await record(homes, name, { refusals, before: original.names, after: after.names })
+  // What an escape addressed could touch: both homes' startup files and the vault (`authority`), and the absent sibling
+  // vault the other-vault refusal names, which must stay absent.
+  const otherVault = `${run.vault}Other`
+  const touched = async () => ({ ...(await authority(homes, [a, b])), otherVault: Boolean(await entry(otherVault)) })
+  const refusalRow = async (name: string, refusals: Refusals, before: Awaited<ReturnType<typeof touched>>,
+      after: Awaited<ReturnType<typeof touched>>) => {
+    const current = await startupFiles(a)
+    await record(homes, name, { refusals, before, after, original: original.names, names: current.names })
     for (const [label, { result, expected }] of Object.entries(refusals))
       requireFact(refusedWith(result, expected), `The escape did not refuse ${label} with N's text`)
-    requireFact(after.lookup?.equals(original.lookup!) && same(after.names, original.names),
-      "A refused escape changed A's reference or left a capture")
+    requireFact(!before.otherVault && same(before, after),
+      "A refused escape changed a startup file of A or B, a vault, key or lease file, or created the other vault")
+    requireFact(current.lookup?.equals(original.lookup!) && same(current.names, original.names),
+      "A's reference is not the original one enrolment reference")
   }
   await attempt(rows.escapeStopped, async () => {
     const refusals: Refusals = {}
+    const before = await touched()
     // B, stopped, is the caller; A is the target, with each refusal's one departure named as its allowance.
     refusals["foreign state"] = { result: await escapeHelper(homes, b, a, "disable-startup", { foreignState: b }), expected: foreignState }
     refusals["other vault"] = { result: await escapeHelper(homes, b, a, "disable-startup", { absentVault: true }), expected: noMatch }
     refusals["enable without marker"] = { result: await escapeHelper(homes, b, a, "enable-startup"), expected: noMatch }
-    await refusalRow("n-h-crash-recovery-refusals-stopped", refusals)
+    await refusalRow("n-h-crash-recovery-refusals-stopped", refusals, before, await touched())
     return proved(undefined, "With A stopped, the startup escape refused another home's state, another vault and an enable " +
-        "with no marker", "A's reference bytes were unchanged and nothing was captured")
+        "with no marker", "A's and B's startup files and every vault, key and lease name, size and byte were unchanged; " +
+        "the other vault stayed absent")
   })
   await attempt(rows.escapeRunning, async () => {
     const refusals: Refusals = {}
     const child = await kit.plan.boot(a)
-    await whileRunning(homes, child, async () => {
+    const [before, after] = await whileRunning(homes, child, async () => {
+      // The snapshot waits for A's links line: before it, N's address publication may still rewrite the registry.
+      await kit.linked(a, "a", "FixtureEscapeLinked")
+      const before = await touched()
       const live = path.join(a.roots.state, await registrationName(run.channel))
       // The deliberate false attestation on this controller's own running A, allowed for these two refusals only.
       for (const [name, channel] of [["running", undefined], ["running, another channel", "FixtureOther"]] as const)
         refusals[name] = { result: await escapeHelper(homes, b, a, "disable-startup", { channel, falseAttestation: true }),
           expected: registrationRefusal(live) }
+      const after = await touched()
       await liveIncarnation(homes, child)
+      return [before, after] as const
     })
-    await refusalRow("n-h-crash-recovery-refusals-running", refusals)
-    return proved(undefined, "While A ran, the startup escape refused under A's own or another channel's name, naming A's " +
-        "registration", "A's reference bytes were unchanged and nothing was captured")
+    await refusalRow("n-h-crash-recovery-refusals-running", refusals, before, after)
+    return proved(undefined, "While A ran linked, the startup escape refused under A's own or another channel's name, " +
+        "naming A's registration", "A's and B's startup files and every vault, key and lease name, size and readable " +
+        "byte were unchanged")
   })
   const marker = await attempt(rows.disabled, async () => {
     const crashes = []

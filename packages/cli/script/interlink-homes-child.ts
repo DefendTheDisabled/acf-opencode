@@ -189,16 +189,30 @@ export async function driveFixtureChild() {
         (plan.target === undefined ? process.env.OPENCODE_DB : path.join(target, "data", "opencode", "Fixture.db"))
     )
       throw new Error("Helper target does not match its fixture")
-    const result = await run(plan.args)
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("No controller acknowledgement of helper result")), 5_000)
-      process.once("message", (answer: { type?: string }) => {
-        clearTimeout(timer)
-        if (answer?.type === "received-helper-result") resolve()
-        else reject(new Error("Bad controller acknowledgement"))
+    const report = (event: Record<string, unknown> & { type: string }) =>
+      new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`No controller acknowledgement of ${event.type}`)), 5_000)
+        process.once("message", (answer: { type?: string }) => {
+          clearTimeout(timer)
+          if (answer?.type === `received-${event.type}`) resolve()
+          else reject(new Error("Bad controller acknowledgement"))
+        })
+        process.send?.(event)
       })
-      process.send?.({ type: "helper-result", result })
-    })
+    let result: unknown
+    try {
+      result = await run(plan.args)
+    } catch (error) {
+      // What the CLI would print (`interlink-peer.ts:130-141`): N's operator message as it is, structured, since this
+      // carrier has no CLI catch. The child still fails afterwards, so its exit stays the refusal's.
+      const { InterlinkPeerStartup } = await import("@opencode/server/interlink-peer-startup")
+      await report({ type: "helper-refused", refusal: {
+        operator: error instanceof InterlinkPeerStartup.OperatorError,
+        message: error instanceof Error ? error.message : String(error),
+      } })
+      throw error
+    }
+    await report({ type: "helper-result", result })
     return
   }
   if (plan.type === "registry-guard") return registryRole(home, plan)

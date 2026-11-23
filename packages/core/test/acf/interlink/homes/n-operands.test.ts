@@ -11,10 +11,12 @@ import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { links } from "../peer/h/verdicts"
 import { canonicalDatabase, registerSecondName, releaseSecondName } from "./manifest"
 import {
-  alreadyPrivate, bindingMismatch, foreignState, hardLinkProblem, leaseBusy, markerProblems, matchedObservation, noMatch,
-  nSchedule, outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registrationRefusal, renamedCause,
-  repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, wrongDisabled,
+  alreadyPrivate, bindingMismatch, foreignState, freshGrants, hardLinkProblem, leaseBusy, markerProblems, matchedObservation,
+  noMatch, nSchedule, outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registryGrants,
+  registrationRefusal, renamedCause, repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, wrongDisabled,
 } from "./n-operands"
+import { vaultFiles } from "./n-suites"
+import { vaultVolume } from "./volume"
 
 const source = async (file: string) =>
   (await Bun.file(path.resolve(import.meta.dir, "../../../../..", file)).text()).replace(/\r\n/g, "\n")
@@ -161,9 +163,6 @@ test("the first-enrolment race: one fresh grant and a busy or reusing other; any
   const busy = { code: 1, stdout: "", stderr: `${leaseBusy}\n` }
   expect(raceOutcome([fresh, busy], false)).toEqual({ winner: 0, loser: "busy" })
   expect(raceOutcome([reused, fresh], false)).toEqual({ winner: 1, loser: "reused" })
-  // The Windows fixture child's refusal is its failing test's stderr.
-  expect(raceOutcome([fresh, { ...busy, stderr: `error: ${leaseBusy}\n    at act (helper.ts:132)\n(fail) child` }], true))
-    .toEqual({ winner: 0, loser: "busy" })
   expect(() => raceOutcome([fresh, fresh], false)).toThrow("exactly one fresh grant")
   expect(() => raceOutcome([fresh, { ...reused, result: { ...reused.result, reference: { ...reference, homeGrantID: "grt_y" } } }], false))
     .toThrow("neither refused nor reused")
@@ -171,18 +170,110 @@ test("the first-enrolment race: one fresh grant and a busy or reusing other; any
   expect(() => raceOutcome([busy, busy], false)).toThrow("exactly one fresh grant")
 })
 
-test("the Windows repair refusal names an ancestor of this vault with the unsafe-ancestor problem only", () => {
+test("the instrumented race: only the child's structured operator refusal with exactly the lease text is busy", () => {
+  const fresh = { code: 0, stdout: "", stderr: "", result: { type: "enrolled", reused: false, reference: { homeGrantID: "grt_x" } } }
+  const failed = { code: 1, stdout: "", stderr: "(fail) child\n" }
+  // How N refuses at the held lease (`interlink-peer-helper.ts:132`), as the child reports it.
+  expect(raceOutcome([fresh, { ...failed, refusal: { operator: true, message: leaseBusy } }], true))
+    .toEqual({ winner: 0, loser: "busy" })
+  // The reproduced false positive: an unrelated failure whose stderr quotes the lease text is not that refusal.
+  const quoting = { ...failed, stderr: `error: ${leaseBusy}\n    at act (helper.ts:132)\n(fail) child` }
+  expect(() => raceOutcome([fresh, quoting], true)).toThrow("another reason")
+  expect(() => raceOutcome([fresh, { ...quoting, refusal: { operator: true, message: outsideRoot } }], true)).toThrow("another reason")
+  // The same words outside N's operator class, or with the cleanup note N appends, are other failures.
+  expect(() => raceOutcome([fresh, { ...failed, refusal: { operator: false, message: leaseBusy } }], true)).toThrow("another reason")
+  expect(() => raceOutcome([fresh, { ...failed, refusal: { operator: true, message: `${leaseBusy} The private store did not ` +
+    "close cleanly; its locks are released when this helper exits." } }], true)).toThrow("another reason")
+  expect(() => raceOutcome([fresh, { ...failed, code: 2, refusal: { operator: true, message: leaseBusy } }], true)).toThrow("another reason")
+})
+
+test("the stopped registry's home grants: one more after a fresh enrolment, none after a refusal or reuse", async () => {
+  const grantRecord = (grantID: string, serviceID: string) => ({ body: { type: "home-grant", data: { grantID, serviceID } } })
+  const registry = (grants: Record<string, readonly [string, string]>, extra: Record<string, unknown> = {}) => JSON.stringify({
+    formatMajor: 1, generation: 1, activeProfileID: "host", bindings: {}, keys: {},
+    profiles: { host: {
+      homeGrants: Object.keys(grants),
+      records: { ...Object.fromEntries(Object.entries(grants).map(([id, [grant, service]]) => [id, grantRecord(grant, service)])),
+        end1: { body: { type: "home-revoke", data: { homeGrantID: "grt_b" } } }, ...extra },
+      endRecordIDs: ["end1"],
+    } },
+  })
+  const before = registry({ r1: ["grt_b", "srv_b"] })
+  const after = registry({ r1: ["grt_b", "srv_b"], r2: ["grt_a", "srv_a"] })
+  expect(freshGrants(before, after)).toEqual([{ profile: "host", record: "r2", grantID: "grt_a", serviceID: "srv_a" }])
+  expect(freshGrants(before, registry({ r1: ["grt_b", "srv_b"] }, { addr: { body: { type: "address" } } }))).toEqual([])
+  expect(freshGrants(before, registry({ r1: ["grt_b", "srv_b"], r2: ["grt_a", "srv_a"], r3: ["grt_c", "srv_a"] }))).toHaveLength(2)
+  // An index naming anything but a home-grant record is not read as a grant.
+  const broken = JSON.parse(after)
+  broken.profiles.host.homeGrants.push("end1")
+  expect(() => registryGrants(JSON.stringify(broken))).toThrow("names no home-grant record")
+  expect(() => registryGrants("{}")).toThrow("no profiles")
+  // The shape read here is N's own (`network/store.ts`).
+  const store = await source("core/src/acf/interlink/network/store.ts")
+  expect(store).toContain("homeGrants: Schema.mutable(Schema.Array(scalar.record)),")
+  expect(store).toContain(`: raw.body.type !== "home-grant")`)
+  expect(store).toContain(`raw.body.data.grantID !== id`)
+  expect(store).toContain(`InterlinkNetworkCodec.body(scalar.service, raw.body.data.serviceID)`)
+})
+
+test("the Windows repair refusal names a proper ancestor of this vault on its own volume with the unsafe-ancestor problem", () => {
   const vault = String.raw`C:\fx-root\scratch\cp115-run\Vault`
   const refusal = (shown: string, problem = unsafeAncestor) => ({
     code: 1, stdout: "", stderr: `${new InterlinkNetworkStore.RepairRefused(shown, problem).message}\n`,
   })
-  const volume = String.raw`\\?\Volume{0a1b2c3d-0000-1111-2222-333344445555}`
-  expect(repairRefused(refusal(String.raw`${volume}\fx-root\scratch`), vault)).toBe(String.raw`${volume}\fx-root\scratch`)
-  expect(repairRefused(refusal(String.raw`C:\FX-ROOT`), vault)).toBe(String.raw`C:\FX-ROOT`)
-  expect(repairRefused(refusal(String.raw`${volume}\fx-root\scratch`, "uncertain ancestor ACE"), vault)).toBeUndefined()
-  expect(repairRefused(refusal(String.raw`${volume}\fx-root\scratch-other`), vault)).toBeUndefined()
-  expect(repairRefused(refusal(String.raw`${volume}\fx-root\scratch\cp115-run\Vault`), vault)).toBeUndefined()
-  expect(repairRefused({ ...refusal(String.raw`C:\fx-root`), code: 0 }, vault)).toBeUndefined()
+  const guid = String.raw`\\?\Volume{0a1b2c3d-0000-1111-2222-333344445555}`
+  const volume = { drive: "C:", guid: `${guid}\\` }
+  expect(repairRefused(refusal(String.raw`${guid}\fx-root\scratch`), vault, volume)).toBe(String.raw`${guid}\fx-root\scratch`)
+  expect(repairRefused(refusal(`${guid}\\`), vault, volume)).toBe(`${guid}\\`)
+  const upper = String.raw`\\?\Volume{0A1B2C3D-0000-1111-2222-333344445555}\FX-ROOT`
+  expect(repairRefused(refusal(upper), vault, volume)).toBe(upper)
+  expect(repairRefused(refusal(String.raw`C:\FX-ROOT`), vault, volume)).toBe(String.raw`C:\FX-ROOT`)
+  // The reproduced false positive: another drive's same-named folder is not this vault's ancestor.
+  expect(repairRefused(refusal(String.raw`D:\fx-root`), vault, volume)).toBeUndefined()
+  expect(repairRefused(refusal(String.raw`\\?\D:\fx-root`), vault, volume)).toBeUndefined()
+  expect(repairRefused(refusal(String.raw`\\?\Volume{0a1b2c3d-0000-1111-2222-333344445556}\fx-root`), vault, volume)).toBeUndefined()
+  expect(repairRefused(refusal(String.raw`${guid}\fx-root\scratch`, "uncertain ancestor ACE"), vault, volume)).toBeUndefined()
+  expect(repairRefused(refusal(String.raw`${guid}\fx-root\scratch-other`), vault, volume)).toBeUndefined()
+  expect(repairRefused(refusal(String.raw`${guid}\fx-root\scratch\cp115-run\Vault`), vault, volume)).toBeUndefined()
+  expect(repairRefused(refusal(String.raw`\\server\share\fx-root`), vault, volume)).toBeUndefined()
+  expect(repairRefused({ ...refusal(String.raw`C:\fx-root`), code: 0 }, vault, volume)).toBeUndefined()
+  expect(() => repairRefused(refusal(String.raw`C:\fx-root`), vault, { drive: "C:", guid: "C:\\" })).toThrow("not established")
+})
+
+test("the raw vault listing sees what a parsed lease record cannot: an added lock name and re-serialised bytes", async () => {
+  await scratch(async (root) => {
+    const leases = path.join(root, "leases")
+    await mkdir(leases)
+    await writeFile(path.join(leases, "home.json"), `{"kind":"service","pid":1}\n`)
+    const same = await vaultFiles(leases)
+    expect(await vaultFiles(leases)).toEqual(same)
+    // The same parsed record in other bytes is a change.
+    await writeFile(path.join(leases, "home.json"), `{ "kind": "service", "pid": 1 }\n`)
+    const reserialised = await vaultFiles(leases)
+    expect(reserialised).not.toEqual(same)
+    expect(JSON.parse(await Bun.file(path.join(leases, "home.json")).text())).toEqual({ kind: "service", pid: 1 })
+    // A new empty lock beside it is a change.
+    await writeFile(path.join(leases, "home.lock"), "")
+    expect(Object.keys((await vaultFiles(leases))!)).toEqual(["home.json", "home.lock"])
+    await mkdir(path.join(leases, "inner"))
+    expect((await vaultFiles(leases))!.inner).toBe("folder")
+    if (process.platform !== "win32") {
+      const { chmod } = await import("node:fs/promises")
+      const before = await vaultFiles(leases)
+      await chmod(path.join(leases, "home.lock"), 0o644)
+      expect(await vaultFiles(leases)).not.toEqual(before)
+    }
+    expect(await vaultFiles(path.join(root, "absent"))).toBeNull()
+  })
+})
+
+test.skipIf(process.platform !== "win32")("the controller reads a drive's own volume GUID, and refuses a path with no drive", () => {
+  const read = vaultVolume(String.raw`${process.env.SystemRoot}\System32`)
+  expect(read.drive.toUpperCase()).toBe(`${process.env.SystemRoot!.slice(0, 1).toUpperCase()}:`)
+  expect(read.guid).toMatch(/^\\\\\?\\Volume\{[0-9a-fA-F-]{36}\}\\$/)
+  expect(vaultVolume(String.raw`${read.drive}\fx-root`)).toEqual(read)
+  expect(() => vaultVolume(String.raw`\\server\share\Vault`)).toThrow("drive-letter")
+  expect(() => vaultVolume("Vault")).toThrow("drive-letter")
 })
 
 test("the retirement, inspect, repair and ancestor texts are pinned to their product source", async () => {
