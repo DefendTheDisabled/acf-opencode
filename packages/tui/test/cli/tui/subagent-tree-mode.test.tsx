@@ -1087,9 +1087,9 @@ for (const viewed of [ids.find, ids.root]) {
     app.mockInput.pressKey("x", { ctrl: true })
     app.mockInput.pressKey("s")
     const frame = await app.waitForFrame(
-      (frame) => frame.includes("Sessions   Shell") && frame.includes("stop ctrl+x k"),
+      (frame) => frame.includes("Sessions   Shell") && frame.includes("interrupt ctrl+x k"),
     )
-    expect(frame).not.toContain("stop ctrl+d")
+    expect(frame).not.toContain("interrupt ctrl+d")
     if (viewed === ids.find) for (const _ of [1, 2]) app.mockInput.pressArrow("up")
     app.mockInput.pressKey("d", { ctrl: true })
     await Bun.sleep(150)

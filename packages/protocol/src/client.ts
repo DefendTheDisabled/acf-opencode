@@ -76,6 +76,8 @@ const unshipped = new Set([
   // ACF CP-ocp-121: the User Task list and follow are new as well.
   "interlink.userTasks",
   "interlink.userTaskFollow",
+  // ACF CP-ocp-122: the session-only interrupt is new too.
+  "session.interruptOwn",
 ])
 export const clientAlias = (alias: { readonly from: ReadonlyArray<string> }) => !unshipped.has(alias.from.join("."))
 

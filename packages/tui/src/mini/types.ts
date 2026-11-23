@@ -325,6 +325,11 @@ export type FooterSubagentTab = {
   description: string
   status: "running" | "completed" | "cancelled" | "error"
   background?: boolean
+  /**
+   * ACF: CP-ocp-122. The parent's latest call on this subagent: `waited` while the call runs (it ends with the parent's
+   * interrupt), `outlasting` once it returned while the subagent ran on. Unset without such a call.
+   */
+  call?: "waited" | "outlasting"
   title?: string
 }
 

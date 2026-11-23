@@ -84,7 +84,8 @@ export type SessionTransport = {
   runPromptTurn(input: SessionTurnInput, admitted?: () => void): Promise<void>
   admitPromptTurn(input: SessionTurnInput, delivery: RunDelivery): Promise<void>
   waitForIdle(): Promise<void>
-  interruptActiveTurn(): Promise<void>
+  /** ACF CP-ocp-122: `own` interrupts the session alone, leaving its subagents running. */
+  interruptActiveTurn(own?: boolean): Promise<void>
   selectSubagent(sessionID: string | undefined): void
   replayOnResize(input: SessionResizeReplayInput): Promise<boolean>
   close(): Promise<void>
@@ -1942,7 +1943,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         admitted,
       )
     },
-    async interruptActiveTurn() {
+    async interruptActiveTurn(own = false) {
       // A running shell holds no drain, so session.interrupt cannot reach it;
       // abort the blocking request instead. The server-side command keeps its
       // own lifecycle and simply loses its waiter.
@@ -1957,7 +1958,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       // A failed request paints nothing, so the two-press gesture stays available for retry,
       // and a lifecycle event racing the ack wins via the epoch guard.
       const epoch = state.executionEpoch
-      await sdk.session.interrupt({ sessionID: input.sessionID, resume: true }).then(
+      const request = { sessionID: input.sessionID, resume: true }
+      await (own ? sdk.experimental.session.interruptOwn(request) : sdk.session.interrupt(request)).then(
         () => {
           if (state.executionEpoch === epoch) paintIdle(blockerStatus(state.view))
         },

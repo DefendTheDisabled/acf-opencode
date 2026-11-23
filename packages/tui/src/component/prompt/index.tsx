@@ -62,7 +62,7 @@ import { type AutocompleteOption, type AutocompleteRef, Autocomplete } from "./a
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
-import { needsInterruptConfirmation } from "../../util/session-interrupt"
+import { interruptStep, needsInterruptConfirmation } from "../../util/session-interrupt"
 import { createColors, createFrames } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
 import { DialogIntegration } from "../dialog-integration"
@@ -131,6 +131,8 @@ function randomIndex(count: number) {
 
 export function PromptInterruptStatus(props: {
   armed: boolean
+  /** ACF CP-ocp-122: the next press stops the subagents still running under an idle session. */
+  subagents?: boolean
   /** ACF CP-ocp-070: session.interrupt's configured key, "" when it has none; upstream's text named Esc whatever it was. */
   shortcut?: string
   animations?: boolean
@@ -165,6 +167,7 @@ export function PromptInterruptStatus(props: {
       {props.shortcut === "" ? "" : `${props.shortcut ?? "esc"} `}
       <span style={{ fg: props.armed ? armedColor() : props.subdued }}>
         {props.armed ? "again to interrupt" : "interrupt"}
+        {props.subagents ? " subagents" : ""}
       </span>
     </text>
   )
@@ -236,6 +239,8 @@ export function Prompt(props: PromptProps) {
   const dialog = useDialog()
   const toast = useToast()
   const status = createMemo(() => data.session.status(props.sessionID ?? ""))
+  // ACF CP-ocp-122: what the interrupt key does next; the hint and the request follow it.
+  const step = createMemo(() => (props.sessionID ? interruptStep(data.session, props.sessionID) : "branch"))
   const history = usePromptHistory()
   const stash = usePromptStash()
   const keymap = Keymap.use()
@@ -534,7 +539,7 @@ export function Prompt(props: PromptProps) {
         run: () => openImagePreview(0),
       },
       {
-        title: "Interrupt session",
+        title: step() === "subagents" ? "Interrupt subagents" : "Interrupt session",
         name: "session.interrupt",
         category: "Session",
         palette: undefined,
@@ -565,12 +570,16 @@ export function Prompt(props: PromptProps) {
 
           if (store.interrupt >= 2) {
             // A stop that fails, a branch stop included, is shown rather than left looking successful (CP-ocp-066).
-            void client.api.session
-              .interrupt({
-                sessionID: props.sessionID,
-                resume: true,
-              })
-              .catch((error) => toast.show({ title: "Stop failed", message: errorMessage(error), variant: "error" }))
+            // ACF CP-ocp-122: while subagents that would outlast it run under the busy session, the session alone.
+            // Read now, not from the memo: whether a transcript is current is not tracked reactively.
+            const input = { sessionID: props.sessionID, resume: true }
+            void (
+              interruptStep(data.session, props.sessionID) === "session"
+                ? client.api.experimental.session.interruptOwn(input)
+                : client.api.session.interrupt(input)
+            ).catch((error) =>
+              toast.show({ title: "Interrupt failed", message: errorMessage(error), variant: "error" }),
+            )
             setStore("interrupt", 0)
           }
           dialog.clear()
@@ -2082,15 +2091,17 @@ export function Prompt(props: PromptProps) {
                 }}
               >
                 <Switch>
-                  <Match when={status() === "running"}>
+                  {/* ACF CP-ocp-122: the hint stays while subagents run under the idle session, without the spinner. */}
+                  <Match when={status() === "running" || step() === "subagents"}>
                     <box flexDirection="row" gap={1} flexGrow={1} justifyContent="flex-start">
-                      <box marginLeft={1}>
+                      <box marginLeft={1} visible={status() === "running"}>
                         <Show when={config.animations ?? true} fallback={<text fg={theme.text.muted}>[⋯]</text>}>
                           <spinner color={spinnerDef().color} frames={spinnerDef().frames} interval={40} />
                         </Show>
                       </box>
                       <PromptInterruptStatus
                         armed={store.interrupt > 0}
+                        subagents={step() === "subagents"}
                         // "esc", as upstream wrote it and the mini footer shows Esc.
                         shortcut={
                           store.interrupt > 0 || shortcuts.get("session.interrupt") === "escape"

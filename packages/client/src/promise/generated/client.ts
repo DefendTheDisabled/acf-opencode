@@ -105,6 +105,8 @@ import type {
   ExperimentalSessionInstructionsEntryRemoveOutput,
   ExperimentalSessionLogInput,
   ExperimentalSessionLogOutput,
+  ExperimentalSessionInterruptOwnInput,
+  ExperimentalSessionInterruptOwnOutput,
   MessageListInput,
   MessageListOutput,
   ModelListInput,
@@ -1201,6 +1203,18 @@ export function make(options: ClientOptions) {
               method: "GET",
               path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/log`,
               query: { after: input["after"], follow: input["follow"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        interruptOwn: (input: ExperimentalSessionInterruptOwnInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalSessionInterruptOwnOutput>(
+            {
+              method: "POST",
+              path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/interrupt-own`,
+              query: { resume: input["resume"] },
               successStatus: 200,
               declaredStatuses: [400, 401, 404],
               empty: false,

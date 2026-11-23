@@ -33,6 +33,7 @@ import { RunFormBody } from "./footer.form"
 import { RunSnapshotBody } from "./footer.snapshot"
 import { createFormBodyState, type FormBodyState } from "./form.shared"
 import { footerStatuslinePolicy } from "./footer.width"
+import { miniInterruptStep } from "./interrupt"
 import { Keymap } from "../context/keymap"
 import type { ClipboardService } from "../context/clipboard"
 import { modelInfo } from "./variant.shared"
@@ -211,6 +212,9 @@ export function RunFooterView(props: RunFooterViewProps) {
   const started = createMemo(() => (busy() ? performance.now() : undefined))
   const statusWidth = createMemo(() => Math.max(1, width() - (busy() ? 2 : 0)))
   const armed = createMemo(() => props.state().interrupt > 0)
+  // ACF CP-ocp-122: while the session is idle and subagents still run under it, the key stops them.
+  const stopsSubagents = createMemo(() => miniInterruptStep(busy(), tabs()) === "subagents")
+  const interruptible = createMemo(() => busy() || stopsSubagents())
   const exiting = createMemo(() => props.state().exit > 0)
   const usage = createMemo(() => props.state().usage)
   const contextUsage = createMemo(() => {
@@ -218,7 +222,7 @@ export function RunFooterView(props: RunFooterViewProps) {
     return current && current.tokens > 0 ? formatContextUsage(current.tokens, current.percent) : ""
   })
   const cost = createMemo(() => (usage()?.cost ? money.format(usage()!.cost!) : ""))
-  const takeover = createMemo(() => exiting() || (busy() && armed()) || !!props.state().notice.trim())
+  const takeover = createMemo(() => exiting() || (interruptible() && armed()) || !!props.state().notice.trim())
   const footerDetails = createMemo(() => props.miniSettings().footer === "show" && !takeover())
   const interruptLabel = createMemo(() => {
     if (!interrupt()) {
@@ -401,13 +405,15 @@ export function RunFooterView(props: RunFooterViewProps) {
   const stateStatus = createMemo(() => props.state().status.trim())
   const notice = createMemo(() => props.state().notice.trim())
   const statusText = createMemo(() => {
-    if (exiting() || (busy() && armed())) {
+    if (exiting() || (interruptible() && armed())) {
       const key = exiting() ? clearShortcut() : interruptLabel()
-      const action = exiting() ? "exit" : "stop"
+      // ACF CP-ocp-122: the second step names what it stops; the narrowest forms keep upstream's short "stop".
+      const target = !exiting() && stopsSubagents() ? " subagents" : ""
+      const action = (exiting() ? "exit" : "stop") + target
       if (!key) return exiting() ? "Exit pending" : "Stop pending"
       const phrases = [
-        `Press ${key} again to ${exiting() ? "exit" : "interrupt"}`,
-        `${key} again to ${exiting() ? "exit" : "interrupt"}`,
+        `Press ${key} again to ${exiting() ? "exit" : "interrupt"}${target}`,
+        `${key} again to ${exiting() ? "exit" : "interrupt"}${target}`,
         `${key} again: ${action}`,
         `${key} ${action}`,
       ]
@@ -420,6 +426,8 @@ export function RunFooterView(props: RunFooterViewProps) {
       if (stateStatus() === "reconnecting") return "reconnecting"
       return interruptLabel() ? `${interruptLabel()} stop` : "Running"
     }
+    // ACF CP-ocp-122: an idle session's own status (a waiting permission or form) comes first.
+    if (stopsSubagents() && interruptLabel() && !stateStatus()) return `${interruptLabel()} stop subagents`
     return stateStatus() || (shell() ? "Shell" : "")
   })
   const agentStatus = createMemo(() => {
@@ -487,7 +495,11 @@ export function RunFooterView(props: RunFooterViewProps) {
       mono: props.mono,
       status: {
         text: statusText(),
-        expanded: footerDetails() && busy() && interruptLabel() ? `${interruptLabel()} interrupt` : undefined,
+        // ACF CP-ocp-122: "interrupt subagents" while the session is idle and subagents still run under it.
+        expanded:
+          footerDetails() && interruptLabel() && (busy() || (stopsSubagents() && !stateStatus()))
+            ? `${interruptLabel()} interrupt${busy() ? "" : " subagents"}`
+            : undefined,
       },
       escape: shell() && !takeover() ? { key: "esc", label: "normal" } : undefined,
       work: contextHintCandidates(),

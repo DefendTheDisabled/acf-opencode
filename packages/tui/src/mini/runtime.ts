@@ -465,7 +465,7 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
         variants: state.variants,
       }
     },
-    onInterrupt: () => {
+    onInterrupt: (step) => {
       if (state.demo?.interrupt()) return true
       if (!state.sessionID) {
         return false
@@ -473,10 +473,15 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
 
       // No in-flight guard: interruption acknowledges immediately server-side and repeating
       // it is an idempotent no-op, so repeated presses are never swallowed.
+      // ACF CP-ocp-122: the session alone while its background subagents run; otherwise the branch stop, as before.
+      const own = step === "session"
+      const request = { sessionID: state.sessionID, resume: true }
       void (
         state.stream
-          ? state.stream.then((item) => item.handle.interruptActiveTurn())
-          : state.sdk.session.interrupt({ sessionID: state.sessionID, resume: true })
+          ? state.stream.then((item) => item.handle.interruptActiveTurn(own))
+          : own
+            ? state.sdk.experimental.session.interruptOwn(request)
+            : state.sdk.session.interrupt(request)
       ).catch(() => {})
       return true
     },

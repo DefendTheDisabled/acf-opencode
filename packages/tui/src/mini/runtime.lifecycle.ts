@@ -37,6 +37,7 @@ import type {
   RunTuiConfig,
 } from "./types"
 import { resolveMiniSettings } from "./runtime.boot"
+import type { MiniInterruptStep } from "./interrupt"
 import { formatModelLabel } from "./variant.shared"
 
 const FOOTER_HEIGHT = 4
@@ -77,7 +78,7 @@ export type LifecycleInput = {
   onModelSelect?: (model: NonNullable<RunInput["model"]>) => CycleResult | void | Promise<CycleResult | void>
   onVariantSelect?: (variant: string | undefined) => CycleResult | void | Promise<CycleResult | void>
   selectionProblem?: () => string | undefined
-  onInterrupt?: () => void
+  onInterrupt?: (step: MiniInterruptStep) => void
   onBackground?: () => void
   onQueuedPromptAction?: (action: QueuedPromptAction, inboxID: string) => Promise<void>
   onSubagentSelect?: (sessionID: string | undefined) => void

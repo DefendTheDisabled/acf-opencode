@@ -190,6 +190,8 @@ export type SessionMessageToolStateRunning1 = {
   metadata: { [x: string]: JsonValue }
 }
 
+export type SessionInterruptOwnResponse = { interrupted: boolean }
+
 export type ModelType = "chat" | "decision" | "image" | (string & {})
 
 export type ModelReasoningField = "reasoning" | "reasoning_content" | "reasoning_text" | (string & {})
@@ -4464,6 +4466,10 @@ export type ExperimentalSessionLogInput = {
 }
 
 export type ExperimentalSessionLogOutput = SessionLogItem
+
+export type ExperimentalSessionInterruptOwnInput = { readonly sessionID: string; readonly resume?: boolean | undefined }
+
+export type ExperimentalSessionInterruptOwnOutput = SessionInterruptOwnResponse
 
 export type MessageListInput = {
   readonly sessionID: string

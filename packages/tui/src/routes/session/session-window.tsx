@@ -138,9 +138,10 @@ export function ShellView(props: {
       }}
       actions={[
         {
-          // One word and one key end the selected row in every view of the window (maintainer, CP-ocp-101 §4 item 9).
+          // One word and one key end the selected row in every view of the window (maintainer, CP-ocp-101 §4 item 9);
+          // ACF CP-ocp-122: the word is "interrupt", as in the session view.
           command: "session.tree.interrupt",
-          title: "stop",
+          title: "interrupt",
           side: "right",
           onTrigger: (option) => {
             const shell = find(option.value)
@@ -148,7 +149,9 @@ export function ShellView(props: {
             // Each command stops in its own location, as upstream's Shell tab does; a refusal is shown (CP-ocp-066 C-2).
             void client.api.shell
               .remove({ id: shell.id, location: { directory: shell.location.directory } })
-              .catch((error) => toast.show({ title: "Stop failed", message: errorMessage(error), variant: "error" }))
+              .catch((error) =>
+                toast.show({ title: "Interrupt failed", message: errorMessage(error), variant: "error" }),
+              )
           },
         },
       ]}
