@@ -158,19 +158,21 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
     }
 
     /**
-     * A final notice to the row's owner (K 4.2 F8): a native pending row decided in the caller's transaction. Decided
-     * once per row by default. `ending`: a relationship end's notice (slice 8, F10), whose transition in the same
-     * transaction already guards it, so an earlier notice on the row (an expiry's, a delivery's) never suppresses it;
-     * the user was told the outcome could still come while the relationship lasted (K 4.2).
+     * A final notice to the row's owner (K 4.2 F8): a native pending row decided in the caller's transaction, and
+     * recorded in the row's own `told`. Notices come in classes (slice 8, K 4.2):
+     * - a final one (an expiry's, a final decision's) is decided once per row: its key is the row's `told`, so another
+     *   class's notice about the same task never suppresses it;
+     * - an interim one (a reconciliation round's, `reconcile.ts`) never writes `told` and dedupes among its own kind
+     *   only, once per row and round (a row is applied once in a round);
+     * - `ending`, a relationship end's (F10): always decided, its transition in the same transaction guarding it, as
+     *   the user was told the outcome could still come while the relationship lasted.
      */
     const tell = Effect.fnUntraced(function* (row: OutRow, text: string, passive: boolean, ending = false) {
       if ((yield* base.store.get(row.local_session)) === undefined) return undefined
-      const input = { kind: "delivery" as const, recipient: row.local_session, task: row.id, text, passive }
-      const told: Notified | undefined = ending
-        ? { recipient: row.local_session, id: yield* rowPart.notice(input) }
-        : yield* rowPart.tellOnce(input)
-      if (told !== undefined) yield* setOut(row.id, { told: told.id })
-      return told
+      if (!ending && ((yield* outRow(row.id))?.told ?? null) !== null) return undefined
+      const id = yield* rowPart.notice({ kind: "delivery", recipient: row.local_session, task: row.id, text, passive })
+      yield* setOut(row.id, { told: id })
+      return { recipient: row.local_session, id } satisfies Notified
     })
 
     /** Admits notices decided in a transaction that has committed; a failure waits for the worker's retry. */
