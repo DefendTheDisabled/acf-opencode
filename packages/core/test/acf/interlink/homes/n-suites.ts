@@ -9,13 +9,14 @@ import { InterlinkNetworkText } from "../../../../src/acf/interlink/network/text
 import { links } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
 import type { Attempt, Pass } from "./cases"
-import { controlled, enrolledReference, helperLaunch, liveIncarnation, peerHelper } from "./control"
-import { type Home, type Homes, type Owned, until } from "./home"
+import { controlled, enrolledReference, escapeHelper, helperLaunch, liveIncarnation, peerHelper } from "./control"
+import { escapeArgs, type Home, type Homes, type Owned, until } from "./home"
 import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel } from "./model"
 import {
-  alreadyPrivate, hardLinkProblem, leaseBusy, matchedObservation, nRows, outsideRoot, parseBusy, raceOutcome, refusedWith,
-  registrationRefusal, renamedCause, repairRefused, retiredObservation, shapeRefusal,
+  alreadyPrivate, foreignState, hardLinkProblem, leaseBusy, markerProblems, matchedObservation, noMatch, nRows, outsideRoot,
+  parseBusy, raceOutcome, readDisabled, refusedWith, registrationRefusal, renamedCause, repairRefused, restored,
+  retiredObservation, shapeRefusal, wrongDisabled,
 } from "./n-operands"
 import { digest } from "./report"
 
@@ -503,6 +504,120 @@ async function offlineActs(kit: NKit) {
   })
 }
 
+/** A's startup lookup bytes and the quarantine names beside it: what the FFI-free escape reads and writes. */
+async function startupFiles(home: Home) {
+  const names = (await readdir(home.roots.state)).filter((name) => name.startsWith("interlink-peer.")).sort()
+  const bytes = async (name: string) => readFile(await canonical(path.join(home.roots.state, name), "file"))
+  return { lookup: (await entry(home.reference)) ? await bytes(path.basename(home.reference)) : undefined, names, bytes }
+}
+
+/** An owned start of A armed to be killed at N's lease cut: the labelled abrupt-fault surrogate on N's startup path. */
+const faulted = (homes: Homes) =>
+  controlled(homes, { type: "boot", fixtureAncestry: windows, cuts: [{ name: "n.lease.acquired", action: "kill", repeat: "once" }] })
+
+/**
+ * H-CRASH-RECOVERY / N-T-STARTUP-RECOVERY. The escape's refusals: another home's state folder, another vault, enable
+ * without a marker, and a running home under its own or another channel's name. Then a start that dies at N's lease cut
+ * every time (an abrupt-kill surrogate, before any registration) is disabled through the FFI-free escape; with the fault
+ * still armed the next start runs native, reaches no N cut and reports the marker's own diagnostic. Enable restores the
+ * exact original bytes and the home links again. The present-but-dead registration case is owed (`nRows`).
+ */
+async function crashRecovery(kit: NKit) {
+  const { homes, attempt, model } = kit
+  const { a, b } = await kit.provision()
+  await enrollRow(kit, a)
+  const run = homes.run
+  const original = await startupFiles(a)
+  requireFact(original.lookup && original.names.length === 1, "Expected A's one enrollment reference")
+  await attempt(rows.escapeRefusals, async () => {
+    const refusals: Record<string, { readonly result: Awaited<ReturnType<typeof escapeHelper>>; readonly expected: string }> = {}
+    const refuse = async (name: string, args: string[], expected: string) => {
+      refusals[name] = { result: await escapeHelper(homes, b, args), expected }
+    }
+    await refuse("foreign state", escapeArgs(run, a, "disable-startup").map((item) => (item === a.roots.state ? b.roots.state : item)),
+      foreignState)
+    await refuse("other vault", escapeArgs(run, a, "disable-startup").map((item) => (item === run.vault ? `${run.vault}Other` : item)),
+      noMatch)
+    await refuse("enable without marker", escapeArgs(run, a, "enable-startup"), noMatch)
+    const child = await kit.plan.boot(a)
+    const live = path.join(a.roots.state, await registrationName(run.channel))
+    await refuse("running", escapeArgs(run, a, "disable-startup"), registrationRefusal(live))
+    await refuse("running, another channel", escapeArgs(run, a, "disable-startup", "FixtureOther"), registrationRefusal(live))
+    await liveIncarnation(homes, child)
+    await homes.stop(child)
+    const after = await startupFiles(a)
+    await record(homes, "n-h-crash-recovery-refusals", { refusals, before: original.names, after: after.names })
+    for (const [name, { result, expected }] of Object.entries(refusals))
+      requireFact(refusedWith(result, expected), `The escape did not refuse ${name} with N's text`)
+    requireFact(after.lookup?.equals(original.lookup!) && same(after.names, original.names),
+      "A refused escape changed A's reference or left a capture")
+    return proved(undefined, "The startup escape refused another home's state, another vault, an enable with no marker, " +
+        "and a running A under its own or another channel's name", "A's reference bytes were unchanged and nothing was captured")
+  })
+  const marker = await attempt(rows.disabled, async () => {
+    const crashes = []
+    for (let count = 0; count < 2; count++) {
+      const carrier = faulted(homes)
+      await homes.launch(a, carrier)
+      const killed = await carrier.crash(await carrier.cut("n.lease.acquired", 0, "kill"))
+      requireFact(!(await entry(a.registration)), "The faulted start left a registration")
+      crashes.push({ pid: killed.child.process.pid, exit: killed.exit, signal: killed.signal })
+    }
+    const from = Date.now()
+    const disabled = await escapeHelper(homes, a, escapeArgs(run, a, "disable-startup"))
+    const to = Date.now()
+    const placed = await startupFiles(a)
+    const value = disabled.result
+    const basename = String(object(object(value ?? {}).reference ?? {}).basename)
+    const captured = placed.names.includes(basename) ? await placed.bytes(basename) : undefined
+    const again = await escapeHelper(homes, a, escapeArgs(run, a, "disable-startup"))
+    const wrong = await escapeHelper(homes, a, escapeArgs(run, a, "enable-startup", "FixtureOther"))
+    const held = await startupFiles(a)
+    const carrier = faulted(homes)
+    const child = await homes.start(a, carrier)
+    const own = await ownLinks(a, "a", model, "FixtureDisabledStatus")
+    const reached = carrier.events.filter((event) => event.type === "cut" && String(event.name).startsWith("n."))
+    await homes.stop(child)
+    await record(homes, "n-h-crash-recovery-disabled", { crashes, marker: value, again: again.result, wrong, names: held.names, own, reached })
+    const problems = markerProblems(value, { home: a.roots.home, channel: run.channel, from, to, sha256: digest(original.lookup!) })
+    requireFact(disabled.code === 0 && problems.length === 0, `The disable-startup marker is wrong: ${problems.join(", ")}`)
+    requireFact(captured?.equals(original.lookup!) && placed.lookup?.equals(Buffer.from(`${JSON.stringify(value)}\n`)),
+      "The original reference was not quarantined byte-for-byte under the marker")
+    requireFact(again.code === 0 && same(again.result, value), "Disabling again did not return the same marker")
+    requireFact(refusedWith(wrong, wrongDisabled), "Enable under another channel was not refused")
+    requireFact(held.lookup?.equals(placed.lookup!) && same(held.names, placed.names), "A repeat or refused escape changed the files")
+    requireFact(reached.length === 0, "The disabled start reached an N startup cut")
+    requireFact(own.links.type === "disabled", "The disabled start's links line is not the marker's diagnostic")
+    const shown = readDisabled(own.links.diagnostic)
+    const at = Number(object(value).disabledAt)
+    requireFact(shown.target === a.roots.home && shown.minute === at - (at % 60_000),
+      "The diagnostic does not give the marker's own target and time")
+    return proved(object(value), "A start killed at N's lease cut twice; after the FFI-free disable, the same armed start ran native",
+      "It reached no N cut and its links line gave the marker's own target and time; the original reference is quarantined " +
+        "byte-for-byte, a repeat disable returns the same marker and an enable under another channel refuses",
+      { crashes: crashes.length })
+  })
+  await attempt(rows.enabled, async () => {
+    const before = await startupFiles(a)
+    const enabled = await escapeHelper(homes, a, escapeArgs(run, a, "enable-startup"))
+    const after = await startupFiles(a)
+    const out = enabled.result && object(enabled.result)
+    const markerName = String(object(marker.reference).basename)
+    const capturedMarker = typeof out?.capturedMarker === "string" && after.names.includes(out.capturedMarker)
+      ? await after.bytes(out.capturedMarker) : undefined
+    const child = await kit.plan.boot(a)
+    await kit.linked(a, "a", "FixtureEnabledLinked")
+    await homes.stop(child)
+    await record(homes, "n-h-crash-recovery-enabled", { enabled: enabled.result, names: after.names })
+    requireFact(enabled.code === 0 && out?.type === "enabled" && out.observation === restored, "Enable did not report the restore")
+    requireFact(after.lookup?.equals(original.lookup!), "Enable did not restore the original reference bytes")
+    requireFact(capturedMarker?.equals(before.lookup!) && after.names.includes(markerName) &&
+        (await after.bytes(markerName)).equals(original.lookup!), "Enable lost the captured marker or the original's quarantine")
+    return proved(undefined, "Enable restored the exact original reference and the home linked again",
+      "The captured marker and the earlier quarantine both remain; no identity was repaired or replaced")
+  })
+}
+
 export async function nRun(suite: NSuite, kit: NKit) {
   switch (suite) {
     case "h-lease-hang":
@@ -513,5 +628,7 @@ export async function nRun(suite: NSuite, kit: NKit) {
       return rootsCase(kit)
     case "h-offline-acts":
       return offlineActs(kit)
+    case "h-crash-recovery":
+      return crashRecovery(kit)
   }
 }

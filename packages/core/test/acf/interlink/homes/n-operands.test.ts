@@ -11,9 +11,9 @@ import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { links } from "../peer/h/verdicts"
 import { canonicalDatabase, registerSecondName, releaseSecondName } from "./manifest"
 import {
-  alreadyPrivate, bindingMismatch, hardLinkProblem, leaseBusy, matchedObservation, nSchedule, outsideRoot, parseBusy,
-  raceOutcome, refusedWith, registrationRefusal, renamedCause, repairRefused, retiredObservation, shapeRefusal,
-  unsafeAncestor,
+  alreadyPrivate, bindingMismatch, foreignState, hardLinkProblem, leaseBusy, markerProblems, matchedObservation, noMatch,
+  nSchedule, outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registrationRefusal, renamedCause,
+  repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, wrongDisabled,
 } from "./n-operands"
 
 const source = async (file: string) =>
@@ -176,6 +176,40 @@ test("the retirement, inspect, repair and ancestor texts are pinned to their pro
   expect(local).toContain(`"${alreadyPrivate.slice(0, alreadyPrivate.indexOf(" The host"))}"`)
   expect(local).toContain(`"${alreadyPrivate.slice(alreadyPrivate.indexOf(" The host"))}"`)
   expect(await source("core/src/acf/interlink/network/store.win32.ts")).toContain(`"${unsafeAncestor}"`)
+})
+
+test("the escape's refusal and restore texts are pinned to their product source", async () => {
+  const startup = await source("server/src/interlink-peer-startup.ts")
+  for (const literal of [foreignState, noMatch, wrongDisabled, restored]) expect(startup).toContain(`"${literal}"`)
+})
+
+test("the disable marker: this home, channel, call window and original hash; any other is named", () => {
+  const sha256 = "a".repeat(64)
+  const marker = {
+    format: 1, kind: "disabled-startup", homeRoot: home, channel: "cp115", disabledAt: 1_000,
+    reference: { basename: "interlink-peer.quarantine-0123abcd-0123-4567-89ab-0123456789ab.json", sha256 },
+  }
+  const expected = { home, channel: "cp115", from: 900, to: 1_100, sha256 }
+  expect(markerProblems(marker, expected)).toEqual([])
+  expect(markerProblems({ ...marker, homeRoot: `${home}-copy` }, expected)).toEqual(["another home"])
+  expect(markerProblems({ ...marker, disabledAt: 1_200 }, expected)).toEqual(["a time outside the call"])
+  expect(markerProblems({ ...marker, reference: { ...marker.reference, sha256: "b".repeat(64) } }, expected)).toEqual(["another original"])
+  expect(markerProblems({ ...marker, reference: { ...marker.reference, basename: "interlink-peer.json" } }, expected)).toEqual(["no quarantine name"])
+  expect(markerProblems({ ...marker, failed: true }, expected)).toEqual(["extra fields"])
+  expect(markerProblems(undefined, expected).length).toBeGreaterThan(1)
+})
+
+test("the disabled diagnostic gives its target and minute in whatever zone the service rendered it", () => {
+  const at = Date.UTC(2026, 10, 23, 13, 47, 31)
+  expect(readDisabled(text.disabled(at, home))).toEqual({ minute: Date.UTC(2026, 10, 23, 13, 47), target: home })
+  // The same instant rendered by a UTC process, as the fixture child's test runner may: the same minute.
+  const local = text.localTime(at)
+  const utc = text.disabled(at, home).replace(local, "2026-11-23 13:47 +00:00")
+  expect(readDisabled(utc)).toEqual({ minute: Date.UTC(2026, 10, 23, 13, 47), target: home })
+  expect(readDisabled(utc.replace("13:47 +00:00", "07:47 -06:00")).minute).toBe(Date.UTC(2026, 10, 23, 13, 47))
+  expect(readDisabled(utc.replace("13:47 +00:00", "13:48 +00:00")).minute).not.toBe(Date.UTC(2026, 10, 23, 13, 47))
+  expect(() => readDisabled(utc.replace("disabled at startup", "failed at startup"))).toThrow("Not N's disabled diagnostic")
+  expect(() => readDisabled(utc.replace("2026-11-23 13:47 +00:00", "yesterday"))).toThrow("rendered local time")
 })
 
 test("a refusal is exit 1, an empty stdout and the exact last stderr line; anything else is not that refusal", () => {

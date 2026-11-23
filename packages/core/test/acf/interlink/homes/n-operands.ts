@@ -4,6 +4,10 @@ import type { NSuite } from "../../../../../cli/script/interlink-homes-suites"
 import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/network/text"
 import type { Case } from "./report"
 
+/** Markers split from the product's own renderings (`text.busy`, `text.disabled`), so no wording is copied here. */
+const HOME = "\u0001"
+const HOLDER = "\u0002"
+
 /** The lane of enroll, renew and enrolled starts: Windows needs the existing fixture-ancestry wrapper for those. */
 const startLane = (windows: boolean) => (windows ? "instrumented" : "ordinary") as Case["lane"]
 const qualified = (windows: boolean, win: string, linux: string) => (windows ? `Windows: ${win}` : `ELF Linux: ${linux}`)
@@ -62,6 +66,23 @@ export function nRows(windows: boolean) {
       qualification: qualified(windows, "refusal on the scratch vault's ancestor chain only",
         "owner-private vault, nothing to tighten"),
     },
+    escapeRefusals: { id: "H-CRASH-RECOVERY escape refusals", lane: "ordinary" },
+    disabled: {
+      id: "H-CRASH-RECOVERY fault and disable", lane: "instrumented",
+      qualification: qualified(windows,
+        "abrupt-kill surrogate at n.lease.acquired on the fixture-ancestry child (no ABI fault); escape ordinary",
+        "abrupt-kill surrogate at n.lease.acquired on the owned child (no ABI fault); escape ordinary"),
+    },
+    enabled: {
+      id: "H-CRASH-RECOVERY enable", lane: start,
+      qualification: qualified(windows, "escape ordinary; restart on the fixture-ancestry child", "ordinary"),
+    },
+    deadRegistration: {
+      id: "H-CRASH-RECOVERY present-but-dead registration", lane: "ordinary",
+      missing: "OWED: a crash after registration leaves the home's registration present; the escape may act only once " +
+        "Core's post-release registrationLiveness reader proves it dead (server/src/interlink-peer-startup.ts:94-95, " +
+        "193). Until then the stub answers unknown and the escape refuses",
+    },
   } as const satisfies Record<string, Case>
 }
 
@@ -90,6 +111,8 @@ export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
       return [rows.enrolledA, rows.renamed, rows.aliased]
     case "h-offline-acts":
       return [rows.race, rows.liveActs, rows.held, rows.replay, rows.inspect, rows.repair]
+    case "h-crash-recovery":
+      return [rows.enrolledA, rows.escapeRefusals, rows.disabled, rows.enabled, rows.deadRegistration]
   }
 }
 
@@ -165,6 +188,64 @@ export function repairRefused(result: Exit, vault: string) {
   return (parent === "" ? child.startsWith("\\") : child.startsWith(`${parent}\\`)) ? shown : undefined
 }
 
+/** `server/src/interlink-peer-startup.ts:325`. */
+export const foreignState = "The state folder does not belong to the commissioned home"
+/** `interlink-peer-startup.ts:341-342`: neither a marker nor a reference matching this home and vault for the action. */
+export const noMatch = "No matching disabled marker or enrollment reference for this action"
+/** `interlink-peer-startup.ts:334-335`: a marker for this home under another channel. */
+export const wrongDisabled = "Wrong disabled target"
+/** `interlink-peer-startup.ts:378-381`. */
+export const restored = "The original public bytes were restored; no startup fault or identity was repaired."
+
+const quarantine = /^interlink-peer\.quarantine-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json$/
+
+/**
+ * The disable-startup marker the escape returned and placed (`interlink-peer-startup.ts:358-366`): this exact home and
+ * channel, a time within the call, and the quarantined original by name and SHA-256. Returns the reasons it is not.
+ */
+export function markerProblems(value: unknown, expected: {
+  readonly home: string; readonly channel: string; readonly from: number; readonly to: number; readonly sha256: string
+}) {
+  const marker = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>
+  const reference = (typeof marker.reference === "object" && marker.reference !== null ? marker.reference : {}) as Record<string, unknown>
+  return [
+    marker.format === 1 && marker.kind === "disabled-startup" ? undefined : "not a disable-startup marker",
+    marker.homeRoot === expected.home ? undefined : "another home",
+    marker.channel === expected.channel ? undefined : "another channel",
+    typeof marker.disabledAt === "number" && marker.disabledAt >= expected.from && marker.disabledAt <= expected.to
+      ? undefined : "a time outside the call",
+    typeof reference.basename === "string" && quarantine.test(reference.basename) ? undefined : "no quarantine name",
+    reference.sha256 === expected.sha256 ? undefined : "another original",
+    Object.keys(marker).length === 6 && Object.keys(reference).length === 2 ? undefined : "extra fields",
+  ].filter((reason): reason is string => reason !== undefined)
+}
+
+// `text.disabled`'s fixed parts around its local time and target, split from the product's own rendering.
+const disabledProbe = text.disabled(0, HOME)
+const [disabledHead, disabledTail] = disabledProbe.split(text.escape(HOME))
+const [disabledLead, disabledTarget] = (disabledHead ?? "").split(text.localTime(0))
+const renderedTime = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}) ([+-])(\d{2}):(\d{2})$/
+
+/**
+ * The disabled boot's own diagnostic (`network/text.ts` `disabled`, K's links line): the marker's target and the minute
+ * of its time. The service renders local time in its own zone (the fixture child's test runner may use UTC), so the
+ * rendered offset is read, not assumed.
+ */
+export function readDisabled(diagnostic: string) {
+  if (!disabledLead || disabledTarget === undefined || disabledTail === undefined) throw new Error("The product template changed")
+  if (!diagnostic.startsWith(disabledLead) || !diagnostic.endsWith(disabledTail)) throw new Error("Not N's disabled diagnostic")
+  const body = diagnostic.slice(disabledLead.length, diagnostic.length - disabledTail.length)
+  const at = body.indexOf(disabledTarget)
+  const time = renderedTime.exec(at < 0 ? "" : body.slice(0, at))
+  if (!time) throw new Error("The disabled diagnostic's time is not a rendered local time")
+  const [, y, mo, d, h, mi, sign, oh, om] = time
+  const offset = (sign === "-" ? -1 : 1) * (Number(oh) * 60 + Number(om)) * 60_000
+  return {
+    minute: Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi)) - offset,
+    target: body.slice(at + disabledTarget.length),
+  }
+}
+
 /**
  * An ordinary-lane refusal as the real CLI prints it (`cli/script/interlink-peer.ts:134-141`): exit 1, nothing on
  * stdout, and the operator text as the last stderr line, exactly. A success, another exit, or a different text is not it.
@@ -175,8 +256,6 @@ export function refusedWith(result: { readonly code: number; readonly stdout: st
 }
 
 // `text.busy`'s fixed parts, split from the product's own rendering around two markers, so no wording is copied here.
-const HOME = "\u0001"
-const HOLDER = "\u0002"
 const rendered = text.busy(HOME, HOLDER)
 const [busyHead, busyRest] = rendered.split(JSON.stringify(HOME))
 const [busyMiddle, busyTail] = (busyRest ?? "").split(text.escape(HOLDER))
