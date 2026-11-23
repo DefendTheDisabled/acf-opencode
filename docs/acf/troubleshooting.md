@@ -14,19 +14,20 @@ defines it.
   `service-local.json` when OpenCode runs from source, as the launcher and the first-run guide run it, and
   `service-acf.json` for a compiled ACF release build. It holds the service's address, process ID, password and version,
   and windows and commands read it to find the service; it holds a password, so don't share it. The message names the
-  file. The service writes the file by renaming a finished copy into place, so readers never see a half-written file;
-  the message means the file exists but reading it failed for a reason other than its absence (a permission problem or a
-  disk fault, for example) or its contents are not a registration (after a hand edit, for example). While that file
-  can't be read, normal startup and stop refuse to act on the service it names. `acf service status` can't tell you
-  whether one is running: it reads the same file and reports `stopped`. Close every window and command that uses this
-  state folder and make sure nothing is starting the service. Then look in your system's process list, with command
-  lines shown (on Windows, Task Manager's Details tab), for an OpenCode or Bun process whose command line has both
-  `serve` and `--service`; they are usually together, but other options can come between them. Such a process may belong
-  to another installation, or to another home of the same installation, which looks alike: if one is running and you
-  cannot tell which state folder it uses, treat it as this folder's service. A service that can't read its own
-  registration shuts itself down; it checks about every five seconds, and stopping can take longer. If you can't confirm
-  that the service for this state folder has exited, leave the file alone; once it has, delete only the named file and
-  try again.
+  file. A running service writes the file by renaming a finished copy into place, so readers do not see a file it has
+  half written (OpenCode's one-time copy of a registration from an older file name writes directly); the message means
+  the file exists but reading it failed for a reason other than its absence (a permission problem or a disk fault, for
+  example) or its contents are not a registration (after a hand edit, for example). While that file can't be read,
+  starting the service waits without starting a replacement and then fails with this message, and `acf service stop`
+  fails with it without signalling any process. `acf service status` can't tell you whether one is running: it reads the
+  same file and reports `stopped`. Close every window and command that uses this state folder and make sure nothing is
+  starting the service. Then look in your system's process list, with command lines shown (on Windows, Task Manager's
+  Details tab), for an OpenCode or Bun process whose command line has both `serve` and `--service`; they are usually
+  together, but other options can come between them. Such a process may belong to another installation, or to another
+  home of the same installation, which looks alike: if one is running and you cannot tell which state folder it uses,
+  treat it as this folder's service. A service that can't read its own registration shuts itself down; it checks about
+  every five seconds, and stopping can take longer. If you can't confirm that the service for this state folder has
+  exited, leave the file alone; once it has, delete only the named file and try again.
 - **Session tabs:** the TUI saves them in `tabs.json` under `<channel>/tui` in OpenCode's state folder, described above
   (the channel is `local` when OpenCode runs from source and `acf` for a compiled ACF release build). If `tabs.json`
   can't be read at startup, the TUI shows a usable last-good copy if there is one, otherwise an empty layout, and
