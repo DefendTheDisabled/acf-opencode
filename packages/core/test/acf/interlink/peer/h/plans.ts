@@ -556,19 +556,20 @@ const commit: Plan = {
 
 const interrupt: Plan = {
   case: "K-FI-NH7 / BARRIER / H2a: interrupt",
-  setup: { a: linked, b: { state: "linked", boot: { settings: { peer: { retryEveryMs: 600_000 } } } } },
+  setup: {
+    a: { state: "linked", boot: { settings: { peer: { openCheckMs: 5_000 } } } },
+    b: { state: "linked", boot: { settings: { peer: { retryEveryMs: 600_000 } } } },
+  },
   steps: [
     { step: "session", home: "a", as: "a.holder" },
     { step: "session", home: "b", as: "b.caller" },
-    // A message first, so A holds the relationship's scope before the interrupted decision.
+    // A task first, which A's holder keeps open: A holds the relationship before the interrupted decision, and its
+    // open-relationship check (every 5 s here) reads B's retirement live, as on the commit side. A message would leave
+    // nothing open once read, and with B stopped no hint reaches A (K-FI-H2d), so A would never learn the end.
     { step: "reply", home: "a", to: "Fixture warm", with: { text: "Fixture warm read" } },
-    send(
-      "b",
-      "b.caller",
-      { kind: "message", service: service("a"), sessionID: at("a.holder"), prompt: "Fixture warm" },
-      "warm",
-    ),
+    send("b", "b.caller", task("a", "a.holder", "Fixture warm"), "warm"),
     { step: "settle", home: "a", session: "a.holder" },
+    { step: "reply", home: "a", to: "was cancelled", with: { text: "Fixture cancel read" } },
     { step: "arm", home: "a", cut: { cut: "k.tx.before-commit", action: "interrupt", fire: "once" } },
     send("b", "b.caller", task("a", "a.holder", "Fixture interrupted"), "t"),
     { step: "reached", home: "a", cut: "k.tx.before-commit" },
@@ -578,7 +579,8 @@ const interrupt: Plan = {
     { step: "stop", home: "a" },
     { step: "read", home: "a", as: "a" },
   ],
-  notes: "B retries only after ten minutes, and is stopped first, so the interrupted task is never decided again.",
+  notes:
+    "B retries only after ten minutes, and is stopped first, so the interrupted task is never decided again. A's first transaction after the arm is that decision: its check's reread takes no transaction.",
 }
 
 /** S83: A leaves while B is stopped (unreachable); B learns of the end only at its own boot. */
