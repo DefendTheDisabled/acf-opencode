@@ -4,15 +4,16 @@
 // Fake HTTP only: no service or model launch. The fake follows native admission at c990 (session.ts:156-191).
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { Database, SQLiteError } from "bun:sqlite"
-import { mkdir, mkdtemp, readdir, readlink, realpath, stat, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, readdir, readlink, realpath, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { RecordedWorkError, main, sendHome } from "./oc-interlink-v2.ts"
-import { DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, stateRoot } from "./v2/state.ts"
+import { DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, type HomeState, homeDirectory, stateRoot, validateHomeState } from "./v2/state.ts"
 import type { Runtime } from "./v2/lifecycle.ts"
-import { Target, ownTarget, type Platform } from "./v2/target.ts"
+import { Target, ownTarget, sameRegistrationSpelling, type Platform } from "./v2/target.ts"
 import { NativeClient, type Fetcher, type Inbox, type Message, type Session, session } from "./v2/wire.ts"
 import { describeService, querySession, senderIdentity, senderMessage, sessionRoot } from "./v2/query.ts"
-import { MODEL, PROJECT, assistant, cursor, fixtureScope, idle, inboxItem, sessionInfo, user } from "./v2/test/fixtures.ts"
+import { homeClientConfig } from "./v2/watch.ts"
+import { MODEL, PROJECT, assistant, cursor, fixtureBuild, fixtureLaunch, fixtureScope, idle, inboxItem, sessionInfo, user } from "./v2/test/fixtures.ts"
 
 const scope = fixtureScope("query")
 const root = join(scope.root, "query-fixture")
@@ -93,6 +94,14 @@ const probes: Platform = { process: async () => { throw new Error("real-home cli
 const env = { XDG_STATE_HOME: join(root, "state"), OPENCODE_SESSION_ID: "ses_caller", ISC_SESSION: "", ICM_SESSION_ID: "" }
 const connect = () => Target.connect(file, "", { probes, fetcher })
 const register = (id = "native-first", pid = 12345) => writeFile(file, JSON.stringify({ id, version: "local", pid, url: "http://127.0.0.1:28940/" }))
+const linkFolder = (target: string, alias: string) => symlink(target, alias, process.platform === "win32" ? "junction" : "dir")
+const unlinkFolder = (alias: string) => process.platform === "win32" ? rmdir(alias) : unlink(alias)
+async function registrationFixture(home: string, id = "native-folder-link") {
+  const stateBase = join(home, "state"), directory = join(stateBase, "opencode"), registration = join(directory, "service-local.json")
+  await mkdir(directory, { recursive: true })
+  await writeFile(registration, JSON.stringify({ id, version: "local", pid: state.pid, url: "http://127.0.0.1:28940/" }))
+  return { stateBase, registration }
+}
 const reset = () => {
   calls.length = 0; state.pid = 12345; state.active = { ses_caller: { type: "running" } }
   state.rows = []; state.pending = []; state.listFailure = false; state.activeFailure = false
@@ -130,6 +139,130 @@ beforeAll(async () => {
 })
 afterAll(() => { scope.restore() })
 describe("CP-086 one-home resolution and observation substrate", () => {
+  test("a real linked external state folder binds without changing the selected receipt path", async () => {
+    reset()
+    const base = await mkdtemp(join(root, "linked-state-")), logical = join(base, "logical home"), linked = join(logical, "state")
+    const actual = await registrationFixture(join(base, "actual home"))
+    await mkdir(join(logical, "config", "opencode"), { recursive: true })
+    await linkFolder(actual.stateBase, linked)
+    const alias = join(linked, "opencode", "service-local.json")
+    expect(await realpath(alias)).toBe(actual.registration)
+    const selected = await Target.connect(alias, "", { probes, fetcher })
+    expect(selected.address).toMatchObject({ registrationFile: alias, class: "external-service", owner: null, nativeID: "native-folder-link" })
+    expect(selected.address.home).toBeUndefined()
+    expect(await homeClientConfig(alias, false)).toBeUndefined() // A registration alias is not evidence for reusing its sibling settings.
+    const implicit = await ownTarget({ ...env, XDG_STATE_HOME: linked }, { probes, fetcher })
+    expect(implicit.address).toEqual(selected.address)
+    const found = await cli(["instance-address", "--service-file", alias, "--json"])
+    expect(found.json?.registrationFile).toBe(alias)
+    state.active = { ses_target: { type: "running" } }
+    home.onInterrupt = () => { state.active = {} }
+    const interrupt = await cli(["interrupt", "--service-file", alias, "--session", "ses_target", "--json"])
+    expect(interrupt.json).toMatchObject({ outcome: "stopped", address: { serviceFile: alias, nativeID: "native-folder-link" } })
+    expect(home.events.filter((line) => line === "POST /api/session/ses_target/interrupt")).toHaveLength(1) // Fake native transport only.
+    await unlinkFolder(linked)
+    const other = await registrationFixture(join(base, "later home"), "native-elsewhere")
+    await linkFolder(other.stateBase, linked)
+    calls.length = 0
+    await expect(Target.connect(alias, "", { probes, fetcher, expectedLocation: actual.registration })).rejects.toThrow("registration folder changed during selection")
+    expect(calls).toEqual([])
+    expect((await Target.connect(alias, "", { probes, fetcher })).address.targetKey).not.toBe(selected.address.targetKey)
+  })
+
+  test("a linked registration cannot hide or acquire marked scratch authority", async () => {
+    reset()
+    const base = await mkdtemp(join(root, "owned-link-")), external = await registrationFixture(join(base, "ordinary"))
+    const marked = join(base, "marked"), externalAlias = join(base, "external alias")
+    await mkdir(join(marked, "interlink-v2"), { recursive: true })
+    await linkFolder(external.stateBase, join(marked, "state"))
+    await expect(Target.connect(join(marked, "state", "opencode", "service-local.json"), "", { probes, fetcher })).rejects.toThrow("only supported for external homes")
+    const actualOwned = join(base, "owned actual"), owned = await registrationFixture(actualOwned)
+    await mkdir(join(actualOwned, "interlink-v2"))
+    await mkdir(externalAlias)
+    await linkFolder(owned.stateBase, join(externalAlias, "state"))
+    await expect(Target.connect(join(externalAlias, "state", "opencode", "service-local.json"), "", { probes, fetcher })).rejects.toThrow("only supported for external homes")
+    expect(calls).toEqual([])
+  })
+
+  test("case-only state spellings cannot share authority, settings or a retargeted viewer key", async () => {
+    reset()
+    const base = await mkdtemp(join(root, "case-only-state-")), physical = join(base, "a"), named = join(base, "A")
+    const actual = await registrationFixture(physical)
+    const alias = join(named, "state", "opencode", "service-local.json")
+    const caseSensitive = await lstat(named).then(() => false, (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error
+      return true
+    })
+    expect(sameRegistrationSpelling(alias, actual.registration)).toBe(false)
+    if (!caseSensitive) return // The release check also runs this test on a real case-sensitive folder.
+    const namedConfig = join(named, "config", "opencode"), actualConfig = join(physical, "config", "opencode")
+    await mkdir(namedConfig, { recursive: true }); await mkdir(actualConfig, { recursive: true })
+    const link = join(named, "state")
+    await linkFolder(actual.stateBase, link)
+    expect((await lstat(link)).isSymbolicLink()).toBe(true)
+    expect(await realpath(alias)).toBe(actual.registration)
+    expect(await homeClientConfig(actual.registration, false)).toBe(join(physical, "config"))
+    expect(await homeClientConfig(alias, false)).toBeUndefined()
+    const target = () => Target.connect(alias, "", { probes, fetcher })
+    const selected = await target()
+    expect(selected.address).toMatchObject({ registrationFile: alias, class: "external-service", owner: null })
+    expect(selected.address.home).toBeUndefined()
+    calls.length = 0
+    for (const home of [named, physical]) {
+      const authority = join(home, "interlink-v2")
+      await mkdir(authority)
+      try { await expect(target()).rejects.toThrow("only supported for external homes") }
+      finally { await rmdir(authority) }
+      expect(calls).toEqual([])
+    }
+    // Same logical alias and exact same endpoint; only the independently resolved physical case now differs.
+    const other = join(physical, "STATE"), different = join(other, "opencode", "service-local.json")
+    await mkdir(join(other, "opencode"), { recursive: true })
+    await writeFile(different, JSON.stringify({ id: "native-case-twin", version: "local", pid: state.pid, url: "http://127.0.0.1:28940/" }))
+    await unlinkFolder(link); await linkFolder(other, link)
+    expect(await realpath(alias)).toBe(different)
+    await expect(Target.connect(alias, "", { probes, fetcher, expectedLocation: actual.registration })).rejects.toThrow("registration folder changed during selection")
+    expect(calls).toEqual([])
+    expect((await target()).address.targetKey).not.toBe(selected.address.targetKey)
+  })
+
+  test.skipIf(process.platform !== "win32")("an ordinary lowercase-drive spelling still binds the exact marked scratch generation", async () => {
+    reset()
+    const home = await mkdtemp(join(scope.scratch, "lower-drive-")), { registration } = await registrationFixture(home)
+    const launch = fixtureLaunch(scope.scratch), database = join(home, "data", "unused.db"), root = stateRoot()
+    const runner = { pid: 47201, processStartedAtMs: 2, executable: launch.bun, parentPid: 47200, commandLine: "owned fixture runner" }
+    const child = { pid: state.pid, processStartedAtMs: 3, executable: launch.bun, parentPid: runner.pid, commandLine: "owned fixture child" }
+    await mkdir(homeDirectory(home))
+    await writeFile(join(home, "test-root-owner.json"), JSON.stringify({ owner: "query fixture", purpose: "path binding", retention: "report", credential_free: true, database }))
+    const lease: HomeState["generations"][number] = { instanceId: "inst_drive", generation: "gen_drive", creator: "owner_drive", state: "listening", port: 28940,
+      nativeID: "native-folder-link", build: fixtureBuild(), launch, controlRoot: root, spawnOperation: "op_drive", allocator: { pid: 47200, processStartedAtMs: 1 },
+      spawnIntent: true, childSpawnIntent: true, handed: false, ptyShutdownUnconfirmed: false, deathProven: false, childExitProven: false, createdAt: "fixture",
+      runner, runnerPid: runner.pid, child, childPid: child.pid }
+    await writeFile(join(homeDirectory(home), "servers.json"), JSON.stringify(validateHomeState({ schemaVersion: 2, home, database, revision: 0, current: lease.generation, generations: [lease], clients: [] })))
+    const canonical = await realpath(registration), supplied = canonical[0]!.toLowerCase() + canonical.slice(1)
+    expect(supplied).not.toBe(canonical)
+    expect(await realpath(supplied)).toBe(canonical)
+    const target = await Target.connect(supplied, home, { ownedHome: true, fetcher, probes: { process: async () => child, listeners: async () => ({ known: true, pids: [child.pid] }) } })
+    expect(target.address).toMatchObject({ class: "agent-task", home, generation: lease.generation, registrationFile: supplied })
+    expect(target.registrationLocation).toBe(canonical)
+    expect(await target.ledgerDirectory(root)).toBe(homeDirectory(home))
+    expect((await target.viewerHints()).OPENCODE_INTERLINK_V2_VIEWER_STATE_HOME).toBe(join(home, "state"))
+  })
+
+  test("an actual link at the selected registration leaf refuses without HTTP", async () => {
+    reset()
+    const base = await mkdtemp(join(root, "registration-leaf-")), real = await registrationFixture(join(base, "real"))
+    const stateBase = join(base, "claimed", "state"), directory = join(stateBase, "opencode"), leaf = join(directory, "service-local.json")
+    await mkdir(directory, { recursive: true })
+    // Windows can create a directory junction without file-symlink privilege. ELF tests a leaf link to an otherwise valid file.
+    if (process.platform === "win32") await linkFolder(join(real.stateBase, "opencode"), leaf)
+    else await symlink(real.registration, leaf, "file")
+    expect((await lstat(leaf)).isSymbolicLink()).toBe(true)
+    await expect(Target.connect(leaf, "", { probes, fetcher })).rejects.toThrow("registration file is a link to another file")
+    await expect(ownTarget({ ...env, XDG_STATE_HOME: stateBase }, { probes, fetcher })).rejects.toThrow("registration file is a link to another file")
+    expect(calls).toEqual([])
+  })
+
   test("an exact registration accepts the full IPv4 loopback range but never contacts non-loopback", async () => {
     reset()
     const selected = join(root, "explicit-loopback.json")

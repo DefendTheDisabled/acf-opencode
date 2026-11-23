@@ -3,14 +3,14 @@
 // Source-checkout cut: every executable, argument vector, root and PATH a viewer uses is rebuilt ONLY from the launch description
 // recorded in its own mark, never from a later caller, Windows Terminal or runner environment, and only by the checkout copy
 // (creating driver) that wrote it.
-import { mkdir, open, readFile, readdir, rm, stat } from "node:fs/promises"
+import { mkdir, open, readFile, readdir, realpath, rm, stat } from "node:fs/promises"
 import { randomInt } from "node:crypto"
 import { dirname, basename, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { type Ledger, readLedger, validateLedger } from "../oc-interlink-v2.ts"
 import { commandMatches, scratchEnvironment, validateBuild, windowsTokens } from "./lifecycle.ts"
 import { assertCreatingDriver, bunArgv, captureLaunch, checkoutRoot, nativeArgv, noteMissingRipgrep, samePendingBuild } from "./source.ts"
-import { type Platform, Target, platform, readRegistration } from "./target.ts"
+import { type Platform, Target, platform, readRegistration, sameRegistrationSpelling } from "./target.ts"
 import { type Fetcher, demand, record, sid, stable } from "./wire.ts"
 import { checkPowerShellPolicy, WINDOWS_ONLY } from "./windows.ts"
 import { ensureWorkOwner, requireWorkOwner, resolveWatchWorkDir, workBase } from "./work-dir.ts"
@@ -111,12 +111,15 @@ export type ClientPaths = ReturnType<typeof clientPaths> & { config?: string }
 export async function homeClientConfig(registrationFile: string, owned: boolean): Promise<string | undefined> {
   if (owned) return undefined
   const home = dirname(dirname(dirname(registrationFile)))
-  if (!samePath(registrationFile, nativeFile(home))) return undefined
+  if (!sameRegistrationSpelling(registrationFile, nativeFile(home))) return undefined
+  const unaliased = (file: string) => realpath(file).then((actual) => sameRegistrationSpelling(file, actual), () => false)
+  // A linked external state folder proves the native registration, not that the adjacent client settings belong to it.
+  if (!await unaliased(registrationFile)) return undefined
   const config = join(home, "config")
   if (process.env[TEST_MODE_ENV] === "1") demand(process.env[TEST_ROOT_ENV] && pathWithin(process.env[TEST_ROOT_ENV]!, config),
     "TEST SAFETY: home client settings outside explicit test root")
   const settings = join(config, "opencode")
-  if (!await noRedirect(settings).then(() => true, () => false)) return undefined
+  if (!await unaliased(settings)) return undefined
   return await stat(settings).then((item) => item.isDirectory(), () => false) ? config : undefined
 }
 export function clientEnvironment(paths: ClientPaths, build: Build, inherited: NodeJS.ProcessEnv, launch: LaunchDescription): NodeJS.ProcessEnv {
@@ -410,7 +413,7 @@ export async function watchRunner(file: string, dependency: string, injected?: W
   demand(samePath(file, join(await target.ledgerDirectory(initial.watch.controlRoot), target.address.home ? "servers.json" : "work.json")),
     "watch ledger is not this target's own viewer ledger")
   demand(samePath((await target.client.getSession(initial.watch.sessionId)).location.directory, initial.watch.directory), "existing watch session/location missing")
-  const registration = await readRegistration(initial.watch.registrationFile)
+  const registration = await readRegistration(target.registrationLocation)
   await target.verify() // Password is read only after native registration/identity verification; never persisted.
   const window = await effects.window?.(dependency).catch(() => undefined)
   const child = await edit(file, async (clients) => {
