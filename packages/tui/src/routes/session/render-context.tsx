@@ -35,6 +35,8 @@ export const context = createContext<{
   config: ReturnType<typeof useConfig>["data"]
   mutatePending: (action: PendingAction, inboxID: string) => Promise<boolean>
   pendingDelivery: (inboxID: string) => SessionInbox.Delivery | undefined
+  /** ACF CP-ocp-121 §14.11: whether the service lists an open User Task sent by this call of this message. */
+  userTaskListed?: (messageID: string, callID: string) => boolean
 }>()
 
 export function use() {

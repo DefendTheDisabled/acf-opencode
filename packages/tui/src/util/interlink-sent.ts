@@ -1,5 +1,8 @@
+import type { SessionMessageAssistantTool } from "@opencode/client/promise"
 import { Locale } from "./locale"
+import { isRecord } from "./record"
 import { stringWidth } from "./string-width"
+import { toolDisplayMetadata } from "./tool-display"
 
 const kinds = new Set(["task", "return", "message", "cancel"])
 
@@ -42,11 +45,12 @@ export function interlinkSent(
   // pending/error state; an argument is never promoted into a validated clickable recipient.
   if (tool !== "interlink") return undefined
   // ACF CP-ocp-121 C22: a User Task's receipt carries `user_task`. A sent one is a verified row to the user; a closed
-  // one (an agent's cancel) is an ordinary tool row. Before its receipt, a call with `user: true` names the user.
+  // one (an agent's cancel) is an ordinary tool row. Before its receipt, only an actual User Task send names the user:
+  // a cancel may carry `user: true` and is still a cancel (§14.10).
   const userTask = metadata.user_task
   if (typeof userTask === "object" && userTask !== null && "action" in userTask)
     return userTask.action === "sent" ? { ...USER_TASK, verified: true } : undefined
-  if (input.user === true) return { ...USER_TASK, verified: false }
+  if (userTaskInput(input)) return { ...USER_TASK, verified: false }
   const kind =
     typeof input.cancel === "string"
       ? "cancel"
@@ -60,6 +64,27 @@ export function interlinkSent(
     label: recipient ?? (input.target_project ? "new session (not yet known)" : "recipient not yet known"),
     verified: false,
   }
+}
+
+/** ACF CP-ocp-121: an `interlink` call's input that sends a User Task: a task to the user, not a cancel. */
+export function userTaskInput(input: Record<string, unknown>) {
+  return input.kind === "task" && input.user === true && input.cancel === undefined
+}
+
+/**
+ * ACF CP-ocp-121 §14.11: whether a tool call is a User Task, so the transcript shows its explanation and keeps its row
+ * out of a collapsed group. One rule for the row and the group. A stored receipt decides once there is one, whatever
+ * the send switch says now; a peer receipt never qualifies. A call still running qualifies by its input. A call that
+ * ended without its receipt qualifies only while the service lists its task as open (`listed`): a Stop can end the call
+ * after the task was committed, and a refused call has no task.
+ */
+export function userTaskCall(part: SessionMessageAssistantTool | undefined, listed: (callID: string) => boolean) {
+  if (part?.type !== "tool" || part.name !== "interlink") return false
+  const receipt = toolDisplayMetadata(part.state).user_task
+  if (isRecord(receipt) && "action" in receipt) return receipt.action === "sent"
+  if (part.state.status === "completed") return false
+  if (part.state.status === "error") return listed(part.id)
+  return isRecord(part.state.input) && userTaskInput(part.state.input)
 }
 
 /** User-only current title, quoted on one line; the stored agent/session label remains the identity. No read is made. */

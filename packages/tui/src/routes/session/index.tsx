@@ -87,7 +87,12 @@ import { sessionAgentLabel, taskSelectionLabel } from "@opencode/client/profile-
 import { roleProfiles } from "@opencode/client/saved-agent"
 import { PendingAsksList, pendingAskLine, pendingAsks } from "./pending-asks"
 import { UserTasksLink, UserTasksList } from "./user-tasks"
-import { DialogUserTasks, useGoToUserTask, useOpenUserTasks } from "../../component/dialog-user-tasks"
+import {
+  DialogUserTasks,
+  useGoToUserTask,
+  useListedUserTaskCall,
+  useOpenUserTasks,
+} from "../../component/dialog-user-tasks"
 import { USER_TASKS_COMPACT_HEIGHT, userTaskLanding, userTaskLandingNotice } from "../../util/user-tasks"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
@@ -167,7 +172,7 @@ import { openTaskLine } from "../../util/interlink-view"
 import { useInterlinkAsks } from "../../context/interlink"
 import { INTERLINK_ICON, InterlinkRow, InterlinkSessionLink } from "./interlink-row"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
-import { interlinkPeerLabel, interlinkSent } from "../../util/interlink-sent"
+import { interlinkPeerLabel, interlinkSent, userTaskCall } from "../../util/interlink-sent"
 export { InlineToolRow } from "./message-parts"
 export { toolDisplay } from "./message-parts"
 
@@ -297,6 +302,7 @@ export function Session(props: {
   // ACF CP-ocp-121 C19: the service's open User Tasks, kept in step by the application (app.tsx); "go to message"
   // follows one and opens its session at its message.
   const userTasks = useOpenUserTasks()
+  const userTaskListed = useListedUserTaskCall()
   const goToUserTask = useGoToUserTask()
   // ACF: as permissions above, then the location's global forms.
   const forms = createMemo(() =>
@@ -1057,7 +1063,8 @@ export function Session(props: {
     const message = data.session.message.get(route.sessionID, messageID)
     return Math.max(0, y - (message?.type === "assistant" ? 1 : 0))
   }
-  const alignMessage = (messageID: string, top: number, retried = false) => {
+  // ACF CP-ocp-121 §14.11: `measure` re-measures the target; a User Task's landing measures its call's row.
+  const alignMessage = (messageID: string, top: number, retried = false, measure = () => messageTop(messageID)) => {
     // The jump replaces any page movement still waiting for older history.
     prependHistory.supersede()
     scroll.stickyScroll = false
@@ -1075,8 +1082,8 @@ export function Session(props: {
       if (navigationMessage() !== messageID) return
       // Older history can land above the message between measuring and scrolling: measure again (one retry, which
       // also recomputes the slack the new target needs).
-      const fresh = messageTop(messageID) ?? top
-      if (fresh !== top && !retried) return alignMessage(messageID, fresh, true)
+      const fresh = measure() ?? top
+      if (fresh !== top && !retried) return alignMessage(messageID, fresh, true, measure)
       scroll.scrollTo(fresh)
       // Following is off now; a jump that moved nothing fires no scroll event to pick the anchor.
       place?.reselect()
@@ -1114,21 +1121,86 @@ export function Session(props: {
       alignMessage(messageID, top)
     })
 
+  /**
+   * ACF CP-ocp-121 §14.11: where a jump to a call scrolls: the line above its own row, from its part anchor, as the
+   * timeline's jump leaves above an assistant reply. A message can hold more than one User Task, and other rows of its
+   * message (reasoning, text, another call) can come first.
+   */
+  const partTop = (ref: PartRef) => {
+    const anchor = anchors.get({ type: "part", ref })
+    return anchor && Math.max(0, scroll.scrollTop + anchor.node.y - scroll.viewport.y - 1)
+  }
+  /**
+   * Where a pass scrolls while a call's row is not yet measured: the end of the nearest measured row before it, from one
+   * snapshot of the measured anchors. A row below the view has no measured height until it has been drawn, so this
+   * brings the rows after that one into view.
+   */
+  const measuredBefore = (ref: PartRef) => {
+    const list = messages()
+    const order = new Map(list.map((message, index) => [message.id, index]))
+    const target = order.get(ref.messageID)
+    if (target === undefined) return
+    const at = (item: PartRef) => {
+      const message = list[target]
+      if (item.partID === "message" || message?.type !== "assistant") return -1
+      const part = resolvePart(message, item.partID)
+      return part ? message.content.indexOf(part) : -1
+    }
+    const position = at(ref)
+    const near = anchors
+      .list()
+      .filter((anchor) => {
+        if (anchor.target.type !== "part") return false
+        const index = order.get(anchor.target.ref.messageID)
+        if (index === undefined) return false
+        return index === target ? at(anchor.target.ref) < position : index < target
+      })
+      .at(-1)
+    return near && Math.max(0, scroll.scrollTop + near.node.y + near.node.height - scroll.viewport.y)
+  }
+  /**
+   * ACF CP-ocp-121 §14.11: land on the call that sent a User Task. A row below the view has no measured height until
+   * it has been drawn, so each pass scrolls past the nearest measured row before the call and measures again, up to
+   * five passes. A message that no longer holds the call lands as the message does.
+   */
+  const landCall = (ref: PartRef, current: () => boolean) => {
+    const message = data.session.message.get(route.sessionID, ref.messageID)
+    if (message?.type !== "assistant" || !resolvePart(message, ref.partID)) return jumpToMessage(ref.messageID)
+    const measure = () => partTop(ref)
+    const pass = (attempt: number) =>
+      ensureAllRows(() => {
+        if (!current()) return
+        const top = measure()
+        if (top !== undefined) return alignMessage(ref.messageID, top, false, measure)
+        if (attempt >= 5) return
+        const near = measuredBefore(ref)
+        if (near !== undefined) {
+          scroll.stickyScroll = false
+          scroll.scrollTo(near)
+        }
+        afterLayout(() => pass(attempt + 1))
+      })
+    pass(0)
+  }
+
   // ACF CP-ocp-121 C18: a route carrying a message (a User Task's "go to message", or a plugin's navigation) pages older
-  // history until it can land, then aligns it as the timeline's jump does. The message leaves the route at once, so a
-  // repeat navigates again; a newer navigation supersedes an older one's paging and alignment. A failed page is
-  // reported by the history loader as an error, not as a missing message.
+  // history until it can land, then aligns it as the timeline's jump does: on the User Task's own call when the route
+  // names one (§14.11), otherwise on the message. The message leaves the route at once, so a repeat navigates again; a
+  // newer navigation supersedes an older one's paging and alignment. A failed page is reported by the history loader as
+  // an error, not as a missing message.
   let messageRoute = 0
   createEffect(
     on([() => route.messageID, synced, rowsSynced], ([messageID, ready, rowsReady]) => {
       if (!messageID || !ready || !rowsReady) return
       const token = ++messageRoute
       const routed = route.sessionID
+      const partID = route.partID
       // The initial position is this message's, not the session's saved place.
       restored = true
       navigate({ type: "session", sessionID: routed, ...(route.prompt ? { prompt: route.prompt } : {}) })
+      const current = () => token === messageRoute && route.sessionID === routed && !!scroll && !scroll.isDestroyed
       const land = () => {
-        if (token !== messageRoute || route.sessionID !== routed || !scroll || scroll.isDestroyed) return
+        if (!current()) return
         const landing = userTaskLanding({
           messages: messages(),
           messageID,
@@ -1138,31 +1210,8 @@ export function Session(props: {
         if (landing.type === "older") return void prependHistory(0, land)
         if (landing.type !== "message")
           return toast.show({ message: userTaskLandingNotice(landing.type), variant: "info", duration: 5000 })
-        // As jumpToMessage, except for a User Task row drawn below a collapsed group (§14.4): it has no measured
-        // height until it has been drawn once, so the jump brings the nearest measured message before it into view,
-        // and measures again on the next pass.
-        const align = (attempt: number) =>
-          ensureAllRows(() => {
-            if (token !== messageRoute || route.sessionID !== routed || !scroll || scroll.isDestroyed) return
-            const top = messageTop(landing.messageID)
-            if (top !== undefined) return alignMessage(landing.messageID, top)
-            if (attempt >= 5) return
-            const list = messages()
-            const near = list
-              .slice(
-                0,
-                list.findIndex((message) => message.id === landing.messageID),
-              )
-              .reverse()
-              .map((message) => messageTop(message.id))
-              .find((value) => value !== undefined)
-            if (near !== undefined) {
-              scroll.stickyScroll = false
-              scroll.scrollTo(near)
-            }
-            afterLayout(() => align(attempt + 1))
-          })
-        align(0)
+        if (partID === undefined) return jumpToMessage(landing.messageID)
+        landCall({ messageID: landing.messageID, partID }, current)
       }
       land()
     }),
@@ -1904,6 +1953,7 @@ export function Session(props: {
         config,
         mutatePending,
         pendingDelivery: (inboxID) => pendingDeliveries().get(inboxID),
+        userTaskListed,
       }}
     >
       <box flexDirection="row" flexGrow={1} minHeight={0}>
@@ -2431,7 +2481,11 @@ function SessionPartView(props: {
             />
           </Match>
           <Match when={item().type === "tool"}>
-            <ToolPart part={item() as SessionMessageAssistantTool} images={props.images} />
+            <ToolPart
+              part={item() as SessionMessageAssistantTool}
+              messageID={props.partRef.messageID}
+              images={props.images}
+            />
           </Match>
         </Switch>
       )}
@@ -3097,10 +3151,13 @@ function AssistantRetry(props: { retry: SessionMessageAssistant["retry"]; compac
 
 // Pending messages moved to individual tool pending functions
 
-function ToolPart(props: { part: SessionMessageAssistantTool; images?: boolean }) {
+function ToolPart(props: { part: SessionMessageAssistantTool; messageID?: string; images?: boolean }) {
   const display = createMemo(() => toolDisplay(props.part.name))
 
   const toolprops = {
+    get messageID() {
+      return props.messageID
+    },
     get metadata() {
       return toolDisplayMetadata(props.part.state)
     },
@@ -3260,6 +3317,8 @@ type ToolProps = {
   tool: string
   output?: string
   part: SessionMessageAssistantTool
+  // ACF CP-ocp-121 §14.11: the assistant message holding the call; with the call's ID it names the call.
+  messageID?: string
 }
 function GenericTool(props: ToolProps) {
   const ctx = use()
@@ -3271,8 +3330,16 @@ function GenericTool(props: ToolProps) {
   const [expanded, setExpanded] = createSignal(false)
   const expandable = createMemo(() => input().length > 0 || output().length > 0)
   const loading = createMemo(() => props.part.state.status === "streaming" || props.part.state.status === "running")
+  // ACF CP-ocp-121 §14.11: a User Task call is decided by the shared rule (its stored receipt, or its task still listed
+  // open), not by whether Interlink is on in this project now: a task already sent stays readable after a switch-off.
+  const userTask = createMemo(() =>
+    userTaskCall(
+      props.part,
+      (callID) => props.messageID !== undefined && ctx.userTaskListed?.(props.messageID, callID) === true,
+    ),
+  )
   const sent = createMemo(() =>
-    interlinkOn(data.location.config.list(data.session.get(ctx.sessionID)?.location)) === true
+    userTask() || interlinkOn(data.location.config.list(data.session.get(ctx.sessionID)?.location)) === true
       ? interlinkSent(props.tool, props.input, props.metadata)
       : undefined,
   )
@@ -3284,9 +3351,9 @@ function GenericTool(props: ToolProps) {
       Math.max(0, rowTextWidth(ctx) - stringWidth(prefix()) - 1),
     )
   // ACF CP-ocp-121 §14.4: a User Task call carries its explanation in `prompt`. Its row shows the subject, and the
-  // explanation is shown in full below the row, open, rendered as an assistant reply is. A refused or failed call keeps
-  // the generic row. The body sits outside the row, so a click in it (a path) never collapses it.
-  const userTask = createMemo(() => sent()?.user === true && props.part.state.status !== "error")
+  // explanation is shown in full below the row, open, rendered as an assistant reply is. A refused call keeps the
+  // generic row; one that ended after its task was committed keeps its status and shows the explanation (§14.11). The
+  // body sits outside the row, so a click in it (a path) never collapses it.
   const inputText = (key: string) => (typeof props.input[key] === "string" ? (props.input[key] as string) : undefined)
   const userSubject = createMemo(() => {
     if (!userTask()) return undefined
@@ -3297,8 +3364,8 @@ function GenericTool(props: ToolProps) {
   // Open unless the reader closed it: a click on the row collapses or reopens this body only, whatever
   // `session.notices` says. The row has no raw-input expansion, which would repeat `prompt`. The flag lives in the
   // session's disclosure store under this call's own key, so it survives the row being drawn again (a rebuild, or
-  // its group opening).
-  const collapsedKey = () => JSON.stringify(["user-task-collapsed", props.part.id])
+  // its group opening). The key names the message as well: a call ID can repeat between messages (§14.11).
+  const collapsedKey = () => JSON.stringify(["user-task-collapsed", props.messageID, props.part.id])
   const bodyOpen = () => !ctx.groupExpanded(collapsedKey(), "activity")
 
   return (
@@ -3338,7 +3405,11 @@ function GenericTool(props: ToolProps) {
       </InlineTool>
       <Show when={bodyOpen() ? userBody() : undefined}>
         {(body) => (
-          <box id={`user-task-body-${props.part.id}`} paddingLeft={3 + INLINE_TOOL_ICON_WIDTH} flexShrink={0}>
+          <box
+            id={`user-task-body-${props.messageID}-${props.part.id}`}
+            paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}
+            flexShrink={0}
+          >
             <AssistantMarkdown content={body()} streaming={loading()} />
           </box>
         )}

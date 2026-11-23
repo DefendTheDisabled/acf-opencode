@@ -8,7 +8,7 @@ import { mkdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { InputRenderable, TextareaRenderable } from "@opentui/core"
 import { planReveal, platform } from "../../../src/ui/reveal"
-import { interlinkSent } from "../../../src/util/interlink-sent"
+import { interlinkSent, userTaskCall } from "../../../src/util/interlink-sent"
 import {
   USER_TASK_FOLLOW_UNKNOWN,
   userTaskCountLine,
@@ -43,18 +43,33 @@ function said(prefix: string, text: string, at: number) {
     content: [{ type: "text", text }],
   }
 }
-function called(
-  prefix: string,
-  at: number,
-  tool: {
-    input: Record<string, unknown>
-    metadata?: Record<string, unknown>
-    running?: boolean
-    error?: string
-    /** Text the step holds before its call. */
-    narration?: string
-  },
-) {
+type Tool = {
+  input: Record<string, unknown>
+  metadata?: Record<string, unknown>
+  running?: boolean
+  error?: string
+}
+/** An `interlink` tool part as the service stores it: its ID is the call's ID. */
+function toolPart(callID: string, at: number, tool: Tool) {
+  return {
+    type: "tool",
+    id: callID,
+    name: "interlink",
+    state: tool.running
+      ? { status: "running", input: tool.input, metadata: {} }
+      : tool.error !== undefined
+        ? { status: "error", input: tool.input, error: { type: "unknown", message: tool.error } }
+        : {
+            status: "completed",
+            input: tool.input,
+            content: [{ type: "text", text: "done" }],
+            metadata: tool.metadata ?? {},
+          },
+    time: { created: at, ran: at, completed: at + 1 },
+  }
+}
+/** One assistant step holding the given parts, in order. */
+function step(prefix: string, at: number, content: unknown[]) {
   return {
     id: id(prefix, at),
     type: "assistant",
@@ -64,55 +79,57 @@ function called(
     finish: "tool-calls",
     cost: 0,
     tokens,
-    content: [
-      ...(tool.narration === undefined ? [] : [{ type: "text", text: tool.narration }]),
-      {
-        type: "tool",
-        id: `call_${prefix}_${at}`,
-        name: "interlink",
-        state: tool.running
-          ? { status: "running", input: tool.input, metadata: {} }
-          : tool.error !== undefined
-            ? { status: "error", input: tool.input, error: { type: "unknown", message: tool.error } }
-            : {
-                status: "completed",
-                input: tool.input,
-                content: [{ type: "text", text: "done" }],
-                metadata: tool.metadata ?? {},
-              },
-        time: { created: at, ran: at, completed: at + 1 },
-      },
-    ],
+    content,
   }
 }
-/** A sent User Task call (§14.2): the subject in `description`, the explanation in `prompt`. */
+function called(
+  prefix: string,
+  at: number,
+  tool: Tool & {
+    /** Text the step holds before its call. */
+    narration?: string
+    /** The call's ID; by default `call_<prefix>_<at>`. */
+    callID?: string
+  },
+) {
+  return step(prefix, at, [
+    ...(tool.narration === undefined ? [] : [{ type: "text", text: tool.narration }]),
+    toolPart(tool.callID ?? `call_${prefix}_${at}`, at, tool),
+  ])
+}
+/** A sent User Task call's input and receipt (§14.2): the subject in `description`, the explanation in `prompt`. */
+const sentTool = (subject: string, taskID: string, explanation = subject): Tool => ({
+  input: { kind: "task", user: true, prompt: explanation, description: subject },
+  metadata: { title: "User Task", user_task: { id: taskID, action: "sent" } },
+})
 const sentCall = (
   prefix: string,
   at: number,
   subject: string,
   taskID: string,
   explanation = subject,
-  narration?: string,
-) =>
-  called(prefix, at, {
-    input: { kind: "task", user: true, prompt: explanation, description: subject },
-    metadata: { title: "User Task", user_task: { id: taskID, action: "sent" } },
-    narration,
-  })
+  more: { narration?: string; callID?: string } = {},
+) => called(prefix, at, { ...sentTool(subject, taskID, explanation), ...more })
 
 function task(
   taskID: string,
   sessionID: string,
   messageID: string,
   subject: string,
-  input: { title?: string; projectID?: string; minutes?: number } = {},
+  input: { title?: string; projectID?: string; minutes?: number; callID?: string | null } = {},
 ): AcfUserTasks.Task {
+  // §14.11: the service names the call that sent the task. The fixture's calls are `call_<prefix>_<at>` inside
+  // `msg_<prefix>_<at>`; `null` leaves it out, as a service from before §14.11 does.
+  const derived = /^msg_(.+)_(\d+)$/.exec(messageID)
+  const callID =
+    input.callID === null ? undefined : (input.callID ?? (derived && `call_${derived[1]}_${Number(derived[2])}`))
   return {
     id: taskID,
     sessionID,
     projectID: input.projectID ?? "proj_far",
     ...(input.title === undefined ? {} : { title: input.title }),
     messageID,
+    ...(callID ? { callID } : {}),
     subject,
     created: Date.now() - (input.minutes ?? 5) * 60_000,
   } as AcfUserTasks.Task
@@ -222,6 +239,48 @@ describe("User Task helpers", () => {
       ),
     ).toEqual({ kind: "task", recipient: "ses_peer", label: "ses_peer", verified: true })
   })
+
+  // §14.11 (review M4): a cancel may carry the harmless keys Core ignores (§14.10); it is still a cancel, pending or done.
+  test("sent row: a pending cancel with user, kind and description is a cancel, not a User Task", () => {
+    const pending = interlinkSent(
+      "interlink",
+      { cancel: "msg_s", user: true, kind: "task", description: "x", sessionID: "ses_far" },
+      {},
+    )
+    expect(pending).toMatchObject({ kind: "cancel", verified: false })
+    expect(pending?.user).toBeUndefined()
+  })
+
+  // §14.11 (review M2, M4): one rule for the row and the group.
+  test("which calls are User Tasks: a sent receipt whatever the switch, a pending send, a failed call still listed", () => {
+    const part = (tool: Tool, callID = "call_x") =>
+      toolPart(callID, 1, tool) as unknown as Parameters<typeof userTaskCall>[0]
+    const none = () => false
+    const sent = sentTool("Subject", "msg_s", "Body")
+    const peer = { kind: "cancel", recipient: "ses_far", acf_interlink: { sessions: ["ses_far"] } }
+    // A stored receipt decides.
+    expect(userTaskCall(part(sent), none)).toBe(true)
+    expect(
+      userTaskCall(part({ input: sent.input, metadata: { user_task: { id: "msg_s", action: "closed" } } }), none),
+    ).toBe(false)
+    // A peer receipt never qualifies, whatever keys its call carried.
+    expect(userTaskCall(part({ input: { cancel: "msg_p", user: true, kind: "task" }, metadata: peer }), none)).toBe(
+      false,
+    )
+    expect(userTaskCall(part({ input: { cancel: "msg_p" }, metadata: peer }), none)).toBe(false)
+    // Pending: an actual task send to the user, and nothing else.
+    expect(userTaskCall(part({ input: sent.input, running: true }), none)).toBe(true)
+    expect(userTaskCall(part({ input: { cancel: "msg_p", user: true, kind: "task" }, running: true }), none)).toBe(
+      false,
+    )
+    expect(userTaskCall(part({ input: { user: true, kind: "message" }, running: true }), none)).toBe(false)
+    // Ended without its receipt: only while its task is listed open, by this call's ID.
+    const failed = part({ input: sent.input, error: "interrupted" }, "call_listed")
+    expect(userTaskCall(failed, (callID) => callID === "call_listed")).toBe(true)
+    expect(userTaskCall(failed, none)).toBe(false)
+    // Another tool never qualifies.
+    expect(userTaskCall({ ...part(sent), name: "other" } as Parameters<typeof userTaskCall>[0], () => true)).toBe(false)
+  })
 })
 
 // The viewed session is ses_view. ses_far is not loaded until the window opens it: its first page holds later turns;
@@ -240,6 +299,8 @@ type Options = {
   interlink?: boolean
   /** Text the pointed step holds before its call. */
   narration?: string
+  /** The pointed step itself, in place of the single call at 300 (§14.11 M1 shapes). */
+  step?: unknown
   revert?: string
   older?: Promise<void>
   follow?: (taskID: string) => Response | Promise<Response>
@@ -248,6 +309,8 @@ type Options = {
   own?: "permission" | "form"
   /** The far session in its own project and directory, so going to it crosses a Location (audit S3). */
   apart?: boolean
+  /** The project list read fails (§14.11 S2). */
+  projectFails?: boolean
 }
 
 function server(options: Options = {}) {
@@ -287,7 +350,8 @@ function server(options: Options = {}) {
     said("far", "Older answer", 101),
     user("far", "Original request", 200),
     said("far", "Earlier text in the turn", 250),
-    sentCall("far", 300, "Pick a filing deadline", "msg_utask0001", EXPLANATION, options.narration),
+    options.step ??
+      sentCall("far", 300, "Pick a filing deadline", "msg_utask0001", EXPLANATION, { narration: options.narration }),
     said("far", "Later text in the turn", 350),
   ]
   const newest = [
@@ -326,6 +390,8 @@ function server(options: Options = {}) {
       return json([{ type: "document", info: { interlink: { enabled: options.interlink ?? true } } }])
     if (url.pathname === "/api/experimental/interlink/user-tasks")
       return json({ enabled: options.enabled ?? true, tasks: options.tasks ?? [] })
+    if (url.pathname === "/api/project" && options.projectFails)
+      return json({ message: "unavailable" }, { status: 500 })
     if (url.pathname === "/api/project")
       return json(
         [
@@ -463,6 +529,187 @@ test("23: at Low detail the call's row and body stay below its collapsed group, 
   expect(frame).not.toContain("Filler answer 12")
   // The group the call belongs to stays collapsed: its summary row is drawn with its "+" disclosure.
   expect(frame.split("\n").some((row) => /^\s*\+ \d+ /.test(row))).toBe(true)
+})
+
+// §14.11 (review M1): go to message lands on the call that sent the task, not on the first row of its message. Each
+// shape puts a tall row above the call inside the same step; landing on the message would show that row instead.
+const tall = (start: string) =>
+  [start, ...Array.from({ length: 18 }, (_, i) => `${start.toLowerCase()} detail ${i + 1}.`)].join("\n\n")
+const M1 = [
+  {
+    name: "the second of two calls in one step",
+    step: step("far", 300, [
+      toolPart("call_far_300_a", 300, sentTool("Other subject", "msg_utask0009", tall("OTHER CALL BEGINS"))),
+      toolPart("call_far_300_b", 300, sentTool("Pick a filing deadline", "msg_utask0001", EXPLANATION)),
+    ]),
+    callID: "call_far_300_b",
+    above: "OTHER CALL BEGINS",
+    levels: ["medium", "low"],
+  },
+  {
+    name: "a call after reasoning in its step",
+    step: step("far", 300, [
+      { type: "reasoning", text: tall("REASONING BEGINS"), time: { created: 300, completed: 301 } },
+      toolPart("call_far_300", 300, sentTool("Pick a filing deadline", "msg_utask0001", EXPLANATION)),
+    ]),
+    callID: "call_far_300",
+    above: "REASONING BEGINS",
+    // Low folds reasoning into its group: the shape needs it drawn.
+    levels: ["medium"],
+  },
+  {
+    name: "a call after a long text preface in its step",
+    step: called("far", 300, {
+      ...sentTool("Pick a filing deadline", "msg_utask0001", EXPLANATION),
+      narration: tall("PREFACE BEGINS"),
+    }),
+    callID: "call_far_300",
+    above: "PREFACE BEGINS",
+    levels: ["medium", "low"],
+  },
+] as const
+for (const shape of M1)
+  for (const verbosity of shape.levels)
+    test(`§14.11 M1 (${verbosity}): go to message lands on ${shape.name}`, async () => {
+      const fake = server({
+        step: shape.step,
+        tasks: [
+          task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", {
+            title: "Far work",
+            callID: shape.callID,
+          }),
+        ],
+      })
+      await using app = await createAppFixture({
+        width: 108,
+        height: 23,
+        config: keyed({ tabs: { mode: "off" }, session: { verbosity, thinking: "show" } }),
+        args: { sessionID: "ses_view" },
+        fetch: fake.handler,
+      })
+      await app.ready
+      await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+      await openList(app)
+      app.mockInput.pressEnter()
+      const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
+        maxPasses: 300,
+      })
+      expect(frame).not.toContain(shape.above)
+      expect(frame).toContain("Interlink: User Task to the user")
+    })
+
+// §14.11 (review M2): the transcript keeps a committed task's explanation readable. Its stored receipt decides, not
+// whether Interlink is on in the project now; a call that ended after its task was committed (a Stop while the task
+// was being published) shows it too, keeping its failed status. A refused call has no task and stays generic.
+test("§14.11 M2: a sent User Task stays readable after Interlink is turned off in its project", async () => {
+  const fake = server({
+    interlink: false,
+    tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
+  })
+  await using app = await createAppFixture({
+    width: 100,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+  await openList(app)
+  app.mockInput.pressEnter()
+  const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
+    maxPasses: 300,
+  })
+  expect(frame).toContain("Interlink: User Task to the user")
+})
+
+test("§14.11 M2: a call that ended after its task was committed shows its explanation; a refused one does not", async () => {
+  const fake = server({
+    tasks: [
+      task("msg_view0007", "ses_view", id("view", 10), "Interrupted subject", {
+        title: "Home work",
+        projectID: "proj_test",
+      }),
+    ],
+    view: [
+      user("view", "Start", 5),
+      called("view", 10, {
+        input: { kind: "task", user: true, prompt: "INTERRUPTED BODY TEXT", description: "Interrupted subject" },
+        error: "Tool execution was interrupted",
+      }),
+      called("view", 20, {
+        input: { kind: "task", user: true, prompt: "REFUSED BODY TEXT", description: "Refused subject" },
+        error: "Permission denied: you may not send User Tasks.",
+      }),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  const frame = await waitForHighlightedFrame(
+    app,
+    (value) => value.includes("INTERRUPTED BODY TEXT") && rowsWith(value, "Interlink: User Task to").length === 2,
+    { maxPasses: 300 },
+  )
+  expect(frame).not.toContain("REFUSED BODY TEXT")
+  expect(frame).not.toContain("Refused subject")
+  // Both rows keep their failed status.
+  for (const row of rowsWith(frame, "Interlink: User Task to")) expect(row.startsWith("✗")).toBe(true)
+})
+
+// §14.11 (review M4): a peer cancel stays in its collapsed group whatever harmless keys its call carried, and a running
+// one reads as a cancel.
+test("§14.11 M4: a peer cancel stays in its group with or without the keys Core ignores; a running one is a cancel", async () => {
+  const peer = { kind: "cancel", recipient: "ses_far", acf_interlink: { sessions: ["ses_far"] } }
+  const fake = server({
+    view: [
+      user("view", "Start", 5),
+      called("view", 10, { input: { cancel: "msg_peer0001" }, metadata: peer }),
+      user("view", "Next", 15),
+      called("view", 20, {
+        input: { cancel: "msg_peer0002", user: true, kind: "task", description: "harmless" },
+        metadata: peer,
+      }),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" }, session: { verbosity: "low" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  const frame = await app.waitForFrame(
+    (value) => value.split("\n").filter((row) => /^\s*\+ 1 tool/.test(row)).length === 2,
+    { maxPasses: 300 },
+  )
+  expect(frame).not.toContain("Interlink: cancel")
+
+  const running = server({
+    view: [
+      user("view", "Start", 5),
+      called("view", 10, {
+        input: { cancel: "msg_peer0003", user: true, kind: "task", sessionID: "ses_far" },
+        running: true,
+      }),
+    ],
+  })
+  await using second = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: running.handler,
+  })
+  await second.ready
+  const pending = await second.waitForFrame((value) => value.includes("Interlink: cancel to"), { maxPasses: 300 })
+  expect(pending).not.toContain("User Task")
 })
 
 test("22: a refused follow says the next reply closes nothing; a failed one says the outcome is unknown", async () => {
@@ -824,6 +1071,31 @@ for (const tabs of [true, false])
     expect(strip("Other subject")).not.toContain("tab here")
   })
 
+// §14.11 (review S2): the strip uses the project list the client loads on connecting. When that read fails, a row
+// has no folder label, and the strip makes no read of its own.
+test("F4: with the project list unavailable a strip row has no folder, and the strip reads it no further", async () => {
+  const fake = server({
+    projectFails: true,
+    tasks: [
+      task("msg_f4far", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work", minutes: 1 }),
+      task("msg_f4other", "ses_other", "msg_o", "Other subject", { title: "Other work", projectID: "proj_test" }),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  const frame = await app.waitForFrame((value) => value.includes("Other subject"), { maxPasses: 300 })
+  await Bun.sleep(300)
+  expect(rowsWith(frame, "Other subject")[0]).toContain('"Other work" · Other subject · 5m')
+  expect(rowsWith(frame, "Other subject")[0]).not.toContain("opencode ·")
+  expect(fake.state.requests.filter((request) => request.startsWith("GET /api/project")).length).toBe(1)
+})
+
 test("26: the sent row names the user and opens the list; closed is an ordinary row; pending is not a link", async () => {
   const fake = server({
     tasks: [task("msg_view0001", "ses_view", id("view", 10), "Pick a filing deadline", { title: "Home work" })],
@@ -920,11 +1192,13 @@ for (const [width, height] of [
 
 for (const notices of ["show", undefined] as const)
   test(`C22 (notices ${notices ?? "unset"}): each body starts open; a click on a row collapses only that one, a second reopens it`, async () => {
+    // §14.11 (review M3): the two calls share one call ID, in different messages, as a provider may give them. Each row
+    // keeps its own open state all the same.
     const fake = server({
       view: [
         user("view", "Start", 5),
-        sentCall("view", 10, "First subject", "msg_view0003", "FIRST BODY TEXT"),
-        sentCall("view", 20, "Second subject", "msg_view0004", "SECOND BODY TEXT"),
+        sentCall("view", 10, "First subject", "msg_view0003", "FIRST BODY TEXT", { callID: "call_shared" }),
+        sentCall("view", 20, "Second subject", "msg_view0004", "SECOND BODY TEXT", { callID: "call_shared" }),
       ],
     })
     await using app = await createAppFixture({

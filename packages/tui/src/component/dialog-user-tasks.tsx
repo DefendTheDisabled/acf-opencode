@@ -30,15 +30,28 @@ export function useOpenUserTasks() {
 }
 
 /**
+ * §14.11: whether the service lists an open User Task sent by this call. A message can hold more than one call, and a
+ * call ID can repeat between messages, so the message and the call together name it.
+ */
+export function useListedUserTaskCall() {
+  const tasks = useOpenUserTasks()
+  const listed = createMemo(
+    () => new Set(tasks().flatMap((task) => (task.callID ? [JSON.stringify([task.messageID, task.callID])] : []))),
+  )
+  return (messageID: string, callID: string) => listed().has(JSON.stringify([messageID, callID]))
+}
+
+/**
  * "Go to message" (C18): record the follow first, on the session's admission chain, so a reply typed at once is
- * prepared after it; then open the session at the message. The service decides whether the follow takes, so nothing
- * here waits for the message to load. A follow that did not take says what that means for the next reply.
+ * prepared after it; then open the session at the call that sent the task (§14.11), or at its message when the service
+ * does not name the call. The service decides whether the follow takes, so nothing here waits for the message to load.
+ * A follow that did not take says what that means for the next reply.
  */
 export function useGoToUserTask() {
   const data = useData()
   const route = useRoute()
   const toast = useToast()
-  return (task: Pick<AcfUserTasks.Task, "id" | "sessionID" | "messageID">) => {
+  return (task: Pick<AcfUserTasks.Task, "id" | "sessionID" | "messageID" | "callID">) => {
     void data.session.userTasks.follow(task.sessionID, task.id).then(
       (result) => {
         const notice = userTaskFollowNotice(result)
@@ -46,7 +59,12 @@ export function useGoToUserTask() {
       },
       () => toast.show({ message: USER_TASK_FOLLOW_UNKNOWN, variant: "warning", duration: 6000 }),
     )
-    route.navigate({ type: "session", sessionID: task.sessionID, messageID: task.messageID })
+    route.navigate({
+      type: "session",
+      sessionID: task.sessionID,
+      messageID: task.messageID,
+      ...(task.callID ? { partID: task.callID } : {}),
+    })
   }
 }
 

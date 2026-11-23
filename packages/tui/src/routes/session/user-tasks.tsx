@@ -1,7 +1,7 @@
 // ACF CP-ocp-121 C19, C22: above the composer, the strip (open User Tasks of other sessions) and the bubble (this
 // session's), informational rather than a warning; and the sent row's link to the list. A row is "go to message";
 // "+N more", or either line when the terminal is short, opens the list.
-import { createEffect, createSignal, For, Show } from "solid-js"
+import { createSignal, For, Show } from "solid-js"
 import { useRenderer } from "@opentui/solid"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { useData } from "../../context/data"
@@ -22,7 +22,9 @@ export function UserTasksList(props: {
   const sessionTabs = useSessionTabs()
   const foreign = () => props.tasks.filter((task) => task.sessionID !== props.sessionID)
   const own = () => props.tasks.filter((task) => task.sessionID === props.sessionID)
-  // §14.4 F4: a strip row names its project's folder, and says when its session is already a tab in this window.
+  // §14.4 F4: a strip row names its project, and says when its session is already a tab in this window. The project
+  // list is the one the client loads on connecting (and keeps current); a project it does not know, or knows only as
+  // the root, gets no label rather than a read of its own (§14.11).
   const tabbed = (sessionID: string) =>
     sessionTabs.enabled() && sessionTabs.tabs().some((tab) => tab.sessionID === data.session.root(sessionID))
   const stripLine = (task: AcfUserTasks.Task, now: number) =>
@@ -30,10 +32,6 @@ export function UserTasksList(props: {
       project: projectName(data.project.get(task.projectID)) || undefined,
       tab: tabbed(task.sessionID),
     })
-  // The window may not know another project's folder yet; the project list loads once, as the Open dialog loads it.
-  createEffect(() => {
-    if (foreign().some((task) => !data.project.get(task.projectID))) void data.project.sync()
-  })
   return (
     <>
       <Group
