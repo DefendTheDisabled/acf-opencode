@@ -3406,6 +3406,30 @@ describe("V2 mini transport", () => {
     await transport.close()
   })
 
+  test("ACF CP-ocp-122: interrupts the session alone when asked, and otherwise stops its branch", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events] })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: ui.api,
+    })
+    const own = spyOn(client.experimental.session, "interruptOwn").mockImplementation(() => ok({ interrupted: true }))
+    const branch = spyOn(client.session, "interrupt").mockImplementation(() => ok({ interrupted: true }))
+
+    await transport.interruptActiveTurn(true)
+    expect(own).toHaveBeenCalledWith({ sessionID: "ses_1", resume: true })
+    expect(branch).not.toHaveBeenCalled()
+
+    await transport.interruptActiveTurn()
+    expect(branch).toHaveBeenCalledWith({ sessionID: "ses_1", resume: true })
+    expect(own).toHaveBeenCalledTimes(1)
+    await transport.close()
+  })
+
   test("does not resolve an owned shell output wait from an unrelated shell", async () => {
     const events = feed()
     events.push(connected())
