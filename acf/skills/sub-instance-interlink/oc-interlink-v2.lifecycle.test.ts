@@ -207,6 +207,7 @@ linuxTest("a prior boot settles exact death, not a same-boot namespace, live lis
 linuxTest("unbound earlier-boot registration cannot claim a current PID; exact retire preserves authority and uses no stop", async () => {
   const unbound = await fixture()
   useEarlierBoot(unbound.lease)
+  unbound.lease.state = "starting" // The child wrote a registration, but the runner has not bound it to a listening lease.
   unbound.lease.nativeID = null // Keep the earlier registration's unique ID; this record never bound it.
   unbound.control.dropListener = true
   await unbound.writeState()
