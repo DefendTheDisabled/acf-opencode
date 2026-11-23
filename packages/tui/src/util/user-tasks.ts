@@ -23,15 +23,10 @@ export function userTaskAge(created: number, now: number) {
   return `${Math.floor(hours / 24)}d`
 }
 
-/** The agent that sent it, by its native ID (a configured name can change and can contain `:` or `@`). */
-export function userTaskAgent(task: AcfUserTasks.Task) {
-  return task.sender?.agentID ?? "an agent"
-}
-
 /**
  * A strip row, for a task of another session (§14.4 F4): `project folder · "session title" · subject · age`, ending
  * `· tab here` when that session is already a tab in this window. The agent is left out: since one-agent roles, every
- * Principal reads `principal` (the list keeps it).
+ * Principal reads `principal`, here, in the bubble and in the list.
  */
 export function userTaskLine(
   task: AcfUserTasks.Task,

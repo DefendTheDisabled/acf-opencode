@@ -1041,6 +1041,45 @@ test("25: the list groups by session with distinct labels; the home count reads 
   expect(frame).toContain("bbbbbb")
 })
 
+// §14.13: an entry is its subject alone; its group names the session and its footer the age, which tells apart two of
+// one session's tasks that share a subject.
+test("14.13: list entries carry no agent; two of one session's tasks with one subject differ by age", async () => {
+  const sent = (taskID: string, messageID: string, minutes: number) =>
+    ({
+      ...task(taskID, "ses_alpha_aaaaaa", messageID, "Same subject", {
+        title: "Review",
+        projectID: "proj_test",
+        minutes,
+      }),
+      sender: {
+        sessionID: "ses_alpha_aaaaaa",
+        projectID: "proj_test",
+        agentID: "principal",
+        profile: { state: "none" },
+        served: { state: "unknown" },
+        scope: "attempt",
+      },
+    }) as AcfUserTasks.Task
+  const fake = server({ tasks: [sent("msg_lst0003", "msg_c", 5), sent("msg_lst0004", "msg_d", 120)] })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes("2 User Tasks"), { maxPasses: 200 })
+  await openList(app)
+  const frame = await app.waitForFrame((value) => value.includes("Same subject") && value.includes("2h"), {
+    maxPasses: 200,
+  })
+  const entries = frame.split("\n").filter((line) => line.includes("Same subject"))
+  expect(entries).toHaveLength(2)
+  expect(entries.some((line) => line.includes("principal"))).toBe(false)
+  expect(entries.filter((line) => line.includes("5m"))).toHaveLength(1)
+  expect(entries.filter((line) => line.includes("2h"))).toHaveLength(1)
+})
+
 // §14.4 F4: a strip row names its project's folder rather than the agent, and says "tab here" when its session is
 // already a tab in this window. Go to a task in ses_far: there the strip shows ses_view's task (a tab since the window
 // opened on it) and a task of a session never opened.
