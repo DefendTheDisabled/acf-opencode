@@ -1093,7 +1093,10 @@ test("F4: with the project list unavailable a strip row has no folder, and the s
   await Bun.sleep(300)
   expect(rowsWith(frame, "Other subject")[0]).toContain('"Other work" · Other subject · 5m')
   expect(rowsWith(frame, "Other subject")[0]).not.toContain("opencode ·")
-  expect(fake.state.requests.filter((request) => request.startsWith("GET /api/project")).length).toBe(1)
+  // The client reads the list once per connection (a reset event stream reconnects); the strip adds no read.
+  const count = (prefix: string) => fake.state.requests.filter((request) => request.startsWith(prefix)).length
+  expect(count("GET /api/project")).toBeGreaterThan(0)
+  expect(count("GET /api/project")).toBeLessThanOrEqual(count("GET /api/event"))
 })
 
 test("26: the sent row names the user and opens the list; closed is an ordinary row; pending is not a link", async () => {
