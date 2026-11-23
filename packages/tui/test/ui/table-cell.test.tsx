@@ -33,7 +33,12 @@ const table = [
 // One Markdown or reasoning block drawn on its own, clicked through the real renderer.
 async function draw(
   content: string,
-  options: { kind?: "markdown" | "code"; width?: number; padding?: { x: number; y: number } } = {},
+  options: {
+    kind?: "markdown" | "code"
+    width?: number
+    padding?: { x: number; y: number }
+    platform?: "win32" | "linux"
+  } = {},
 ) {
   const width = options.width ?? 50
   const clock = new ManualClock()
@@ -55,7 +60,7 @@ async function draw(
           },
         })
   const hits: (string[] | undefined)[] = []
-  node.onMouseUp = (event) => hits.push(clickedPath(app.renderer, event, "win32")?.candidates)
+  node.onMouseUp = (event) => hits.push(clickedPath(app.renderer, event, options.platform ?? "win32")?.candidates)
   app.renderer.root.add(node)
   for (let i = 0; i < 60 && !app.captureCharFrame().includes("Done"); i++) {
     await app.renderOnce()
@@ -112,7 +117,10 @@ test("OpenTUI 0.8.0 table internals that table-cell.ts reads are still there and
     for (let x = grid.x; x < grid.x + grid.width; x++) {
       const drawn = view.rows[y]![x]!
       const hit = clickedText(grid, x, y)
-      if (/[│─┌┐└┘├┤┬┴┼]/.test(drawn)) expect(hit).toBeUndefined()
+      const border = /[│─┌┐└┘├┤┬┴┼]/.test(drawn)
+      if (border) expect(hit).toBeUndefined()
+      // Every other painted character of this all-ASCII table maps; only spaces (padding, past a cell's text) may not.
+      if (!border && drawn !== " ") expect(hit).toBeDefined()
       if (!hit) continue
       // A tab is drawn as spaces.
       expect(hit.text[hit.offset] === "\t" ? " " : hit.text[hit.offset]).toBe(drawn)
@@ -135,13 +143,14 @@ test("missing internals make a table click do nothing, never throw", async () =>
     ["_cells", undefined],
     ["_layout", { columnOffsets: "x" }],
     ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: {}, getPlainText: () => "x" }, textBuffer: { getTabWidth: () => 2 } })))],
-    ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: { lineStartCols: [0], lineWidthCols: [1], lineWraps: [0] }, getPlainText: () => undefined }, textBuffer: { getTabWidth: () => 2 } })))],
+    ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: { lineStartCols: [0], lineWidthCols: [99], lineWraps: [0] }, getPlainText: () => undefined }, textBuffer: { getTabWidth: () => 2 } })))],
+    ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: { lineStartCols: [0n], lineWidthCols: [99], lineWraps: [0] }, getPlainText: () => "x" }, textBuffer: { getTabWidth: () => 2 } })))],
   ] as const) {
     const saved = grid[key]
     grid[key] = value
     expect(() => tableCellAt(grid, x, y)).not.toThrow()
-    expect(tableCellAt(grid, x, y)).toBeUndefined()
     expect(() => clickedText(grid, x, y)).not.toThrow()
+    expect(clickedText(grid, x, y)).toBeUndefined()
     grid[key] = saved
   }
   expect(tableCellAt({}, x, y)).toBeUndefined()
@@ -192,11 +201,43 @@ test("cells with padding on both axes", async () => {
 })
 
 test("a quoted path with spaces in a cell is read exactly and found", async () => {
-  using view = await draw(`| File |\n| --- |\n| "${spaced}" |\n\nDone`, { width: 160 })
+  const where = process.platform === "win32" ? "win32" : "linux"
+  using view = await draw(`| File |\n| --- |\n| "${spaced}" |\n\nDone`, { width: 160, platform: where })
   const [x, y] = view.find("x y.txt")
   const candidates = await view.click(x, y)
   expect(candidates).toEqual([spaced])
-  expect(await reveal(candidates!, { platform: "win32", run: async () => true })).toEqual({ type: "shown", path: spaced })
+  expect(await reveal(candidates!, { platform: where, run: async () => true })).toEqual({ type: "shown", path: spaced })
+})
+
+test("a character OpenTUI paints in a cell that Bun's width counts as none still takes its cell", async () => {
+  // A soft hyphen is painted in a cell. Counting it as none would put each click one character to the right.
+  const content = `| Note |\n| --- |\n| soft\u00ADhyphen ${alpha} |\n\nDone`
+  for (const kind of ["markdown", "code"] as const) {
+    using view = await draw(content, { kind, width: 80 })
+    const [x0, y] = view.find("soft")
+    const start = x0 + "soft".length + 1 + "hyphen ".length
+    expect(view.rows[y]![start]).toBe("C")
+    expect(await view.click(start - 1, y)).toBeUndefined()
+    expect((await view.click(start, y))?.at(-1)).toBe(alpha)
+    expect((await view.click(start + alpha.length - 1, y))?.at(-1)).toBe(alpha)
+  }
+})
+
+test("a click outside a cell's text reads none of it", async () => {
+  using view = await draw(table)
+  const internals = view.grid! as unknown as { _cells: { textBufferView: { getPlainText(): string } }[][] }
+  const views = internals._cells.flat().map((cell) => cell.textBufferView)
+  const reads = { count: 0 }
+  for (const item of views) {
+    const original = item.getPlainText.bind(item)
+    item.getPlainText = () => (reads.count++, original())
+  }
+  const [x, y] = view.find(alpha)
+  await view.click(x - 1, y)
+  await view.click(x + alpha.length, y)
+  expect(reads.count).toBe(0)
+  await view.click(x, y)
+  expect(reads.count).toBe(1)
 })
 
 test("a link in a cell keeps its link handling", async () => {

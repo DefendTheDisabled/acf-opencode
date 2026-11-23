@@ -3,8 +3,9 @@
  * one TextTableRenderable whose cells are separate text buffers and offers no public way to find the cell under a
  * point. This reads three members that are private there: `getCellAtLocalPosition`, `_cells` and `_layout`. A cell's
  * text is drawn at `columnOffsets[col] + 1 + cellPaddingX`, `rowOffsets[row] + 1 + cellPaddingY`
- * (TextTableRenderable.drawCellRange). If a later OpenTUI changes these members, this returns nothing, so the click
- * does nothing; it never throws. test/ui/table-cell.test.tsx fails when they change.
+ * (TextTableRenderable.drawCellRange). If a later OpenTUI changes these members, the click does nothing: this returns
+ * nothing or a position no text is at, and neither this nor clickedText's mapping of its result throws.
+ * test/ui/table-cell.test.tsx fails when they change.
  */
 import { TextTableRenderable, type LineInfo } from "@opentui/core"
 
@@ -16,8 +17,9 @@ interface Internals {
 
 export interface CellText {
   info: LineInfo
-  text: string
-  tab: number
+  /** Read only once the point is known to be on the drawn text. */
+  text: () => string
+  tab: () => number
   /** The point's row and column in the cell's drawn text. */
   row: number
   col: number
@@ -31,22 +33,16 @@ export function tableCellAt(target: unknown, x: number, y: number): CellText | u
     if (!hit) return
     const cell = table._cells[hit.rowIdx]?.[hit.colIdx]
     if (!cell) return
-    const info = cell.textBufferView.lineInfo
-    const result = {
+    const view = cell.textBufferView
+    const buffer = cell.textBuffer
+    const info = view.lineInfo
+    return {
       info,
-      text: cell.textBufferView.getPlainText(),
-      tab: cell.textBuffer.getTabWidth(),
+      text: () => view.getPlainText(),
+      tab: () => buffer.getTabWidth(),
       row: y - target.y - (table._layout.rowOffsets[hit.rowIdx]! + 1 + target.cellPaddingY),
       col: x - target.x - (table._layout.columnOffsets[hit.colIdx]! + 1 + target.cellPaddingX),
     }
-    // Anything of another shape is from an OpenTUI this was not written for.
-    const valid =
-      typeof result.text === "string" &&
-      Number.isInteger(result.row) &&
-      Number.isInteger(result.col) &&
-      Number.isInteger(result.tab) &&
-      [info.lineStartCols, info.lineWidthCols, info.lineWraps].every(Array.isArray)
-    return valid ? result : undefined
   } catch {
     return
   }
