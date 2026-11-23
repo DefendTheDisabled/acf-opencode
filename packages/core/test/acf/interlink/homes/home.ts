@@ -409,6 +409,8 @@ type Change = { readonly seq: number; made: boolean } & (
       readonly from: Home
       readonly to: Home
       readonly through: string | undefined
+      /** The undo's own temporary name (a case-only restore), recorded before the folder moves there. */
+      restoring?: string
       readonly config: { readonly original: string; readonly written: string }
     }
   | { readonly kind: "alias"; readonly alias: Home; readonly target: Home }
@@ -427,7 +429,8 @@ type Change = { readonly seq: number; made: boolean } & (
 )
 
 function changePaths(change: Change) {
-  if (change.kind === "rename") return { from: change.from.roots.home, through: change.through ?? null, to: change.to.roots.home }
+  if (change.kind === "rename")
+    return { from: change.from.roots.home, through: change.through ?? null, to: change.to.roots.home, restoring: change.restoring ?? null }
   if (change.kind === "alias") return { alias: change.alias.roots.home, target: change.target.roots.home }
   if (change.kind === "entries") return { home: change.home.roots.home, entries: change.entries }
   return { database: change.database, second: change.second }
@@ -1127,7 +1130,8 @@ export class Homes {
     if (!known) throw new Error("No recorded folder object for the renamed home")
     const first = change.from.roots.home
     const at = await (async () => {
-      for (const place of [change.to.roots.home, change.through, first]) if (await this.#holds(place, known)) return place
+      for (const place of [change.to.roots.home, change.through, change.restoring, first])
+        if (await this.#holds(place, known)) return place
     })()
     if (!at) throw new Error("The renamed folder is not at any name its journal gives")
     // The saved service config, checked where it is before anything moves: exactly what the rename wrote, or the
@@ -1137,6 +1141,8 @@ export class Homes {
       throw new Error("The renamed home's service config is not what the rename wrote")
     if (at !== first) {
       const through = (await this.#slot(at, first, known)) ? path.join(this.run.root, `${change.from.name}-restore-${randomUUID()}`) : undefined
+      // A retry (or `close`'s report) must find the folder at this name if the second hop fails.
+      if (through) change.restoring = through
       await this.#journal(change, "planned", `restore ${JSON.stringify({ from: at, through: through ?? null, to: first })}`)
       if (through) {
         await rename(at, through)
@@ -1448,8 +1454,8 @@ export class Homes {
         unresolved.push({ pid: 0, reason: `Fixture ${change.kind} held: ${JSON.stringify(changePaths(change))}: ${error.message}` })
       })
     await writeNew(path.join(this.run.privateDir, "cleanup.json"), {
-      scope: "Direct child exit, home port and registration, and N's journaled renames, aliases and second names; " +
-        "vault/descendants need case evidence",
+      scope: "Direct child exit, home port and registration, and N's journaled renames (with any restore name), aliases, " +
+        "second names and fixture entries; vault/descendants need case evidence",
       unresolved,
     })
     return unresolved
