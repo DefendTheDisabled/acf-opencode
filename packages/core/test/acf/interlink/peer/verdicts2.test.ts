@@ -616,6 +616,12 @@ routes.live(
         "links starting",
       )
       expectFail("K-FI-S75", withRows(run, { a: noReceipt }), "A: its receipt for that report accepted")
+      // A's acceptance names its row by the report's ID (`receive.ts` `putReceipt`, `rowID: item.id`); another fails.
+      expectFail(
+        "K-FI-S75",
+        withRows(run, { a: { ...atA, receipts: atA.receipts.map((row) => ({ ...row, row_id: Q as never })) } }),
+        "its row the report's",
+      )
       expectFail("K-FI-S75", withRows(run, { b: yield* atB(NOW, true) }), "the refused send wrote nothing")
       expectFail(
         "K-FI-S75",
@@ -1466,12 +1472,47 @@ routes.live(
       // decision. One item, one acceptance at B: it passes, and its check names the attempts.
       const retried = withRows(reconciledFirst, { a: yield* atA("accepted", 1, { reportAttempts: 2 }) })
       expect(expectPass("K-FI-NH12 (f)", retried).checks.join("\n")).toContain(
-        `A's notice for ${t2} one item, accepted by its last attempt (2 attempts`,
+        `A's notice for ${t2} one item, its acceptance recorded at or after the last attempt (2 attempts)`,
       )
-      // A second item about the same close at B (a duplicate notice) fails; so does an attempt after the decision, and
-      // an item B holds no acceptance for. A cannot hold a second close report for t2: its outbox keys a task's report
-      // by (`task`, `notice_key`), unique.
-
+      // A second item about the same close at B (a duplicate notice) fails; so do an attempt after the decision, an item
+      // B holds no acceptance for, and B's one row or its acceptance under another ID than A's item. A cannot hold a
+      // second close report for t2: its outbox keys a task's report by (`task`, `notice_key`), unique.
+      const settled = yield* atB("reconcile")
+      const renamed = (rows: KRows, from: string, to: string): KRows => ({
+        ...rows,
+        peerRows: rows.peerRows.map((row) => (row.id === from ? { ...row, id: to as never } : row)),
+      })
+      const rowOther = (rows: KRows, of: string): KRows => ({
+        ...rows,
+        receipts: rows.receipts.map((row) => (row.id === of ? { ...row, row_id: Q as never } : row)),
+      })
+      for (const [task, item, kind] of [
+        [t1, r1, "return"],
+        [t2, n2, "notice"],
+      ] as const) {
+        expectFail(
+          "K-FI-NH12 (f)",
+          withRows(retried, { b: renamed(settled, item, Q) }),
+          kind === "return" ? `B: A's return for ${task} taken once` : "A's report recorded under its own ID",
+        )
+        expectFail(
+          "K-FI-NH12 (f)",
+          withRows(retried, { b: rowOther(settled, item) }),
+          `B: A's ${kind} for ${task} taken once: one acceptance and one row, both under A's item ID`,
+        )
+        expectFail(
+          "K-FI-NH12 (f)",
+          withRows(retried, {
+            b: {
+              ...settled,
+              receipts: settled.receipts.map((row) =>
+                row.id === item ? { ...row, decision: "refused" as const } : row,
+              ),
+            },
+          }),
+          `B: A's ${kind} for ${task} taken once`,
+        )
+      }
       expectFail(
         "K-FI-NH12 (f)",
         withRows(retried, { b: yield* atB("twice") }),
@@ -1480,7 +1521,7 @@ routes.live(
       expectFail(
         "K-FI-NH12 (f)",
         withRows(retried, { a: yield* atA("accepted", 1, { reportAttempts: 2, attemptAfterDecision: true }) }),
-        `A's notice for ${t2} one item, accepted by its last attempt`,
+        `A's notice for ${t2} one item, its acceptance recorded at or after the last attempt`,
       )
       const unrecorded = yield* atB("reconcile")
       expectFail(
