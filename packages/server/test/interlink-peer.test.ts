@@ -108,6 +108,54 @@ describe("before the lease: the vault's parent folders and the folders the refer
     if ("vault" in own) Bootstrap.abandon(own)
   })
 
+  test("C-4: a renamed home, case-only included, is the same links-off fact before any lease on every OS; aliases and other spellings are prepared", async () => {
+    const f = await fixture()
+    peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+    f.leaseA.release() // Only the vault holds the home's lease; nothing is open inside the home.
+    const leases = path.join(f.root, "vault", "leases")
+    const listed = await readdir(leases)
+    const moved = (home: string): Store.FolderPaths => ({
+      home,
+      data: path.join(home, "data", "opencode"),
+      state: path.join(home, "state", "opencode"),
+    })
+    const prepared = async (paths: Store.FolderPaths) => {
+      const result = await Bootstrap.prepare(f.referenceA, paths, path.join(paths.data, "opencode.db"))
+      if ("vault" in result) Bootstrap.abandon(result)
+      return "vault" in result ? "prepared" : result.fact
+    }
+    // Valid but different: the start reaches the enrolled folder through an alias, or (Windows) in another case.
+    const alias = path.join(f.root, "home-a-alias")
+    await symlink(f.pathsA.home, alias, windows ? "junction" : "dir")
+    for (const home of [alias, ...(windows ? [f.pathsA.home.toUpperCase()] : [])])
+      expect([home, await prepared(moved(home))]).toEqual([home, "prepared"])
+    // Invalid: renamed in case only (on Windows the old spelling still opens it) or to another name, then restored.
+    for (const name of ["HOME-A", "home-a-renamed"]) {
+      const renamed = path.join(f.root, name)
+      await rename(f.pathsA.home, `${f.pathsA.home}-step`)
+      await rename(`${f.pathsA.home}-step`, renamed)
+      expect([name, await prepared(moved(renamed))]).toEqual([
+        name,
+        {
+          type: "unavailable",
+          failure: {
+            cause: "home-mismatch",
+            observation: text.failure(
+              "home-mismatch",
+              "The enrollment reference does not name these folders and this vault",
+            ),
+            since: expect.any(Number),
+          },
+        },
+      ])
+      await rename(renamed, `${f.pathsA.home}-step`)
+      await rename(`${f.pathsA.home}-step`, f.pathsA.home)
+    }
+    // No lease was taken or created on any refusal; the restored home is prepared again.
+    expect(await readdir(leases)).toEqual(listed)
+    expect(await prepared(f.pathsA)).toBe("prepared")
+  })
+
   test("the start's database outside this home is links off before any lease; inside its data folder it is prepared", async () => {
     const f = await fixture()
     peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
