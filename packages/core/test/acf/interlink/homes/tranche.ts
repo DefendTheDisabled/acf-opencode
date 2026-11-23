@@ -51,6 +51,8 @@ const ctl6 = "K-CTL-6"
 /** K's downgrade plans: B's own local prompts (exact plain cues); every other B input there is A's peer task or start. */
 const downgradeLocalPrompts = new Set(["Fixture NH4 first", "Fixture CTL6 busy"])
 const h2cClocks = ["free.start", "free.end", "held.start", "held.end"] as const
+/** A status `until`'s longest pause between polls (80 ms growing by half): a condition is seen within a second of holding. */
+const STATUS_POLL_MAX_MS = 1_000
 const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossSide(name) !== undefined || isH2d(name) ||
   isR1m1(name) || waitingCase(name) !== undefined || plannedCrash(name) !== undefined || name === knownEnd || name === h2cCase ||
   name === check2Case || downgradeFamily(name) || copyCase(name)
@@ -239,7 +241,7 @@ export class TrancheDriver {
   /** NH10's boots that must precede a stored period end: controller and child clock readings around authenticated ready. */
   readonly #expiryBoots: { side: Side; launched: ClockStamp; early: ClockBeacon; ready: ClockStamp; late: ClockBeacon; ends: number[] }[] = []
   /** Each copy-plan `until`: K's budget and the whole measured span, settlement included. */
-  readonly #untilSpans: { as: string | null; session: string; budget: number; spent: number }[] = []
+  readonly #untilSpans: { as: string | null; session: string; budget: number; spent: number; polls: number }[] = []
   #copyRestarted = false
   #serial = 0
 
@@ -2164,17 +2166,20 @@ export class TrancheDriver {
           await this.settleCopyNotices(side, id, () => left("the copy notices"))
           await this.settle(side, id)
         }
+        let polls = 0
         const result = await until(async () => {
           // A copy plan's poll starts only within K's window, and a true reading counts only if it returned within it.
           if (copied) left("the status polls")
+          polls++
           const { result } = await this.call(side, prepared(step.session), "session_status", args)
           requireFact(result.state === "completed", "Native status poll did not complete")
           if (!meets(step.until, result.output)) return undefined
           if (copied) left("the last status poll")
           return result
-        }, copied ? left("settling the polled session") : step.within, "K's status predicate")
+          // Each poll is a native turn (two model requests): back off to at most one a second, never past K's window.
+        }, copied ? left("settling the polled session") : step.within, "K's status predicate", { maxMs: STATUS_POLL_MAX_MS })
         if (copied) this.#untilSpans.push({ as: step.as ?? null, session: step.session, budget: step.within,
-          spent: Math.round(performance.now() - started) })
+          spent: Math.round(performance.now() - started), polls })
         if (step.as) {
           this.status[step.as] = result.output
           this.#attestTool(side, step.as, result, "session_status")

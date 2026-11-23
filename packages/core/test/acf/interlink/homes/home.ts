@@ -250,13 +250,32 @@ export function helperArgs(run: Run, home: Home, action: "enroll" | "retire" | "
   ]
 }
 
-export async function until<T>(read: () => Promise<T | undefined>, ms: number, description: string): Promise<T> {
+/**
+ * Poll `read` every 80 ms until it answers or `ms` ends. With `backoff`, each pause grows by half up to `maxMs` and never
+ * runs past the deadline, so the last read still starts in time: for reads that each cost a model turn (status polls).
+ */
+export async function until<T>(
+  read: () => Promise<T | undefined>,
+  ms: number,
+  description: string,
+  backoff?: { readonly maxMs: number },
+): Promise<T> {
   const deadline = performance.now() + ms
+  let pause = 80
   for (;;) {
     const value = await read()
     if (value !== undefined) return value
-    if (performance.now() >= deadline) throw new Error(`Timed out: ${description}`)
-    await Bun.sleep(80)
+    const now = performance.now()
+    if (now >= deadline) throw new Error(`Timed out: ${description}`)
+    if (!backoff) {
+      await Bun.sleep(80)
+      continue
+    }
+    // The last read starts a millisecond before the deadline; a read that ended within it is the last.
+    const rest = deadline - now - 1
+    if (rest <= 0) throw new Error(`Timed out: ${description}`)
+    await Bun.sleep(Math.min(pause, rest))
+    pause = Math.min(Math.round(pause * 1.5), backoff.maxMs)
   }
 }
 
