@@ -30,8 +30,8 @@ import type {
 } from "./contract.js"
 
 /**
- * A folder as stored and compared: `canonicalPath` is the comparison key (the handle's final path, which on Windows is
- * folded by the system's own file-system case rule) and is never opened. Opens use `Resolved.finalPath`.
+ * A folder as resolved through its own handle. `canonicalPath` is the handle's final path in its own spelling (each
+ * name as stored), so aliases agree and distinct names stay distinct; it is both compared and opened, never re-cased.
  */
 export type BoundObject = {
   canonicalPath: string
@@ -39,12 +39,6 @@ export type BoundObject = {
     | { platform: "win32"; volume: string; fileID: string; birth: string }
     | { platform: "linux"; filesystem: string; inode: string; generation: string; birth: string }
 }
-/** A folder as just resolved: its key and identity, and `finalPath`, the handle's own spelling, for every open. */
-export type Resolved = BoundObject & { readonly finalPath: string }
-const bound = ({ canonicalPath, platformObjectIdentity }: BoundObject): BoundObject => ({
-  canonicalPath,
-  platformObjectIdentity,
-})
 export type HomeBinding = { home: BoundObject; data: BoundObject; state: BoundObject }
 export type Release = () => void
 export type StoreCut =
@@ -78,7 +72,7 @@ export class BackendError extends Error {
 }
 
 export interface Backend {
-  canonical(path: string): Resolved
+  canonical(path: string): BoundObject
   directory(path: string, create: boolean): void
   read(path: string, maxBytes: number): Uint8Array
   write(path: string, bytes: Uint8Array, replace: boolean): void
@@ -175,13 +169,7 @@ export type Reference = {
 }
 export type LeaseHolder = { kind: "helper" | "service"; pid: number; birth: string; executable: string }
 export type HomeLease = { readonly home: BoundObject; readonly holder: LeaseHolder; readonly release: Release }
-type HeldLease = {
-  home: BoundObject
-  finalPath: string
-  released: boolean
-  diagnostic: string
-  publishing?: Promise<void>
-}
+type HeldLease = { home: BoundObject; released: boolean; diagnostic: string; publishing?: Promise<void> }
 export type AddressPublication = { type: "published"; generation: string; addressVersion: string; recordID: string }
 interface AddressOptions {
   readonly signal?: AbortSignal
@@ -359,10 +347,7 @@ function certificate(value: string): Uint8Array {
 function same(left: unknown, right: unknown): boolean {
   return InterlinkNetworkCodec.canonical(left) === InterlinkNetworkCodec.canonical(right)
 }
-/**
- * Containment by exact component prefix. Callers compare keys with keys, or final spellings with final spellings, so
- * no second case rule (such as `path.relative`'s) is applied on top of the system's.
- */
+/** Containment by exact whole components of resolved paths; no second case rule (such as `path.relative`'s). */
 function outside(vault: string, root: string): boolean {
   return vault !== root && !vault.startsWith(root.endsWith(sep) ? root : root + sep)
 }
@@ -470,7 +455,6 @@ function encodePublication(vault: string, previous: Registry | null, candidate: 
 }
 
 export interface AddressRequest {
-  /** The vault's comparison key, compared with the stored bindings' keys; the worker opens nothing by it. */
   readonly vault: string
   readonly ref: Reference
   readonly actual: HomeBinding
@@ -645,12 +629,11 @@ export async function open(
     !options.repair && error instanceof RepairRefused ? new CustodyRefused(error.path, error.problem) : error
   const changed = () => new StoreError("vault", "The vault folder changed after it was selected; nothing was written")
   let hold: Release | undefined
-  let held: Resolved | undefined
+  let held: BoundObject | undefined
   try {
-    // The real chain (volume GUID / procfs path), so a drive substitution or junction cannot hide an ancestor. Every
-    // walk and open below uses the handle's own spelling; keys are only compared.
+    // The real chain (volume GUID / procfs path), so a drive substitution or junction cannot hide an ancestor.
     const first = resolvedObject(backend, path)
-    let real = first?.finalPath
+    let real = first?.canonicalPath
     const existed = first !== undefined
     const approved = options.approved
     // An existing vault's object is compared once its root is opened, still before any write.
@@ -680,7 +663,7 @@ export async function open(
         now = backend.canonical(folder)
       } catch {}
       if (!now || !same(now.platformObjectIdentity, held.platformObjectIdentity))
-        throw refusal(new RepairRefused(held.finalPath, "the folder changed"))
+        throw refusal(new RepairRefused(held.canonicalPath, "the folder changed"))
     }
     if (options.repair || options.ancestors) {
       if (real === undefined) throw refusal(new RepairRefused(path, "the vault folder could not be resolved"))
@@ -703,7 +686,7 @@ export async function open(
     if (options.outside?.length) {
       if (real === undefined) throw new StoreError("vault", "The private store folder could not be resolved")
       for (const folder of options.outside) {
-        const other = backend.canonical(folder).finalPath
+        const other = backend.canonical(folder).canonicalPath
         if (!outside(real, other) || !outside(other, real))
           throw new StoreError("vault", "The private store must stay outside every enrolled copy root")
       }
@@ -714,15 +697,15 @@ export async function open(
     directory(real ?? path, options.create === true && !existed)
     const root = resolvedObject(backend, real ?? path)
     if (root === undefined) throw new StoreError("vault", "The private store folder could not be resolved")
-    if (real !== undefined && dirname(root.finalPath) !== dirname(real))
+    if (real !== undefined && dirname(root.canonicalPath) !== dirname(real))
       throw refusal(new RepairRefused(path, "the folder changed after its parent folders were checked"))
     // The root actually opened is the approved vault object, not a replacement at the same path.
     if (approved?.existed && !same(root.platformObjectIdentity, approved.identity)) throw changed()
-    stable(dirname(root.finalPath))
-    directory(root.finalPath, false)
-    if (!options.leaseOnly) directory(join(root.finalPath, "keys"), options.create === true)
-    directory(join(root.finalPath, "leases"), options.create === true)
-    return new Vault(root.finalPath, backend, options.controls, root.platformObjectIdentity, root.canonicalPath)
+    stable(dirname(root.canonicalPath))
+    directory(root.canonicalPath, false)
+    if (!options.leaseOnly) directory(join(root.canonicalPath, "keys"), options.create === true)
+    directory(join(root.canonicalPath, "leases"), options.create === true)
+    return new Vault(root.canonicalPath, backend, options.controls, root.platformObjectIdentity)
   } catch (cause) {
     backend.close()
     throw refusal(cause)
@@ -772,7 +755,7 @@ export async function custody(path: string): Promise<Custody> {
   }
 }
 
-/** Read-only, for the enrollment helper: the start's database-path check, with no vault opened. */
+/** Read-only, for the enrollment helper: the start's own database-path check, with no vault opened. */
 export async function checkDatabase(homeRoot: string, file: string): Promise<string | undefined> {
   const backend = await platformBackend(homeRoot)
   try {
@@ -782,6 +765,13 @@ export async function checkDatabase(homeRoot: string, file: string): Promise<str
   }
 }
 
+/**
+ * CP-ocp-114 2.2 step 2's path sanity, shared by the start and the enrollment helper: the leaf positively absent, or
+ * one regular file under one name, never a link or a linked object; and its parent folder inside the home's, both
+ * qualified by the resolved-path round trip. Anything unreadable is refused. No DB-file identity binding. The Bun
+ * driver trims the filename it is given, so a spelling that trimming would change is refused: it could name another
+ * leaf than the one checked here. Returns the observed reason, or undefined when the path is usable.
+ */
 function databaseProblem(backend: Backend, homeRoot: string, file: string): string | undefined {
   const unsupported = "In 1a the database must be one regular file under one name inside this home"
   if (!isAbsolute(file)) return "The service database path is not absolute"
@@ -799,7 +789,9 @@ function databaseProblem(backend: Backend, homeRoot: string, file: string): stri
   try {
     const parent = resolvedObject(backend, dirname(file))
     const home = resolvedObject(backend, homeRoot)
-    return parent !== undefined && home !== undefined && !outside(parent.finalPath, home.finalPath) ? undefined : away
+    return parent !== undefined && home !== undefined && !outside(parent.canonicalPath, home.canonicalPath)
+      ? undefined
+      : away
   } catch {
     return away
   }
@@ -822,9 +814,9 @@ async function platformBackend(path: string, controls?: BackendControls): Promis
   return backend
 }
 
-/** The folder's final spelling from its own handle, for walks and opens, or undefined when it is proved missing. */
+/** The folder's real path in its handle's own spelling, or undefined when it is proved missing. */
 function resolved(backend: Backend, folder: string): string | undefined {
-  return resolvedObject(backend, folder)?.finalPath
+  return resolvedObject(backend, folder)?.canonicalPath
 }
 /** Not-found from the adapter's initial path open itself (Windows `open`, Linux `binding-open`), never a later query. */
 const missing = (error: unknown) =>
@@ -832,24 +824,27 @@ const missing = (error: unknown) =>
   ((error.operation === "open" && (error.code === 2 || error.code === 3)) ||
     (error.operation === "binding-open" && error.code === 2))
 /**
- * Undefined only when the folder is proved missing; any other failure to open it is not absence. The final spelling
- * must reopen the very same object before anything walks or opens through it.
+ * Undefined only when the folder is proved missing; any other failure to open it is not absence. Its resolved path must
+ * reopen the very same object before anything walks or opens through it.
  */
-function resolvedObject(backend: Backend, folder: string): Resolved | undefined {
-  let first: Resolved
+function resolvedObject(backend: Backend, folder: string): BoundObject | undefined {
+  let bound: BoundObject
   try {
-    first = backend.canonical(folder)
+    bound = backend.canonical(folder)
   } catch (error) {
     if (missing(error)) return undefined
+    // Linux's procfs suffix for an unlinked folder is also a legal name: report it as unproved, never as deleted.
+    if (error instanceof BackendError && error.code === "not-proved-current")
+      throw new RepairRefused(folder, "the folder could not be proved current")
     throw new RepairRefused(folder, "it could not be opened as a qualified directory")
   }
-  let again: Resolved | undefined
+  let again: BoundObject | undefined
   try {
-    again = backend.canonical(first.finalPath)
+    again = backend.canonical(bound.canonicalPath)
   } catch {}
-  if (!again || !same(again.platformObjectIdentity, first.platformObjectIdentity))
+  if (!again || !same(again.platformObjectIdentity, bound.platformObjectIdentity))
     throw new RepairRefused(folder, "its resolved path names another folder or none")
-  return first
+  return bound
 }
 
 export class Vault {
@@ -857,14 +852,11 @@ export class Vault {
   private readonly guards = new Set<Release>()
   private closed = false
   constructor(
-    /** The opened root's final spelling, used for every open. */
     readonly path: string,
     private readonly backend: Backend,
     private readonly controls: BackendControls = {},
     /** The opened root's object identity, so a locator is matched by object, never by folded spelling. */
     private readonly identity?: unknown,
-    /** The root's comparison key, compared with the keys of stored bindings and references; never opened. */
-    private readonly key = backend.canonical(path).canonicalPath,
   ) {}
 
   close(): void {
@@ -891,15 +883,26 @@ export class Vault {
       data: this.backend.canonical(paths.data),
       state: this.backend.canonical(paths.state),
     }
-    if (Object.values(result).some((folder) => !outside(this.path, folder.finalPath)))
+    if (Object.values(result).some((folder) => !outside(this.path, folder.canonicalPath)))
       throw new StoreError("vault", "The private store must stay outside every enrolled copy root")
-    return { home: bound(result.home), data: bound(result.data), state: bound(result.state) }
+    return result
   }
   /** A start's check before its lease (CP-ocp-114 2.2 step 3): the reference names these actual folders and this vault. */
   matches(reference: Reference, paths: FolderPaths): boolean {
     return (
-      this.backend.canonical(reference.homeRoot).canonicalPath === this.bind(paths).home.canonicalPath &&
-      this.locates(reference.vault) === true
+      same(this.backend.canonical(reference.homeRoot), this.bind(paths).home) && this.locates(reference.vault) === true
+    )
+  }
+  /**
+   * The late check at attach and address publication: the reference's home locator names this actual home by path and
+   * object, and its vault locator names the opened root by object, not merely by spelling. One resolution each; a
+   * failure to resolve propagates as before.
+   */
+  private names(reference: Reference, home: BoundObject): boolean {
+    return (
+      same(this.backend.canonical(reference.homeRoot), home) &&
+      this.identity !== undefined &&
+      same(this.backend.canonical(reference.vault).platformObjectIdentity, this.identity)
     )
   }
   private leaseName(homeRoot: string) {
@@ -908,15 +911,9 @@ export class Vault {
       .update("opencode-interlink-home-lease-v1\0")
       .update(home.canonicalPath)
       .digest("hex")
-    return { home: bound(home), finalPath: home.finalPath, base: join(this.path, "leases", name) }
+    return { home, base: join(this.path, "leases", name) }
   }
-  /**
-   * Why the start's database path is not usable here, or undefined when it is (CP-ocp-114 2.2 step 2's path sanity):
-   * the leaf positively absent, or one regular file under one name, never an alias or a linked object; and its parent
-   * folder inside the home's, both qualified by the final-path round trip. Anything unreadable is refused. No DB-file
-   * identity binding. The Bun driver trims the filename it is given, so a spelling that trimming would change is
-   * refused: it could name another leaf than the one checked here. The enrollment helper applies this same check.
-   */
+  /** Why the start's database path is not usable for this home, or undefined when it is (see `databaseProblem`). */
   databaseProblem(homeRoot: string, file: string): string | undefined {
     return databaseProblem(this.backend, homeRoot, file)
   }
@@ -945,7 +942,7 @@ export class Vault {
   /** `describe: false` defers the holder diagnostic, so a caller can recheck its target before writing anything more. */
   lease(homeRoot: string, holder: LeaseHolder, existingOnly = false, describe = !existingOnly): HomeLease | Busy {
     if (this.closed) throw new StoreError("vault", "The private store is closed")
-    const { home, finalPath, base } = this.leaseName(homeRoot)
+    const { home, base } = this.leaseName(homeRoot)
     const leasePath = `${base}.lock`
     let releaseHandle: Release | null
     try {
@@ -957,7 +954,6 @@ export class Vault {
     if (!releaseHandle) return busy("The enrolled home lease is held by another start or helper")
     const held: HeldLease = {
       home: structuredClone(home),
-      finalPath,
       released: false,
       diagnostic: `${base}.json`,
     }
@@ -995,7 +991,7 @@ export class Vault {
   }
   private requireLease(lease: HomeLease): HeldLease {
     const held = this.leases.get(lease)
-    if (!held || held.released || !same(held.home, bound(this.backend.canonical(held.finalPath))))
+    if (!held || held.released || !same(held.home, this.backend.canonical(held.home.canonicalPath)))
       throw new StoreError("home-mismatch", "The commissioned home lease is unavailable or its folder changed")
     return held
   }
@@ -1209,7 +1205,7 @@ export class Vault {
   /** Helpers still validate and publish synchronously under the existing guard. */
   private commitHeld(previous: Registry | null, expected: string | null, candidate: unknown): Publication {
     if ((previous?.generation ?? null) !== expected) return { type: "stale", generation: previous?.generation ?? null }
-    const { generation, encoded } = encodePublication(this.key, previous, candidate)
+    const { generation, encoded } = encodePublication(this.path, previous, candidate)
     try {
       this.backend.write(join(this.path, registryName), encoded, true)
     } catch (cause) {
@@ -1264,11 +1260,7 @@ export class Vault {
         throw new StoreError("vault", "Only the leased running home publishes its address")
       if (held.publishing) return busy("The home address publication is in progress")
       const actual = this.bind(paths)
-      if (
-        !same(actual.home, held.home) ||
-        this.backend.canonical(reference.homeRoot).canonicalPath !== actual.home.canonicalPath ||
-        this.backend.canonical(reference.vault).canonicalPath !== this.key
-      )
+      if (!same(actual.home, held.home) || !this.names(reference, actual.home))
         throw new StoreError("home-mismatch", "The enrollment reference does not name the leased home and vault")
       const url = InterlinkNetworkCodec.localEndpoint(endpoint).url
       InterlinkNetworkCodec.body(scalar.correlation, bootID)
@@ -1304,7 +1296,7 @@ export class Vault {
         const bytes = await take("registry-read", () => this.addressImage())
         if ("type" in bytes) return bytes
         const request: AddressRequest = {
-          vault: this.key,
+          vault: this.path,
           ref,
           actual,
           publicKey,
@@ -1521,11 +1513,7 @@ export class Vault {
       throw new StoreError("attach", "Invalid local enrollment reference")
     this.requireLease(lease)
     const actual = this.bind(paths)
-    if (
-      !same(actual.home, this.leases.get(lease)?.home) ||
-      this.backend.canonical(reference.homeRoot).canonicalPath !== actual.home.canonicalPath ||
-      this.backend.canonical(reference.vault).canonicalPath !== this.key
-    )
+    if (!same(actual.home, this.leases.get(lease)?.home) || !this.names(reference, actual.home))
       throw new StoreError("home-mismatch", "The enrollment reference does not name this commissioned home and vault")
     const taken = this.read()
     if ("type" in taken) return taken

@@ -4,7 +4,7 @@ export * as InterlinkPeerStartup from "./interlink-peer-startup"
 import type { Reference } from "@opencode/core/acf/interlink/network/store"
 import { createHash, randomUUID } from "node:crypto"
 import { constants } from "node:fs"
-import { lstat, link, open, realpath, rename, unlink } from "node:fs/promises"
+import { lstat, link, open, readdir, realpath, rename, unlink } from "node:fs/promises"
 import path from "node:path"
 import { setTimeout } from "node:timers/promises"
 
@@ -39,13 +39,32 @@ function code(error: unknown) {
   return (error as NodeJS.ErrnoException | null)?.code
 }
 
+// Resolved paths compare by exact whole components. `path.relative` ignores case on Windows, which would make case
+// twins in a case-sensitive folder one place; the namespace itself decides, through realpath, which spellings agree.
+const exact = (value: string) => {
+  const normal = path.normalize(value)
+  return normal.length > path.parse(normal).root.length ? normal.replace(/[\\/]+$/, "") : normal
+}
+
 export function samePath(a: string, b: string) {
-  return path.relative(a, b) === ""
+  return exact(a) === exact(b)
+}
+
+/**
+ * A database path in its on-disk spelling, so two spellings the namespace treats as one file compare equal: the real
+ * folder, and the real leaf when it exists and is not a link (a link is left as named for the start's own refusal).
+ * Rejects when the folder cannot be resolved.
+ */
+export async function databasePath(file: string) {
+  const leaf = path.join(await realpath(path.dirname(file)), path.basename(file))
+  const named = await lstat(leaf).catch(() => undefined)
+  return named && !named.isSymbolicLink() ? realpath(leaf) : leaf
 }
 
 export function beneath(root: string, selected: string) {
-  const relative = path.relative(root, selected)
-  return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+  const base = exact(root)
+  const inner = exact(selected)
+  return inner !== base && inner.startsWith(base.endsWith(path.sep) ? base : base + path.sep)
 }
 
 export function localPath(value: unknown): value is string {
@@ -152,11 +171,17 @@ export async function observe(target: StartupTarget, signal?: AbortSignal): Prom
   }
 }
 
-// All names are direct children of the exact canonical state root. Registration content is never opened.
+// All names are direct children of the exact canonical state root. Registration content is never opened. Every
+// channel's registration found there counts, not only the named channel's, so a wrong channel operand cannot hide a
+// live service of the home's actual channel.
 export async function requireNoRegistration(state: string, names: RecoveryTarget["registrations"], recovery = false) {
-  if (!names.length || names.some((name) => !/^service(?:-[A-Za-z0-9._-]+)?\.json$/.test(name)))
+  const registration = /^service(?:-[A-Za-z0-9._-]+)?\.json$/
+  if (!names.length || names.some((name) => !registration.test(name)))
     throw new Error("Cannot establish the target channel's registration paths")
-  for (const name of names) {
+  const found = await readdir(state).catch(() => {
+    throw new OperatorError(`The target state folder ${JSON.stringify(state)} could not be listed for registrations.`)
+  })
+  for (const name of new Set([...names, ...found.filter((entry) => registration.test(entry))])) {
     const file = path.join(state, name)
     const present = await exists(file).catch(() => true)
     if (present && (!recovery || (await registrationLiveness(file).catch(() => "unknown")) !== "dead"))

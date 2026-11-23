@@ -92,15 +92,16 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
   await registerCheck()
   await databaseCheck()
   await checkExistingVault(await startup.helperReference(target))
-  // A database path an enrolled start would not accept is refused before enrolling or renewing: the same check the
-  // start applies, which stays the authority.
-  if (action === "enroll" || action === "renew") {
-    const problem = await Store.checkDatabase(target.home, target.database)
+  // A database path an enrolled start would not accept is refused before enrolling or renewing: the start's own check
+  // on the declared path, which the saved setting was just proved to name exactly. The start stays the authority.
+  const databaseShape = (problem: string | undefined) => {
     if (problem !== undefined)
       throw new startup.OperatorError(
         `${problem}. An enrolled start would turn this home's links off, so nothing was ${action === "enroll" ? "enrolled" : "renewed"}.`,
       )
   }
+  const extending = action === "enroll" || action === "renew"
+  if (extending) databaseShape(await Store.checkDatabase(target.home, target.database))
   // A new vault's empty lock namespace must exist before we can acquire its first lease. No registry or key IO here.
   const store = (opened.store = await Store.open(vault, {
     create: action === "enroll",
@@ -129,9 +130,10 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
     false,
   )
   if ("type" in lease) throw new startup.OperatorError("The exact home lease is busy; no mutation was attempted")
-  // Held now: recheck the stopped state and saved intent before writing even the holder diagnostic.
+  // Held now: recheck the stopped state, saved intent and database shape before writing even the holder diagnostic.
   await registerCheck()
   await databaseCheck()
+  if (extending) databaseShape(store.databaseProblem(target.home, target.database))
   const prior = await startup.helperReference(target)
   await checkExistingVault(prior)
   if (action !== "repair-permissions") store.describe(lease)
@@ -395,9 +397,10 @@ async function requireDatabase(target: Target) {
       if (value.env?.OPENCODE_DB !== undefined) {
         if (typeof value.env.OPENCODE_DB !== "string" || value.env.OPENCODE_DB === ":memory:")
           throw new Error("Invalid target DB")
-        const declared = path.resolve(target.data, value.env.OPENCODE_DB)
-        const canonical = path.join(await realpath(path.dirname(declared)), path.basename(declared))
-        if (!startup.samePath(target.database, canonical)) throw new Error("Target DB mismatch")
+        // Both spellings in on-disk form, compared exactly: a case alias of the declared file agrees; a case twin
+        // in a case-sensitive folder is another file and does not.
+        const saved = await startup.databasePath(path.resolve(target.data, value.env.OPENCODE_DB))
+        if (!startup.samePath(target.database, saved)) throw new Error("Target DB mismatch")
       }
       return
     } catch (error) {

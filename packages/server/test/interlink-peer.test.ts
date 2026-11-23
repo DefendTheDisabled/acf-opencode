@@ -290,7 +290,7 @@ describe("the exact home lease, immediately before start, within the start's one
     if (result.type === "unverified") {
       expect(result.message.startsWith(text.leaseUnverified)).toBe(true)
       expect(result.message).toContain(JSON.stringify(f.pathsA.home))
-      expect(result.message).not.toContain("holder recorded")
+      expect(result.message).not.toContain("last record of its holder")
       expect(result.message).not.toContain("INTERLINK_ENROLLED_START_BUSY")
     }
     await rename(moved, f.pathsA.home)
@@ -338,7 +338,7 @@ describe("the exact home lease, immediately before start, within the start's one
       if (result.type === "busy") {
         expect(result.message.startsWith("INTERLINK_ENROLLED_START_BUSY: ")).toBe(true)
         expect(result.message).toContain(
-          "its lease was last observed held, and the holder recorded when it was taken (not a live check) is: unreadable.",
+          "; the lease's last record of its holder (may be stale; not a live check): unreadable.",
         )
         expect(result.message).toContain("Registration controls cannot reach an unregistered holder.")
       }

@@ -94,7 +94,10 @@ const registrations = (channel: string): Target["registrations"] => {
 
 async function recoveryTarget(values: ReadonlyMap<string, string>, channel: string) {
   const [home, state] = await Promise.all(["--home-root", "--state-root"].map((flag) => directory(values, flag)))
-  return { home, state, vault: absolute(values, "--vault"), channel, registrations: registrations(channel) }
+  // The vault is compared with the recorded locator: resolved when it can be, otherwise exactly as recorded.
+  const declared = absolute(values, "--vault")
+  const vault = await realpath(declared).catch(() => declared)
+  return { home, state, vault, channel, registrations: registrations(channel) }
 }
 
 /**
@@ -111,13 +114,10 @@ async function resolveTarget(values: ReadonlyMap<string, string>, channel: strin
     (error) => declared("--config-root") ?? Promise.reject(error),
   )
   const rawDatabase = absolute(values, "--database")
-  const database = await realpath(path.dirname(rawDatabase)).then(
-    (folder) => path.join(folder, path.basename(rawDatabase)),
-    () => {
-      if (retire) return rawDatabase
-      throw new InputError("Could not resolve the database folder.")
-    },
-  )
+  const database = await startup.databasePath(rawDatabase).catch(() => {
+    if (retire) return rawDatabase
+    throw new InputError("Could not resolve the database folder.")
+  })
   const vault = absolute(values, "--vault")
   if (![data, state, ...(retire ? [] : [config, database])].every((item) => startup.beneath(home, item)))
     throw new InputError("The resolved data, state, config and database paths must belong to the exact home.")

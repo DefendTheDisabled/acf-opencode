@@ -35,7 +35,7 @@ export const unknown = "No authenticated answer was obtained for this attempt; d
 export const transport = "The peer could not be reached or verified; no item bytes were sent for this attempt."
 export const changed = "The admission pair changed before any item bytes were sent for this attempt."
 export const leaseDeadline =
-  "INTERLINK_ENROLLED_START_BUSY: another start or an Interlink enrollment helper holds this home's identity and no usable registration appeared within 15 seconds. The holder must exit, or an authorized owner must deliberately stop that exact process, before retrying."
+  "INTERLINK_ENROLLED_START_BUSY: another start or an Interlink enrollment helper was last observed holding this home's identity, and no usable registration appeared within 15 seconds. That holder must exit before retrying; an authorized owner may stop a process only after verifying it under the owner procedure."
 
 /** The explanation's limit, in UTF-8 bytes. */
 export const LIMIT = 4096
@@ -91,7 +91,7 @@ export function disabled(disabledAt: number, home: string): string {
  */
 export function busy(home: string, holder: string): string {
   const head = `${leaseDeadline} Home `
-  const middle = "; its lease was last observed held, and the holder recorded when it was taken (not a live check) is: "
+  const middle = "; the lease's last record of its holder (may be stale; not a live check): "
   const tail = ". Registration controls cannot reach an unregistered holder."
   const room = LIMIT - size(head) - size(middle) - size(tail)
   const place = fit(JSON.stringify(home), Math.floor(room / 2))

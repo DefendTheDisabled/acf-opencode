@@ -141,7 +141,8 @@ describe("verified service-label resolution", () => {
         stageAddress: (path) => raw.stageAddress(path),
         close: () => raw.close(),
       }
-      const vault = new InterlinkNetworkStore.Vault(root, backend)
+      // As `Store.open` does: the opened root's object, which attach compares the vault locator with.
+      const vault = new InterlinkNetworkStore.Vault(root, backend, {}, raw.canonical(root).platformObjectIdentity)
       try {
         const lease = vault.lease(f.pathsA.home, holder("service"))
         if ("type" in lease) throw new Error("Unexpected fixture lease contention")

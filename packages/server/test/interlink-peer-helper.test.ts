@@ -2,7 +2,7 @@
 // The real store is wrapped by ./fixture/interlink-peer-store (fixture cuts and the labelled Windows walk stub).
 import { expect, mock, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import * as fsPromises from "node:fs/promises"
 import {
   chmod,
@@ -25,6 +25,20 @@ import { InterlinkNetworkBootstrap as Bootstrap } from "@opencode/core/acf/inter
 import { InterlinkNetworkText as text } from "@opencode/core/acf/interlink/network/text"
 
 const windows = process.platform === "win32"
+/** Windows case twins need an empty folder made case-sensitive (fsutil), a capability reported as a skip when absent. */
+const caseSensitiveFolders =
+  !windows ||
+  (() => {
+    const probe = path.join(tmpdir(), `peer-case-capability-${process.pid}`)
+    try {
+      mkdirSync(probe)
+      return Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", probe, "enable"]).exitCode === 0
+    } catch {
+      return false
+    } finally {
+      rmSync(probe, { recursive: true, force: true })
+    }
+  })()
 
 /** Test-only seams on the real file system: a two-party placement barrier, and a one-shot read fault on one file. */
 const fsReal = { ...fsPromises }
@@ -104,8 +118,8 @@ async function home(root: string, label: string): Promise<Target & { lookup: str
   }
 }
 
-function check(name: string, perform: (root: string) => Promise<void>) {
-  test(name, async () => {
+function check(name: string, perform: (root: string) => Promise<void>, skip = false) {
+  test.skipIf(skip)(name, async () => {
     const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-peer-helper-"))
     // Windows success paths in this file use the labelled test-only walk stub; custody tests turn it off.
     peerStore.stubWalk = true
@@ -868,6 +882,62 @@ check(
       observation: "The reference matches its verified home grant.",
     })
   },
+)
+
+check(
+  "N-T-HELPER/M5: the saved database setting must name the declared file exactly; its case twin is another file",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    // The data folder is empty here; on Windows it becomes case-sensitive so the twins can both exist.
+    if (windows) {
+      const enabled = Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", a.data, "enable"])
+      if (enabled.exitCode !== 0) throw new Error("Per-folder case sensitivity could not be enabled")
+    }
+    const twin = path.join(a.data, "fixture.db") // The declared database is Fixture.db.
+    await writeFile(a.database, "fixture")
+    await writeFile(path.join(a.data, "Fixture-other.db"), "fixture")
+    await link(path.join(a.data, "Fixture-other.db"), twin) // The twin has two names; the declared file has one.
+    const config = path.join(a.config, "service-local.json")
+    await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: twin } }))
+    expect(await refusal(run("enroll", a))).toBe(
+      "The target's saved configuration does not establish the declared database path",
+    )
+    expect([existsSync(a.vault), existsSync(a.lookup)]).toEqual([false, false])
+    // Opposite: the saved setting names the declared file itself, which the helper then enrolls.
+    await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: a.database } }))
+    expect(await run("enroll", a)).toMatchObject({ type: "enrolled", reused: false })
+    // Valid but different: another home's saved setting names its declared file by another spelling of the same
+    // file (relative to the data folder; on Windows also in another case, in an ordinary folder), and it enrolls.
+    const b = await home(root, "Fixture-B")
+    await writeFile(b.database, "fixture")
+    const spelling = windows ? path.basename(b.database).toUpperCase() : path.basename(b.database)
+    await writeFile(path.join(b.config, "service-local.json"), JSON.stringify({ env: { OPENCODE_DB: spelling } }))
+    expect(await run("enroll", b)).toMatchObject({ type: "enrolled", reused: false })
+  },
+  !caseSensitiveFolders,
+)
+
+check(
+  "N-T-HELPER/M3: a vault in a case-twin of the home is a separate tree and is accepted; inside the home is not",
+  async (root) => {
+    // Windows: the twins need a case-sensitive folder; Linux names are case-sensitive everywhere.
+    const folder = path.join(root, "twins")
+    await mkdir(folder)
+    if (windows) {
+      const enabled = Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", folder, "enable"])
+      if (enabled.exitCode !== 0) throw new Error("Per-folder case sensitivity could not be enabled")
+    }
+    const a = await home(folder, "Fixture-twin")
+    const inside = { ...a, vault: path.join(a.home, "Fixture-vault") }
+    expect(await refusal(run("enroll", inside))).toBe(
+      "The vault must be outside the commissioned home and its copy roots",
+    )
+    // Opposite: the twin's tree is another folder, so a vault there is outside this home.
+    await mkdir(path.join(folder, "fixture-twin"))
+    const twin = { ...a, vault: path.join(folder, "fixture-twin", "Fixture-vault") }
+    expect(await run("enroll", twin)).toMatchObject({ type: "enrolled", reused: false })
+  },
+  !caseSensitiveFolders,
 )
 
 check(

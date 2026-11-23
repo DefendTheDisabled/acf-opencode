@@ -1,5 +1,18 @@
 import { expect, test } from "bun:test"
-import { chmod, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises"
+import { mkdirSync, rmSync } from "node:fs"
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 // The helper's own test wrapper of its store (the labelled Windows walk stub); the CLI imports no Core module itself.
@@ -7,6 +20,28 @@ import { peerStore } from "../../server/test/fixture/interlink-peer-store"
 
 const windows = process.platform === "win32"
 const { run } = await import("../script/interlink-peer")
+
+/** Windows case twins need an empty folder made case-sensitive (fsutil), a capability reported as a skip when absent. */
+async function sensitiveFolder(folder: string) {
+  await mkdir(folder)
+  if (!windows) return folder
+  const enabled = Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", folder, "enable"])
+  if (enabled.exitCode !== 0) throw new Error(`Per-folder case sensitivity could not be enabled: ${enabled.stdout}`)
+  return folder
+}
+const caseSensitiveFolders =
+  !windows ||
+  (() => {
+    const probe = path.join(tmpdir(), `peer-case-capability-${process.pid}`)
+    try {
+      mkdirSync(probe)
+      return Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", probe, "enable"]).exitCode === 0
+    } catch {
+      return false
+    } finally {
+      rmSync(probe, { recursive: true, force: true })
+    }
+  })()
 
 async function fixture(root: string, label: string) {
   const home = path.join(root, label)
@@ -219,6 +254,14 @@ check(
       return [action, ...Object.entries({ ...operands, ...overrides }).flat(), ...extra, "--confirm-stopped"]
     }
     const unchanged = async (bytes: Buffer) => expect((await readFile(f.lookup)).equals(bytes)).toBe(true)
+    // A live service of the actual channel is found whatever channel is named, by the escape and the helper alike.
+    const live = path.join(f.state, "service-local.json")
+    await writeFile(live, "{}")
+    const otherChannel = f.args.map((item, at) => (f.args[at - 1] === "--channel" ? "other" : item))
+    await expect(run(["renew", ...otherChannel])).rejects.toThrow("service-local.json")
+    await expect(run(escape("disable-startup", { "--channel": "other" }))).rejects.toThrow("service-local.json")
+    await rm(live)
+    await unchanged(original)
     // The data and config folders moved aside, as during a repair: the escape does not need them.
     await rename(path.join(f.home, "data"), path.join(f.home, "data-aside"))
     await rename(path.join(f.home, "config"), path.join(f.home, "config-aside"))
@@ -244,6 +287,42 @@ check(
     await unchanged(marker)
     expect(await run(escape("enable-startup"))).toMatchObject({ type: "enabled" })
     await unchanged(original)
+  },
+)
+
+test.skipIf(!caseSensitiveFolders)(
+  "N-T-ESCAPE: a case-twin home's state is another home's, refused unchanged; an alias of the right state is accepted",
+  async () => {
+    const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-peer-helper-"))
+    peerStore.stubWalk = true
+    try {
+      // Two stopped homes whose names differ only in case (Windows: inside a case-sensitive folder), both enrolled.
+      const folder = await sensitiveFolder(path.join(root, "twins"))
+      const first = await fixture(folder, "Fixture-twin")
+      const second = await fixture(folder, "fixture-twin")
+      for (const home of [first, second])
+        expect(await run(["enroll", ...home.args])).toMatchObject({ type: "enrolled", reused: false })
+      const before = await Promise.all([first, second].map((home) => readFile(home.lookup)))
+      const escape = (action: string, state: string) => [
+        action,
+        ...["--home-root", first.home, "--state-root", state, "--vault", first.vault, "--channel", "local"],
+        "--confirm-stopped",
+      ]
+      await expect(run(escape("disable-startup", second.state))).rejects.toThrow(
+        "The state folder does not belong to the commissioned home",
+      )
+      expect(await Promise.all([first, second].map((home) => readFile(home.lookup)))).toEqual(before)
+      // Opposite: the right state named through an alias resolves to it, and the escape proceeds and restores.
+      const alias = path.join(root, "Fixture-state-alias")
+      await symlink(first.state, alias, windows ? "junction" : "dir")
+      expect(await run(escape("disable-startup", alias))).toMatchObject({ kind: "disabled-startup" })
+      expect(await run(escape("enable-startup", alias))).toMatchObject({ type: "enabled" })
+      expect(await Promise.all([first, second].map((home) => readFile(home.lookup)))).toEqual(before)
+    } finally {
+      peerStore.stubWalk = false
+      if (!windows) await chmod(root, 0o700)
+      await rm(root, { recursive: true, force: true })
+    }
   },
 )
 
