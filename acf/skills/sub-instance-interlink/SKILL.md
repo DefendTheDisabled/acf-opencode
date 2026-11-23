@@ -21,7 +21,7 @@ Use your host's native subagent delegation for ordinary same-service work and th
 
 Use `oc-interlink-v2.ts` in this skill's directory (`$IL2`) with the `bunfig.toml` next to it (`$ILCFG`). It reaches a session by ID and never starts, restarts or stops an unowned home's service. For an owned scratch home, run the driver from the checkout you want to test and commit your source changes before launch. Run every command for that generation with the driver copy that created it, named in the receipt. See **Owned scratch homes** in `references/instance-lifecycle-v2.md`.
 
-In the PowerShell examples, set `$IL2` to the driver's absolute path and `$ILCFG` to `Join-Path (Split-Path -Parent $IL2) 'bunfig.toml'`; use Bun 1.4.4.
+In the PowerShell examples, set `$IL2` to the driver's absolute path and `$ILCFG` to `Join-Path (Split-Path -Parent $IL2) 'bunfig.toml'`. See [Source and Bun for local launches](references/instance-lifecycle-v2.md#source-and-bun-for-local-launches) for the Bun requirement.
 
 ```powershell
 bun "--config=$ILCFG" --no-env-file --no-install $IL2 send --session $SID '…'              # a message: taken in at the session's next step, busy or not
@@ -117,7 +117,7 @@ Before calling an interlinked session stalled, failed, or complete:
 
 Tracked viewers use Windows Terminal (`wt`), the default when no terminal option is set. If it is unavailable or the user's preference does not allow it, continue headless; do not open a substitute window.
 
-Managed scratch lifecycle and HTTP commands cover Windows and Linux (Ubuntu 24.04 on WSL2 with native Linux Bun 1.4.4). Tracked viewers, `watch`, `focus` and `repair-dependency` are Windows-only. On Linux use `--headless` or `--async` for a task: the ordinary synchronous task defaults to a managed watch and is unsupported there. An operator can attach a native client in their own Linux terminal as described in the reference; it is not a tracked viewer or evidence of an Interlink viewer acknowledgment or blocker. Linux retirement is graceful only: if exit cannot be proved, the generation stays held for its owner.
+Managed scratch lifecycle and HTTP commands cover Windows and Linux (Ubuntu 24.04 on WSL2 with native Linux Bun). Tracked viewers, `watch`, `focus` and `repair-dependency` are Windows-only. On Linux use `--headless` or `--async` for a task: the ordinary synchronous task defaults to a managed watch and is unsupported there. An operator can attach a native client in their own Linux terminal as described in the reference; it is not a tracked viewer or evidence of an Interlink viewer acknowledgment or blocker. Linux retirement is graceful only: if exit cannot be proved, the generation stays held for its owner.
 
 ## Error recovery
 

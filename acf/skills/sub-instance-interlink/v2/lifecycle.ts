@@ -70,7 +70,7 @@ export async function killOwnedTree(child: Identity, excluded: number[], launch:
 }
 // One syscall boundary, injectable only in fixture mode. No optional production recovery backend.
 export type Runtime = { probes: Platform; death: ProcessProbe; absent: (pid: number) => Promise<boolean>;
-  launch: (scratchParent: string) => LaunchDescription; build: (directory?: string, launch?: LaunchDescription) => Promise<Build>; spawn: (command: string[], env: NodeJS.ProcessEnv, home: string,
+  launch: (scratchParent: string) => LaunchDescription; build: typeof validateBuild; spawn: (command: string[], env: NodeJS.ProcessEnv, home: string,
     kind: "runner" | "service", generation: string) => Child; kill: (child: Identity, excluded: number[]) => Promise<KillProof>;
   now: () => number; sleep: (ms: number) => Promise<void>; fetcher?: Fetcher }
 function runtime(injected?: Runtime, launch?: LaunchDescription): Runtime {
@@ -453,7 +453,7 @@ export async function serverRunner(home: string, instanceId: string, generation:
         runner.processStartedAtMs >= lease.allocator.processStartedAtMs &&
         await effects.death(lease.allocator.pid, lease.allocator.processStartedAtMs) === "alive-match" &&
         (lease.runnerPid === undefined || lease.runnerPid === runner.pid), "runner PID/start/source/allocator lineage unknown")
-      const build = await effects.build(lease.build.packageDir, lease.launch)
+      const build = await effects.build(lease.build.packageDir, lease.launch, { quietBunNote: true })
       demand(exact(build, lease.build), "source changed before child launch")
       lease.runnerPid = runner.pid; lease.runner = runner
       lease.state = "starting"; await saveHome(lock, state!)
