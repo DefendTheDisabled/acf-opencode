@@ -365,57 +365,50 @@ export type Owned = {
   readonly startedAt: number
   birth?: Birth
   birthFailure?: "unavailable" | "mismatch"
-  /** Set only with `birthFailure: "unavailable"`, and only when the child was not running when its birth read failed. */
+  /** Set only with `birthFailure: "unavailable"`, and only when the retained handle was terminal at the birth result. */
   exitAtFailure?: ExitAtFailure
   binding?: Registration
   intendedCrash?: boolean
 }
 
 /**
- * Why a child whose birth could not be read may still be accounted for by its retained handle alone ("handle-only").
- * - `at-failure`: the retained handle had already observed the exit when the read returned, whatever the read's result.
- * - `absent-then-exit`: the read found no live process at the PID. The retained handle keeps that PID from reuse, so
- *   the system saw this child already gone (on Linux an exited, unreaped child reads as a zombie). The handle must then
- *   observe the exit within `settleMs`.
- * A read error while the handle has not observed the exit gives nothing: that child may be running unwitnessed, and its
- * receipt refuses handle-only.
+ * Why a child whose birth could not be read may still be accounted for by its retained handle alone ("handle-only"):
+ * the retained handle already held a terminal status (exit code or signal) when the controller handled the birth read's
+ * result, sampled in the same reaction that first handles it (no settle, no second sample). It does not date an earlier
+ * OS query. A child whose handle was not terminal then gets nothing, whatever happens later: it may have been running
+ * unwitnessed, and capture refuses it as handle-only.
  */
 export type ExitAtFailure = {
   readonly read: "absent" | "error"
-  readonly order: "at-failure" | "absent-then-exit"
+  readonly order: "terminal-at-birth-result"
   readonly code: number | null
   readonly signal: string | null
-  readonly afterReadMs: number
 }
 
-type Exiting = Pick<Bun.Subprocess, "exitCode" | "signalCode" | "exited">
+type Exiting = Pick<Bun.Subprocess, "exitCode" | "signalCode">
 
-const signalOf = (child: Exiting) => (child.signalCode === null ? null : String(child.signalCode))
+/** Synchronous: the handle's own recorded terminal status now, or nothing. */
+export function terminalAt(child: Exiting, read: "absent" | "error"): ExitAtFailure | undefined {
+  const code = child.exitCode
+  const signal = child.signalCode === null ? null : String(child.signalCode)
+  if (code === null && signal === null) return
+  if (code !== null && signal !== null) return
+  return { read, order: "terminal-at-birth-result", code, signal }
+}
 
-export async function exitAtFailure(
+/**
+ * Settles a birth read, sampling the handle inside the reaction that first handles a missing birth (`absent`) or a
+ * failed read (`error`). A found birth needs no sample.
+ */
+export function classifyBirthRead(
+  reading: Promise<Birth | undefined>,
   child: Exiting,
-  read: "absent" | "error",
-  settleMs = 2_000,
-): Promise<ExitAtFailure | undefined> {
-  const at = performance.now()
-  const ended = () => child.exitCode !== null || child.signalCode !== null
-  if (ended()) return { read, order: "at-failure", code: child.exitCode, signal: signalOf(child), afterReadMs: 0 }
-  if (read === "error") return
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const settled = await Promise.race([
-    child.exited.then(() => true),
-    new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), settleMs))),
-  ]).finally(() => clearTimeout(timer))
-  if (!settled || !ended()) return
-  return {
-    read,
-    order: "absent-then-exit",
-    code: child.exitCode,
-    signal: signalOf(child),
-    afterReadMs: Math.round(performance.now() - at),
-  }
+): Promise<{ birth?: Birth; exitAtFailure?: ExitAtFailure }> {
+  return reading.then(
+    (birth) => (birth ? { birth } : { exitAtFailure: terminalAt(child, "absent") }),
+    () => ({ exitAtFailure: terminalAt(child, "error") }),
+  )
 }
-
 export type Launch = {
   readonly argv: string[]
   readonly entry: string
@@ -796,14 +789,11 @@ export class Homes {
         const owned: Owned = { process: child, home, log, startedAt }
         this.#children.push(owned)
         created?.(owned)
-        let read: "absent" | "error" = "absent"
-        const birth = await readBirth(child.pid, this.run.systemRoot).catch(() => {
-          read = "error"
-          return undefined
-        })
+        const settled = await classifyBirthRead(readBirth(child.pid, this.run.systemRoot), child)
+        const birth = settled.birth
         if (!birth) {
           owned.birthFailure = "unavailable"
-          owned.exitAtFailure = await exitAtFailure(child, read)
+          owned.exitAtFailure = settled.exitAtFailure
         } else if (
           birth.parent !== process.pid ||
           !namesEntry(birth, expectedEntry) ||
