@@ -3,7 +3,7 @@ import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first
 import { COPY_CLOSED, plans, type Plan, type Step } from "../peer/h/plans"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
   copyCase, downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, wakeBoot,
-  windowPlan } from "./tranche-operands"
+  stepBudget, windowPlan } from "./tranche-operands"
 
 /** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
 function changed(name: Plan["case"], edit: (steps: Step[]) => void): Plan {
@@ -244,6 +244,18 @@ test("K's downgrade plans: the reviewed sequences pass; a moved pre-K boot, chan
   expect(() => validateDowngrade(changed("K-FI-S72", (steps) => {
     steps.push({ step: "start", home: "b", boot: { build: "pre-K" } })
   }))).toThrow()
+})
+
+test("a step's one budget: settlement is charged to it, and a status poll after it is spent fails", () => {
+  let clock = 1_000
+  const left = stepBudget(240_000, () => clock)
+  expect(left("start")).toBe(240_000)
+  // Notices, reply and idle took most of the window: the poll gets only what is left.
+  clock += 230_000
+  expect(left("the copy notices")).toBe(10_000)
+  // An over-budget settlement followed by an immediately true status still fails: no fresh allowance.
+  clock += 10_000
+  expect(() => left("settling the polled session")).toThrow("window was spent by settling the polled session")
 })
 
 test("K's copy plans: the wired sequences pass; a changed operand, moved copy or second copy is refused", () => {

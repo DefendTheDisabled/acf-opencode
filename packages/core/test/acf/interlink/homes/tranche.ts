@@ -28,7 +28,7 @@ import {
   ClockWatch, type Clocks, type derivedFact, judgeOrder, pairGuard, STOPPED_TIME_TOLERANCE_MS, storedIDs, type StoredIDs, storedTimes,
   timedOutcome, type TimedFact, watchSummary,
 } from "./stopped-times"
-import { copyCase, downgradeFamily, failureFact, foundSession, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
+import { copyCase, downgradeFamily, failureFact, foundSession, stepBudget, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
   preKPermit, receiverCrashCut, resolvePlanArgs,
   s74LocalProbes, s74PeerProbes, selectedSide, steppedExchange, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
 
@@ -236,6 +236,8 @@ export class TrancheDriver {
   /** NH10 exposed: the killed task u's own stored in-flight claim and the reserved start r, from A's stopped file. */
   #nh10?: { readonly u: string; readonly r: string }
   #exposedRestart?: { readonly unserved: Response; readonly call: string }
+  /** Each copy-plan `until`: K's budget and the whole measured span, settlement included. */
+  readonly #untilSpans: { as: string | null; session: string; budget: number; spent: number }[] = []
   #copyRestarted = false
   #serial = 0
 
@@ -731,10 +733,10 @@ export class TrancheDriver {
    * Answered copy-plan notices: the scripted model's own match (and the alternative it names), the recipient idle, then
    * the exact notice and its successful reply selected by native identity, re-run unchanged on the stopped file.
    */
-  private async settleCopyNotices(side: Side, recipient: string | undefined, within: number) {
+  private async settleCopyNotices(side: Side, recipient: string | undefined, within: number | (() => number)) {
     const due = this.#copyNotices.filter((notice) => notice.side === side && (recipient === undefined || notice.recipient === recipient))
     for (const notice of due) {
-      const observed = await seen(this.model, notice.label, within)
+      const observed = await seen(this.model, notice.label, typeof within === "function" ? within() : within)
       const option = notice.options.length === 1 ? notice.options[0] : notice.options.find((value) => value.name === observed.alternative)
       requireFact(option, "The copy notice's waking input matched none of its designed alternatives")
       await idle(this.home(side), notice.recipient)
@@ -1007,7 +1009,7 @@ export class TrancheDriver {
     }
     await writeNew(path.join(this.homes.run.privateDir, "copy-proof.json"), {
       boots: copy.boots.map(({ enrolled, leased, child }) => ({ enrolled, leased, pid: child.process.pid, birth: child.birth })),
-      off: off ?? null, restart: restart ?? null,
+      off: off ?? null, restart: restart ?? null, untils: this.#untilSpans,
     })
   }
 
@@ -2034,18 +2036,24 @@ export class TrancheDriver {
       }
       case "until": {
         const args = resolvePlanArgs(step.args, this.observation, this.sessions)
+        // One monotonic budget from entering the step: K's `within` bounds everything the step waits on.
+        const started = performance.now()
+        const left = stepBudget(step.within)
         // K's copy plans poll sessions their homes' notices and returns wake: answer those first, so no status poll's
-        // turn shares a request with one (each is a distinct exact cue), then poll.
-        if (copyCase(this.caseID)) {
+        // turn shares a request with one (each is a distinct exact cue), then poll, all within the same budget.
+        const copied = copyCase(this.caseID)
+        if (copied) {
           const id = prepared(step.session)
-          await this.settleCopyNotices(side, id, step.within ?? 60_000)
+          await this.settleCopyNotices(side, id, () => left("the copy notices"))
           await this.settle(side, id)
         }
         const result = await until(async () => {
           const { result } = await this.call(side, prepared(step.session), "session_status", args)
           requireFact(result.state === "completed", "Native status poll did not complete")
           return meets(step.until, result.output) ? result : undefined
-        }, step.within, "K's status predicate")
+        }, copied ? left("settling the polled session") : step.within, "K's status predicate")
+        if (copied) this.#untilSpans.push({ as: step.as ?? null, session: step.session, budget: step.within,
+          spent: Math.round(performance.now() - started) })
         if (step.as) {
           this.status[step.as] = result.output
           this.#attestTool(side, step.as, result, "session_status")

@@ -298,7 +298,9 @@ export function downgradeSteps(plan: Plan) {
       case "revert": return `revert:${step.home}:${step.session}:${step.action}${step.action === "stage" ? `:${step.at}` : ""}`
       case "call": {
         const args = step.args as Record<string, unknown>
-        return `call:${step.home}:${step.session}:${step.tool}:${String(args.kind)}${"target_project" in args ? ":start" : ""}:${step.as}`
+        // An Interlink send by its kind; a read-only status call by its whole canonical arguments.
+        const what = step.tool === "interlink" ? `${String(args.kind)}${"target_project" in args ? ":start" : ""}` : canonicalText(args)
+        return `call:${step.home}:${step.session}:${step.tool}:${what}:${step.as}`
       }
       case "until": return `until:${step.home}:${step.session}:${step.as ?? ""}:${JSON.stringify(step.args)}:${JSON.stringify(step.until)}`
       // The copy plans' own steps.
@@ -356,7 +358,7 @@ const downgradePlans: Partial<Record<Plan["case"], readonly string[]>> = {
     "start:b:k.end.after-fence/hold/once",
     "reached:b:k.end.after-fence",
     "session:b:b.view",
-    "call:b:b.view:session_status:undefined:b.proof.held",
+    'call:b:b.view:session_status:{"mode":"peers"}:b.proof.held',
     "release:b:k.end.after-fence",
     peersDone, "stop:b", "read:b:b.k",
     "start:b:pre-K", "elapse:10000", "stop:b", "read:b:b.prek",
@@ -461,6 +463,8 @@ const copyPlans: Partial<Record<Plan["case"], readonly string[]>> = {
     "reply:a:Fixture held:text",
     "call:b:b.caller:interlink:task:inbound",
     "settle:a:a.holder",
+    // K a9522254f9: A looks b.holder up while B is up, on the same A boot that writes the owed task.
+    'call:a:a.caller:session_status:{"mode":"session","service":{"fact":"b.service"},"sessionIDs":[{"session":"b.holder"}]}:b.holder.known',
     "stop:b",
     "call:a:a.caller:interlink:task:owed",
     "stop:a", "read:a:a.copied", "copy:a:copy",
@@ -505,7 +509,7 @@ const copyPlans: Partial<Record<Plan["case"], readonly string[]>> = {
 /** The copy plans' behaviour digests (`downgradeBehaviour`) at K's `7bf700a0ed`: any changed operand is refused. */
 const copyDigests: Partial<Record<Plan["case"], string>> = {
   "K-FI-END-COPY-OWNER": "4e6ca7e309f1c186baa5a3e5d28500e3798f46607a2d72c2a9072fb4a5a9d1e5",
-  "K-FI-NH10": "fe94db5c7f3abdfa57ae3b161db26dc934e3603b67bb607754f6371ee05e6895",
+  "K-FI-NH10": "bcfc8823ba254031a5094bb53d8cd11b69a648b0c7d1431a2e196aae89f4b41e",
   "K-FI-NH10 exposed": "ec15433f89b342f5b97cb6a7a856b406838972ccd4c6aa974bc0bc1e7baceb9f",
 }
 
@@ -522,6 +526,19 @@ export function nFixtureOperand(step: Step) {
   if (step.step !== "n-fixture" || "home" in step || step.of !== "a" || step.name !== "later-profile-end")
     throw new Error("Only A's later profile end, named by `of`, is a commissioned N fixture")
   return "a" as const
+}
+
+/**
+ * One monotonic budget for a whole plan step, from the moment it is taken: each later wait asks for what is left,
+ * and a wait asked for after the budget is spent fails the step rather than starting a fresh allowance.
+ */
+export function stepBudget(within: number, now: () => number = () => performance.now()) {
+  const started = now()
+  return (what: string) => {
+    const left = within - (now() - started)
+    if (left <= 0) throw new Error(`K's ${within} ms window was spent by ${what}`)
+    return left
+  }
 }
 
 /** Refuse an extended plan before allocating homes rather than partially acting on a later tranche. */
