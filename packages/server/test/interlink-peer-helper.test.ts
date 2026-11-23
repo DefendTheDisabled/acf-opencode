@@ -2,7 +2,17 @@
 // The real store is wrapped by ./fixture/interlink-peer-store (fixture cuts and the labelled Windows walk stub).
 import { expect, mock, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import * as fsPromises from "node:fs/promises"
 import {
   chmod,
@@ -916,6 +926,24 @@ check(
   },
   !caseSensitiveFolders,
 )
+
+check("N-T-HELPER: the database shape is checked again under the held lease", async (root) => {
+  const a = await home(root, "Fixture-A")
+  await writeFile(a.database, "fixture")
+  const second = path.join(a.data, "Fixture-second.db")
+  // After the read-only preflight passed and before the lease is taken, the database gains a second name.
+  peerStore.cut = (name) => {
+    if (name === "vault-resolved" && !existsSync(second)) linkSync(a.database, second)
+  }
+  expect(await refusal(run("enroll", a))).toBe(
+    "The service database file has other names (hard links). In 1a the database must be one regular file under one name inside this home. An enrolled start would turn this home's links off, so nothing was enrolled.",
+  )
+  peerStore.cut = undefined
+  expect(await exists(a.lookup)).toBe(false)
+  // Opposite: one name again, and it enrolls.
+  unlinkSync(second)
+  expect(await run("enroll", a)).toMatchObject({ type: "enrolled", reused: false })
+})
 
 check(
   "N-T-HELPER/M3: a vault in a case-twin of the home is a separate tree and is accepted; inside the home is not",
