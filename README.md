@@ -110,9 +110,9 @@ session, and any subagent it is waiting on, but not those background subagents: 
 back to the session can start it again. If the session is then idle and the client still sees subagents running under
 it, interrupting again stops them; the hint can say `interrupt subagents` (or `stop subagents` in `opencode mini`). If a
 result has already started the session again, the next interrupt follows these rules afresh. Otherwise, and always in
-the desktop app, an interrupt stops the session and its running subagents in one step. Upstream's interrupt stops only
-the session and leaves its background subagents running. [ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the full
-rules.
+the desktop app, an interrupt stops the session and its running subagents in one step. Upstream's interrupt stops the
+session and any subagent it is waiting on, but leaves background subagents running.
+[ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the full rules.
 
 #### Model profiles
 
@@ -135,8 +135,15 @@ A task's answer comes back to the sender as a tracked reply, and OpenCode keeps 
 through Stop, undo and restarts. Interlink must be on in both sessions' projects, and both sessions must run on the same
 OpenCode background service, the one process that holds your sessions and that your windows connect to; `interlink`
 permission rules decide which agents may reach which. Limits on how much two agents can send each other stop an exchange
-from running unchecked. OpenCode also labels input from your terminal or a script with its origin, as far as it can
-identify it, so agents can tell it apart from each other's messages; `interlink.marker: false` turns these labels off.
+from running unchecked. When Interlink and its origin labels are on for a session, OpenCode labels the prompts it admits
+over HTTP by their route, so agents can tell your messages apart from each other's: the message box of the full TUI or
+`opencode mini`, OpenCode's command line (`opencode run` or automatically sent start-up text, sender not identified), an
+Interlink script, or an unidentified program. A label does not verify the sender; `interlink.marker: false` turns these
+labels off.
+
+![Interlink messages in the full TUI, collapsed and expanded](docs/images/interlink-message-collapsed-expanded.png)
+
+_Two Interlink messages in the full TUI: one collapsed to its header, one expanded to show its sender, time and text._
 
 This is what lets ACF work as a team of leads rather than one hierarchy under one session: leads in different projects
 hand each other work and get answers back while their own work goes on. This fork's first release was prepared that way,
@@ -147,12 +154,14 @@ _User Tasks: off unless `interlink.user_tasks` is `true`, and they need Interlin
 them on. When a primary agent needs the user's attention, it can assign the user a task asynchronously and keep working;
 `interlink` permission rules for `@user` set which agents may (ACF's example configuration allows its Principal, the
 lead role among ACF's agents). In the full TUI (OpenCode's full-screen terminal interface, not `opencode mini` or the
-web app), a count on the home screen and a strip above each session's prompt show your open User Tasks, and the command
-palette's *User Tasks* entry lists them. Choosing one opens its session at the **Interlink: User Task to the user**
-entry, with the agent's full explanation directly below it. Once you have chosen a task, your next message to that
-session's agent from the full TUI completes it, whatever it says, while User Tasks are on in that session's project; a
-message sent without choosing the task first completes nothing. The agent that assigned a task can also cancel it. [User
-Tasks in detail](docs/acf/interlink.md#user-tasks) covers the rest.
+web app), a count on the home screen and a notice banner above each session's prompt show your open User Tasks, and the
+command palette's *User Tasks* entry lists them. Choosing one opens its session at the **Interlink: User Task to the
+user** entry, with the agent's full explanation directly below it. Once the service records your choice, the next
+message it accepts from the message box of the full TUI or `opencode mini` in that session completes the task, whatever
+it says, if the task is still open and User Tasks are on there; without a recorded choice, a message completes nothing,
+and automatically sent start-up text, `opencode run` and the full TUI's automatic resend after you choose *Subscribe* in
+its *Free limit reached* dialog never do. The agent that assigned a task can also cancel it. [User Tasks in
+detail](docs/acf/interlink.md#user-tasks) covers the rest.
 
 _In development: Interlink networking._ Its design is approved, and its first phase is being built: it will link
 separate OpenCode homes on one computer, over loopback with mutual TLS. A home is a set of configuration, data and state
@@ -168,7 +177,11 @@ through its agents' tasks and subagents, ordered by recent activity, and marks s
 question waiting for you. Its other views list the background shell commands of the session and its subagents, and the
 current session's terminals. From the window you can interrupt a shell command, a running subagent, or the subagents
 still running under an idle one; session rows follow the same interrupt rules as the prompt
-([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)).
+([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)). With `session.pending_asks` on in `cli.json`, the notice
+banner above the prompt can show pending permission requests and session questions. In a top session's view, the banner
+leaves out requests and questions from that session and its known subagents, since that view's own prompt area shows
+them; in a subagent's view, the banner can include those from its own family too. Choose a permission request to answer
+it here, or a question to open its family's top session view.
 
 ### Unattended work
 
