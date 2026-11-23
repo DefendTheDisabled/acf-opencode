@@ -157,16 +157,18 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
       return { result, set: InterlinkPeerMerge.setOf(result.view, row, at) }
     }
 
-    /** A final notice to the row's owner (K 4.2 F8): a native pending row decided in the caller's transaction. */
-    const tell = Effect.fnUntraced(function* (row: OutRow, text: string, passive: boolean) {
+    /**
+     * A final notice to the row's owner (K 4.2 F8): a native pending row decided in the caller's transaction. Decided
+     * once per row by default. `ending`: a relationship end's notice (slice 8, F10), whose transition in the same
+     * transaction already guards it, so an earlier notice on the row (an expiry's, a delivery's) never suppresses it;
+     * the user was told the outcome could still come while the relationship lasted (K 4.2).
+     */
+    const tell = Effect.fnUntraced(function* (row: OutRow, text: string, passive: boolean, ending = false) {
       if ((yield* base.store.get(row.local_session)) === undefined) return undefined
-      const told = yield* rowPart.tellOnce({
-        kind: "delivery",
-        recipient: row.local_session,
-        task: row.id,
-        text,
-        passive,
-      })
+      const input = { kind: "delivery" as const, recipient: row.local_session, task: row.id, text, passive }
+      const told: Notified | undefined = ending
+        ? { recipient: row.local_session, id: yield* rowPart.notice(input) }
+        : yield* rowPart.tellOnce(input)
       if (told !== undefined) yield* setOut(row.id, { told: told.id })
       return told
     })
@@ -980,14 +982,15 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part, limi
                 return undefined
               }
               const text = InterlinkText.peer.outcome.ended(row, serverOf(row), at, exposed, cause)
-              return yield* tell((yield* outRow(row.id))!, text, false)
+              return yield* tell((yield* outRow(row.id))!, text, false, true)
             }),
           ),
         )
       }
+      // Only the rows this run closed are collected, so a repeated end tells nothing more.
       for (const ids of copied.values()) {
         const first = (yield* outRow(ids[0]!))!
-        told.push(yield* atomically(tell(first, InterlinkText.peer.outcome.copied(ids), false)))
+        told.push(yield* atomically(tell(first, InterlinkText.peer.outcome.copied(ids), false, true)))
       }
       yield* admit(told)
     })

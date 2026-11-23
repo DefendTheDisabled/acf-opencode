@@ -327,3 +327,51 @@ routes.live("revival waits for the sweep, and the pair that ended never revives 
     expect(yield* made.lifetime.apply(PEER, CONTEXT, NEXT)).toBe("revived")
   }),
 )
+
+/**
+ * K-T-ENDNOTICE (slice 8, F10; CP-ocp-115 run `win-h-nh10-exposed-03`): an uncertain task expired, its view still
+ * open, and its caller told its return "can still reach you while the relationship lasts" (K 4.2). The relationship's
+ * end then owes that caller a notice of its own, whatever notice the row already had.
+ */
+const expiredOpen = (cause: "copy" | "other") =>
+  Effect.gen(function* () {
+    const caller = yield* session
+    const made = yield* parts("linked", { validity: validityDouble(() => valid).read })
+    const row = yield* write(made, caller)
+    yield* set(made, row.id, { delivery: "uncertain", attempts: 1, first_sent_at: 1, expires_at: 1 })
+    expect(yield* made.dispatch.expire()).toBe(1)
+    const before = yield* texts(made, caller)
+    expect(before).toHaveLength(1)
+    expect(before[0]).toContain("can still reach you while the relationship lasts")
+    expect((yield* outRow(made, row.id))?.task_state).toBe("open")
+    const done = yield* made.lifetime.end(PEER, CONTEXT, cause, { what: cause })
+    expect(done).toBe(true)
+    expect((yield* outRow(made, row.id))?.task_state).toBe("closed")
+    const after = yield* texts(made, caller)
+    // A repeated end closes nothing more, so tells nothing more.
+    yield* made.lifetime.end(PEER, CONTEXT, cause, { what: cause })
+    return { row, after, again: yield* texts(made, caller) }
+  })
+
+routes.live(
+  "K-T-ENDNOTICE pair: a copy's notice reaches the caller of a task whose expiry already told it; a repeated end tells it once",
+  () =>
+    Effect.gen(function* () {
+      const { row, after, again } = yield* expiredOpen("copy")
+      expect(after).toHaveLength(2)
+      expect(after[1]).toContain("This home is a copy of another")
+      expect(after[1]).toContain(row.id)
+      expect(again).toEqual(after)
+    }),
+)
+
+routes.live(
+  "K-T-ENDNOTICE pair, another end: the relationship's end is told after the expiry's notice too, and once",
+  () =>
+    Effect.gen(function* () {
+      const { after, again } = yield* expiredOpen("other")
+      expect(after).toHaveLength(2)
+      expect(after[1]).not.toEqual(after[0])
+      expect(again).toEqual(after)
+    }),
+)
