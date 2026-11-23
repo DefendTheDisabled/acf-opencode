@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { lstat, readFile, readdir, readlink, realpath } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { type Build, type LaunchDescription, type ViewerRootHints, DRIVER, GIT_PROFILE_PATHS, VIEWER_ROOT_ENVS, assertCreatingDriver, checkoutRoot, isLocalAbsolute,
-  noRedirect, pathWithin, samePath, scratchRoot, validateLaunch } from "./state.ts"
+  authorityPath, exactPath, exactWithin, noRedirect, sameAuthorityPath, scratchRoot, validateLaunch } from "./state.ts"
 import { systemPowerShell } from "./windows.ts"
 import { linuxHost } from "./linux.ts"
 import { demand, record } from "./wire.ts"
@@ -22,7 +22,6 @@ const NEVER_DESCEND = new Set(["node_modules", ".git"])
 const CONFIG = /^(?:package\.json|[tj]sconfig[^/]*\.json|bunfig\.toml)$/i
 const LOAD = /\.(?:[cm]?[jt]s|jsx|tsx|jsonc?|node|wasm|css|svg|html|txt|md|sql|ya?ml|ps1)$/i
 const repoPath = (root: string, file: string) => process.platform === "win32" ? relative(root, file).replaceAll("\\", "/") : relative(root, file)
-const pathKey = (path: string) => process.platform === "win32" ? path.toLowerCase() : path
 
 export function requireManagedHost(): void {
   demand(process.platform === "win32" || process.platform === "linux", "Managed scratch supports Windows and Linux (tested on Windows 10 and Ubuntu 24.04 under WSL2)")
@@ -68,7 +67,7 @@ export function captureLaunch(scratchParent: string): LaunchDescription {
   const gitConfig = Object.fromEntries(Object.entries(GIT_PROFILE_PATHS).flatMap(([key, name]) =>
     process.env[name] === undefined ? [] : [[key, process.env[name]]]))
   return validateLaunch({ version: 1, driver: realpathSync.native(DRIVER), bun, bunVersion: Bun.version, ...(git ? { git } : {}), powershell,
-    path: dirs.filter((dir, index) => dirs.findIndex((other) => samePath(dir, other)) === index).join(delimiter), scratchRoot: scratchParent,
+    path: [...new Set(dirs)].join(delimiter), scratchRoot: scratchParent,
     gitConfig, ...(rg ? {} : { ripgrepMissing: true }), ...(linux ? { linux } : {}) })
 }
 let notedMissingRipgrep = false
@@ -153,9 +152,7 @@ async function inventory(root: string) {
   const candidate = new Map<string, string>()
   const add = (directory: string, name: string) => {
     const rel = repoPath(root, join(directory, name))
-    const key = pathKey(rel)
-    demand(!candidate.has(key) || candidate.get(key) === rel, `source custody: ambiguous source path ${rel}`)
-    candidate.set(key, rel)
+    candidate.set(rel, rel)
   }
   const checkDirectory = async (file: string, optional: boolean) => {
     const type = await lstat(file).catch((error: unknown) => {
@@ -163,7 +160,8 @@ async function inventory(root: string) {
       throw error
     })
     if (!type) return false
-    demand(type.isDirectory() && !type.isSymbolicLink() && samePath(file, await realpath(file)), `source custody: redirected or non-directory source path ${repoPath(root, file)}`)
+    demand(type.isDirectory() && !type.isSymbolicLink() && await authorityPath(file).then((actual) => exactWithin(root, actual), () => false),
+      `source custody: redirected or non-directory source path ${repoPath(root, file)}`)
     return true
   }
   const configs = async (directory: string, tree = false) => {
@@ -231,17 +229,39 @@ async function inventory(root: string) {
   } finally { clearTimeout(timer) }
 }
 
-function compareCandidates(candidate: Map<string, string>, index: string) {
-  const tracked = new Map<string, string>(), hidden = new Set<string>()
+// Windows may spell the same directory differently from Git's index. List the index, not the filesystem,
+// without case-sensitive pathspecs there; only the already-bounded set of load candidates is compared.
+const sourceIndex = (scanned: string[]) => ["ls-files", "-v", "-z", ...(process.platform === "win32" ? [] : ["--", ...scanned])]
+function uniqueCaseNames(names: Iterable<string>) {
+  const result = new Map<string, string | null>()
+  for (const name of names) {
+    const key = name.toLowerCase()
+    result.set(key, result.has(key) ? null : name)
+  }
+  return result
+}
+async function compareCandidates(root: string, candidate: Map<string, string>, index: string, tick: () => void) {
+  const tracked = new Set<string>(), hidden = new Set<string>()
   for (const row of index.split("\0").filter(Boolean)) {
     const path = row.slice(2), status = row[0]!
-    const key = pathKey(path)
-    demand(!tracked.has(key) || tracked.get(key) === path, `source custody: ambiguous tracked path ${path}`)
-    tracked.set(key, path)
-    if (status === "S" || status !== status.toUpperCase()) hidden.add(key) // skip-worktree and assume-unchanged.
+    tracked.add(path)
+    if (status === "S" || status !== status.toUpperCase()) hidden.add(path) // skip-worktree and assume-unchanged.
   }
-  return { untracked: [...candidate].filter(([key]) => !tracked.has(key)).map(([, path]) => path),
-    excludedFromStatus: [...candidate].filter(([key]) => hidden.has(key)).map(([, path]) => path) }
+  const names = process.platform === "win32" ? uniqueCaseNames(candidate.keys()) : undefined
+  const indexNames = names && uniqueCaseNames(tracked)
+  const untracked: string[] = [], excludedFromStatus: string[] = []
+  for (const path of candidate.keys()) {
+    let indexed = tracked.has(path) ? path : undefined
+    if (!indexed && names?.get(path.toLowerCase()) === path) {
+      const spelling = indexNames?.get(path.toLowerCase())
+      tick()
+      if (spelling && await sameAuthorityPath(join(root, path), join(root, spelling)).catch(() => false)) indexed = spelling
+    }
+    if (!indexed) untracked.push(path)
+    else if (hidden.has(indexed)) excludedFromStatus.push(path)
+  }
+  tick()
+  return { untracked, excludedFromStatus }
 }
 
 /** Qualification only: do not hide an untracked source candidate in a clean release proof. */
@@ -249,7 +269,8 @@ export async function checkCandidates(root: string, git: string, config?: Launch
   const start = performance.now(), { scanned, candidate } = await inventory(root)
   const left = Math.floor(10_000 - (performance.now() - start))
   demand(left > 0, "source custody: candidate walk/tracked comparison exceeded 10 seconds")
-  const { untracked, excludedFromStatus } = compareCandidates(candidate, gitRead(git, root, ["ls-files", "-v", "-z", "--", ...scanned], left, config))
+  const { untracked, excludedFromStatus } = await compareCandidates(root, candidate, gitRead(git, root, sourceIndex(scanned), left, config),
+    () => demand(performance.now() - start < 10_000, "source custody: candidate walk/tracked comparison exceeded 10 seconds"))
   demand(!untracked.length, `source custody: untracked load candidate ${untracked[0]}`)
   demand(!excludedFromStatus.length, `source custody: Git status excludes load candidate ${excludedFromStatus[0]}`)
   return { scanned, elapsedMs: performance.now() - start }
@@ -265,19 +286,20 @@ export async function workingSource(root: string, git: string | undefined, confi
   const add = (bytes: string | Buffer) => { digest.update(`${Buffer.byteLength(bytes)}:`); digest.update(bytes) }
   if (git) {
     const deadline = performance.now() + (budget.gitMs ?? SOURCE_SAMPLE_MS)
-    const sample = (args: string[], unborn = false) => {
+    const timeLeft = () => {
       const left = Math.floor(deadline - performance.now())
       if (left < 1) throw new GitSampleDeadline("source sampling deadline")
-      return gitBytes(git, root, args, left, config, unborn)
+      return left
     }
+    const sample = (args: string[], unborn = false) => gitBytes(git, root, args, timeLeft(), config, unborn)
     try {
-      demand(samePath(sample(["rev-parse", "--show-toplevel"]).toString().trim(), root), "driver is not in its own checkout")
+      demand(exactPath(await authorityPath(sample(["rev-parse", "--show-toplevel"]).toString().trim()), root), "driver is not in its own checkout")
       const head = sample(["rev-parse", "--quiet", "--verify", "HEAD^{commit}"], true).toString().trim()
       if (head) {
         demand(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(head), "source receipt could not identify the checkout's Git commit")
         commit = head
       }
-      const { untracked, excludedFromStatus } = compareCandidates(candidate, sample(["ls-files", "-v", "-z", "--", ...scanned]).toString())
+      const { untracked, excludedFromStatus } = await compareCandidates(root, candidate, sample(sourceIndex(scanned)).toString(), timeLeft)
       files = [...untracked, ...excludedFromStatus]
       const status = sample(["status", "--porcelain=v1", "-z", "--untracked-files=no"])
       if (commit && !status.length && !files.length) return { commit }
@@ -319,7 +341,7 @@ export async function workingSource(root: string, git: string | undefined, confi
 // A new launch is not a freeze: a bounded snapshot may be incomplete, but cannot erase evidence of a changed input
 // or replace the containing tree. A clean admission requires a second clean sample; an incomplete one is never clean.
 export function samePendingBuild(expected: Build, observed: Build): boolean {
-  if (!(samePath(expected.packageDir, observed.packageDir) && samePath(expected.entry, observed.entry) && samePath(expected.preload, observed.preload))) return false
+  if (!(exactPath(expected.packageDir, observed.packageDir) && exactPath(expected.entry, observed.entry) && exactPath(expected.preload, observed.preload))) return false
   if (expected.source?.digest === "unavailable") return observed.source?.state !== "no-git" &&
     !(expected.commit && observed.commit && expected.commit !== observed.commit)
   if (!expected.source || !observed.source) return !expected.source && !observed.source && expected.commit === observed.commit
@@ -350,18 +372,18 @@ export function checkNativeBun(packageManager: unknown, actual: string, quiet = 
 
 export async function validateBuild(directory?: string, selected?: LaunchDescription, options?: { quietBunNote?: boolean }): Promise<Build> {
   const launch = selected ?? captureLaunch(scratchRoot())
-  assertCreatingDriver(launch)
-  demand(samePath(await realpath(process.execPath), launch.bun) && Bun.version === launch.bunVersion, "launch must use its recorded canonical Bun executable/version")
-  const root = resolve(dirname(launch.driver), "..", "..", "..")
-  demand(samePath(launch.driver, join(root, SKILL, "oc-interlink-v2.ts")), "driver is not in the bundled checkout layout")
+  await assertCreatingDriver(launch)
+  demand(exactPath(await realpath(process.execPath), await authorityPath(launch.bun)) && Bun.version === launch.bunVersion, "launch must use its recorded canonical Bun executable/version")
+  const driver = await authorityPath(launch.driver), root = resolve(dirname(driver), "..", "..", "..")
+  demand(exactPath(driver, await authorityPath(join(root, SKILL, "oc-interlink-v2.ts"))), "driver is not in the bundled checkout layout")
   // Only the containing checkout may claim a commit. An archive nested in someone's Git repo is still an archive.
   const hasGit = await lstat(join(root, ".git")).then(() => true, (error: unknown) => {
     if (record(error)?.code === "ENOENT") return false
     throw error
   })
   const git = hasGit ? launch.git : undefined
-  const packageDir = join(root, "packages", "cli"), entry = join(packageDir, "src", "index.ts")
-  if (directory !== undefined) demand(isAbsolute(directory) && samePath(await realpath(directory).catch(() => ""), packageDir),
+  const packageDir = await authorityPath(join(root, "packages", "cli")), entry = await authorityPath(join(packageDir, "src", "index.ts"))
+  if (directory !== undefined) demand(isAbsolute(directory) && exactPath(await realpath(directory).catch(() => ""), packageDir),
     "--package-dir must match this driver's checkout; invoke the other checkout's own driver")
   for (const file of TRACKED) {
     const full = join(root, file)
@@ -373,7 +395,9 @@ export async function validateBuild(directory?: string, selected?: LaunchDescrip
   const manifest = record(JSON.parse(await readFile(join(packageDir, "package.json"), "utf8")))
   demand(manifest?.name === "@opencode/cli", "containing checkout must provide @opencode/cli source")
   const preload = await realpath(join(root, "packages", "tui", "node_modules", "@opentui", "solid", "scripts", "preload.js"))
-  demand(pathWithin(join(root, "node_modules"), preload) || pathWithin(join(root, "packages", "tui", "node_modules"), preload),
+  const dependencies = await Promise.all([join(root, "node_modules"), join(root, "packages", "tui", "node_modules")]
+    .map((path) => authorityPath(path).catch(() => undefined)))
+  demand(dependencies.some((path) => path !== undefined && exactWithin(path, preload)),
     "installed native preload escapes the containing checkout; perform the fork's frozen install there")
   demand((await lstat(preload)).isFile(), "installed native preload is not a regular file")
   const source = await workingSource(root, git, launch.gitConfig)

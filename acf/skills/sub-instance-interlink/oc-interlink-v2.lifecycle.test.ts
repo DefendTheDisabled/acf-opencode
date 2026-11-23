@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
 import { chmod, mkdir, readFile, readdir, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { type HomeState, type Identity, type ServerLease, DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, VIEWER_STATE_HOME_ENV,
   LockConflict, acquireLock, assertFreshHome, canonicalJson, currentServer, ensureStateRoot, homeDirectory, nativeFile, readHome, releaseLock, saveHome,
   scratchHome, validateHomeState, withLock } from "./v2/state.ts"
@@ -27,6 +27,7 @@ const BUN = join(TEST_ROOT, "fixture-tools", process.platform === "win32" ? "bun
 const CLI = DRIVER
 const windowsTest = process.platform === "win32" ? test : test.skip
 const linuxTest = process.platform === "linux" ? test : test.skip
+const caseTest = process.platform === "linux" || process.env.OPENCODE_INTERLINK_V2_TEST_CASE_TWINS === "1" ? test : test.skip
 const empty = { expectedInstanceId: null, expectedGeneration: null, expectedTransitionVersion: null }
 const password = "FAKE_CONNECTION_PASSWORD_C3_NOT_A_CREDENTIAL"
 const pendingForever = new Promise<number>(() => {})
@@ -169,6 +170,28 @@ async function fixture(ready = true, fresh = false) {
   return { home, database, project, root, state, lease, launch, watch, child, runner, processes, control, pending, effects,
     target, retire, recover, writeState, writeRegistration, registration }
 }
+
+caseTest("case twins: recovery releases only the actual home reservation", async () => {
+  for (const good of [false, true]) {
+    const f = await fixture(), file = join(f.root, "ports", "port_28920.json")
+    const twin = join(dirname(f.home), basename(f.home).replace(/^c3/, "C3"))
+    await mkdir(twin)
+    f.processes.delete(f.child.pid); f.processes.delete(f.runner.pid); f.control.dropListener = true
+    const alias = process.platform === "win32" ? f.home[0]!.toLowerCase() + f.home.slice(1) : f.home
+    const source = JSON.parse(await readFile(file, "utf8"))
+    const borrowed = JSON.stringify({ ...source, home: good ? alias : twin })
+    await writeFile(file, borrowed)
+    if (good) {
+      await expect(f.recover()).resolves.toMatchObject({ recovered: true, state: "released" })
+      expect(existsSync(file)).toBe(false)
+    } else {
+      await expect(f.recover()).rejects.toThrow("port reservation changed; preserved")
+      expect(await readFile(file, "utf8")).toBe(borrowed)
+    }
+    expect(f.control.killed).toEqual([])
+    expect(f.control.pty).toBe(0)
+  }
+})
 
 const otherBoot = (boot: string) => `${boot[0] === "0" ? "1" : "0"}${boot.slice(1)}`
 const useEarlierBoot = (lease: ServerLease) => {

@@ -3,21 +3,21 @@
 // Source-checkout cut: every executable, argument vector, root and PATH a viewer uses is rebuilt ONLY from the launch description
 // recorded in its own mark, never from a later caller, Windows Terminal or runner environment, and only by the checkout copy
 // (creating driver) that wrote it.
-import { mkdir, open, readFile, readdir, rm, stat } from "node:fs/promises"
+import { mkdir, open, readFile, readdir, realpath, rm, stat } from "node:fs/promises"
 import { randomInt } from "node:crypto"
 import { dirname, basename, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { type Ledger, readLedger, validateLedger } from "../oc-interlink-v2.ts"
 import { commandMatches, scratchEnvironment, validateBuild, windowsTokens } from "./lifecycle.ts"
 import { assertCreatingDriver, bunArgv, captureLaunch, checkoutRoot, nativeArgv, noteMissingRipgrep, samePendingBuild } from "./source.ts"
-import { type Platform, Target, platform, readRegistration } from "./target.ts"
+import { type Platform, Target, platform, readRegistration, sameRegistrationSpelling } from "./target.ts"
 import { type Fetcher, demand, record, sid, stable } from "./wire.ts"
 import { checkPowerShellPolicy, WINDOWS_ONLY } from "./windows.ts"
 import { ensureWorkOwner, requireWorkOwner, resolveWatchWorkDir, workBase } from "./work-dir.ts"
 import { type WindowEffects, captureWatchWindow, focusRecordedWatches, focusWatchWindow, watchWindowName } from "../watch-window.ts"
 import { type Build, type ClientMark, type HomeState, type Identity, type LaunchDescription, type Lock, type ProcessProbe, type WatchDescriptor,
-  STATE_ROOT_ENV, VIEWER_ROOT_ENVS, TEST_MODE_ENV, TEST_ROOT_ENV, atomicJson, defaultProcessProbe, ensureStateRoot, homeDirectory, id, nativeFile,
-  noRedirect, pathWithin, readHome, requireStateRoot, samePath, saveHome, scratchRoot, sourceReceipt, stateRoot, validateClientMark, viewerRootHints, withLock } from "./state.ts"
+  STATE_ROOT_ENV, VIEWER_ROOT_ENVS, TEST_MODE_ENV, TEST_ROOT_ENV, assertTestPaths, atomicJson, authorityPath, defaultProcessProbe, ensureStateRoot, exactPath, homeDirectory, id, nativeFile,
+  noRedirect, pathWithin, readHome, requireStateRoot, sameAuthorityPath, sameNativePath, samePath, saveHome, scratchRoot, sourceReceipt, stateRoot, validateClientMark, viewerRootHints, withLock } from "./state.ts"
 
 export const WATCH = fileURLToPath(import.meta.url)
 export const ATTACH = fileURLToPath(new URL("./launch/attach-watch.ps1", import.meta.url))
@@ -79,7 +79,7 @@ const CONFIG_FLAG = "--config="
  * running the real entry, so a runner started that way would silently never run.
  */
 export function bunRecipe(launch: LaunchDescription, argv: string[] = bunArgv(windowsLaunch(launch))): string[] {
-  demand(argv.length === 4 && samePath(argv[0] ?? "", launch.bun) && argv[1]!.startsWith(CONFIG_FLAG) && isAbsolute(argv[1]!.slice(CONFIG_FLAG.length)) &&
+  demand(argv.length === 4 && sameNativePath(argv[0] ?? "", launch.bun) && argv[1]!.startsWith(CONFIG_FLAG) && isAbsolute(argv[1]!.slice(CONFIG_FLAG.length)) &&
     argv[2] === "--no-env-file" && argv[3] === "--no-install",
     "recorded Bun recipe is not the shipped [bun, --config=<file>, --no-env-file, --no-install] form (a separate '--config <file>' token runs the file as the entry)")
   return argv
@@ -111,12 +111,16 @@ export type ClientPaths = ReturnType<typeof clientPaths> & { config?: string }
 export async function homeClientConfig(registrationFile: string, owned: boolean): Promise<string | undefined> {
   if (owned) return undefined
   const home = dirname(dirname(dirname(registrationFile)))
-  if (!samePath(registrationFile, nativeFile(home))) return undefined
+  if (!sameRegistrationSpelling(registrationFile, nativeFile(home))) return undefined
+  const unaliased = (file: string) => realpath(file).then((actual) => sameRegistrationSpelling(file, actual), () => false)
+  // A linked external state folder proves the native registration, not that the adjacent client settings belong to it.
+  if (!await unaliased(registrationFile)) return undefined
   const config = join(home, "config")
   if (process.env[TEST_MODE_ENV] === "1") demand(process.env[TEST_ROOT_ENV] && pathWithin(process.env[TEST_ROOT_ENV]!, config),
     "TEST SAFETY: home client settings outside explicit test root")
   const settings = join(config, "opencode")
-  if (!await noRedirect(settings).then(() => true, () => false)) return undefined
+  if (!await unaliased(settings)) return undefined
+  await assertTestPaths([settings])
   return await stat(settings).then((item) => item.isDirectory(), () => false) ? config : undefined
 }
 export function clientEnvironment(paths: ClientPaths, build: Build, inherited: NodeJS.ProcessEnv, launch: LaunchDescription): NodeJS.ProcessEnv {
@@ -142,24 +146,24 @@ export async function ownedViewerHints(item: WatchMark, target: Target): Promise
   const scratch = item.watch.launch.scratchRoot
   const proved = !!origin && origin.state === "listening" && origin.generation === item.originGeneration && origin.generation === target.address.generation &&
     origin.instanceId === item.watch.instanceId && origin.instanceId === target.address.instanceId && origin.nativeID === target.address.nativeID &&
-    samePath(origin.controlRoot, item.watch.controlRoot) && samePath(origin.launch.scratchRoot, scratch) &&
-    pathWithin(scratch, home) && !samePath(scratch, home) && samePath(item.watch.registrationFile, nativeFile(home))
+    await sameAuthorityPath(origin.controlRoot, item.watch.controlRoot) && await sameAuthorityPath(origin.launch.scratchRoot, scratch) &&
+    await sameAuthorityPath(dirname(home), scratch) && await sameAuthorityPath(item.watch.registrationFile, nativeFile(home))
   if (!proved) return {}
   await requireStateRoot(item.watch.controlRoot) // The recorded control root is the public one, by its own marker.
   return viewerRootHints(item.watch.controlRoot, scratch, item.watch.registrationFile)
 }
-function mark(value: ClientMark | undefined): WatchMark {
+async function mark(value: ClientMark | undefined): Promise<WatchMark> {
   const item = validateClientMark(value)
   demand(item.watch, "client has no source-bound watch descriptor")
   windowsLaunch(item.watch.launch)
-  assertCreatingDriver(item.watch.launch) // Another checkout's viewer record is never read, repaired or focused by this copy.
+  await assertCreatingDriver(item.watch.launch) // Another checkout's viewer record is never used, repaired or focused by this copy.
   demand(item.watch.testRoot === undefined ? process.env[TEST_MODE_ENV] !== "1" : process.env[TEST_MODE_ENV] === "1" &&
-    process.env[TEST_ROOT_ENV] && samePath(item.watch.testRoot, process.env[TEST_ROOT_ENV]!), "fixture client requires the SAME explicit test-mode root")
+    process.env[TEST_ROOT_ENV] && await sameAuthorityPath(item.watch.testRoot, process.env[TEST_ROOT_ENV]!), "fixture client requires the SAME explicit test-mode root")
   return item as WatchMark
 }
 /** Whether THIS copy created the record's launch. A record another checkout wrote is none of this copy's business. */
-const created = (value: ClientMark): boolean => {
-  try { assertCreatingDriver(value.watch!.launch); return true } catch { return false }
+const created = async (value: ClientMark): Promise<boolean> => {
+  try { await assertCreatingDriver(value.watch!.launch); return true } catch { return false }
 }
 type Where = { home?: string; root?: string; key?: string }
 /** The one external layout Target.ledgerDirectory produces: <control root>/targets/<target key>/work.json. */
@@ -168,14 +172,15 @@ async function checkedFile(file: string): Promise<Where> {
   demand(isAbsolute(file) && ["servers.json", "work.json"].includes(basename(file)), "watch requires the existing exact ledger")
   if (process.env[TEST_MODE_ENV] === "1") demand(process.env[TEST_ROOT_ENV] && pathWithin(process.env[TEST_ROOT_ENV]!, file),
     "TEST SAFETY: watch ledger outside explicit test root")
-  await noRedirect(file)
+  await assertTestPaths([file])
+  file = await authorityPath(file)
   if (basename(file) === "servers.json") {
     const home = dirname(dirname(file))
-    demand(samePath(dirname(file), homeDirectory(home)), "home ledger path differs")
+    demand(exactPath(dirname(file), await authorityPath(homeDirectory(home))), "home ledger path differs")
     return { home }
   }
   const key = basename(dirname(file)), root = dirname(dirname(dirname(file)))
-  demand(/^[a-f0-9]{64}$/.test(key) && samePath(file, externalLedgerFile(root, key)), "external ledger is not <control root>/targets/<target>/work.json")
+  demand(/^[a-f0-9]{64}$/.test(key) && exactPath(file, await authorityPath(externalLedgerFile(root, key))), "external ledger is not <control root>/targets/<target>/work.json")
   await requireStateRoot(root) // The known public control root's marker, before anything under it is read or changed.
   return { root, key }
 }
@@ -183,11 +188,11 @@ async function checkedFile(file: string): Promise<Where> {
 async function bindMark(where: Where, state: HomeState | Ledger | undefined, item: WatchMark): Promise<void> {
   if (where.home) {
     const origin = (state as HomeState | undefined)?.generations.find((lease) => lease.generation === item.originGeneration)
-    demand(origin && samePath(origin.controlRoot, item.watch.controlRoot), "viewer control root differs from its home generation's recorded control root")
+    demand(origin && await sameAuthorityPath(origin.controlRoot, item.watch.controlRoot), "viewer control root differs from its home generation's recorded control root")
     await requireStateRoot(item.watch.controlRoot)
     return
   }
-  demand(item.watch.targetKey === where.key && samePath(item.watch.controlRoot, where.root!), "viewer record belongs to a different control root or target than this ledger path")
+  demand(item.watch.targetKey === where.key && await sameAuthorityPath(item.watch.controlRoot, where.root!), "viewer record belongs to a different control root or target than this ledger path")
 }
 async function edit<T>(file: string, run: (clients: ClientMark[], lock: Lock) => Promise<T>, seed?: Target): Promise<T> {
   const where = await checkedFile(file) // Exact layout and known root BEFORE the lock directory can be created.
@@ -211,7 +216,7 @@ export async function readWatch(file: string, dependency: string): Promise<Watch
   const state = where.home ? await readHome(where.home) : validateLedger(JSON.parse(await readFile(file, "utf8")))
   const found = (state as HomeState | Ledger | undefined)?.clients?.find((item) => item.dependencyId === dependency)
   demand(found, "exact client dependency missing")
-  const item = mark(found)
+  const item = await mark(found)
   await bindMark(where, state, item)
   return item
 }
@@ -219,7 +224,7 @@ async function update(file: string, expected: WatchMark, change: (current: Watch
   return edit(file, async (clients) => {
     const current = clients.find((item) => item.dependencyId === expected.dependencyId)
     demand(current, "client disappeared; no replacement publication")
-    const selected = mark(current)
+    const selected = await mark(current)
     demand(stable(selected.watch) === stable(expected.watch) && selected.originGeneration === expected.originGeneration,
       "client source tuple changed")
     const before = structuredClone(selected)
@@ -238,6 +243,7 @@ function rootMarker(item: WatchMark, disposable: boolean) {
 async function prepare(item: WatchMark, owned: boolean): Promise<ClientPaths> {
   const config = await homeClientConfig(item.watch.registrationFile, owned)
   const paths: ClientPaths = { ...clientPaths(item.watch.controlRoot, item.watch.targetKey, item.dependencyId, process.env, item.watch.workDir), ...(config ? { config } : {}) }
+  await assertTestPaths([paths.persistent, paths.disposable])
   if (item.watch.workDir) await requireWorkOwner(item.watch.workDir)
   for (const disposable of [false, true]) {
     const root = disposable ? paths.disposable : paths.persistent
@@ -265,7 +271,7 @@ async function prepare(item: WatchMark, owned: boolean): Promise<ClientPaths> {
 /** The native client's argument vector: the recorded recipe's Bun flags and entry, then the session. Its flags travel in argv, not BUN_OPTIONS. */
 export function clientCommand(item: WatchMark): string[] {
   const argv = nativeArgv(item.watch.build, windowsLaunch(item.watch.launch))
-  demand(samePath(argv.at(-1) ?? "", item.watch.build.entry), "recorded native recipe must end with the native entry")
+  demand(exactPath(argv.at(-1) ?? "", item.watch.build.entry), "recorded native recipe must end with the native entry")
   return [...argv, item.watch.directory, "--server", item.watch.url, "--session", item.watch.sessionId]
 }
 /** This copy's runner, under the recorded Bun recipe, exactly as attach-watch.ps1 starts it. */
@@ -292,8 +298,8 @@ function terminalArguments(file: string, item: WatchMark): Record<string, string
 export function runnerAcknowledged(item: WatchMark, file: string, runner: Identity, shell: Identity): boolean {
   const args = windowsTokens(shell.commandLine)
   const expected = shellCommand(file, item)
-  return commandMatches(runner, watchRunnerCommand(file, item)) && samePath(shell.executable, item.watch.launch.powershell) &&
-    args?.length === expected.length && args.every((value, index) => isAbsolute(expected[index]!) ? samePath(value, expected[index]!) : value === expected[index]) &&
+  return commandMatches(runner, watchRunnerCommand(file, item)) && sameNativePath(shell.executable, item.watch.launch.powershell) &&
+    args?.length === expected.length && args.every((value, index) => isAbsolute(expected[index]!) ? sameNativePath(value, expected[index]!) : value === expected[index]) &&
     runner.parentPid === shell.pid && shell.processStartedAtMs >= item.watch.createdAtMs && runner.processStartedAtMs >= shell.processStartedAtMs || false
 }
 export function clientAcknowledged(item: WatchMark, child: Identity): boolean {
@@ -333,7 +339,7 @@ export async function watchPreflight(input: { packageDir?: string; terminal: str
     "scratch root": launch.scratchRoot, ...(process.env[TEST_MODE_ENV] === "1" ? { "test root": process.env[TEST_ROOT_ENV] } : {}) })
   await effects.policy(launch.powershell) // Shared read-only execution-policy check: a Group Policy block is named here, before any record exists.
   const build = await effects.build(input.packageDir, launch)
-  demand(input.packageDir === undefined || samePath(build.packageDir, input.packageDir), "explicit native client source differs from the validated checkout; nothing started")
+  demand(input.packageDir === undefined || await sameAuthorityPath(build.packageDir, input.packageDir), "explicit native client source differs from the validated checkout; nothing started")
   noteMissingRipgrep(launch)
   return { build, terminal, launch }
 }
@@ -343,18 +349,18 @@ export async function watchManaged(target: Target, input: { sessionID: string; p
   const { build, terminal, launch } = input.plan ?? await watchPreflight(input)
   demand(sid(input.sessionID) && isAbsolute(target.directory), "existing SID and absolute actual directory required")
   await target.verify()
-  demand(samePath((await target.client.getSession(input.sessionID)).location.directory, target.directory), "session actual location differs; no window spawned")
+  demand(sameNativePath((await target.client.getSession(input.sessionID)).location.directory, target.directory), "session actual location differs; no window spawned")
   await target.assertAdmission()
   const env = input.root ? { ...process.env, [STATE_ROOT_ENV]: input.root } : process.env
-  const control = stateRoot(env) // Pure: nothing is created until the checks below pass.
-  demand(samePath(control, stateRoot()), "public control root differs; use the recorded OPENCODE_INTERLINK_V2_STATE_ROOT")
+  const control = await authorityPath(stateRoot(env)) // Read-only: nothing is created until the checks below pass.
+  demand(await sameAuthorityPath(control, stateRoot()), "public control root differs; use the recorded OPENCODE_INTERLINK_V2_STATE_ROOT")
   const directory = await target.ledgerDirectory(control)
   const file = join(directory, target.address.home ? "servers.json" : "work.json")
   assertWatchArguments({ ledger: file }) // An owned home name may enter WT here. Check before even resolving/creating a work folder.
-  demand(target.address.home || samePath(file, externalLedgerFile(control, target.address.targetKey)), "external ledger path is not the target-keyed control-root ledger")
+  demand(target.address.home || await sameAuthorityPath(file, externalLedgerFile(control, target.address.targetKey)), "external ledger path is not the target-keyed control-root ledger")
   if (target.address.home) { // A viewer of an owned scratch home lives in that home's own control namespace.
     const origin = (await readHome(target.address.home))?.generations.find((lease) => lease.generation === target.address.generation)
-    demand(origin && samePath(origin.controlRoot, control), `this scratch home belongs to control root ${origin?.controlRoot ?? "(unrecorded)"}; run with that OPENCODE_INTERLINK_V2_STATE_ROOT`)
+    demand(origin && await sameAuthorityPath(origin.controlRoot, control), `this scratch home belongs to control root ${origin?.controlRoot ?? "(unrecorded)"}; run with that OPENCODE_INTERLINK_V2_STATE_ROOT`)
   }
   const workDir = await resolveWatchWorkDir(target.client)
   const item: WatchMark = { dependencyId: id("dep"), originGeneration: target.address.generation, state: "pending", watch: {
@@ -365,7 +371,7 @@ export async function watchManaged(target: Target, input: { sessionID: string; p
   assertWatchArguments(terminalArguments(file, item)) // Every Windows Terminal argument is known now: refuse before the work folder, root, record or window is touched.
   if (workDir) await ensureWorkOwner(workDir, process.env.OPENCODE_SESSION_ID)
   const root = await ensureStateRoot(env)
-  demand(samePath(root, control), "control root changed during watch setup")
+  demand(await sameAuthorityPath(root, control), "control root changed during watch setup")
   await repairReleased(file, effects) // Before this watch publishes a mark; no lock is held across exact-exit repair.
   let paths: ClientPaths | undefined
   try {
@@ -374,7 +380,7 @@ export async function watchManaged(target: Target, input: { sessionID: string; p
       return prepare(item, !!target.address.home) // Serialize first-use shared preference markers with the existing ledger lock.
     }, target) // Pending publication completes BEFORE any window/process launch.
     await target.verify() // A replaced/dead server cannot cause native missing-SID reservation at launch.
-    demand(samePath((await target.client.getSession(input.sessionID)).location.directory, target.directory), "session changed before window launch")
+    demand(sameNativePath((await target.client.getSession(input.sessionID)).location.directory, target.directory), "session changed before window launch")
     const command = [terminal, "-w", watchWindowName(item.dependencyId), "new-tab", "--", ...shellCommand(file, item)]
     // wt.exe's exit is not the native client's ACK. A slow or uncertain launcher can still open the exact window.
     await effects.open(command, clientEnvironment(paths, build, process.env, launch), paths.disposable)
@@ -407,14 +413,14 @@ export async function watchRunner(file: string, dependency: string, injected?: W
     generation: initial.originGeneration, probes: injected?.probes, fetcher: effects.fetcher })
   demand(target.address.targetKey === initial.watch.targetKey && target.address.url === initial.watch.url, "watch target tuple changed")
   // The explicit --ledger must be exactly where THIS target keeps its viewer records, as the target itself computes it.
-  demand(samePath(file, join(await target.ledgerDirectory(initial.watch.controlRoot), target.address.home ? "servers.json" : "work.json")),
+  demand(await sameAuthorityPath(file, join(await target.ledgerDirectory(initial.watch.controlRoot), target.address.home ? "servers.json" : "work.json")),
     "watch ledger is not this target's own viewer ledger")
-  demand(samePath((await target.client.getSession(initial.watch.sessionId)).location.directory, initial.watch.directory), "existing watch session/location missing")
-  const registration = await readRegistration(initial.watch.registrationFile)
+  demand(sameNativePath((await target.client.getSession(initial.watch.sessionId)).location.directory, initial.watch.directory), "existing watch session/location missing")
+  const registration = await readRegistration(target.registrationLocation)
   await target.verify() // Password is read only after native registration/identity verification; never persisted.
   const window = await effects.window?.(dependency).catch(() => undefined)
   const child = await edit(file, async (clients) => {
-    const item = mark(clients.find((value) => value.dependencyId === dependency)!)
+    const item = await mark(clients.find((value) => value.dependencyId === dependency)!)
     demand(stable(item.watch) === stable(initial.watch) && item.originGeneration === initial.originGeneration &&
       !item.runner && !item.childPid && item.state !== "released", "watch runner already admitted or tuple changed")
     item.runner = runner; item.state = "lifecycle-ambiguous"
@@ -458,9 +464,9 @@ export async function focusManaged(target: Target, sessionID: string, options?: 
   const state = target.address.home ? await readHome(target.address.home) : await readLedger(directory, target.address)
   const items = (state?.clients?.filter((item) => item.originGeneration === target.address.generation && item.state !== "released" &&
     item.watch?.targetKey === target.address.targetKey && item.watch.instanceId === target.address.instanceId &&
-    item.watch.sessionId === sessionID && samePath(item.watch.directory, target.directory)) ?? []) as WatchMark[]
+    item.watch.sessionId === sessionID && sameNativePath(item.watch.directory, target.directory)) ?? []) as WatchMark[]
   // No cross-copy focus: a record another checkout wrote is refused, never acted on or reported as absent.
-  for (const item of items) await bindMark(where, state, mark(item))
+  for (const item of items) await bindMark(where, state, await mark(item))
   const result = await focusRecordedWatches(items, defaultProcessProbe, { terminal: process.platform === "win32" ? Bun.which("wt.exe") ?? undefined : undefined, ...options })
   return { ...result, instanceId: target.address.instanceId, generation: target.address.generation, sessionId: sessionID,
     repair: result.closedDependencies.map((dependencyId) => ({ command: "repair-dependency", driver: items[0]?.watch.launch.driver, ledger: file, dependencyId })) }
@@ -485,8 +491,8 @@ async function repairReleased(file: string, effects: WatchEffects): Promise<void
       let selected = false
       try {
         // Another checkout's records are none of this copy's business: skipped without a probe, a budget slot or a warning.
-        if (!created(candidate)) continue
-        const item = mark(candidate)
+        if (!await created(candidate)) continue
+        const item = await mark(candidate)
         await bindMark(where, state, item)
         // No ACK/lineage means neither automatic nor manual repair can ever prove this mark; do not spend a probe slot on it.
         if (!item.runner || !item.child || !commandMatches(item.runner, watchRunnerCommand(file, item)) ||
