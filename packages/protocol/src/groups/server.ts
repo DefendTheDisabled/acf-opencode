@@ -34,6 +34,18 @@ export const ServerInfo = Schema.Struct({
             "Experimental: may change without compatibility guarantees. The subscription IDs of those same streams, from the same snapshot; each stream's first server.connected frame carries its own. A client whose latest own ID is the only one listed knows that no other counted stream was held at that instant. No endpoint accepts these IDs.",
         }),
       ),
+      // ACF: CP-int-015. The service's own folders, so a client of this server, such as a window's plugin, can find
+      // settings kept beside them without assuming a layout. Paths only, behind the same authentication as `paths.tmp`.
+      paths: Schema.optional(
+        Schema.Struct({
+          config: Schema.String,
+          state: Schema.String,
+          configDirs: Schema.Array(Schema.String),
+        }).annotate({
+          description:
+            "Experimental: may change without compatibility guarantees. Absolute folders this service resolved when it started. `config` and `state` are its `opencode` folders under XDG_CONFIG_HOME and XDG_STATE_HOME, or their defaults, where tools that follow those variables, plugins included, keep their settings and state. `configDirs` are the global folders Core looks in for its own configuration, in the order Core applies them, lowest priority first: OPENCODE_CONFIG_DIR when set, else `config`; then the system folder, whose managed settings override it. Each is listed whether or not it exists. Folder paths only, never file contents.",
+        }),
+      ),
     }),
   ),
 }).annotate({ identifier: "ServerInfo" })

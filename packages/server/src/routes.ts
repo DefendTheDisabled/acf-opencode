@@ -1,3 +1,4 @@
+import path from "path"
 import { Database } from "@opencode/core/database/database"
 import { V1Migration } from "@opencode/core/database/v1-migration"
 import { App } from "@opencode/core/app"
@@ -27,6 +28,7 @@ import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
 import { Mcp } from "@opencode/core/mcp/index"
 import { Global } from "@opencode/util/global"
+import { systemDirectory } from "@opencode/core/config/discovery"
 import { FSUtil } from "@opencode/util/fs-util"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -119,6 +121,23 @@ export function createEmbeddedRoutes(
   return makeRoutes(ServerAuth.Config.configLayer({ password: Option.none() }), options, () => [], overrides, instances)
 }
 
+/**
+ * ACF: CP-int-015. The service's own folders for server info, as absolute paths. `config` and `state` are the
+ * XDG-rooted folders (`Global.Path`), where plugins that follow XDG keep their settings, even when OPENCODE_CONFIG_DIR
+ * moves Core's own configuration. `configDirs` are the global folders Core's configuration discovery looks in, in the
+ * order Core applies them, lowest priority first: the global folder, then the system folder, whose managed settings
+ * load last and override it (config.ts). They are candidates: each is listed whether or not it exists. A relative
+ * folder (OPENCODE_CONFIG_DIR, or ProgramData on Windows) is given resolved against this process's working folder, as
+ * Core's own reads resolve it.
+ */
+function folders(global: Global.Interface): ServerInfo.Folders {
+  return {
+    config: path.resolve(Global.Path.config),
+    state: path.resolve(global.state),
+    configDirs: [path.resolve(global.config), path.resolve(systemDirectory())],
+  }
+}
+
 function makeRoutes<AuthError, AuthServices>(
   auth: Layer.Layer<ServerAuth.Config, AuthError, AuthServices>,
   options: ServerOptions,
@@ -190,7 +209,7 @@ function makeRoutes<AuthError, AuthServices>(
             WellKnown.Service,
           )(context),
         ),
-        ServerInfo.layer(serviceURLs, Context.get(context, Global.Service).tmp, options.app),
+        ServerInfo.layer(serviceURLs, Context.get(context, Global.Service).tmp, options.app, folders(Context.get(context, Global.Service))),
       )
       const api = HttpApiBuilder.layer(Api, { openapiPath: "/openapi.json" }).pipe(
         Layer.provide(handlers.pipe(Layer.provide(services), Layer.provide(Layer.succeed(CorsConfig, options)))),

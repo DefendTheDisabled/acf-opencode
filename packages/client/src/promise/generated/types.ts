@@ -437,7 +437,11 @@ export type ServerInfo = {
   paths: { tmp: string }
   capabilities?: { persistentPty?: boolean | undefined } | undefined
   experimental?:
-    | { eventStreamClients?: number | undefined; eventStreamIDs?: Array<ServerEventSubscriptionID> | undefined }
+    | {
+        eventStreamClients?: number | undefined
+        eventStreamIDs?: Array<ServerEventSubscriptionID> | undefined
+        paths?: { config: string; state: string; configDirs: Array<string> } | undefined
+      }
     | undefined
 }
 
