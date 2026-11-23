@@ -141,6 +141,10 @@ over HTTP by their route, so agents can tell your messages apart from each other
 Interlink script, or an unidentified program. A label does not verify the sender; `interlink.marker: false` turns these
 labels off.
 
+![Interlink messages in the full TUI, collapsed and expanded](docs/images/interlink-message-collapsed-expanded.png)
+
+_Two Interlink messages in the full TUI: one collapsed to its header, one expanded to show its sender, time and text._
+
 This is what lets ACF work as a team of leads rather than one hierarchy under one session: leads in different projects
 hand each other work and get answers back while their own work goes on. This fork's first release was prepared that way,
 across ACF's component projects. [Interlink in detail](docs/acf/interlink.md) covers delivery, the limits, the labels
