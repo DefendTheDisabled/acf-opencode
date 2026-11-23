@@ -1286,19 +1286,49 @@ routes.live(
 )
 
 routes.live(
-  "K-FI-NH12 (f): owed while off and sent once after; t2's close reaches B's caller in either designed order; a receipt written while off, a report missing at B, or two closes that woke, fails",
+  "K-FI-NH12 (f): owed while off and taken once after (one item, one acceptance, any attempts); t2's close reaches B's caller in either designed order; a receipt written while off, a report missing at B, or two closes that woke, fails",
   () =>
     Effect.gen(function* () {
       const made = yield* home
       const caller = yield* session
       const [t1, t2, t3, r1, n2] = [T, U, S, id("R1"), N]
-      // A while off, and after relinking: its return for t1 and its Stop's report for t2, owed, then sent once.
-      const atA = (delivery: "owed" | "accepted", attempts: number, decidedWhileOff = false) =>
+      const N2B = id("N2B")
+      // A while off, and after relinking: its return for t1 and its Stop's report for t2, owed, then each accepted by
+      // its last attempt. The report may take a second attempt: its first answered with no decision (B's read of the
+      // shared store busy), then N's `reachable` brought it forward (`reconcile.ts` `forward`), as in the run.
+      const atA = (
+        delivery: "owed" | "accepted",
+        attempts: number,
+        options: {
+          readonly decidedWhileOff?: boolean
+          readonly reportAttempts?: number
+          readonly attemptAfterDecision?: boolean
+        } = {},
+      ) =>
         Effect.gen(function* () {
           yield* reset(made)
-          yield* outItem(made, { id: r1, kind: "return", task: t1, delivery, attempts })
-          yield* outItem(made, { id: n2, kind: "notice", task: t2, notice_key: "close", delivery, attempts })
-          if (decidedWhileOff) yield* receipt(made.base, { id: t3, kind: "task", decision: "accepted" })
+          const sent = (tries: number) =>
+            delivery === "accepted"
+              ? {
+                  attempts: tries,
+                  first_sent_at: NOW + 100,
+                  last_attempt_at: NOW + 100 + (tries - 1) * 98,
+                  decided_at: NOW + 173 + (tries - 1) * 98,
+                }
+              : { attempts: tries }
+          yield* outItem(made, { id: r1, kind: "return", task: t1, delivery, ...sent(attempts) })
+          yield* outItem(made, {
+            id: n2,
+            kind: "notice",
+            task: t2,
+            notice_key: "close",
+            delivery,
+            ...sent(options.reportAttempts ?? attempts),
+            ...(options.attemptAfterDecision === true ? { last_attempt_at: NOW + 5_000 } : {}),
+          })
+
+          if (options.decidedWhileOff === true)
+            yield* receipt(made.base, { id: t3, kind: "task", decision: "accepted" })
           return yield* rowsNow(made)
         })
       const off = yield* atA("owed", 0)
@@ -1332,7 +1362,40 @@ routes.live(
             },
           })
           yield* delivered(made, caller, reportID)
+          yield* taken(made, reportID, "notice")
         })
+      // B's decision on A's item, once by its ID (`receive.ts` `putReceipt`, keyed by the sender's service and the ID).
+      const taken = (made: Made, itemID: string, kind: "return" | "notice") =>
+        made.base.db
+          .insert(InterlinkPeerTables.ReceiptTable)
+          .values({
+            peer_service: PEER,
+            id: itemID as never,
+            context: CONTEXT,
+            kind,
+            digest: `sha-fixture-${itemID}`,
+            decision: "accepted",
+            result: { kind: `${kind}-recorded`, itemID },
+            row_id: itemID as never,
+            epoch: 1,
+            time_created: NOW,
+          })
+          .run()
+          .pipe(Effect.orDie)
+      // B's row for A's return of t1, through native's declaration with its peer party.
+      const returnAtB = Effect.gen(function* () {
+        yield* local(made, {
+          id: r1,
+          kind: "return" as never,
+          task: t1,
+          sender_session: null,
+          recipient_session: caller,
+          admitted: "read",
+          peer_service: PEER,
+          peer_context: CONTEXT,
+        })
+        yield* taken(made, r1, "return")
+      })
       const round = (at: number, passive = false) =>
         Effect.gen(function* () {
           const notice = yield* made.rowPart.notice({
@@ -1357,7 +1420,8 @@ routes.live(
           | "quiet-round"
           | "passive-only"
           | "missing"
-          | "elsewhere",
+          | "elsewhere"
+          | "twice",
       ) =>
         Effect.gen(function* () {
           yield* reset(made)
@@ -1365,16 +1429,19 @@ routes.live(
           for (const table of [SessionInboxTable, SessionMessageTable])
             yield* made.base.db
               .delete(table)
-              .where(inArray(table.id, [n2, Q] as never))
+              .where(inArray(table.id, [n2, Q, N2B, r1] as never))
               .run()
               .pipe(Effect.orDie)
           yield* outItem(made, { id: t1, kind: "task", task_state: "returned", local_session: caller })
           yield* outItem(made, { id: t2, kind: "task", task_state: "stopped", local_session: caller })
           yield* outItem(made, { id: t3, kind: "task", local_session: caller })
+          yield* returnAtB
+          // A second close of t2 from A, under another ID: a duplicate notice B would hold beside the first.
+          if (order === "twice") yield* report(true, NOW + 1_500, N2B)
           if (order === "report" || order === "both") yield* report(false, NOW + 1_000)
           if (order === "passive-only") yield* report(true, NOW + 1_000)
           if (order === "elsewhere") yield* report(false, NOW + 1_000, Q)
-          if (order === "reconcile" || order === "late-round" || order === "quiet-round") {
+          if (order === "reconcile" || order === "late-round" || order === "quiet-round" || order === "twice") {
             yield* round(order === "late-round" ? NOW + 2_000 : NOW, order === "quiet-round")
             yield* report(true, NOW + 1_000)
           }
@@ -1392,12 +1459,40 @@ routes.live(
           ].map(([name, task]) => [name!, { id: task, kind: "task", task, service: A, delivery: "accepted" }]),
         ),
       })
-      expect(expectPass("K-FI-NH12 (f)", run).checks.at(-1)).toContain("B, report first")
+      expect(expectPass("K-FI-NH12 (f)", run).checks.join("\n")).toContain("B, report first")
       const reconciledFirst = withRows(run, { b: yield* atB("reconcile") })
-      expect(expectPass("K-FI-NH12 (f)", reconciledFirst).checks.at(-1)).toContain("B, reconcile first")
+      expect(expectPass("K-FI-NH12 (f)", reconciledFirst).checks.join("\n")).toContain("B, reconcile first")
+      // The run's shape (`win-h-nh12f-01`): reconcile first, A's report taken by its second attempt, B's first answer no
+      // decision. One item, one acceptance at B: it passes, and its check names the attempts.
+      const retried = withRows(reconciledFirst, { a: yield* atA("accepted", 1, { reportAttempts: 2 }) })
+      expect(expectPass("K-FI-NH12 (f)", retried).checks.join("\n")).toContain(
+        `A's notice for ${t2} one item, accepted by its last attempt (2 attempts`,
+      )
+      // A second item about the same close at B (a duplicate notice) fails; so does an attempt after the decision, and
+      // an item B holds no acceptance for. A cannot hold a second close report for t2: its outbox keys a task's report
+      // by (`task`, `notice_key`), unique.
+
       expectFail(
         "K-FI-NH12 (f)",
-        withRows(run, { "a.off": yield* atA("owed", 0, true) }),
+        withRows(retried, { b: yield* atB("twice") }),
+        `B: A's notice for ${t2} taken once: one acceptance and one row`,
+      )
+      expectFail(
+        "K-FI-NH12 (f)",
+        withRows(retried, { a: yield* atA("accepted", 1, { reportAttempts: 2, attemptAfterDecision: true }) }),
+        `A's notice for ${t2} one item, accepted by its last attempt`,
+      )
+      const unrecorded = yield* atB("reconcile")
+      expectFail(
+        "K-FI-NH12 (f)",
+        withRows(retried, {
+          b: { ...unrecorded, receipts: unrecorded.receipts.filter((row) => row.id !== r1) },
+        }),
+        `B: A's return for ${t1} taken once`,
+      )
+      expectFail(
+        "K-FI-NH12 (f)",
+        withRows(run, { "a.off": yield* atA("owed", 0, { decidedWhileOff: true }) }),
         "no receipt at A for B's new task",
       )
       expectFail("K-FI-NH12 (f)", withRows(run, { b: yield* atB("missing") }), "A's report recorded under its own ID")
