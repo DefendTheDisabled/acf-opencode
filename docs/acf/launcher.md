@@ -170,6 +170,13 @@ applied. A rollback does not undo files changed on disk or actions taken through
 - the value to set as `launcher` under that file's `console` key, so the ISC console's "Open in new window" opens a
   session through the launcher. It is a list of arguments that runs Bun directly, so no shell reads the folder name.
 
+The console offers _Open in new window_ only on Windows. A window it opens this way runs the current build as `acf`
+does, and is an ordinary TUI window: like any window, it waits through a busy service or a service restart and
+reconnects (see the README's [A busy service is waited for](../../README.md#a-busy-service-is-waited-for)). A build
+switch is different: the launcher never closes or reopens windows itself, and `acf-update apply` and `acf-rollback` wait
+for this home's open windows, including these, to close, listing the ones still open (windows started outside the
+launcher are not seen; see _Limits_).
+
 The launcher never writes `isc.jsonc` or your OpenCode configuration.
 
 Each OpenCode process the launcher starts that runs a build also gets that build's bundled skills, the `acf/skills`

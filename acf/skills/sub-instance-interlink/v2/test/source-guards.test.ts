@@ -2,9 +2,9 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
 import { lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
-import { captureLaunch, checkCandidates, cleanCommit, gitDiagnostic, gitRead, linuxAttachRecipe, optionalPowerShellDirectory } from "../source.ts"
-import { assertFreshHome, assertOwnedLocation, assertTestPaths, ensureStateRoot, noRedirect, pathWithin, samePath, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, viewerRootHints } from "../state.ts"
-import { TEST_ROOT, fixtureScope } from "./fixtures.ts"
+import { captureLaunch, checkCandidates, checkNativeBun, cleanCommit, gitDiagnostic, gitRead, linuxAttachRecipe, optionalPowerShellDirectory } from "../source.ts"
+import { assertFreshHome, assertOwnedLocation, assertTestPaths, ensureStateRoot, noRedirect, pathWithin, samePath, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, validateLaunch, viewerRootHints } from "../state.ts"
+import { TEST_ROOT, fixtureLaunch, fixtureScope } from "./fixtures.ts"
 
 const scope = fixtureScope("source")
 beforeAll(scope.setup)
@@ -18,6 +18,51 @@ async function temp(parent = scope.root): Promise<string> {
   return result
 }
 afterEach(async () => { for (const root of owned.splice(0)) { await noRedirect(root); await rm(root, { recursive: true }) } })
+
+test("the checkout declares the compatibility floor, not the release-tested advisory baseline", () => {
+  expect(() => checkNativeBun("bun@1.4.4", "1.4.3", true)).toThrow("requires Bun 1.4.4 or newer within ^1.4.4; found Bun 1.4.3")
+  checkNativeBun("bun@1.4.4", "1.4.5", true)
+  expect(() => checkNativeBun("bun@1.5.3", "1.4.4", true)).toThrow("requires Bun 1.5.3 or newer within ^1.5.3")
+  checkNativeBun("bun@1.5.3", "1.5.4", true)
+  expect(() => checkNativeBun("bun@1.4.4", "2.0.0", true)).toThrow("within ^1.4.4; found Bun 2.0.0")
+  checkNativeBun("bun@1.4.4", "1.4.4", true)
+  checkNativeBun("bun@1.4.4", "1.4.10", true)
+  checkNativeBun("bun@1.4.4", "1.14.0", true)
+  for (const malformed of [undefined, "npm@1.4.4", "bun@", "bun@01.4.4", "bun@1.4.4-01", "bun@1.4.4 || 2"]) {
+    expect(() => checkNativeBun(malformed, "1.4.4", true)).toThrow("packageManager declaration")
+  }
+})
+
+test("Bun prereleases follow upstream's default caret semantics, without a canary override", () => {
+  expect(() => checkNativeBun("bun@1.4.4", "1.4.5-canary.2", true)).toThrow("within ^1.4.4")
+  checkNativeBun("bun@1.4.5-canary.1", "1.4.5-canary.2", true)
+  checkNativeBun("bun@1.4.5-canary.1", "1.4.5", true)
+  expect(() => checkNativeBun("bun@1.4.5-canary.1", "1.4.6-canary.1", true)).toThrow("within ^1.4.5-canary.1")
+  checkNativeBun("bun@1.4.4", "1.4.4+build.2", true)
+  expect(() => checkNativeBun("bun@1.4.4+sha512.test", "1.4.3", true)).toThrow("within ^1.4.4; found Bun 1.4.3")
+  checkNativeBun("bun@1.4.4+sha512.test", "1.4.5", true)
+  const original = fixtureLaunch(scope.scratch)
+  expect(validateLaunch({ ...original, bunVersion: "1.4.4+build.2" }).bunVersion).toBe("1.4.4+build.2")
+})
+
+test("only one newer-Bun advisory goes to stderr, not JSON stdout or quiet runner rechecks", async () => {
+  const root = await temp(), config = join(root, "bunfig.toml"), script = join(root, "bun-version.ts")
+  await writeFile(config, '[install]\nauto = "disable"\n', { flag: "wx" })
+  await writeFile(script, `
+    const { checkNativeBun } = await import(${JSON.stringify(new URL("../source.ts", import.meta.url).href)})
+    checkNativeBun("bun@1.4.4", "1.4.4")
+    checkNativeBun("bun@1.4.4", "1.4.4+build.2")
+    checkNativeBun("bun@1.4.4", "1.4.5", true)
+    checkNativeBun("bun@1.4.4", "1.4.10")
+    checkNativeBun("bun@1.4.4", "1.4.10")
+    console.log(JSON.stringify({ accepted: true }))
+  `, { flag: "wx" })
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== "BUN_OPTIONS"))
+  const result = Bun.spawnSync([process.execPath, `--config=${config}`, "--no-env-file", "--no-install", script], { cwd: root, env, timeout: 8_000 })
+  if (result.exitCode !== 0) throw new Error(`Compatibility probe failed: ${result.stderr.toString()}`)
+  expect(result.stdout.toString().trim()).toBe('{"accepted":true}')
+  expect(result.stderr.toString().trim().split(/\r?\n/)).toEqual(["Interlink: Bun 1.4.10 is newer than the release-tested Bun 1.4.4."])
+})
 
 test("an appearing DB parent needs a fresh canonical proof, not just a successful lstat", async () => {
   const root = await temp(TEST_ROOT), config = join(root, "bunfig.toml"), script = join(root, "path-race.test.ts")

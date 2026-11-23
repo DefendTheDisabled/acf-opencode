@@ -336,7 +336,7 @@ async function stopped(home: Home) {
     (response) => `listening (${response.status})`,
     (error: { readonly code?: string }) => error.code,
   )
-  expect(["ConnectionRefused", "ECONNREFUSED"]).toContain(outcome)
+  expect(["ConnectionRefused", "ECONNREFUSED"]).toContain(String(outcome))
 }
 
 async function snapshot(home: Home) {

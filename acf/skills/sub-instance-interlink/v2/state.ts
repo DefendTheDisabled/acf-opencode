@@ -444,7 +444,7 @@ export const checkoutRoot = (build: Build) => resolve(build.packageDir, "..", ".
 export function validateLaunch(value: unknown): LaunchDescription {
   const launch = record(value)
   demand(launch?.version === 1 && ["driver", "bun", "git", "scratchRoot"].every((key) => typeof launch[key] === "string" && isLocalAbsolute(launch[key] as string)) &&
-    typeof launch.bunVersion === "string" && /^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(launch.bunVersion) && typeof launch.path === "string" &&
+    typeof launch.bunVersion === "string" && /^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?$/i.test(launch.bunVersion) && typeof launch.path === "string" &&
     launch.path.split(process.platform === "win32" ? ";" : ":").every(isLocalAbsolute) &&
     Object.keys(launch).every((key) => ["version", "driver", "bun", "bunVersion", "git", "powershell", "path", "scratchRoot", "gitConfig", "linux"].includes(key)),
     "missing/malformed public launch description; no daily or foreign record adoption")
