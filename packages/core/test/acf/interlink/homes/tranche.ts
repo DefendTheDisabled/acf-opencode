@@ -2,8 +2,6 @@
 import path from "node:path"
 import { fixtureClock, type ClockStamp, type CutEvent } from "../../../../../cli/script/interlink-homes-controls"
 import { s74PromptDelay, type FirstTaskPromptEvent } from "../../../../../cli/script/interlink-homes-first-prompt"
-import { peerDefaults } from "../../../../src/acf/interlink/contract"
-import { defaults as networkDefaults } from "../../../../src/acf/interlink/network/settings"
 import { InterlinkNetworkText } from "../../../../src/acf/interlink/network/text"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { offline, type KRows } from "../peer/h/read"
@@ -13,15 +11,16 @@ import { links, meets, verdicts, type Observation } from "../peer/h/verdicts"
 import {
   armTool, type Attested, attestedRecord, canonicalJSON, countedNotices, firstTurn, fixtureProjectID, idle, liveNoticeFacts, nativeNotice,
   nativeNoticeCandidates, nativeNoticeReceipt,
-  nativePeerRecipient, nativeReplyBetween, nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool,
+  nativePeerRecipient, nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool,
   startedInProject, stopFixtureTurn, stoppedAttestation, stoppedRestartReceipt, waitForFirstNoSend,
 } from "./assert"
 import { type ClockBeacon, controlled, countedCuts, type enrolledReference, holdRegistry, holdRegistryStopped, laterProfileEnd,
   liveIncarnation, peerHelper, signedFixtureAddress, windowCuts } from "./control"
 import { ForcedFixtureStop, type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
-import { acceptedCancelReply, cancelOutcomeItem, type CancelText, isReconcileNotice, matchesFixtureInput, matchesNotice, matchesReconcileReturn,
+import { type CancelText, isReconcileNotice, matchesFixtureInput, matchesNotice, matchesReconcileReturn,
   type Intent, type Side, type Tool, type scriptedModel } from "./model"
+import { cancelContinuation, cancelRetryWindow, cancelTexts, settleCancelOutcome } from "./cancel"
 import { CaseInconclusive, digest } from "./report"
 import { s74Timing } from "./s74-timing"
 import {
@@ -80,8 +79,6 @@ type CancelProof = {
   readonly shape: "inline" | "pending"
   readonly result: ToolResult
 }
-// One scheduled retry and its normal complete attempt; includes K's transport margin and local model/receipt overhead.
-const cancelRetryWindow = peerDefaults.retrySteps[0]! + networkDefaults.attemptMs + 5_000
 type Response = {
   readonly side: Side
   readonly cue: string
@@ -810,13 +807,7 @@ export class TrancheDriver {
       this.model.enqueue("b", { label: title, cue: { role: "title", text: reply.cue }, reply: { text: "Fixture H start title" } })
     }
     const cancelRetry: CancelText | undefined = typeof args.cancel === "string"
-      ? {
-          task: args.cancel,
-          accepted: InterlinkText.peer.outcome.cancelled(args.cancel, this.home("b").name, {
-            kind: "cancelled", at: "2000-01-01T00:00:00.000Z", input: { kind: "withdrawn-before-read" },
-          }),
-          pending: InterlinkText.peer.withdrawn.requested(args.cancel, this.home("b").name),
-        }
+      ? cancelTexts(args.cancel, this.home("b").name)
       : undefined
     const strict = strictCue(this.caseID)
     armTool(this.model, side, label, { role: strict ? "fixture-input" : "user", text: label },
@@ -842,17 +833,13 @@ export class TrancheDriver {
   }
 
   private async settleCancel(id: string, label: string, side: Side, expected: CancelText) {
-    const complete = await seen(this.model, `${label}-Complete`)
-    const shape = complete.cancelShape
-    requireFact(shape, "No observed exact native cancel continuation shape")
-    this.facts["cancel.shape"] = shape
-    if (this.caseID === "K-H-RETRY")
-      requireFact(shape === "pending" && this.#guards.has("guard"), "Expected the exact pending cancel reply while the registry guard is held")
-    if (this.caseID === "K-H-RETRY control")
-      requireFact(shape === "inline" && !this.#guards.size, "Expected the free-guard inline cancel control")
-    const result = await settleTool(this.home(side), id, this.model, label, "interlink")
-    requireFact(result.state === "completed" && result.output === expected[shape === "inline" ? "accepted" : "pending"],
-      "Persisted cancel tool result disagrees with the exact scripted continuation")
+    const { shape, result } = await cancelContinuation(this.home(side), id, this.model, label, expected, (shape) => {
+      this.facts["cancel.shape"] = shape
+      if (this.caseID === "K-H-RETRY")
+        requireFact(shape === "pending" && this.#guards.has("guard"), "Expected the exact pending cancel reply while the registry guard is held")
+      if (this.caseID === "K-H-RETRY control")
+        requireFact(shape === "inline" && !this.#guards.size, "Expected the free-guard inline cancel control")
+    })
     requireFact(!this.#cancel, "This plan permits only one native cancellation proof")
     this.#cancel = { side, caller: id, label, expected, shape, result }
     // The held-guard plan now executes its real release step. Other cases keep the original inline/pending behaviour.
@@ -866,15 +853,7 @@ export class TrancheDriver {
     if (this.#cancelNotice !== undefined) return this.#cancelNotice
     requireFact(!this.#guards.size, "The retry notice must be observed after releasing the real registry guard")
     const { side, caller, label, expected, shape, result } = proof
-    const outcome = await seen(this.model, shape === "inline" ? `${label}-Complete` : `${label}-Complete-Accepted`, within)
-    const item = outcome.noticeItem
-    requireFact(item, "The real cancel case did not name its accepted native notice item")
-    const home = this.home(side)
-    await idle(home, caller)
-    const notice = await nativeNoticeReceipt(home, caller, item,
-      (text) => cancelOutcomeItem(text, expected.task, expected.accepted) === item,
-      shape === "inline" ? "Fixture completed" : acceptedCancelReply)
-    if (shape === "pending") await nativeReplyBetween(home, caller, result.message, notice.seq, "Fixture completed")
+    const { item, notice } = await settleCancelOutcome(this.home(side), caller, this.model, label, expected, shape, result.message, within)
     this.#cancelOutcomeItem = item
     this.facts["cancel.notice.seq"] = notice.seq
     this.facts["cancel.notice.at"] = notice.time

@@ -4,7 +4,7 @@ import { expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { type Attested, noticeFacts, stoppedAttestation } from "./assert"
+import { type Attested, canonicalJSON, comparedLive, comparedStopped, noticeFacts, stoppedAttestation } from "./assert"
 
 const tool = (metadata: unknown, status = "completed", name = "session_status") => ({ type: "tool", id: "FixtureCall1", name,
   state: { status, content: [{ type: "text", text: "Links to other services: on." }], metadata } })
@@ -120,5 +120,16 @@ test("a malformed stopped row is reported as that input's own difference, alongs
     expect(results[1]).toBeUndefined()
   }, (db) => {
     db.query("INSERT INTO session_part VALUES ('prt_1', 'ses_x', 'msg_inline', 'tool', 'FixtureCall1', '{not json')").run()
+  })
+})
+test("the reported digests use the compared projection: equal values show equal forms, a changed one does not", async () => {
+  await withDatabase((file) => {
+    const forms = (entries: Attested[]) => stoppedAttestation(file, entries).map((result) =>
+      [canonicalJSON(comparedLive(result.entry)), canonicalJSON(comparedStopped(result.stopped))] as const)
+    for (const [left, right] of forms([live, notice, count(["msg_notice"])])) expect(left).toBe(right)
+    const [changedTool, changedNotice] = forms([{ ...live, output: "Links to other services: off." }, { ...notice, text: "Other" }])
+    expect(changedTool[0]).not.toBe(changedTool[1])
+    expect(changedNotice[0]).not.toBe(changedNotice[1])
+    expect(comparedStopped(undefined)).toBeNull()
   })
 })

@@ -37,7 +37,6 @@ export type Intent = {
     | { readonly role: "title"; readonly text: string; readonly peer?: FixtureInputCue["peer"] }
     | { readonly role: "tool"; readonly after: string }
     | { readonly role: "native-restart"; readonly after: string }
-    | { readonly role: "cancel-outcome"; readonly after: string; readonly task: string; readonly text: string }
     | CancelContinuation
     | AcceptedCancelNotice
     | NoticeCue
@@ -99,7 +98,7 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
         if (noticeItem) cancelShape = "inline"
       }
     }
-  } else if (cue.role === "cancel-outcome" || cue.role === "accepted-cancel-notice") {
+  } else if (cue.role === "accepted-cancel-notice") {
     noticeItem = cancelOutcomeItem(text, cue.task, cue.text)
   }
   const matches = (() => {
@@ -128,8 +127,6 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
       }
       case "cancel-continuation": return cancelShape !== undefined
       case "accepted-cancel-notice": return noticeItem !== undefined
-      // The canonical smoke's dedicated inline outcome; do not broaden it to accept a pending acknowledgement.
-      case "cancel-outcome": return matchedCall(messages.findLast((message) => message.role === "tool")) && noticeItem !== undefined
     }
   })()
   if (!matches) throw new Error("Latest native input does not match the scripted case cue")

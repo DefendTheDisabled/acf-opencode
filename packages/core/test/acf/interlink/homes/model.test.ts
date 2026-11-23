@@ -191,29 +191,6 @@ test("the native title wrapper cannot consume the started session's first-turn c
   expect(() => matchIntent(ordinary, title)).toThrow("Latest native input")
 })
 
-test("the cancel continuation requires its actual tool ID and its exact native outcome", () => {
-  const outcome = "Fixture withdrawal before read"
-  const task = "msg_000000FixtureTask"
-  const cancel = "msg_000000FixtureCancel"
-  const intent: Intent = {
-    label: "FixtureCancelDone",
-    cue: { role: "cancel-outcome", after: "FixtureCancel", task, text: outcome },
-    reply: { text: "Fixture end" },
-  }
-  const input = (id: string, text: string) => ({
-    ...body,
-    messages: [
-      ...body.messages,
-      { role: "tool", tool_call_id: "FixtureCall7", content: "Fixture tool result" },
-      { role: "user", content: `[Interlink notice · task ${id} · 2000-01-01 00:00 +00:00]\n${text}` },
-    ],
-  })
-  expect(matchIntent(input(cancel, outcome), intent, 7)).toEqual({ remoteField: true, noticeItem: cancel })
-  expect(() => matchIntent(input(cancel, outcome), intent, 8)).toThrow("Latest native input")
-  expect(() => matchIntent(input(task, outcome), intent, 7)).toThrow("Latest native input")
-  expect(() => matchIntent(input(cancel, "Fixture failure notice"), intent, 7)).toThrow("Latest native input")
-})
-
 test("an H cancel distinguishes exact inline success from pending plus a separately observed notice", () => {
   const task = "msg_000000FixtureTarget"
   const item = "msg_000000FixtureCancel"

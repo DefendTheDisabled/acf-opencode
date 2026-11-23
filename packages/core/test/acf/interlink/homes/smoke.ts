@@ -2,6 +2,7 @@ import path from "node:path"
 import { peerDefaults } from "../../../../src/acf/interlink/contract"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import {
+  armTool,
   cancellation,
   firstTurn,
   idle,
@@ -21,6 +22,7 @@ import {
   terminalTask,
   tool,
 } from "./assert"
+import { cancelContinuation, cancelOutcomeNotice, cancelRetryWindow, cancelTexts, settleCancelOutcome, storedCancelTiming } from "./cancel"
 import type { Attempt, Pair } from "./cases"
 import { controlled, liveIncarnation } from "./control"
 import type { Home, Homes } from "./home"
@@ -416,7 +418,7 @@ export async function canonicalSmoke(
     )
   })
 
-  await attempt(rows.cancel, async () => {
+  const cancelEvidence = await attempt(rows.cancel, async () => {
     const held = Promise.withResolvers<void>()
     response(model, "b", "FixtureHoldHolder", "FixtureHoldHolder", { hold: held.promise })
     await prompt(b.home, holder, "FixtureHoldHolder")
@@ -438,41 +440,31 @@ export async function canonicalSmoke(
       const unread = await received(b.home, waiting.id, source, { expected: holder, unread: true })
       inputs.replay(rows.cancel, b.home, "FixturePeerQueued received unread", unread,
         async (at) => received(await at(b.home), waiting.id, source, { expected: holder, unread: true }), inbound)
-      const call = await tool(
-        a.home,
-        "a",
-        caller,
-        model,
-        "FixturePeerCancel",
-        "interlink",
-        { cancel: waiting.id },
-        true,
-        {
-          task: waiting.id,
-          text: InterlinkText.peer.outcome.cancelled(waiting.id, "FixtureB", {
-            kind: "cancelled",
-            at: "2000-01-01T00:00:00.000Z",
-            input: { kind: "withdrawn-before-read" },
-          }),
-        },
-      )
+      // Either native continuation (the H driver's reviewed logic, shared): the inline accepted outcome, or the pending
+      // acknowledgement and then the worker-delivered accepted notice. B's input stays held and unread throughout.
+      const expected = cancelTexts(waiting.id, b.home.name)
+      armTool(model, "a", "FixturePeerCancel", { role: "user", text: "FixturePeerCancel" },
+        { tool: "interlink", args: { cancel: waiting.id } }, { remoteField: true, cancelRetry: expected })
+      await prompt(a.home, caller, "FixturePeerCancel")
+      const { shape, result: call } = await cancelContinuation(a.home, caller, model, "FixturePeerCancel", expected)
       inputs.tool(rows.cancel, a.home, "FixturePeerCancel", "interlink", call)
       const cancel = await cancellation(a.home, b.home, call, waiting, source.service)
       inputs.replay(rows.cancel, a.home, "FixturePeerCancel accepted", cancel,
         async (at) => cancellation(await at(a.home), await at(b.home), call, waiting, source.service),
         (row) => ({ id: row.id, kind: row.kind, notice_key: row.notice_key, task: row.task, local_session: row.local_session,
           peer_service: row.peer_service, delivery: row.delivery }))
-      requireFact(
-        (await seen(model, "FixturePeerCancel-Complete")).noticeItem === cancel.id,
-        "Model's native outcome did not name the exact accepted cancel item",
-      )
+      const outcome = await settleCancelOutcome(a.home, caller, model, "FixturePeerCancel", expected, shape, call.message, cancelRetryWindow)
+      requireFact(outcome.item === cancel.id, "Model's native outcome did not name the exact accepted cancel item")
+      inputs.notice(rows.cancel, a.home, "FixturePeerCancel accepted notice", caller, { id: outcome.notice.id, text: outcome.notice.text })
+      inputs.replay(rows.cancel, a.home, "FixturePeerCancel notice receipt and reply", outcome.notice,
+        async (at) => cancelOutcomeNotice(await at(a.home), caller, outcome.item, expected, shape, call.message), same)
       const ended = await terminalTask(a.home, waiting, "cancelled")
       inputs.replay(rows.cancel, a.home, "FixturePeerQueued cancelled", ended, async (at) => terminalTask(await at(a.home), waiting, "cancelled"), closed)
       return finished(
-        undefined,
+        { shape, cancel: cancel.id, notice: outcome.notice.id },
         "A's real cancel reached accepted and the related task closed cancelled; B had not read the input",
-        "B's live model turn was held, and the receiver's unread proof precedes and follows cancellation",
-        { task: digest(waiting.id), cancel: digest(cancel.id) },
+        "B's live model turn was held, and the receiver's unread proof precedes and follows cancellation; the native continuation shape is recorded",
+        { task: digest(waiting.id), cancel: digest(cancel.id), shape },
       )
     } finally {
       held.resolve()
@@ -609,11 +601,16 @@ export async function canonicalSmoke(
     const { missing, differences, count } = inputs.settled()
     requireFact(!missing.length && !differences.length,
       `FINDING: ${[...missing.map((phase) => `the ${phase} inputs were never re-read`), ...differences].join("; ")}`)
+    // The cancel's stored delivery history, for either shape: created, first sent, decided and its notice's stored time.
+    const timing = storedCancelTiming(await homes.offlineDatabase(a.home), cancelEvidence.cancel, cancelEvidence.notice)
+    await writeNew(path.join(homes.run.privateDir, "cancel-shape.json"), { shape: cancelEvidence.shape, ...timing })
     return finished(
       undefined,
       "Every verdict-bearing smoke tool part, notice and live predicate, re-read or re-run on the stopped homes, equalled its live read",
       "Both homes proved stopped before each read; the same-service inputs re-read at the unenrolled homes' stop",
-      { inputs: count },
+      { inputs: count, cancelShape: cancelEvidence.shape, cancelAttempts: Number(timing.attempts),
+        cancelFirstSentAfterCreatedMs: Number(timing.firstSent) - Number(timing.created),
+        cancelNoticeAfterCreatedMs: Number(timing.notice) - Number(timing.created) },
     )
   })
 }

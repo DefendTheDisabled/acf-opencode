@@ -7,7 +7,7 @@ import { beneath, canonical, object } from "./manifest"
 import { type CancelText, fixtureAgent, fixtureModel, type Intent, nativeRestartText, type Side, type Tool, type scriptedModel } from "./model"
 
 type Model = ReturnType<typeof scriptedModel>
-type Call = {
+export type Call = {
   readonly session: string
   readonly message: string
   readonly call: string
@@ -227,7 +227,7 @@ function successfulReply(row: { data: string } | undefined, reply: string) {
   )
 }
 
-export async function nativeReplyBetween(home: Home, session: string, toolMessage: string, noticeSeq: number, reply: string) {
+export async function nativeReplyBetween(home: Source, session: string, toolMessage: string, noticeSeq: number, reply: string) {
   const candidates = await rows<{ data: string }>(home,
     `SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant'
      AND seq > (SELECT seq FROM session_message WHERE id = ? AND session_id = ?) AND seq < ?`,
@@ -448,9 +448,8 @@ export async function tool(
   name: Tool,
   args: unknown,
   remoteField?: boolean,
-  cancelOutcome?: { readonly task: string; readonly text: string },
 ): Promise<Call & { readonly state: "completed" }> {
-  armTool(model, side, label, { role: "user", text: label }, { tool: name, args }, { remoteField, cancelOutcome })
+  armTool(model, side, label, { role: "user", text: label }, { tool: name, args }, { remoteField })
   await prompt(home, session, label)
   const result = await settleTool(home, session, model, label, name)
   requireFact(result.state === "completed", "Scripted invocation did not complete as the real tool")
@@ -463,7 +462,7 @@ export function armTool(
   label: string,
   cue: Intent["cue"],
   reply: Extract<Intent["reply"], { readonly tool: Tool }>,
-  options?: { remoteField?: boolean; cancelOutcome?: { readonly task: string; readonly text: string }; cancelRetry?: CancelText },
+  options?: { remoteField?: boolean; cancelRetry?: CancelText },
 ) {
   model.enqueue(
     side,
@@ -477,9 +476,7 @@ export function armTool(
       label: `${label}-Complete`,
       cue: options?.cancelRetry
         ? { role: "cancel-continuation", after: label, ...options.cancelRetry }
-        : options?.cancelOutcome
-          ? { role: "cancel-outcome", after: label, ...options.cancelOutcome }
-          : { role: "tool", after: label },
+        : { role: "tool", after: label },
       reply: { text: "Fixture completed" },
     },
   )
@@ -576,6 +573,32 @@ type StoppedValue =
   | { readonly ids: readonly string[] }
 
 /**
+ * The exact fields a stopped re-read compares for one input, live side: the same projection decides equality and
+ * digests both sides of a report, so equal values always show equal digests. The selection keys (session, call, id)
+ * are not compared values; they chose the stopped row.
+ */
+export function comparedLive(entry: Attested): unknown {
+  if (entry.kind === "tool")
+    return { tool: entry.tool, message: entry.message, state: entry.state, output: entry.output, metadata: entry.metadata }
+  if (entry.kind === "count") return { ids: [...entry.ids].sort() }
+  return { session: entry.session, text: entry.text, facts: entry.facts }
+}
+
+/** The stopped side of `comparedLive`; a stopped part that is not terminal stays its own (unequal) record. */
+export function comparedStopped(stopped: StoppedValue | undefined): unknown {
+  if (stopped === undefined) return null
+  if ("invalid" in stopped) return stopped
+  if ("ids" in stopped) return { ids: stopped.ids }
+  if ("output" in stopped)
+    return { tool: stopped.tool, message: stopped.message, state: stopped.state, output: stopped.output,
+      metadata: stopped.state === "completed" ? stopped.metadata : undefined }
+  return { session: stopped.session, text: stopped.text, facts: stopped.facts }
+}
+
+const comparedEqual = (entry: Attested, stopped: StoppedValue) =>
+  canonicalJSON(comparedLive(entry)) === canonicalJSON(comparedStopped(stopped))
+
+/**
  * Re-read live verdict inputs from a stopped fixture's database (the path its `offlineDatabase` returned): each tool part
  * by (session, call) through the same split/inline precedence, with its native name; each notice by its row ID with the
  * qualifiers its live selector checked; each count through the same candidate selector. Returns the stopped values and
@@ -617,24 +640,20 @@ export function stoppedAttestation(file: string, entries: readonly Attested[]) {
             const invalid = `stopped part is not a terminal tool state (${String(state.status)}): ${error instanceof Error ? error.message : String(error)}`
             return { entry, stopped: { message: found[0]!.message_id, tool: data.name, invalid }, difference: invalid }
           }
-          const stopped = { message: found[0]!.message_id, tool: data.name, ...terminal }
-          const same = stopped.tool === entry.tool && stopped.message === entry.message && stopped.state === entry.state &&
-            stopped.output === entry.output &&
-            canonicalJSON(stopped.state === "completed" ? stopped.metadata : undefined) === canonicalJSON(entry.metadata)
-          return { entry, stopped, difference: same ? undefined : "live and stopped tool part differ" }
+          const stopped: StoppedValue = { message: found[0]!.message_id, tool: data.name, ...terminal }
+          return { entry, stopped, difference: comparedEqual(entry, stopped) ? undefined : "live and stopped tool part differ" }
         }
         if (entry.kind === "count") {
           const ids = candidatesFrom(candidates.all(...candidateArgs(entry.session, entry.task ?? undefined)), entry.match)
             .map((value) => value.id).sort()
-          const same = canonicalJSON(ids) === canonicalJSON([...entry.ids].sort())
-          return { entry, stopped: { ids }, difference: same ? undefined : "live and stopped counted notices differ" }
+          const stopped: StoppedValue = { ids }
+          return { entry, stopped, difference: comparedEqual(entry, stopped) ? undefined : "live and stopped counted notices differ" }
         }
         const found = row.all(entry.id, entry.id)
         if (found.length !== 1) return { entry, stopped: undefined, difference: `${found.length} stopped rows for ${entry.id}` }
         const text = object(JSON.parse(found[0]!.data)).text
-        const stopped = { session: found[0]!.session, text, facts: noticeFacts(found[0]!.type, found[0]!.data), source: found[0]!.source }
-        const same = stopped.session === entry.session && text === entry.text && canonicalJSON(stopped.facts) === canonicalJSON(entry.facts)
-        return { entry, stopped, difference: same ? undefined : "live and stopped notice differ" }
+        const stopped: StoppedValue = { session: found[0]!.session, text, facts: noticeFacts(found[0]!.type, found[0]!.data), source: found[0]!.source }
+        return { entry, stopped, difference: comparedEqual(entry, stopped) ? undefined : "live and stopped notice differ" }
       }))
     } finally {
       part.finalize()

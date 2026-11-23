@@ -2,7 +2,7 @@
 // stopped homes, and every live predicate it waited on is re-run, unchanged, on the stopped file. The live and stopped
 // values must be exactly equal; a difference is a finding, never reconciled. Rows that registered an input are only
 // provisional until the stopped row passes (cases.ts `settleProvisional`).
-import { attestedRecord, type Attested, canonicalJSON, liveNoticeFacts, type StoppedHome, stoppedAttestation } from "./assert"
+import { attestedRecord, type Attested, canonicalJSON, comparedLive, comparedStopped, liveNoticeFacts, type StoppedHome, stoppedAttestation } from "./assert"
 import type { Home, Homes } from "./home"
 import { writeNew } from "./manifest"
 import type { Case } from "./report"
@@ -101,9 +101,9 @@ export class StoppedInputs {
       const mine = inputs.filter((input) => input.home === home)
       const entries = mine.flatMap((input) => input.kind === "entry" ? [input.entry] : [])
       for (const result of entries.length ? stoppedAttestation(stopped, entries) : []) {
-        const live = digest(canonicalJSON(attestedRecord(result.entry)))
+        const live = digest(canonicalJSON(comparedLive(result.entry)))
         results.push({ phase, home: home.name, kind: result.entry.kind, name: result.entry.name, difference: result.difference, live,
-          stopped: result.stopped === undefined ? null : digest(canonicalJSON(result.stopped)),
+          stopped: result.stopped === undefined ? null : digest(canonicalJSON(comparedStopped(result.stopped))),
           ...(result.difference ? { detail: { entry: attestedRecord(result.entry), stopped: result.stopped } } : {}) })
       }
       for (const input of mine) {
