@@ -60,7 +60,7 @@ export function Home() {
   const bind = (r: PromptRef | undefined) => {
     setRef(r)
     promptRef.set(r)
-    if (once || !r || route.prompt || !args.prompt) return
+    if (once || !r || route.prompt || !args.prompt || !args.launchHome()) return
     r.set({ text: args.prompt, files: [], agents: [], pasted: [] })
     once = true
     setGiven(true)

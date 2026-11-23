@@ -112,7 +112,8 @@ export type PromptProps = {
 
 /**
  * ACF CP-ocp-104 2.1: the route of text the composer sends without anyone pressing Enter on it: OpenCode's command line
- * for the `--prompt` start-up message, or an unidentified program's for a recalled message whose sender is not known.
+ * for the `--prompt` start-up message and its resends, or an unidentified program's for any other resend. Only a composer
+ * submission names the terminal.
  */
 export type PromptOrigin = typeof AcfOrigin.channels.command | typeof AcfOrigin.channels.api
 

@@ -42,7 +42,7 @@ export const Interlink = Schema.Struct({
   }),
   marker: Schema.Boolean.pipe(optional).annotate({
     description:
-      "Where Interlink is on, label each prompt or command that reaches a session over HTTP before the model reads it: text typed into the terminal or Mini, with the configured username; what OpenCode's command line sends by itself (opencode run, or a start-up message given as an argument or piped in), as from the command line, sender not identified; an Interlink script's, with the sender it claims if it gives one; any other program's, as unidentified. The input itself is unchanged. Defaults to the value of enabled, so it is on wherever Interlink is on; set false to turn it off.",
+      "Where Interlink is on, label each prompt a session admits over HTTP, commands that forward their origin included, before the model reads it: what is submitted from the composer of the terminal or Mini, with the configured username; what OpenCode's command line sends by itself (opencode run, or a start-up message given as an argument or piped in), as from the command line, sender not identified; an Interlink script's, with the sender it claims if it gives one; anything else, such as another program's or a message resent after Subscribe, as unidentified. The input itself is unchanged. Defaults to the value of enabled, so it is on wherever Interlink is on; set false to turn it off.",
   }),
   // ACF: CP-ocp-121 C26.
   user_tasks: Schema.Boolean.pipe(optional).annotate({

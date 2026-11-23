@@ -872,7 +872,7 @@ export function Session(props: {
         if (item.type === "user" && !data.session.input.has(route.sessionID, item.id)) recalled = item
       }
       // ACF CP-ocp-104 2.1: Subscribe sends the recalled message again without anyone pressing Enter on it, so that
-      // request keeps the route the message first came by (replayRoute).
+      // request never names the terminal (replayRoute).
       const replay = recalled ? replayRoute(recalled.metadata) : undefined
       const restored = recalled
         ? await restorePrompt(recalled).catch((error) => {
@@ -4704,14 +4704,14 @@ export function parseDiagnostics(value: unknown, filePath: string) {
 }
 
 /**
- * ACF CP-ocp-104 2.1: the route a recalled message is sent again by, from the route it first came by: the terminal's
- * when someone typed it there (no header: the window's own), OpenCode's command line's when that sent it, and an
- * unidentified program's for anything else, since another sender (an agent, a script's claimed one) cannot be claimed
- * again from here and a message without a recorded route has no known sender.
+ * ACF CP-ocp-104 2.1: the route of a recalled message that Subscribe sends again. Only a composer submission names the
+ * terminal: User Tasks and the maintainers' desk read the terminal's route as the person's deliberate act, and this
+ * resend is a new admission at a new time, caused by an account action whose dialog does not say it sends anything.
+ * So a message OpenCode's command line sent goes again by that route, and any other, typed ones included, goes as an
+ * unidentified program's.
  */
-function replayRoute(metadata: Readonly<Record<string, unknown>> | undefined): PromptOrigin | undefined {
-  const origin = AcfOrigin.read(metadata)
-  if (origin?.kind === "user" && origin.channel === AcfOrigin.channels.tui) return undefined
-  if (origin?.channel === AcfOrigin.channels.command) return AcfOrigin.channels.command
-  return AcfOrigin.channels.api
+function replayRoute(metadata: Readonly<Record<string, unknown>> | undefined): PromptOrigin {
+  return AcfOrigin.read(metadata)?.channel === AcfOrigin.channels.command
+    ? AcfOrigin.channels.command
+    : AcfOrigin.channels.api
 }

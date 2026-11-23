@@ -175,116 +175,144 @@ test.each([false, true])(
   },
 )
 
-// Subscribe on the free-limit offer sends the recalled message again by itself. It keeps the route it first came by:
-// the command line's, the terminal's (the window's own header), or an unidentified program's when none is recorded.
+// Subscribe on the free-limit offer sends the recalled message again by itself. Only a composer submission names the
+// terminal: a message the command line sent goes again by that route, and any other, typed ones included, as an
+// unidentified program's. What the person then sends from the composer names the terminal.
 test.each([
   {
     first: "OpenCode's command line",
     origin: { kind: "unknown", channel: "command-line", at: 1 },
     client: "command-line",
   },
-  { first: "the terminal", origin: { kind: "user", channel: "tui", at: 1 }, client: "tui" },
+  { first: "typing in the terminal", origin: { kind: "user", channel: "tui", at: 1 }, client: "api" },
+  { first: "a terminal command", origin: { kind: "user", channel: "tui", at: 1, via: "review" }, client: "api" },
   { first: "an unidentified program", origin: { kind: "unknown", channel: "api", at: 1 }, client: "api" },
   { first: "a route not recorded", origin: undefined, client: "api" },
-])("Subscribe sends a recalled message that came by $first again by the same route", async (input) => {
-  await using state = await tmpdir()
-  using _open = spyOn(Open, "openUrl").mockResolvedValue(undefined as never)
-  const where = location()
-  const model = { id: "big-pickle", providerID: "opencode" }
-  const freeModel = {
-    id: "big-pickle",
-    providerID: "opencode",
-    name: "Big Pickle",
-    status: "active",
-    cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
-    capabilities: { input: ["text"], output: ["text"], reasoning: false, toolCall: true, attachment: false },
-    limit: { context: 200_000, output: 8_192 },
-    variants: [],
-    time: { released: 1 },
-  }
-  const goModel = { ...freeModel, id: "glm-5-go", providerID: "opencode-go", name: "GLM-5 Go", time: { released: 2 } }
-  const limited = { ...session, id: "ses_free_limit", model, location: { directory: where.directory } }
-  const resent: Sent[] = []
-  await using app = await createAppFixture({
-    width: 100,
-    state: state.path,
-    args: { sessionID: limited.id },
-    config: { animations: false, tabs: { mode: "off" } },
-    fetch: async (url, request) => {
-      if (url.pathname === "/api/location") return json(where)
-      if (url.pathname === "/api/fs/list") return json({ location: where, data: [] })
-      if (url.pathname === "/api/session") return json({ data: [limited], cursor: {} })
-      if (url.pathname === `/api/session/${limited.id}`) return json({ data: limited })
-      if (url.pathname === "/api/agent")
-        return json({ location: where, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
-      if (url.pathname === "/api/provider")
-        return json({
-          location: where,
-          data: [
-            { id: "opencode", name: "OpenCode Zen" },
-            { id: "opencode-go", integrationID: "opencode", name: "OpenCode Go" },
-          ],
-        })
-      if (url.pathname === "/api/model") return json({ location: where, data: [goModel, freeModel] })
-      if (url.pathname === "/api/integration")
-        return json({
-          location: where,
-          data: [
-            {
-              id: "opencode",
-              name: "OpenCode Console",
-              methods: [{ id: "device", type: "oauth", label: "OpenCode Console account", form: [] }],
-              connections: [{ type: "credential", method: "oauth", id: "cred_console", label: "Account" }],
-            },
-          ],
-        })
-      if (url.pathname === `/api/session/${limited.id}/model` && request.method === "POST")
-        return new Response(null, { status: 204 })
-      if (url.pathname === `/api/session/${limited.id}/prompt` && request.method === "POST") {
-        const body = (await request.json()) as { text: string }
-        resent.push({ text: body.text, client: request.headers.get("x-acf-client") })
-        return json({ data: {} })
-      }
-      if (url.pathname === `/api/session/${limited.id}/message`)
-        return json({
-          // Newest first, as the service lists them.
-          data: [
-            { id: "msg_assistant", type: "assistant", agent: "build", model, content: [], time: { created: 2 } },
-            {
-              id: "msg_user",
-              type: "user",
-              text: "Recalled request",
-              time: { created: 1 },
-              ...(input.origin ? { metadata: { acf: { origin: input.origin } } } : {}),
-            },
-          ],
-          cursor: {},
-        })
-      if (/^\/api\/session\/[^/]+\/(inbox|permission)$/.test(url.pathname)) return json({ data: [] })
-      return undefined
-    },
-  })
-
-  await app.ready
-  await app.waitForFrame((frame) => frame.includes("Recalled request"))
-  app.events.emit({
-    id: "evt_free_limit",
-    created: Date.now(),
-    type: "session.step.failed",
-    durable: { aggregateID: limited.id, seq: 1, version: 1 },
-    data: {
-      sessionID: limited.id,
-      assistantMessageID: "msg_assistant",
-      error: {
-        type: "provider.free-limit",
-        message: "Free usage limit reached.",
-        status: 429,
-        retryAfterMs: 3_600_000,
+])(
+  "Subscribe's resend of a message that came by $first goes as $client; the composer's next send names the terminal",
+  async (input) => {
+    await using state = await tmpdir()
+    using _open = spyOn(Open, "openUrl").mockResolvedValue(undefined as never)
+    const where = location()
+    const model = { id: "big-pickle", providerID: "opencode" }
+    const freeModel = {
+      id: "big-pickle",
+      providerID: "opencode",
+      name: "Big Pickle",
+      status: "active",
+      cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }],
+      capabilities: { input: ["text"], output: ["text"], reasoning: false, toolCall: true, attachment: false },
+      limit: { context: 200_000, output: 8_192 },
+      variants: [],
+      time: { released: 1 },
+    }
+    const goModel = { ...freeModel, id: "glm-5-go", providerID: "opencode-go", name: "GLM-5 Go", time: { released: 2 } }
+    const limited = { ...session, id: "ses_free_limit", model, location: { directory: where.directory } }
+    const resent: Sent[] = []
+    await using app = await createAppFixture({
+      width: 100,
+      state: state.path,
+      args: { sessionID: limited.id },
+      config: { animations: false, tabs: { mode: "off" } },
+      fetch: async (url, request) => {
+        if (url.pathname === "/api/location") return json(where)
+        if (url.pathname === "/api/fs/list") return json({ location: where, data: [] })
+        if (url.pathname === "/api/session") return json({ data: [limited], cursor: {} })
+        if (url.pathname === `/api/session/${limited.id}`) return json({ data: limited })
+        if (url.pathname === "/api/agent")
+          return json({ location: where, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+        if (url.pathname === "/api/provider")
+          return json({
+            location: where,
+            data: [
+              { id: "opencode", name: "OpenCode Zen" },
+              { id: "opencode-go", integrationID: "opencode", name: "OpenCode Go" },
+            ],
+          })
+        if (url.pathname === "/api/model") return json({ location: where, data: [goModel, freeModel] })
+        if (url.pathname === "/api/integration")
+          return json({
+            location: where,
+            data: [
+              {
+                id: "opencode",
+                name: "OpenCode Console",
+                methods: [{ id: "device", type: "oauth", label: "OpenCode Console account", form: [] }],
+                connections: [{ type: "credential", method: "oauth", id: "cred_console", label: "Account" }],
+              },
+            ],
+          })
+        if (url.pathname === `/api/session/${limited.id}/model` && request.method === "POST")
+          return new Response(null, { status: 204 })
+        if (url.pathname === `/api/session/${limited.id}/prompt` && request.method === "POST") {
+          const body = (await request.json()) as { text: string }
+          resent.push({ text: body.text, client: request.headers.get("x-acf-client") })
+          return json({ data: {} })
+        }
+        if (url.pathname === `/api/session/${limited.id}/message`)
+          return json({
+            // Newest first, as the service lists them.
+            data: [
+              { id: "msg_assistant", type: "assistant", agent: "build", model, content: [], time: { created: 2 } },
+              {
+                id: "msg_user",
+                type: "user",
+                text: "Recalled request",
+                time: { created: 1 },
+                ...(input.origin ? { metadata: { acf: { origin: input.origin } } } : {}),
+              },
+            ],
+            cursor: {},
+          })
+        if (/^\/api\/session\/[^/]+\/(inbox|permission)$/.test(url.pathname)) return json({ data: [] })
+        return undefined
       },
-    },
-  })
-  await app.waitForFrame((frame) => frame.includes("Free limit reached"))
-  app.mockInput.pressEnter()
-  await until(() => resent.length === 1, "the recalled message sent again")
-  expect(resent).toEqual([{ text: "Recalled request", client: input.client }])
-})
+    })
+
+    await app.ready
+    await app.waitForFrame((frame) => frame.includes("Recalled request"))
+    app.events.emit({
+      id: "evt_free_limit",
+      created: Date.now(),
+      type: "session.step.failed",
+      durable: { aggregateID: limited.id, seq: 1, version: 1 },
+      data: {
+        sessionID: limited.id,
+        assistantMessageID: "msg_assistant",
+        error: {
+          type: "provider.free-limit",
+          message: "Free usage limit reached.",
+          status: 429,
+          retryAfterMs: 3_600_000,
+        },
+      },
+    })
+    await app.waitForFrame((frame) => frame.includes("Free limit reached"))
+    app.mockInput.pressEnter()
+    await until(() => resent.length === 1, "the recalled message sent again")
+
+    // The dialog has closed and the composer is empty and focused: a submission from it is the person's.
+    await app.waitForFrame(
+      (frame) =>
+        !frame.includes("Free limit reached") &&
+        !composerLines(frame).includes("Recalled request") &&
+        !!app.renderer.currentFocusedRenderable,
+    )
+    await app.mockInput.typeText("Typed afterwards")
+    app.mockInput.pressEnter()
+    await until(() => resent.length === 2, "the composer's submission")
+    expect(resent).toEqual([
+      { text: "Recalled request", client: input.client },
+      { text: "Typed afterwards", client: "tui" },
+    ])
+  },
+)
+
+/** The composer's lines in a frame: the bordered block that ends with the agent and model line. */
+function composerLines(frame: string) {
+  const lines = frame.split("\n")
+  const end = lines.findIndex((line) => line.includes("Build · "))
+  const block: string[] = []
+  for (let index = end; index >= 0 && lines[index]!.includes("┃"); index--) block.unshift(lines[index]!)
+  return block.join("\n")
+}

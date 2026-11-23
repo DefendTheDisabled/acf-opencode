@@ -753,7 +753,8 @@ function App() {
       })
       .then((response) => {
         const match = response.data[0]?.id
-        if (!match) return
+        // ACF CP-ocp-104 2.1: with no session to resume, the start-up message is Home's, sent by the next one opened.
+        if (!match) return args.giveLaunchHome()
         if (!args.fork) {
           route.navigate({ type: "session", sessionID: match, prompt: startupPrompt })
           return

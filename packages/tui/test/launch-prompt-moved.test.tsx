@@ -94,7 +94,8 @@ test("a start-up message left unsent is never sent by itself from another draft"
   app.mockInput.pressEnter()
   await until(() => sent.length === 1, "the text sent with Enter")
 
-  // A later Home restores the Home draft that was left unsent; it too waits for Enter.
+  // A later Home with the start-up text in its draft (kept from before, or typed if Home did not keep it) waits for
+  // Enter too. This does not test that Home restores the draft.
   app.mockInput.pressKey("F6")
   await app.waitForFrame((frame) => !frame.includes("Earlier work") && focused())
   if (!app.captureCharFrame().includes(startup)) await app.mockInput.typeText(startup)
