@@ -50,9 +50,12 @@ export function userTaskLine(
     .join(" · ")
 }
 
-/** A bubble row, for a task of the viewed session: `agent · subject · age`. */
+/**
+ * A bubble row, for a task of the viewed session: `subject · age`. The agent is left out: it is the viewed session's
+ * own agent, which the footer already shows.
+ */
 export function userTaskOwnLine(task: AcfUserTasks.Task, now: number) {
-  return [userTaskAgent(task), oneLine(task.subject), userTaskAge(task.created, now)].join(" · ")
+  return [oneLine(task.subject), userTaskAge(task.created, now)].join(" · ")
 }
 
 /** The one-line form of the strip (other sessions) or the bubble (this session), below the compact height. */
