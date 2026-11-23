@@ -898,6 +898,10 @@ export class TrancheDriver {
     requireFact(!this.#s74Hook || this.#s74Hook.boot === boot, "S74's probes must read one restarted boot's hook")
     this.#s74Hook = { boot, events: hook }
     const before = await liveIncarnation(this.homes, boot.child)
+    // The controller's stamp as the read is issued: a presence bound must be the request's start, not its return
+    // (`probeReservedSession` stamps `.at` after the response, so a row made during the read would falsely contradict
+    // a correct miss).
+    this.facts[`${step.as}.issued`] = fixtureClock().at
     const probe = await probeReservedSession(home, planned.recipient, planned.item)
     const entries = this.s74Events(boot, planned.item, "entered")
     const finished = this.s74Events(boot, planned.item, "elapsed")
@@ -1332,7 +1336,7 @@ export class TrancheDriver {
         events: hook.events, local, peer, before, clocks, live: this.facts,
         fences: { localHeld: fences.localHeld, localLinked: fences.localLinked },
         stored: storedTimes(file, { sessions: [peer.recipient, local.recipient], kernel: [peer.item, local.item], inputs: [peer.item, local.item] }),
-        stamps: { release: cut("release"), peerHeld: cut("peer.held.at"), peerLinked: cut("peer.linked.at"), localAfter: cut("local.after.at"), peerAfter: cut("peer.after.at") },
+        stamps: { release: cut("release"), peerHeld: cut("peer.held.at"), peerLinked: cut("peer.linked.issued"), localAfter: cut("local.after.at"), peerAfter: cut("peer.after.at") },
       })
       facts = timing.facts
       derived = timing.derived      // The harness's own first-turn facts, re-run unchanged on the stopped file and equal to their live results.
@@ -1505,12 +1509,22 @@ export class TrancheDriver {
     }
     requireFact(step.to === nh12fPair[1] && "text" in first.step.with, "Expected K's t2 close input (report or round) second")
     const second = { step, label }
+    // Reconcile first, A's later report for t2 lands passive, about an earlier state: it wakes nothing, but native can
+    // promote it with the pending wakes, or into a continuation of B's caller's turn. It is never the active close (its
+    // label excludes it) and may accompany the pair as one companion; alone, it is answered once by its own optional
+    // reply. Stopped B attests which order arrived (K's verdict) and the harness joins the companion by its ID.
+    const t2 = outcomeItem(this.metadata, "t2")
+    const earlier = InterlinkText.peer.history.earlier
+    // The report's own words up to the server name, which B may render as a label or a ServiceID.
+    const companion = [earlier, InterlinkText.peer.closed(t2, "\u0000", "stopped").split("\u0000")[0]!]
     for (const [own, other] of [[first, second], [second, first]] as const) {
       const reply = own.step.with as { readonly text: string }
-      const cue = { role: "user" as const, text: own.step.to, paired: { label: other.label, text: other.step.to } }
+      const cue = { role: "user" as const, text: own.step.to, paired: { label: other.label, text: other.step.to },
+        excludes: earlier, companion }
       this.model.enqueue("b", { label: own.label, cue, reply })
       this.#replies.push({ side: "b", label: own.label, cue: own.step.to, text: reply.text, input: cue })
     }
+    this.model.allowCompanion("b", { label: this.#label(), parts: companion, reply: "Fixture passive read" })
     this.#nh12fFirst = undefined
   }
 
@@ -2358,7 +2372,8 @@ export class TrancheDriver {
         // turn shares a request with one (each is a distinct exact cue), then poll, all within the same budget.
         const copied = copyCase(this.caseID)
         // Copy and slice-8 plans settle inputs before polling, so their polls take only what is left of K's window.
-        const budgeted = copied || slice8Case(this.caseID)
+        // S75's held witness is K's `within` too: a listing that returns after it is not the witness K planned.
+        const budgeted = copied || slice8Case(this.caseID) || (this.caseID === s75 && step.as === "b.held.peers")
         if (copied) {
           const id = prepared(step.session)
           await this.settleCopyNotices(side, id, () => left("the copy notices"))

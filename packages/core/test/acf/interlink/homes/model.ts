@@ -55,8 +55,13 @@ export type Intent = {
      * `paired`: another armed plain cue for the same session that native may promote into the same turn (two inputs
      * arriving together). Alone, each matches its own input; together, the unanswered batch must hold exactly two
      * inputs, one matching each, and one answer (the last input's) consumes both.
+     * `excludes`: an input containing this text is never this cue's own input.
+     * `companion`: a paired cue's batch may also hold one passive input containing every one of these texts (it wakes
+     * nothing, but native promotes it with the pending inputs); it counts as neither cue's input. A batch holding only
+     * such inputs is answered by `allowCompanion`, never by either cue.
      */
-    | { readonly role: "user"; readonly text: string; readonly paired?: { readonly label: string; readonly text: string } }
+    | { readonly role: "user"; readonly text: string; readonly paired?: { readonly label: string; readonly text: string }
+      readonly excludes?: string; readonly companion?: readonly string[] }
     | { readonly role: "title"; readonly text: string; readonly peer?: FixtureInputCue["peer"] }
     | { readonly role: "tool"; readonly after: string }
     /**
@@ -149,6 +154,7 @@ function matchOne(input: unknown, step: Intent, previousCall?: number) {
   let cancelShape: CancelShape | undefined
   let pairedLabel: string | undefined
   let pairedLast: boolean | undefined
+  let companions: number | undefined
   // The turn's unanswered native batch: separate user messages, or one text carrying several Interlink headers.
   const batch = (split: RegExp) => {
     const boundary = messages.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
@@ -173,11 +179,16 @@ function matchOne(input: unknown, step: Intent, previousCall?: number) {
       case "title": return title && (cue.peer ? matchesFixtureInput(title[1], cue) :
         (title[1] === cue.text || title[1]?.endsWith(`\n${cue.text}`)))
       case "user": {
-        if (!cue.paired) return !title && text.includes(cue.text)
+        const mine = (input: string) => input.includes(cue.text) && (cue.excludes === undefined || !input.includes(cue.excludes))
+        if (!cue.paired) return !title && mine(text)
         if (title) return false
-        const inputs = batch(/\n(?=\[Interlink )/)
-        if (inputs.length === 1) return inputs[0]!.includes(cue.text) && !inputs[0]!.includes(cue.paired.text)
-        const own = inputs.flatMap((input, index) => input.includes(cue.text) ? [index] : [])
+        const all = batch(/\n(?=\[Interlink )/)
+        const passive = (input: string) => cue.companion !== undefined && cue.companion.every((part) => input.includes(part))
+        const inputs = all.filter((input) => !passive(input))
+        if (all.length - inputs.length > 1) return false
+        companions = all.length - inputs.length
+        if (inputs.length === 1) return mine(inputs[0]!) && !inputs[0]!.includes(cue.paired.text)
+        const own = inputs.flatMap((input, index) => mine(input) ? [index] : [])
         const other = inputs.flatMap((input, index) => input.includes(cue.paired!.text) ? [index] : [])
         if (inputs.length !== 2 || own.length !== 1 || other.length !== 1 || own[0] === other[0]) return false
         pairedLabel = cue.paired.label
@@ -224,7 +235,23 @@ function matchOne(input: unknown, step: Intent, previousCall?: number) {
   if (step.expectRemoteField !== undefined && remoteField !== step.expectRemoteField)
     throw new Error("Unexpected remote service field on the model's tool schema")
   return { remoteField, ...(noticeItem === undefined ? {} : { noticeItem }), ...(cancelShape ? { cancelShape } : {}),
-    ...(pairedLabel ? { pairedLabel } : {}), ...(pairedLast === undefined ? {} : { pairedLast }) }
+    ...(pairedLabel ? { pairedLabel } : {}), ...(pairedLast === undefined ? {} : { pairedLast }), ...(companions ? { companions } : {}) }
+}
+
+/**
+ * A request whose whole unanswered batch is passive companions (`allowCompanion`): each input holds every one of
+ * `parts`, and there is at least one. Title preparation and tool continuations are never such a batch.
+ */
+export function companionBatch(input: unknown, parts: readonly string[]) {
+  const body = object(input)
+  if (body.model !== fixtureModel.id || body.stream !== true || !Array.isArray(body.messages)) return 0
+  const messages = body.messages.map(object)
+  const boundary = messages.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
+  const tail = messages.at(-1)
+  if (tail?.role !== "user") return 0
+  const inputs = messages.slice(boundary + 1).filter((message) => message.role === "user")
+    .flatMap((message) => content(message.content).split(/\n(?=\[Interlink )/))
+  return inputs.length > 0 && inputs.every((input) => parts.every((part) => input.includes(part))) ? inputs.length : 0
 }
 
 const noticeHeader =
@@ -420,8 +447,11 @@ export function scriptedModel(modelPort: number) {
   const queue: Record<Side, Intent[]> = { a: [], b: [], copy: [] }
   const observations: {
     side: Side; label: string; remoteField: boolean; call: number; noticeItem?: string; cancelShape?: CancelShape
-    alternative?: string
+    alternative?: string; companions?: number; companion?: true
   }[] = []
+  /** Optional answers for a batch of passive companions alone (`allowCompanion`): each serves at most one request. */
+  const companionAnswers: Record<Side, { readonly label: string; readonly parts: readonly string[]; readonly reply: string; used: boolean }[]> =
+    { a: [], b: [], copy: [] }
   const failures: { side: Side; expected?: string; reason: string }[] = []
   /** What was actually answered for a matched step, after any hold: a match alone is not a served response. */
   const responses: { side: Side; label: string; call: number; sent: "rejection" | "stream" | "closed" }[] = []
@@ -477,13 +507,28 @@ export function scriptedModel(modelPort: number) {
           const call = next++
           for (const match of matches.toReversed()) queue[side].splice(match.index, 1)
           for (const match of matches) observations.push({ side, label: match.step.label, remoteField: match.remoteField, call,
-            ...(plain ? { paired: match.step.cue.role === "user" ? match.step.cue.paired?.label : undefined } : {}) })
+            ...(plain ? { paired: match.step.cue.role === "user" ? match.step.cue.paired?.label : undefined } : {}),
+            ...(match.companions ? { companions: match.companions } : {}) })
           const answer = streamResponse(plain && second.pairedLast ? right : left, call)
           for (const match of matches) responses.push({ side, label: match.step.label, call, sent: "stream" })
           return answer
         }
+        if (matches.length === 0) {
+          // A continuation that carries only a passive companion (it arrived while its session's turn ran): answered
+          // once by its own optional reply, recorded as a companion, never as either armed cue's input.
+          const open = companionAnswers[side].filter((entry) => !entry.used && companionBatch(decoded, entry.parts) > 0)
+          if (open.length === 1) {
+            const entry = open[0]!
+            entry.used = true
+            const call = next++
+            observations.push({ side, label: entry.label, remoteField: false, call, companion: true,
+              companions: companionBatch(decoded, entry.parts) })
+            responses.push({ side, label: entry.label, call, sent: "stream" })
+            return streamResponse({ text: entry.reply }, call)
+          }
+        }
         if (matches.length !== 1) throw new Error("Model request did not match exactly one armed native case step")
-        const { step, index, remoteField, noticeItem, cancelShape, alternative } = matches[0]
+        const { step, index, remoteField, noticeItem, cancelShape, alternative, companions } = matches[0]
         queue[side].splice(index, 1)
         // Arm the distinct real notice before answering the pending turn, not during a later controller poll.
         const followup = cancelFollowup(step, cancelShape)
@@ -497,6 +542,7 @@ export function scriptedModel(modelPort: number) {
           ...(noticeItem === undefined ? {} : { noticeItem }),
           ...(cancelShape ? { cancelShape } : {}),
           ...(alternative === undefined ? {} : { alternative }),
+          ...(companions ? { companions } : {}),
         })
         if (step.hold) {
           // A held request outlives Bun's default 10 s idle timer, which would reset it before any byte and reach
@@ -542,6 +588,17 @@ export function scriptedModel(modelPort: number) {
       return modelConfig(origin, "copy", password, enabled)
     },
     enqueue,
+    /**
+     * An optional answer for one request whose unanswered batch is only passive companions (inputs holding every one
+     * of `parts`). Never required: an unused allowance is not an unconsumed step.
+     */
+    allowCompanion(side: Side, entry: { readonly label: string; readonly parts: readonly string[]; readonly reply: string }) {
+      if (!/^Fixture[A-Za-z0-9-]+$/.test(entry.label) || labels.has(entry.label) || !entry.parts.length ||
+        entry.parts.some((part) => !part.trim()) || !entry.reply.trim())
+        throw new Error("A companion allowance needs a distinct label, exact parts and a reply")
+      labels.add(entry.label)
+      companionAnswers[side].push({ ...entry, used: false })
+    },
     abandonCompletion(side: Side, label: string) {
       // The driver calls this only after its exact owning process stopped at the planned cut.
       // Never hide a request that arrived, a distinct cue, or a not-yet-issued tool call.

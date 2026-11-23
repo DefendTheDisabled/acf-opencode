@@ -91,11 +91,19 @@ test("a live input unequal to its stopped derivation is a finding", () => {
 
 test("peer.linked: the peer session's stored creation must precede the held reading that saw it", () => {
   // Made at 8.03 s, read at 8.9 s: stopped-timed and equal (the positive case above).
-  expect(labels(s74Timing(input()))["peer session created before peer.linked"]).toBe("stopped-timed")
-  // A session stored as made at 9.5 s, after the 8.9 s reading that saw it: not settled, and the derived input is not equal.
+  expect(labels(s74Timing(input()))["peer session created before peer.linked was issued"]).toBe("stopped-timed")
+  // A session stored as made at 9.5 s, after the 8.9 s read that saw it: not settled, and the derived input is not equal.
   const late = s74Timing(input(({ peerSession }) => { peerSession.at = BASE + 9_500 }))
-  expect(labels(late)["peer session created before peer.linked"]).not.toBe("stopped-timed")
+  expect(labels(late)["peer session created before peer.linked was issued"]).not.toBe("stopped-timed")
   expect(derived(late)["peer.linked.exists"]).not.toBe("equal")
+  // The reviewer's boundary: the read issued at 8.9 s, the session made at 8.95 s during it, and the read answered
+  // absent. That miss is unsettled, never a contradiction or a finding.
+  const during = s74Timing(input(({ peerSession, live }) => {
+    peerSession.at = BASE + 8_950
+    live["peer.linked.exists"] = false
+  }))
+  expect(derived(during)["peer.linked.exists"]).toBe("inconclusive")
+  expect(timedOutcome(during.facts).failed).toEqual([])
 })
 
 test("the native row's time_admitted no longer bears on S74 (K's 884ff9bb98): an early stamp changes no fact", () => {

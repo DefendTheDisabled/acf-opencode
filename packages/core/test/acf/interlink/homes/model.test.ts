@@ -5,7 +5,7 @@ import { httpFailure } from "../../../../../ai/src/route/executor"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { toSessionError } from "../../../../src/session/to-session-error"
 import {
-  acceptedCancelReply, cancelFollowup, type Intent, isReconcileNotice, matchesHistoryInput, matchesNotice, matchIntent, modelConfig, nativeRestartText,
+  acceptedCancelReply, cancelFollowup, companionBatch, type Intent, isReconcileNotice, matchesHistoryInput, matchesNotice, matchIntent, modelConfig, nativeRestartText,
   rejectionResponse, resolveReply, restartInput, scriptedModel, scriptedRejectionMessage, streamResponse,
 } from "./model"
 import { jsonChanges } from "./home"
@@ -262,6 +262,69 @@ test("two plain paired cues: each alone matches only its own input; together one
   for (const messages of [[user(stop)], [user(`${back} was stopped on`)], [user(back), user(back)],
     [user(stop), user(back), user("Fixture other")], [user(stop), { role: "assistant", content: "Fixture old" }, user(back), user(back)]])
     expect(() => matchIntent(request(...messages), step)).toThrow("Latest native input")
+})
+
+test("NH12 (f)'s pair with a passive companion: either active close, never the passive report, which may ride along once", () => {
+  const earlier = "(about an earlier state of this task)"
+  const back = "[Interlink return · task msg_000000FixtureT1 · 2000-01-01 00:00 +00:00]\nFixture back"
+  const report = "[Interlink notice · task msg_000000FixtureT2 · 2000-01-01 00:00 +00:00]\nTask msg_000000FixtureT2 was stopped on FixtureA."
+  const round = "[Interlink notice · 2000-01-01 00:00 +00:00]\nReconciled with FixtureA (it answered at 2000-01-01 00:00 +00:00).\nTask msg_000000FixtureT2 was stopped there at 2000-01-01 00:00 +00:00."
+  const passive = `[Interlink notice · task msg_000000FixtureT2 · 2000-01-01 00:00 +00:00] ${earlier}\nTask msg_000000FixtureT2 was stopped on FixtureA.`
+  const companion = [earlier, "Task msg_000000FixtureT2 was stopped on "]
+  const close: Intent = { label: "FixtureStop", reply: { text: "Fixture stop read" },
+    cue: { role: "user", text: "was stopped", paired: { label: "FixtureBack", text: "Fixture back" }, excludes: earlier, companion } }
+  const ret: Intent = { label: "FixtureBack", reply: { text: "Fixture back read" },
+    cue: { role: "user", text: "Fixture back", paired: { label: "FixtureStop", text: "was stopped" }, excludes: earlier, companion } }
+  const user = (content: string) => ({ role: "user", content })
+  const request = (...messages: unknown[]) => ({ ...body, messages })
+  // Either active close alone, or with the return; report first or reconcile first.
+  for (const active of [report, round]) {
+    expect(matchIntent(request(user(active)), close).pairedLabel).toBeUndefined()
+    expect(matchIntent(request(user(active), user(back)), close)).toMatchObject({ pairedLabel: "FixtureBack", pairedLast: false })
+  }
+  // Reconcile first with the passive report in the same batch, separately or joined: the companion counts as neither.
+  for (const messages of [[user(round), user(passive), user(back)], [user(`${round}\n${passive}\n${back}`)]]) {
+    expect(matchIntent(request(...messages), close)).toMatchObject({ pairedLabel: "FixtureBack", pairedLast: false, companions: 1 })
+    expect(matchIntent(request(...messages), ret)).toMatchObject({ pairedLabel: "FixtureStop", pairedLast: true, companions: 1 })
+  }
+  // The passive report is never the active close: alone, or beside the return (the return alone then matches).
+  expect(() => matchIntent(request(user(passive)), close)).toThrow("Latest native input")
+  expect(() => matchIntent(request(user(back), user(passive)), close)).toThrow("Latest native input")
+  expect(matchIntent(request(user(back), user(passive)), ret)).toMatchObject({ companions: 1 })
+  // Confusables stay refused: two companions, a third ordinary input, or a passive report for another task.
+  const other = passive.replaceAll("FixtureT2", "FixtureT9")
+  for (const messages of [[user(round), user(passive), user(passive), user(back)], [user(round), user(back), user("Fixture other")],
+    [user(round), user(other), user(back)]])
+    expect(() => matchIntent(request(...messages), close)).toThrow("Latest native input")
+  expect(companionBatch(request(user(passive)), companion)).toBe(1)
+  expect(companionBatch(request(user(back)), companion)).toBe(0)
+  expect(companionBatch(request(user(other)), companion)).toBe(0)
+})
+
+test("a companion-only request is answered once by its allowance, which is optional", async () => {
+  const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })
+  const port = free.port!
+  await free.stop(true)
+  const model = scriptedModel(port)
+  const passive = "[Interlink notice · task msg_000000FixtureT2 · 2000-01-01 00:00 +00:00] (about an earlier state of this task)\nTask msg_000000FixtureT2 was stopped on FixtureA."
+  const post = (messages: unknown[]) => fetch(`http://127.0.0.1:${port}/b/v1/chat/completions`, {
+    method: "POST", headers: { authorization: `Bearer ${model.password}`, "content-type": "application/json" },
+    body: JSON.stringify({ ...body, messages }),
+  })
+  try {
+    model.allowCompanion("b", { label: "FixturePassive", parts: ["(about an earlier state of this task)", "Task msg_000000FixtureT2 was stopped on "], reply: "Fixture passive read" })
+    model.assertConsumed()
+    const first = await post([{ role: "user", content: "Fixture earlier" }, { role: "assistant", content: "Fixture stop read" }, { role: "user", content: passive }])
+    expect(first.status).toBe(200)
+    expect(await first.text()).toContain("Fixture passive read")
+    expect(model.observations()).toMatchObject([{ label: "FixturePassive", companion: true, companions: 1 }])
+    // Used once: a second companion-only request is a mismatch.
+    expect((await post([{ role: "user", content: passive }])).status).toBe(400)
+  } finally {
+    const closed = await model.close()
+    expect(closed.failures.length).toBe(1)
+    expect(closed.unconsumed).toEqual([])
+  }
 })
 
 test("the scripted model answers a co-promoted plain pair once, with the last input's reply, consuming both", async () => {

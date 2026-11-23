@@ -60,7 +60,9 @@ export function s74Timing(input: S74TimingInput) {
     peerRowAfterRelease: judgeOrder("peer start's K row created after the release", peerRow?.created_at ?? undefined, stamps.release, "release", clocks),
     // K's `884ff9bb98` witnesses S74's claim by the held probes (peer.linked, then local.linked), not by the native row's
     // `time_admitted`, which the presence settler stamps when it runs (`il/rows.ts:97-101`); that comparison is dropped.
-    peerLinkedMade: judgePresent("peer session created before peer.linked", stamps.peerLinked, peerSession, "peer session created", clocks),
+    // `peerLinked` is the stamp as that read was issued: a session made during the read settles nothing (a correct miss
+    // is never called a contradiction), and one made before it shows the read could find it.
+    peerLinkedMade: judgePresent("peer session created before peer.linked was issued", stamps.peerLinked, peerSession, "peer session created", clocks),
     localDelivered: judgePresent("native first prompt delivered before local.after", stamps.localAfter, localFirst.time, "native first prompt's history time", clocks),
     peerMade: judgePresent("peer session created before peer.after", stamps.peerAfter, peerSession, "peer session created", clocks),
     peerDelivered: judgePresent("peer first prompt delivered before peer.after", stamps.peerAfter, peerFirst.time, "peer first prompt's history time", clocks),
