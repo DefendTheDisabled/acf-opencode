@@ -489,7 +489,7 @@ routes.live("K-FI-NH12 (f): owed while off and sent once after; a receipt writte
 )
 
 routes.live(
-  "K-FI-NH7 / BARRIER / H2a over K's real end: the commit and interrupt sides pass; a helper that published before the release, or a receipt on the interrupted side, fails",
+  "K-FI-NH7 / BARRIER / H2a over K's real end: the commit and interrupt sides pass; a helper that published before the release, a receipt on the interrupted side, or a warm task the end left open, fails",
   () =>
     Effect.gen(function* () {
       const made = yield* parts("classified", { validity: validityDouble(() => valid).read })
@@ -509,16 +509,36 @@ routes.live(
         observe({ ...commit, facts: { ...commit.facts, "helper.before-release": true } }),
         "published only after A's commit",
       )
+      // The interrupt side: the warm task A's holder kept open is the one the end cancelled; the interrupted one left
+      // nothing.
       const interrupted = observe({
         rows: { a: after },
-        metadata: { t: metadata.launch("msg_000000000000FixtureHIntr01", "service-fixture-a") },
+        metadata: {
+          t: metadata.launch("msg_000000000000FixtureHIntr01", "service-fixture-a"),
+          warm: metadata.launch(TASK, "service-fixture-a"),
+        },
         facts: { "b.service": PEER, "helper.result": "retired" },
       })
       expectPass("K-FI-NH7 / BARRIER / H2a: interrupt", interrupted)
       expectFail(
         "K-FI-NH7 / BARRIER / H2a: interrupt",
-        observe({ ...interrupted, metadata: commit.metadata }),
+        observe({
+          ...interrupted,
+          metadata: { ...interrupted.metadata, t: metadata.launch(TASK, "service-fixture-a") },
+        }),
         "no receipt for the interrupted decision",
+      )
+      // A warm task the end did not cancel (the plan's old message, never an open relationship) fails.
+      expectFail(
+        "K-FI-NH7 / BARRIER / H2a: interrupt",
+        observe({
+          ...interrupted,
+          metadata: {
+            ...interrupted.metadata,
+            warm: metadata.launch("msg_000000000000FixtureHWarm01", "service-fixture-a"),
+          },
+        }),
+        "the inbound task msg_000000000000FixtureHWarm01 is cancelled",
       )
     }),
 )

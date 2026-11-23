@@ -533,7 +533,10 @@ export const barrierCommit = verdict("K-FI-NH7 / BARRIER / H2a: commit", (judge)
   cancelledByEnd(judge, atA, id, "A")
 })
 
-/** The same, the interrupt side: the decision interrupted inside the span rolls back, and the guard is released. */
+/**
+ * The same, the interrupt side: the decision interrupted inside the span rolls back, and the guard is released. A,
+ * live, learns the end through its own open-relationship check: the warm task its holder kept open is cancelled.
+ */
 export const barrierInterrupt = verdict("K-FI-NH7 / BARRIER / H2a: interrupt", (judge) => {
   const b = String(judge.fact("b.service"))
   judge.that(judge.fact("helper.result") === "retired", "the helper published: the guard was released")
@@ -543,6 +546,7 @@ export const barrierInterrupt = verdict("K-FI-NH7 / BARRIER / H2a: interrupt", (
   judge.that(judge.peerRow(atA, id) === undefined, "A: no row for it")
   const scope = scopesWith(atA, b)
   judge.that(scope.length === 1 && endedAndSwept(scope[0]!), "A: its scope with B ended and swept")
+  cancelledByEnd(judge, atA, judge.id("warm"), "A")
 })
 
 /**

@@ -1359,6 +1359,7 @@ routes.live(
         // A Stop stores no reason, so B, t2's caller on another service, reads A's report with none.
         "K-FI-NH12 (f)": { b: [peer.closed(T, "FixtureA", "stopped")] },
         "K-FI-NH7 / BARRIER / H2a: commit": { a: [ended("other")] },
+        "K-FI-NH7 / BARRIER / H2a: interrupt": { a: [ended("other")] },
         "K-FI-S83": { a: [peer.outcome.ended(item, "FixtureB", NOW, true, "other")], b: [ended("other")] },
         "K-FI-END-COPY-OWNER": { copy: [ended("copy")] },
         "K-FI-NH10": {
@@ -1371,7 +1372,7 @@ routes.live(
           step.step === "reply" && !step.to.startsWith("Fixture") ? [{ name, home: step.home, to: step.to }] : [],
         ),
       )
-      expect(cues.length).toBe(9)
+      expect(cues.length).toBe(10)
       for (const cue of cues) {
         const texts = told[cue.name]?.[cue.home] ?? []
         expect({ ...cue, found: texts.some((text) => text.includes(cue.to)) }).toEqual({ ...cue, found: true })
