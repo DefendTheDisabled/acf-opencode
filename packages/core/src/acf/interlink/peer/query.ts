@@ -55,6 +55,15 @@ const encoder = new TextEncoder()
 const utf8 = (text: string) => encoder.encode(text).byteLength
 const fits = (answer: PerTaskAnswer) => utf8(JSON.stringify(answer)) <= InterlinkNetworkCodec.MAX_RESULT_BYTES
 
+/**
+ * A reconcile page's `remaining` (slice 8), by N's `correlateQuery` rule: every requested ID the page gives no usable
+ * answer, in request order, so an `unavailable` entry stays due as well as the IDs past the page.
+ */
+export const remainingOf = (ids: readonly ItemID[], tasks: readonly PerTaskAnswer[]) => {
+  const answered = new Set(tasks.filter((task) => task.type !== "unavailable").map((task) => task.id))
+  return ids.filter((id) => !answered.has(id))
+}
+
 export const make = (
   base: InterlinkBase.Part,
   readPart: InterlinkReads.Part,
@@ -243,10 +252,13 @@ export const make = (
      */
     const returnText = Effect.fnUntraced(function* (out: typeof Out.$inferSelect | undefined) {
       if (out === undefined) return { type: "unavailable", code: "record-missing" } satisfies ReturnText as ReturnText
+      // Text N's codec cannot carry (a lone surrogate) is typed `malformed`, the rest of the answer kept.
       const bounded = (text: string, source: "outbox" | "holder-transcript"): ReturnText =>
-        utf8(text) > InterlinkNetworkCodec.MAX_ITEM_BYTES
-          ? { type: "unavailable", code: "oversize" }
-          : { type: "available", text, source }
+        !text.isWellFormed()
+          ? { type: "unavailable", code: "malformed" }
+          : utf8(text) > InterlinkNetworkCodec.MAX_ITEM_BYTES
+            ? { type: "unavailable", code: "oversize" }
+            : { type: "available", text, source }
       // The outbox keeps the frozen Item itself (`records.ts` `outValues`), its digest in its own column.
       const item = out.payload as unknown as Item | null
       if (item !== null && item.kind === "return") return bounded(item.payload.text, "outbox")
@@ -385,12 +397,8 @@ export const make = (
           return answer({ kind: "task", at, task: yield* perTask(member, request.id, request.return) })
         case "reconcile": {
           const page = request.ids.slice(0, base.settings.peer.reconcilePage)
-          return answer({
-            kind: "reconcile",
-            at,
-            tasks: yield* Effect.forEach(page, (id) => perTask(member, id, request.return)),
-            remaining: request.ids.slice(page.length),
-          })
+          const tasks = yield* Effect.forEach(page, (id) => perTask(member, id, request.return))
+          return answer({ kind: "reconcile", at, tasks, remaining: remainingOf(request.ids, tasks) })
         }
       }
     })

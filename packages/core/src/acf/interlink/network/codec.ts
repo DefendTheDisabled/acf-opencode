@@ -517,7 +517,8 @@ const ReturnText = Schema.Union([
   Schema.Struct({ type: literal("available"), text: payloadText, source: literals(["outbox", "holder-transcript"]) }),
   Schema.Struct({
     type: literal("unavailable"),
-    code: literals(["removed-from-history", "record-missing", "oversize"]),
+    // ACF: CP-ocp-113 (slice 8): `malformed` joins v1's fixed contract.
+    code: literals(["removed-from-history", "record-missing", "oversize", "malformed"]),
   }),
 ])
 const TaskSnapshot = Schema.Struct({

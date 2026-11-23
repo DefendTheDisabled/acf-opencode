@@ -8,10 +8,12 @@ import { Effect } from "effect"
 import { InterlinkNetworkCodec } from "@opencode/core/acf/interlink/network/codec"
 import type {
   AuthenticatedMember,
+  PerTaskAnswer,
   QueryPeerObservation,
   ReturnPayload,
 } from "@opencode/core/acf/interlink/network/contract"
 import { InterlinkPeerItems } from "@opencode/core/acf/interlink/peer/items"
+import { InterlinkPeerQuery } from "@opencode/core/acf/interlink/peer/query"
 import { InterlinkPeerRecords } from "@opencode/core/acf/interlink/peer/records"
 import { InterlinkPeerTables } from "@opencode/core/acf/interlink/peer/tables"
 import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
@@ -152,6 +154,42 @@ located.live("`reconcile` answers each ID for its party, one page at a time, `re
 )
 
 located.live(
+  "`reconcile`'s remaining follows N's correlation rule (slice 8): an `unavailable` entry stays due with the IDs past the page; an all-available page is unchanged",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const made = yield* setup("linked", { peer: { reconcilePage: 2 } })
+        const { id } = yield* accepted(dir, made)
+        const unseen = SessionMessage.ID.create()
+        const later = SessionMessage.ID.create()
+        const request = { kind: "reconcile", ids: [id, unseen, later], return: false } as never
+        // All available: the IDs past the page, as before; the page correlates.
+        const observation = yield* made.queryPart.query(member, CONTEXT, request)
+        InterlinkNetworkCodec.correlateQuery(request, observation)
+        const page = answered(observation) as { at: string; tasks: PerTaskAnswer[]; remaining: string[] }
+        expect(page.tasks.map((task) => task.type)).toEqual(["decided", "no-record"])
+        expect(page.remaining).toEqual([later])
+        // An `unavailable` entry in the page stays due, in request order, and the page still correlates.
+        const tasks: PerTaskAnswer[] = [
+          { type: "unavailable", id: id as never, code: "record-too-large", observedAt: page.at as never },
+          page.tasks[1]!,
+        ]
+        const remaining = InterlinkPeerQuery.remainingOf([id, unseen, later] as never, tasks)
+        expect(remaining).toEqual([id, later])
+        const withEntry = (value: readonly string[]): QueryPeerObservation => ({
+          type: "answer",
+          answer: { kind: "reconcile", at: page.at as never, tasks, remaining: value as never },
+        })
+        InterlinkNetworkCodec.correlateQuery(request, withEntry(remaining))
+        // The count-only page's remaining leaves that entry out: N's correlation refuses it.
+        expect(() => InterlinkNetworkCodec.correlateQuery(request, withEntry([later]))).toThrow(
+          "Uncorrelated reconcile page",
+        )
+      }),
+    ),
+)
+
+located.live(
   "K 4.4's return text: from the outbox while it is kept, else unavailable; not requested, or not returned, says so",
   () =>
     withDir((dir) =>
@@ -210,7 +248,7 @@ located.live(
 )
 
 located.live(
-  "K-T-RETURNBYTES (slice 8, the guard-fitness review's finding 5): a return's text is bounded as N's codec bounds it, in UTF-8 bytes and by the whole per-ID answer; a frozen return is always recovered, a legacy one too large for the wire is unavailable",
+  "K-T-RETURNBYTES (slice 8, the guard-fitness review's finding 5): a return's text is bounded as N's codec bounds it, in UTF-8 bytes and by the whole per-ID answer; a frozen return is always recovered, a legacy one too large for the wire is unavailable, and one the wire cannot carry (a lone surrogate) is unavailable as malformed",
   () =>
     withDir((dir) =>
       Effect.gen(function* () {
@@ -323,6 +361,23 @@ located.live(
         yield* frozenReturn("kept")
         yield* legacyReturn("x".repeat(InterlinkNetworkCodec.MAX_ITEM_BYTES + 1))
         expect(yield* ask()).toEqual({ type: "unavailable", code: "oversize" })
+        // A holder's text with a lone surrogate, which N's codec cannot carry: typed `malformed`, the rest kept.
+        yield* frozenReturn("kept")
+        yield* legacyReturn("the holder's \uD800 answer")
+        const malformed = yield* made.queryPart.query(member, CONTEXT, { kind: "task", id: id as never, return: true })
+        InterlinkNetworkCodec.body(InterlinkNetworkCodec.QueryPeerObservation, malformed)
+        expect((answered(malformed) as { task: { task: Record<string, unknown> } }).task.task).toMatchObject({
+          holderSessionID: target.id,
+          returnText: { type: "unavailable", code: "malformed" },
+        })
+        // Valid text beyond the basic plane (a surrogate pair), and other multibyte text: available.
+        const astral = "the holder's \u{1F600} answer"
+        yield* frozenReturn("kept")
+        yield* legacyReturn(astral)
+        expect(yield* ask()).toEqual({ type: "available", text: astral, source: "holder-transcript" })
+        yield* frozenReturn("kept")
+        yield* legacyReturn("réponse 回答")
+        expect(yield* ask()).toEqual({ type: "available", text: "réponse 回答", source: "holder-transcript" })
       }),
     ),
 )

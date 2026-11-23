@@ -331,7 +331,9 @@ export type ReturnText =
   | { type: "not-requested" }
   | { type: "not-returned" }
   | { type: "available"; text: string; source: "outbox" | "holder-transcript" }
-  | { type: "unavailable"; code: "removed-from-history" | "record-missing" | "oversize" }
+  // ACF: CP-ocp-113 (slice 8, the guard-fitness review): `malformed`, a holder's text that is not well-formed UTF-16
+  // (a lone surrogate), which no answer could carry.
+  | { type: "unavailable"; code: "removed-from-history" | "record-missing" | "oversize" | "malformed" }
 export type OutcomeDelivery = {
   itemID: ItemID
   kind: "return" | "notice"
