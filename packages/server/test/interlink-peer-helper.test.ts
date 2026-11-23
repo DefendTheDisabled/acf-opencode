@@ -791,17 +791,21 @@ check(
     // record and the registry are written, and the new reference is not yet placed.
     fsCuts.pause = { folder: a.state, nth: 3, reached, gate: new Promise<void>((resolve) => (open = resolve)) }
     const holding = run("enroll", a)
-    // Bounded: an enrollment that finishes or fails before its pause, or never reaches it, fails here, not by hanging.
-    await Promise.race([
-      paused,
-      holding.then(
-        () => Promise.reject(new Error("The enrollment finished without reaching its pause")),
-        (error: Error) => Promise.reject(new Error(`The enrollment failed before its pause: ${error.message}`)),
-      ),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("The enrollment did not reach its pause")), 20_000)),
-    ])
+    let timer: ReturnType<typeof setTimeout> | undefined
     let second: { reference: Reference }
     try {
+      // Bounded, inside the release below: an enrollment that finishes or fails before its pause, or does not reach it
+      // well within the test's own timeout, fails here rather than hanging or outliving the fixture.
+      await Promise.race([
+        paused,
+        holding.then(
+          () => Promise.reject(new Error("The enrollment finished without reaching its pause")),
+          (error: Error) => Promise.reject(new Error(`The enrollment failed before its pause: ${error.message}`)),
+        ),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("The enrollment did not reach its pause")), 3_000)
+        }),
+      ])
       const registry = path.join(await realpath(a.vault), "registry.json")
       const before = [await digest(registry), await digest(a.lookup)]
       for (const [action, grant] of [
@@ -833,6 +837,7 @@ check(
       expect([await digest(registry), await digest(a.lookup)]).toEqual(before)
     } finally {
       // Whatever failed above, the held enrollment is released and settled before the fixture is removed.
+      clearTimeout(timer)
       open()
       second = (await holding.catch((error: unknown) => ({ error }))) as { reference: Reference }
     }
