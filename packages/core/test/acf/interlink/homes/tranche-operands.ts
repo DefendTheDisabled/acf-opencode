@@ -521,6 +521,100 @@ export function validateCopy(plan: Plan) {
     throw new Error(`K's copy plan ${plan.case} differs from the step sequence this adapter was wired to`)
 }
 
+/**
+ * K's slice-8 H gates (CP-ocp-113 §9), wired at product `bef854d101` with K's `e9110722f9`: S83, NH12 (c) and its
+ * control, NH12 (f), and NH7/BARRIER/H2a's commit and interrupt sides. Their verdicts read stopped rows only.
+ */
+export function slice8Case(name: Plan["case"]) {
+  return name === "K-FI-S83" || name === "K-FI-NH12 (c)" || name === "K-FI-NH12 (c) control" || name === "K-FI-NH12 (f)" ||
+    name === "K-FI-NH7 / BARRIER / H2a: commit" || name === "K-FI-NH7 / BARRIER / H2a: interrupt"
+}
+
+/** A slice-8 plan's every step with the operands this adapter acts on, boot settings and helper modes included. */
+export function slice8Steps(plan: Plan) {
+  const base = downgradeSteps(plan)
+  return plan.steps.map((step, index) => {
+    switch (step.step) {
+      case "start": {
+        const { listenerOff, settings, ...rest } = step.boot ?? {}
+        if (Object.keys(rest).length || step.as !== undefined) return `start:${step.home}:unexpected`
+        return `start:${step.home}${listenerOff ? ":listener-off" : ""}${settings ? `:${canonicalText(settings)}` : ""}`
+      }
+      case "helper":
+        return `helper:${step.home}:${step.action}:${step.as}${step.background ? ":background" : ""}` +
+          `${step.when ? `:when:${step.when.fact}=${step.when.is}` : ""}`
+      case "helper-done": return `helper-done:${step.home}:${step.as}`
+      case "fact": return `fact:${step.name}`
+      default: return base[index]!
+    }
+  })
+}
+
+const peersOn = (home: string, session: string, as: string, until: string) =>
+  `until:${home}:${session}:${as}:{"mode":"peers"}:${until}`
+const own = (home: string, session: string, as: string, links: string) => `until:${home}:${session}:${as}:{}:{"links":"${links}"}`
+const taskUntil = (home: string, session: string, item: string, until: string) =>
+  `until:${home}:${session}::{"mode":"task","task":{"item":"${item}"}}:${until}`
+const nh12Check = 'start:a:listener-off:{"peer":{"openCheckMs":5000,"sampleAgeMs":5000}}'
+const nh12Prefix = [
+  "session:a:a.holder", "session:b:b.caller", "reply:a:Fixture inbound:text", "call:b:b.caller:interlink:task:inbound",
+  "settle:a:a.holder", "stop:a", nh12Check, own("a", "a.holder", "off.own", "links-off"),
+]
+const slice8Plans: Partial<Record<Plan["case"], readonly string[]>> = {
+  "K-FI-S83": [
+    "session:a:a.caller", "session:b:b.holder", "reply:b:Fixture leave:text", "call:a:a.caller:interlink:task:t",
+    "settle:b:b.holder", taskUntil("a", "a.caller", "t", '{"delivery":"accepted"}'), "stop:a", "stop:b",
+    "helper:a:retire:retirement", "read:b:b.before", "reply:a:is closed here:text", "start:a",
+    peersOn("a", "a.caller", "a.peers", '{"completion":"done"}'), "stop:a", "read:a:a", "reply:b:was cancelled:text",
+    "start:b", peersOn("b", "b.holder", "", '{"scopes":"ended"}'), "stop:b", "read:b:b",
+  ],
+  "K-FI-NH12 (c)": [
+    ...nh12Prefix, "stop:b", "helper:b:retire:retirement", "reply:a:was cancelled:text",
+    peersOn("a", "a.holder", "a.peers", '{"scopes":"ended"}'), "stop:a", "read:a:a",
+  ],
+  "K-FI-NH12 (c) control": [...nh12Prefix, "elapse:30000", "stop:a", "read:a:a"],
+  "K-FI-NH12 (f)": [
+    "session:a:a.h1", "session:a:a.h2", "session:b:b.caller", "reply:a:Fixture first:text", "reply:a:Fixture second:text",
+    "call:b:b.caller:interlink:task:t1", "call:b:b.caller:interlink:task:t2", "settle:a:a.h1", "settle:a:a.h2", "stop:a",
+    "start:a:listener-off", own("a", "a.h1", "off.own", "links-off"), "call:b:b.caller:interlink:task:t3",
+    "call:a:a.h1:interlink:return:r1", "reply:a:Fixture busy:text:hold", "prompt:a:a.h2:Fixture busy", "stop-session:a:a.h2",
+    "stop:a", "read:a:a.off", "reply:b:Fixture back:text", "reply:b:was stopped on:text", "reply:a:Fixture late:text",
+    "start:a", own("a", "a.h1", "", "on"), taskUntil("b", "b.caller", "t1", '{"task":"returned"}'),
+    taskUntil("b", "b.caller", "t2", '{"task":"stopped"}'), taskUntil("b", "b.caller", "t3", '{"delivery":"accepted"}'),
+    "settle:a:a.h1", "stop:a", "read:a:a", "stop:b", "read:b:b",
+  ],
+  "K-FI-NH7 / BARRIER / H2a: commit": [
+    "session:a:a.holder", "session:b:b.caller", "reply:a:Fixture barrier:text", "reply:a:was cancelled:text",
+    "arm:a:k.tx.before-commit/hold/once", "call:b:b.caller:interlink:task:t", "reached:a:k.tx.before-commit", "stop:b",
+    "helper:b:retire:helper:background", "elapse:3000", "fact:helper.before-release", "release:a:k.tx.before-commit",
+    "helper-done:b:helper", "helper:b:retire:helper.retried:when:helper.result=busy",
+    peersOn("a", "a.holder", "a.peers", '{"scopes":"ended"}'), "stop:a", "read:a:a",
+  ],
+  "K-FI-NH7 / BARRIER / H2a: interrupt": [
+    "session:a:a.holder", "session:b:b.caller", "reply:a:Fixture warm:text", "call:b:b.caller:interlink:task:warm",
+    "settle:a:a.holder", "reply:a:was cancelled:text", "arm:a:k.tx.before-commit/interrupt/once",
+    "call:b:b.caller:interlink:task:t", "reached:a:k.tx.before-commit", "stop:b", "helper:b:retire:helper",
+    peersOn("a", "a.holder", "a.peers", '{"scopes":"ended"}'), "stop:a", "read:a:a",
+  ],
+}
+/** The slice-8 plans' behaviour digests (`downgradeBehaviour`) at K's `e9110722f9`: any changed operand is refused. */
+const slice8Digests: Partial<Record<Plan["case"], string>> = {
+  "K-FI-S83": "b40abf84fe3d59a492db078c3d62ba293462c138b5121d9b9c9eca77de205e3e",
+  "K-FI-NH12 (c)": "c8c7412112bf03651e9b47370540979e77ce20115db0606a74ee67a8c09d1df8",
+  "K-FI-NH12 (c) control": "ee38609a0f31d0e58347a71c8a5e23f84bfc77b6274417239bec03741f467cdd",
+  "K-FI-NH12 (f)": "454460572849e981716d3e22cd30af523ca096d2daa84119af0323cbcfdd47fc",
+  "K-FI-NH7 / BARRIER / H2a: commit": "58598ff3be68cdb78aa7f8d13a8b30491b1174cc2e2c5a951a3e0085ee94dd39",
+  "K-FI-NH7 / BARRIER / H2a: interrupt": "88c185c4c0ca1c620d8d61ddabed7842501190db4c492db527915404930056a5",
+}
+
+/** K's slice-8 plans: the exact operands and step sequence this adapter was wired to; a changed plan is refused. */
+export function validateSlice8(plan: Plan) {
+  if (!slice8Case(plan.case) || downgradeBehaviour(plan) !== slice8Digests[plan.case])
+    throw new Error(`K's slice-8 plan ${plan.case} differs in a behaviour-bearing operand from the plan this adapter was wired to`)
+  if (slice8Steps(plan).join("\n") !== slice8Plans[plan.case]?.join("\n"))
+    throw new Error(`K's slice-8 plan ${plan.case} differs from the step sequence this adapter was wired to`)
+}
+
 /** K's check-1 fixture step names its stopped home by `of`, never `home`; only A's later profile end is commissioned. */
 export function nFixtureOperand(step: Step) {
   if (step.step !== "n-fixture" || "home" in step || step.of !== "a" || step.name !== "later-profile-end")
@@ -571,6 +665,12 @@ export function selectedPlan(suite: InitialSuite): Plan {
     for (const step of ["copy", "clock", "notices", "prompt"] as const) allowed.add(step)
     validateCopy(plan)
   }
+  const slice8 = slice8Case(plan.case)
+  if (slice8) {
+    // The exact wired sequence (validateSlice8) decides every operand; this only admits the step kinds.
+    for (const step of ["elapse", "prompt", "stop-session", "arm", "helper-done"] as const) allowed.add(step)
+    validateSlice8(plan)
+  }
   if (isH2b(plan.case)) for (const step of ["elapse", "store-hold", "store-release", "probe"] as const) allowed.add(step)
   if (suite === "h-h2b-closed") allowed.add("seed")
   const loss = listenerLossSide(plan.case)
@@ -619,15 +719,18 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if (step.step === "helper" && copied) {
       if (step.action !== "enroll" || step.home !== "copy" || step.as !== "enrolment" || step.background || step.when)
         throw new Error("A copy plan commissions only the copy's own synchronous enrolment")
+    } else if (step.step === "helper" && slice8) {
+      // validateSlice8 fixed each helper's home, action, mode and condition.
     } else if (step.step === "helper") {
       const side = receiverCrashCut(plan.case) || waiting ? "a" : "b"
       if (step.action !== "retire" || step.background || step.when || step.home !== side || suite === "h-s72-control" || wake || suite === "h-s75" || s74 || waiting === "restored")
         throw new Error("Only the assigned synchronous stopped fixture retirement is commissioned")
     }
-    if (step.step === "fact") facts.push(failureFact(step.name))
+    // BARRIER's one fact is the harness's record of its background helper (validateSlice8), not a failure count.
+    if (step.step === "fact" && !slice8) facts.push(failureFact(step.name))
     if ((step.step === "store-hold" || step.step === "store-release") && step.as !== "guard")
       throw new Error("No commissioned guard with that name")
-    if (step.step === "arm") {
+    if (step.step === "arm" && !slice8) {
       const claim = suite === "h-passive" && step.home === "a" && step.cut.cut === "k.claim.after-commit"
       const decision = loss === "b" && step.home === "b" && step.cut.cut === "k.decision.before-gate"
       const reserved = crash && step.home === crash.home && step.cut.cut === crash.cut &&
@@ -640,7 +743,7 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if (step.step === "killed") {
       if (step.home !== crash?.home || step.cut !== crash.cut || ++kills !== 1) throw new Error("Unexpected planned kill step")
     }
-    if (step.step === "stop-session" && (step.home !== "b" || step.session !== "b.h"))
+    if (step.step === "stop-session" && !slice8 && (step.home !== "b" || step.session !== "b.h"))
       throw new Error("Only S75's held fixture session can receive the native Stop")
     if (step.step === "stop" && step.whileHeld && (suite !== "h-rk2c-shutdown" || step.home !== "a"))
       throw new Error("Only RK2c's named graceful shutdown may stop with an unreleased hold")

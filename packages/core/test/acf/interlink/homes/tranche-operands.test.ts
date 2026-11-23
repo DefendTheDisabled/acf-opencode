@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { COPY_CLOSED, plans, type Plan, type Step } from "../peer/h/plans"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
-  copyCase, downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, wakeBoot,
+  copyCase, downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, slice8Case, slice8Steps, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, validateSlice8, wakeBoot,
   stepBudget, windowPlan } from "./tranche-operands"
 
 /** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
@@ -291,6 +291,50 @@ test("K's copy plans: the wired sequences pass; a changed operand, moved copy or
   expect(() => validateDowngrade(plans["K-FI-NH10"] as Plan)).toThrow()
 })
 
+test("K's slice-8 plans: the wired sequences pass; a changed operand, mode or order is refused", () => {
+  const suites = ["h-s83", "h-nh12c", "h-nh12c-control", "h-nh12f", "h-barrier-commit", "h-barrier-interrupt"] as const
+  for (const suite of suites) {
+    const plan = selectedPlan(suite)
+    expect(slice8Case(plan.case)).toBe(true)
+    expect(plannedCrash(plan.case)).toBeUndefined()
+    expect(() => validateSlice8(plan)).not.toThrow()
+  }
+  // NH12 (c)'s shortened open-relationship check moved to its default (a setting the step projection names).
+  expect(() => validateSlice8(changed("K-FI-NH12 (c)", (steps) => {
+    const index = at(steps, (step) => step.step === "start")
+    steps[index] = { step: "start", home: "a", boot: { listenerOff: true } } as Step
+  }))).toThrow()
+  // BARRIER's helper run synchronously instead of in the background, or its retry made unconditional.
+  expect(() => validateSlice8(changed("K-FI-NH7 / BARRIER / H2a: commit", (steps) => {
+    const index = at(steps, (step) => step.step === "helper" && step.as === "helper")
+    steps[index] = { step: "helper", home: "b", action: "retire", as: "helper" } as Step
+  }))).toThrow()
+  expect(() => validateSlice8(changed("K-FI-NH7 / BARRIER / H2a: commit", (steps) => {
+    const index = at(steps, (step) => step.step === "helper" && step.as === "helper.retried")
+    steps[index] = { step: "helper", home: "b", action: "retire", as: "helper.retried" } as Step
+  }))).toThrow()
+  // S83's offline read of B moved after B's boot (no longer a reading before B learns the end).
+  expect(() => validateSlice8(changed("K-FI-S83", (steps) => {
+    const [read] = steps.splice(at(steps, (step) => step.step === "read" && step.as === "b.before"), 1)
+    steps.splice(at(steps, (step) => step.step === "start" && step.home === "b") + 1, 0, read!)
+  }))).toThrow()
+  // NH12 (f)'s Stop moved to the other session, and the interrupt side's arm made a hold.
+  expect(() => validateSlice8(changed("K-FI-NH12 (f)", (steps) => {
+    const index = at(steps, (step) => step.step === "stop-session")
+    steps[index] = { step: "stop-session", home: "a", session: "a.h1" } as Step
+  }))).toThrow()
+  expect(() => validateSlice8(changed("K-FI-NH7 / BARRIER / H2a: interrupt", (steps) => {
+    const index = at(steps, (step) => step.step === "arm")
+    steps[index] = { step: "arm", home: "a", cut: { cut: "k.tx.before-commit", action: "hold", fire: "once" } } as Step
+  }))).toThrow()
+  // The projection names each helper's mode and condition, and each boot's listener and settings.
+  expect(slice8Steps(plans["K-FI-NH7 / BARRIER / H2a: commit"] as Plan)).toContain("helper:b:retire:helper:background")
+  expect(slice8Steps(plans["K-FI-NH12 (f)"] as Plan)).toContain("start:a:listener-off")
+  // The family stays separate from the copy and downgrade families.
+  expect(() => validateSlice8(plans["K-FI-NH10"] as Plan)).toThrow()
+  expect(() => validateCopy(plans["K-FI-S83"] as Plan)).toThrow()
+  expect(slice8Case("K-FI-NH10")).toBe(false)
+})
 test("a downgrade plan's behaviour-bearing operands are all checked; only its documentary reasons may differ", () => {
   // The message body, its recipient session, the scripted reply's tool, a reply's text and a poll's bound each change
   // behaviour the native writer or the model acts on, though the step-by-step projection reads the same.

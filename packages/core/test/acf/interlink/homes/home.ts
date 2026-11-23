@@ -250,31 +250,34 @@ export function helperArgs(run: Run, home: Home, action: "enroll" | "retire" | "
   ]
 }
 
+/** A poll's clock and pause: the real monotonic clock by default; a test supplies its own. */
+export type PollClock = { readonly now: () => number; readonly sleep: (ms: number) => Promise<unknown> }
+const realClock: PollClock = { now: () => performance.now(), sleep: (ms) => Bun.sleep(ms) }
+
 /**
- * Poll `read` every 80 ms until it answers or `ms` ends. With `backoff`, each pause grows by half up to `maxMs` and never
- * runs past the deadline, so the last read still starts in time: for reads that each cost a model turn (status polls).
+ * Poll `read` every 80 ms until it answers or `ms` ends. With `backoff` (for reads that each cost a model turn), each
+ * pause grows by half up to `maxMs`, but once no more than `tailMs` plus the next pause remains, polling returns to the
+ * steady 80 ms: the deadline and the window's tail are sampled exactly as before, only the earlier span more sparsely.
  */
 export async function until<T>(
   read: () => Promise<T | undefined>,
   ms: number,
   description: string,
-  backoff?: { readonly maxMs: number },
+  backoff?: { readonly maxMs: number; readonly tailMs: number },
+  clock: PollClock = realClock,
 ): Promise<T> {
-  const deadline = performance.now() + ms
+  const deadline = clock.now() + ms
   let pause = 80
   for (;;) {
     const value = await read()
     if (value !== undefined) return value
-    const now = performance.now()
+    const now = clock.now()
     if (now >= deadline) throw new Error(`Timed out: ${description}`)
-    if (!backoff) {
-      await Bun.sleep(80)
+    if (!backoff || deadline - now <= backoff.tailMs + pause) {
+      await clock.sleep(80)
       continue
     }
-    // The last read starts a millisecond before the deadline; a read that ended within it is the last.
-    const rest = deadline - now - 1
-    if (rest <= 0) throw new Error(`Timed out: ${description}`)
-    await Bun.sleep(Math.min(pause, rest))
+    await clock.sleep(pause)
     pause = Math.min(Math.round(pause * 1.5), backoff.maxMs)
   }
 }

@@ -45,6 +45,12 @@ export const initialCases = {
   "h-copy-owner": "K-FI-END-COPY-OWNER",
   "h-nh10": "K-FI-NH10",
   "h-nh10-exposed": "K-FI-NH10 exposed",
+  "h-s83": "K-FI-S83",
+  "h-nh12c": "K-FI-NH12 (c)",
+  "h-nh12c-control": "K-FI-NH12 (c) control",
+  "h-nh12f": "K-FI-NH12 (f)",
+  "h-barrier-commit": "K-FI-NH7 / BARRIER / H2a: commit",
+  "h-barrier-interrupt": "K-FI-NH7 / BARRIER / H2a: interrupt",
 } as const
 
 /** K's copy plans: their runs also allocate the copy home's own port. */

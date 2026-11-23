@@ -51,7 +51,12 @@ type EitherCue = { readonly role: "either"; readonly options: readonly { readonl
 export type Intent = {
   readonly label: string
   readonly cue:
-    | { readonly role: "user"; readonly text: string }
+    /**
+     * `paired`: another armed plain cue for the same session that native may promote into the same turn (two inputs
+     * arriving together). Alone, each matches its own input; together, the unanswered batch must hold exactly two
+     * inputs, one matching each, and one answer (the last input's) consumes both.
+     */
+    | { readonly role: "user"; readonly text: string; readonly paired?: { readonly label: string; readonly text: string } }
     | { readonly role: "title"; readonly text: string; readonly peer?: FixtureInputCue["peer"] }
     | { readonly role: "tool"; readonly after: string }
     /**
@@ -143,6 +148,13 @@ function matchOne(input: unknown, step: Intent, previousCall?: number) {
   let noticeItem: string | undefined
   let cancelShape: CancelShape | undefined
   let pairedLabel: string | undefined
+  let pairedLast: boolean | undefined
+  // The turn's unanswered native batch: separate user messages, or one text carrying several Interlink headers.
+  const batch = (split: RegExp) => {
+    const boundary = messages.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
+    return messages.slice(boundary + 1).filter((message) => message.role === "user")
+      .flatMap((message) => content(message.content).split(split))
+  }
   if (cue.role === "cancel-continuation") {
     const latestTool = messages.findLast((message) => message.role === "tool")
     if (matchedCall(latestTool)) {
@@ -160,7 +172,18 @@ function matchOne(input: unknown, step: Intent, previousCall?: number) {
     switch (cue.role) {
       case "title": return title && (cue.peer ? matchesFixtureInput(title[1], cue) :
         (title[1] === cue.text || title[1]?.endsWith(`\n${cue.text}`)))
-      case "user": return !title && text.includes(cue.text)
+      case "user": {
+        if (!cue.paired) return !title && text.includes(cue.text)
+        if (title) return false
+        const inputs = batch(/\n(?=\[Interlink )/)
+        if (inputs.length === 1) return inputs[0]!.includes(cue.text) && !inputs[0]!.includes(cue.paired.text)
+        const own = inputs.flatMap((input, index) => input.includes(cue.text) ? [index] : [])
+        const other = inputs.flatMap((input, index) => input.includes(cue.paired!.text) ? [index] : [])
+        if (inputs.length !== 2 || own.length !== 1 || other.length !== 1 || own[0] === other[0]) return false
+        pairedLabel = cue.paired.label
+        pairedLast = own[0] === 1
+        return true
+      }
       case "fixture-input": return !title && matchesFixtureInput(exactToolText(tail?.content) ?? "", cue) && tail?.role === "user"
       case "tool": return matchedCall(tail)
       case "native-restart": return tail?.role === "user" && restartInput(tail.content, cue.environment) &&
@@ -201,7 +224,7 @@ function matchOne(input: unknown, step: Intent, previousCall?: number) {
   if (step.expectRemoteField !== undefined && remoteField !== step.expectRemoteField)
     throw new Error("Unexpected remote service field on the model's tool schema")
   return { remoteField, ...(noticeItem === undefined ? {} : { noticeItem }), ...(cancelShape ? { cancelShape } : {}),
-    ...(pairedLabel ? { pairedLabel } : {}) }
+    ...(pairedLabel ? { pairedLabel } : {}), ...(pairedLast === undefined ? {} : { pairedLast }) }
 }
 
 const noticeHeader =
@@ -445,13 +468,17 @@ export function scriptedModel(modelPort: number) {
           const [first, second] = matches
           const left = first?.step.reply
           const right = second?.step.reply
+          // Plain paired cues (two plan replies, each its own text) answer with the last input's reply; notices share one.
+          const plain = first?.step.cue.role === "user" && second?.step.cue.role === "user"
           if (matches.length !== 2 || first.pairedLabel !== second?.step.label || second.pairedLabel !== first.step.label ||
-            !left || !right || !("text" in left) || !("text" in right) || left.text !== right.text || first.step.hold || second.step.hold)
+            !left || !right || !("text" in left) || !("text" in right) || (!plain && left.text !== right.text) ||
+            (plain && first.pairedLast === second.pairedLast) || first.step.hold || second.step.hold)
             throw new Error("Paired native notices did not match their two exact armed responses")
           const call = next++
           for (const match of matches.toReversed()) queue[side].splice(match.index, 1)
-          for (const match of matches) observations.push({ side, label: match.step.label, remoteField: match.remoteField, call })
-          const answer = streamResponse(left, call)
+          for (const match of matches) observations.push({ side, label: match.step.label, remoteField: match.remoteField, call,
+            ...(plain ? { paired: match.step.cue.role === "user" ? match.step.cue.paired?.label : undefined } : {}) })
+          const answer = streamResponse(plain && second.pairedLast ? right : left, call)
           for (const match of matches) responses.push({ side, label: match.step.label, call, sent: "stream" })
           return answer
         }

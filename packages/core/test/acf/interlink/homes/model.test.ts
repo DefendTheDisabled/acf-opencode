@@ -244,6 +244,52 @@ test("the two planned retirement notices can be co-promoted, not borrowed from o
     expect(() => matchIntent(request(...inputs), step)).toThrow("Latest native input")
 })
 
+test("two plain paired cues: each alone matches only its own input; together one turn holding both, one each", () => {
+  const back = "[Interlink return · task msg_000000FixtureT1 · 2000-01-01 00:00 +00:00]\nFixture back"
+  const stop = "[Interlink notice · task msg_000000FixtureT2 · 2000-01-01 00:00 +00:00]\nTask msg_000000FixtureT2 was stopped on FixtureA."
+  const step: Intent = {
+    label: "FixtureBack", cue: { role: "user", text: "Fixture back", paired: { label: "FixtureStop", text: "was stopped on" } },
+    reply: { text: "Fixture back read" },
+  }
+  const user = (content: string) => ({ role: "user", content })
+  const request = (...messages: unknown[]) => ({ ...body, messages })
+  expect(matchIntent(request(user(back)), step).pairedLabel).toBeUndefined()
+  expect(matchIntent(request(user(stop), user(back)), step)).toMatchObject({ pairedLabel: "FixtureStop", pairedLast: true })
+  expect(matchIntent(request(user(back), user(stop)), step)).toMatchObject({ pairedLabel: "FixtureStop", pairedLast: false })
+  expect(matchIntent(request(user(`${stop}\n${back}`)), step)).toMatchObject({ pairedLabel: "FixtureStop", pairedLast: true })
+  // Confusable near misses: its partner alone, an input carrying both texts, a repeated input, a third input, or the
+  // partner answered in an earlier turn (old history is never borrowed).
+  for (const messages of [[user(stop)], [user(`${back} was stopped on`)], [user(back), user(back)],
+    [user(stop), user(back), user("Fixture other")], [user(stop), { role: "assistant", content: "Fixture old" }, user(back), user(back)]])
+    expect(() => matchIntent(request(...messages), step)).toThrow("Latest native input")
+})
+
+test("the scripted model answers a co-promoted plain pair once, with the last input's reply, consuming both", async () => {
+  const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })
+  const port = free.port!
+  await free.stop(true)
+  const model = scriptedModel(port)
+  try {
+    model.enqueue("b", { label: "FixtureBack", reply: { text: "Fixture back read" },
+      cue: { role: "user", text: "Fixture back", paired: { label: "FixtureStop", text: "was stopped on" } } })
+    model.enqueue("b", { label: "FixtureStop", reply: { text: "Fixture stop read" },
+      cue: { role: "user", text: "was stopped on", paired: { label: "FixtureBack", text: "Fixture back" } } })
+    const messages = [{ role: "user", content: "Task msg_000000FixtureT2 was stopped on FixtureA." },
+      { role: "user", content: "Fixture back" }]
+    const response = await fetch(`http://127.0.0.1:${port}/b/v1/chat/completions`, {
+      method: "POST", headers: { authorization: `Bearer ${model.password}`, "content-type": "application/json" },
+      body: JSON.stringify({ ...body, messages }),
+    })
+    expect(response.status).toBe(200)
+    expect(await response.text()).toContain("Fixture back read")
+    expect(model.observations().map((step) => step.label).sort()).toEqual(["FixtureBack", "FixtureStop"])
+    model.assertConsumed()
+  } finally {
+    const closed = await model.close()
+    expect(closed.failures).toEqual([])
+    expect(closed.unconsumed).toEqual([])
+  }
+})
 test("the native reconcile receipt has a bare header, the same peer and exactly the planned task finding", () => {
   const stamp = "2000-01-01 00:00 +00:00"
   const spans = ["Reconciled with FixtureB (it answered at ", ").\nTask msg_000000 returned at ",
