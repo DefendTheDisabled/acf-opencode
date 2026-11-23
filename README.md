@@ -305,18 +305,18 @@ The API lets a plugin take over, for the sessions it chooses, control of how a s
 in place of native compaction. A plugin registers as the context owner, one per location (the folder a session runs in,
 within its workspace if it has one), and its `owns` check decides which sessions it manages. For those sessions OpenCode
 turns native compaction off, automatic, on overflow and by `/compact` alike. It hands compaction back only when the
-plugin declines the session or is disabled or removed, and only before the session's next fresh agent request (a retry
-that reuses the same response waits) or when you run `/compact` there; a plugin that fails to load does not turn
-compaction back on. The plugin's decisions are stored with the session as records over the unchanged history, and
-OpenCode applies them whenever it loads that history for a model request. After an undo or a fork, the decisions that
-apply to the remaining history still hold, and all of them survive a restart. As OpenCode prepares each request of an
-agent's turn, it calls the plugin's request-preparation hooks: before it loads the managed history, with the latest
-token usage recorded from a response that was not refused, if there is one, and after it has assembled the request.
-Other requests built from the history, such as session generation, get the saved decisions applied without running those
-hooks. The plugin can also have OpenCode fit a response's output limit to the plugin's estimate of the context, add
-notes that the user sees and the model does not, read changes to the stored history without rereading all of it, and
-export and import sessions with their context-management records. Sessions that no plugin manages keep native
-compaction. The API is built to serve other context-management plugins as well as ICM.
+plugin declines the session or is disabled or removed, and only before the session's next fresh agent request (on a
+retry that reuses the existing response, the handover is deferred) or when you run `/compact` there; a plugin that fails
+to load does not turn compaction back on. The plugin's decisions are stored with the session as records over the
+unchanged history, and OpenCode applies them whenever it loads that history for a model request. After an undo or a
+fork, the decisions that apply to the remaining history still hold, and all of them survive a restart. As OpenCode
+prepares each request of an agent's turn, it calls the plugin's request-preparation hooks: before it loads the managed
+history, with the latest token usage recorded from a response that was not refused, if there is one, and after it has
+assembled the request. Other requests built from the history, such as session generation, get the saved decisions
+applied without running those hooks. The plugin can also have OpenCode fit a response's output limit to the plugin's
+estimate of the context, add notes that the user sees and the model does not, read changes to the stored history without
+rereading all of it, and export and import sessions with their context-management records. Sessions that no plugin
+manages keep native compaction. The API is built to serve other context-management plugins as well as ICM.
 
 With ICM, the agent running the session manages its own context. At points ICM sets, or on the agent's own initiative,
 the agent assesses what its context holds against the work ahead and decides, item by item (a single tool output, or a
