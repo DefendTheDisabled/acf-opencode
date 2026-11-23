@@ -110,9 +110,9 @@ session, and any subagent it is waiting on, but not those background subagents: 
 back to the session can start it again. If the session is then idle and the client still sees subagents running under
 it, interrupting again stops them; the hint can say `interrupt subagents` (or `stop subagents` in `opencode mini`). If a
 result has already started the session again, the next interrupt follows these rules afresh. Otherwise, and always in
-the desktop app, an interrupt stops the session and its running subagents in one step. Upstream's interrupt stops only
-the session and leaves its background subagents running. [ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the full
-rules.
+the desktop app, an interrupt stops the session and its running subagents in one step. Upstream's interrupt stops the
+session and any subagent it is waiting on, but leaves background subagents running.
+[ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the full rules.
 
 #### Model profiles
 
