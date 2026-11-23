@@ -1,9 +1,9 @@
 // CP-ocp-115: K's copy step's byte copy (Homes.copy), on a synthetic stopped home in a temporary root. No process runs.
 import { expect, test } from "bun:test"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { Homes, jsonChanges } from "./home"
+import { Homes, jsonChanges, redactedDigest } from "./home"
 import { canonical, type Run } from "./manifest"
 
 async function fixture() {
@@ -41,7 +41,14 @@ async function fixture() {
 test("a copy is the stopped home byte for byte except its service config and model address", async () => {
   const { parent, run, homes, a, rewrite } = await fixture()
   try {
+    // A stopped native process leaves an empty tmp/opencode folder behind; it is left out and recorded.
+    await mkdir(path.join(a.roots.tmp, "opencode", "nested"), { recursive: true })
     const { home, record } = await homes.copy(a, "FixtureCopy", rewrite)
+    expect(record.emptyFoldersLeftOut).toEqual([
+      path.relative(a.roots.home, path.join(a.roots.tmp, "opencode")),
+      path.relative(a.roots.home, path.join(a.roots.tmp, "opencode", "nested")),
+    ])
+    expect(await readdir(home.roots.tmp)).toEqual([])
     const copied = (relative: string) => readFile(path.join(home.roots.home, relative))
     for (const file of record.files) {
       expect(file.source).toBe(file.copy)
@@ -86,6 +93,13 @@ test("a copy's rewritten documents: only the allowed paths change, and their rec
     expect(record.rewritten.configuration.source).not.toBe(record.rewritten.configuration.copy)
     const written = JSON.stringify(record)
     for (const password of [a.password, home.password]) expect(written.includes(password)).toBe(false)
+    // The digest really redacts: changing only a named secret keeps it; changing a nonsecret allowed field does not.
+    const doc = { hostname: "127.0.0.1", port: 17204, password: "FixtureSecretOne", env: { OPENCODE_DB: "FixtureDb" } }
+    expect(redactedDigest(doc, ["FixtureSecretOne", "FixtureSecretTwo"]))
+      .toBe(redactedDigest({ ...doc, password: "FixtureSecretTwo" }, ["FixtureSecretOne", "FixtureSecretTwo"]))
+    expect(redactedDigest(doc, ["FixtureSecretOne"])).not.toBe(redactedDigest({ ...doc, port: 17205 }, ["FixtureSecretOne"]))
+    // Unredacted, the two password-only variants differ: the equality above is the redaction, not a constant.
+    expect(redactedDigest(doc, [])).not.toBe(redactedDigest({ ...doc, password: "FixtureSecretTwo" }, []))
   } finally {
     await rm(parent, { recursive: true, force: true })
   }
@@ -97,9 +111,11 @@ test("a copy refuses a home that is not proved stopped, a busy tmp folder and a 
     await writeFile(a.registration, "{}")
     await expect(homes.copy(a, "FixtureCopy", rewrite)).rejects.toThrow("not proved stopped")
     await rm(a.registration)
-    await writeFile(path.join(a.roots.tmp, "FixtureLeftover"), "")
-    await expect(homes.copy(a, "FixtureCopy", rewrite)).rejects.toThrow("tmp and work folders empty")
-    await rm(path.join(a.roots.tmp, "FixtureLeftover"))
+    // A file anywhere under tmp is state the copy would drop silently, so it refuses; native's own empty folder is not.
+    await mkdir(path.join(a.roots.tmp, "opencode"))
+    await writeFile(path.join(a.roots.tmp, "opencode", "FixtureLeftover"), "")
+    await expect(homes.copy(a, "FixtureCopy", rewrite)).rejects.toThrow("tmp and work folders to hold no files")
+    await rm(path.join(a.roots.tmp, "opencode"), { recursive: true })
     const without = new Homes({ ...run, ports: { a: 17201, b: 17202, model: 17203 } } as unknown as Run)
     const other = await without.create("FixtureB", 17202, { interlink: { enabled: true } })
     await expect(without.copy(other, "FixtureCopyB", rewrite)).rejects.toThrow("unassigned copy port")

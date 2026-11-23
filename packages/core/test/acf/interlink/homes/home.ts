@@ -332,10 +332,23 @@ export class Homes {
     const empty = new Set([source.roots.tmp, source.roots.work])
     const rewritten = new Set([source.serviceConfig, source.configuration])
     const files: { path: string; size: number; source: string; copy: string }[] = []
+    // A stopped native process leaves its own empty folders in tmp (observed: tmp/opencode). Those carry no state;
+    // any file or link there does. The copy starts with both folders empty and records what it left out.
+    const leftOut: string[] = []
+    const emptyTree = async (dir: string): Promise<void> => {
+      for (const item of await readdir(dir, { withFileTypes: true })) {
+        const there = path.join(dir, item.name)
+        const info = await lstat(there)
+        if (!info.isDirectory() || info.isSymbolicLink())
+          throw new Error("A copy expects the stopped source's tmp and work folders to hold no files")
+        leftOut.push(path.relative(source.roots.home, there))
+        await emptyTree(there)
+      }
+    }
     const walk = async (from: string, to: string) => {
       await mkdir(to, { mode: 0o700 })
       if (empty.has(from)) {
-        if ((await readdir(from)).length) throw new Error("A copy expects the stopped source's tmp and work folders empty")
+        await emptyTree(from)
         return
       }
       for (const item of await readdir(from, { withFileTypes: true })) {
@@ -413,6 +426,7 @@ export class Homes {
           source: redactedDigest(savedConfig, hidden), copy: redactedDigest(writtenConfig, hidden) },
       },
       emptied: [path.relative(source.roots.home, source.roots.tmp), path.relative(source.roots.home, source.roots.work)],
+      emptyFoldersLeftOut: leftOut.sort(),
       vault: { path: this.run.vault, outsideBoth: true },
     }
     await writeNew(path.join(this.run.privateDir, `copy-${name}.json`), record)
