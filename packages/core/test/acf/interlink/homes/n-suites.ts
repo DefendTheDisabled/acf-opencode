@@ -17,7 +17,7 @@ import {
   alreadyPrivate, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
   nativeFolderRefusal, noMatch, nRows, receiptProblems,
   outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registrationRefusal, renamedCause, repairRefused, restored,
-  retiredObservation, shapeRefusal, wrongDisabled,
+  retiredObservation, shapeRefusal, unverifiedMetadata, wrongDisabled,
 } from "./n-operands"
 import { digest } from "./report"
 import { vaultVolume } from "./volume"
@@ -442,10 +442,13 @@ async function helperTarget(kit: NKit) {
       const passed = []
       for (const [label, variant, reference] of valid)
         passed.push({ label, variant, reference, result: await peerHelper(homes, a, "inspect", { target: b, variant }) })
-      // The startup escape is not subject to the rule: a raw state base reaches the escape's own lookup refusal.
+      // The startup escape is not subject to the rule: a raw state base passes the CLI and reaches the escape's own
+      // lookup read, which finds no verifiable metadata there; the base it addressed is unchanged.
+      const rawBase = await vaultFiles(at("state"))
       const escape = await escapeHelper(homes, a, b, "disable-startup", { stateVariant: at("state") })
+      const rawBaseAfter = await vaultFiles(at("state"))
       const after = await authority(homes, [a, b])
-      await record(homes, "n-h-helper-target-native-roots", { refused, passed, escape, before, after })
+      await record(homes, "n-h-helper-target-native-roots", { refused, passed, escape, rawBase, rawBaseAfter, before, after })
       for (const { label, flag, value, result } of refused)
         requireFact(refusedWith(result, nativeFolderRefusal(flag, value)), `The helper did not refuse ${label} with N's text`)
       for (const { label, variant, reference, result } of passed) {
@@ -459,14 +462,17 @@ async function helperTarget(kit: NKit) {
             (reference === "absent" || (out.homeGrantID === installed.grant && out.observation === matchedObservation)),
           `Inspect with ${label} did not pass the rule and read the folders it named`)
       }
-      requireFact(refusedWith(escape, noMatch), "The escape with a raw state base did not reach its own lookup refusal")
+      requireFact(refusedWith(escape, unverifiedMetadata),
+        "The escape with a raw state base did not reach its own refusal of the missing lookup there")
+      requireFact(same(rawBase, rawBaseAfter), "The escape changed the raw state base it addressed")
       requireFact(same(before, after), "A refused or read-only helper changed a vault, key or lease file, or a startup file")
       return proved(undefined,
         "From A's environment, enroll, inspect, renew and repair-permissions naming a raw base folder, another folder or a " +
           "link to another folder as B's data or state root each refused with N's native-folder text",
         "Read-only inspect with a non-default layout, a link to B's state, " + (windows ? "another case of opencode, " : "") +
           "an opencode link to B's data and a raw config base passed and read the folders named; the escape with a raw " +
-          "state base reached its own refusal; nothing in the vault or either home's startup files changed",
+          "state base passed the CLI and refused the unverifiable lookup there, leaving that base unchanged; nothing in " +
+          "the vault or either home's startup files changed",
         { refusals: refused.length, valid: passed.length })
     })
   })

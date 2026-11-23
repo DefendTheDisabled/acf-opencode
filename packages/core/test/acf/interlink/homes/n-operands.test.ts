@@ -1,6 +1,6 @@
 // CP-ocp-115 §9.1: the N suites' pure operands, against the product's own texts.
 import { expect, test } from "bun:test"
-import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { link, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { isNSuite, isSuite, nSuites } from "../../../../../cli/script/interlink-homes-suites"
@@ -13,7 +13,8 @@ import { canonicalDatabase, registerSecondName, releaseSecondName } from "./mani
 import {
   alreadyPrivate, copyMismatch, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
   nativeFolderRefusal, noMatch, nSchedule, outsideRoot, receiptProblems, parseBusy, raceOutcome, readDisabled, refusedWith, registryGrants,
-  registrationRefusal, renamedCause, repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, wrongDisabled,
+  registrationRefusal, renamedCause, repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, unverifiedMetadata,
+  wrongDisabled,
 } from "./n-operands"
 import { vaultFiles } from "./n-suites"
 import { vaultVolume } from "./volume"
@@ -328,6 +329,29 @@ test("the native-folder refusal is N's own, for a raw base, another folder or a 
     for (const value of variants)
       expect(await message({ ...rawState, "--data-root": value })).toBe(nativeFolderRefusal("--state-root", rawState["--state-root"]))
   })
+})
+
+test("the escape on a raw state base: no lookup there is unverifiable metadata; a decodable lookup for another home is noMatch", async () => {
+  await scratch(async (root) => {
+    const { run } = await import(path.resolve(import.meta.dir, "../../../../..", "cli/script/interlink-peer.ts"))
+    const home = path.join(root, "Fixture")
+    const base = path.join(home, "state")
+    await mkdir(path.join(base, "opencode"), { recursive: true })
+    const vault = path.join(root, "Vault")
+    const disable = () => run(["disable-startup", "--home-root", home, "--state-root", base, "--vault", vault, "--channel", "local",
+      "--confirm-stopped"]).then(() => "ran", (error: Error) => error.message)
+    // The row's case: the raw base holds no lookup. The CLI does not apply the native-folder rule to the escape.
+    expect(await disable()).toBe(unverifiedMetadata)
+    expect((await readdir(base)).sort()).toEqual(["opencode"])
+    // Undecodable bytes there are the same refusal.
+    await writeFile(path.join(base, "interlink-peer.json"), "not metadata")
+    expect(await disable()).toBe(unverifiedMetadata)
+    // The confusable: a decodable reference naming another home reaches the comparison, so noMatch.
+    await writeFile(path.join(base, "interlink-peer.json"), JSON.stringify({ format: 1, homeRoot: path.join(root, "Other"), vault,
+      bindingID: "bnd_x", serviceID: "srv_x", homeGrantID: "grt_x", profileID: "prf_x" }))
+    expect(await disable()).toBe(noMatch)
+  })
+  expect(await source("server/src/interlink-peer-startup.ts")).toContain(`throw new OperatorError("${unverifiedMetadata}")`)
 })
 
 test("an enroll receipt names its own bound data and state folders and lookup; another home's, or none, differ", async () => {

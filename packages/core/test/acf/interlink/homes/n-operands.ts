@@ -282,6 +282,12 @@ export function repairRefused(result: Exit, vault: string, volume: { readonly dr
 
 /** `server/src/interlink-peer-startup.ts:325`. */
 export const foreignState = "The state folder does not belong to the commissioned home"
+/**
+ * `interlink-peer-startup.ts:204-211`, reached from `recover` (`:330`) before any marker or reference comparison when
+ * the addressed state folder's lookup is absent or undecodable, as in a raw state base. Not `noMatch`, which needs a
+ * decodable lookup that does not match (`:341-342`).
+ */
+export const unverifiedMetadata = "The exact public startup metadata could not be verified"
 /** `interlink-peer-startup.ts:341-342`: neither a marker nor a reference matching this home and vault for the action. */
 export const noMatch = "No matching disabled marker or enrollment reference for this action"
 /** `interlink-peer-startup.ts:334-335`: a marker for this home under another channel. */
