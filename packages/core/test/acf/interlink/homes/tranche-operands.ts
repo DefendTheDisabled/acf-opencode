@@ -615,9 +615,6 @@ export function validateSlice8(plan: Plan) {
     throw new Error(`K's slice-8 plan ${plan.case} differs from the step sequence this adapter was wired to`)
 }
 
-/** K's S75 check of B's report against `b.release.at` (`peer/h/verdicts.ts` s75), word for word. */
-export const s75WallOrder = "B: the report written before linked (from classified)"
-
 /** K's check-1 fixture step names its stopped home by `of`, never `home`; only A's later profile end is commissioned. */
 export function nFixtureOperand(step: Step) {
   if (step.step !== "n-fixture" || "home" in step || step.of !== "a" || step.name !== "later-profile-end")

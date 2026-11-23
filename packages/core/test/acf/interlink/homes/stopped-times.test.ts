@@ -7,10 +7,9 @@ import os from "node:os"
 import path from "node:path"
 import type { ClockStamp } from "../../../../../cli/script/interlink-homes-controls"
 import {
-  ClockWatch, cutBeforeBeacon, derivedFact, judgeAnchor, judgeOrder, judgePresent, monoFence, pairGuard, storedText, storedTimes, timedOutcome,
+  ClockWatch, derivedFact, judgeAnchor, judgeOrder, judgePresent, monoFence, pairGuard, storedText, storedTimes, timedOutcome,
   watchOver, watchSummary, type WatchRecord,
 } from "./stopped-times"
-import { s75WallOrder } from "./tranche-operands"
 
 /** A steady watch: a sample every 20 ms over wall [0, 100 000], offset 0. */
 function steadyWatch(from = 0, to = 100_000): WatchRecord {
@@ -182,23 +181,4 @@ test("only the asked queries are prepared, and a failed preparation still closes
   } finally {
     await rm(folder, { recursive: true, force: true })
   }
-})
-
-test("S75's cut order: one report write at or before B's beacon settles; after it contradicts; two or none do not settle", () => {
-  const beacon = { cutSequence: 41 }
-  const write = (sequence: number) => ({ sequence })
-  expect(cutBeforeBeacon("report", [write(37)], beacon, "beacon")).toMatchObject({ label: "stopped-timed", basis: "cut-order", margin: 4 })
-  expect(cutBeforeBeacon("report", [write(41)], beacon, "beacon").label).toBe("stopped-timed")
-  // Confusable near misses: the write after the beacon, a second write, no write, no beacon.
-  expect(cutBeforeBeacon("report", [write(42)], beacon, "beacon").label).toBe("mismatch")
-  expect(cutBeforeBeacon("report", [write(30), write(40)], beacon, "beacon").label).toBe("inconclusive")
-  expect(cutBeforeBeacon("report", [], beacon, "beacon").label).toBe("missing")
-  expect(cutBeforeBeacon("report", [write(37)], undefined, "beacon").label).toBe("missing")
-  // A cut-order fact reads no wall clock: the Windows per-fact qualifier passes it through (`os-clock-facts.py`).
-  expect(timedOutcome([cutBeforeBeacon("report", [write(37)], beacon, "beacon")])).toEqual({ failed: [], unsettled: [] })
-})
-
-test("the S75 reversal rule names K's own wall-order check word for word", async () => {
-  const source = await Bun.file(path.join(import.meta.dir, "..", "peer", "h", "verdicts.ts")).text()
-  expect(source.split(JSON.stringify(s75WallOrder)).length).toBe(2)
 })

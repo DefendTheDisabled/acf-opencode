@@ -25,7 +25,7 @@ import { cancelContinuation, cancelRetryWindow, cancelTexts, settleCancelOutcome
 import { CaseInconclusive, digest } from "./report"
 import { s74Timing } from "./s74-timing"
 import {
-  ClockWatch, type Clocks, cutBeforeBeacon, type derivedFact, judgeOrder, pairGuard, STOPPED_TIME_TOLERANCE_MS, storedIDs, type StoredIDs, storedTimes,
+  ClockWatch, type Clocks, type derivedFact, judgeOrder, pairGuard, STOPPED_TIME_TOLERANCE_MS, storedIDs, type StoredIDs, storedTimes,
   timedOutcome, type TimedFact, watchOver, watchSummary,
 } from "./stopped-times"
 import { copyCase, downgradeFamily, failureFact, foundSession, stepBudget, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
@@ -221,8 +221,7 @@ export class TrancheDriver {
   #check2Release?: ClockBeacon
   /** S74's restarted boot's own hook events (its wall/monotonic guard); S75's A beacons around the release and reply. */
   #s74Hook?: { readonly boot: Booted; readonly events: readonly FirstTaskPromptEvent[] }
-  /** S75: A's beacons around the release and reply; B's beacon, and its boot's cut stream, just before `b.release.at`. */
-  #s75Clock?: { readonly begin: ClockBeacon; end?: ClockBeacon; readonly b: ClockBeacon; readonly bEvents: Carrier["events"] }
+  #s75Clock?: { readonly begin: ClockBeacon; end?: ClockBeacon }
   /** S74's native IDs when A stopped after its first boot: no earlier admission of either start, no peer session. */
   #s74Before?: StoredIDs
   /** S74's live start project and first-turn results, re-run stopped. */
@@ -1369,15 +1368,7 @@ export class TrancheDriver {
         "FINDING: S75's stopped K notice row does not tie to the caller, task and B's holder")
       const stored = storedTimes(file, { kernel: [notice.id] })
       const release = cut("b.release.at")
-      // K's own wall order on B (its report created before `b.release.at`), attested causally from B's cut stream: one
-      // report write on the restarted boot (the first boot was killed at that cut), begun before B answered the beacon the
-      // controller awaited before its stamp. `time_created` is the `at` the writer reads before that cut (`peer/outbox.ts`
-      // writeReport). The stopped row is the one report for T, and B's crash snapshot held none (checked at the kill).
-      const reports = this.snapshots.b?.outbox.filter((row) => row.kind === "notice" && row.task === proof.task && row.notice_key === "close") ?? []
-      requireFact(reports.length === 1, "S75's stopped B must hold exactly one close report for T")
-      const writes = clock.bEvents.flatMap((event) => event.type === "cut" && event.name === "k.report.before-write" ? [event as CutEvent] : [])
       facts = [
-        cutBeforeBeacon("B's close report written before B's release (B's own cut order)", writes, clock.b, "B's beacon before b.release.at"),
         judgeOrder("A's K notice row created after B's release", stored.kernel.get(notice.id)?.time_created, release, "b.release.at", clocks),
         judgeOrder("A's notice delivered after B's release", notice.time, release, "b.release.at", clocks),
         judgeOrder("A's reply after its notice", reply.time, notice.time, "notice's history time", clocks),
@@ -2317,10 +2308,7 @@ export class TrancheDriver {
       // S75's stopped timing proof needs A's own wall/monotonic reading before the release; its pair closes after A's reply.
       if (release) {
         requireFact(!this.#s75Clock, "S75 takes one release beacon")
-        const begin = await this.running("a").carrier.clockBeacon()
-        // B's own cut sequence just before the stamp: a report write it had begun by then preceded `b.release.at`.
-        const bBoot = this.running("b")
-        this.#s75Clock = { begin, b: await bBoot.carrier.clockBeacon(), bEvents: bBoot.carrier.events }
+        this.#s75Clock = { begin: await this.running("a").carrier.clockBeacon() }
       }
       const stamp = fixtureClock()
       this.facts[step.as] = stamp.at

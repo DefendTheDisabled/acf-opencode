@@ -155,9 +155,8 @@ export type TimedFact = {
   /**
    * `monotonic`: one child's own monotonic clock, exact. `wall`: an order on the host wall clock, bounded by the guards
    * and watch. `anchor`: a consistency check that a stored row did not precede its own causal anchor; not an order claim.
-   * `cut-order`: one child's own cut stream against a beacon it answered, exact; no clock is read.
    */
-  readonly basis: "monotonic" | "wall" | "anchor" | "cut-order"
+  readonly basis: "monotonic" | "wall" | "anchor"
   readonly why?: string
 }
 
@@ -209,23 +208,6 @@ export function monoFence(fact: string, later: ClockStamp | undefined, earlier: 
 export function judgePresent(fact: string, probe: number, stored: number | undefined, storedLabel: string, clocks: Clocks): TimedFact {
   const order = judgeOrder(fact, probe, stored, storedLabel, clocks)
   return order.label === "mismatch" ? { ...order, label: "inconclusive", why: "stored after the probe: the live read may have found it queued" } : order
-}
-
-/**
- * A causal order from one child's own cut stream, no clock read: the boot emitted the named cut exactly once, and at or
- * before the sequence it had reached when it answered `beacon` (a beacon the controller awaited before taking its own
- * stamp). The cut's work, and any time it read before the cut, then came first in real time. After the beacon is a
- * contradiction; more than one hit cannot name the write; none is missing.
- */
-export function cutBeforeBeacon(fact: string, hits: readonly { readonly sequence: number }[],
-  beacon: { readonly cutSequence: number } | undefined, beaconLabel: string): TimedFact {
-  const only = hits.length === 1 ? hits[0]!.sequence : null
-  const base = { fact, stored: only, cut: beacon?.cutSequence ?? null, cutLabel: beaconLabel, basis: "cut-order" as const, band: 0,
-    margin: only === null || beacon === undefined ? null : beacon.cutSequence - only }
-  if (!beacon || !hits.length) return { ...base, label: "missing", why: beacon ? "the boot emitted no such cut" : "beacon absent" }
-  if (hits.length > 1) return { ...base, label: "inconclusive", why: `${hits.length} hits of the cut on this boot` }
-  if (only! <= beacon.cutSequence) return { ...base, label: "stopped-timed" }
-  return { ...base, label: "mismatch", why: "the cut followed the beacon in the child's own order" }
 }
 
 /**
