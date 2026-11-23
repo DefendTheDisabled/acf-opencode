@@ -85,7 +85,15 @@ import { InteractivityProvider } from "../../context/interactivity"
 import { SubagentHeader } from "./header"
 import { sessionAgentLabel, taskSelectionLabel } from "@opencode/client/profile-selection"
 import { roleProfiles } from "@opencode/client/saved-agent"
-import { PendingAsksList, pendingAskLine, pendingAsks } from "./pending-asks"
+import {
+  PendingAsksList,
+  pendingAsks,
+  pendingItems,
+  pendingOption,
+  useOpenPendingForm,
+  usePendingForms,
+  type PendingItem,
+} from "./pending-asks"
 import { UserTasksLink, UserTasksList } from "./user-tasks"
 import {
   DialogUserTasks,
@@ -297,6 +305,10 @@ export function Session(props: {
       own,
     )
   })
+  // ACF: the questions (forms) waiting outside the sessions whose forms this view shows; the notice banner and the
+  // pending-asks command both read this.
+  const foreignForms = usePendingForms(formMembers)
+  const openForm = useOpenPendingForm()
   const [answering, setAnswering] = createSignal<string>()
   // Gone once the question is answered anywhere, or once it becomes this view's own.
   const answeringAsk = createMemo(() => foreignAsks().find((ask) => ask.request.id === answering()))
@@ -992,21 +1004,25 @@ export function Session(props: {
       return { composer: appendToSessionPrompt(sessionID, restored, renderer.widthMethod) }
     })
   const openPendingAsks = () => {
-    const asks = foreignAsks()
-    if (asks.length === 0) {
+    const items = pendingItems(foreignAsks(), foreignForms())
+    if (items.length === 0) {
       toast.show({ message: "No questions waiting", variant: "info", duration: 3000 })
       return
     }
-    if (asks.length === 1) {
-      setAnswering(asks[0]!.request.id)
+    // A permission is answered here; a question opens its family's root view, as its notice banner row does.
+    const open = (item: PendingItem) =>
+      item.type === "permission" ? setAnswering(item.ask.request.id) : openForm(item.form)
+    if (items.length === 1) {
+      open(items[0]!)
       return
     }
     dialog.replace(() => (
       <DialogSelect
         title="Pending questions"
-        options={asks.map((ask) => ({ title: pendingAskLine(ask), value: ask.request.id }))}
+        options={items.map(pendingOption)}
         onSelect={(option) => {
-          setAnswering(option.value)
+          const item = items.find((entry) => pendingOption(entry).value === option.value)
+          if (item) open(item)
           dialog.clear()
         }}
       />
@@ -2067,7 +2083,9 @@ export function Session(props: {
             <box flexShrink={0}>
               <PendingAsksList
                 asks={foreignAsks().filter((ask) => ask.request.id !== answering())}
+                forms={foreignForms()}
                 onSelect={(ask) => setAnswering(ask.request.id)}
+                openForm={openForm}
               />
               {/* ACF CP-ocp-121 C19: open User Tasks, of other sessions and of this one. While a permission or form
                   question is shown, each group takes its one-line count, so the question's choices keep the space

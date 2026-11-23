@@ -135,7 +135,7 @@ export const Definitions = {
   "session.cd": keybind("none", "Change working directory"),
   "session.queued_prompts": keybind("<leader>q", "Manage queued prompts"),
   // ACF CP-ocp-104 §2.4: no default chord until the maintainer chooses one; never ctrl+x k, ctrl+x l or tab.
-  "session.pending_asks": keybind("none", "Answer permission questions waiting in other sessions"),
+  "session.pending_asks": keybind("none", "Answer or open questions waiting in other sessions"),
   "session.user_tasks": keybind("none", "Open User Tasks"),
   "queued_prompt.undo": keybind("ctrl+u", "Undo queued prompt"),
   "queued_prompt.delete": keybind("ctrl+d", "Delete queued prompt"),
