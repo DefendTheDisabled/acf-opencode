@@ -46,7 +46,8 @@ beforeAll(() => {
   commits.Q = c.build("Q", BASE, undefined, (root) => cliBunfig(root, 'smol = true\npreload = ["./fixture-preload.ts"]\n'))
   git(c.root, "branch", "badbunfig", commits.Q)
   git(c.root, "checkout", "--quiet", commits.A)
-})
+  // Fourteen builds of Git work: past the default 5-second hook limit on a loaded machine.
+}, 120_000)
 
 afterAll(async () => {
   for (const h of homes) await h.stopAll()
@@ -176,6 +177,20 @@ describe("install", () => {
       clear()
       expect(h.state().pending.operation).toBe("install")
       expect((await h.run(["run", "--help"])).out).toContain("interrupted")
+      // The resume hint names the command that works: install, from the clone, with the release and this home.
+      const hint = "run install again from your clone: bun --no-env-file --no-install acf/launcher/launcher.ts install v1.0.0-acf.1 --home "
+      const told = await h.run(["status"])
+      expect(told.out).toContain(`To resume it, ${hint}`)
+      expect(told.out).not.toContain("acf-update install")
+      const recovering = await h.run(["apply", "--yes"])
+      expect(recovering.code, recovering.out).toBe(1)
+      expect(recovering.out).toContain("a first install of v1.0.0-acf.1")
+      expect(recovering.out).toContain(`to resume it, ${hint}`)
+      // Control: the home's own copy, the one acf-update runs, cannot run install.
+      const homeCopy = await h.run(["install", "v1.0.0-acf.1"])
+      expect(homeCopy.code, homeCopy.out).toBe(1)
+      expect(homeCopy.out).toContain("run install from your clone")
+      expect(h.state().pending.operation).toBe("install")
       ok(await h.install(c, "v1.0.0-acf.1"))
       expect(h.state().current.commit).toBe(commits.A)
       expect(h.state().pending).toBeUndefined()
@@ -412,6 +427,54 @@ describe("migrations", () => {
       expect(run.out).toContain("20260101000009_elsewhere")
       expect(h.ledger()).toContain("20260101000009_elsewhere")
       expect(h.ledger()).not.toContain("20260201000000_three")
+    },
+    T,
+  )
+
+  test(
+    "T-MIG-4 a data copy made before apply --migrate, put back: acf-rollback still refuses; prepare and apply of the earlier release open it",
+    async () => {
+      const h = await installed("migrate-restore")
+      ok(await h.run(["prepare", "v1.1.0-acf.1"]))
+      ok(await h.run(["stop"]))
+      const copy = path.join(h.home, "..", "migrate-restore-data")
+      fs.cpSync(path.join(h.home, "data"), copy, { recursive: true })
+      ok(await h.run(["apply", "--migrate", "--yes"]))
+      expect(h.ledger()).toEqual(MORE)
+      // Data written after the update, which putting the copy back loses.
+      ok(await h.run(["stop"]))
+      writeLedger(h, (handle) => handle.query("INSERT INTO sentinel (value) VALUES ('after')").run())
+      // Without the copy back, preparing the earlier release changes nothing.
+      const early = await h.run(["prepare", "v1.0.0-acf.1", "--yes"])
+      expect(early.code, early.out).toBe(1)
+      expect(early.out).toContain("nothing was changed")
+      expect(h.state().previous.commit).toBe(commits.A)
+      fs.rmSync(path.join(h.home, "data"), { recursive: true, force: true })
+      fs.cpSync(copy, path.join(h.home, "data"), { recursive: true })
+      expect(h.ledger()).toEqual(BASE)
+      // acf-rollback goes by the migration the launcher recorded, not by the database.
+      const back = await h.run(["rollback", "--yes"])
+      expect(back.code, back.out).toBe(1)
+      expect(back.out).toContain("acf-rollback cannot return to v1.0.0-acf.1")
+      // The current build would migrate the copy: acf refuses rather than start it.
+      const run = await h.run(["run", "models"])
+      expect(run.code, run.out).toBe(1)
+      expect(registration(h)).toBeUndefined()
+      expect(h.ledger()).toEqual(BASE)
+      const prep = await h.run(["prepare", "v1.0.0-acf.1", "--yes"])
+      ok(prep)
+      expect(prep.out).toContain("opens it as it is")
+      ok(await h.run(["apply", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.ledger()).toEqual(BASE)
+      expect(h.sentinel()).toEqual(["kept"])
+      ok(await h.run(["run", "models"]))
+      expect(h.records_("client").at(-1).name).toBe("A")
+      // Going forward again needs the migration again: acf-rollback to the migrating build refuses.
+      const forward = await h.run(["rollback", "--yes"])
+      expect(forward.code, forward.out).toBe(1)
+      expect(forward.out).toContain("would migrate")
+      expect(h.ledger()).toEqual(BASE)
     },
     T,
   )
@@ -1365,6 +1428,8 @@ describe("second review fixes", () => {
         const apply = await h.run(["apply", "--yes"])
         expect(apply.code, apply.out).toBe(1)
         expect(apply.out).toContain("9.9.9")
+        expect(apply.out).toContain("run install again with it, from your clone: bun --no-env-file --no-install acf/launcher/launcher.ts install v1.0.0-acf.1 --home ")
+        expect(apply.out).not.toContain("acf-update install")
         expect(registration(h).pid).toBe(p0)
         expect(h.records_("service-stop").length).toBe(stops)
         expect(h.state().pending).toBeUndefined()

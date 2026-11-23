@@ -1147,6 +1147,14 @@ function pairNote(a: Build | undefined, b: Build | undefined) {
   say("Note: not a release pair: config compatibility is yours to check.")
 }
 
+// `install` runs only from the clone: the launcher copy in the home refuses it, and it needs the release. The command to
+// run there, with the home when it is not the default one.
+function installAgain(L: Layout, ref: string) {
+  const arg = (value: string) => (/^[\w./:\\@+-]+$/.test(value) ? value : WIN ? `"${value}"` : shellQuote(value))
+  const home = same(L.home, path.join(os.homedir(), "acf-oc-home")) ? "" : ` --home ${arg(L.home)}`
+  return `bun --no-env-file --no-install acf/launcher/launcher.ts install ${arg(ref)}${home}`
+}
+
 function migrationLine(state: State, build: Build) {
   const record = [...state.migrated].reverse().find((item) => item.from === build.commit)
   if (!record) return undefined
@@ -1164,7 +1172,7 @@ async function switchTo(L: Layout, cfg: Config, state: State, verb: "apply" | "r
   // The Bun that will run OpenCode's stop and start is the configured one, not necessarily the one running this command.
   const runs = bunVersion(cfg.bun)
   if (target.bun && target.bun !== runs)
-    refuse(`${describe(target)} declares Bun ${target.bun}; the launcher's Bun (${cfg.bun}) is ${runs ?? "unreadable"}. Install Bun ${target.bun} and run acf-update install again from the clone; nothing was changed.`)
+    refuse(`${describe(target)} declares Bun ${target.bun}; the launcher's Bun (${cfg.bun}) is ${runs ?? "unreadable"}. Install Bun ${target.bun}, then run install again with it, from your clone: ${installAgain(L, state.current?.ref ?? target.ref)}. Nothing was changed.`)
   bindingCheck(L, { dbMayBeAbsent: state.fresh_db, settingsMayBeAbsent: false })
   if (verb !== "install") pairNote(state.current, target)
   // Step 3: the database plan, before anything waits or stops.
@@ -1365,7 +1373,7 @@ async function failed(
       throw error
     }
   }
-  if (!pending.from) return hold(`ACF is stopped; install did not complete (${reason}). Run acf-update install again once the cause is fixed.`)
+  if (!pending.from) return hold(`ACF is stopped; install did not complete (${reason}). Once the cause is fixed, run install again from your clone: ${installAgain(L, pending.to.ref)}`)
   const guard = bootGuard(L, state, pending.from)
   const check = guard()
   if (typeof check === "string") {
@@ -1421,7 +1429,8 @@ async function failed(
 // The next apply or acf-rollback after an interrupted switch.
 async function recover(L: Layout, cfg: Config, state: State, verb: "apply" | "rollback", options: Options): Promise<number> {
   const pending = state.pending!
-  if (pending.operation === "install") refuse("a first install was interrupted; run acf-update install again")
+  if (pending.operation === "install")
+    refuse(`a first install of ${describe(pending.to)} was interrupted; to resume it, run install again from your clone: ${installAgain(L, pending.to.ref)}`)
   const admission = await lock(L, "admission", "Waiting for an ACF window that is opening...")
   const hold = (message: string) => {
     pending.phase = "stopped-held"
@@ -1590,7 +1599,7 @@ function resolveRef(clone: string, ref: string) {
   return { commit: out.text, tag: isTag ? ref : undefined, base }
 }
 
-function declaredBun(clone: string, commit: string, bin: string) {
+function declaredBun(clone: string, commit: string, bin: string, again: string) {
   const out = git(["show", `${commit}:package.json`], clone)
   const declared = (() => {
     try {
@@ -1602,7 +1611,7 @@ function declaredBun(clone: string, commit: string, bin: string) {
   if (!declared) return refuse(`cannot find the Bun version ${commit.slice(0, 10)} declares (packageManager in package.json)`)
   // The Bun that installs and runs the build is the configured one.
   const runs = bunVersion(bin)
-  if (declared !== runs) refuse(`${commit.slice(0, 10)} declares Bun ${declared}; the launcher's Bun (${bin}) is ${runs ?? "unreadable"}. Install Bun ${declared} and run acf-update install again from the clone.`)
+  if (declared !== runs) refuse(`${commit.slice(0, 10)} declares Bun ${declared}; the launcher's Bun (${bin}) is ${runs ?? "unreadable"}. Install Bun ${declared}, then run install again with it, from your clone: ${again}`)
   return declared
 }
 
@@ -1631,7 +1640,7 @@ async function prepareSlot(L: Layout, cfg: Config, state: State, ref: string, sl
   } else if (fs.existsSync(dir) && fs.readdirSync(dir).length) refuse(`${dir} exists but is not a worktree; remove it and run again`)
   const room = freeSpace(L.home)
   if (room !== undefined && room < 3 * 1024 ** 3) refuse(`about 3 GB of free disk is needed for a build; ${(room / 1024 ** 3).toFixed(1)} GB is free`)
-  const bun = declaredBun(cfg.clone, resolved.commit, cfg.bun)
+  const bun = declaredBun(cfg.clone, resolved.commit, cfg.bun, installAgain(L, state.current?.ref ?? ref))
   const migrations = commitMigrations(cfg.clone, resolved.commit)
   // The plan reads the database only through checked folders.
   bindingCheck(L, { dbMayBeAbsent: state.fresh_db, settingsMayBeAbsent: options.install })
@@ -1996,7 +2005,7 @@ async function install(args: string[]) {
   const draft: State = state ?? { schema: SCHEMA, fresh_db: !hasDb, migrated: [], slots: {} }
   if (!resumed) {
     const resolved = resolveRef(clone, ref)
-    declaredBun(clone, resolved.commit, process.execPath)
+    declaredBun(clone, resolved.commit, process.execPath, installAgain(L, ref))
     const outcome = plan(L, draft, commitMigrations(clone, resolved.commit))
     if (outcome.kind === "refuse") refuse(`${outcome.reason}; install the build that matches the database, then use acf-update`)
     if (outcome.kind === "migrates") refuse(`${ref} would migrate the existing database (${outcome.ids.join(", ")}); install the build that matches it, then use acf-update`)
@@ -2258,7 +2267,7 @@ async function status() {
     say(`An interrupted ${p.verb} was recorded (phase ${p.phase}${p.reason ? `: ${p.reason}` : ""}).`)
     say(
       p.operation === "install"
-        ? "  acf-update install again resumes it."
+        ? `  To resume it, run install again from your clone: ${installAgain(L, p.to.ref)}`
         : `  acf-update ${p.verb} again recovers it: it stops only what it identifies and starts nothing unless the database check passes.${p.verb === "apply" && p.phase === "stopped-held" && bootable(L, state, state.current) !== undefined ? ` To fix forward, acf-update prepare <ref> puts a corrected build in slot ${p.to.slot} first.` : ""}`,
     )
   }
