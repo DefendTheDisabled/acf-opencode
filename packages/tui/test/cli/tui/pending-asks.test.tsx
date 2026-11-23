@@ -1080,9 +1080,12 @@ for (const action of ["banner", "command"] as const)
       await Bun.sleep(300)
       expect(fake.requests).not.toContain(`/api/session/${DEEP.middle}/message`)
       fake.release.resolve()
-      const landed = await app.waitForFrame((value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0, {
-        maxPasses: 120,
-      })
+      const landed = await app.waitForFrame(
+        (value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0 && value.includes("Remote root"),
+        {
+          maxPasses: 120,
+        },
+      )
       expect(landed).toContain("Remote root")
       expect(fake.requests).not.toContain(`/api/session/${DEEP.middle}/message`)
       expect(fake.replies).toEqual([])
@@ -1106,9 +1109,12 @@ test("notice banner: with the family loaded, choosing its row opens the root and
     { maxPasses: 180 },
   )
   await clickShown(app, shownAt(["? ", "Remote root"]))
-  const landed = await app.waitForFrame((value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0, {
-    maxPasses: 120,
-  })
+  const landed = await app.waitForFrame(
+    (value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0 && value.includes("Remote root"),
+    {
+      maxPasses: 120,
+    },
+  )
   expect(landed).toContain("Remote root")
 })
 
@@ -1161,9 +1167,12 @@ test("notice banner: a question row pressed on screen still opens it when an upd
     renderer.requestRender = requestRender
   }
   app.renderer.requestRender()
-  const landed = await app.waitForFrame((value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0, {
-    maxPasses: 120,
-  })
+  const landed = await app.waitForFrame(
+    (value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0 && value.includes("Remote root"),
+    {
+      maxPasses: 120,
+    },
+  )
   expect(landed).toContain("Remote root")
 })
 
@@ -1189,7 +1198,7 @@ test("notice banner: a dialog opened while the family loads opens the root once 
     )
     app.mockInput.pressEnter()
     const landed = await app.waitForFrame(
-      (value) => !value.includes("Pending questions") && value.includes(DEEP_QUESTION),
+      (value) => !value.includes("Pending questions") && value.includes(DEEP_QUESTION) && value.includes("Remote root"),
       { maxPasses: 120 },
     )
     expect(landed).toContain("Remote root")
@@ -1292,7 +1301,9 @@ test("notice banner: a question chosen by the command after one chosen in the ba
     expect(between).not.toContain(DEEP_QUESTION)
     expect(fake.requests).not.toContain(`/api/session/${DEEP.root}/message`)
     fake.releaseOther.resolve()
-    const landed = await app.waitForFrame((value) => value.includes(OTHER_QUESTION), { maxPasses: 120 })
+    const landed = await app.waitForFrame((value) => value.includes(OTHER_QUESTION) && value.includes("Other root"), {
+      maxPasses: 120,
+    })
     expect(landed).toContain("Other root")
     expect(fake.requests).not.toContain(`/api/session/${DEEP.root}/message`)
   } finally {
@@ -1356,9 +1367,12 @@ test("notice banner: a question whose ancestor cannot be read stays put and says
     for (const id of [DEEP.asker, DEEP.middle, DEEP.root])
       expect(fake.requests).not.toContain(`/api/session/${id}/message`)
     app.mockInput.pressKey("F7")
-    const landed = await app.waitForFrame((value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0, {
-      maxPasses: 120,
-    })
+    const landed = await app.waitForFrame(
+      (value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0 && value.includes("Remote root"),
+      {
+        maxPasses: 120,
+      },
+    )
     expect(landed).toContain("Remote root")
   } finally {
     fake.release.resolve()
