@@ -381,15 +381,27 @@ export async function peerInputReceipt(
  * promoted): recipient session, type, whole text, attested origin and relation. A labelled wait input when live.
  */
 export async function nativePeerInput(source: Source, id: string) {
-  const history = await rows<{ session: string; type: string; data: string }>(source,
-    "SELECT session_id AS session, type, data FROM session_message WHERE id = ?", id)
-  const inbox = await rows<{ session: string; payload: string }>(source,
-    "SELECT session_id AS session, payload FROM session_inbox WHERE id = ?", id)
+  // Both locations in one read transaction, so a promotion between two reads cannot hide the input or show it twice.
+  // Native keeps an inbox entry's type in its own column, not in the payload (`session/sql.ts` SessionInboxTable).
+  const { history, inbox } = await fixtureRead(source, (database) => database.transaction(() => {
+    const read = <T>(sql: string) => {
+      const statement = database.query<T, [string]>(sql)
+      try {
+        return statement.all(id)
+      } finally {
+        statement.finalize()
+      }
+    }
+    return {
+      history: read<{ session: string; type: string; data: string }>("SELECT session_id AS session, type, data FROM session_message WHERE id = ?"),
+      inbox: read<{ session: string; type: string; payload: string }>("SELECT session_id AS session, type, payload FROM session_inbox WHERE id = ?"),
+    }
+  })())
   requireFact(history.length + inbox.length === 1, "The peer item is not exactly one native input")
   const where = history.length ? "history" as const : "inbox" as const
   const session = history[0]?.session ?? inbox[0]!.session
   const data = object(JSON.parse(history[0]?.data ?? inbox[0]!.payload))
-  const type = history[0]?.type ?? data.type
+  const type = history[0]?.type ?? inbox[0]!.type
   const acf = object(object(data.metadata).acf)
   const origin = object(acf.origin)
   return {
