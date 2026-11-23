@@ -2,7 +2,7 @@
 // other than the ones this view's own prompt shows, listed without taking focus, so the user can answer any of them
 // from wherever they are. Selecting one opens the native permission prompt for that request; its reply goes to the
 // asking session. Questions (forms) waiting elsewhere are listed too: a form is answered only in its family's root
-// view, so selecting one opens that view rather than answering here.
+// view, so selecting one opens that view rather than answering here, finding the root when it is selected.
 import { createMemo, createSignal, For, Show } from "solid-js"
 import type { FormInfo, PermissionRequest, SessionInfo } from "@opencode/client"
 import { useConfig } from "../../config"
@@ -38,11 +38,12 @@ type Source = {
   tasks?: (sessionID: string) => string | undefined
 }
 
-/** A question form waiting in a session whose view is elsewhere: a notice banner row that opens that view. */
+/**
+ * A question form waiting in a session whose view is elsewhere: a notice banner row that opens that view. The view is
+ * the asking session's family root (`useOpenPendingForm`), found when the row is selected.
+ */
 export type PendingForm = {
   form: FormInfo
-  /** The asking session's root: the view that shows its form, which may differ from the asking session. */
-  root: string
   place: string
   agent?: string
   project?: string
@@ -53,7 +54,6 @@ export type PendingForm = {
 type FormSource = Pick<Source, "session" | "project"> & {
   sessions: () => readonly string[]
   list: (sessionID: string) => readonly FormInfo[] | undefined
-  root: (sessionID: string) => string
 }
 
 /** Where a question waits: the asking session's breadcrumb (a parent the client has not loaded shows by its ID). */
@@ -92,8 +92,9 @@ export function pendingAsks(source: Source, own: ReadonlySet<string>): PendingAs
 
 /**
  * Every pending form outside `own`, the sessions whose forms this view already shows: its family in a root view,
- * none in a subagent view (which shows no forms, so even its own family's are listed). The location's global forms
- * belong to no session; the source lists sessions only (`data.session.form.sessions()` leaves them out).
+ * none in a subagent view (which shows no session-owned forms, so even its own family's are listed; it does show its
+ * location's global forms). The global forms belong to no session; the source lists sessions only
+ * (`data.session.form.sessions()` leaves them out).
  */
 export function pendingForms(source: FormSource, own: ReadonlySet<string>): PendingForm[] {
   return source
@@ -103,26 +104,35 @@ export function pendingForms(source: FormSource, own: ReadonlySet<string>): Pend
       const at = asking(source, sessionID)
       return (source.list(sessionID) ?? []).map((form) => ({
         form,
-        root: source.root(sessionID),
         ...at,
         title: formTitle(form),
       }))
     })
 }
 
-/** What a form asks, on one line: its title, then its first shown question's header (or the question itself). */
+/**
+ * What a form asks, on one line: its title, then its first shown question's header or, when the header is blank or
+ * only repeats the title, the question itself.
+ */
 export function formTitle(form: FormInfo) {
   const field = form.fields.find((item) => !("hidden" in item) || item.hidden !== true)
   const title = oneLine(form.title)
-  const question = oneLine(field?.title ?? field?.description ?? "")
-  if (question === "" || question === title) return title
+  const question = [field?.title, field?.description]
+    .map((text) => oneLine(text ?? ""))
+    .find((text) => text !== "" && text !== title)
+  if (question === undefined) return title
   return title === "" ? question : `${title}: ${question}`
 }
 
-function entryLine(entry: Pick<PendingAsk, "place" | "agent" | "project" | "title">) {
-  return [`${entry.place}${entry.agent ? ` (${entry.agent})` : ""}`, entry.project, entry.title]
+/** Where an entry waits: its breadcrumb, agent and project. */
+function entryContext(entry: Pick<PendingAsk, "place" | "agent" | "project">) {
+  return [`${entry.place}${entry.agent ? ` (${entry.agent})` : ""}`, entry.project]
     .filter((item) => item !== undefined && item !== "")
     .join(" · ")
+}
+
+function entryLine(entry: Pick<PendingAsk, "place" | "agent" | "project" | "title">) {
+  return [entryContext(entry), entry.title].filter((item) => item !== "").join(" · ")
 }
 
 export function pendingAskLine(ask: PendingAsk) {
@@ -149,11 +159,56 @@ export function usePendingForms(own: () => readonly string[] | undefined) {
         list: (id) => data.session.form.list(id),
         session: (id) => data.session.get(id),
         project: (id) => data.project.get(id),
-        root: (id) => data.session.root(id),
       },
       new Set(owners),
     )
   })
+}
+
+/**
+ * The family root of `sessionID`, loading through the client's session read any ancestor it has no info for. The
+ * cached walk (`data.session.root`) stops at the first ancestor still loading and names it, a subagent that cannot
+ * show the form; this walk waits for it. An ancestor that cannot be read ends the walk at the last session it read.
+ */
+export async function familyRoot(
+  source: { get: (sessionID: string) => SessionInfo | undefined; sync: (sessionID: string) => Promise<void> },
+  sessionID: string,
+) {
+  const seen = new Set<string>()
+  const walk = async (current: string, found: string): Promise<string> => {
+    if (seen.has(current)) return found
+    seen.add(current)
+    const info =
+      source.get(current) ??
+      (await source.sync(current).then(
+        () => source.get(current),
+        () => undefined,
+      ))
+    if (!info) return found
+    if (!info.parentID) return current
+    return walk(info.parentID, current)
+  }
+  return walk(sessionID, sessionID)
+}
+
+/**
+ * Opens a question's view: the asking session's family root, found when it is selected, so a row or a dialog entry
+ * shown while that family was still loading still opens the view that shows the form. Only the latest selection
+ * opens, should an earlier one resolve after it.
+ */
+export function useOpenPendingForm() {
+  const data = useData()
+  const route = useRoute()
+  const latest = { turn: 0 }
+  return (item: PendingForm) => {
+    const turn = ++latest.turn
+    void familyRoot(
+      { get: (id) => data.session.get(id), sync: (id) => data.session.sync(id) },
+      item.form.sessionID,
+    ).then((root) => {
+      if (turn === latest.turn) route.navigate({ type: "session", sessionID: root })
+    })
+  }
 }
 
 /** One entry of the `session.pending_asks` command: a permission answers in place, a question opens its session. */
@@ -168,12 +223,18 @@ export function pendingItems(asks: readonly PendingAsk[], forms: readonly Pendin
 }
 
 /**
- * An entry's dialog option. A question shows its notice banner row, marker and all, which tells it from a permission
- * (a footer would cut the title short); the value carries the kind, so a request's ID and a form's ID never collide.
+ * An entry's dialog option. A question leads with its marker and what it asks, and gives where it waits after that, in
+ * the muted description: the dialog cuts a long title from the right, and several questions from one deep session would
+ * otherwise show the same breadcrumb and nothing else. The value carries the kind, so a request's ID and a form's ID
+ * never collide.
  */
 export function pendingOption(item: PendingItem) {
   if (item.type === "permission") return { title: pendingAskLine(item.ask), value: `permission:${item.ask.request.id}` }
-  return { title: `? ${pendingFormLine(item.form)}`, value: `form:${item.form.form.id}` }
+  return {
+    title: `? ${item.form.title}`,
+    description: entryContext(item.form),
+    value: `form:${item.form.form.id}`,
+  }
 }
 
 /**
@@ -187,7 +248,7 @@ export function PendingAsksList(props: {
   onSelect: (ask: PendingAsk) => void
 }) {
   const theme = useTheme()
-  const route = useRoute()
+  const openForm = useOpenPendingForm()
   const forms = () => props.forms ?? []
   const total = () => props.asks.length + forms().length
   const [hover, setHover] = createSignal<string>()
@@ -238,7 +299,7 @@ export function PendingAsksList(props: {
               <box
                 onMouseOver={() => setHover(item.form.id)}
                 onMouseOut={() => setHover(undefined)}
-                onMouseUp={() => route.navigate({ type: "session", sessionID: item.root })}
+                onMouseUp={() => openForm(item)}
                 backgroundColor={
                   hover() === item.form.id ? theme.decrease(theme.background.raised.base) : theme.background.raised.base
                 }

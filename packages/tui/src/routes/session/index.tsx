@@ -90,6 +90,7 @@ import {
   pendingAsks,
   pendingItems,
   pendingOption,
+  useOpenPendingForm,
   usePendingForms,
   type PendingItem,
 } from "./pending-asks"
@@ -306,6 +307,7 @@ export function Session(props: {
   // ACF: the questions (forms) waiting outside the sessions whose forms this view shows; the notice banner and the
   // pending-asks command both read this.
   const foreignForms = usePendingForms(formMembers)
+  const openForm = useOpenPendingForm()
   const [answering, setAnswering] = createSignal<string>()
   // Gone once the question is answered anywhere, or once it becomes this view's own.
   const answeringAsk = createMemo(() => foreignAsks().find((ask) => ask.request.id === answering()))
@@ -995,9 +997,7 @@ export function Session(props: {
     }
     // A permission is answered here; a question opens its family's root view, as its notice banner row does.
     const open = (item: PendingItem) =>
-      item.type === "permission"
-        ? setAnswering(item.ask.request.id)
-        : navigate({ type: "session", sessionID: item.form.root })
+      item.type === "permission" ? setAnswering(item.ask.request.id) : openForm(item.form)
     if (items.length === 1) {
       open(items[0]!)
       return

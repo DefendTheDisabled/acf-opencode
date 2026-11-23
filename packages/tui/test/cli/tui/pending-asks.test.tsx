@@ -5,14 +5,16 @@ import type { FormInfo, PermissionRequest, SessionInfo } from "@opencode/client"
 import { describe, expect, test } from "bun:test"
 import { TextareaRenderable } from "@opentui/core"
 import {
+  familyRoot,
   formTitle,
   pendingAskLine,
   pendingAsks,
   pendingFormLine,
   pendingForms,
+  pendingOption,
 } from "../../../src/routes/session/pending-asks"
 import { createAppFixture } from "../../fixture/app"
-import { createEventStream, json } from "../../fixture/tui-client"
+import { createEventStream, directory, json } from "../../fixture/tui-client"
 
 function info(id: string, title: string, input: { parentID?: string; agent?: string; projectID?: string } = {}) {
   return {
@@ -114,19 +116,18 @@ describe("pendingForms", () => {
     list: (id: string) => lists.get(id),
     session: (id: string) => sessions.get(id),
     project: (id: string) => (id === "proj_other" ? { canonical: "/work/other", name: "Other project" } : undefined),
-    root: (id: string) => sessions.get(id)?.parentID ?? id,
   }
 
-  test("the notice banner lists forms outside this view's family, each with the root view that shows it", () => {
+  test("the notice banner lists forms outside this view's family, each with where it waits", () => {
     const forms = pendingForms(source, new Set(["ses_root", "ses_child"]))
-    expect(forms.map((item) => [item.form.id, item.root, item.place])).toEqual([
-      ["frm_peer", "ses_peer", "Peer"],
-      ["frm_peer_child", "ses_peer", "Peer › Peer child"],
+    expect(forms.map((item) => [item.form.id, item.place])).toEqual([
+      ["frm_peer", "Peer"],
+      ["frm_peer_child", "Peer › Peer child"],
     ])
     expect(pendingFormLine(forms[0]!)).toBe("Peer (principal) · Other project · Questions: Deploy target")
   })
 
-  test("a subagent view shows no forms, so the notice banner lists its own family's too", () => {
+  test("a subagent view shows no session-owned forms, so the notice banner lists its own family's too", () => {
     expect(pendingForms(source, new Set()).map((item) => item.form.id)).toEqual([
       "frm_child",
       "frm_peer",
@@ -153,6 +154,74 @@ describe("pendingForms", () => {
     expect(
       formTitle(form("d", "s", { title: "Approve", fields: [{ key: "ok", type: "boolean", title: "Approve" }] })),
     ).toBe("Approve")
+  })
+
+  test("a blank or repeated header gives way to the question itself", () => {
+    const asks = (title?: string) =>
+      formTitle(form("e", "s", { fields: [{ key: "q", type: "string", title, description: "Which day?" }] }))
+    // A whitespace header is blank: the question shows, as with no header at all.
+    expect(asks(" \r\n ")).toBe("Questions: Which day?")
+    expect(asks(undefined)).toBe("Questions: Which day?")
+    // A header that only repeats the title adds nothing; the question does.
+    expect(asks("Questions")).toBe("Questions: Which day?")
+    // Control: a real header still leads.
+    expect(asks("Filing date")).toBe("Questions: Filing date")
+  })
+
+  test("a question's dialog entry leads with what it asks; where it waits follows, muted", () => {
+    const deep = pendingForms(source, new Set())[2]!
+    expect(pendingOption({ type: "form", form: deep })).toEqual({
+      title: "? Questions: Deploy target",
+      description: "Peer › Peer child (explore)",
+      value: "form:frm_peer_child",
+    })
+  })
+})
+
+describe("familyRoot", () => {
+  const sessions = new Map(
+    [
+      info("ses_top", "Top"),
+      info("ses_middle", "Middle", { parentID: "ses_top" }),
+      info("ses_asker", "Asker", { parentID: "ses_middle" }),
+    ].map((item) => [item.id, item]),
+  )
+
+  test("waits for an ancestor still loading, then goes on to the root", async () => {
+    // Only the asker is held: its parent's read is in flight, so the cached walk would stop at that parent.
+    const held = new Map([["ses_asker", sessions.get("ses_asker")!]])
+    const release = Promise.withResolvers<void>()
+    const reads: string[] = []
+    const resolving = familyRoot(
+      {
+        get: (id) => held.get(id),
+        sync: async (id) => {
+          reads.push(id)
+          await release.promise
+          held.set(id, sessions.get(id)!)
+        },
+      },
+      "ses_asker",
+    )
+    release.resolve()
+    expect(await resolving).toBe("ses_top")
+    expect(reads).toEqual(["ses_middle", "ses_top"])
+  })
+
+  test("an ancestor that cannot be read ends the walk at the last session read; a cycle ends it too", async () => {
+    const failing = familyRoot(
+      {
+        get: (id) => (id === "ses_asker" ? sessions.get(id) : undefined),
+        sync: () => Promise.reject(new Error("unavailable")),
+      },
+      "ses_asker",
+    )
+    expect(await failing).toBe("ses_asker")
+    const loop = new Map([
+      ["ses_a", info("ses_a", "A", { parentID: "ses_b" })],
+      ["ses_b", info("ses_b", "B", { parentID: "ses_a" })],
+    ])
+    expect(await familyRoot({ get: (id) => loop.get(id), sync: () => Promise.resolve() }, "ses_a")).toBe("ses_b")
   })
 })
 
@@ -818,12 +887,12 @@ test("notice banner: the pending-asks command lists questions after permissions,
   await app.waitForFrame((value) => listed(value).length === 3 && value.includes("+1 more"), { maxPasses: 200 })
   await openChosen(app)
   const dialog = await app.waitForFrame(
-    (value) => value.includes("Pending questions") && value.includes("? Peer work › Peer child"),
+    (value) => value.includes("Pending questions") && value.includes("? Questions: Deploy target"),
     { maxPasses: 200 },
   )
   const lines = dialog.split("\n")
-  // The notice banner's row, marker and all (the dialog cuts long titles at its width).
-  const question = lines.findIndex((line) => line.includes("? Peer work › Peer child (explore) · Questions"))
+  // The question leads its entry, with where it waits after it (the dialog cuts long titles at its width).
+  const question = lines.findIndex((line) => line.includes("? Questions: Deploy target Peer work › Peer child"))
   expect(question).toBeGreaterThan(-1)
   for (const file of ["one.txt", "two.txt", "three.txt"]) {
     const entry = lines.findIndex((line) => line.includes(file) && !line.includes("△ "))
@@ -843,4 +912,233 @@ test("notice banner: the pending-asks command lists questions after permissions,
     { maxPasses: 200 },
   )
   expect(state.replies).toEqual([])
+})
+
+// Review M1/M2 (asks-questions): a question asked three levels down, whose middle ancestor's info can be held in
+// flight. The notice banner then shows the row with the cached walk's provisional place, and choosing it must still
+// open the family's root, where the native form is shown.
+const deepConfig = {
+  animations: false,
+  session: { pending_asks: true },
+  keybinds: { "session.pending_asks": "f7" },
+}
+const DEEP = { viewer: "ses_viewer", root: "ses_farroot", middle: "ses_middlenode", asker: "ses_askingnode" }
+const DEEP_QUESTION = "Which day should the appeal be filed?"
+const OTHER_QUESTION = "Which other thing?"
+const deepRows = (frame: string) => frame.split("\n").filter((line) => line.includes("? ") && line.includes(" · "))
+
+function deepFamily(input: { held?: boolean; long?: boolean; headers?: readonly string[]; other?: boolean } = {}) {
+  const release = Promise.withResolvers<void>()
+  const holding = Promise.withResolvers<void>()
+  const requests: string[] = []
+  const replies: string[] = []
+  const long = (title: string) => (input.long ? `${title} for the quarterly report and its review` : title)
+  const session = (id: string, title: string, parentID?: string) => ({
+    ...info(id, title, parentID ? { parentID, agent: "build" } : { agent: "build" }),
+    location: { directory },
+  })
+  const sessions = [
+    session(DEEP.viewer, "Viewer work"),
+    session(DEEP.root, long("Remote root")),
+    session(DEEP.middle, long("Middle work"), DEEP.root),
+    session(DEEP.asker, long("Asking child"), DEEP.middle),
+    ...(input.other ? [session("ses_otherroot", "Other root")] : []),
+  ]
+  const forms = (input.headers ?? ["Decide the filing date"]).map((header, index) => ({
+    id: `frm_deep_${index}`,
+    sessionID: DEEP.asker,
+    title: "Questions",
+    fields: [{ key: "q0", type: "string", title: header, description: DEEP_QUESTION }],
+  }))
+  const other = [
+    {
+      ...forms[0]!,
+      id: "frm_other",
+      sessionID: "ses_otherroot",
+      fields: [{ key: "q0", type: "string", title: "Other header", description: OTHER_QUESTION }],
+    },
+  ]
+  const fetch = async (url: URL, request: Request) => {
+    const route = url.pathname
+    if (route === "/api/session/active")
+      return json({
+        data: { [DEEP.asker]: { type: "running" }, ...(input.other ? { ses_otherroot: { type: "running" } } : {}) },
+      })
+    if (route === "/api/session" && url.searchParams.has("parentID"))
+      return json({ data: sessions.filter((item) => item.parentID === url.searchParams.get("parentID")), cursor: {} })
+    if (request.method === "POST" && /\/(reply|cancel)$/.test(route)) {
+      replies.push(route)
+      return new Response(null, { status: 204 })
+    }
+    const match = /^\/api\/session\/(ses_[^/]+)(?:\/([^/]+))?$/.exec(route)
+    if (!match) return undefined
+    requests.push(route)
+    const found = sessions.find((item) => item.id === match[1])
+    if (!found) return undefined
+    if (!match[2]) {
+      if (found.id === DEEP.middle && input.held) {
+        holding.resolve()
+        await release.promise
+      }
+      return json({ data: found })
+    }
+    if (match[2] === "message") return json({ data: [], cursor: {} })
+    if (match[2] === "permission" || match[2] === "inbox") return json({ data: [] })
+    if (match[2] === "form")
+      return json({ data: found.id === DEEP.asker ? forms : found.id === "ses_otherroot" ? other : [] })
+  }
+  return { fetch, requests, replies, release, holding }
+}
+
+for (const action of ["banner", "command"] as const)
+  test(`notice banner: a question whose family is still loading opens its root by the ${action}`, async () => {
+    const fake = deepFamily({ held: true })
+    await using app = await createAppFixture({
+      width: 125,
+      height: 35,
+      args: { sessionID: DEEP.viewer },
+      config: deepConfig,
+      fetch: fake.fetch,
+    })
+    try {
+      await app.ready
+      await fake.holding.promise
+      // The row shows while the middle ancestor's info is in flight: the cached walk places it there.
+      const shown = await app.waitForFrame(
+        (value) => deepRows(value).some((line) => line.includes(DEEP.middle) && line.includes("Decide the filing")),
+        { maxPasses: 180 },
+      )
+      expect(shown).not.toContain(DEEP_QUESTION)
+      if (action === "command") app.mockInput.pressKey("F7")
+      if (action === "banner") {
+        const lines = shown.split("\n")
+        const y = lines.findIndex((line) => line.includes("? ") && line.includes(DEEP.middle))
+        await app.mockMouse.click(lines[y]!.indexOf("? ") + 2, y)
+      }
+      // Nothing opens the middle subagent while its info is held; the selection waits for it.
+      await Bun.sleep(300)
+      expect(fake.requests).not.toContain(`/api/session/${DEEP.middle}/message`)
+      fake.release.resolve()
+      const landed = await app.waitForFrame((value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0, {
+        maxPasses: 120,
+      })
+      expect(landed).toContain("Remote root")
+      expect(fake.requests).not.toContain(`/api/session/${DEEP.middle}/message`)
+      expect(fake.replies).toEqual([])
+    } finally {
+      fake.release.resolve()
+    }
+  })
+
+test("notice banner: with the family loaded, choosing its row opens the root and its form (control)", async () => {
+  const fake = deepFamily()
+  await using app = await createAppFixture({
+    width: 125,
+    height: 35,
+    args: { sessionID: DEEP.viewer },
+    config: deepConfig,
+    fetch: fake.fetch,
+  })
+  await app.ready
+  const shown = await app.waitForFrame(
+    (value) => deepRows(value).some((line) => line.includes("Remote root") && line.includes("Middle work")),
+    { maxPasses: 180 },
+  )
+  const lines = shown.split("\n")
+  const y = lines.findIndex((line) => line.includes("? ") && line.includes("Remote root"))
+  await app.mockMouse.click(lines[y]!.indexOf("? ") + 2, y)
+  const landed = await app.waitForFrame((value) => value.includes(DEEP_QUESTION) && deepRows(value).length === 0, {
+    maxPasses: 120,
+  })
+  expect(landed).toContain("Remote root")
+})
+
+test("notice banner: a dialog opened while the family loads opens the root once it has loaded", async () => {
+  const fake = deepFamily({ held: true, headers: ["Decide the filing date", "Approve backup scope"] })
+  await using app = await createAppFixture({
+    width: 125,
+    height: 35,
+    args: { sessionID: DEEP.viewer },
+    config: deepConfig,
+    fetch: fake.fetch,
+  })
+  try {
+    await app.ready
+    await fake.holding.promise
+    await app.waitForFrame((value) => deepRows(value).some((line) => line.includes(DEEP.middle)), { maxPasses: 180 })
+    app.mockInput.pressKey("F7")
+    await app.waitForFrame((value) => value.includes("Pending questions"), { maxPasses: 120 })
+    fake.release.resolve()
+    await app.waitForFrame(
+      (value) => value.includes("Pending questions") && deepRows(value).some((line) => line.includes("Remote root")),
+      { maxPasses: 120 },
+    )
+    app.mockInput.pressEnter()
+    const landed = await app.waitForFrame(
+      (value) => !value.includes("Pending questions") && value.includes(DEEP_QUESTION),
+      { maxPasses: 120 },
+    )
+    expect(landed).toContain("Remote root")
+    expect(fake.requests).not.toContain(`/api/session/${DEEP.middle}/message`)
+  } finally {
+    fake.release.resolve()
+  }
+})
+
+test("notice banner: the command's dialog shows what each question asks under one long breadcrumb, at 80 columns", async () => {
+  // Four questions: the banner shows three and "+1 more"; the fourth is reached only through the dialog.
+  const headers = ["Decide the filing date", "Approve backup scope", "Name the exhibit", "Pick the reviewer"]
+  const fake = deepFamily({ long: true, headers })
+  await using app = await createAppFixture({
+    width: 80,
+    height: 35,
+    args: { sessionID: DEEP.viewer },
+    config: deepConfig,
+    fetch: fake.fetch,
+  })
+  await app.ready
+  await app.waitForFrame((value) => value.includes("+1 more"), { maxPasses: 200 })
+  app.mockInput.pressKey("F7")
+  const dialog = await app.waitForFrame((value) => value.includes("Pending questions"), { maxPasses: 120 })
+  const entries = dialog.split("\n").filter((line) => line.includes("? Questions: "))
+  expect(entries).toHaveLength(headers.length)
+  for (const header of headers) expect(entries.some((line) => line.includes(header))).toBe(true)
+})
+
+test("notice banner: only the latest choice opens, should an earlier one's family load after it", async () => {
+  const fake = deepFamily({ held: true, other: true })
+  await using app = await createAppFixture({
+    width: 125,
+    height: 35,
+    args: { sessionID: DEEP.viewer },
+    config: deepConfig,
+    fetch: fake.fetch,
+  })
+  try {
+    await app.ready
+    await fake.holding.promise
+    const shown = await app.waitForFrame(
+      (value) =>
+        deepRows(value).some((line) => line.includes(DEEP.middle)) &&
+        deepRows(value).some((line) => line.includes("Other root")),
+      { maxPasses: 180 },
+    )
+    const lines = shown.split("\n")
+    const click = (fragment: string) => {
+      const y = lines.findIndex((line) => line.includes("? ") && line.includes(fragment))
+      return app.mockMouse.click(lines[y]!.indexOf("? ") + 2, y)
+    }
+    // First the question whose family is held, then the other one, which opens at once.
+    await click(DEEP.middle)
+    await click("Other root")
+    await app.waitForFrame((value) => value.includes(OTHER_QUESTION), { maxPasses: 120 })
+    fake.release.resolve()
+    await app.waitFor(() => fake.requests.includes(`/api/session/${DEEP.root}`), { maxPasses: 120 })
+    await Bun.sleep(300)
+    const after = app.captureCharFrame()
+    expect(after).toContain(OTHER_QUESTION)
+    expect(after).not.toContain(DEEP_QUESTION)
+  } finally {
+    fake.release.resolve()
+  }
 })
