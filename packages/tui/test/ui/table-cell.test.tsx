@@ -1,0 +1,214 @@
+import { afterAll, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { CodeRenderable, MarkdownRenderable, SyntaxStyle, TextTableRenderable, type Renderable } from "@opentui/core"
+import { createTestRenderer, ManualClock } from "@opentui/core/testing"
+import { clickedPath, clickedText } from "../../src/ui/path-click"
+import { reveal } from "../../src/ui/reveal"
+import { tableCellAt } from "../../src/ui/table-cell"
+
+const root = mkdtempSync(path.join(os.tmpdir(), "table-paths-"))
+const folder = path.join(root, "my notes")
+mkdirSync(folder)
+const spaced = path.join(folder, "x y.txt")
+writeFileSync(spaced, "x")
+afterAll(() => rmSync(root, { recursive: true, force: true }))
+
+const alpha = "C:\\work\\notes\\alpha.txt"
+const beta = "C:\\work\\notes\\a very long folder name here\\beta.txt"
+const table = [
+  "Intro",
+  "",
+  "| Name | Path |",
+  "| --- | --- |",
+  `| alpha | \`${alpha}\` |`,
+  `| beta wrapped | ${beta} |`,
+  "| link | [C:\\Windows\\win.ini](https://example.com/doc) |",
+  "| tab | a\tC:\\work\\notes\\gamma.txt |",
+  "",
+  "Done",
+].join("\n")
+
+// One Markdown or reasoning block drawn on its own, clicked through the real renderer.
+async function draw(
+  content: string,
+  options: { kind?: "markdown" | "code"; width?: number; padding?: { x: number; y: number } } = {},
+) {
+  const width = options.width ?? 50
+  const clock = new ManualClock()
+  const app = await createTestRenderer({ width, height: 24, clock })
+  const style = SyntaxStyle.fromStyles({ default: { fg: "#ffffff" } }, app.renderer.nativeScene)
+  const node =
+    options.kind === "code"
+      ? new CodeRenderable(app.renderer, { content, width, syntaxStyle: style, filetype: "markdown", conceal: true })
+      : new MarkdownRenderable(app.renderer, {
+          content,
+          width,
+          syntaxStyle: style,
+          conceal: true,
+          internalBlockMode: "top-level",
+          tableOptions: {
+            style: "grid",
+            cellPaddingX: options.padding?.x ?? 1,
+            cellPaddingY: options.padding?.y ?? 0,
+          },
+        })
+  const hits: (string[] | undefined)[] = []
+  node.onMouseUp = (event) => hits.push(clickedPath(app.renderer, event, "win32")?.candidates)
+  app.renderer.root.add(node)
+  for (let i = 0; i < 60 && !app.captureCharFrame().includes("Done"); i++) {
+    await app.renderOnce()
+    await Bun.sleep(10)
+  }
+  for (let i = 0; i < 10; i++) await app.renderOnce()
+  const rows = app.captureCharFrame().split("\n")
+  const find = (needle: string) => {
+    const y = rows.findIndex((row) => row.includes(needle))
+    if (y < 0) throw new Error(`not on screen: ${needle}\n${rows.join("\n")}`)
+    return [rows[y]!.indexOf(needle), y] as const
+  }
+  // Each click is a separate click, not part of a double-click.
+  const click = async (x: number, y: number) => {
+    hits.length = 0
+    clock.setTime(clock.now() + 1000)
+    await app.mockMouse.click(x, y)
+    return hits[0]
+  }
+  const grid = node.getChildren().find((child: Renderable) => child instanceof TextTableRenderable) as
+    | TextTableRenderable
+    | undefined
+  return {
+    app,
+    rows,
+    find,
+    click,
+    grid,
+    [Symbol.dispose]: () => {
+      app.renderer.destroy()
+      style.destroy()
+    },
+  }
+}
+
+test("OpenTUI 0.8.0 table internals that table-cell.ts reads are still there and still match what is drawn", async () => {
+  using view = await draw(table)
+  const grid = view.grid!
+  expect(grid).toBeInstanceOf(TextTableRenderable)
+  const internals = grid as unknown as Record<string, any>
+  expect(typeof internals.getCellAtLocalPosition).toBe("function")
+  expect(Array.isArray(internals._cells)).toBe(true)
+  expect(Array.isArray(internals._layout?.columnOffsets)).toBe(true)
+  expect(Array.isArray(internals._layout?.rowOffsets)).toBe(true)
+  const cell = internals._cells[0][0]
+  expect(typeof cell.textBufferView.getPlainText).toBe("function")
+  expect(Array.isArray(cell.textBufferView.lineInfo.lineStartCols)).toBe(true)
+  expect(typeof cell.textBuffer.getTabWidth).toBe("function")
+  expect(typeof grid.cellPaddingX).toBe("number")
+  // Every cell of the drawn table maps to the character drawn there, and border cells map to nothing. A change in
+  // how OpenTUI places cell text (the +1 for the border, the padding) fails here.
+  let mapped = 0
+  for (let y = grid.y; y < grid.y + grid.height; y++)
+    for (let x = grid.x; x < grid.x + grid.width; x++) {
+      const drawn = view.rows[y]![x]!
+      const hit = clickedText(grid, x, y)
+      if (/[│─┌┐└┘├┤┬┴┼]/.test(drawn)) expect(hit).toBeUndefined()
+      if (!hit) continue
+      // A tab is drawn as spaces.
+      expect(hit.text[hit.offset] === "\t" ? " " : hit.text[hit.offset]).toBe(drawn)
+      mapped++
+    }
+  expect(mapped).toBeGreaterThan(80)
+})
+
+test("missing internals make a table click do nothing, never throw", async () => {
+  using view = await draw(table)
+  const grid = view.grid! as unknown as Record<string, unknown>
+  const [x, y] = view.find("alpha.txt")
+  expect(tableCellAt(grid, x, y)).toBeDefined()
+  for (const [key, value] of [
+    ["getCellAtLocalPosition", undefined],
+    ["getCellAtLocalPosition", () => ({ rowIdx: 99, colIdx: 0 })],
+    ["getCellAtLocalPosition", () => {
+      throw new Error("changed")
+    }],
+    ["_cells", undefined],
+    ["_layout", { columnOffsets: "x" }],
+    ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: {}, getPlainText: () => "x" }, textBuffer: { getTabWidth: () => 2 } })))],
+    ["_cells", (grid._cells as unknown[][]).map((row) => row.map(() => ({ textBufferView: { lineInfo: { lineStartCols: [0], lineWidthCols: [1], lineWraps: [0] }, getPlainText: () => undefined }, textBuffer: { getTabWidth: () => 2 } })))],
+  ] as const) {
+    const saved = grid[key]
+    grid[key] = value
+    expect(() => tableCellAt(grid, x, y)).not.toThrow()
+    expect(tableCellAt(grid, x, y)).toBeUndefined()
+    expect(() => clickedText(grid, x, y)).not.toThrow()
+    grid[key] = saved
+  }
+  expect(tableCellAt({}, x, y)).toBeUndefined()
+  // Only a TextTableRenderable is read this way, not anything that happens to have the same members.
+  const lookalike = {
+    x: grid.x,
+    y: grid.y,
+    cellPaddingX: grid.cellPaddingX,
+    cellPaddingY: grid.cellPaddingY,
+    getCellAtLocalPosition: (grid.getCellAtLocalPosition as Function).bind(grid),
+    _cells: grid._cells,
+    _layout: grid._layout,
+  }
+  expect(tableCellAt(lookalike, x, y)).toBeUndefined()
+})
+
+test("a path in a table cell is clicked; a word in the same table, a border and a padding cell are not", async () => {
+  using view = await draw(table)
+  // The first character of the path.
+  const [ax, ay] = view.find(alpha)
+  expect((await view.click(ax, ay))?.at(-1)).toBe(alpha)
+  expect((await view.click(ax + alpha.length - 1, ay))?.at(-1)).toBe(alpha)
+  expect(await view.click(...view.find("alpha "))).toBeUndefined()
+  expect(await view.click(...view.find("Name"))).toBeUndefined()
+  // The column separator just before the path, the padding cell before it, and the row border above it.
+  expect(await view.click(ax - 2, ay)).toBeUndefined()
+  expect(await view.click(ax - 1, ay)).toBeUndefined()
+  expect(await view.click(ax, ay - 1)).toBeUndefined()
+  // Past the end of the cell's text, in the same cell.
+  expect(await view.click(ax + alpha.length, ay)).toBeUndefined()
+})
+
+test("a wrapped cell resolves the path on its second visual row", async () => {
+  using view = await draw(table)
+  const [x, y] = view.find("beta.txt")
+  expect(view.rows[y]).not.toContain("C:\\work")
+  expect(await view.click(x, y)).toContain(beta)
+  const [hx, hy] = view.find("C:\\work\\notes\\a very")
+  expect(await view.click(hx + 3, hy)).toContain(beta)
+})
+
+test("cells with padding on both axes", async () => {
+  using view = await draw(table, { padding: { x: 2, y: 1 } })
+  const [x, y] = view.find(alpha)
+  expect((await view.click(x, y))?.at(-1)).toBe(alpha)
+  expect(await view.click(x - 1, y)).toBeUndefined() // padding
+  expect(await view.click(x, y - 1)).toBeUndefined() // padding row
+})
+
+test("a quoted path with spaces in a cell is read exactly and found", async () => {
+  using view = await draw(`| File |\n| --- |\n| "${spaced}" |\n\nDone`, { width: 160 })
+  const [x, y] = view.find("x y.txt")
+  const candidates = await view.click(x, y)
+  expect(candidates).toEqual([spaced])
+  expect(await reveal(candidates!, { platform: "win32", run: async () => true })).toEqual({ type: "shown", path: spaced })
+})
+
+test("a link in a cell keeps its link handling", async () => {
+  using view = await draw(table)
+  const [x, y] = view.find("win.ini")
+  expect(view.app.renderer.getLinkAt(x, y)).toBe("https://example.com/doc")
+  expect(await view.click(x, y)).toBeUndefined()
+})
+
+test("a table in reasoning text, drawn as text, is clicked as text", async () => {
+  using view = await draw(table, { kind: "code" })
+  const [x, y] = view.find("alpha.txt")
+  expect((await view.click(x, y))?.at(-1)).toBe(alpha)
+  expect(await view.click(...view.find("alpha "))).toBeUndefined()
+})

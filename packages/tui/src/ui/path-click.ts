@@ -8,23 +8,38 @@ import { stringWidth } from "../util/string-width"
 import { plainClick } from "./link"
 import { pathAt, type PathFlavor, type PathHit } from "./path-at"
 import { linkPaths, platform, reveal, type Outcome, type Platform, type RevealOptions } from "./reveal"
+import { tableCellAt, type CellText } from "./table-cell"
 import { useToast, type ToastContext } from "./toast"
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 
 /**
- * The clicked text block's drawn text and the offset of the character under the pointer. OpenTUI reports where each
- * visual row starts as a display column into the drawn text, a line break counting one, so wrapped rows and concealed
- * Markdown resolve to the text the reader sees.
+ * The clicked text's drawn text and the offset of the character under the pointer: a text block's, or a Markdown table
+ * cell's (ui/table-cell.ts). OpenTUI reports where each visual row starts as a display column into the drawn text, a
+ * line break counting one, so wrapped rows and concealed Markdown resolve to the text the reader sees.
  */
 export function clickedText(target: unknown, x: number, y: number) {
-  if (!(target instanceof TextBufferRenderable)) return
-  const info = target.lineInfo
-  const row = y - target.y + target.scrollY
-  const col = x - target.x + target.scrollX
+  if (target instanceof TextBufferRenderable)
+    return offsetAt({
+      info: target.lineInfo,
+      text: target.plainText,
+      // OpenTUI draws a tab as a fixed number of cells; the text buffer that knows it is not public.
+      tab: (target as unknown as { textBuffer?: { getTabWidth?: () => number } }).textBuffer?.getTabWidth?.() ?? 2,
+      row: y - target.y + target.scrollY,
+      col: x - target.x + target.scrollX,
+    })
+  const cell = tableCellAt(target, x, y)
+  return cell && offsetAt(cell)
+}
+
+function offsetAt(input: CellText) {
+  const info = input.info
+  const row = input.row
+  const col = input.col
   if (row < 0 || row >= info.lineStartCols.length || col < 0 || col >= (info.lineWidthCols[row] ?? 0)) return
   const goal = info.lineStartCols[row]! + col
-  const text = target.plainText
+  const text = input.text
+  const tab = input.tab
   // Find the clicked row's line in the drawn text from the rows that start one (wrap index 0). lineSources is not
   // used: Code maps it to source lines, which differ from the drawn text where concealment hides code fences.
   let first = row
@@ -34,8 +49,6 @@ export function clickedText(target: unknown, x: number, y: number) {
   let start = 0
   for (let index = 0; index < line; index++) start = text.indexOf("\n", start) + 1
   const end = text.indexOf("\n", start)
-  // OpenTUI draws a tab as a fixed number of cells; the text buffer that knows it is not public.
-  const tab = (target as unknown as { textBuffer?: { getTabWidth?: () => number } }).textBuffer?.getTabWidth?.() ?? 2
   let at = info.lineStartCols[first]!
   // Walk graphemes from the start of that line, not the whole block. Zero-width characters take no cell.
   for (const { segment, index } of segmenter.segment(text.slice(start, end < 0 ? undefined : end))) {
