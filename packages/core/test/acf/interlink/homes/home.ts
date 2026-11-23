@@ -365,8 +365,55 @@ export type Owned = {
   readonly startedAt: number
   birth?: Birth
   birthFailure?: "unavailable" | "mismatch"
+  /** Set only with `birthFailure: "unavailable"`, and only when the child was not running when its birth read failed. */
+  exitAtFailure?: ExitAtFailure
   binding?: Registration
   intendedCrash?: boolean
+}
+
+/**
+ * Why a child whose birth could not be read may still be accounted for by its retained handle alone ("handle-only").
+ * - `at-failure`: the retained handle had already observed the exit when the read returned, whatever the read's result.
+ * - `absent-then-exit`: the read found no live process at the PID. The retained handle keeps that PID from reuse, so
+ *   the system saw this child already gone (on Linux an exited, unreaped child reads as a zombie). The handle must then
+ *   observe the exit within `settleMs`.
+ * A read error while the handle has not observed the exit gives nothing: that child may be running unwitnessed, and its
+ * receipt refuses handle-only.
+ */
+export type ExitAtFailure = {
+  readonly read: "absent" | "error"
+  readonly order: "at-failure" | "absent-then-exit"
+  readonly code: number | null
+  readonly signal: string | null
+  readonly afterReadMs: number
+}
+
+type Exiting = Pick<Bun.Subprocess, "exitCode" | "signalCode" | "exited">
+
+const signalOf = (child: Exiting) => (child.signalCode === null ? null : String(child.signalCode))
+
+export async function exitAtFailure(
+  child: Exiting,
+  read: "absent" | "error",
+  settleMs = 2_000,
+): Promise<ExitAtFailure | undefined> {
+  const at = performance.now()
+  const ended = () => child.exitCode !== null || child.signalCode !== null
+  if (ended()) return { read, order: "at-failure", code: child.exitCode, signal: signalOf(child), afterReadMs: 0 }
+  if (read === "error") return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const settled = await Promise.race([
+    child.exited.then(() => true),
+    new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), settleMs))),
+  ]).finally(() => clearTimeout(timer))
+  if (!settled || !ended()) return
+  return {
+    read,
+    order: "absent-then-exit",
+    code: child.exitCode,
+    signal: signalOf(child),
+    afterReadMs: Math.round(performance.now() - at),
+  }
 }
 
 export type Launch = {
@@ -749,9 +796,15 @@ export class Homes {
         const owned: Owned = { process: child, home, log, startedAt }
         this.#children.push(owned)
         created?.(owned)
-        const birth = await readBirth(child.pid, this.run.systemRoot).catch(() => undefined)
-        if (!birth) owned.birthFailure = "unavailable"
-        else if (
+        let read: "absent" | "error" = "absent"
+        const birth = await readBirth(child.pid, this.run.systemRoot).catch(() => {
+          read = "error"
+          return undefined
+        })
+        if (!birth) {
+          owned.birthFailure = "unavailable"
+          owned.exitAtFailure = await exitAtFailure(child, read)
+        } else if (
           birth.parent !== process.pid ||
           !namesEntry(birth, expectedEntry) ||
           !(await runToken(birth, this.run.id))
@@ -762,6 +815,7 @@ export class Homes {
           pid: child.pid,
           birth: owned.birth,
           birthFailure: owned.birthFailure,
+          exitAtFailure: owned.exitAtFailure ?? null,
           build: build === undefined ? { name: "under test", pin: this.run.pin } : { name: build, pin: this.run.prek?.pin },
           expectedEntry,
           argv,
