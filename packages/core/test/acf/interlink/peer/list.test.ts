@@ -105,22 +105,32 @@ located.live(
           try {
             const running = yield* list(null, 10)
             expect(ids(running.answer)).toEqual([older])
-            // No idle root was listed, so there is no place to continue from; never a hidden one.
-            expect(running.answer).toMatchObject({ nextAfter: null, partial: true })
+            // Listed as running, it is no idle row: the 200 hidden ones are all there is, every one read. Complete.
+            expect(running.answer).toMatchObject({ nextAfter: null })
+            expect(running.encoded).not.toContain("partial")
           } finally {
             execution.running.delete(older)
           }
 
-          // A hidden root as the cursor: nothing listed, and nothing said about where it stands.
+          // A hidden root as the cursor, idle or running: nothing listed, and nothing said about where it stands.
           const guessed = yield* list(firstHidden, 10)
           expect(guessed.answer).toMatchObject({ sessions: [], nextAfter: null, partial: true })
+          const unknown = yield* list("ses_000000000000FixtureNone001", 10)
+          expect({ ...guessed.answer, at: "" }).toEqual({ ...unknown.answer, at: "" })
+          execution.running.add(firstHidden)
+          try {
+            // Running, the hidden cursor still answers exactly as an unknown one: its running state is not disclosed.
+            expect({ ...(yield* list(firstHidden, 10)).answer, at: "" }).toEqual({ ...unknown.answer, at: "" })
+          } finally {
+            execution.running.delete(firstHidden)
+          }
         }),
       ),
     ),
 )
 
 located.live(
-  "K-T-LIST walk: with activity unchanged between pages, every contactable root is listed once across hidden runs; `nextAfter` names only listed roots; `partial` only when a read ended before the page filled",
+  "K-T-LIST walk: with activity unchanged between pages, every contactable root is listed once across hidden runs shorter than a read; `nextAfter` names only listed roots; `partial` only when a read ended before the page filled",
   () =>
     withDir((on) =>
       withDir((hidden) =>
@@ -163,5 +173,81 @@ located.live(
           for (const page of pages) if (page.answer.partial === undefined) expect(page.encoded).not.toContain("partial")
         }),
       ),
+    ),
+)
+
+located.live(
+  "K-T-LIST read boundary: exactly a read's worth of hidden rows left is complete, one more is `partial`; a hidden run filling a whole read ends the walk there, never naming a hidden root",
+  () =>
+    withDir((on) =>
+      withDir((hidden) =>
+        Effect.gen(function* () {
+          const made = yield* setup()
+          const list = lister(made)
+          const { shown, unshown, first, firstHidden } = yield* homes(on, hidden)
+          // Newest first: v0, then exactly 200 hidden roots, then nothing.
+          const v0 = yield* root(shown, 1_000, first)
+          yield* root(unshown, 2_000, firstHidden)
+          yield* hiddenRun(unshown, 2_001, 199)
+
+          // The first read takes v0 and 199 hidden, one hidden left: `partial`, continuing from v0.
+          const head = yield* list(null, 10)
+          expect(ids(head.answer)).toEqual([v0])
+          expect(head.answer).toMatchObject({ nextAfter: v0, partial: true })
+          // From v0, exactly 200 hidden rows are left and nothing past them: complete, not `partial`.
+          const exact = yield* list(v0, 10)
+          expect(exact.answer).toMatchObject({ sessions: [], nextAfter: null })
+          expect(exact.encoded).not.toContain("partial")
+          // One older contactable root past them: the read ends on the hidden run, so the walk ends there, `partial`,
+          // with no hidden root named; v1 is reached by its ID.
+          const v1 = yield* root(shown, 9_000)
+          const past = yield* list(v0, 10)
+          expect(past.answer).toMatchObject({ sessions: [], nextAfter: null, partial: true })
+          expect(ids(past.answer)).not.toContain(v1)
+        }),
+      ),
+    ),
+)
+
+located.live(
+  "K-T-LIST running then idle: a page filled by the only running root says nothing more; a visible running cursor continues into the idle rows; idle rows with equal activity times are each listed once",
+  () =>
+    withDir((on) =>
+      Effect.gen(function* () {
+        const made = yield* setup()
+        const list = lister(made)
+        // One project only: no other row may stand after the running root.
+        const shown = yield* location(on)
+        const r = yield* root(shown, 100, (yield* party(shown, "principal")).session.id)
+        execution.running.add(r)
+        try {
+          // Only the running root: a full page of one, and nothing left (it is not counted again as an idle row).
+          const alone = yield* list(null, 1)
+          expect(ids(alone.answer)).toEqual([r])
+          expect(alone.answer).toMatchObject({ nextAfter: null })
+          expect(alone.encoded).not.toContain("partial")
+          // Idle roots after it, two with the same activity time (the keyset breaks the tie by ID), then one older.
+          const i1 = yield* root(shown, 200)
+          const i2 = yield* root(shown, 200)
+          const i3 = yield* root(shown, 300)
+          const tied = [i1, i2].toSorted().toReversed()
+          const pages: string[][] = []
+          let after: string | null = null
+          do {
+            const page: { answer: List; encoded: string } = yield* list(after, 2)
+            pages.push(ids(page.answer))
+            expect(page.answer.partial).toBeUndefined()
+            after = page.answer.nextAfter
+          } while (after !== null && pages.length < 10)
+          expect(pages).toEqual([
+            [r, tied[0]],
+            [tied[1], i3],
+          ])
+          // From the running root itself: the idle rows from their head.
+          expect(ids((yield* list(r, 1)).answer)).toEqual([tied[0]])
+        } finally {
+          execution.running.delete(r)
+        }
+      }),
     ),
 )

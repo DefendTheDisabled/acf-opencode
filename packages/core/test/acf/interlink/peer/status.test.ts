@@ -231,7 +231,8 @@ const reader = (request: QueryRequest): QueryAnswer | undefined => {
       kind: "list",
       at,
       sessions: [{ descriptor: descriptor(), activity: { state: "idle", inputUnread: true } }],
-      nextAfter: listShape === "more" ? REMOTE : null,
+      // A partial page may carry a cursor too: the cue still takes precedence over "more exist".
+      nextAfter: listShape === "complete" ? null : REMOTE,
       ...(listShape === "partial" ? { partial: true as const } : {}),
     }
   if (request.kind === "task")

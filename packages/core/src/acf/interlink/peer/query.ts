@@ -174,10 +174,13 @@ export const make = (
     /**
      * Contactable top-level sessions (K 8.2; slice 8, the guard-fitness review's finding 6). Running roots first, every
      * one read, as native status reads them (`il/status.ts`); then idle roots by last activity, newest first, paged
-     * from the last session returned through the store's keyset, at most `LIST_CANDIDATES` rows read per request.
-     * `nextAfter` names only a listed session. A read that ends before the page fills, with rows left unread, says
-     * `partial` (N 16.2: no silent truncation). Pages are a recency view without a snapshot: a session whose activity
-     * changes between pages may be repeated or missed; a fresh first page shows it.
+     * from the last session listed through the store's keyset. One request reads at most `LIST_CANDIDATES` idle rows.
+     * `nextAfter` names only a listed session; a cursor naming no session this service may contact continues nothing.
+     * When the read ends before the page fills with idle rows left unread, the answer says `partial` (N 16.2: no
+     * silent truncation), continuing from the last idle root listed, if any: a run of hidden rows that fills a whole
+     * read ends the walk there, and older sessions are reached by ID. Pages are a recency view without a snapshot: a
+     * session whose activity or running state changes between pages, and others with it, may be repeated or missed; a
+     * fresh first page restarts in the current order.
      */
     const list = Effect.fnUntraced(function* (after: string | null, limit: number, at: string) {
       const cap = Math.min(Math.max(limit, 1), LIST_LIMIT)
@@ -201,36 +204,36 @@ export const make = (
         .toSorted((a, b) => recency(b) - recency(a) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
       const runningIDs = new Set(running.map((session) => session.id as string))
       // Where this page starts: after a listed running root, or after a listed idle one by its place in the keyset.
-      // A cursor that names no session this service may contact continues nothing.
-      const from = after === null ? 0 : running.findIndex((session) => session.id === after) + 1
-      const cursor = after === null || from > 0 ? undefined : yield* found(after)
-      if (after !== null && from === 0 && cursor === undefined) return page(null, true)
+      const index = after === null ? -1 : running.findIndex((session) => session.id === after)
+      const cursor = after === null || index >= 0 ? undefined : yield* found(after)
+      if (after !== null && (index >= 0 ? !(yield* visible(running[index])) : cursor === undefined))
+        return page(null, true)
       if (cursor === undefined) {
-        for (const session of running.slice(from)) {
+        for (const session of running.slice(index + 1)) {
           if (sessions.length === cap) return page(listed(), false)
           yield* add(session)
         }
       }
-      const rows = yield* base.store.list({
+      // Idle rows only; enough read to know whether one is left past this request's budget, whatever the running
+      // roots among them.
+      const idleRows = (yield* base.store.list({
         parentID: null,
         order: "desc",
-        limit: LIST_CANDIDATES,
+        limit: LIST_CANDIDATES + running.length + 1,
         ...(cursor === undefined
           ? {}
           : { anchor: { id: cursor.id, time: recency(cursor), direction: "next" as const } }),
-      })
+      })).filter((session) => !runningIDs.has(session.id))
+      const unread = idleRows.length > LIST_CANDIDATES
       // The last idle root listed here: where the next page continues. A running root is no place in the keyset.
       let idle: string | null = null
-      for (const session of rows) {
+      for (const session of idleRows.slice(0, LIST_CANDIDATES)) {
         if (sessions.length === cap) return page(listed(), false)
-        if (runningIDs.has(session.id)) continue
         if (yield* add(session)) idle = session.id
       }
-      // Every row read. The source is exhausted; or the page is full, with rows maybe unread; or the read ended first,
-      // and the next page continues from the last idle root listed, if any (never from one not listed).
-      if (rows.length < LIST_CANDIDATES) return page(null, false)
-      if (sessions.length === cap) return page(listed(), false)
-      return page(idle, true)
+      // The page is full, with an idle row maybe left; or the source is exhausted; or the read ended first.
+      if (sessions.length === cap) return page(unread ? listed() : null, false)
+      return unread ? page(idle, true) : page(null, false)
     })
 
     /**
