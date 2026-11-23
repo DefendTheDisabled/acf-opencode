@@ -106,6 +106,14 @@ describe("explicit bindings", () => {
     expect(() => checkOwner({ ...input.owner, session: "OtherFixture" }, input.owner)).toThrow("another owner")
   })
 
+  test("a copy port is an optional fourth distinct loopback port, and no other port role exists", () => {
+    const ports = { ...input.ports, copy: 17123 }
+    expect(parseInput({ ...input, ports }).ports).toEqual(ports)
+    expect(parseInput(input).ports.copy).toBeUndefined()
+    for (const broken of [{ ...ports, copy: input.ports.a }, { ...ports, copy: input.ports.model }, { ...ports, copy: 80 }, { ...input.ports, other: 17124 }])
+      expect(() => parseInput({ ...input, ports: broken })).toThrow()
+  })
+
   test("a pre-K source is K's one named commit, with exactly its build and pin", () => {
     const prek = { build: pathOf("FixturePreK"), pin: preKPin }
     expect(parseInput({ ...input, prek }).prek).toEqual(prek)

@@ -1,6 +1,6 @@
 // Controller-side only. The ordinary lane invokes the prepared native CLI, not a server import.
-import { randomBytes, randomUUID } from "node:crypto"
-import { appendFile, mkdir, open, readdir, readFile, unlink, writeFile } from "node:fs/promises"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
+import { appendFile, lstat, mkdir, open, readdir, readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -12,7 +12,7 @@ import {
   signalLinuxFixture,
 } from "../../../../../cli/test/fixture/owned-process"
 import { s74PluginName, s74PluginSource } from "../../../../../cli/script/interlink-homes-first-prompt"
-import { beneath, canonical, entry, homeEnv, homeRoots, object, type Roots, type Run, writeNew } from "./manifest"
+import { beneath, canonical, entry, hashFile, homeEnv, homeRoots, object, type Roots, type Run, writeNew } from "./manifest"
 
 export type Registration = {
   readonly pid: number
@@ -104,6 +104,16 @@ async function newHome(
     offProject,
     s74Project,
   })
+}
+
+/** Every JSON path whose value differs between two parsed documents, for the copy record. */
+export function jsonChanges(before: unknown, after: unknown, at = ""): string[] {
+  const isObject = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value)
+  if (isObject(before) && isObject(after))
+    return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap((key) =>
+      jsonChanges(before[key], after[key], at ? `${at}.${key}` : key))
+  return isDeepStrictEqual(before, after) ? [] : [at]
 }
 
 async function noAncestorConfig(project: string, s74Project?: true) {
@@ -277,6 +287,107 @@ export class Homes {
     const home = await newHome(this.run, name, port, password, config, options?.projectControl ?? false, options?.s74Project)
     this.#homes.add(home)
     return home
+  }
+
+  /**
+   * K's `copy` step (K-FI-NH10, NH10 exposed, END-COPY-OWNER): a whole byte copy of a stopped home's folder into a new
+   * marked home on the manifest's `copy` port. Everything is copied unchanged, the database and its WAL, the enrollment
+   * reference, project and cache included, except two rewrites: the service config's port, password and database path
+   * (the copy's own, as `newHome` writes them), and the model address (`rewriteConfig`, the labelled fixture deviation:
+   * neither K nor N reads it). `tmp` and `work` start empty. The inherited sessions keep their stored directories; no
+   * database is edited. Every file is hashed on both sides, so the record shows nothing else changed. The fixture vault
+   * stays where it is, outside every home: the copied reference names the same one.
+   */
+  async copy(source: Home, name: string, rewriteConfig: (config: unknown) => unknown) {
+    const port = this.run.ports.copy
+    if (!this.#homes.has(source) || source.s74Project || port === undefined || [...this.#homes].some((home) => home.port === port))
+      throw new Error("A copy needs a home created here and the manifest's unassigned copy port")
+    await this.assertStopped(source)
+    if (this.#children.some((child) => child.home === source && this.#unretiredCrashes.has(child)))
+      throw new Error("A copy waits for the source's exact crash registration to be retired")
+    await verifyHome(this.run, source)
+    const roots = homeRoots(this.run.root, name)
+    if (await entry(roots.home)) throw new Error("The copy's folder already exists")
+    if (beneath(roots.home, this.run.vault) || beneath(source.roots.home, this.run.vault))
+      throw new Error("The fixture vault must stay outside every home")
+    const startedAt = Date.now()
+    const empty = new Set([source.roots.tmp, source.roots.work])
+    const rewritten = new Set([source.serviceConfig, source.configuration])
+    const files: { path: string; size: number; source: string; copy: string }[] = []
+    const walk = async (from: string, to: string) => {
+      await mkdir(to, { mode: 0o700 })
+      if (empty.has(from)) {
+        if ((await readdir(from)).length) throw new Error("A copy expects the stopped source's tmp and work folders empty")
+        return
+      }
+      for (const item of await readdir(from, { withFileTypes: true })) {
+        const there = path.join(from, item.name)
+        const here = path.join(to, item.name)
+        const info = await lstat(there)
+        if (info.isSymbolicLink()) throw new Error("A fixture home holds no links; refusing to copy one")
+        if (info.isDirectory()) {
+          await walk(there, here)
+          continue
+        }
+        if (!info.isFile() || info.nlink !== 1) throw new Error("A fixture home holds only ordinary single-link files")
+        if (rewritten.has(there)) continue
+        const bytes = await readFile(there)
+        await writeFile(here, bytes, { flag: "wx", mode: info.mode & 0o777 })
+        files.push({
+          path: path.relative(source.roots.home, there),
+          size: bytes.length,
+          source: createHash("sha256").update(bytes).digest("hex"),
+          copy: await hashFile(here),
+        })
+      }
+    }
+    await walk(source.roots.home, roots.home)
+    if (files.some((file) => file.source !== file.copy)) throw new Error("A copied file differs from its source")
+    const { ServiceConfig } = await import("../../../../../cli/src/services/service-config")
+    const filename = ServiceConfig.filename(this.run.channel)
+    const serviceConfig = path.join(roots.config, filename)
+    const configuration = path.join(roots.config, "opencode.json")
+    const password = randomBytes(32).toString("base64url")
+    this.#passwords.add(password)
+    const savedService = object(JSON.parse(await readFile(source.serviceConfig, "utf8")))
+    const service = { hostname: "127.0.0.1", port, password, env: { OPENCODE_DB: roots.database } }
+    if (JSON.stringify(Object.keys(savedService)) !== JSON.stringify(Object.keys(service)) || savedService.hostname !== service.hostname)
+      throw new Error("The source's service config is not the fixture's exact shape")
+    await writeNew(serviceConfig, service)
+    const savedConfig: unknown = JSON.parse(await readFile(source.configuration, "utf8"))
+    const config = rewriteConfig(savedConfig)
+    await writeNew(configuration, config)
+    const offProject = source.offProject && path.join(roots.project, path.relative(source.roots.project, source.offProject))
+    const home: Home = Object.freeze({
+      name,
+      roots: Object.freeze(roots),
+      env: Object.freeze({ ...homeEnv(this.run, roots), ...(offProject ? { OPENCODE_CONFIG_PROJECT_DISABLE: "0" } : {}) }),
+      origin: `http://127.0.0.1:${port}`,
+      port,
+      password,
+      registration: path.join(roots.state, filename),
+      serviceConfig,
+      configuration,
+      reference: path.join(roots.state, "interlink-peer.json"),
+      offProject,
+    })
+    this.#homes.add(home)
+    await verifyHome(this.run, home)
+    const record = {
+      source: source.name,
+      copy: name,
+      startedAt,
+      endedAt: Date.now(),
+      files,
+      rewritten: {
+        serviceConfig: { path: path.relative(roots.home, serviceConfig), changed: ["port", "password", "env.OPENCODE_DB"] },
+        configuration: { path: path.relative(roots.home, configuration), changed: jsonChanges(savedConfig, config) },
+      },
+      emptied: [path.relative(source.roots.home, source.roots.tmp), path.relative(source.roots.home, source.roots.work)],
+      vault: { path: this.run.vault, outsideBoth: true },
+    }
+    await writeNew(path.join(this.run.privateDir, `copy-${name}.json`), record)
+    return { home, record }
   }
 
   // The caller needn't collect passwords piecemeal or guess which homes ever started.

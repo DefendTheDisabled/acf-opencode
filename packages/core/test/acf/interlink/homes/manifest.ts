@@ -5,7 +5,8 @@ import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises"
 import path from "node:path"
 
 export type Lane = "ordinary" | "instrumented" | "controller"
-export type Ports = { readonly a: number; readonly b: number; readonly model: number }
+/** `copy`: the copied third home's own loopback port, declared only by runs whose plans copy a home. */
+export type Ports = { readonly a: number; readonly b: number; readonly model: number; readonly copy?: number }
 export type Owner = { readonly session: string; readonly project: string }
 /**
  * The native line before K (acf-main-v2 `7871ef6294`, CP-ocp-113 §15.1), for K's downgrade plans only. A run that
@@ -116,6 +117,13 @@ export function parseInput(raw: unknown): Input {
   if (!component.test(channel)) throw new Error("Expected an explicit source channel")
   if (!port(ports.a) || !port(ports.b) || !port(ports.model) || new Set([ports.a, ports.b, ports.model]).size !== 3)
     throw new Error("Supply three distinct, explicit loopback ports")
+  let copy: number | undefined
+  if (ports.copy !== undefined) {
+    if (!port(ports.copy) || [ports.a, ports.b, ports.model].includes(ports.copy))
+      throw new Error("A copy port must be a fourth distinct, explicit loopback port")
+    copy = ports.copy
+  }
+  if (Object.keys(ports).some((key) => !["a", "b", "model", "copy"].includes(key))) throw new Error("Unknown port role")
   const searchPath = paths(value.path)
   if (searchPath.some((dir) => dir.includes(path.delimiter))) throw new Error("Ambiguous OS search path")
   let prek: PreK | undefined
@@ -138,7 +146,7 @@ export function parseInput(raw: unknown): Input {
     excluded: paths(value.excluded),
     systemRoot: windows ? absolute(value.systemRoot) : undefined,
     path: searchPath,
-    ports: { a: ports.a, b: ports.b, model: ports.model },
+    ports: { a: ports.a, b: ports.b, model: ports.model, ...(copy === undefined ? {} : { copy }) },
   }
 }
 

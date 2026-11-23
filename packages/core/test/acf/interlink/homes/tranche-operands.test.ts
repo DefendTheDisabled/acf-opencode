@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { plans, type Plan, type Step } from "../peer/h/plans"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
-  downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateDowngrade, validateH2c, wakeBoot,
+  copyCase, downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateDowngrade, validateH2c, wakeBoot,
   windowPlan } from "./tranche-operands"
 
 /** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
@@ -84,7 +84,10 @@ test("the H carrier selects only wired plans and rejects unwired case surfaces",
   expect(initialSuite("K-T-COLLECTOR")).toBe(false)
   expect(initialSuite("K-FI-S74")).toBe(false)
   expect(initialSuite("copy")).toBe(false)
-  expect(() => selectedSide("copy")).toThrow("does not commission")
+  // The copy home exists only in K's three copy plans; every other plan naming it is refused in selectedPlan.
+  expect(selectedSide("copy")).toBe("copy")
+  expect(["K-FI-NH10", "K-FI-NH10 exposed", "K-FI-END-COPY-OWNER"].every((name) => copyCase(name as never))).toBe(true)
+  expect(copyCase("K-FI-S74")).toBe(false)
 })
 
 test("S74 delays real start preparation, not copied task metadata or an ordinary prompt", () => {

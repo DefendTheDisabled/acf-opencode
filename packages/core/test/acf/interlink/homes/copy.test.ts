@@ -1,0 +1,89 @@
+// CP-ocp-115: K's copy step's byte copy (Homes.copy), on a synthetic stopped home in a temporary root. No process runs.
+import { expect, test } from "bun:test"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { Homes, jsonChanges } from "./home"
+import { canonical, type Run } from "./manifest"
+
+async function fixture() {
+  const parent = await canonical(await mkdtemp(path.join(os.tmpdir(), "cp115-copy-")), "folder")
+  const root = path.join(parent, "FixtureRun")
+  const { mkdir } = await import("node:fs/promises")
+  await mkdir(path.join(root, "private"), { recursive: true })
+  const run = {
+    root,
+    privateDir: path.join(root, "private"),
+    vault: path.join(root, "Vault"),
+    channel: "local",
+    id: "FixtureRunID",
+    path: [path.dirname(process.execPath)],
+    systemRoot: process.platform === "win32" ? process.env.SystemRoot : undefined,
+    ports: { a: 17201, b: 17202, model: 17203, copy: 17204 },
+  } as unknown as Run
+  const homes = new Homes(run)
+  const config = { interlink: { enabled: true }, providers: { fixture: { settings: { baseURL: "http://127.0.0.1:17203/a/v1" } } } }
+  const a = await homes.create("FixtureA", 17201, config)
+  // The stopped home's own contents: database and WAL, the enrollment reference, cache and project files.
+  await writeFile(a.roots.database, Buffer.from([0, 1, 2, 3, 254, 255]))
+  await writeFile(`${a.roots.database}-wal`, Buffer.from("FixtureWal"))
+  await writeFile(a.reference, JSON.stringify({ vault: run.vault, homeRoot: a.roots.home }))
+  await writeFile(path.join(a.roots.cache, "FixtureCache"), "FixtureCache")
+  await writeFile(path.join(a.roots.project, "FixtureNote"), "FixtureNote")
+  const rewrite = (value: unknown) => {
+    const copy = JSON.parse(JSON.stringify(value))
+    copy.providers.fixture.settings.baseURL = "http://127.0.0.1:17203/copy/v1"
+    return copy
+  }
+  return { parent, run, homes, a, rewrite }
+}
+
+test("a copy is the stopped home byte for byte except its service config and model address", async () => {
+  const { parent, run, homes, a, rewrite } = await fixture()
+  try {
+    const { home, record } = await homes.copy(a, "FixtureCopy", rewrite)
+    const copied = (relative: string) => readFile(path.join(home.roots.home, relative))
+    for (const file of record.files) {
+      expect(file.source).toBe(file.copy)
+      expect(await copied(file.path)).toEqual(await readFile(path.join(a.roots.home, file.path)))
+    }
+    expect(record.files.map((file) => file.path).sort()).toEqual([
+      path.relative(a.roots.home, path.join(a.roots.cache, "FixtureCache")),
+      path.relative(a.roots.home, a.roots.database),
+      path.relative(a.roots.home, `${a.roots.database}-wal`),
+      path.relative(a.roots.home, a.reference),
+      path.relative(a.roots.home, path.join(a.roots.project, "FixtureNote")),
+    ].sort())
+    const service = JSON.parse(await readFile(home.serviceConfig, "utf8"))
+    expect(service).toEqual({ hostname: "127.0.0.1", port: 17204, password: home.password, env: { OPENCODE_DB: home.roots.database } })
+    expect(home.password).not.toBe(a.password)
+    expect(home.roots.database).not.toBe(a.roots.database)
+    const config = JSON.parse(await readFile(home.configuration, "utf8"))
+    expect(jsonChanges(JSON.parse(await readFile(a.configuration, "utf8")), config)).toEqual(["providers.fixture.settings.baseURL"])
+    expect(record.rewritten.configuration.changed).toEqual(["providers.fixture.settings.baseURL"])
+    // The copied enrollment reference still names the source's folders and the shared vault outside both homes.
+    expect(JSON.parse((await copied(path.relative(a.roots.home, a.reference))).toString())).toEqual({ vault: run.vault, homeRoot: a.roots.home })
+    expect(home.origin).toBe("http://127.0.0.1:17204")
+    // A second copy, or a copy onto an existing folder, is refused.
+    await expect(homes.copy(a, "FixtureCopy", rewrite)).rejects.toThrow()
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
+})
+
+test("a copy refuses a home that is not proved stopped, a busy tmp folder and a run with no copy port", async () => {
+  const { parent, run, homes, a, rewrite } = await fixture()
+  try {
+    await writeFile(a.registration, "{}")
+    await expect(homes.copy(a, "FixtureCopy", rewrite)).rejects.toThrow("not proved stopped")
+    await rm(a.registration)
+    await writeFile(path.join(a.roots.tmp, "FixtureLeftover"), "")
+    await expect(homes.copy(a, "FixtureCopy", rewrite)).rejects.toThrow("tmp and work folders empty")
+    await rm(path.join(a.roots.tmp, "FixtureLeftover"))
+    const without = new Homes({ ...run, ports: { a: 17201, b: 17202, model: 17203 } } as unknown as Run)
+    const other = await without.create("FixtureB", 17202, { interlink: { enabled: true } })
+    await expect(without.copy(other, "FixtureCopyB", rewrite)).rejects.toThrow("unassigned copy port")
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
+})

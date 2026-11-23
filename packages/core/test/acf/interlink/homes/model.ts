@@ -1,8 +1,11 @@
 // CP-ocp-115: scripted local model, not a replacement for the agent loop, permissions, or Interlink.
 import { randomBytes } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import { object, port } from "./manifest"
 
-export type Side = "a" | "b"
+/** `copy`: a copied third home, which reaches the model on its own address (CP-115 copy plans, labelled deviation). */
+export type Side = "a" | "b" | "copy"
+export const sides: readonly Side[] = ["a", "b", "copy"]
 export type Tool = "interlink" | "session_status"
 export const fixtureModel = { providerID: "fixture", id: "scripted" } as const
 export const fixtureAgent = "fixture"
@@ -319,7 +322,7 @@ export function modelConfig(origin: string, side: Side, password: string, enable
 export function scriptedModel(modelPort: number) {
   if (!port(modelPort)) throw new Error("Expected the manifest's model port")
   const password = randomBytes(32).toString("base64url")
-  const queue: Record<Side, Intent[]> = { a: [], b: [] }
+  const queue: Record<Side, Intent[]> = { a: [], b: [], copy: [] }
   const observations: {
     side: Side; label: string; remoteField: boolean; call: number; noticeItem?: string; cancelShape?: CancelShape
   }[] = []
@@ -344,7 +347,7 @@ export function scriptedModel(modelPort: number) {
     reusePort: false,
     async fetch(request, server) {
       const url = new URL(request.url)
-      const side = /^\/(a|b)\/v1\/chat\/completions$/.exec(url.pathname)?.[1] as Side | undefined
+      const side = /^\/(a|b|copy)\/v1\/chat\/completions$/.exec(url.pathname)?.[1] as Side | undefined
       if (request.method !== "POST" || side === undefined || url.search) return new Response(null, { status: 404 })
       if (request.headers.get("authorization") !== `Bearer ${password}`) return new Response(null, { status: 401 })
       try {
@@ -425,6 +428,17 @@ export function scriptedModel(modelPort: number) {
   return {
     password,
     config: (side: Side, enabled = true) => modelConfig(origin, side, password, enabled),
+    /**
+     * A copied home's configuration: exactly its source home's own, with only the model address moved to `/copy/v1`, so
+     * each request reaches the queue of the home that sent it. A labelled fixture deviation: neither K nor N reads it.
+     */
+    copyConfig(source: unknown) {
+      const enabled = object(object(source).interlink).enabled
+      if (typeof enabled !== "boolean" ||
+        !(["a", "b"] as const).some((side) => isDeepStrictEqual(source, modelConfig(origin, side, password, enabled))))
+        throw new Error("A copy's configuration must be its source home's exact fixture configuration")
+      return modelConfig(origin, "copy", password, enabled)
+    },
     enqueue,
     abandonCompletion(side: Side, label: string) {
       // The driver calls this only after its exact owning process stopped at the planned cut.
@@ -437,13 +451,13 @@ export function scriptedModel(modelPort: number) {
     observations: () => observations.slice(),
     responses: () => responses.slice(),
     assertConsumed() {
-      if (failures.length || queue.a.length || queue.b.length)
+      if (failures.length || sides.some((side) => queue[side].length))
         throw new Error("Scripted model mismatch or unconsumed step")
     },
     async close() {
       closing.abort()
       await host.stop(true)
-      return { observations, failures, unconsumed: [...queue.a, ...queue.b].map((step) => step.label) }
+      return { observations, failures, unconsumed: sides.flatMap((side) => queue[side]).map((step) => step.label) }
     },
   }
 }

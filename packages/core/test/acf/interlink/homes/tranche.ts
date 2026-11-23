@@ -14,7 +14,7 @@ import {
   nativePeerRecipient, nativeStoredNotices, outboxDelivery, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
   startedInProject, stopFixtureTurn, stoppedAttestation, stoppedRestartReceipt, userMessageByText, waitForFirstNoSend,
 } from "./assert"
-import { type ClockBeacon, controlled, countedCuts, type enrolledReference, holdRegistry, holdRegistryStopped, laterProfileEnd,
+import { type ClockBeacon, controlled, countedCuts, enrolledReference, holdRegistry, holdRegistryStopped, laterProfileEnd,
   liveIncarnation, peerHelper, signedFixtureAddress, windowCuts } from "./control"
 import { ForcedFixtureStop, type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
@@ -27,7 +27,7 @@ import {
   ClockWatch, type Clocks, type derivedFact, judgeOrder, pairGuard, STOPPED_TIME_TOLERANCE_MS, storedIDs, type StoredIDs, storedTimes,
   timedOutcome, type TimedFact, watchSummary,
 } from "./stopped-times"
-import { downgradeFamily, failureFact, foundSession, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
+import { copyCase, downgradeFamily, failureFact, foundSession, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
   preKPermit, receiverCrashCut, resolvePlanArgs,
   s74LocalProbes, s74PeerProbes, selectedSide, steppedExchange, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
 
@@ -35,6 +35,8 @@ type Model = ReturnType<typeof scriptedModel>
 type Carrier = ReturnType<typeof controlled>
 type ToolResult = Awaited<ReturnType<typeof settleTool>>
 type Installed = Awaited<ReturnType<typeof enrolledReference>>
+/** The two enrolled homes every plan starts from; K's copy plans add a third, `copy`, made by their `copy` step. */
+type Pair = Exclude<Side, "copy">
 const exactCohort = new Set<Plan["case"]>(["K-H-RETRY", "K-H-RETRY control", "K-H-PASSIVE", "K-H-PASSIVE control"])
 const knownEnd = "K-FI-END-RESTART-GRACE"
 const r1m1Restart = "K-FI-R1M1 restart"
@@ -116,7 +118,7 @@ const s74Title = "Fixture S74 started"
 export class TrancheDriver {
   readonly homes: Homes
   readonly model: Model
-  readonly installed: Readonly<Record<Side, Installed>>
+  readonly installed: Readonly<Record<Pair, Installed>>
   readonly caseID: Plan["case"]
   readonly sessions = new Map<string, Session>()
   readonly boots = new Map<Side, Booted>()
@@ -180,9 +182,13 @@ export class TrancheDriver {
   #ctl6Stop?: { readonly held: Response; readonly requestedAt: number; readonly answer: Promise<{ value: StopOutcome } | { error: unknown }> }
   /** NH4 (p): the staged revert's exact boundary and native's answers. */
   #revert?: { readonly messageID: string; readonly staged: unknown; committed?: unknown }
+  /** K's copy plans: the third home, its source, the copy record and, after its fresh enrolment, its own identity. */
+  #copy?: {
+    readonly home: Home; readonly source: Pair; readonly record: unknown; readonly inherited: ReadonlySet<string>; enrolled?: Installed
+  }
   #serial = 0
 
-  constructor(homes: Homes, model: Model, installed: Readonly<Record<Side, Installed>>, caseID: Plan["case"]) {
+  constructor(homes: Homes, model: Model, installed: Readonly<Record<Pair, Installed>>, caseID: Plan["case"]) {
     this.homes = homes
     this.model = model
     this.installed = installed
@@ -203,7 +209,9 @@ export class TrancheDriver {
   }
 
   home(side: Side): Home {
-    return this.installed[side].home
+    if (side !== "copy") return this.installed[side].home
+    requireFact(this.#copy, "The plan's copy home does not exist yet")
+    return this.#copy.home
   }
 
   running(side: Side): Booted {
@@ -271,7 +279,8 @@ export class TrancheDriver {
     }
     if (fixtureAncestry)
       requireFact(carrier.events.some((event) => event.type === "fixture-ancestry"), "Missing fixture ancestry receipt")
-    await carrier.cut("n.lease.acquired")
+    // An unenrolled copy's reference names its source's folders: N refuses it home-mismatch before any lease (links off).
+    if (side !== "copy" || this.#copy?.enrolled) await carrier.cut("n.lease.acquired")
     this.boots.set(side, { child, carrier, cuts })
     this.#stopped.delete(side)
     this.#crashDatabase.delete(side)
@@ -628,6 +637,45 @@ export class TrancheDriver {
   #attestTool(side: Side, name: string, result: ToolResult, tool: Tool) {
     this.#attested.push({ kind: "tool", side, name, tool, session: result.session, call: result.call, message: result.message,
       state: result.state, output: result.output, ...(result.state === "completed" ? { metadata: result.metadata } : {}) })
+  }
+
+  /**
+   * K's `copy` (K-FI-NH10, NH10 exposed, END-COPY-OWNER): the stopped source home's whole folder, byte for byte, into a
+   * third home on the manifest's copy port (`Homes.copy`). A crashed source's exact registration was retired at `killed`;
+   * the copy takes that exact stopped database. The copy holds the source's sessions as they were at this point.
+   */
+  private async copyHome(step: Extract<Step, { step: "copy" }>) {
+    const from = step.from
+    requireFact(from === "a" || from === "b", "A copy's source is one of the two enrolled fixture homes")
+    requireFact(copyCase(this.caseID) && step.to === "copy" && !this.#copy && !this.boots.has(from) && !this.#preK.has(from) &&
+      !this.#held.has(from) && !this.#unready.has(from), "Only K's copy plans copy one stopped fixture home, once")
+    const source = this.home(from)
+    const crashed = this.#crashDatabase.get(from)
+    if (crashed !== undefined)
+      requireFact(await this.homes.offlineDatabase(source) === crashed, "The copy must take the exact stopped fixture database")
+    const { home, record } = await this.homes.copy(source, "FixtureCopy", (config) => this.model.copyConfig(config))
+    const inherited = new Set([...this.sessions].flatMap(([name, value]) => value.side === from ? [name] : []))
+    this.#copy = { home, source: from, record, inherited }
+    this.facts["copy.project"] = home.roots.project
+    this.facts["copy.at"] = record.endedAt
+  }
+
+  /** The stopped copy's one fresh enrolment (K's `helper copy enroll`): N's own helper, as A and B were enrolled. */
+  private async enrollCopy(side: Side, step: Extract<Step, { step: "helper" }>) {
+    const copy = this.#copy
+    requireFact(side === "copy" && copy && !copy.enrolled && !step.background && !step.when && step.as === "enrolment" &&
+      !this.boots.has("copy"), "Only the stopped copy's one fresh enrolment is commissioned")
+    const result = await peerHelper(this.homes, copy.home, "enroll", { fixtureAncestry: process.platform === "win32" })
+    requireFact(result.code === 0 && result.result !== undefined, "The copy's fresh enrolment did not succeed; see private logs")
+    const enrolled = await enrolledReference(this.homes, copy.home, result.result)
+    requireFact(enrolled.service !== this.installed.a.service && enrolled.service !== this.installed.b.service &&
+      enrolled.grant !== this.installed[copy.source].grant, "The copy's enrolment reused an original identity")
+    copy.enrolled = enrolled
+    this.facts["copy.service"] = enrolled.service
+    this.facts[`${step.as}.result`] = "enrolled"
+    await writeNew(path.join(this.homes.run.privateDir, "copy-enrolment.json"), {
+      source: copy.source, service: enrolled.service, grant: enrolled.grant, binding: enrolled.binding, profile: enrolled.profile,
+    })
   }
 
   /**
@@ -1402,10 +1450,17 @@ export class TrancheDriver {
     }
     // K's check-1 fixture names its stopped home by `of`, not `home`: dispatch it before the generic home requirement.
     if (step.step === "n-fixture") return this.publishProfileEnd(nFixtureOperand(step))
+    // K's copy names its source and target, not one `home`.
+    if (step.step === "copy") return this.copyHome(step)
     const side = "home" in step ? selectedSide(step.home) : undefined
     requireFact(side, `Unsupported step in the first selected H proof: ${step.step}`)
     const home = this.home(side)
-    const prepared = (name: string) => foundSession(this.sessions, name, side).id
+    // The copy holds its source's sessions under their own IDs, as they were when it was copied.
+    const prepared = (name: string) => {
+      const found = foundSession(this.sessions, name)
+      requireFact(found.side === side || (side === "copy" && this.#copy?.inherited.has(name)), `Missing planned session ${name} on its assigned home`)
+      return found.id
+    }
     switch (step.step) {
       case "start": {
         // K-CTL-6: B's K-aware boot after the pre-K one writes the one missing report; A's notice is armed first.
@@ -1760,6 +1815,7 @@ export class TrancheDriver {
         return
       }
       case "helper": {
+        if (step.action === "enroll") return this.enrollCopy(side, step)
         requireFact(!step.background && !step.when && step.action === "retire", "Only the assigned synchronous retirement is commissioned")
         return side === "b" ? this.retireB(step.as) : waitingCase(this.caseID) ? this.retireWaitingA(step.as) : this.retireCrashPlanA(step.as)
       }

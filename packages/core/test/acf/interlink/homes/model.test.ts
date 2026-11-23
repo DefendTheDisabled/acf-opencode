@@ -8,6 +8,7 @@ import {
   acceptedCancelReply, cancelFollowup, type Intent, isReconcileNotice, matchesNotice, matchIntent, modelConfig, nativeRestartText,
   rejectionResponse, resolveReply, scriptedModel, scriptedRejectionMessage, streamResponse,
 } from "./model"
+import { jsonChanges } from "./home"
 
 const body = {
   model: "scripted",
@@ -376,6 +377,38 @@ test("a held planned rejection is consumed as a step, recorded as no failure, an
   } finally {
     const closed = await model.close()
     expect(closed.failures).toEqual([])
+    expect(closed.unconsumed).toEqual([])
+  }
+})
+
+test("a copy's configuration moves only its model address, and only that address serves the copy's steps", async () => {
+  const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })
+  const port = free.port!
+  await free.stop(true)
+  const model = scriptedModel(port)
+  try {
+    const source: unknown = JSON.parse(JSON.stringify(model.config("a")))
+    const copied = model.copyConfig(source)
+    expect(copied).toEqual(model.config("copy"))
+    expect(jsonChanges(source, copied)).toEqual(["providers.fixture.settings.baseURL"])
+    expect(copied.providers.fixture.settings.baseURL).toBe(`http://127.0.0.1:${port}/copy/v1`)
+    expect(model.copyConfig(JSON.parse(JSON.stringify(model.config("b", false))))).toEqual(model.config("copy", false))
+    for (const wrong of [model.config("copy"), { ...model.config("a"), extra: true }, modelConfig(`http://127.0.0.1:${port}`, "a", "Other", true)])
+      expect(() => model.copyConfig(JSON.parse(JSON.stringify(wrong)))).toThrow("exact fixture configuration")
+    model.enqueue("copy", { label: "FixtureCopyCue", cue: { role: "user", text: "FixtureCurrent" }, reply: { text: "Fixture copy read" } })
+    const post = (side: string) => fetch(`http://127.0.0.1:${port}/${side}/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${model.password}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(async (response) => ({ status: response.status, text: await response.text() }))
+    // The same request on the source's address finds nothing armed there; on the copy's own address it is served.
+    expect((await post("a")).status).toBe(400)
+    expect((await post("copy")).status).toBe(200)
+    expect(model.observations().map((step) => [step.side, step.label])).toEqual([["copy", "FixtureCopyCue"]])
+    expect(() => model.assertConsumed()).toThrow("mismatch or unconsumed")
+  } finally {
+    const closed = await model.close()
+    expect(closed.failures.map((failure) => failure.side)).toEqual(["a"])
     expect(closed.unconsumed).toEqual([])
   }
 })

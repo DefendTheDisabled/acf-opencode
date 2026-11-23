@@ -29,8 +29,13 @@ export function initialSuite(input: string): input is InitialSuite {
 }
 
 export function selectedSide(home: PlannedHome): Side {
-  if (home === "a" || home === "b") return home
-  throw new Error("This tranche proof does not commission a copy home")
+  if (home === "a" || home === "b" || home === "copy") return home
+  throw new Error("No such planned home")
+}
+
+/** K's three plans that copy a stopped home into a third, `copy` (K-FI-NH10, its exposed items, END-COPY-OWNER). */
+export function copyCase(name: Plan["case"]) {
+  return name === "K-FI-NH10" || name === "K-FI-NH10 exposed" || name === "K-FI-END-COPY-OWNER"
 }
 
 export function listenerLossSide(name: Plan["case"]): Side | undefined {
@@ -466,7 +471,8 @@ export function selectedPlan(suite: InitialSuite): Plan {
   let kills = 0
   for (const step of plan.steps) {
     if (!allowed.has(step.step)) throw new Error(`Step ${step.step} is outside this tranche proof`)
-    if ("home" in step) selectedSide(step.home)
+    if ("home" in step && selectedSide(step.home) === "copy" && !copyCase(plan.case))
+      throw new Error("Only K's copy plans name a copy home")
     if (step.step === "helper") {
       const side = receiverCrashCut(plan.case) || waiting ? "a" : "b"
       if (step.action !== "retire" || step.background || step.when || step.home !== side || suite === "h-s72-control" || wake || suite === "h-s75" || s74 || waiting === "restored")
