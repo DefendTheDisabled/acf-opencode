@@ -4,17 +4,25 @@ import { Effect } from "effect"
 import { lstat, readFile, realpath } from "node:fs/promises"
 import path from "node:path"
 import { type ControlPlan, fixtureClock, fixtureCuts, issuedLoopbackPort, lagSampler, listenerLoss } from "./interlink-homes-controls"
+import { createdFixtureHome } from "./interlink-homes-fixture-home"
+
+async function serviceConfigName() {
+  const { OPENCODE_CHANNEL: channel } = await import("../src/version")
+  const { ServiceConfig } = await import("../src/services/service-config")
+  return ServiceConfig.filename(channel)
+}
 
 async function ownedFixture() {
   const home = process.env.OPENCODE_TEST_HOME
   const token = process.env.OPENCODE_FIXTURE_RUN
   if (!home || !path.isAbsolute(home) || !token || !process.send) throw new Error("Child lacks an owned fixture binding")
-  // The home itself, or (N's C-4 alias start) a link beside it in the same marked run naming that exact home.
+  // The home itself, or (N's C-4 alias start) a link beside it in the same marked run naming a home that run's
+  // controller created.
   const named = await lstat(home)
   const real = await realpath(home)
   if (
     named.isSymbolicLink()
-      ? path.dirname(real) !== path.dirname(home) || !(await lstat(real)).isDirectory() || path.relative(real, await realpath(real)) !== ""
+      ? path.dirname(real) !== path.dirname(home) || !(await createdFixtureHome(path.dirname(home), real, await serviceConfigName()))
       : !named.isDirectory() || path.relative(home, real) !== ""
   )
     throw new Error("Child lacks an owned fixture binding")
@@ -162,14 +170,14 @@ export async function driveFixtureChild() {
     const options = new Map(
       plan.args.slice(1).flatMap((arg, index, args) => (index % 2 === 0 ? [[arg, args[index + 1]] as const] : [])),
     )
-    // This fixture home by default; N's H-HELPER-TARGET names one other exact sibling fixture home of the same run.
+    // This fixture home by default; N's H-HELPER-TARGET names one other sibling home this run's controller created.
     const target = plan.target === undefined ? home : path.join(path.dirname(home), plan.target)
     if (
       plan.target !== undefined &&
-      (!/^Fixture[A-Za-z0-9-]+$/.test(plan.target) || target === home || !(await lstat(target)).isDirectory() ||
-        path.relative(target, await realpath(target)) !== "")
+      (!/^Fixture[A-Za-z0-9-]+$/.test(plan.target) || target === home ||
+        !(await createdFixtureHome(path.dirname(home), target, await serviceConfigName())))
     )
-      throw new Error("Helper's other target is not an exact sibling fixture home")
+      throw new Error("Helper's other target is not a fixture home this run's controller created")
     if (
       !["enroll", "retire", "inspect", "renew"].includes(plan.args[0]) ||
       options.get("--home-root") !== target ||
@@ -181,16 +189,30 @@ export async function driveFixtureChild() {
         (plan.target === undefined ? process.env.OPENCODE_DB : path.join(target, "data", "opencode", "Fixture.db"))
     )
       throw new Error("Helper target does not match its fixture")
-    const result = await run(plan.args)
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("No controller acknowledgement of helper result")), 5_000)
-      process.once("message", (answer: { type?: string }) => {
-        clearTimeout(timer)
-        if (answer?.type === "received-helper-result") resolve()
-        else reject(new Error("Bad controller acknowledgement"))
+    const report = (event: Record<string, unknown> & { type: string }) =>
+      new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`No controller acknowledgement of ${event.type}`)), 5_000)
+        process.once("message", (answer: { type?: string }) => {
+          clearTimeout(timer)
+          if (answer?.type === `received-${event.type}`) resolve()
+          else reject(new Error("Bad controller acknowledgement"))
+        })
+        process.send?.(event)
       })
-      process.send?.({ type: "helper-result", result })
-    })
+    let result: unknown
+    try {
+      result = await run(plan.args)
+    } catch (error) {
+      // What the CLI would print (`interlink-peer.ts:130-141`): N's operator message as it is, structured, since this
+      // carrier has no CLI catch. The child still fails afterwards, so its exit stays the refusal's.
+      const { InterlinkPeerStartup } = await import("@opencode/server/interlink-peer-startup")
+      await report({ type: "helper-refused", refusal: {
+        operator: error instanceof InterlinkPeerStartup.OperatorError,
+        message: error instanceof Error ? error.message : String(error),
+      } })
+      throw error
+    }
+    await report({ type: "helper-result", result })
     return
   }
   if (plan.type === "registry-guard") return registryRole(home, plan)

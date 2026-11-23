@@ -19,7 +19,7 @@ export function nRows(windows: boolean) {
     hang: {
       id: "H-LEASE-HANG", lane: "instrumented",
       qualification: qualified(windows, "holder and contender both on the fixture-ancestry child",
-        "instrumented holder, ordinary CLI contender"),
+        "instrumented holder, ordinary CLI contender: no contender cut stream, so its untaken lease is source-backed"),
     },
     hangRetry: { id: "H-LEASE-HANG retry", lane: start },
     target: { id: "H-HELPER-TARGET", lane: start,
@@ -29,18 +29,31 @@ export function nRows(windows: boolean) {
       id: "H-HELPER-TARGET other-channel registration", lane: "ordinary",
       qualification: qualified(windows, "refusal ordinary; renew comparison on the fixture-ancestry child", "ordinary"),
     },
+    nativeRoots: {
+      id: "H-HELPER-TARGET native-folder roots", lane: "ordinary",
+      qualification: qualified(windows,
+        "every case ordinary (refusals before the helper loads; valid cases are read-only inspect); junctions; another " +
+          "case of opencode included",
+        "every case ordinary; directory symlinks; no case variant (case-sensitive: another case is another name)"),
+    },
     live: {
       id: "H-HELPER-TARGET running target", lane: "ordinary",
       qualification: qualified(windows, "refusals ordinary; B's start on the fixture-ancestry child", "ordinary"),
     },
     database: {
       id: "H-HELPER-TARGET DB path", lane: start,
-      qualification: qualified(windows, "helper refusal ordinary; real start on the fixture-ancestry child", "ordinary"),
+      // The fixture environment and the saved config name the same database, so this is not a saved-env precedence test.
+      qualification: qualified(windows,
+        "shape parity (one database-shape check in helper and start), not saved-env precedence; helper refusal " +
+          "ordinary; real start on the fixture-ancestry child",
+        "shape parity (one database-shape check in helper and start), not saved-env precedence; ordinary: no cut " +
+          "stream, so the start's untaken lease is source-backed"),
     },
     renamed: {
       id: "H-ROOTS C-4 rename", lane: start,
-      qualification: qualified(windows, "case-only rename (same folder, new stored spelling), fixture-ancestry child",
-        "rename (case-sensitive: another name), ordinary CLI"),
+      qualification: qualified(windows,
+        "case-only rename (same folder, new on-disk spelling), fixture-ancestry child; home-mismatch before the lease",
+        "rename (case-sensitive: another name), ordinary CLI; home-mismatch before the lease (no cut stream: source-backed)"),
     },
     aliased: {
       id: "H-ROOTS C-4 alias", lane: start,
@@ -66,12 +79,18 @@ export function nRows(windows: boolean) {
       qualification: qualified(windows, "refusal on the scratch vault's ancestor chain only",
         "owner-private vault, nothing to tighten"),
     },
-    escapeRefusals: { id: "H-CRASH-RECOVERY escape refusals", lane: "ordinary" },
+    escapeStopped: { id: "H-CRASH-RECOVERY escape refusals, stopped target", lane: "ordinary" },
+    escapeRunning: {
+      id: "H-CRASH-RECOVERY escape refusals, running target", lane: "ordinary",
+      qualification: qualified(windows, "refusals ordinary; A's start on the fixture-ancestry child", "ordinary"),
+    },
     disabled: {
-      id: "H-CRASH-RECOVERY fault and disable", lane: "instrumented",
+      id: "H-CRASH-RECOVERY fault and disable (surrogate)", lane: "instrumented",
       qualification: qualified(windows,
-        "abrupt-kill surrogate at n.lease.acquired on the fixture-ancestry child (no ABI fault); escape ordinary",
-        "abrupt-kill surrogate at n.lease.acquired on the owned child (no ABI fault); escape ordinary"),
+        "SURROGATE: abrupt kill at n.lease.acquired before registration on the fixture-ancestry child (no ABI fault, " +
+          "parked work or sibling observation); escape ordinary; native own view, absent-marker control on B",
+        "SURROGATE: abrupt kill at n.lease.acquired before registration on the owned child (no ABI fault, parked work " +
+          "or sibling observation); escape ordinary; native own view, absent-marker control on B"),
     },
     enabled: {
       id: "H-CRASH-RECOVERY enable", lane: start,
@@ -86,18 +105,16 @@ export function nRows(windows: boolean) {
   } as const satisfies Record<string, Case>
 }
 
-/** `network/store.ts:1523-1527`: the attach-time binding comparison of the stored spelling and object. */
-export const bindingMismatch = "The actual home, data or state folder does not match its binding"
+/** `network/bootstrap.ts:87-88` (b4deb4ca31): the start's own comparison of the reference with these folders. */
+export const copyMismatch = "The enrollment reference does not name these folders and this vault"
 
 /**
- * The links-off cause of an enrolled home started after its folder was renamed (`text.failure`, rendered by K verbatim).
- * Windows (case-only): the reference's old spelling still opens the same folder, so the start leases and fails at
- * attach, where the binding's stored spelling differs (`network/bootstrap.ts:160-170`, `store.ts:1523-1527`). Linux: the
- * old name is gone, so the start's first comparison cannot open the reference's home: `home-mismatch` with no detail,
- * since that failure is not a store error (`bootstrap.ts:85-96`).
+ * The links-off cause of an enrolled home started after its folder was renamed, case-only included, on every OS
+ * (`text.failure`, rendered by K verbatim): before any lease, `Vault.matches` is false (`network/store.ts:910-923`, `realSpelling` `:826`: the
+ * home's real spelling is not the one the helper recorded, or the recorded folder is gone), so `prepare` reports
+ * `home-mismatch` with that detail (`bootstrap.ts:85-96`) under the "copied, moved or renamed" remedy (`text.ts:11-12`).
  */
-export const renamedCause = (windows: boolean) =>
-  windows ? text.failure("attach", bindingMismatch) : text.failure("home-mismatch")
+export const renamedCause = text.failure("home-mismatch", copyMismatch)
 
 /** Each N suite's own cases, after the shared provision rows. */
 export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
@@ -106,13 +123,14 @@ export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
     case "h-lease-hang":
       return [rows.enrolledA, rows.hang, rows.hangRetry]
     case "h-helper-target":
-      return [rows.target, rows.outside, rows.otherChannel, rows.live, rows.database]
+      return [rows.target, rows.outside, rows.otherChannel, rows.nativeRoots, rows.live, rows.database]
     case "h-roots-case":
       return [rows.enrolledA, rows.renamed, rows.aliased]
     case "h-offline-acts":
       return [rows.race, rows.liveActs, rows.held, rows.replay, rows.inspect, rows.repair]
     case "h-crash-recovery":
-      return [rows.enrolledA, rows.escapeRefusals, rows.disabled, rows.enabled, rows.deadRegistration]
+      // The commissioned refusals come first, each its own row: a later failure of the surrogate positive leaves them.
+      return [rows.enrolledA, rows.escapeStopped, rows.escapeRunning, rows.disabled, rows.enabled, rows.deadRegistration]
   }
 }
 
@@ -122,6 +140,28 @@ export const registrationRefusal = (file: string) =>
   `The target's service registration ${JSON.stringify(file)} is present or unreadable. Use its existing lifecycle procedure; this helper stops nothing and cannot clear a stale registration.`
 /** `cli/script/interlink-peer.ts:122-123`. */
 export const outsideRoot = "The resolved data, state, config and database paths must belong to the exact home."
+/**
+ * `cli/script/interlink-peer.ts:139-147` (b4deb4ca31): enroll, inspect, renew and repair-permissions refuse a data or
+ * state root that is not native's `opencode` folder by its declared spelling or its real path, quoting the declared,
+ * normalised operand. Retirement, the startup escape and the config root are not subject to it.
+ */
+/**
+ * `server/src/interlink-peer-helper.ts:159-161` (b4deb4ca31): an enroll receipt names the folders its grant binds and
+ * the lookup file the start reads, as the helper resolved them. The fields that differ from `expected`; none when it
+ * names exactly them. A receipt without them (an earlier product) differs in all three.
+ */
+export function receiptProblems(result: unknown, expected: { readonly dataRoot: string; readonly stateRoot: string; readonly lookup: string }) {
+  const value = typeof result === "object" && result !== null ? (result as Record<string, unknown>) : {}
+  const bound = typeof value.bound === "object" && value.bound !== null ? (value.bound as Record<string, unknown>) : {}
+  return [
+    ...(bound.dataRoot === expected.dataRoot ? [] : ["bound.dataRoot"]),
+    ...(bound.stateRoot === expected.stateRoot ? [] : ["bound.stateRoot"]),
+    ...(value.lookup === expected.lookup ? [] : ["lookup"]),
+  ]
+}
+
+export const nativeFolderRefusal = (flag: "--data-root" | "--state-root", declared: string) =>
+  `${flag} must be the "opencode" folder inside its base folder, as OpenCode itself resolves it; ${JSON.stringify(declared)} is not.`
 /** `core/src/acf/interlink/network/store.ts:776,784`: a database file with another name. */
 export const hardLinkProblem =
   "The service database file has other names (hard links). In 1a the database must be one regular file under one name inside this home"
@@ -149,11 +189,21 @@ const enrolled = (value: unknown) =>
     : undefined
 
 /**
- * Two first enrolments of one home over its one home lease: exactly one fresh grant; the other either refused at the
- * held lease (`interlink-peer-helper.ts:132`) or, serialised after it, reused that very grant (`network/local.ts:78-94`).
- * On the Windows fixture child a refusal is the failing child's stderr, not the CLI's one line.
+ * The Windows fixture child's structured report of the error its helper call threw, sent before the child fails:
+ * `operator` when it is N's `OperatorError`, whose message the CLI prints as its one line (`cli/script/interlink-peer.ts:
+ * 130-141`). The instrumented lane has no CLI catch, so its stderr is a test runner's failure report, not that line.
  */
-export function raceOutcome(sides: readonly [Exit & { readonly result?: unknown }, Exit & { readonly result?: unknown }],
+export type HelperRefusal = { readonly operator: boolean; readonly message: string }
+
+/**
+ * Two first enrolments of one home over its one home lease: exactly one fresh grant; the other either refused at the
+ * held lease (`interlink-peer-helper.ts:132`: an `OperatorError` with exactly that message) or, serialised after it,
+ * reused that very grant (`network/local.ts:78-94`). Ordinary: the CLI's exact one-line refusal. Instrumented: the
+ * child's structured refusal, exactly; text merely quoting the lease message elsewhere in stderr is not that refusal.
+ */
+export function raceOutcome(
+    sides: readonly [Exit & { readonly result?: unknown; readonly refusal?: HelperRefusal },
+      Exit & { readonly result?: unknown; readonly refusal?: HelperRefusal }],
     instrumented: boolean) {
   const winners = sides.flatMap((side, index) => (side.code === 0 && enrolled(side.result)?.reused === false ? [index] : []))
   if (winners.length !== 1) throw new Error("Expected exactly one fresh grant from the two first enrolments")
@@ -165,31 +215,79 @@ export function raceOutcome(sides: readonly [Exit & { readonly result?: unknown 
       return { winner, loser: "reused" as const }
     throw new Error("The other enrolment neither refused nor reused the one fresh grant")
   }
-  if (instrumented ? loser.code === 1 && loser.stderr.includes(leaseBusy) : refusedWith(loser, leaseBusy))
-    return { winner, loser: "busy" as const }
+  const busy = instrumented
+    ? loser.code === 1 && loser.refusal?.operator === true && loser.refusal.message === leaseBusy
+    : refusedWith(loser, leaseBusy)
+  if (busy) return { winner, loser: "busy" as const }
   throw new Error("The other enrolment failed for another reason than the held home lease")
 }
 
-/** A path's spelling below its volume: a Windows volume-GUID, extended or drive prefix removed, folded to lower case. */
-const belowVolume = (value: string) =>
-  value.replace(/^\\\\\?\\Volume\{[0-9a-fA-F-]+\}/, "").replace(/^\\\\\?\\/, "").replace(/^[A-Za-z]:/, "").replace(/\\+$/, "").toLowerCase()
+/**
+ * The home grants a stopped registry holds (`network/store.ts:103-131,273-295`): each local profile's `homeGrants`
+ * names its `home-grant` records, whose data carry the grant and service IDs. Grant IDs are never reissued (`:291-292`).
+ */
+export function registryGrants(text: string) {
+  const registry = JSON.parse(text) as { profiles?: unknown }
+  if (!registry.profiles || typeof registry.profiles !== "object") throw new Error("The registry has no profiles")
+  return Object.entries(registry.profiles as Record<string, unknown>).flatMap(([profile, value]) => {
+    const { homeGrants, records } = value as { homeGrants?: unknown; records?: Record<string, unknown> }
+    if (!Array.isArray(homeGrants) || !records || typeof records !== "object") throw new Error("A profile lacks its grant index")
+    return homeGrants.map((record) => {
+      const body = (records[String(record)] as { body?: { type?: unknown; data?: Record<string, unknown> } } | undefined)?.body
+      if (body?.type !== "home-grant" || typeof body.data?.grantID !== "string" || typeof body.data.serviceID !== "string")
+        throw new Error("A grant index names no home-grant record")
+      return { profile, record: String(record), grantID: body.data.grantID, serviceID: body.data.serviceID }
+    })
+  })
+}
+
+/** The grants `after` holds that `before` did not, by grant ID. */
+export function freshGrants(before: string, after: string) {
+  const old = new Set(registryGrants(before).map((grant) => grant.grantID))
+  return registryGrants(after).filter((grant) => !old.has(grant.grantID))
+}
+
+/**
+ * A Windows path split at its volume, which must be the vault's own: N shows the real chain in the volume-GUID form
+ * (`network/store.ts:634-636`, `store.win32.ts:237-253,482-502`), so a GUID prefix must be the GUID the controller
+ * established for the vault's drive, and a drive prefix that very drive. Below the volume it is folded to lower case
+ * (the scratch chain is case-insensitive); an unrecognised or other volume gives `undefined`.
+ */
+function onVolume(value: string, volume: { readonly drive: string; readonly guid: string }) {
+  const guid = /^\\\\\?\\Volume\{([0-9a-fA-F-]+)\}(.*)$/.exec(value)
+  const drive = /^(?:\\\\\?\\)?([A-Za-z]):(.*)$/.exec(value)
+  const own = /^\\\\\?\\Volume\{([0-9a-fA-F-]+)\}\\?$/.exec(volume.guid)
+  if (!own || !/^[A-Za-z]:$/.test(volume.drive)) throw new Error("The vault's volume was not established")
+  const rest = guid
+    ? guid[1]!.toLowerCase() === own[1]!.toLowerCase() ? guid[2]! : undefined
+    : drive && `${drive[1]!}:`.toLowerCase() === volume.drive.toLowerCase() ? drive[2]! : undefined
+  return rest === undefined ? undefined : rest.replace(/\\+$/, "").toLowerCase()
+}
 
 /**
  * repair-permissions' refusal on Windows' scratch chain (`network/store.ts:199-215`, `open` keeps the repair form): the
- * manual-owner text naming an ancestor of this run's vault, with the provision row's own ancestor problem.
+ * manual-owner text naming a proper ancestor of this run's vault on the vault's own volume, with the provision row's
+ * own ancestor problem.
  */
-export function repairRefused(result: Exit, vault: string) {
+export function repairRefused(result: Exit, vault: string, volume: { readonly drive: string; readonly guid: string }) {
   const match = /^Cannot repair (".*"): (.+)\. The vault owner must correct custody by hand before retrying\.$/.exec(lastLine(result.stderr) ?? "")
   if (result.code !== 1 || result.stdout.trim() !== "" || !match) return undefined
   const shown: unknown = JSON.parse(match[1]!)
   if (typeof shown !== "string" || match[2] !== unsafeAncestor) return undefined
-  const parent = belowVolume(shown)
-  const child = belowVolume(vault)
-  return (parent === "" ? child.startsWith("\\") : child.startsWith(`${parent}\\`)) ? shown : undefined
+  const parent = onVolume(shown, volume)
+  const child = onVolume(vault, volume)
+  if (parent === undefined || child === undefined || !child.startsWith("\\")) return undefined
+  return (parent === "" || child.startsWith(`${parent}\\`)) ? shown : undefined
 }
 
 /** `server/src/interlink-peer-startup.ts:325`. */
 export const foreignState = "The state folder does not belong to the commissioned home"
+/**
+ * `interlink-peer-startup.ts:204-211`, reached from `recover` (`:330`) before any marker or reference comparison when
+ * the addressed state folder's lookup is absent or undecodable, as in a raw state base. Not `noMatch`, which needs a
+ * decodable lookup that does not match (`:341-342`).
+ */
+export const unverifiedMetadata = "The exact public startup metadata could not be verified"
 /** `interlink-peer-startup.ts:341-342`: neither a marker nor a reference matching this home and vault for the action. */
 export const noMatch = "No matching disabled marker or enrollment reference for this action"
 /** `interlink-peer-startup.ts:334-335`: a marker for this home under another channel. */
@@ -267,6 +365,22 @@ export type BusyLine = {
   readonly holder:
     | { readonly kind: "start" | "helper"; readonly pid: number; readonly birth: string; readonly executable: string }
     | "unreadable"
+}
+
+/**
+ * The busy line's holder against the lease's own diagnostic record read just before (`network/store.ts:924-941,984-990`:
+ * kind `service` or `helper`, pid, birth, executable): the fields that differ, none when the line repeats that record
+ * (`server/src/interlink-peer.ts:63-67` renders `service` as "another start"). The record's `home` is its canonical
+ * spelling and is not a busy-line field. This compares two product statements, not the holder's OS birth witness.
+ */
+export function holderMismatches(holder: BusyLine["holder"], record: Readonly<Record<string, unknown>>) {
+  if (holder === "unreadable") return ["unreadable"]
+  return [
+    ...(record.kind === (holder.kind === "start" ? "service" : "helper") ? [] : ["kind"]),
+    ...(record.pid === holder.pid ? [] : ["pid"]),
+    ...(record.birth === holder.birth ? [] : ["birth"]),
+    ...(record.executable === holder.executable ? [] : ["executable"]),
+  ]
 }
 
 /**

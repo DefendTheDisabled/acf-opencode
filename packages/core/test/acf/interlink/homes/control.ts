@@ -5,8 +5,12 @@ import type { AddressPlan, AddressReceipt } from "../../../../../server/test/fix
 import type { ProfileEndReceipt } from "../../../../../server/test/fixture/interlink-homes-profile-end"
 import { readBirth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
 import { isServiceID } from "../../../../src/acf/interlink/network/format"
-import { cliArgv, helperArgs, type HelperAction, Homes, type Home, type Launch, type Owned, until } from "./home"
+import {
+  type Allowance, cliArgv, escapeArgs, helperArgs, type HelperAction, Homes, type Home, type Launch, type Operands, type Owned,
+  type RootFlag, rootOf, until, type VariantFlag,
+} from "./home"
 import { absolute, allocate, canonical, entry, object, parseInput, type Run } from "./manifest"
+import type { HelperRefusal } from "./n-operands"
 import { type OwnedCredential, type Receipt } from "./report"
 
 export function workerObservations(events: readonly Record<string, unknown>[]) {
@@ -85,6 +89,8 @@ export function controlled(homes: Homes, plan: ControlPlan) {
   const launch: Launch = {
     entry: script,
     argv,
+    // A helper plan's arguments are its operands: `Homes` binds them before the child can exist.
+    ...(plan.type === "helper" ? { operands: { args: plan.args, allow: [] } } : {}),
     ipc(message: unknown, subprocess: Bun.Subprocess) {
       if (subprocess !== (created?.process ?? sender ?? subprocess)) return
       sender ??= subprocess
@@ -92,7 +98,8 @@ export function controlled(homes: Homes, plan: ControlPlan) {
       const event = object(message)
       events.push(event)
       if (subprocess === created?.process) {
-        if (event.type === "helper-result" && plan.type === "helper") subprocess.send({ type: "received-helper-result" })
+        if ((event.type === "helper-result" || event.type === "helper-refused") && plan.type === "helper")
+          subprocess.send({ type: `received-${event.type}` })
         if ((event.type === "registry-released" || event.type === "registry-probe") && plan.type === "registry-guard")
           subprocess.send({ type: "received-registry-result" })
         if (event.type === "fixture-address-result" && plan.type === "fixture-address")
@@ -101,7 +108,7 @@ export function controlled(homes: Homes, plan: ControlPlan) {
           subprocess.send({ type: "received-profile-end" })
       }
     },
-    async begin(child) {
+    async begin(child, admit) {
       if (created || (sender && sender !== child.process)) throw new Error("This fixture launch can be used only once")
       created = child
       await until(
@@ -113,6 +120,8 @@ export function controlled(homes: Homes, plan: ControlPlan) {
         20_000,
         "owned fixture child ready for plan",
       )
+      // No await between the teardown check and the delivery: a plan never reaches a child after close() began.
+      admit()
       child.process.send(plan)
     },
   }
@@ -236,6 +245,18 @@ export function controlled(homes: Homes, plan: ControlPlan) {
       const event = await wait(() => events.find((event) => event.type === "helper-result"), "helper completion")
       return object(event.result)
     },
+    /**
+     * The helper's structured refusal, if it threw. The child awaits the controller's acknowledgement before it fails,
+     * so once it has exited the event is either here or was never sent.
+     */
+    helperRefusal(): HelperRefusal | undefined {
+      const event = events.find((event) => event.type === "helper-refused")
+      if (!event) return undefined
+      const refusal = object(event.refusal)
+      if (typeof refusal.operator !== "boolean" || typeof refusal.message !== "string")
+        throw new Error("The helper's refusal report is malformed")
+      return { operator: refusal.operator, message: refusal.message }
+    },
     async addressResult() {
       if (plan.type !== "fixture-address") throw new Error("Not a commissioned fixture address child")
       const event = await wait(() => events.find((entry) => entry.type === "fixture-address-result"), "signed fixture address receipt")
@@ -334,32 +355,48 @@ type HelperOptions = {
   grant?: string
   /** N's H-HELPER-TARGET: the helper runs in `home`'s environment but names this other fixture home's operands. */
   target?: Home
-  /** A confusable target channel operand. */
+  /** A confusable fixture channel operand (the `channel` allowance). */
   channel?: string
-  /** Operand flags replaced by an explicit value (an outside root, for example), for an ordinary-lane refusal. */
-  replace?: Readonly<Record<string, string>>
+  /** One root of another fixture home in place of the target's own, for N's containment refusal. */
+  foreign?: { readonly flag: RootFlag; readonly from: Home }
+  /** The target is a home this controller is running: a running-target refusal row's deliberate aim. */
+  live?: true
+  /** Other spellings or folders inside the target home in place of its own folder roots (N's native-folder rows). */
+  variant?: Partial<Record<VariantFlag, string>>
 }
 
-/** The stopped-home helper's argument list for `home`'s own operands or `options.target`'s, before any spawn. */
-export function helperOperands(run: Run, home: Home, action: HelperAction, options?: HelperOptions) {
-  const args = helperArgs(run, options?.target ?? home, action, options?.grant, options?.channel)
-  const replace = options?.replace ?? {}
-  for (const flag of Object.keys(replace)) if (!args.includes(flag)) throw new Error("Replace only an existing operand")
-  return args.map((item, at) => (at > 0 && Object.hasOwn(replace, args[at - 1]!) ? replace[args[at - 1]!]! : item))
+/** Replace the value after each named flag. */
+const replaced = (args: readonly string[], values: Partial<Record<string, string>>) =>
+  args.map((item, at) => (at > 0 && values[args[at - 1]!] !== undefined ? values[args[at - 1]!]! : item))
+
+/** The stopped-home helper's operands for `home`'s own target or `options.target`, with each allowance they need. */
+export function helperOperands(run: Run, home: Home, action: HelperAction, options?: HelperOptions): Operands {
+  const plain = helperArgs(run, options?.target ?? home, action, options?.grant, options?.channel)
+  const foreign = options?.foreign
+  const variant = options?.variant ?? {}
+  const args = replaced(plain, { ...(foreign ? { [foreign.flag]: rootOf(foreign.from, foreign.flag) } : {}), ...variant })
+  const allow: Allowance[] = [
+    ...(foreign ? [{ type: "foreign-root" as const, flag: foreign.flag, from: foreign.from }] : []),
+    ...Object.entries(variant).map(([flag, value]) => ({ type: "root-variant" as const, flag: flag as VariantFlag, value: value! })),
+    ...(options?.channel !== undefined && options.channel !== run.channel ? [{ type: "channel" as const, channel: options.channel }] : []),
+    ...(options?.live ? [{ type: "live-target" as const }] : []),
+  ]
+  return { args, allow }
 }
 
 type Exited = { readonly code: number; readonly stdout: string }
 
 /**
  * One stopped-home helper's launch in `home`'s environment, and how to read its answer once it exits: through the
- * Windows fixture-ancestry child, or the real CLI entry `cli/script/interlink-peer.ts`. Nothing is spawned here.
+ * Windows fixture-ancestry child, or the real CLI entry `cli/script/interlink-peer.ts`. Nothing is spawned here; `Homes`
+ * binds the operands before it spawns either.
  */
 export function helperLaunch(homes: Homes, home: Home, action: HelperAction, options?: HelperOptions) {
-  const args = helperOperands(homes.run, home, action, options)
+  const operands = helperOperands(homes.run, home, action, options)
   if (options?.fixtureAncestry) {
-    if (options.replace || options.channel) throw new Error("The fixture child runs only exact fixture operands")
+    if (operands.allow.length) throw new Error("The fixture child runs only exact fixture operands")
     const target = options.target && options.target !== home ? { target: options.target.name } : {}
-    const fixture = controlled(homes, { type: "helper", fixtureAncestry: true, args, ...target })
+    const fixture = controlled(homes, { type: "helper", fixtureAncestry: true, args: [...operands.args], ...target })
     return {
       launch: fixture as Launch,
       async answer(child: Exited) {
@@ -367,15 +404,21 @@ export function helperLaunch(homes: Homes, home: Home, action: HelperAction, opt
           throw new Error("Instrumented helper did not acknowledge the existing Windows fixture wrapper")
         return child.code === 0 ? await fixture.helperResult() : undefined
       },
+      /** The child's structured refusal (instrumented only; the ordinary lane's is its exact stderr line). */
+      refusal: (child: Exited) => (child.code === 0 ? undefined : fixture.helperRefusal()),
     }
   }
-  return ordinaryLaunch(homes.run, args)
+  return ordinaryLaunch(homes.run, operands)
 }
 
-function ordinaryLaunch(run: Run, args: readonly string[]) {
+function ordinaryLaunch(run: Run, operands: Operands) {
   const script = "script/interlink-peer.ts"
-  const launch: Launch = { argv: cliArgv(run, script, args), entry: path.join(run.build, "packages", "cli", script) }
-  return { launch, answer: async (child: Exited) => (child.code === 0 ? object(JSON.parse(child.stdout)) : undefined) }
+  const launch: Launch = { argv: cliArgv(run, script, operands.args), entry: path.join(run.build, "packages", "cli", script), operands }
+  return {
+    launch,
+    answer: async (child: Exited) => (child.code === 0 ? object(JSON.parse(child.stdout)) : undefined),
+    refusal: (_child: Exited): HelperRefusal | undefined => undefined,
+  }
 }
 
 /** The test cannot call the stopped-home helper until the matching (caller's) home is stopped. */
@@ -385,11 +428,42 @@ export async function peerHelper(homes: Homes, home: Home, action: HelperAction,
   return { ...child, result: await answer(child) }
 }
 
-/** N's startup escape on the ordinary lane: it never walks the vault's ancestors, on Windows either. */
-export async function escapeHelper(homes: Homes, home: Home, args: readonly string[]) {
-  if (args[0] !== "disable-startup" && args[0] !== "enable-startup") throw new Error("Not a startup-escape action")
-  const { launch, answer } = ordinaryLaunch(homes.run, args)
-  const child = await homes.helper(home, launch)
+type EscapeOptions = {
+  /** A confusable fixture channel name. */
+  readonly channel?: string
+  /** Another fixture home's state folder in place of the target's: the escape's foreign-state refusal. */
+  readonly foreignState?: Home
+  /** The run's absent sibling `VaultOther` in place of the vault. */
+  readonly absentVault?: true
+  /** `--confirm-stopped` for a target this controller is running: the deliberate false attestation of a refusal row. */
+  readonly falseAttestation?: true
+  /** Another spelling or folder inside the target home as its state root (N's native-folder exemption row). */
+  readonly stateVariant?: string
+}
+
+/** The startup escape's operands for `target`, with each allowance they need. */
+export function escapeOperands(run: Run, target: Home, action: "disable-startup" | "enable-startup", options: EscapeOptions = {}): Operands {
+  if (options.foreignState && options.stateVariant !== undefined) throw new Error("One state root departure at a time")
+  const args = replaced(escapeArgs(run, target, action, options.channel), {
+    ...(options.foreignState ? { "--state-root": options.foreignState.roots.state } : {}),
+    ...(options.stateVariant !== undefined ? { "--state-root": options.stateVariant } : {}),
+    ...(options.absentVault ? { "--vault": `${run.vault}Other` } : {}),
+  })
+  const allow: Allowance[] = [
+    ...(options.foreignState ? [{ type: "foreign-root" as const, flag: "--state-root" as const, from: options.foreignState }] : []),
+    ...(options.stateVariant !== undefined ? [{ type: "root-variant" as const, flag: "--state-root" as const, value: options.stateVariant }] : []),
+    ...(options.absentVault ? [{ type: "absent-vault" as const }] : []),
+    ...(options.channel !== undefined && options.channel !== run.channel ? [{ type: "channel" as const, channel: options.channel }] : []),
+    ...(options.falseAttestation ? [{ type: "false-attestation" as const }] : []),
+  ]
+  return { args, allow }
+}
+
+/** N's startup escape on the ordinary lane, run in `caller`'s environment: it never walks the vault's ancestors. */
+export async function escapeHelper(homes: Homes, caller: Home, target: Home, action: "disable-startup" | "enable-startup",
+    options?: EscapeOptions) {
+  const { launch, answer } = ordinaryLaunch(homes.run, escapeOperands(homes.run, target, action, options))
+  const child = await homes.helper(caller, launch)
   return { ...child, result: await answer(child) }
 }
 

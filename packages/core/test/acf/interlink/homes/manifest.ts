@@ -181,8 +181,17 @@ export async function canonical(value: string, kind: "folder" | "file" | "execut
  */
 const secondNames = new Map<string, string>()
 
-export function registerSecondName(database: string, second: string) {
+/**
+ * Register `second` as the database's one owned other name: beside it, a distinct name on disk (each spelling resolving
+ * to itself, so neither the same path nor a case alias of it), and the same file object with exactly two links.
+ */
+export async function registerSecondName(database: string, second: string) {
   if (secondNames.has(database) || path.dirname(second) !== path.dirname(database)) throw new Error("Not one owned second name")
+  const [first, other] = await Promise.all([realpath(database), realpath(second)])
+  if (first !== database || other !== second || first === other) throw new Error("Not two distinct resolved names")
+  const [x, y] = await Promise.all([lstat(database, { bigint: true }), lstat(second, { bigint: true })])
+  if (!x.isFile() || !y.isFile() || x.dev !== y.dev || x.ino !== y.ino || x.nlink !== 2n || y.nlink !== 2n)
+    throw new Error("Not the database's one other name")
   secondNames.set(database, second)
 }
 
@@ -200,7 +209,7 @@ export async function canonicalDatabase(file: string) {
   if (second === undefined) return canonical(file, "file")
   const [first, other] = await Promise.all([canonical(file, "shared-file"), canonical(second, "shared-file")])
   const [x, y] = await Promise.all([lstat(first, { bigint: true }), lstat(other, { bigint: true })])
-  if (x.dev !== y.dev || x.ino !== y.ino || x.nlink !== 2n || y.nlink !== 2n)
+  if (first === other || x.dev !== y.dev || x.ino !== y.ino || x.nlink !== 2n || y.nlink !== 2n)
     throw new Error("The fixture database's one owned second name is not intact")
   return first
 }

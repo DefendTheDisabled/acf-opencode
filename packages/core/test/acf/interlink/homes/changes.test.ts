@@ -1,0 +1,258 @@
+// CP-ocp-115: N's fixture filesystem changes (a home renamed, an alias link, a database's second name) are journaled
+// before their effect and exactly undone by the case or by close(), or held and reported; never forced, deleted or
+// written over. Synthetic stopped homes in a temporary root; no process runs.
+import { expect, test } from "bun:test"
+import { link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { Homes } from "./home"
+import { canonical, canonicalDatabase, entry, registerSecondName, releaseSecondName, type Run } from "./manifest"
+import { nativeRootEntries, thenCleanup } from "./n-suites"
+
+const windows = process.platform === "win32"
+
+async function fixture() {
+  const parent = await canonical(await mkdtemp(path.join(os.tmpdir(), "cp115-changes-")), "folder")
+  const root = path.join(parent, "FixtureRun")
+  await mkdir(path.join(root, "private"), { recursive: true })
+  const run = {
+    root, build: path.join(parent, "FixtureBuild"), bun: process.execPath,
+    privateDir: path.join(root, "private"), vault: path.join(root, "Vault"), channel: "local", id: "FixtureRunID",
+    path: [path.dirname(process.execPath)], systemRoot: windows ? process.env.SystemRoot : undefined,
+    ports: { a: 17231, b: 17232, model: 17233 },
+  } as unknown as Run
+  const homes = new Homes(run)
+  const a = await homes.create("FixtureA", 17231, {})
+  const b = await homes.create("FixtureB", 17232, {})
+  for (const home of [a, b]) await writeFile(home.roots.database, "FixtureDatabase")
+  const journal = async () => (await readFile(path.join(run.privateDir, "fixture-changes.jsonl"), "utf8").catch(() => ""))
+    .split("\n").filter(Boolean).map((line) => JSON.parse(line) as { seq: number; kind: string; phase: string; detail?: string })
+  return { parent, run, homes, a, b, journal }
+}
+
+async function using(use: (made: Awaited<ReturnType<typeof fixture>>) => Promise<void>) {
+  const made = await fixture()
+  try {
+    await use(made)
+  } finally {
+    await rm(made.parent, { recursive: true, force: true })
+  }
+}
+
+const names = async (root: string) => (await readdir(root)).filter((name) => name.startsWith("Fixture") || name.startsWith("fixture")).sort()
+
+test("a database's second name needs two distinct resolved names of one file; same path, case alias and another file fail", async () => {
+  await using(async ({ a }) => {
+    const database = a.roots.database
+    const second = path.join(path.dirname(database), "Fixture-second.db")
+    // The reviewer's case: the database named twice, while an unregistered other link exists, is not two names.
+    const other = path.join(path.dirname(database), "Fixture-other.db")
+    await link(database, other)
+    await expect(registerSecondName(database, database)).rejects.toThrow("distinct")
+    await rm(other)
+    // A case alias of the database's own name (Windows: the same name; Linux: no such file) is not a second name.
+    await expect(registerSecondName(database, path.join(path.dirname(database), "fixture.db"))).rejects.toThrow()
+    // Another file beside it is not a name of the database.
+    await writeFile(second, "FixtureDatabase")
+    await expect(registerSecondName(database, second)).rejects.toThrow("one other name")
+    await rm(second)
+    // The valid pair: a real link, exactly two names.
+    await link(database, second)
+    await registerSecondName(database, second)
+    expect(await canonicalDatabase(database)).toBe(database)
+    releaseSecondName(database)
+  })
+})
+
+test("the second name is journaled before it exists and removed exactly; a failed naming removes only its own link", async () => {
+  await using(async ({ homes, b, journal }) => {
+    const second = await homes.nameDatabase(b)
+    expect((await lstat(second)).nlink).toBe(2)
+    expect((await homes.unnameDatabase(b))).toBe(b.roots.database)
+    expect(await entry(second)).toBeUndefined()
+    expect((await journal()).map((line) => `${line.kind}:${line.phase}`)).toEqual(["second-name:planned", "second-name:made", "second-name:undone"])
+    // A name the run did not make already present: refused before any effect or journal entry; the stranger's stays.
+    const third = path.join(path.dirname(b.roots.database), "Fixture-third.db")
+    await link(b.roots.database, third)
+    await expect(homes.nameDatabase(b)).rejects.toThrow("one link")
+    expect(await entry(second)).toBeUndefined()
+    expect((await lstat(third)).nlink).toBe(2)
+    expect((await journal()).length).toBe(3)
+    await expect(homes.unnameDatabase(b)).rejects.toThrow("No owned second name")
+  })
+})
+
+test("a rename and its undo: the folder object, its first name and the original service config bytes come back", async () => {
+  await using(async ({ run, homes, a, journal }) => {
+    const original = await readFile(a.serviceConfig, "utf8")
+    const { ino } = await lstat(a.roots.home, { bigint: true })
+    for (const name of ["FixtureMoved", "fixtureA"]) {
+      const renamed = await homes.renameHome(a, name)
+      expect(await realpath(renamed.roots.home)).toBe(renamed.roots.home)
+      expect((await lstat(renamed.roots.home, { bigint: true })).ino).toBe(ino)
+      expect(JSON.parse(await readFile(renamed.serviceConfig, "utf8")).env.OPENCODE_DB).toBe(renamed.roots.database)
+      // Renaming back to the first name is the exact undo, and returns the very original home.
+      expect(await homes.renameHome(renamed, "FixtureA")).toBe(a)
+      expect(await realpath(a.roots.home)).toBe(a.roots.home)
+      expect(await readFile(a.serviceConfig, "utf8")).toBe(original)
+      expect(await names(run.root)).toEqual(["FixtureA", "FixtureB"])
+    }
+    const phases = (await journal()).map((line) => `${line.kind}:${line.phase}`)
+    expect(phases.filter((phase) => phase === "rename:undone").length).toBe(2)
+    // Into a distinct object's name, never: B's folder is not A's.
+    await expect(homes.renameHome(a, "FixtureB")).rejects.toThrow("not free")
+    await expect(homes.renameHome(a, windows ? "fixtureb" : "FixtureB")).rejects.toThrow("not free")
+  })
+})
+
+test("close() undoes every open change newest first: rename back, alias link removed, second name removed", async () => {
+  await using(async ({ run, homes, a, b, journal }) => {
+    await homes.renameHome(a, "FixtureMoved")
+    const alias = await homes.aliasHome(b, "FixtureAlias")
+    await homes.nameDatabase(b)
+    expect(await homes.close()).toEqual([])
+    expect(await names(run.root)).toEqual(["FixtureA", "FixtureB"])
+    expect(await entry(alias.roots.home)).toBeUndefined()
+    expect((await lstat(b.roots.database)).nlink).toBe(1)
+    // The alias's target survived its link's removal.
+    expect(await readFile(b.roots.database, "utf8")).toBe("FixtureDatabase")
+    expect((await journal()).filter((line) => line.phase === "undone").map((line) => line.kind))
+      .toEqual(["second-name", "alias", "rename"])
+  })
+})
+
+test("close() holds what is not as its change left it, writes over and moves nothing, and reports each", async () => {
+  await using(async ({ run, homes, a, journal }) => {
+    const renamed = await homes.renameHome(a, "FixtureMoved")
+    // A distinct folder now holds the first name: the renamed folder is never moved onto it.
+    await mkdir(a.roots.home)
+    const unresolved = await homes.close()
+    expect(unresolved.length).toBe(1)
+    expect(unresolved[0]!.reason).toContain("Fixture rename held")
+    expect(await readdir(a.roots.home)).toEqual([])
+    expect(await names(run.root)).toEqual(["FixtureA", "FixtureB", "FixtureMoved"])
+    expect(JSON.parse(await readFile(renamed.serviceConfig, "utf8")).env.OPENCODE_DB).toBe(renamed.roots.database)
+    expect((await journal()).at(-1)?.phase).toBe("held")
+  })
+})
+
+test("fixture entries inside a home: journaled first, made in order, removed exactly newest first; a taken or outside name is refused", async () => {
+  await using(async ({ homes, a, b, journal }) => {
+    const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
+    const before = await readdir(b.roots.home)
+    const made = await homes.fixtureEntries(b, [
+      { path: at("xdg-data") }, { path: at("xdg-data", "opencode") }, { path: at("state-alias"), link: b.roots.state },
+    ])
+    expect((await lstat(at("state-alias"))).isSymbolicLink()).toBe(true)
+    expect(await realpath(at("state-alias"))).toBe(await realpath(b.roots.state))
+    expect((await journal()).map((line) => [line.kind, line.phase])).toEqual([["entries", "planned"], ["entries", "made"]])
+    await homes.removeFixtureEntries(made)
+    expect((await readdir(b.roots.home)).sort()).toEqual(before.sort())
+    expect(await readdir(b.roots.state)).toBeDefined()
+    expect((await journal()).at(-1)?.phase).toBe("undone")
+    // Refused before any effect: a name already taken (another case of one on Windows), a path outside the home, a
+    // link to a folder outside it, a parent that is a link, a missing parent.
+    const refused = async (entries: Parameters<Homes["fixtureEntries"]>[1]) =>
+      homes.fixtureEntries(b, entries).then(() => "made", (error: Error) => error.message)
+    expect(await refused([{ path: at("data") }])).toContain("not free")
+    if (windows) expect(await refused([{ path: at("DATA") }])).toContain("not free")
+    expect(await refused([{ path: path.join(a.roots.home, "Fixture-elsewhere") }])).toContain("inside its home")
+    expect(await refused([{ path: at("other-alias"), link: a.roots.data }])).toContain("must name a folder inside its home")
+    expect(await refused([{ path: at("missing", "inner") }])).not.toBe("made")
+    const link = await homes.fixtureEntries(b, [{ path: at("alias"), link: b.roots.state }])
+    expect(await refused([{ path: at("alias", "inner") }])).toContain("Linked path")
+    await homes.removeFixtureEntries(link)
+    expect((await readdir(b.roots.home)).sort()).toEqual(before.sort())
+    expect((await journal()).filter((line) => line.phase === "planned").length).toBe(2)
+  })
+})
+
+test("the native-folder row's own layout is made in one call (a link to a folder made just before it) and removed exactly", async () => {
+  await using(async ({ homes, b, journal }) => {
+    const before = (await readdir(b.roots.home)).sort()
+    const entries = nativeRootEntries(b)
+    const made = await homes.fixtureEntries(b, entries)
+    for (const item of entries) {
+      const info = await lstat(item.path)
+      if (item.link === undefined) expect([item.path, info.isDirectory() && !info.isSymbolicLink()]).toEqual([item.path, true])
+      else expect([item.path, info.isSymbolicLink(), await realpath(item.path)]).toEqual([item.path, true, await realpath(item.link)])
+    }
+    await homes.removeFixtureEntries(made)
+    expect((await readdir(b.roots.home)).sort()).toEqual(before)
+    expect((await journal()).map((line) => line.phase)).toEqual(["planned", "made", "undone"])
+    // The same entries with the link before the folder it names: refused before anything exists.
+    const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
+    const reversed = [{ path: at("alias-elsewhere"), link: at("state", "elsewhere") }, { path: at("state", "elsewhere") }]
+    expect(await homes.fixtureEntries(b, reversed).then(() => "made", (error: Error) => error.message))
+      .toContain("must name a folder inside its home")
+    expect((await readdir(b.roots.home)).sort()).toEqual(before)
+    expect(await entry(at("state", "elsewhere"))).toBeUndefined()
+  })
+})
+
+test("undo re-proves each entry: a replaced folder, or a parent redirected through a link, is held and nothing is removed", async () => {
+  await using(async ({ homes, b }) => {
+    const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
+    // Valid: an intact entry is removed.
+    await homes.removeFixtureEntries(await homes.fixtureEntries(b, [{ path: at("intact") }]))
+    expect(await entry(at("intact"))).toBeUndefined()
+    // A distinct empty folder now at the made name (the made one moved aside, so the two never share an inode).
+    const replaced = await homes.fixtureEntries(b, [{ path: at("replaced") }])
+    await rename(at("replaced"), at("replaced-original"))
+    await mkdir(at("replaced"))
+    expect(await homes.removeFixtureEntries(replaced).then(() => "removed", (error: Error) => error.message)).toContain("another object")
+    expect([await entry(at("replaced")) !== undefined, await entry(at("replaced-original")) !== undefined]).toEqual([true, true])
+    // The made parent swapped for a link to where it now lies: the child's name still reaches the made child, but
+    // through a link, so it is held rather than removed.
+    const parent = await homes.fixtureEntries(b, [{ path: at("parent") }, { path: at("parent", "inner") }])
+    await rename(at("parent"), at("parent-moved"))
+    await symlink(at("parent-moved"), at("parent"), windows ? "junction" : "dir")
+    expect(await homes.removeFixtureEntries(parent).then(() => "removed", (error: Error) => error.message))
+      .toContain("parent is no longer the plain folder")
+    expect(await entry(at("parent-moved", "inner"))).toBeDefined()
+    expect((await lstat(at("parent"))).isSymbolicLink()).toBe(true)
+  })
+})
+
+test("close() removes open fixture entries, and holds a folder that now holds something or a link that names another folder", async () => {
+  await using(async ({ homes, b }) => {
+    const at = (...parts: string[]) => path.join(b.roots.home, ...parts)
+    await homes.fixtureEntries(b, [{ path: at("moved-link"), link: b.roots.state }])
+    await homes.fixtureEntries(b, [{ path: at("kept") }])
+    await homes.fixtureEntries(b, [{ path: at("gone") }])
+    await writeFile(at("kept", "Fixture-note"), "something")
+    await (windows ? rmdir(at("moved-link")) : unlink(at("moved-link")))
+    await symlink(b.roots.data, at("moved-link"), windows ? "junction" : "dir")
+    const unresolved = (await homes.close()).map((item) => item.reason)
+    // The untouched entry went; the folder now holding a file and the link now naming another folder are held.
+    expect(await entry(at("gone"))).toBeUndefined()
+    expect(unresolved.filter((reason) => reason.includes("Fixture entries held")).length).toBe(2)
+    expect(await readFile(at("kept", "Fixture-note"), "utf8")).toBe("something")
+    expect(await realpath(at("moved-link"))).toBe(await realpath(b.roots.data))
+  })
+})
+
+test("a changed service config is held too: the rename's undo writes only over exactly what it wrote", async () => {
+  await using(async ({ run, homes, a }) => {
+    const renamed = await homes.renameHome(a, "FixtureMoved")
+    await writeFile(renamed.serviceConfig, "{}\n")
+    const unresolved = await homes.close()
+    expect(unresolved.length).toBe(1)
+    expect(unresolved[0]!.reason).toContain("service config is not what the rename wrote")
+    // Held where it is: nothing moved and the changed file is untouched.
+    expect(await names(run.root)).toEqual(["FixtureB", "FixtureMoved"])
+    expect(await readFile(renamed.serviceConfig, "utf8")).toBe("{}\n")
+  })
+})
+
+test("a case's cleanup never hides the case's own failure, and does fail a case that passed", async () => {
+  const ok = async () => "ok"
+  const broken = async () => {
+    throw new Error("FixtureCleanup")
+  }
+  expect(await thenCleanup(ok, async () => "value")).toBe("value")
+  await expect(thenCleanup(broken, async () => "value")).rejects.toThrow("FixtureCleanup")
+  await expect(thenCleanup(broken, async () => {
+    throw new Error("FixtureCase")
+  })).rejects.toThrow("FixtureCase")
+})
