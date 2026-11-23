@@ -1,24 +1,23 @@
 import { expect, spyOn, test } from "bun:test"
-import { mkdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import * as Open from "@opencode/util/open"
 import { planReveal, platform } from "../src/ui/reveal"
 import { createAppFixture } from "./fixture/app"
 import { tmpdir } from "./fixture/fixture"
+import { fakeFiles, fixturePath } from "./fixture/fake-files"
 import { waitForHighlightedFrame } from "./fixture/frame"
 import { directory, json } from "./fixture/tui-client"
 
 // The whole route: transcript text and Markdown links in a running app reach the file manager, and nothing else does.
 test("clicking a path or a local link in an assistant message shows it in the file manager", async () => {
   await using state = await tmpdir()
-  const folder = path.join(state.path, "out dir")
-  mkdirSync(folder)
+  // Paths this test controls, so what is drawn does not depend on the temp folder. A folder name starts with "_" on
+  // purpose: outside code formatting, a table cell reads "\_" as an escape.
+  const folder = fixturePath("app", "_out dir")
   const file = path.join(folder, "report final.md")
-  writeFileSync(file, "x")
   const log = path.join(folder, "run.log")
-  writeFileSync(log, "x")
   const sheet = path.join(folder, "table.csv")
-  writeFileSync(sheet, "x")
+  using _files = fakeFiles({ files: [file, log, sheet], folders: [folder] })
   const session = {
     id: "ses_paths",
     title: "Paths fixture",
@@ -38,7 +37,7 @@ test("clicking a path or a local link in an assistant message shows it in the fi
     "",
     "| Data | Where |",
     "| --- | --- |",
-    `| sheet | ${sheet} |`,
+    `| sheet | \`${sheet}\` |`,
   ].join("\n")
   const spawn = Bun.spawn
   const reveals: string[][] = []
