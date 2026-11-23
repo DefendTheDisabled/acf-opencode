@@ -352,14 +352,31 @@ test("K's slice-8 plans: the wired sequences pass; a changed operand, mode or or
     const index = at(steps, (step) => step.step === "start")
     steps[index] = { step: "start", home: "a", boot: { listenerOff: true } } as Step
   }))).toThrow()
-  // BARRIER's helper run synchronously instead of in the background, or its retry made unconditional.
+  // BARRIER commit (K's 1d0c78f0c6): its first helper put in the background, its retry made conditional, the retry
+  // moved before the admission cut is reached (back under the decision's hold), or the admission arm dropped.
   expect(() => validateSlice8(changed("K-FI-NH7 / BARRIER / H2a: commit", (steps) => {
     const index = at(steps, (step) => step.step === "helper" && step.as === "helper")
-    steps[index] = { step: "helper", home: "b", action: "retire", as: "helper" } as Step
+    steps[index] = { step: "helper", home: "b", action: "retire", as: "helper", background: true } as Step
   }))).toThrow()
   expect(() => validateSlice8(changed("K-FI-NH7 / BARRIER / H2a: commit", (steps) => {
     const index = at(steps, (step) => step.step === "helper" && step.as === "helper.retried")
-    steps[index] = { step: "helper", home: "b", action: "retire", as: "helper.retried" } as Step
+    steps[index] = { step: "helper", home: "b", action: "retire", as: "helper.retried", when: { fact: "helper.result", is: "busy" } } as Step
+  }))).toThrow()
+  expect(() => validateSlice8(changed("K-FI-NH7 / BARRIER / H2a: commit", (steps) => {
+    const [retry] = steps.splice(at(steps, (step) => step.step === "helper" && step.as === "helper.retried"), 1)
+    steps.splice(at(steps, (step) => step.step === "release" && step.cut === "k.tx.before-commit"), 0, retry!)
+  }))).toThrow()
+  expect(() => validateSlice8(changed("K-FI-NH7 / BARRIER / H2a: commit", (steps) => {
+    steps.splice(at(steps, (step) => step.step === "arm" && step.cut.cut === "il.admit.after-enqueue"), 1)
+  }))).toThrow()
+  // BARRIER interrupt: B's boot without K's empty retry steps (a setup operand, in the behaviour digest).
+  expect(() => validateSlice8({ ...plans["K-FI-NH7 / BARRIER / H2a: interrupt"],
+    setup: { ...plans["K-FI-NH7 / BARRIER / H2a: interrupt"].setup, b: { state: "linked", boot: { settings: { peer: { retryEveryMs: 600_000 } } } } },
+  } as Plan)).toThrow()
+  // NH12 (f): B's close cue narrowed back to the report-first text alone.
+  expect(() => validateSlice8(changed("K-FI-NH12 (f)", (steps) => {
+    const index = at(steps, (step) => step.step === "reply" && step.home === "b" && step.to === "was stopped")
+    steps[index] = { ...steps[index], to: "was stopped on" } as Step
   }))).toThrow()
   // S83's offline read of B moved after B's boot (no longer a reading before B learns the end).
   expect(() => validateSlice8(changed("K-FI-S83", (steps) => {
@@ -376,7 +393,10 @@ test("K's slice-8 plans: the wired sequences pass; a changed operand, mode or or
     steps[index] = { step: "arm", home: "a", cut: { cut: "k.tx.before-commit", action: "hold", fire: "once" } } as Step
   }))).toThrow()
   // The projection names each helper's mode and condition, and each boot's listener and settings.
-  expect(slice8Steps(plans["K-FI-NH7 / BARRIER / H2a: commit"] as Plan)).toContain("helper:b:retire:helper:background")
+  expect(slice8Steps(plans["K-FI-NH7 / BARRIER / H2a: commit"] as Plan)).toContain("helper:b:retire:helper.retried")
+  expect(slice8Steps(plans["K-FI-NH7 / BARRIER / H2a: commit"] as Plan)).not.toContain("helper:b:retire:helper:background")
+  expect(slice8Steps({ ...plans["K-FI-NH7 / BARRIER / H2a: commit"], steps: [{ step: "helper", home: "b", action: "retire", as: "helper", background: true }] } as Plan))
+    .toEqual(["helper:b:retire:helper:background"])
   expect(slice8Steps(plans["K-FI-NH12 (f)"] as Plan)).toContain("start:a:listener-off")
   // The family stays separate from the copy and downgrade families.
   expect(() => validateSlice8(plans["K-FI-NH10"] as Plan)).toThrow()
