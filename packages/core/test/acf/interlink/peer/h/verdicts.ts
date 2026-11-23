@@ -484,10 +484,11 @@ export const nh12Kept = verdict("K-FI-NH12 (c) control", (judge) => {
 /**
  * K-FI-NH12 (f), with (d): while A is `links-off` on an active fact, B's new task gets no receipt at A; A's return and
  * its Stop's report are written `owed` and not claimed. At A's next linked boot each is delivered and taken once: one
- * item under one ID, one acceptance at B. Its attempts are not one by design: an attempt B answers with no decision
- * (`deferred` because every home on this computer shares N's store guard and B's read found it held, `receive.ts:330`;
- * or `notSent` when A's own dial read it busy) is tried again under the same ID, on the schedule or as soon as N
- * reports B reachable (`reconcile.ts` `forward`, K 4.1), and B decides the ID once.
+ * item under one ID, one acceptance at B, both under A's item ID. Its attempts are not one by design: an attempt B
+ * answers with no decision (`deferred` because every home on this computer shares N's store guard and B's read found
+ * it held, `receive.ts:330`), one A's own dial refuses before any byte (`notSent`), or one whose reply was lost (N's
+ * `unknown`) is tried again under the same ID, on the schedule or as soon as N reports B reachable (`reconcile.ts`
+ * `forward`, K 4.1), and B decides the ID once.
  */
 export const nh12Deferred = verdict("K-FI-NH12 (f)", (judge) => {
   judge.that(links(judge.status("off.own"))?.type === "links-off", "A's links line reads off")
@@ -522,7 +523,7 @@ export const nh12Deferred = verdict("K-FI-NH12 (f)", (judge) => {
         row!.decided_at !== null &&
         row!.last_attempt_at !== null &&
         row!.decided_at >= row!.last_attempt_at,
-      `after relinking: A's ${kind} for ${task} one item, accepted by its last attempt (${row?.attempts ?? 0} attempts; any before it answered with no decision)`,
+      `after relinking: A's ${kind} for ${task} one item, its acceptance recorded at or after the last attempt (${row?.attempts ?? 0} attempts)`,
     )
   }
   judge.that(judge.out(atB, returned)?.task_state === "returned", "B: the first task reads returned")
@@ -560,23 +561,25 @@ export const nh12Deferred = verdict("K-FI-NH12 (f)", (judge) => {
         says(atB, received!.id, CTL6.earlier),
       "B, reconcile first: one round on A's new contact closed t2's view and woke the caller; A's report then arrived passive, about an earlier state",
     )
-  // Taken once, whatever A's attempts: B decides an item's ID once (one receipt, accepted) and holds one row for it, and
-  // no second item about the same close reached B (a duplicate notice would be a second ID).
+  // Taken once, whatever A's attempts: B decides an item's ID once and holds one row for that close, and both carry A's
+  // item ID, as the product writes them in one transaction (`peer/receive.ts:1373-1405`: the row under `item.id`, the
+  // acceptance with `rowID: item.id`). A duplicate notice would be a second ID; a row under another ID is not A's item.
   for (const [task, kind] of [
     [returned, "return"],
     [stopped, "notice"],
   ] as const) {
     const row = report(after, task, kind)!
+    const taken = judge.receipt(atB, row.id)
+    const rows = atB.peerRows.filter(
+      (input) =>
+        input.task === task &&
+        input.kind === kind &&
+        input.sender_session === null &&
+        (kind === "return" || input.notice === "stopped"),
+    )
     judge.that(
-      judge.receipt(atB, row.id)?.decision === "accepted" &&
-        atB.peerRows.filter(
-          (input) =>
-            input.task === task &&
-            input.kind === kind &&
-            input.sender_session === null &&
-            (kind === "return" || input.notice === "stopped"),
-        ).length === 1,
-      `B: A's ${kind} for ${task} taken once: one acceptance and one row`,
+      taken?.decision === "accepted" && taken.row_id === row.id && rows.length === 1 && rows[0]!.id === row.id,
+      `B: A's ${kind} for ${task} taken once: one acceptance and one row, both under A's item ID`,
     )
   }
 })
@@ -1016,9 +1019,10 @@ export const s75 = verdict("K-FI-S75", (judge) => {
     reports[0]!.delivery === "accepted" && reports[0]!.attempts === 1,
     "B: the report sent once after linked, accepted",
   )
+  const taken = judge.receipt(judge.rows("a"), reports[0]!.id)
   judge.that(
-    judge.receipt(judge.rows("a"), reports[0]!.id)?.decision === "accepted",
-    "A: its receipt for that report accepted, under the report's ID",
+    taken?.decision === "accepted" && taken.row_id === reports[0]!.id,
+    "A: its receipt for that report accepted, under the report's ID, its row the report's",
   )
   const messages = atB.outbox.filter((row) => row.kind === "message" && row.peer_service === a)
   judge.that(
