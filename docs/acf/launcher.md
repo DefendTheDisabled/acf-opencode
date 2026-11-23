@@ -220,6 +220,9 @@ launcher are not seen; see _Limits_).
 
 The launcher never writes `isc.jsonc` or your OpenCode configuration.
 
+Right after the service starts, or the first time it serves a folder, `acf plugin list` can print `No plugins found` for
+a few seconds while plugins load, because it does not wait for them; run it again.
+
 Each OpenCode process the launcher starts that runs a build also gets that build's bundled skills, the `acf/skills`
 folder of its slot, as one inline configuration document in `OPENCODE_CONFIG_CONTENT`; `status` prints the folder. The
 launcher's own stops get none. OpenCode adds these skills to the ones your configuration lists. A skill name resolves
