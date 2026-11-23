@@ -591,6 +591,21 @@ describe("vault custody for new or extended authority (Store.open ancestors, Sto
     }
   })
 
+  test.skipIf(windows && !caseSensitiveFolders)(
+    "containment is exact: a database under the home's case twin is outside it (Windows: per-folder case sensitivity)",
+    async () => {
+      await using root = await tmpdir("peer-db-twin-")
+      const folder = windows ? await sensitiveFolder(join(root.path, "sensitive")) : root.path
+      const home = join(folder, "Fixture-home"),
+        twin = join(folder, "fixture-home")
+      for (const path of [home, twin]) await mkdir(join(path, "data"), { recursive: true })
+      expect(await Store.checkDatabase(home, join(twin, "data", "Fixture.db"))).toBe(
+        "The service database is not inside this home's folder",
+      )
+      expect(await Store.checkDatabase(home, join(home, "data", "Fixture.db"))).toBeUndefined()
+    },
+  )
+
   test("database containment compares exact final spellings: a lookalike sibling of the home is outside it", async () => {
     await using root = await tmpdir("peer-db-lookalike-")
     // The Kelvin sign and K differ on NTFS and on Linux; a lower-casing comparison would merge them.
