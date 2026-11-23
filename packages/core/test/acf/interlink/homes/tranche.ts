@@ -10,7 +10,7 @@ import { calibrateIdentity, fileIdentity, type Identity, sameFile } from "./coll
 import { seeds } from "../peer/h/seeds"
 import { downgradeAllowed, links, meets, verdicts, type Observation } from "../peer/h/verdicts"
 import {
-  armTool, type Attested, attestedRecord, canonicalJSON, countedNotices, firstTurn, fixtureProjectID, idle, liveNoticeFacts, nativeNotice,
+  armTool, type Attested, attestedRecord, canonicalJSON, countedNotices, firstTurn, fixtureProjectID, idle, kRowsOf, liveNoticeFacts, nativeNotice,
   nativeNoticeCandidates, nativeNoticeReceipt,
   fixtureRows, nativePeerInput, nativePeerRecipient, nativeStoredNotices, outboxDelivery, peerInputReceipt, peerNoticeLanded, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
   peerStartCreated, type Source, startedInHomeProject, startedInProject, stopFixtureTurn, type StoppedHome, stoppedAttestation, stoppedRestartReceipt, userMessageByText, waitForFirstNoSend,
@@ -19,8 +19,8 @@ import { type ClockBeacon, controlled, countedCuts, enrolledReference, holdRegis
   liveIncarnation, peerHelper, signedFixtureAddress, windowCuts } from "./control"
 import { copyEnvironment, ForcedFixtureStop, type Home, type Homes, type Owned, until } from "./home"
 import { object, writeNew } from "./manifest"
-import { type CancelText, isReconcileNotice, matchesFixtureInput, matchesHistoryInput, matchesNotice, matchesReconcileReturn,
-  type Intent, type Side, type Tool, type scriptedModel } from "./model"
+import { type CancelText, type ExactPeerInput, isPassiveText, isReconcileNotice, passiveDigest, matchesFixtureInput, matchesHistoryInput, matchesNotice, matchesReconcileReturn,
+  type Intent, type PassiveInput, type Side, type Tool, type scriptedModel } from "./model"
 import { cancelContinuation, cancelRetryWindow, cancelTexts, settleCancelOutcome } from "./cancel"
 import { CaseInconclusive, digest } from "./report"
 import { s74Timing } from "./s74-timing"
@@ -264,6 +264,9 @@ export class TrancheDriver {
 
   /** NH12 (f): the first of B's caller's two relink inputs, armed with its pair once the second is planned. */
   #nh12fFirst?: { readonly step: Extract<Step, { step: "reply" }>; readonly label: string }
+  /** NH12 (f)'s t2 close cue, the exact forms of A's report and whether its landing was settled before B's first poll. */
+  #nh12fClose?: { readonly label: string; readonly report: Extract<PassiveInput, { kind: "peer" }>["cues"]; readonly holder: string
+    settled: boolean; readonly passives: readonly PassiveInput[]; landed?: { readonly id: string; readonly text: string } }
   /** NH12 (c): K's reply to A's cancel notice, armed before the helper can publish B's end (review 01-02, finding 2). */
   #preArmed?: Extract<Step, { step: "reply" }>
   #copyRestarted = false
@@ -1498,7 +1501,7 @@ export class TrancheDriver {
    * NH12 (f): B's caller's two relink inputs (A's return, its Stop's report), planned while A is stopped and armed
    * together once both are planned: each alone, or both in one promoted turn, answered and consumed once.
    */
-  private armNh12fPair(step: Extract<Step, { step: "reply" }>) {
+  private async armNh12fPair(step: Extract<Step, { step: "reply" }>) {
     requireFact(!step.hold && "text" in step.with && !this.boots.has("a"), "NH12 (f)'s relink inputs are plain replies planned while A is stopped")
     const label = this.#label()
     const first = this.#nh12fFirst
@@ -1507,25 +1510,179 @@ export class TrancheDriver {
       this.#nh12fFirst = { step, label }
       return
     }
-    requireFact(step.to === nh12fPair[1] && "text" in first.step.with, "Expected K's t2 close input (report or round) second")
+    requireFact(step.to === nh12fPair[1] && "text" in first.step.with && !this.#nh12fClose, "Expected K's t2 close input (report or round) second")
     const second = { step, label }
-    // Reconcile first, A's later report for t2 lands passive, about an earlier state: it wakes nothing, but native can
-    // promote it with the pending wakes, or into a continuation of B's caller's turn. It is never the active close (its
-    // label excludes it) and may accompany the pair as one companion; alone, it is answered once by its own optional
-    // reply. Stopped B attests which order arrived (K's verdict) and the harness joins the companion by its ID.
+    // t2's close at B is exactly one of two designed inputs (K's plan): A's report, "Task <t2> was stopped on <A>." from
+    // a.h2 on A for t2, or, reconcile first, A's round, "Reconciled with <A> ..." with one t2 line, "Task <t2> was stopped
+    // there ...". A's sender may print its project as the label or the stored ID: both exact forms of a.h2 on A are
+    // admitted, nothing else.
+    // b.caller also receives up to three passive inputs that wake nothing but native promotes with whatever is pending
+    // (the pair, a status poll's prompt, its tool continuation) or into a continuation of a running turn:
+    // - reconcile first, A's t2 report, about an earlier state;
+    // - t3's delivered notice, when B's retry made more than one counted attempt (`peer/dispatch.ts:619-623`);
+    // - a passive round whose one finding is t3's (no record, still being prepared, running), when the relink's round
+    //   has no waking line for this caller.
+    // Each is allowed only in its exact native form, at most once (`allowPassive`); a request carrying only them gets
+    // one optional reply. Each served one is then bound to its own stored record (`bindNh12fPassives`). Before B's first
+    // status poll the harness also waits for t2's report to land (`settleNh12fReport`).
     const t2 = outcomeItem(this.metadata, "t2")
+    const a = this.home("a").name
+    const holder = foundSession(this.sessions, "a.h2", "a").id
+    const project = await fixtureProjectID(this.home("a"), holder)
+    const report = ["FixtureProject", project].map((as) => ({ text: InterlinkText.peer.closed(t2, a, "stopped"),
+      peer: { kind: "notice" as const, from: this.fixtureSender("a.h2", "a", true, as), task: t2, clockLabel: a } }))
+    const time = InterlinkText.localTime(0)
+    const head = InterlinkText.peer.reconciled(a, 0, []).split(time)
+    const timed = InterlinkText.peer.reconcile.closed(t2, "stopped", 0).split(time)
+    requireFact(head.length === 2 && timed.length === 2, "Unexpected exact native reconcile round layout")
+    const exact: ExactPeerInput[] = [{ name: "report-first", kind: "item", cues: report },
+      { name: "reconcile-first", kind: "round", head, task: t2, lines: [timed, [InterlinkText.peer.reconcile.closed(t2, "stopped", undefined)]] }]
     const earlier = InterlinkText.peer.history.earlier
-    // The report's own words up to the server name, which B may render as a label or a ServiceID.
-    const companion = [earlier, InterlinkText.peer.closed(t2, "\u0000", "stopped").split("\u0000")[0]!]
+    const spec = (planned: typeof first) => ({ text: planned.step.to, excludes: earlier,
+      ...(planned === second ? { exact } : {}) })
     for (const [own, other] of [[first, second], [second, first]] as const) {
       const reply = own.step.with as { readonly text: string }
-      const cue = { role: "user" as const, text: own.step.to, paired: { label: other.label, text: other.step.to },
-        excludes: earlier, companion }
+      const cue = { role: "user" as const, ...spec(own), paired: { label: other.label, ...spec(other) } }
       this.model.enqueue("b", { label: own.label, cue, reply })
       this.#replies.push({ side: "b", label: own.label, cue: own.step.to, text: reply.text, input: cue })
     }
-    this.model.allowCompanion("b", { label: this.#label(), parts: companion, reply: "Fixture passive read" })
+    const t3 = outcomeItem(this.metadata, "t3")
+    const [before, one, ...extra] = InterlinkText.peer.outcome.delivered(t3, a, 0, 0).split(time)
+    const [, seven] = InterlinkText.peer.outcome.delivered(t3, a, 0, -7 * 60_000).split(time)
+    const between = one?.slice(0, one.indexOf("1")) ?? ""
+    const after = one?.slice(one.indexOf("1") + 1) ?? ""
+    requireFact(before && one && !extra.length && between && after && seven === `${between}7${after}`,
+      "Unexpected exact native delivered-notice layout")
+    const noRecord = InterlinkText.peer.reconcile.noRecord(t3, a, 0).split(time)
+    const conflict = InterlinkText.peer.reconcile.noRecordConflict(t3, a, 0).split(time)
+    requireFact(noRecord.length === 2 && conflict.length === 2, "Unexpected exact native round finding layout")
+    const passives: PassiveInput[] = [
+      { name: "t2-report-earlier", kind: "peer", cues: report, history: earlier },
+      { name: "t3-delivered", kind: "notice", task: t3, before, between, after },
+      // A round's notice is per round (`peer/reconcile.ts:313-326`), and one relink can run more than one page.
+      { name: "t3-round", kind: "round", head, task: t3, repeats: true, lines: [noRecord, conflict,
+        [InterlinkText.peer.reconcile.running(t3)], [InterlinkText.peer.reconcile.reserved(t3)]] },
+    ]
+    await this.cleanNh12fSends()
+    this.model.allowPassive("b", { label: this.#label(), passives, reply: "Fixture passive read" })
+    this.#nh12fClose = { label: second.label, report, holder, settled: false, passives }
     this.#nh12fFirst = undefined
+  }
+
+  /**
+   * NH12 (f), before B stops: every passive input occurrence the model served at B (`allowPassive`, one per answered
+   * request, by its exact text's digest) is bound to its own distinct native record in B's caller with that exact
+   * text, and the binding is re-read on the stopped file (identity and digest; placement in inbox or history may move).
+   * - t2's earlier-state report: only in the reconcile-first order, and only the input `settleNh12fReport` landed.
+   * - t3's delivered notice: native's stored notice for t3 (marker keyed by its own ID), and the one K told for t3
+   *   after more than one counted attempt.
+   * - a t3-only round: a stored notice; each served occurrence takes a distinct record with its exact text (rounds are
+   *   per round, and two can render alike, so equal digests are interchangeable and assigned in ID order).
+   * A passive input that was never served needs nothing.
+   */
+  private async bindNh12fPassives() {
+    const close = this.#nh12fClose
+    requireFact(close?.settled && close.landed, "NH12 (f)'s passive inputs are bound after t2's report was settled")
+    // One record per answered request: a paired answer records its passives on both of its cues' observations.
+    const calls = new Map<number, readonly { readonly name: string; readonly digest: string }[]>()
+    for (const entry of this.model.observations())
+      if (entry.side === "b" && entry.passives?.length && !calls.has(entry.call)) calls.set(entry.call, entry.passives)
+    const served = [...calls.values()].flat().map(({ name, digest }) => ({ name, digest }))
+      .sort((x, y) => x.name.localeCompare(y.name) || x.digest.localeCompare(y.digest))
+    const t2 = served.filter((entry) => entry.name === "t2-report-earlier")
+    requireFact(!t2.length || (this.facts["nh12f.order"] === "reconcile-first" && t2.length === 1 &&
+      t2[0]!.digest === passiveDigest(close.landed.text)),
+      "FINDING: NH12 (f) served an earlier-state t2 report that is not the one passive report landed in the reconcile-first order")
+    const caller = foundSession(this.sessions, "b.caller", "b").id
+    const t3 = outcomeItem(this.metadata, "t3")
+    const bind = async (source: Source) => {
+      const bound: { name: string; id: string; digest: string }[] = t2.length ? [{ name: t2[0]!.name, id: close.landed!.id, digest: t2[0]!.digest }] : []
+      for (const name of ["t3-delivered", "t3-round"] as const) {
+        const wanted = served.filter((entry) => entry.name === name)
+        if (!wanted.length) continue
+        const passive = close.passives.find((entry) => entry.name === name)!
+        const stored = (await nativeStoredNotices(source, caller, name === "t3-delivered" ? t3 : undefined, (text) => isPassiveText(text, passive)))
+          .map((row) => ({ id: row.id, digest: passiveDigest(row.text) })).sort((x, y) => x.id.localeCompare(y.id))
+        const taken = new Set<string>()
+        for (const { digest } of wanted) {
+          const row = stored.find((candidate) => candidate.digest === digest && !taken.has(candidate.id))
+          requireFact(row, `FINDING: NH12 (f) served passive ${name} has no distinct stored native notice with its exact text in B's caller`)
+          taken.add(row.id)
+          bound.push({ name, id: row.id, digest })
+        }
+        if (name === "t3-delivered") {
+          const out = (await kRowsOf(source)).outbox.filter((row) => row.id === t3)
+          requireFact(wanted.length === 1 && out.length === 1 && out[0]!.attempts > 1 && out[0]!.told === bound.at(-1)!.id,
+            "FINDING: NH12 (f) t3's served delivered notice is not the one K told after a retried attempt")
+        }
+      }
+      return bound
+    }
+    const live = await bind(this.home("b"))
+    this.#replay("b", "NH12 (f) served passive inputs", live, bind)
+    this.facts["nh12f.passives"] = served.map((entry) => entry.name).join(",")
+    await writeNew(path.join(this.homes.run.privateDir, "nh12f-passives.json"), { served, bound: live })
+  }
+
+  /**
+   * NH12 (f), when its pair is armed (A stopped, B live): t1's and t2's sends were each decided accepted on one counted
+   * attempt, so neither has a retried-delivery notice and B's view already holds each task accepted (no reconcile
+   * finding can name them later). The passive inputs B's caller may still receive are then exactly those `allowPassive`
+   * names. A labelled live wait input, re-read on the stopped file; an unclean setup is INCONCLUSIVE, not a finding.
+   */
+  private async cleanNh12fSends() {
+    const tasks = (["t1", "t2"] as const).map((name) => ({ name, id: outcomeItem(this.metadata, name) }))
+    const read = async (source: Source) => {
+      const { outbox } = await kRowsOf(source)
+      return tasks.map(({ name, id }) => {
+        const row = outbox.find((entry) => entry.id === id)
+        return { name, attempts: row?.attempts ?? null, told: row?.told ?? null,
+          decided: row?.last_observation?.type === "decided" ? row.last_observation.observation : null }
+      })
+    }
+    const live = await read(this.home("b"))
+    if (!live.every((row) => row.attempts === 1 && row.told === null && row.decided === "accepted"))
+      throw new CaseInconclusive(`NH12 (f)'s first sends were not each accepted on one attempt: ${JSON.stringify(live)}`)
+    this.#replay("b", "NH12 (f) clean first sends", live, read)
+  }
+
+  /**
+   * NH12 (f), before B's first status poll on its caller: t2's report from a.h2 has landed at B (K admitted it and
+   * native holds its input under its ID: a labelled live wait input, inside the step's budget), and it is the input the
+   * close's designed order says: the active report (report first) or the exact passive item (reconcile first). Re-run
+   * on the stopped file. A report that never lands in the window is a failed step; one of the wrong kind is a FINDING.
+   */
+  private async settleNh12fReport(left: (what: string) => number) {
+    const close = this.#nh12fClose
+    requireFact(close && !close.settled, "NH12 (f)'s t2 report is settled once, after its close is armed")
+    const observed = this.model.observations().filter((entry) => entry.side === "b" && entry.label === close.label)
+    requireFact(observed.length === 1 && (observed[0]!.alternative === "report-first" || observed[0]!.alternative === "reconcile-first"),
+      "NH12 (f)'s t2 close matched neither designed order")
+    const order = observed[0]!.alternative as "report-first" | "reconcile-first"
+    const caller = foundSession(this.sessions, "b.caller", "b").id
+    const service = this.installed.a.service
+    const t2 = outcomeItem(this.metadata, "t2")
+    const landed = await peerNoticeLanded(this.home("b"), t2, service, close.holder, "stopped", left("t2's report landing at B"))
+    const input = async (source: Source) => {
+      const native = await nativePeerInput(source, landed.id)
+      const text = typeof native.text === "string" ? native.text : ""
+      const exact = order === "report-first"
+        ? close.report.some((cue) => matchesFixtureInput(text, cue))
+        : close.report.some((cue) => matchesHistoryInput(text, cue, InterlinkText.peer.history.earlier))
+      requireFact(native.session === caller && native.type === "synthetic" && native.channel === "interlink-peer" &&
+        native.attested.service === service && native.attested.session === close.holder && native.relation.kind === "notice" &&
+        native.relation.task === t2 && exact,
+        `FINDING: NH12 (f) ${order}, but A's t2 report is not B's caller's exact ${order === "report-first" ? "active" : "passive"} input`)
+      return { id: native.id, session: native.session, type: native.type, text }
+    }
+    const report = await input(this.home("b"))
+    this.#replay("b", `NH12 (f) ${order} t2 report`, report, input)
+    await idle(this.home("b"), caller)
+    left("B's caller idle after t2's report")
+    this.facts["nh12f.order"] = order
+    close.landed = { id: report.id, text: report.text }
+    close.settled = true
+    await writeNew(path.join(this.homes.run.privateDir, "nh12f-t2-report.json"), { order, report: landed.id, caller, holder: close.holder })
   }
 
   #pending(side: Side, cue: string) {
@@ -2073,6 +2230,9 @@ export class TrancheDriver {
       for (const name of new Set(replies.map((reply) => this.slice8Recipient(side, reply.cue)!)))
         await idle(this.home(side), foundSession(this.sessions, name, side).id)
     })
+    // NH12 (f): t2's report lands before B's first poll on its caller, so it never arrives across a poll's turn.
+    if (this.caseID === nh12f && side === "b" && session === "b.caller" && this.#nh12fClose && !this.#nh12fClose.settled)
+      await this.settleNh12fReport(left)
   }
 
   private async retireWaitingA(as: string) {
@@ -2305,6 +2465,7 @@ export class TrancheDriver {
           await seen(this.model, this.#wakeRestart.label)
           await idle(home, this.#wakeRestart.session)
         }
+        if (this.caseID === nh12f && side === "b") await this.bindNh12fPassives()
         return this.stop(side, step.whileHeld)
       }
       case "stop-session": {

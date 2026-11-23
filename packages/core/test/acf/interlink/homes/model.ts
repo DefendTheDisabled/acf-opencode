@@ -1,5 +1,5 @@
 // CP-ocp-115: scripted local model, not a replacement for the agent loop, permissions, or Interlink.
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { wrapSystemUpdate } from "../../../../../ai/src/protocols/shared"
 import { object, port } from "./manifest"
@@ -47,6 +47,38 @@ export const acceptedCancelReply = "Fixture accepted cancel read"
  */
 type AlternativeCue = FixtureInputCue | ReconcileCue | NoticeCue
 type EitherCue = { readonly role: "either"; readonly options: readonly { readonly name: string; readonly cue: AlternativeCue }[] }
+/** A peer item by its exact header and body; any of `cues` (a sender's project may print as its label or its stored ID). */
+type PeerItemCues = readonly Pick<FixtureInputCue, "text" | "peer">[]
+/**
+ * One exact waking input a plain cue may require (NH12 (f)'s two designed orders), data only:
+ * `item`: a peer item, exactly one of `cues`;
+ * `round`: a reconcile round whose first line is exactly `head`'s spans around one native time and whose one line
+ * naming `task` is exactly one of `lines`' span forms (timed or not). Other tasks' lines are not this cue's.
+ */
+export type ExactPeerInput =
+  | { readonly name: string; readonly kind: "item"; readonly cues: PeerItemCues }
+  | { readonly name: string; readonly kind: "round"; readonly head: readonly string[]; readonly task: string
+    readonly lines: readonly (readonly string[])[] }
+/**
+ * One exact passive native input a side's requests may carry beside their cues (`allowPassive`). It wakes nothing,
+ * but native promotes it with whatever is pending, or into a continuation of a running turn. Data only:
+ * `peer`: a peer item, exactly one of `cues`, with native's `history` phrase on its label line (`matchesHistoryInput`);
+ * `notice`: a local notice for `task` (header item and time), whose body is `before`, one native time, `between`, a
+ * whole positive count and `after`;
+ * `round`: a bare reconcile notice whose first body line is exactly `head`'s spans around one native time and whose one
+ * other line names `task` and is exactly one of `lines`' span forms.
+ * `repeats`: the product may write several distinct inputs of this form (a round's notice is per round, not deduped);
+ * without it, at most one such input reaches the model on its side.
+ */
+export type PassiveInput = (
+  | { readonly name: string; readonly kind: "peer"; readonly cues: PeerItemCues; readonly history: string }
+  | { readonly name: string; readonly kind: "notice"; readonly task: string; readonly before: string; readonly between: string
+    readonly after: string }
+  | { readonly name: string; readonly kind: "round"; readonly head: readonly string[]; readonly task: string
+    readonly lines: readonly (readonly string[])[] }
+) & { readonly repeats?: true }
+/** What makes an input a plain cue's own: its text, never `excludes`, and, when set, exactly one `exact` input. */
+type PlainSpec = { readonly text: string; readonly excludes?: string; readonly exact?: readonly ExactPeerInput[] }
 
 export type Intent = {
   readonly label: string
@@ -56,12 +88,11 @@ export type Intent = {
      * arriving together). Alone, each matches its own input; together, the unanswered batch must hold exactly two
      * inputs, one matching each, and one answer (the last input's) consumes both.
      * `excludes`: an input containing this text is never this cue's own input.
-     * `companion`: a paired cue's batch may also hold one passive input containing every one of these texts (it wakes
-     * nothing, but native promotes it with the pending inputs); it counts as neither cue's input. A batch holding only
-     * such inputs is answered by `allowCompanion`, never by either cue.
+     * `exact`: the cue's own input must also be exactly one of these; the observation names which (`alternative`).
+     * `paired` carries the other cue's own `PlainSpec`, so the other input is classified exactly as that cue would.
+     * A side's allowed passive inputs (`allowPassive`) are removed from every request before any cue is matched.
      */
-    | { readonly role: "user"; readonly text: string; readonly paired?: { readonly label: string; readonly text: string }
-      readonly excludes?: string; readonly companion?: readonly string[] }
+    | ({ readonly role: "user"; readonly paired?: PlainSpec & { readonly label: string } } & PlainSpec)
     | { readonly role: "title"; readonly text: string; readonly peer?: FixtureInputCue["peer"] }
     | { readonly role: "tool"; readonly after: string }
     /**
@@ -154,7 +185,7 @@ function matchOne(input: unknown, step: Intent, previousCall?: number) {
   let cancelShape: CancelShape | undefined
   let pairedLabel: string | undefined
   let pairedLast: boolean | undefined
-  let companions: number | undefined
+  let exactName: string | undefined
   // The turn's unanswered native batch: separate user messages, or one text carrying several Interlink headers.
   const batch = (split: RegExp) => {
     const boundary = messages.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
@@ -179,20 +210,25 @@ function matchOne(input: unknown, step: Intent, previousCall?: number) {
       case "title": return title && (cue.peer ? matchesFixtureInput(title[1], cue) :
         (title[1] === cue.text || title[1]?.endsWith(`\n${cue.text}`)))
       case "user": {
-        const mine = (input: string) => input.includes(cue.text) && (cue.excludes === undefined || !input.includes(cue.excludes))
-        if (!cue.paired) return !title && mine(text)
+        if (!cue.paired) {
+          if (title || !ownInput(cue, text)) return false
+          exactName = exactInputName(cue, text)
+          return true
+        }
         if (title) return false
-        const all = batch(/\n(?=\[Interlink )/)
-        const passive = (input: string) => cue.companion !== undefined && cue.companion.every((part) => input.includes(part))
-        const inputs = all.filter((input) => !passive(input))
-        if (all.length - inputs.length > 1) return false
-        companions = all.length - inputs.length
-        if (inputs.length === 1) return mine(inputs[0]!) && !inputs[0]!.includes(cue.paired.text)
-        const own = inputs.flatMap((input, index) => mine(input) ? [index] : [])
-        const other = inputs.flatMap((input, index) => input.includes(cue.paired!.text) ? [index] : [])
+        const inputs = batch(/\n(?=\[Interlink )/)
+        const paired = cue.paired
+        if (inputs.length === 1) {
+          if (!ownInput(cue, inputs[0]!) || ownInput(paired, inputs[0]!)) return false
+          exactName = exactInputName(cue, inputs[0]!)
+          return true
+        }
+        const own = inputs.flatMap((input, index) => ownInput(cue, input) ? [index] : [])
+        const other = inputs.flatMap((input, index) => ownInput(paired, input) ? [index] : [])
         if (inputs.length !== 2 || own.length !== 1 || other.length !== 1 || own[0] === other[0]) return false
-        pairedLabel = cue.paired.label
+        pairedLabel = paired.label
         pairedLast = own[0] === 1
+        exactName = exactInputName(cue, inputs[own[0]!]!)
         return true
       }
       case "fixture-input": return !title && matchesFixtureInput(exactToolText(tail?.content) ?? "", cue) && tail?.role === "user"
@@ -235,23 +271,112 @@ function matchOne(input: unknown, step: Intent, previousCall?: number) {
   if (step.expectRemoteField !== undefined && remoteField !== step.expectRemoteField)
     throw new Error("Unexpected remote service field on the model's tool schema")
   return { remoteField, ...(noticeItem === undefined ? {} : { noticeItem }), ...(cancelShape ? { cancelShape } : {}),
-    ...(pairedLabel ? { pairedLabel } : {}), ...(pairedLast === undefined ? {} : { pairedLast }), ...(companions ? { companions } : {}) }
+    ...(pairedLabel ? { pairedLabel } : {}), ...(pairedLast === undefined ? {} : { pairedLast }),
+    ...(exactName === undefined ? {} : { alternative: exactName }) }
+}
+
+/** A plain cue's own input: its text, not `excludes`, and with `exact`, exactly one of those inputs. */
+function ownInput(spec: PlainSpec, input: string) {
+  return input.includes(spec.text) && (spec.excludes === undefined || !input.includes(spec.excludes)) &&
+    (spec.exact === undefined || spec.exact.filter((exact) => exactPeerInput(input, exact)).length === 1)
+}
+
+function exactInputName(spec: PlainSpec, input: string) {
+  return spec.exact?.find((exact) => exactPeerInput(input, exact))?.name
+}
+
+function exactPeerInput(input: string, exact: ExactPeerInput) {
+  if (exact.kind === "item") return exact.cues.some((cue) => matchesFixtureInput(input, cue))
+  if (!isReconcileNotice(input)) return false
+  const [, head, ...lines] = input.split("\n")
+  if (head === undefined || !timedBody(head, exact.head)) return false
+  const own = lines.filter((line) => line.includes(exact.task))
+  return own.length === 1 && exact.lines.some((spans) => timedBody(own[0]!, spans))
+}
+
+/** How many lines `passive` spans when its exact input starts at `lines[at]`, else 0. */
+function passiveAt(lines: readonly string[], at: number, passive: PassiveInput) {
+  if (!lines[at]?.startsWith("[Interlink ")) return 0
+  if (passive.kind === "peer") {
+    for (const cue of passive.cues) {
+      const span = 1 + cue.text.split("\n").length
+      if (at + span <= lines.length && matchesHistoryInput(lines.slice(at, at + span).join("\n"), cue, passive.history)) return span
+    }
+    return 0
+  }
+  if (passive.kind === "notice") {
+    if (at + 2 > lines.length || noticeHeader.exec(lines[at]!)?.[1] !== passive.task) return 0
+    const body = lines[at + 1]!
+    const timeLength = "2000-01-01 00:00 +00:00".length
+    if (!body.startsWith(passive.before) || !timeText.test(body.slice(passive.before.length, passive.before.length + timeLength))) return 0
+    const rest = body.slice(passive.before.length + timeLength)
+    if (!rest.startsWith(passive.between) || !rest.endsWith(passive.after)) return 0
+    return /^[1-9][0-9]*$/.test(rest.slice(passive.between.length, rest.length - passive.after.length)) ? 2 : 0
+  }
+  if (at + 3 > lines.length || !bareNoticeHeader.test(lines[at]!) || !timedBody(lines[at + 1]!, passive.head)) return 0
+  // The round's only finding: it ends here (another task's line would follow it in the same round).
+  if (at + 3 < lines.length && !lines[at + 3]!.startsWith("[Interlink ")) return 0
+  const line = lines[at + 2]!
+  return line.includes(passive.task) && passive.lines.some((spans) => timedBody(line, spans)) ? 3 : 0
+}
+
+/** A whole native input that is exactly `passive` (as `stripPassives` finds it), for binding a served one to its record. */
+export function isPassiveText(text: string, passive: PassiveInput) {
+  const lines = text.split("\n")
+  return passiveAt(lines, 0, passive) === lines.length
+}
+
+/** The exact text of one served passive input, as a digest: what its stored native record is later compared with. */
+export function passiveDigest(text: string) {
+  return createHash("sha256").update(text, "utf8").digest("hex")
 }
 
 /**
- * A request whose whole unanswered batch is passive companions (`allowCompanion`): each input holds every one of
- * `parts`, and there is at least one. Title preparation and tool continuations are never such a batch.
+ * A request with a side's allowed passive inputs removed from its unanswered batch (`allowPassive`): each is found by
+ * its exact lines wherever it sits, as its own message or joined with others, and `found` records each occurrence with
+ * its exact text. A message holding nothing else is dropped; one holding other inputs keeps exactly their text. Earlier
+ * history (before the last assistant or tool message) is never touched or counted. Messages without a passive input are
+ * unchanged. `onlyPassives`: a well-framed request whose whole unanswered batch was passive inputs after an assistant
+ * reply; never after a tool result, whose continuation must still meet its own exact completion cue.
  */
-export function companionBatch(input: unknown, parts: readonly string[]) {
+export function stripPassives(input: unknown, passives: readonly PassiveInput[]) {
   const body = object(input)
-  if (body.model !== fixtureModel.id || body.stream !== true || !Array.isArray(body.messages)) return 0
+  const none = { body: input, found: [] as { readonly name: string; readonly text: string }[], onlyPassives: false }
+  if (!Array.isArray(body.messages)) return none
   const messages = body.messages.map(object)
   const boundary = messages.findLastIndex((message) => message.role === "assistant" || message.role === "tool")
-  const tail = messages.at(-1)
-  if (tail?.role !== "user") return 0
-  const inputs = messages.slice(boundary + 1).filter((message) => message.role === "user")
-    .flatMap((message) => content(message.content).split(/\n(?=\[Interlink )/))
-  return inputs.length > 0 && inputs.every((input) => parts.every((part) => input.includes(part))) ? inputs.length : 0
+  const found: { readonly name: string; readonly text: string }[] = []
+  const kept: Record<string, unknown>[] = []
+  let removed = false
+  messages.forEach((message, index) => {
+    if (index <= boundary || message.role !== "user") return void kept.push(message)
+    const lines = content(message.content).split("\n")
+    const left: string[] = []
+    let at = 0
+    let hit = false
+    while (at < lines.length) {
+      const matched = passives.flatMap((passive) => {
+        const span = passiveAt(lines, at, passive)
+        return span ? [{ passive, span }] : []
+      })
+      if (matched.length > 1) throw new Error("A passive input matches more than one allowed form")
+      if (matched.length === 1) {
+        found.push({ name: matched[0]!.passive.name, text: lines.slice(at, at + matched[0]!.span).join("\n") })
+        at += matched[0]!.span
+        hit = true
+        continue
+      }
+      left.push(lines[at]!)
+      at++
+    }
+    if (!hit) return void kept.push(message)
+    removed = true
+    if (left.length) kept.push({ ...message, content: left.join("\n") })
+  })
+  if (!found.length) return none
+  const framed = body.model === fixtureModel.id && body.stream === true
+  const onlyPassives = framed && removed && kept.length === boundary + 1 && kept.at(-1)?.role === "assistant"
+  return { body: { ...body, messages: kept }, found, onlyPassives }
 }
 
 const noticeHeader =
@@ -447,11 +572,23 @@ export function scriptedModel(modelPort: number) {
   const queue: Record<Side, Intent[]> = { a: [], b: [], copy: [] }
   const observations: {
     side: Side; label: string; remoteField: boolean; call: number; noticeItem?: string; cancelShape?: CancelShape
-    alternative?: string; companions?: number; companion?: true
+    alternative?: string; passives?: readonly { readonly name: string; readonly digest: string }[]; passive?: true
   }[] = []
-  /** Optional answers for a batch of passive companions alone (`allowCompanion`): each serves at most one request. */
-  const companionAnswers: Record<Side, { readonly label: string; readonly parts: readonly string[]; readonly reply: string; used: boolean }[]> =
-    { a: [], b: [], copy: [] }
+  /** A side's allowed passive inputs (`allowPassive`) and the optional reply for a request that carries only them. */
+  const passiveAllowance: Record<Side, { readonly label: string; readonly passives: readonly PassiveInput[]; readonly reply: string } | undefined> =
+    { a: undefined, b: undefined, copy: undefined }
+  /**
+   * A form the product writes at most once (no `repeats`) reaches the model at most once per side, whatever it rode
+   * with: a later batch holding it again (after an answered boundary) is a second input, refused. A repeating form may
+   * arrive any number of times, each a distinct native input; its stored records are counted when they are bound. Earlier
+   * history replayed before the boundary is never counted.
+   */
+  const passivesServed: Record<Side, Set<string>> = { a: new Set(), b: new Set(), copy: new Set() }
+  const servePassives = (side: Side, found: readonly { readonly name: string }[]) => {
+    for (const { name } of found) passivesServed[side].add(name)
+  }
+  const servedRecord = (found: readonly { readonly name: string; readonly text: string }[]) =>
+    found.map(({ name, text }) => ({ name, digest: passiveDigest(text) }))
   const failures: { side: Side; expected?: string; reason: string }[] = []
   /** What was actually answered for a matched step, after any hold: a match alone is not a served response. */
   const responses: { side: Side; label: string; call: number; sent: "rejection" | "stream" | "closed" }[] = []
@@ -479,7 +616,17 @@ export function scriptedModel(modelPort: number) {
       try {
         const body = await request.text()
         if (body.length > 2_000_000) throw new Error("Fixture request exceeds its bound")
-        const decoded: unknown = JSON.parse(body)
+        const parsed: unknown = JSON.parse(body)
+        // A side's allowed passive inputs ride with whatever native promotes; each is removed before any cue is
+        // matched, once per side. With no allowance the request is matched exactly as sent.
+        const allowance = passiveAllowance[side]
+        const stripped = allowance ? stripPassives(parsed, allowance.passives)
+          : { body: parsed, found: [] as { readonly name: string; readonly text: string }[], onlyPassives: false }
+        const found = stripped.found
+        const once = found.filter(({ name }) => !allowance?.passives.find((passive) => passive.name === name)?.repeats)
+        if (new Set(once.map(({ name }) => name)).size !== once.length || once.some(({ name }) => passivesServed[side].has(name)))
+          throw new Error("A passive input reached the model twice")
+        const decoded = stripped.body
         // Independent sessions in one home can make concurrent model requests. The request itself must select one
         // distinct armed cue, not win a test-defined order that OpenCode does not promise.
         const matches = queue[side].flatMap((step, index) => {
@@ -504,31 +651,29 @@ export function scriptedModel(modelPort: number) {
             !left || !right || !("text" in left) || !("text" in right) || (!plain && left.text !== right.text) ||
             (plain && first.pairedLast === second.pairedLast) || first.step.hold || second.step.hold)
             throw new Error("Paired native notices did not match their two exact armed responses")
+          servePassives(side, found)
           const call = next++
           for (const match of matches.toReversed()) queue[side].splice(match.index, 1)
           for (const match of matches) observations.push({ side, label: match.step.label, remoteField: match.remoteField, call,
             ...(plain ? { paired: match.step.cue.role === "user" ? match.step.cue.paired?.label : undefined } : {}),
-            ...(match.companions ? { companions: match.companions } : {}) })
+            ...(found.length ? { passives: servedRecord(found) } : {}),
+            ...(match.alternative === undefined ? {} : { alternative: match.alternative }) })
           const answer = streamResponse(plain && second.pairedLast ? right : left, call)
           for (const match of matches) responses.push({ side, label: match.step.label, call, sent: "stream" })
           return answer
         }
-        if (matches.length === 0) {
-          // A continuation that carries only a passive companion (it arrived while its session's turn ran): answered
-          // once by its own optional reply, recorded as a companion, never as either armed cue's input.
-          const open = companionAnswers[side].filter((entry) => !entry.used && companionBatch(decoded, entry.parts) > 0)
-          if (open.length === 1) {
-            const entry = open[0]!
-            entry.used = true
-            const call = next++
-            observations.push({ side, label: entry.label, remoteField: false, call, companion: true,
-              companions: companionBatch(decoded, entry.parts) })
-            responses.push({ side, label: entry.label, call, sent: "stream" })
-            return streamResponse({ text: entry.reply }, call)
-          }
+        if (matches.length === 0 && allowance && stripped.onlyPassives) {
+          // A request whose whole unanswered batch was allowed passive inputs (they arrived while the session's turn ran,
+          // and native continued it): answered by the allowance's optional reply, never as an armed cue's input.
+          servePassives(side, found)
+          const call = next++
+          observations.push({ side, label: allowance.label, remoteField: false, call, passive: true, passives: servedRecord(found) })
+          responses.push({ side, label: allowance.label, call, sent: "stream" })
+          return streamResponse({ text: allowance.reply }, call)
         }
         if (matches.length !== 1) throw new Error("Model request did not match exactly one armed native case step")
-        const { step, index, remoteField, noticeItem, cancelShape, alternative, companions } = matches[0]
+        const { step, index, remoteField, noticeItem, cancelShape, alternative } = matches[0]
+        servePassives(side, found)
         queue[side].splice(index, 1)
         // Arm the distinct real notice before answering the pending turn, not during a later controller poll.
         const followup = cancelFollowup(step, cancelShape)
@@ -542,7 +687,7 @@ export function scriptedModel(modelPort: number) {
           ...(noticeItem === undefined ? {} : { noticeItem }),
           ...(cancelShape ? { cancelShape } : {}),
           ...(alternative === undefined ? {} : { alternative }),
-          ...(companions ? { companions } : {}),
+          ...(found.length ? { passives: servedRecord(found) } : {}),
         })
         if (step.hold) {
           // A held request outlives Bun's default 10 s idle timer, which would reset it before any byte and reach
@@ -589,15 +734,23 @@ export function scriptedModel(modelPort: number) {
     },
     enqueue,
     /**
-     * An optional answer for one request whose unanswered batch is only passive companions (inputs holding every one
-     * of `parts`). Never required: an unused allowance is not an unconsumed step.
+     * The exact passive inputs a side's requests may carry (`stripPassives`): each is removed before any cue is matched,
+     * at most once per side across answered requests, and a request carrying only them gets `reply`. One allowance per
+     * side. Never required: a passive input that never arrives, or an unused reply, is not an unconsumed step.
      */
-    allowCompanion(side: Side, entry: { readonly label: string; readonly parts: readonly string[]; readonly reply: string }) {
-      if (!/^Fixture[A-Za-z0-9-]+$/.test(entry.label) || labels.has(entry.label) || !entry.parts.length ||
-        entry.parts.some((part) => !part.trim()) || !entry.reply.trim())
-        throw new Error("A companion allowance needs a distinct label, exact parts and a reply")
+    allowPassive(side: Side, entry: { readonly label: string; readonly passives: readonly PassiveInput[]; readonly reply: string }) {
+      const exact = (passive: PassiveInput) => passive.kind === "peer"
+        ? passive.cues.length > 0 && !!passive.history.trim() && passive.cues.every((cue) => !!cue.text.trim() && !!cue.peer)
+        : passive.kind === "notice"
+          ? /^msg_[A-Za-z0-9_-]+$/.test(passive.task) && !!passive.before.trim() && !!passive.after.trim()
+          : /^msg_[A-Za-z0-9_-]+$/.test(passive.task) && passive.head.length === 2 && passive.lines.length > 0 &&
+            passive.lines.every((spans) => spans.length > 0 && spans.join("").includes(passive.task))
+      if (!/^Fixture[A-Za-z0-9-]+$/.test(entry.label) || labels.has(entry.label) || passiveAllowance[side] !== undefined ||
+        !entry.passives.length || new Set(entry.passives.map((passive) => passive.name)).size !== entry.passives.length ||
+        !entry.passives.every(exact) || !entry.reply.trim())
+        throw new Error("A passive allowance needs a distinct label, distinct exact passive inputs and a reply")
       labels.add(entry.label)
-      companionAnswers[side].push({ ...entry, used: false })
+      passiveAllowance[side] = entry
     },
     abandonCompletion(side: Side, label: string) {
       // The driver calls this only after its exact owning process stopped at the planned cut.
