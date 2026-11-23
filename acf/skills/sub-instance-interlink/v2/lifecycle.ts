@@ -8,8 +8,8 @@ import { type Platform, type Registration, Target, bootInfo, endpoint, platformF
 import { ContractError, type Fetcher, demand, record, stable } from "./wire.ts"
 import { type Build, type HomeState, type Identity, type LaunchDescription, type Lock, type ProcessProbe, type ServerLease, type Stamp,
   PORT_TAKEN_BEFORE_LAUNCH, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, assertCreatingDriver, assertFreshHome, assertOwnedLocation, atomicJson, assertLock, currentServer,
-  earlierLinuxLaunch, ensureStateRoot, homeDirectory, id, nativeFile, noRedirect, pathWithin, processProbe, readHome, requireStateRoot,
-  samePath, sampleProcess, saveHome, scratchHome, scratchPort, scratchRoot, sourceReceipt, stateRoot, withLock } from "./state.ts"
+  authorityPath, earlierLinuxLaunch, ensureStateRoot, exactPath, exactWithin, homeDirectory, id, nativeFile, noRedirect, processProbe, readHome, requireStateRoot,
+  sameAuthorityPath, sameNativePath, sampleProcess, saveHome, scratchHome, scratchPort, scratchRoot, sourceReceipt, stateRoot, withLock } from "./state.ts"
 import { bunArgv, captureLaunch, captureLinuxHost, checkoutRoot, driverRecipe, nativeArgv, noteMissingRipgrep, requireManagedHost, samePendingBuild, shellQuote, validateBuild } from "./source.ts"
 import { checkPowerShellPolicy, PowerShellPolicyError, windowsProof } from "./windows.ts"
 import { requireLocalLinuxPaths } from "./linux.ts"
@@ -50,7 +50,7 @@ export function ownedTree(rows: ProcessRow[], root: number, excluded: number[] =
 }
 export async function killOwnedTree(child: Identity, excluded: number[], launch: LaunchDescription, injected?: KillRuntime): Promise<KillProof> {
   demand(injected ? process.env[TEST_MODE_ENV] === "1" : process.env[TEST_MODE_ENV] !== "1", "test kill requires injected effects")
-  demand(process.platform === "win32" && !launch.linux && samePath(child.executable, launch.bun), "Windows owned root executable/platform differs; no termination")
+  demand(process.platform === "win32" && !launch.linux && sameNativePath(child.executable, launch.bun), "Windows owned root executable/platform differs; no termination")
   const effects: KillRuntime = injected ?? {
     snapshot: async () => {
       const value = await windowsProof("snapshot", {}, launch.powershell)
@@ -99,7 +99,7 @@ function runtime(injected?: Runtime, launch?: LaunchDescription): Runtime {
 }
 export function scratchEnvironment(home: string, database: string, build: Build, inherited: NodeJS.ProcessEnv,
   launch: LaunchDescription): NodeJS.ProcessEnv {
-  demand(isAbsolute(home) && isAbsolute(database) && pathWithin(home, database), "constructed database escapes home")
+  demand(isAbsolute(home) && isAbsolute(database) && exactWithin(home, database), "constructed database escapes home")
   const keep = launch.linux ? /^(TERM|COLORTERM|LANG|LC_[A-Z_]+)$/ : /^(SystemRoot|SystemDrive|WINDIR|COMSPEC|PATHEXT|ProgramFiles|ProgramFiles\(x86\)|ProgramW6432|CommonProgramFiles|CommonProgramW6432|USERNAME|USERDOMAIN|COMPUTERNAME|SESSIONNAME|TERM|COLORTERM|TERM_PROGRAM|TERM_PROGRAM_VERSION|LANG|LC_ALL|OS|NUMBER_OF_PROCESSORS|PROCESSOR_ARCHITECTURE|PROCESSOR_IDENTIFIER)$/i
   const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(inherited).filter(([key]) => keep.test(key)))
   const drive = parse(home).root
@@ -138,7 +138,7 @@ async function launchRoots(home: string, database: string, build: Build, launch:
   for (const key of ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "OPENCODE_CONFIG_DIR", "LOCALAPPDATA",
     "TEMP", "BUN_INSTALL", "BUN_INSTALL_CACHE_DIR", "BUN_RUNTIME_TRANSPILER_CACHE_PATH"]) {
     const path = env[key]!
-    demand(pathWithin(home, path), "constructed root escapes canonical home")
+    demand(exactWithin(home, await authorityPath(path)), "constructed root escapes canonical home")
     await noRedirect(path); await mkdir(path, { recursive: true }); await noRedirect(path)
   }
   await noRedirect(dirname(database)); await mkdir(dirname(database), { recursive: true }); await noRedirect(database)
@@ -178,8 +178,8 @@ export const runnerCommand = (home: string, lease: ServerLease): string[] => [..
 export function commandMatches(actual: Identity, command: string[]): boolean {
   const tokens: unknown = process.platform === "win32" ? windowsTokens(actual.commandLine) :
     (() => { try { return JSON.parse(actual.commandLine) } catch { return undefined } })()
-  return Boolean(command[0] && samePath(actual.executable, command[0])) && Array.isArray(tokens) && tokens.length === command.length && tokens.every((value, index) =>
-    typeof value === "string" && (isAbsolute(command[index]!) ? samePath(value, command[index]!) : value === command[index]))
+  return Boolean(command[0] && sameNativePath(actual.executable, command[0])) && Array.isArray(tokens) && tokens.length === command.length && tokens.every((value, index) =>
+    typeof value === "string" && (isAbsolute(command[index]!) ? sameNativePath(value, command[index]!) : value === command[index]))
 }
 export function childMatches(lease: ServerLease, child: Identity): boolean {
   return !!lease.runner && child.pid === lease.childPid && child.parentPid === lease.runner.pid &&
@@ -258,7 +258,7 @@ async function registrationAbsent(home: string): Promise<boolean> {
   return noRedirect(file).then(() => lstat(file).then(() => false, (error: unknown) => record(error)?.code === "ENOENT"), () => false)
 }
 async function portLock<T>(root: string, lease: ServerLease, run: (lock: Lock) => Promise<T>): Promise<T> {
-  demand(samePath(root, lease.controlRoot), "recorded port-lock namespace changed")
+  demand(await sameAuthorityPath(root, lease.controlRoot), "recorded port-lock namespace changed")
   await requireStateRoot(lease.controlRoot)
   return withLock(join(lease.controlRoot, "ports"), expectation(lease), run, `port_${lease.port}`)
 }
@@ -280,14 +280,14 @@ async function readReservation(file: string): Promise<Reservation | undefined> {
 }
 async function assertReservation(home: string, lease: ServerLease): Promise<void> {
   const found = await readReservation(join(lease.controlRoot, "ports", `port_${lease.port}.json`))
-  demand(found && samePath(found.home, home) && found.port === lease.port && found.instanceId === lease.instanceId &&
+  demand(found && await sameAuthorityPath(found.home, home) && found.port === lease.port && found.instanceId === lease.instanceId &&
     found.generation === lease.generation, "exact port reservation changed/missing; no spawn or lifecycle effect")
 }
 async function releaseReservation(lock: Lock, home: string, lease: ServerLease): Promise<void> {
   const file = join(lock.directory, `port_${lease.port}.json`)
   const found = await readReservation(file)
   if (!found) return
-  demand(samePath(found.home, home) && found.port === lease.port && found.instanceId === lease.instanceId && found.generation === lease.generation,
+  demand(await sameAuthorityPath(found.home, home) && found.port === lease.port && found.instanceId === lease.instanceId && found.generation === lease.generation,
     "port reservation changed; preserved")
   await assertLock(lock); await unlink(file)
 }
@@ -330,8 +330,8 @@ export async function serveScratch(input: { home: string; database: string; pack
   runtime(input.effects) // Refuse partial test effects before checking paths.
   const declared = await scratchHome(input.home, input.database)
   const home = declared.home
-  const parent = scratchRoot(), root = stateRoot()
-  demand(input.root === undefined || samePath(input.root, root), `set ${STATE_ROOT_ENV} to the intended control namespace before invoking the driver`)
+  const parent = dirname(home), root = await authorityPath(stateRoot())
+  demand(input.root === undefined || await sameAuthorityPath(input.root, root), `set ${STATE_ROOT_ENV} to the intended control namespace before invoking the driver`)
   await assertOwnedLocation(home, input.directory ?? home)
   const previous = await readHome(home) // Wrong namespace/driver must refuse before acquiring a home lock.
   if (!previous) await assertFreshHome(home, undefined, declared.database)
@@ -351,7 +351,7 @@ export async function serveScratch(input: { home: string; database: string; pack
         const found = await readHome(home)
         if (!found) await assertFreshHome(home, homeLock, declared.database) // Only this invocation's lock may precede the first generation.
         const state: HomeState = found ?? { schemaVersion: 2, home, database: declared.database, revision: 0, generations: [], clients: [] }
-        demand(samePath(state.database, declared.database), "home database binding changed")
+        demand(await sameAuthorityPath(state.database, declared.database), "home database binding changed")
         const current = currentServer(state)
         if (current?.state === "listening" && current.child && !earlierLinuxLaunch(current.launch) &&
           !gone(await effects.death(current.child.pid, current.child.processStartedAtMs))) {
@@ -374,7 +374,7 @@ export async function serveScratch(input: { home: string; database: string; pack
         // No new port lock is held: HOME -> each PRIOR port -> release -> NEW port. Never overlap port locks.
         for (const prior of state.generations) {
           const held = await readReservation(join(prior.controlRoot, "ports", `port_${prior.port}.json`))
-          if (!held || !samePath(held.home, home) || held.port !== prior.port || held.instanceId !== prior.instanceId || held.generation !== prior.generation) continue
+          if (!held || !await sameAuthorityPath(held.home, home) || held.port !== prior.port || held.instanceId !== prior.instanceId || held.generation !== prior.generation) continue
           await portLock(prior.controlRoot, prior, (lock) => releaseReservation(lock, home, prior)) // Locked recheck still guards removal.
         }
         const allocator = await effects.probes.process(process.pid)
@@ -387,7 +387,7 @@ export async function serveScratch(input: { home: string; database: string; pack
           demand(occupied.known, "port census unknown")
           const file = join(lock.directory, `port_${port}.json`)
           const held = await readReservation(file)
-          if (occupied.pids.length || (held && !samePath(held.home, home))) return undefined
+          if (occupied.pids.length || (held && !await sameAuthorityPath(held.home, home))) return undefined
           if (held) {
             const old = state.generations.find((item) => item.instanceId === held.instanceId && item.generation === held.generation && item.port === port)
             demand(old, "unrecorded same-home reservation; refusing")
@@ -460,9 +460,10 @@ class StartupTimeout extends BindingRefusal {}
 export async function serverRunner(home: string, instanceId: string, generation: string, injected?: Runtime): Promise<void> {
   requireManagedHost()
   const declared = await scratchHome(home)
+  home = declared.home
   const initial = await readHome(declared.home)
   const original = requireLease(initial, instanceId, generation)
-  assertCreatingDriver(original.launch) // Only the current launch may allocate or identify a live process.
+  await assertCreatingDriver(original.launch) // Only the current launch may allocate or identify a live process.
   const effects = runtime(injected, original.launch)
   if (!injected && !original.launch.linux) await checkPowerShellPolicy(original.launch.powershell)
   const owned: { child?: Child; publishing: boolean; earlierRegistration?: string } = { publishing: false }

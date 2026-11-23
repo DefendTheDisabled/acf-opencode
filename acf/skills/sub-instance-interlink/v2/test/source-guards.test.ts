@@ -1,10 +1,11 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises"
+import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { delimiter, dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { captureLaunch, checkCandidates, checkNativeBun, cleanCommit, gitDiagnostic, gitRead, linuxAttachRecipe, optionalPowerShellDirectory, samePendingBuild, workingSource } from "../source.ts"
-import { assertFreshHome, assertOwnedLocation, assertTestPaths, ensureStateRoot, noRedirect, pathWithin, samePath, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, validateLaunch, viewerRootHints } from "../state.ts"
+import { assertFreshHome, assertOwnedLocation, assertTestPaths, acquireLock, atomicJson, authorityPath, ensureStateRoot, noRedirect, pathWithin, releaseLock, requireStateRoot, sameNativePath, samePath,
+  SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, scratchHome, validateLaunch, viewerRootHints } from "../state.ts"
 import { TEST_ROOT, fixtureLaunch, fixtureScope } from "./fixtures.ts"
 
 const scope = fixtureScope("source")
@@ -19,6 +20,85 @@ async function temp(parent = scope.root): Promise<string> {
   return result
 }
 afterEach(async () => { for (const root of owned.splice(0)) { await noRedirect(root); await rm(root, { recursive: true }) } })
+
+const caseProof = process.platform === "linux" || (process.platform === "win32" && process.env.OPENCODE_INTERLINK_V2_TEST_CASE_TWINS === "1")
+const ordinarySpelling = (path: string) => process.platform === "win32" ? path.replace(/^[A-Z]:/, (drive) => drive.toLowerCase()) : `${dirname(path)}/./${path.split("/").at(-1)}`
+
+test.skipIf(!caseProof)("case twins: owned DB and configuration stay in the same physical home", async () => {
+  const parent = await temp(scope.scratch), home = join(parent, "Work"), twin = join(parent, "work"), prior = process.env[SCRATCH_ROOT_ENV]
+  await mkdir(join(home, ".claude", "skills"), { recursive: true, mode: 0o700 })
+  await mkdir(join(twin, ".claude", "skills"), { recursive: true, mode: 0o700 })
+  await mkdir(join(home, "data"), { mode: 0o700 }); await mkdir(join(twin, "data"), { mode: 0o700 })
+  const marker = join(home, "test-root-owner.json"), normal = join(home, "data", "uncreated.db"), other = join(twin, "data", "uncreated.db")
+  const write = (database: string) => writeFile(marker, JSON.stringify({ owner: "fixture", purpose: "path contrast", retention: "suite", credential_free: true, database }))
+  process.env[SCRATCH_ROOT_ENV] = parent
+  try {
+    expect(await realpath(home)).not.toBe(await realpath(twin))
+    await write(ordinarySpelling(normal))
+    await expect(scratchHome(ordinarySpelling(home), normal)).resolves.toEqual({ home, database: normal })
+    await expect(assertOwnedLocation(ordinarySpelling(home), home)).resolves.toBeUndefined()
+    await expect(assertOwnedLocation(home, twin)).rejects.toThrow(join(twin, ".claude", "skills"))
+    await write(other)
+    await expect(scratchHome(home, other)).rejects.toThrow("absolute contained database")
+    await expect(lstat(other)).rejects.toHaveProperty("code", "ENOENT")
+    await expect(lstat(normal)).rejects.toHaveProperty("code", "ENOENT")
+    const pair = join(parent, "Link"), actual = join(parent, "link")
+    await mkdir(actual)
+    await symlink(actual, pair, process.platform === "win32" ? "junction" : "dir")
+    await expect(authorityPath(ordinarySpelling(actual))).resolves.toBe(actual)
+    await expect(noRedirect(join(pair, "not-created"))).rejects.toThrow("symlink/reparse redirect")
+  } finally { process.env[SCRATCH_ROOT_ENV] = prior }
+})
+
+test.skipIf(!caseProof)("case twins: a lock and control marker cannot authorize a distinct namespace", async () => {
+  const base = await temp(), control = join(base, "Ctrl"), twin = join(base, "ctrl"), previous = process.env[STATE_ROOT_ENV]
+  process.env[STATE_ROOT_ENV] = control
+  try {
+    await ensureStateRoot()
+    await mkdir(twin, { mode: 0o700 })
+    await copyFile(join(control, "test-root-owner.json"), join(twin, "test-root-owner.json"))
+    await expect(requireStateRoot(ordinarySpelling(control))).resolves.toBeUndefined()
+    await expect(requireStateRoot(twin)).rejects.toThrow("public control root differs")
+    const lock = await acquireLock(ordinarySpelling(control), "case-authority",
+      { expectedInstanceId: null, expectedGeneration: null, expectedTransitionVersion: null }, { writerStartMs: 1 })
+    try {
+      const allowed = join(control, "publication.json"), other = join(twin, "publication.json")
+      await atomicJson(lock, ordinarySpelling(allowed), { fixture: 1 }, (value) => value)
+      expect(JSON.parse(await readFile(allowed, "utf8"))).toEqual({ fixture: 1 })
+      await expect(atomicJson(lock, other, { fixture: 2 }, (value) => value)).rejects.toThrow("exact lock directory")
+      await expect(lstat(other)).rejects.toHaveProperty("code", "ENOENT")
+    } finally { await releaseLock(lock) }
+  } finally { process.env[STATE_ROOT_ENV] = previous }
+})
+
+test.skipIf(!caseProof)("case twins: the creating driver, package and executable cannot be substituted", async () => {
+  const base = await temp(), checkout = join(base, "Source"), other = join(base, "source"), prefix = "acf/skills/sub-instance-interlink"
+  const skill = join(checkout, prefix), driver = join(skill, "oc-interlink-v2.ts"), foreign = join(other, prefix, "oc-interlink-v2.ts")
+  const modules = ["watch-window.ts", ...["source", "state", "wire", "windows", "linux"].map((name) => `v2/${name}.ts`)]
+  const originals = fileURLToPath(new URL("../../", import.meta.url))
+  const put = async (file: string, body: string) => { await mkdir(dirname(file), { recursive: true }); await writeFile(file, body) }
+  for (const file of modules) {
+    await mkdir(dirname(join(skill, file)), { recursive: true })
+    await copyFile(join(originals, file), join(skill, file))
+  }
+  for (const name of ["oc-interlink-v2.ts", "bunfig.toml", ...["collector", "diagnostics", "lifecycle", "query", "target", "watch", "work-dir"].map((x) => `v2/${x}.ts`),
+    "v2/launch/attach-watch.ps1", "v2/launch/process-proof.ps1"]) await put(join(skill, name), "// Path evidence only; never executed\n")
+  await put(foreign, "// Distinct driver, never executed\n")
+  const pkg = join(checkout, "packages", "cli"), foreignPkg = join(checkout, "packages", "CLI")
+  await put(join(checkout, "package.json"), JSON.stringify({ packageManager: `bun@${Bun.version}` }))
+  await put(join(pkg, "package.json"), JSON.stringify({ name: "@opencode/cli" }))
+  await put(join(pkg, "src", "index.ts"), "// Never executes\n")
+  await put(join(foreignPkg, "identity"), "distinct package\n")
+  await put(join(checkout, "packages", "tui", "node_modules", "@opentui", "solid", "scripts", "preload.js"), "// Never preloads\n")
+  const module = await import(pathToFileURL(join(skill, "v2", "source.ts")).href) as typeof import("../source.ts")
+  const launch = { ...fixtureLaunch(scope.scratch), driver: ordinarySpelling(driver), bun: ordinarySpelling(await realpath(process.execPath)) }
+  await expect(module.assertCreatingDriver(launch)).resolves.toBeUndefined()
+  await expect(module.assertCreatingDriver({ ...launch, driver: foreign })).rejects.toThrow("belongs to its creating driver")
+  await expect(module.validateBuild(ordinarySpelling(pkg), launch)).resolves.toMatchObject({ packageDir: pkg, source: { state: "no-git" } })
+  await expect(module.validateBuild(foreignPkg, launch)).rejects.toThrow("--package-dir must match")
+  expect(sameNativePath(driver, ordinarySpelling(driver))).toBe(true)
+  expect(sameNativePath(driver, foreign)).toBe(false)
+})
 
 test("the checkout declares the compatibility floor, not the release-tested advisory baseline", () => {
   expect(() => checkNativeBun("bun@1.4.4", "1.4.3", true)).toThrow("requires Bun 1.4.4 or newer within ^1.4.4; found Bun 1.4.3")
@@ -269,6 +349,53 @@ test("source-name scan distinguishes ignored load candidates from installed/data
   await unlink(join(pkg, "src", "shadow.ts"))
   await mkdir(join(pkg, "src", ".state")); await writeFile(join(pkg, "src", ".state", "also-source.ts"), "fixture")
   await expect(checkCandidates(root, git, { home })).rejects.toThrow("untracked load candidate packages/cli/src/.state/also-source.ts")
+})
+
+async function gitCaseFixture(root: string) {
+  const src = join(root, "packages", "cli", "src"), home = join(root, "git-profile"), config = { home }
+  await mkdir(join(root, "acf", "skills", "sub-instance-interlink"), { recursive: true })
+  await mkdir(src, { recursive: true }); await mkdir(home)
+  await writeFile(join(dirname(src), "package.json"), "{}\n")
+  const tracked = join(src, "Loaded.ts"), variant = join(src, "loaded.ts")
+  await writeFile(tracked, "export const fixture = 1\n")
+  const git = Bun.which("git")
+  if (!git) throw new Error("Git required for the source guard test")
+  const run = (...args: string[]) => fixtureGit(git, root, config, ...args)
+  run("init", "--quiet"); run("config", "--local", "core.ignorecase", "true"); run("add", "--", "packages")
+  run("-c", "user.name=Fixture", "-c", "user.email=fixture@invalid", "commit", "--quiet", "-m", "source")
+  return { git, config, tracked, variant, run }
+}
+
+test.skipIf(process.platform !== "win32")("ordinary Git case spelling stays clean without a load-candidate twin", async () => {
+  const root = await temp(TEST_ROOT)
+  if (caseProof) {
+    // Make only this new empty fixture ordinary NTFS; the rest of the qualification uses actual case twins.
+    const system = process.env.SystemRoot
+    if (!system) throw new Error("SystemRoot required for the marked NTFS fixture")
+    const mode = Bun.spawnSync([join(system, "System32", "fsutil.exe"), "file", "setCaseSensitiveInfo", root, "disable"],
+      { windowsHide: true, timeout: 4_000 })
+    expect(mode.exitCode).toBe(0)
+  }
+  const { git, config, tracked, variant, run } = await gitCaseFixture(root)
+  const staging = join(dirname(tracked), "rename-fixture.tmp")
+  await rename(tracked, staging); await rename(staging, variant)
+  expect(await realpath(tracked)).toBe(await realpath(variant))
+  expect(run("ls-files", "--", "packages/cli/src").trim()).toBe("packages/cli/src/Loaded.ts")
+  const commit = cleanCommit(root, git, config)
+  await expect(checkCandidates(root, git, config)).resolves.toBeDefined()
+  await expect(workingSource(root, git, config)).resolves.toEqual({ commit })
+  run("update-index", "--assume-unchanged", "packages/cli/src/Loaded.ts")
+  await expect(checkCandidates(root, git, config)).rejects.toThrow("Git status excludes load candidate packages/cli/src/loaded.ts")
+})
+
+test.skipIf(!caseProof)("case twins: Git inventory marks a second physical source dirty", async () => {
+  const root = await temp(TEST_ROOT), { git, config, tracked, variant } = await gitCaseFixture(root)
+  const commit = cleanCommit(root, git, config)
+  await writeFile(variant, "export const fixture = 2\n", { flag: "wx" })
+  expect(await realpath(tracked)).not.toBe(await realpath(variant))
+  expect(cleanCommit(root, git, config)).toBe(commit) // Git's tracked-only check doesn't see the second file.
+  await expect(checkCandidates(root, git, config)).rejects.toThrow("untracked load candidate packages/cli/src/loaded.ts")
+  await expect(workingSource(root, git, config)).resolves.toMatchObject({ commit, source: { state: "dirty" } })
 })
 
 test("working-source receipt admits dirty and Git-less trees but preserves exact path custody", async () => {

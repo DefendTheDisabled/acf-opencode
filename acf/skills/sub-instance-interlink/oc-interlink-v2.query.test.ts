@@ -139,6 +139,29 @@ beforeAll(async () => {
 })
 afterAll(() => { scope.restore() })
 describe("CP-086 one-home resolution and observation substrate", () => {
+  test.skipIf(process.platform !== "win32")("a deleted session project accepts only the proved ancestor spelling", async () => {
+    reset()
+    const base = await mkdtemp(join(root, "saved-project-")), gone = join(base, "Removed Project")
+    await mkdir(gone); await rmdir(gone)
+    const alias = gone.replace(/^[A-Z]:/, (drive) => drive.toLowerCase()), differentLeaf = join(base, "removed project")
+    expect(alias).not.toBe(gone)
+    state.sessions.set("ses_target", sessionInfo("ses_target", { directory: gone }))
+    const args = ["--service-file", file, "--session", "ses_target", "--json", "--directory"]
+    expect((await cli(["info", ...args, alias])).json?.location.directory).toBe(gone)
+    const readRefusal = await cli(["info", ...args, differentLeaf])
+    expect(readRefusal.result).toBeInstanceOf(Error)
+    expect(String(readRefusal.result)).toContain("differs from the session's stored project")
+    const selected = await connect()
+    await expect(sendHome(selected.at(differentLeaf), "ses_target", "No effect", { delivery: "steer" })).rejects.toThrow("session actual location differs")
+    expect(home.posts).toEqual([])
+    await expect(sendHome(selected.at(alias), "ses_target", "One matched fixture", { delivery: "steer" })).resolves.toMatchObject({ admission: "accepted" })
+    expect(prompts()).toHaveLength(1)
+    const newSession = await cli(["create", "--service-file", file, "--directory", alias, "--json"])
+    expect(newSession.result).toHaveProperty("code", "ENOENT")
+    expect(home.posts).toHaveLength(1)
+    await expect(lstat(gone)).rejects.toHaveProperty("code", "ENOENT")
+  })
+
   test("a real linked external state folder binds without changing the selected receipt path", async () => {
     reset()
     const base = await mkdtemp(join(root, "linked-state-")), logical = join(base, "logical home"), linked = join(logical, "state")
@@ -195,6 +218,11 @@ describe("CP-086 one-home resolution and observation substrate", () => {
     })
     expect(sameRegistrationSpelling(alias, actual.registration)).toBe(false)
     if (!caseSensitive) return // The release check also runs this test on a real case-sensitive folder.
+    const directTwin = await registrationFixture(join(base, "Direct")), directOther = await registrationFixture(join(base, "direct"))
+    const direct = (file: string) => Target.connect(file, "", { probes, fetcher })
+    const firstKey = (await direct(directTwin.registration)).address.targetKey
+    expect((await direct(directOther.registration)).address.targetKey).not.toBe(firstKey)
+    if (process.platform === "win32") expect((await direct(directTwin.registration[0]!.toLowerCase() + directTwin.registration.slice(1))).address.targetKey).toBe(firstKey)
     const namedConfig = join(named, "config", "opencode"), actualConfig = join(physical, "config", "opencode")
     await mkdir(namedConfig, { recursive: true }); await mkdir(actualConfig, { recursive: true })
     const link = join(named, "state")

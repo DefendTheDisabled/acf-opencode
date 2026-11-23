@@ -4,8 +4,8 @@ import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { type Fetcher, HttpError, NativeClient, demand, infoShape, record, stable } from "./wire.ts"
-import { type LaunchDescription, type ServerLease, type ViewerRootHints, EARLIER_LINUX_SERVICE, TEST_MODE_ENV, TEST_ROOT_ENV, checkoutRoot, currentServer,
-  earlierLinuxLaunch, homeDirectory, nativeFile, noRedirect, readHome, samePath, pathWithin, scratchHome, sampleProcess, viewerRootHints } from "./state.ts"
+import { type LaunchDescription, type ServerLease, type ViewerRootHints, EARLIER_LINUX_SERVICE, TEST_MODE_ENV, TEST_ROOT_ENV, authorityPath, checkoutRoot, currentServer,
+  earlierLinuxLaunch, exactPath, exactWithin, homeDirectory, linkedComponent, nativeFile, readHome, sameAuthorityPath, samePath, pathWithin, scratchHome, sampleProcess, viewerRootHints } from "./state.ts"
 import { PowerShellPolicyError, windowsProof } from "./windows.ts"
 import { linuxListeners } from "./linux.ts"
 
@@ -18,15 +18,7 @@ export type Address = { class: "external-service" | "agent-task"; owner: null; t
   nativeID: string; instanceId: string; generation: string; url: string; process?: ProcessIdentity; driver?: string; checkoutRoot?: string;
   limits: string[] }
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex")
-const pathKey = (file: string): string => process.platform === "win32" ? resolve(file).toLowerCase() : resolve(file)
-// A Windows directory can contain two distinct names differing only in case. Do not fold a resolved path here.
-export const sameRegistrationSpelling = (left: string, right: string): boolean => resolve(left) === resolve(right)
-async function linkedComponent(path: string): Promise<boolean> {
-  for (let at = resolve(path); dirname(at) !== at; at = dirname(at)) {
-    if ((await lstat(at)).isSymbolicLink()) return true
-  }
-  return false
-}
+export { exactPath as sameRegistrationSpelling }
 export function endpoint(value: string): URL {
   const url = (() => { try { return new URL(value) } catch { throw new Error("invalid loopback service endpoint") } })()
   // Match revalidated ISC registration: a parsed numeric IPv4 hostname already has four valid octets.
@@ -39,10 +31,15 @@ function testRegistrationPath(path: string): void {
   if (process.env[TEST_MODE_ENV] === "1") demand(process.env[TEST_ROOT_ENV] && pathWithin(process.env[TEST_ROOT_ENV]!, path),
     "TEST SAFETY: registration must be below the explicitly marked test root")
 }
+async function testResolvedRegistration(path: string): Promise<void> {
+  if (process.env[TEST_MODE_ENV] === "1") demand(exactWithin(await authorityPath(process.env[TEST_ROOT_ENV]!), path),
+    "TEST SAFETY: resolved registration is outside the explicitly marked test root")
+}
 export async function readRegistration(path: string): Promise<Registration> {
   demand(isAbsolute(path), "explicit absolute --service-file required")
   testRegistrationPath(path)
-  await noRedirect(path)
+  path = await authorityPath(path)
+  await testResolvedRegistration(path)
   demand(await lstat(path).then((item) => item.isFile() && !item.isSymbolicLink(), () => false), "native registration missing, unreadable or not a regular file")
   const item = await readFile(path, "utf8").then((text) => record(JSON.parse(text)))
     .catch(() => { throw new Error("native registration unavailable or undecodable; no server will be started") })
@@ -92,15 +89,15 @@ export async function homeBinding(file: string): Promise<{ home: string; lease: 
   const reserved = await homeAuthority(file)
   if (!reserved) return undefined
   const { home, authority, type } = reserved
-  demand(type.isDirectory() && !type.isSymbolicLink() && sameRegistrationSpelling(file, nativeFile(home)),
+  demand(type.isDirectory() && !type.isSymbolicLink() && await sameAuthorityPath(file, nativeFile(home)),
     "reserved home authority or selected registration conflicts; no external fallback")
-  await noRedirect(authority)
+  await authorityPath(authority)
   const declared = await scratchHome(home)
-  const state = await readHome(home), lease = state && currentServer(state)
+  const state = await readHome(declared.home), lease = state && currentServer(state)
   demand(!lease || !earlierLinuxLaunch(lease.launch), EARLIER_LINUX_SERVICE)
-  demand(state && samePath(state.database, declared.database) && lease && lease.nativeID && lease.child && lease.runner,
+  demand(state && await sameAuthorityPath(state.database, declared.database) && lease && lease.nativeID && lease.child && lease.runner,
     "partial/conflicting Interlink home binding; no caller-local ledger fallback")
-  return { home, lease }
+  return { home: declared.home, lease }
 }
 export class ProbeUnavailable extends Error {}
 // Native /api/info is authenticated even during boot (503/500 with the SAME shape). This is not readiness.
@@ -140,15 +137,17 @@ export class Target {
     const parent = dirname(file), actualParent = await realpath(parent).catch(inspectError)
     const selectedLeaf = join(actualParent, basename(file))
     testRegistrationPath(selectedLeaf)
+    await testResolvedRegistration(selectedLeaf)
     const leaf = await lstat(selectedLeaf).catch(inspectError)
     demand(!leaf.isSymbolicLink(), `native registration file is a link to another file: ${file}`)
     // Ordinary Windows case spellings (including drive-letter case) are not redirects. Inspect the user's path.
     const alias = await linkedComponent(parent).catch(inspectError)
     const location = await realpath(selectedLeaf).catch(inspectError)
-    demand(sameRegistrationSpelling(dirname(location), actualParent) && samePath(location, selectedLeaf) &&
-      sameRegistrationSpelling(await realpath(parent).catch(inspectError), actualParent), "native registration path changed during selection; nothing sent")
+    demand(exactPath(dirname(location), actualParent) && samePath(location, selectedLeaf) &&
+      exactPath(await realpath(parent).catch(inspectError), actualParent), "native registration path changed during selection; nothing sent")
     testRegistrationPath(location)
-    demand(options.expectedLocation === undefined || sameRegistrationSpelling(location, options.expectedLocation), "own-home registration folder changed during selection; nothing sent")
+    await testResolvedRegistration(location)
+    demand(options.expectedLocation === undefined || exactPath(location, options.expectedLocation), "own-home registration folder changed during selection; nothing sent")
     if (alias) {
       const [named, resolved] = await Promise.all([homeAuthority(file), homeAuthority(location)])
       demand(!options.ownedHome && !named && !resolved,
@@ -165,7 +164,7 @@ export class Target {
     if (binding) demand(identity && identity.pid === registration.pid, "native service process identity unknown")
     demand(!registration.password || !identity?.commandLine.includes(registration.password), "connection credential unexpectedly appears in process argv; refusing disclosure")
     // Preserve the supplied name in receipts, but a later alias retarget cannot reuse an existing viewer mark.
-    const targetKey = hash(alias ? JSON.stringify([resolve(file), location]) : pathKey(location))
+    const targetKey = hash(alias ? JSON.stringify([resolve(file), location]) : location)
     if (binding) demand(stable(identity) === stable(binding.lease.child), "bound native child PID/start/command changed")
     const address: Address = { class: options.ownedHome ? "agent-task" : "external-service", owner: null, targetKey, registrationFile: file,
       ...(binding ? { home: binding.home, driver: binding.lease.launch.driver, checkoutRoot: checkoutRoot(binding.lease.build) } : {}), nativeID: registration.id,
@@ -226,10 +225,10 @@ export class Target {
     return viewerRootHints(binding.lease.controlRoot, binding.lease.launch.scratchRoot, this.registrationLocation)
   }
   async ledgerDirectory(root: string): Promise<string> {
-    if (!this.address.home && !sameRegistrationSpelling(this.address.registrationFile, this.registrationLocation)) demand(!await homeAuthority(this.address.registrationFile),
+    if (!this.address.home && !exactPath(this.address.registrationFile, this.registrationLocation)) demand(!await homeAuthority(this.address.registrationFile),
       "owned authority appeared at the selected registration path; no external ledger fallback")
     const binding = await homeBinding(this.registrationLocation)
-    demand(!this.address.home || (binding && samePath(binding.home, this.address.home) && binding.lease.generation === this.address.generation), "home ledger generation changed")
+    demand(!this.address.home || (binding && exactPath(binding.home, this.address.home) && binding.lease.generation === this.address.generation), "home ledger generation changed")
     demand(!binding || this.address.home, "home authority appeared since target verification; no external ledger fallback")
     return binding ? homeDirectory(binding.home) : join(resolve(root), "targets", this.address.targetKey)
   }
@@ -248,7 +247,7 @@ export async function ownTarget(env: NodeJS.ProcessEnv = process.env, options: {
     if (record(error)?.code === "ENOENT") return undefined
     throw unreadable()
   })
-  if (location) testRegistrationPath(location)
+  if (location) { testRegistrationPath(location); await testResolvedRegistration(location) }
   const names = location ? await readdir(location, { withFileTypes: true }).catch((error: unknown) => {
     if (record(error)?.code === "ENOENT") return []
     throw unreadable()

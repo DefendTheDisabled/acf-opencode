@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe as suite, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
 import { mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
-import { dirname, isAbsolute, join } from "node:path"
+import { basename, dirname, isAbsolute, join } from "node:path"
 import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { type Build, type HomeState, type Identity, type LaunchDescription, type ServerLease, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV,
@@ -179,6 +179,21 @@ async function fixture(owned = false, homeLayout = false, semicolon?: "control" 
 type Fixture = Awaited<ReturnType<typeof fixture>>
 
 describe("C4 native explicit-client path and external-service boundary", () => {
+  test.skipIf(process.env.OPENCODE_INTERLINK_V2_TEST_CASE_TWINS !== "1")("case twins: a viewer cannot publish into a different physical control root", async () => {
+    const f = await fixture(), twin = join(dirname(f.root), basename(f.root).replace(/^control/, "Control"))
+    await mkdir(twin, { recursive: true })
+    await expect(f.watch("wt", twin)).rejects.toThrow("public control root differs")
+    expect(f.control.opens).toEqual([])
+    expect(await readdir(twin)).toEqual([])
+    const ordinary = f.root[0]!.toLowerCase() + f.root.slice(1)
+    const attempted = await f.watch("wt", ordinary).catch((error: unknown) => error)
+    expect(attempted).toBeInstanceOf(WatchError) // Recorder returned a terminal PID with no child ACK; published only to f.root.
+    const receipt = (attempted as WatchError).receipt
+    expect(receipt.ledgerFile.startsWith(f.root)).toBe(true)
+    expect(await readWatch(receipt.ledgerFile, receipt.dependencyId)).toMatchObject({ watch: { controlRoot: f.root } })
+    expect(f.control.opens).toHaveLength(1)
+  })
+
   test("T008 window identity publishes atomically in both existing ledgers; child focus uses its root without opening", async () => {
     for (const owned of [false, true]) {
       const f = await fixture(owned), pending = await f.pending()
