@@ -78,7 +78,8 @@ type Boot = {
   /** H2c only: sample the child's event loop from just before the native service runs until the controller asks. */
   readonly lagWindow?: true
 }
-type Helper = { readonly type: "helper"; readonly args: string[]; readonly fixtureAncestry: boolean }
+/** `target`: N's H-HELPER-TARGET, a sibling fixture home of the same marked run whose operands the helper names. */
+type Helper = { readonly type: "helper"; readonly args: string[]; readonly fixtureAncestry: boolean; readonly target?: string }
 type Registry = { readonly type: "registry-guard"; readonly fixtureAncestry: boolean } & (
   | { readonly mode: "probe" }
   | { readonly mode: "hold"; readonly maxHoldMs: number }

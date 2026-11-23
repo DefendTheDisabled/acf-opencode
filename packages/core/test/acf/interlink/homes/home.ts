@@ -1,6 +1,6 @@
 // Controller-side only. The ordinary lane invokes the prepared native CLI, not a server import.
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { appendFile, lstat, mkdir, open, readdir, readFile, unlink, writeFile } from "node:fs/promises"
+import { appendFile, link, lstat, mkdir, open, readdir, readFile, realpath, rename, symlink, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -12,7 +12,10 @@ import {
   signalLinuxFixture,
 } from "../../../../../cli/test/fixture/owned-process"
 import { s74PluginName, s74PluginSource } from "../../../../../cli/script/interlink-homes-first-prompt"
-import { beneath, canonical, entry, hashFile, homeEnv, homeRoots, object, type Roots, type Run, writeNew } from "./manifest"
+import {
+  beneath, canonical, canonicalDatabase, entry, hashFile, homeEnv, homeRoots, object, registerSecondName, releaseSecondName,
+  type Roots, type Run, secondName, writeNew,
+} from "./manifest"
 
 export type Registration = {
   readonly pid: number
@@ -179,7 +182,7 @@ export async function verifyHome(run: Run, home: Home) {
       throw new Error("Home tuple escaped or changed")
   }
   const db = await entry(home.roots.database)
-  if (db) await canonical(home.roots.database, "file")
+  if (db) await canonicalDatabase(home.roots.database)
   for (const file of [home.serviceConfig, home.configuration]) await canonical(file, "file")
   if (home.offProject) {
     await noAncestorConfig(home.roots.project, home.s74Project)
@@ -227,7 +230,11 @@ export function cliArgv(run: Run, script: string, args: readonly string[], build
   ]
 }
 
-export function helperArgs(run: Run, home: Home, action: "enroll" | "retire" | "inspect", grant?: string) {
+/** N's stopped-home helper actions that take the full explicit target (`cli/script/interlink-peer.ts`). */
+export type HelperAction = "enroll" | "retire" | "inspect" | "renew" | "repair-permissions"
+
+/** `channel`: the target channel operand, the run's own unless a case names a confusable one. */
+export function helperArgs(run: Run, home: Home, action: HelperAction, grant?: string, channel = run.channel) {
   if (action === "retire" && !grant?.match(/^grt_[A-Za-z0-9_-]{22}$/))
     throw new Error("Supply the original exact grant")
   return [
@@ -245,9 +252,15 @@ export function helperArgs(run: Run, home: Home, action: "enroll" | "retire" | "
     "--vault",
     run.vault,
     "--channel",
-    run.channel,
+    channel,
     ...(action === "retire" ? ["--grant", grant!] : []),
   ]
+}
+
+/** N's FFI-free startup escape (`interlink-peer-startup.ts` `recover`): only the home, its state, the vault, the channel. */
+export function escapeArgs(run: Run, home: Home, action: "disable-startup" | "enable-startup", channel = run.channel) {
+  return [action, "--home-root", home.roots.home, "--state-root", home.roots.state, "--vault", run.vault, "--channel", channel,
+    "--confirm-stopped"]
 }
 
 /** A poll's clock and pause: the real monotonic clock by default; a test supplies its own. */
@@ -342,6 +355,8 @@ export class Homes {
   #auxiliary = new Set<Owned>()
   #recentBoot = new WeakMap<Home, Owned>()
   #unretiredCrashes = new WeakSet<Owned>()
+  /** N's C-4 alias homes, each to the real home its link names. */
+  #aliases = new Map<Home, Home>()
   constructor(readonly run: Run) {}
 
   async create(name: string, port: number, config: unknown, options?: { readonly projectControl?: boolean; readonly s74Project?: true }) {
@@ -489,7 +504,7 @@ export class Homes {
     const { argv, entry: expectedEntry, ipc, begin, build } = launch
     if (this.#closing) throw new Error("Refused: this controller is tearing down; no new child")
     if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
-    await verifyHome(this.run, home)
+    await this.#verify(home)
     // A pre-K launch is the plain managed start only: no IPC, no pre-effect hook, its own verified source.
     if (build !== undefined && (ipc || begin)) throw new Error("A pre-K launch takes no fixture IPC or hook")
     if (argv[0] !== this.run.bun || !argv.includes(expectedEntry) || !beneath(sourceOf(this.run, build), expectedEntry))
@@ -558,20 +573,47 @@ export class Homes {
   async launch(home: Home, launch?: Launch) {
     // This does not adopt a registration, even when it is in a fixture. A case must establish its own stopped/restart state.
     if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
-    if (this.#children.some((child) => child.home === home && alive(child)) || (await entry(home.registration)))
+    if (this.#live(home) || (await entry(this.#real(home).registration)))
       throw new Error("No fresh managed launch: a child or exact registration remains")
     this.#recentBoot.delete(home)
     await available(home.port)
-    const script = "src/index.ts"
-    const child = await this.#spawn(
-      home,
-      launch ?? {
-        argv: cliArgv(this.run, script, ["serve", "--service"]),
-        entry: path.join(this.run.build, "packages", "cli", script),
-      },
-    )
+    const child = await this.#spawn(home, launch ?? this.#managedStart())
     this.#recentBoot.set(home, child)
     return child
+  }
+
+  /** The ordinary managed CLI start (`serve --service`) of the build under test. */
+  #managedStart(): Launch {
+    const script = "src/index.ts"
+    return {
+      argv: cliArgv(this.run, script, ["serve", "--service"]),
+      entry: path.join(this.run.build, "packages", "cli", script),
+    }
+  }
+
+  /**
+   * N's H-LEASE-HANG and H-OFFLINE-ACTS: a second owned process for the same home (an enrolled start by default, or a
+   * stopped-home helper) while the home's one live child is its latest launch, unbound and unregistered: a start held
+   * at its lease cut. It is spawned and witnessed like every child and awaited within `boundMs`; it never acts on,
+   * adopts or replaces the held child.
+   */
+  async contend(held: Owned, launch: Launch | undefined, boundMs: number) {
+    const home = held.home
+    if (!this.#children.includes(held) || this.#recentBoot.get(home) !== held || held.binding !== undefined ||
+        !held.birth || !alive(held) || this.#children.some((child) => child !== held && child.home === home && alive(child)) ||
+        (await entry(home.registration)))
+      throw new Error("A contender needs the home's one live, unbound and unregistered latest launch")
+    const child = await this.#spawn(home, launch ?? this.#managedStart())
+    const code = await deadline(child.process.exited, boundMs)
+    const exitedAt = Date.now()
+    if (code === undefined) throw new Error("The contender did not exit within its bound")
+    return {
+      child,
+      code,
+      exitedAt,
+      stdout: await Bun.file(child.log.stdout).text(),
+      stderr: await Bun.file(child.log.stderr).text(),
+    }
   }
 
   /**
@@ -596,24 +638,26 @@ export class Homes {
       async () => {
         if (!alive(child)) throw new Error("Managed child exited before readiness; see private logs")
         if (!child.birth) throw new Error(`Managed child's creation witness ${child.birthFailure ?? "unavailable"}`)
-        const seen = await readRegistration(home.registration)
+        const real = this.#real(home)
+        const seen = await readRegistration(real.registration)
         if (seen === undefined) return
         if (!matchesRegistration(seen, child.process.pid, home.origin, home.password))
           throw new Error("Registration is not from the created child")
-        const response = await request(home, "/api/info").catch(() => undefined)
+        const response = await request(real, "/api/info").catch(() => undefined)
         if (!response?.ok) return
         const info = object(await response.json())
         const locations = object(info.paths)
+        // Native canonicalizes its temporary root, so an alias start reports the real home's spelling.
         if (
           info.pid !== child.process.pid ||
           !Array.isArray(info.urls) ||
           !info.urls.includes(home.origin) ||
-          path.relative(path.join(home.roots.tmp, "opencode"), String(locations.tmp)) !== ""
+          ![home, real].some((named) => path.relative(path.join(named.roots.tmp, "opencode"), String(locations.tmp)) === "")
         )
           throw new Error("Authenticated native ready check selected a different fixture")
         if (!sameBirth(child.birth, await readBirth(child.process.pid, this.run.systemRoot)))
           throw new Error("Birth changed before native ready")
-        await canonical(home.roots.database, "file")
+        await canonicalDatabase(real.roots.database)
         return seen
       },
       45_000,
@@ -628,6 +672,20 @@ export class Homes {
     const code = await deadline(child.process.exited, 40_000)
     if (code === undefined) throw new Error("Stopped-home helper did not exit within its bound")
     return { code, stdout: await Bun.file(child.log.stdout).text(), stderr: await Bun.file(child.log.stderr).text() }
+  }
+
+  /**
+   * N's H-OFFLINE-ACTS race: several stopped-home helpers for one stopped home, spawned together after one stopped-home
+   * check (each later one would otherwise meet the first as a live child), each awaited within the helper bound.
+   */
+  async helpers(home: Home, launches: readonly Launch[]) {
+    await this.assertStopped(home)
+    const children = await Promise.all(launches.map((launch) => this.#spawn(home, launch)))
+    return Promise.all(children.map(async (child) => {
+      const code = await deadline(child.process.exited, 40_000)
+      if (code === undefined) throw new Error("Stopped-home helper did not exit within its bound")
+      return { code, stdout: await Bun.file(child.log.stdout).text(), stderr: await Bun.file(child.log.stderr).text() }
+    }))
   }
 
   async proveStoppedBoot(child: Owned) {
@@ -700,14 +758,132 @@ export class Homes {
   /** The stopped snapshot lane is not available to an arbitrary path or to a live fixture. */
   async offlineDatabase(home: Home) {
     await this.assertStopped(home)
+    await this.#verify(home)
+    return canonicalDatabase(this.#real(home).roots.database)
+  }
+
+  /**
+   * N's DB-path sanity case: give a stopped home's existing database exactly one second name, beside it, owned by this
+   * run. The product refuses that shape (`network/store.ts` `databaseProblem`); this binding accepts only it.
+   */
+  async nameDatabase(home: Home) {
+    await this.assertStopped(home)
     await verifyHome(this.run, home)
-    return canonical(home.roots.database, "file")
+    const database = await canonical(home.roots.database, "file")
+    const second = path.join(path.dirname(database), "Fixture-second.db")
+    if (await entry(second)) throw new Error("The database's second name already exists")
+    await link(database, second)
+    registerSecondName(database, second)
+    await canonicalDatabase(database)
+    return second
+  }
+
+  /** Remove exactly that one owned second name again, with the home stopped; the database keeps its one name. */
+  async unnameDatabase(home: Home) {
+    await this.assertStopped(home)
+    const database = home.roots.database
+    const second = secondName(database)
+    if (second === undefined) throw new Error("No owned second name to remove")
+    await canonicalDatabase(database)
+    await unlink(second)
+    releaseSecondName(database)
+    return canonical(database, "file")
   }
 
   private async assertStopped(home: Home) {
     if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
-    if (this.#children.some((child) => child.home === home && alive(child)) || (await entry(home.registration)))
+    if (this.#live(home) || (await entry(this.#real(home).registration)))
       throw new Error("Stopped-home action refused: target not proved stopped")
+  }
+
+  /** The real home an alias names (N's C-4 alias start); any other home is its own. */
+  #real(home: Home) {
+    return this.#aliases.get(home) ?? home
+  }
+
+  /** Whether any live child runs this home's folder: under its own name or any alias of it. */
+  #live(home: Home) {
+    const real = this.#real(home)
+    return this.#children.some((child) => this.#real(child.home) === real && alive(child))
+  }
+
+  /** The tuple check; for an alias, that it still names its exact real home beside it, then that home's own check. */
+  async #verify(home: Home) {
+    const real = this.#aliases.get(home)
+    if (real === undefined) return verifyHome(this.run, home)
+    if (!(await lstat(home.roots.home)).isSymbolicLink() || (await realpath(home.roots.home)) !== real.roots.home ||
+        path.dirname(home.roots.home) !== this.run.root)
+      throw new Error("The alias no longer names its exact fixture home")
+    return verifyHome(this.run, real)
+  }
+
+  /**
+   * N's C-4 rename case: move a stopped home's whole folder to a new name in the run root (on Windows a case-only change
+   * goes through a temporary name), rewriting only the saved database path to the new spelling, as an operator moving a
+   * home would. The new name is a new home here; the old one is no longer usable.
+   */
+  async renameHome(home: Home, name: string) {
+    if (!this.#homes.has(home) || this.#aliases.has(home) || [...this.#aliases.values()].includes(home) || home.s74Project)
+      throw new Error("Only a home created here, with no alias, can be renamed")
+    await this.assertStopped(home)
+    await verifyHome(this.run, home)
+    const roots = homeRoots(this.run.root, name)
+    const caseOnly = roots.home !== home.roots.home && roots.home.toLowerCase() === home.roots.home.toLowerCase()
+    if (roots.home === home.roots.home || ((!caseOnly || process.platform !== "win32") && (await entry(roots.home))))
+      throw new Error("The new home name is not free")
+    const step = process.platform === "win32" ? path.join(this.run.root, `${home.name}-rename-${randomUUID()}`) : undefined
+    if (step) {
+      await rename(home.roots.home, step)
+      await rename(step, roots.home)
+    } else await rename(home.roots.home, roots.home)
+    const serviceConfig = path.join(roots.config, path.basename(home.serviceConfig))
+    const service = { hostname: "127.0.0.1", port: home.port, password: home.password, env: { OPENCODE_DB: roots.database } }
+    await writeFile(serviceConfig, `${JSON.stringify(service, null, 2)}\n`, { flag: "w", mode: 0o600 })
+    const renamed = this.#named(home, name, roots)
+    this.#homes.delete(home)
+    this.#homes.add(renamed)
+    await verifyHome(this.run, renamed)
+    await writeNew(path.join(this.run.privateDir, `rename-${home.name}-${name}-${randomUUID()}.json`), {
+      from: home.roots.home, to: roots.home, through: step ?? null, serviceConfig: { path: serviceConfig, rewritten: ["env.OPENCODE_DB"] },
+    })
+    return renamed
+  }
+
+  /**
+   * N's C-4 alias start: a junction (Windows) or directory symlink (Linux) beside a stopped home, naming it. Launching
+   * the returned alias home gives the start every root through the alias; files are still checked at the real home.
+   */
+  async aliasHome(target: Home, name: string) {
+    if (!this.#homes.has(target) || this.#aliases.has(target)) throw new Error("Alias only a real home created here")
+    await this.assertStopped(target)
+    await verifyHome(this.run, target)
+    const roots = homeRoots(this.run.root, name)
+    if (await entry(roots.home)) throw new Error("The alias name is not free")
+    await symlink(target.roots.home, roots.home, process.platform === "win32" ? "junction" : "dir")
+    const alias = this.#named(target, name, roots)
+    this.#aliases.set(alias, target)
+    this.#homes.add(alias)
+    await this.#verify(alias)
+    await writeNew(path.join(this.run.privateDir, `alias-${name}.json`), { alias: roots.home, target: target.roots.home })
+    return alias
+  }
+
+  /** A home's frozen record under other root spellings: same port, password and fixture project shape. */
+  #named(home: Home, name: string, roots: Roots): Home {
+    const offProject = home.offProject && path.join(roots.project, path.relative(home.roots.project, home.offProject))
+    return Object.freeze({
+      name,
+      roots: Object.freeze(roots),
+      env: Object.freeze({ ...homeEnv(this.run, roots), ...(offProject ? { OPENCODE_CONFIG_PROJECT_DISABLE: "0" } : {}) }),
+      origin: home.origin,
+      port: home.port,
+      password: home.password,
+      registration: path.join(roots.state, path.basename(home.registration)),
+      serviceConfig: path.join(roots.config, path.basename(home.serviceConfig)),
+      configuration: path.join(roots.config, path.basename(home.configuration)),
+      reference: path.join(roots.state, path.basename(home.reference)),
+      offProject,
+    })
   }
 
   async stop(child: Owned, mode: "graceful" | "crash" = "graceful") {
@@ -737,10 +913,11 @@ export class Homes {
     }
     await confirm()
     const binding = child.binding
-    const seen = mode === "graceful" && binding ? await readRegistration(child.home.registration) : undefined
+    const registration = this.#real(child.home).registration
+    const seen = mode === "graceful" && binding ? await readRegistration(registration) : undefined
     if (binding && matchesRegistration(seen, binding.pid, binding.url, child.home.password) && seen.id === binding.id) {
       // The native registration watcher initiates shutdown. Do not use CLIENT's fallback PID signal path.
-      await unlink(child.home.registration)
+      await unlink(registration)
       const exit = await deadline(child.process.exited, 12_000)
       if (exit !== undefined) {
         requireZeroExit(exit)
@@ -780,7 +957,7 @@ export class Homes {
         unresolved.push({ pid: child.process.pid, reason: error.message, exited: !alive(child) })
       })
     }
-    for (const home of new Set(this.#children.map((child) => child.home))) {
+    for (const home of new Set(this.#children.map((child) => this.#real(child.home)))) {
       if (await entry(home.registration))
         unresolved.push({ pid: 0, reason: `Registration retained: ${home.registration}` })
       await available(home.port).catch(() =>

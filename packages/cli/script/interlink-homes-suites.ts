@@ -60,7 +60,13 @@ export const copySuites: readonly string[] = ["h-copy-owner", "h-nh10", "h-nh10-
 export const preKSuites: readonly string[] = ["h-r1h2", "h-r1h2-hazard", "h-nh4p", "h-ctl6"]
 
 export type InitialSuite = keyof typeof initialCases
-const standalone = ["pilot", "pair", "smoke", "n-registry-control", "n-address-control", "corpus", "corpus-unrecorded"] as const
+/** CP-ocp-114's N rows in CP-ocp-115 §9.1, on real homes: standalone suites with their own cases, not K plans. */
+export const nSuites = ["h-lease-hang", "h-helper-target", "h-roots-case", "h-offline-acts", "h-crash-recovery"] as const
+export type NSuite = (typeof nSuites)[number]
+export const isNSuite = (input: string): input is NSuite => (nSuites as readonly string[]).includes(input)
+const standalone = [
+  "pilot", "pair", "smoke", "n-registry-control", "n-address-control", "corpus", "corpus-unrecorded", ...nSuites,
+] as const
 export type Suite = (typeof standalone)[number] | InitialSuite
 export const suites: readonly string[] = [...standalone, ...Object.keys(initialCases)]
 

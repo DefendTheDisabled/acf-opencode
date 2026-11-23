@@ -8,13 +8,14 @@ import { type ControlPlan, fixtureClock, fixtureCuts, issuedLoopbackPort, lagSam
 async function ownedFixture() {
   const home = process.env.OPENCODE_TEST_HOME
   const token = process.env.OPENCODE_FIXTURE_RUN
+  if (!home || !path.isAbsolute(home) || !token || !process.send) throw new Error("Child lacks an owned fixture binding")
+  // The home itself, or (N's C-4 alias start) a link beside it in the same marked run naming that exact home.
+  const named = await lstat(home)
+  const real = await realpath(home)
   if (
-    !home ||
-    !path.isAbsolute(home) ||
-    !token ||
-    !process.send ||
-    !(await lstat(home)).isDirectory() ||
-    path.relative(home, await realpath(home)) !== ""
+    named.isSymbolicLink()
+      ? path.dirname(real) !== path.dirname(home) || !(await lstat(real)).isDirectory() || path.relative(real, await realpath(real)) !== ""
+      : !named.isDirectory() || path.relative(home, real) !== ""
   )
     throw new Error("Child lacks an owned fixture binding")
   const parent = path.dirname(home)
@@ -37,7 +38,7 @@ async function ownedFixture() {
     process.env.OPENCODE_SYSTEM_TMPDIR !== tmp ||
     process.env.OPENCODE_TEST_TMPDIR !== tmp ||
     !(await lstat(work)).isDirectory() ||
-    path.relative(work, await realpath(work)) !== ""
+    path.relative(path.join(real, "work"), await realpath(work)) !== ""
   )
     throw new Error("Child fixture root tuple does not match its controller")
   // The generic test preload clears a potentially live work folder. Restore only this checked fixture path.
@@ -161,14 +162,23 @@ export async function driveFixtureChild() {
     const options = new Map(
       plan.args.slice(1).flatMap((arg, index, args) => (index % 2 === 0 ? [[arg, args[index + 1]] as const] : [])),
     )
+    // This fixture home by default; N's H-HELPER-TARGET names one other exact sibling fixture home of the same run.
+    const target = plan.target === undefined ? home : path.join(path.dirname(home), plan.target)
     if (
-      !["enroll", "retire", "inspect"].includes(plan.args[0]) ||
-      options.get("--home-root") !== home ||
+      plan.target !== undefined &&
+      (!/^Fixture[A-Za-z0-9-]+$/.test(plan.target) || target === home || !(await lstat(target)).isDirectory() ||
+        path.relative(target, await realpath(target)) !== "")
+    )
+      throw new Error("Helper's other target is not an exact sibling fixture home")
+    if (
+      !["enroll", "retire", "inspect", "renew"].includes(plan.args[0]) ||
+      options.get("--home-root") !== target ||
       options.get("--vault") !== path.join(path.dirname(home), "Vault") ||
-      options.get("--data-root") !== path.join(home, "data", "opencode") ||
-      options.get("--state-root") !== path.join(home, "state", "opencode") ||
-      options.get("--config-root") !== path.join(home, "config", "opencode") ||
-      options.get("--database") !== process.env.OPENCODE_DB
+      options.get("--data-root") !== path.join(target, "data", "opencode") ||
+      options.get("--state-root") !== path.join(target, "state", "opencode") ||
+      options.get("--config-root") !== path.join(target, "config", "opencode") ||
+      options.get("--database") !==
+        (plan.target === undefined ? process.env.OPENCODE_DB : path.join(target, "data", "opencode", "Fixture.db"))
     )
       throw new Error("Helper target does not match its fixture")
     const result = await run(plan.args)

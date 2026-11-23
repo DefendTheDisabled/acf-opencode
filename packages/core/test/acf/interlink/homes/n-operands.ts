@@ -1,0 +1,297 @@
+// CP-ocp-115 §9.1: CP-ocp-114's N rows on real homes, as pure operands: the schedules and the exact product texts each
+// row expects. No process effects; the drivers are in `n-suites.ts`.
+import type { NSuite } from "../../../../../cli/script/interlink-homes-suites"
+import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/network/text"
+import type { Case } from "./report"
+
+/** Markers split from the product's own renderings (`text.busy`, `text.disabled`), so no wording is copied here. */
+const HOME = "\u0001"
+const HOLDER = "\u0002"
+
+/** The lane of enroll, renew and enrolled starts: Windows needs the existing fixture-ancestry wrapper for those. */
+const startLane = (windows: boolean) => (windows ? "instrumented" : "ordinary") as Case["lane"]
+const qualified = (windows: boolean, win: string, linux: string) => (windows ? `Windows: ${win}` : `ELF Linux: ${linux}`)
+
+export function nRows(windows: boolean) {
+  const start = startLane(windows)
+  return {
+    enrolledA: { id: "Fixture-N-Enrolled-A", lane: start },
+    hang: {
+      id: "H-LEASE-HANG", lane: "instrumented",
+      qualification: qualified(windows, "holder and contender both on the fixture-ancestry child",
+        "instrumented holder, ordinary CLI contender"),
+    },
+    hangRetry: { id: "H-LEASE-HANG retry", lane: start },
+    target: { id: "H-HELPER-TARGET", lane: start,
+      qualification: qualified(windows, "A-environment enroll on the fixture-ancestry child, inspect ordinary", "ordinary") },
+    outside: { id: "H-HELPER-TARGET outside root", lane: "ordinary" },
+    otherChannel: {
+      id: "H-HELPER-TARGET other-channel registration", lane: "ordinary",
+      qualification: qualified(windows, "refusal ordinary; renew comparison on the fixture-ancestry child", "ordinary"),
+    },
+    live: {
+      id: "H-HELPER-TARGET running target", lane: "ordinary",
+      qualification: qualified(windows, "refusals ordinary; B's start on the fixture-ancestry child", "ordinary"),
+    },
+    database: {
+      id: "H-HELPER-TARGET DB path", lane: start,
+      qualification: qualified(windows, "helper refusal ordinary; real start on the fixture-ancestry child", "ordinary"),
+    },
+    renamed: {
+      id: "H-ROOTS C-4 rename", lane: start,
+      qualification: qualified(windows, "case-only rename (same folder, new stored spelling), fixture-ancestry child",
+        "rename (case-sensitive: another name), ordinary CLI"),
+    },
+    aliased: {
+      id: "H-ROOTS C-4 alias", lane: start,
+      qualification: qualified(windows, "junction, fixture-ancestry child", "directory symlink, ordinary CLI"),
+    },
+    race: { id: "H-OFFLINE-ACTS first-enrolment race", lane: start },
+    liveActs: {
+      id: "H-OFFLINE-ACTS live target", lane: "ordinary",
+      qualification: qualified(windows, "refusals ordinary; A's start on the fixture-ancestry child", "ordinary"),
+    },
+    held: {
+      id: "H-OFFLINE-ACTS start holds lease", lane: "instrumented",
+      qualification: qualified(windows, "held start on the fixture-ancestry child; retire ordinary",
+        "instrumented held start; retire ordinary"),
+    },
+    replay: {
+      id: "H-OFFLINE-ACTS exact-G replay", lane: start,
+      qualification: qualified(windows, "G2 enrolled on the fixture-ancestry child; replay ordinary", "ordinary"),
+    },
+    inspect: { id: "H-OFFLINE-ACTS inspect read-only", lane: "ordinary" },
+    repair: {
+      id: "H-OFFLINE-ACTS repair-permissions", lane: "ordinary",
+      qualification: qualified(windows, "refusal on the scratch vault's ancestor chain only",
+        "owner-private vault, nothing to tighten"),
+    },
+    escapeRefusals: { id: "H-CRASH-RECOVERY escape refusals", lane: "ordinary" },
+    disabled: {
+      id: "H-CRASH-RECOVERY fault and disable", lane: "instrumented",
+      qualification: qualified(windows,
+        "abrupt-kill surrogate at n.lease.acquired on the fixture-ancestry child (no ABI fault); escape ordinary",
+        "abrupt-kill surrogate at n.lease.acquired on the owned child (no ABI fault); escape ordinary"),
+    },
+    enabled: {
+      id: "H-CRASH-RECOVERY enable", lane: start,
+      qualification: qualified(windows, "escape ordinary; restart on the fixture-ancestry child", "ordinary"),
+    },
+    deadRegistration: {
+      id: "H-CRASH-RECOVERY present-but-dead registration", lane: "ordinary",
+      missing: "OWED: a crash after registration leaves the home's registration present; the escape may act only once " +
+        "Core's post-release registrationLiveness reader proves it dead (server/src/interlink-peer-startup.ts:94-95, " +
+        "193). Until then the stub answers unknown and the escape refuses",
+    },
+  } as const satisfies Record<string, Case>
+}
+
+/** `network/store.ts:1523-1527`: the attach-time binding comparison of the stored spelling and object. */
+export const bindingMismatch = "The actual home, data or state folder does not match its binding"
+
+/**
+ * The links-off cause of an enrolled home started after its folder was renamed (`text.failure`, rendered by K verbatim).
+ * Windows (case-only): the reference's old spelling still opens the same folder, so the start leases and fails at
+ * attach, where the binding's stored spelling differs (`network/bootstrap.ts:160-170`, `store.ts:1523-1527`). Linux: the
+ * old name is gone, so the start's first comparison cannot open the reference's home: `home-mismatch` with no detail,
+ * since that failure is not a store error (`bootstrap.ts:85-96`).
+ */
+export const renamedCause = (windows: boolean) =>
+  windows ? text.failure("attach", bindingMismatch) : text.failure("home-mismatch")
+
+/** Each N suite's own cases, after the shared provision rows. */
+export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
+  const rows = nRows(windows)
+  switch (suite) {
+    case "h-lease-hang":
+      return [rows.enrolledA, rows.hang, rows.hangRetry]
+    case "h-helper-target":
+      return [rows.target, rows.outside, rows.otherChannel, rows.live, rows.database]
+    case "h-roots-case":
+      return [rows.enrolledA, rows.renamed, rows.aliased]
+    case "h-offline-acts":
+      return [rows.race, rows.liveActs, rows.held, rows.replay, rows.inspect, rows.repair]
+    case "h-crash-recovery":
+      return [rows.enrolledA, rows.escapeRefusals, rows.disabled, rows.enabled, rows.deadRegistration]
+  }
+}
+
+// N's operator texts that have no exported constant. Each is pinned to its product source by `n-operands.test.ts`.
+/** `server/src/interlink-peer-startup.ts:194-196`, for every channel's registration file in the target's state folder. */
+export const registrationRefusal = (file: string) =>
+  `The target's service registration ${JSON.stringify(file)} is present or unreadable. Use its existing lifecycle procedure; this helper stops nothing and cannot clear a stale registration.`
+/** `cli/script/interlink-peer.ts:122-123`. */
+export const outsideRoot = "The resolved data, state, config and database paths must belong to the exact home."
+/** `core/src/acf/interlink/network/store.ts:776,784`: a database file with another name. */
+export const hardLinkProblem =
+  "The service database file has other names (hard links). In 1a the database must be one regular file under one name inside this home"
+/** `server/src/interlink-peer-helper.ts:97-102`: the start's own database check, refused before enroll or renew. */
+export const shapeRefusal = (problem: string, action: "enroll" | "renew") =>
+  `${problem}. An enrolled start would turn this home's links off, so nothing was ${action === "enroll" ? "enrolled" : "renewed"}.`
+/** `server/src/interlink-peer-helper.ts:132`. */
+export const leaseBusy = "The exact home lease is busy; no mutation was attempted"
+
+/** `network/local.ts:292`: a retirement receipt claims only the signed registry record. */
+export const retiredObservation = "Signed retirement in the local registry only; no K completion or process state is proved."
+/** `network/local.ts:343`: inspect of a reference that names its current, verified grant. */
+export const matchedObservation = "The reference matches its verified home grant."
+/** `network/local.ts:379-387`: repair-permissions found nothing to tighten. */
+export const alreadyPrivate =
+  "The shared registry and the home key were already private; nothing was changed. The host's shared enrollment signer key is outside this repair and was not inspected; its custody is the vault owner's to verify by hand."
+/** `store.win32.ts:228`, the ancestor problem the provision row's Windows enroll refusal already meets. */
+export const unsafeAncestor = "other accounts can write to the ancestor"
+
+type Exit = { readonly code: number; readonly stdout: string; readonly stderr: string }
+const lastLine = (stderr: string) => stderr.split(/\r?\n/).filter((line) => line.trim() !== "").at(-1)
+const enrolled = (value: unknown) =>
+  typeof value === "object" && value !== null && (value as { type?: unknown }).type === "enrolled"
+    ? (value as { readonly reused?: unknown; readonly reference?: unknown })
+    : undefined
+
+/**
+ * Two first enrolments of one home over its one home lease: exactly one fresh grant; the other either refused at the
+ * held lease (`interlink-peer-helper.ts:132`) or, serialised after it, reused that very grant (`network/local.ts:78-94`).
+ * On the Windows fixture child a refusal is the failing child's stderr, not the CLI's one line.
+ */
+export function raceOutcome(sides: readonly [Exit & { readonly result?: unknown }, Exit & { readonly result?: unknown }],
+    instrumented: boolean) {
+  const winners = sides.flatMap((side, index) => (side.code === 0 && enrolled(side.result)?.reused === false ? [index] : []))
+  if (winners.length !== 1) throw new Error("Expected exactly one fresh grant from the two first enrolments")
+  const winner = winners[0]!
+  const loser = sides[1 - winner]!
+  if (loser.code === 0) {
+    const other = enrolled(loser.result)
+    if (other?.reused === true && JSON.stringify(other.reference) === JSON.stringify(enrolled(sides[winner]!.result)!.reference))
+      return { winner, loser: "reused" as const }
+    throw new Error("The other enrolment neither refused nor reused the one fresh grant")
+  }
+  if (instrumented ? loser.code === 1 && loser.stderr.includes(leaseBusy) : refusedWith(loser, leaseBusy))
+    return { winner, loser: "busy" as const }
+  throw new Error("The other enrolment failed for another reason than the held home lease")
+}
+
+/** A path's spelling below its volume: a Windows volume-GUID, extended or drive prefix removed, folded to lower case. */
+const belowVolume = (value: string) =>
+  value.replace(/^\\\\\?\\Volume\{[0-9a-fA-F-]+\}/, "").replace(/^\\\\\?\\/, "").replace(/^[A-Za-z]:/, "").replace(/\\+$/, "").toLowerCase()
+
+/**
+ * repair-permissions' refusal on Windows' scratch chain (`network/store.ts:199-215`, `open` keeps the repair form): the
+ * manual-owner text naming an ancestor of this run's vault, with the provision row's own ancestor problem.
+ */
+export function repairRefused(result: Exit, vault: string) {
+  const match = /^Cannot repair (".*"): (.+)\. The vault owner must correct custody by hand before retrying\.$/.exec(lastLine(result.stderr) ?? "")
+  if (result.code !== 1 || result.stdout.trim() !== "" || !match) return undefined
+  const shown: unknown = JSON.parse(match[1]!)
+  if (typeof shown !== "string" || match[2] !== unsafeAncestor) return undefined
+  const parent = belowVolume(shown)
+  const child = belowVolume(vault)
+  return (parent === "" ? child.startsWith("\\") : child.startsWith(`${parent}\\`)) ? shown : undefined
+}
+
+/** `server/src/interlink-peer-startup.ts:325`. */
+export const foreignState = "The state folder does not belong to the commissioned home"
+/** `interlink-peer-startup.ts:341-342`: neither a marker nor a reference matching this home and vault for the action. */
+export const noMatch = "No matching disabled marker or enrollment reference for this action"
+/** `interlink-peer-startup.ts:334-335`: a marker for this home under another channel. */
+export const wrongDisabled = "Wrong disabled target"
+/** `interlink-peer-startup.ts:378-381`. */
+export const restored = "The original public bytes were restored; no startup fault or identity was repaired."
+
+const quarantine = /^interlink-peer\.quarantine-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json$/
+
+/**
+ * The disable-startup marker the escape returned and placed (`interlink-peer-startup.ts:358-366`): this exact home and
+ * channel, a time within the call, and the quarantined original by name and SHA-256. Returns the reasons it is not.
+ */
+export function markerProblems(value: unknown, expected: {
+  readonly home: string; readonly channel: string; readonly from: number; readonly to: number; readonly sha256: string
+}) {
+  const marker = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>
+  const reference = (typeof marker.reference === "object" && marker.reference !== null ? marker.reference : {}) as Record<string, unknown>
+  return [
+    marker.format === 1 && marker.kind === "disabled-startup" ? undefined : "not a disable-startup marker",
+    marker.homeRoot === expected.home ? undefined : "another home",
+    marker.channel === expected.channel ? undefined : "another channel",
+    typeof marker.disabledAt === "number" && marker.disabledAt >= expected.from && marker.disabledAt <= expected.to
+      ? undefined : "a time outside the call",
+    typeof reference.basename === "string" && quarantine.test(reference.basename) ? undefined : "no quarantine name",
+    reference.sha256 === expected.sha256 ? undefined : "another original",
+    Object.keys(marker).length === 6 && Object.keys(reference).length === 2 ? undefined : "extra fields",
+  ].filter((reason): reason is string => reason !== undefined)
+}
+
+// `text.disabled`'s fixed parts around its local time and target, split from the product's own rendering.
+const disabledProbe = text.disabled(0, HOME)
+const [disabledHead, disabledTail] = disabledProbe.split(text.escape(HOME))
+const [disabledLead, disabledTarget] = (disabledHead ?? "").split(text.localTime(0))
+const renderedTime = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}) ([+-])(\d{2}):(\d{2})$/
+
+/**
+ * The disabled boot's own diagnostic (`network/text.ts` `disabled`, K's links line): the marker's target and the minute
+ * of its time. The service renders local time in its own zone (the fixture child's test runner may use UTC), so the
+ * rendered offset is read, not assumed.
+ */
+export function readDisabled(diagnostic: string) {
+  if (!disabledLead || disabledTarget === undefined || disabledTail === undefined) throw new Error("The product template changed")
+  if (!diagnostic.startsWith(disabledLead) || !diagnostic.endsWith(disabledTail)) throw new Error("Not N's disabled diagnostic")
+  const body = diagnostic.slice(disabledLead.length, diagnostic.length - disabledTail.length)
+  const at = body.indexOf(disabledTarget)
+  const time = renderedTime.exec(at < 0 ? "" : body.slice(0, at))
+  if (!time) throw new Error("The disabled diagnostic's time is not a rendered local time")
+  const [, y, mo, d, h, mi, sign, oh, om] = time
+  const offset = (sign === "-" ? -1 : 1) * (Number(oh) * 60 + Number(om)) * 60_000
+  return {
+    minute: Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi)) - offset,
+    target: body.slice(at + disabledTarget.length),
+  }
+}
+
+/**
+ * An ordinary-lane refusal as the real CLI prints it (`cli/script/interlink-peer.ts:134-141`): exit 1, nothing on
+ * stdout, and the operator text as the last stderr line, exactly. A success, another exit, or a different text is not it.
+ */
+export function refusedWith(result: { readonly code: number; readonly stdout: string; readonly stderr: string }, expected: string) {
+  const last = result.stderr.split(/\r?\n/).filter((line) => line.trim() !== "").at(-1)
+  return result.code === 1 && result.stdout.trim() === "" && last === expected
+}
+
+// `text.busy`'s fixed parts, split from the product's own rendering around two markers, so no wording is copied here.
+const rendered = text.busy(HOME, HOLDER)
+const [busyHead, busyRest] = rendered.split(JSON.stringify(HOME))
+const [busyMiddle, busyTail] = (busyRest ?? "").split(text.escape(HOLDER))
+const holderShape = /^(another start|an enrollment helper), PID ([1-9][0-9]*), started (.+), executable (".*")$/
+
+export type BusyLine = {
+  readonly home: string
+  /** What the lease's diagnostic named; `unreadable` when the start found none it could attribute. */
+  readonly holder:
+    | { readonly kind: "start" | "helper"; readonly pid: number; readonly birth: string; readonly executable: string }
+    | "unreadable"
+}
+
+/**
+ * The enrolled start's exit-75 line (`network/text.ts` `busy`, written by `cli/src/server-process.ts:121-124`): exactly
+ * one stderr line starting with the stable tag, in the product's whole template, with no shortening. Other runtime lines
+ * may stand beside it; a second tagged line, a changed template or an unparsable holder is refused.
+ */
+export function parseBusy(stderr: string): BusyLine {
+  if (!busyHead || busyMiddle === undefined || busyTail === undefined) throw new Error("The product busy template changed")
+  const tagged = stderr.split(/\r?\n/).filter((line) => line.startsWith(text.leaseDeadline.split(":")[0]! + ":"))
+  if (tagged.length !== 1) throw new Error("Expected exactly one INTERLINK_ENROLLED_START_BUSY line")
+  const line = tagged[0]!
+  if (!line.startsWith(busyHead) || !line.endsWith(busyTail)) throw new Error("The busy line is not the product template")
+  const body = line.slice(busyHead.length, line.length - busyTail.length)
+  const at = body.indexOf(busyMiddle)
+  if (at < 0) throw new Error("The busy line names no holder record")
+  const home: unknown = JSON.parse(body.slice(0, at))
+  if (typeof home !== "string") throw new Error("The busy line names no home")
+  const detail = body.slice(at + busyMiddle.length)
+  if (detail === "unreadable") return { home, holder: "unreadable" }
+  const match = holderShape.exec(detail)
+  const executable: unknown = match && JSON.parse(match[4]!)
+  if (!match || typeof executable !== "string") throw new Error("The busy line's holder record is not N's shape")
+  return {
+    home,
+    holder: { kind: match[1] === "another start" ? "start" : "helper", pid: Number(match[2]), birth: match[3]!, executable },
+  }
+}

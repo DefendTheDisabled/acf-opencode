@@ -156,8 +156,9 @@ export async function entry(pathname: string) {
   })
 }
 
-// Do not walk or dereference an alias to discover whether its target is safe.
-export async function canonical(value: string, kind: "folder" | "file" | "executable") {
+// Do not walk or dereference an alias to discover whether its target is safe. `shared-file`: a regular file whose other
+// names the caller checks itself (`canonicalDatabase`).
+export async function canonical(value: string, kind: "folder" | "file" | "executable" | "shared-file") {
   const name = absolute(value)
   const root = path.parse(name).root
   let here = root
@@ -172,6 +173,36 @@ export async function canonical(value: string, kind: "folder" | "file" | "execut
   const result = await realpath(name)
   if (!equal(result, name)) throw new Error("Noncanonical fixture binding")
   return result
+}
+
+/**
+ * N's DB-path sanity case (CP-ocp-115 H-HELPER-TARGET): a fixture database this run gave exactly one second name of its
+ * own, beside it. Only `Homes.nameDatabase` registers one; every other database keeps the one-name binding.
+ */
+const secondNames = new Map<string, string>()
+
+export function registerSecondName(database: string, second: string) {
+  if (secondNames.has(database) || path.dirname(second) !== path.dirname(database)) throw new Error("Not one owned second name")
+  secondNames.set(database, second)
+}
+
+export function releaseSecondName(database: string) {
+  if (!secondNames.delete(database)) throw new Error("No owned second name for this database")
+}
+
+export function secondName(database: string) {
+  return secondNames.get(database)
+}
+
+/** A fixture database's canonical binding: one name, or exactly the one owned second name beside it and no other. */
+export async function canonicalDatabase(file: string) {
+  const second = secondNames.get(file)
+  if (second === undefined) return canonical(file, "file")
+  const [first, other] = await Promise.all([canonical(file, "shared-file"), canonical(second, "shared-file")])
+  const [x, y] = await Promise.all([lstat(first, { bigint: true }), lstat(other, { bigint: true })])
+  if (x.dev !== y.dev || x.ino !== y.ino || x.nlink !== 2n || y.nlink !== 2n)
+    throw new Error("The fixture database's one owned second name is not intact")
+  return first
 }
 
 export async function writeNew(file: string, value: unknown) {
