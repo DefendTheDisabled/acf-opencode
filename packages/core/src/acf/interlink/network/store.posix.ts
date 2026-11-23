@@ -73,7 +73,9 @@ export function make(controls: BackendControls = {}): Backend {
     if (count < 0n) throw fail("canonical-path")
     if (count === 0n || count >= BigInt(value.byteLength)) throw new BackendError("canonical-path", "size")
     const result = new TextDecoder("utf-8", { fatal: true }).decode(value.subarray(0, Number(count)))
-    if (!isAbsolute(result) || result.endsWith(" (deleted)")) throw new BackendError("canonical-path", "unavailable")
+    // procfs marks an unlinked folder with this suffix, which a live name could also end with: not proved current.
+    if (!isAbsolute(result) || result.endsWith(" (deleted)"))
+      throw new BackendError("canonical-path", "not-proved-current")
     return result
   }
   const noninherited = (fd: number) => {

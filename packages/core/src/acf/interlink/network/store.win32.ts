@@ -244,12 +244,13 @@ export function make(controls: BackendControls = {}): Backend {
         const name = Buffer.alloc(65536)
         const length = k.GetFinalPathNameByHandleW(handle, name, 32768, 1)
         if (length === 0 || length >= 32768) throw error("canonical-path")
+        // The handle's own spelling: each name as stored, whatever case was asked for, so aliases agree and a
+        // case-sensitive folder's distinct names stay distinct. It is compared and opened as it is, never re-cased.
         return {
           canonicalPath: name
             .subarray(0, length * 2)
             .toString("utf16le")
-            .replace(/\\+$/, "")
-            .toUpperCase(),
+            .replace(/\\+$/, ""),
           platformObjectIdentity: {
             platform: "win32",
             volume: file.readUInt32LE(28).toString(16).padStart(8, "0"),

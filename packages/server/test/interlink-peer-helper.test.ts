@@ -2,14 +2,55 @@
 // The real store is wrapped by ./fixture/interlink-peer-store (fixture cuts and the labelled Windows walk stub).
 import { expect, mock, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmdirSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import * as fsPromises from "node:fs/promises"
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import {
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { peerStore, realOpen } from "./fixture/interlink-peer-store"
+import { InterlinkNetworkBootstrap as Bootstrap } from "@opencode/core/acf/interlink/network/bootstrap"
+import { InterlinkNetworkText as text } from "@opencode/core/acf/interlink/network/text"
 
 const windows = process.platform === "win32"
+/** Windows case twins need an empty folder made case-sensitive (fsutil), a capability reported as a skip when absent. */
+const caseSensitiveFolders =
+  !windows ||
+  (() => {
+    // A folder this probe itself created, removed only if it did, and never recursively.
+    let probe: string | undefined
+    try {
+      probe = mkdtempSync(path.join(tmpdir(), "peer-case-capability-"))
+      return Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", probe, "enable"]).exitCode === 0
+    } catch {
+      return false
+    } finally {
+      if (probe !== undefined) rmdirSync(probe)
+    }
+  })()
 
 /** Test-only seams on the real file system: a two-party placement barrier, and a one-shot read fault on one file. */
 const fsReal = { ...fsPromises }
@@ -89,8 +130,8 @@ async function home(root: string, label: string): Promise<Target & { lookup: str
   }
 }
 
-function check(name: string, perform: (root: string) => Promise<void>) {
-  test(name, async () => {
+function check(name: string, perform: (root: string) => Promise<void>, skip = false) {
+  test.skipIf(skip)(name, async () => {
     const root = await mkdtemp(path.join(await realpath(tmpdir()), "Fixture-peer-helper-"))
     // Windows success paths in this file use the labelled test-only walk stub; custody tests turn it off.
     peerStore.stubWalk = true
@@ -191,6 +232,7 @@ check("N-T-HELPER: exact results; receipts claim persistence only, never K compl
     revokedAt: expect.any(Number),
     generation: "3",
     observation: "Signed retirement in the local registry only; no K completion or process state is proved.",
+    savedDatabase: { type: "consistent" },
   })
   expect(JSON.parse(await readFile(a.lookup, "utf8"))).toEqual(reference) // K first sees the end at next boot.
   expect((await run("inspect", a)) as object).toMatchObject({
@@ -797,6 +839,207 @@ check(
     expect(await run("renew", a)).toMatchObject({ type: "renewed", generation: "2" })
     await exposed(true)
     expect(await run("retire", a, reference.homeGrantID)).toMatchObject({ type: "retired", generation: "3" })
+  },
+)
+
+check(
+  "N-T-HELPER retirement: a saved database setting that contradicts, or cannot be read, is reported, never required",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const b = await home(root, "Fixture-B") // Another home in the same vault: its grant is the lookalike.
+    const first = (await run("enroll", a)) as { reference: { homeGrantID: string } }
+    const other = (await run("enroll", b)) as { reference: { homeGrantID: string } }
+    const config = path.join(a.config, "service-local.json")
+    const contradict = () =>
+      writeFile(config, JSON.stringify({ env: { OPENCODE_DB: path.join(a.data, "Fixture-other.db") } }))
+    await contradict()
+    const mismatch = "The target's saved configuration does not establish the declared database path"
+    // Actions that establish or extend authority still refuse it.
+    for (const action of ["enroll", "renew"] as const) expect(await refusal(run(action, a))).toBe(mismatch)
+    // The same contradiction does not make another home's grant this home's to end.
+    expect(await refusal(run("retire", a, other.reference.homeGrantID))).toContain(
+      "The original grant does not bind these actual folders",
+    )
+    const ended = (await run("retire", a, first.reference.homeGrantID)) as Record<string, unknown>
+    expect(ended).toMatchObject({
+      type: "retired",
+      homeGrantID: first.reference.homeGrantID,
+      savedDatabase: { type: "unavailable", observation: mismatch },
+    })
+    // A successor grant: retiring the original again returns only its original end, and the successor stays current.
+    await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: a.database } }))
+    const fresh = (await run("enroll", a)) as { reference: { homeGrantID: string } }
+    await contradict()
+    expect(await run("retire", a, first.reference.homeGrantID)).toMatchObject({
+      homeGrantID: first.reference.homeGrantID,
+      endRecordID: ended.endRecordID,
+      revokedAt: ended.revokedAt,
+    })
+    expect(await run("inspect", a)).toMatchObject({
+      homeGrantID: fresh.reference.homeGrantID,
+      observation: "The reference matches its verified home grant.",
+    })
+    // The config folder moved aside entirely: its setting is unread, and retirement still ends the exact grant.
+    await rename(a.config, `${a.config}-aside`)
+    expect(await run("retire", a, fresh.reference.homeGrantID)).toMatchObject({
+      type: "retired",
+      homeGrantID: fresh.reference.homeGrantID,
+      savedDatabase: {
+        type: "unavailable",
+        observation: "The target's config folder is not available, so its saved database setting was not read.",
+      },
+    })
+    expect(await run("inspect", b)).toMatchObject({
+      homeGrantID: other.reference.homeGrantID,
+      observation: "The reference matches its verified home grant.",
+    })
+  },
+)
+
+check(
+  "N-T-HELPER/M5: the saved database setting must name the declared file exactly; its case twin is another file",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    // The data folder is empty here; on Windows it becomes case-sensitive so the twins can both exist.
+    if (windows) {
+      const enabled = Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", a.data, "enable"])
+      if (enabled.exitCode !== 0) throw new Error("Per-folder case sensitivity could not be enabled")
+    }
+    const twin = path.join(a.data, "fixture.db") // The declared database is Fixture.db.
+    await writeFile(a.database, "fixture")
+    await writeFile(path.join(a.data, "Fixture-other.db"), "fixture")
+    await link(path.join(a.data, "Fixture-other.db"), twin) // The twin has two names; the declared file has one.
+    const config = path.join(a.config, "service-local.json")
+    await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: twin } }))
+    expect(await refusal(run("enroll", a))).toBe(
+      "The target's saved configuration does not establish the declared database path",
+    )
+    expect([existsSync(a.vault), existsSync(a.lookup)]).toEqual([false, false])
+    // Opposite: the saved setting names the declared file itself, which the helper then enrolls.
+    await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: a.database } }))
+    expect(await run("enroll", a)).toMatchObject({ type: "enrolled", reused: false })
+    // Valid but different: another home's saved setting names its declared file by another spelling of the same
+    // file (relative to the data folder; on Windows also in another case, in an ordinary folder), and it enrolls.
+    const b = await home(root, "Fixture-B")
+    const spelling = windows ? path.basename(b.database).toUpperCase() : path.basename(b.database)
+    await writeFile(path.join(b.config, "service-local.json"), JSON.stringify({ env: { OPENCODE_DB: spelling } }))
+    // Until the file exists no alias can be proved, so on Windows the two spellings must then agree exactly.
+    if (windows)
+      expect(await refusal(run("enroll", b))).toBe(
+        "The target's saved configuration does not establish the declared database path",
+      )
+    await writeFile(b.database, "fixture")
+    expect(await run("enroll", b)).toMatchObject({ type: "enrolled", reused: false })
+  },
+  !caseSensitiveFolders,
+)
+
+check(
+  "N-T-HELPER/M5: a saved database spelling the driver would trim is refused before resolution can erase it",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    await writeFile(a.database, "fixture")
+    const config = path.join(a.config, "service-local.json")
+    // Windows path resolution drops the trailing space, naming the clean file; the start keeps it and refuses.
+    await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: `${a.database} ` } }))
+    expect(await refusal(run("enroll", a))).toBe(
+      "The saved database setting begins or ends with spaces, which the database driver would trim to another name; an enrolled start would refuse it",
+    )
+    expect([existsSync(a.vault), existsSync(a.lookup)]).toEqual([false, false])
+    // Opposite: the same file saved without the space enrolls.
+    await writeFile(config, JSON.stringify({ env: { OPENCODE_DB: a.database } }))
+    expect(await run("enroll", a)).toMatchObject({ type: "enrolled", reused: false })
+  },
+)
+
+check("N-T-HELPER: the database shape is checked again under the held lease", async (root) => {
+  const a = await home(root, "Fixture-A")
+  await writeFile(a.database, "fixture")
+  const second = path.join(a.data, "Fixture-second.db")
+  // After the read-only preflight passed and before the lease is taken, the database gains a second name.
+  peerStore.cut = (name) => {
+    if (name === "vault-resolved" && !existsSync(second)) linkSync(a.database, second)
+  }
+  expect(await refusal(run("enroll", a))).toBe(
+    "The service database file has other names (hard links). In 1a the database must be one regular file under one name inside this home. An enrolled start would turn this home's links off, so nothing was enrolled.",
+  )
+  peerStore.cut = undefined
+  expect(await exists(a.lookup)).toBe(false)
+  // Opposite: one name again, and it enrolls.
+  unlinkSync(second)
+  expect(await run("enroll", a)).toMatchObject({ type: "enrolled", reused: false })
+})
+
+check(
+  "N-T-HELPER/M3: a vault in a case-twin of the home is a separate tree and is accepted; inside the home is not",
+  async (root) => {
+    // Windows: the twins need a case-sensitive folder; Linux names are case-sensitive everywhere.
+    const folder = path.join(root, "twins")
+    await mkdir(folder)
+    if (windows) {
+      const enabled = Bun.spawnSync(["fsutil.exe", "file", "setCaseSensitiveInfo", folder, "enable"])
+      if (enabled.exitCode !== 0) throw new Error("Per-folder case sensitivity could not be enabled")
+    }
+    const a = await home(folder, "Fixture-twin")
+    const inside = { ...a, vault: path.join(a.home, "Fixture-vault") }
+    expect(await refusal(run("enroll", inside))).toBe(
+      "The vault must be outside the commissioned home and its copy roots",
+    )
+    // Opposite: the twin's tree is another folder, so a vault there is outside this home.
+    await mkdir(path.join(folder, "fixture-twin"))
+    const twin = { ...a, vault: path.join(folder, "fixture-twin", "Fixture-vault") }
+    expect(await run("enroll", twin)).toMatchObject({ type: "enrolled", reused: false })
+  },
+  !caseSensitiveFolders,
+)
+
+check(
+  "N-T-HELPER/N-T-REFERENCE parity: the helper refuses a database shape an enrolled start turns off, for the same reason",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const paths = { home: a.home, data: a.data, state: a.state }
+    const history = path.join(a.data, "Fixture-history.db")
+    await writeFile(history, "fixture")
+    const unsupported = "In 1a the database must be one regular file under one name inside this home"
+    const shapes: [string, (to: string) => Promise<void>][] = [
+      [`The service database file has other names (hard links). ${unsupported}`, (to) => link(history, to)],
+      ...(windows
+        ? []
+        : ([
+            [
+              `The service database path is a link. ${unsupported}; a link is not supported`,
+              (to) => symlink(history, to),
+            ],
+          ] as [string, (to: string) => Promise<void>][])),
+    ]
+    // Before enrollment: the helper refuses, before any vault or reference exists.
+    for (const [reason, make] of shapes) {
+      await make(a.database)
+      expect(await refusal(run("enroll", a))).toBe(
+        `${reason}. An enrolled start would turn this home's links off, so nothing was enrolled.`,
+      )
+      expect([existsSync(a.vault), existsSync(a.lookup)]).toEqual([false, false])
+      await unlink(a.database)
+    }
+    // Opposite: the database's one name (here positively absent), which the helper enrolls and the start prepares.
+    await run("enroll", a)
+    const reference = JSON.parse(await readFile(a.lookup, "utf8"))
+    const prepared = await Bootstrap.prepare(reference, paths, a.database)
+    expect("vault" in prepared).toBe(true)
+    if ("vault" in prepared) Bootstrap.abandon(prepared)
+    // The same shapes after enrollment: renewal refuses, and the start turns links off, each for that reason.
+    for (const [reason, make] of shapes) {
+      await make(a.database)
+      expect(await refusal(run("renew", a))).toBe(
+        `${reason}. An enrolled start would turn this home's links off, so nothing was renewed.`,
+      )
+      const off = (await Bootstrap.prepare(reference, paths, a.database)) as Bootstrap.Fixed
+      expect(off.fact).toMatchObject({
+        type: "unavailable",
+        failure: { cause: "home-mismatch", observation: text.failure("home-mismatch", reason) },
+      })
+      await unlink(a.database)
+    }
   },
 )
 

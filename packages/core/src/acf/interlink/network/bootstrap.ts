@@ -86,8 +86,9 @@ export async function prepare(
     // A copy or a move is links off here, before any lease, not false contention.
     if (!vault.matches(reference, paths))
       throw new Store.StoreError("home-mismatch", "The enrollment reference does not name these folders and this vault")
-    if (!vault.holds(paths.home, database))
-      throw new Store.StoreError("home-mismatch", "The service database is not inside this home's folder")
+    // The observed reason is the detail; the enrollment helper refuses the same shapes before enrolling.
+    const problem = vault.databaseProblem(paths.home, database)
+    if (problem !== undefined) throw new Store.StoreError("home-mismatch", problem)
     return { vault, reference, paths, controls }
   } catch (error) {
     close(vault)
