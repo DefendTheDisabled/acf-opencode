@@ -343,6 +343,38 @@ function successfulReply(row: { data: string } | undefined, reply: string) {
   )
 }
 
+/**
+ * A peer input as native holds it, by the item's own ID in its recipient's history: the attested sending service and
+ * session, the Interlink relation, the exact text, and the first assistant reply after it, successful with `reply`.
+ */
+export async function peerInputReceipt(
+  source: Source,
+  id: string,
+  recipient: string,
+  from: { readonly service: string; readonly session: string },
+  relation: { readonly kind: string; readonly task?: string },
+  match: (text: string) => boolean,
+  reply: string,
+) {
+  const inputs = await rows<{ seq: number; time: number; data: string }>(source,
+    "SELECT seq, time_created AS time, data FROM session_message WHERE id = ? AND session_id = ?", id, recipient)
+  requireFact(inputs.length === 1, "The peer item is not one native input in its recipient's history")
+  const input = inputs[0]!
+  const data = object(JSON.parse(input.data))
+  const acf = object(object(data.metadata).acf)
+  const origin = object(acf.origin)
+  const attested = object(origin.attested)
+  const interlink = object(acf.interlink)
+  requireFact(origin.channel === "interlink-peer" && attested.service === from.service && attested.sessionID === from.session &&
+    interlink.kind === relation.kind && (relation.task === undefined || interlink.task === relation.task) &&
+    typeof data.text === "string" && match(data.text), "The native peer input's attested origin, relation or text differs")
+  const answers = await rows<{ id: string; seq: number; data: string }>(source,
+    "SELECT id, seq, data FROM session_message WHERE session_id = ? AND type = 'assistant' AND seq > ? ORDER BY seq LIMIT 1",
+    recipient, input.seq)
+  requireFact(successfulReply(answers[0], reply), "The first reply after the native peer input is not the successful scripted one")
+  return { id, seq: input.seq, time: input.time, reply: { id: answers[0]!.id, seq: answers[0]!.seq } }
+}
+
 /** The one successful reply between a tool message and a later notice, by its native row ID and position. */
 export async function nativeReplyBetween(home: Source, session: string, toolMessage: string, noticeSeq: number, reply: string) {
   const candidates = await rows<{ id: string; seq: number; data: string }>(home,

@@ -12,7 +12,7 @@ import { downgradeAllowed, links, meets, verdicts, type Observation } from "../p
 import {
   armTool, type Attested, attestedRecord, canonicalJSON, countedNotices, firstTurn, fixtureProjectID, idle, liveNoticeFacts, nativeNotice,
   nativeNoticeCandidates, nativeNoticeReceipt,
-  fixtureRows, nativePeerRecipient, nativeStoredNotices, outboxDelivery, peerNoticeLanded, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
+  fixtureRows, nativePeerRecipient, nativeStoredNotices, outboxDelivery, peerInputReceipt, peerNoticeLanded, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
   peerStartCreated, type Source, startedInHomeProject, startedInProject, stopFixtureTurn, type StoppedHome, stoppedAttestation, stoppedRestartReceipt, userMessageByText, waitForFirstNoSend,
 } from "./assert"
 import { type ClockBeacon, controlled, countedCuts, enrolledReference, holdRegistry, holdRegistryStopped, laterProfileEnd,
@@ -992,6 +992,38 @@ export class TrancheDriver {
       requireFact(object(off).type === "links-off" && object(off).cause === copyMismatch,
         "The unenrolled copy's links line must name N's home-mismatch for the copied reference")
     }
+    let ownerReturn: unknown
+    if (this.caseID === copyOwner) {
+      // The original B's exact return, joined by its own ID through both stopped files: B's accepted outbox return for
+      // T, A's T naming it, A's typed peer row, and native's attested input with its one successful reply.
+      const t = outcomeItem(this.metadata, "t")
+      const returned = outcomeItem(this.metadata, "return")
+      const atA = this.snapshots.a
+      const atB = this.snapshots.b
+      requireFact(atA && atB, "END-COPY-OWNER needs A's and the original B's stopped snapshots")
+      const caller = foundSession(this.sessions, "a.caller", "a").id
+      const holder = foundSession(this.sessions, "b.holder", "b").id
+      const sent = atB.outbox.filter((row) => row.id === returned)
+      requireFact(sent.length === 1 && sent[0]!.kind === "return" && sent[0]!.task === t && sent[0]!.delivery === "accepted" &&
+        sent[0]!.local_session === holder && sent[0]!.peer_service === this.installed.a.service,
+        "FINDING: the original B's stopped outbox does not hold the one accepted return for T")
+      const task = atA.outbox.find((row) => row.id === t)
+      requireFact(task?.return_id === returned && task.task_state === "returned" && task.local_session === caller,
+        "FINDING: A's stopped task does not name the original B's return")
+      const row = atA.peerRows.filter((candidate) => candidate.id === returned)
+      requireFact(row.length === 1 && row[0]!.kind === "return" && row[0]!.task === t && row[0]!.recipient_session === caller &&
+        row[0]!.peer_service === this.installed.b.service && row[0]!.peer_session === holder,
+        "FINDING: A's stopped typed row for the return does not tie it to T, the caller and the original holder")
+      const answered = this.#replies.find((response) => response.side === "a" && response.cue === "Fixture owner back")
+      requireFact(answered?.input?.role === "fixture-input" && answered.text !== undefined, "Expected A's one armed return reply")
+      const input = answered.input
+      const stoppedA: StoppedHome = { home: this.home("a"), stopped: await this.homes.offlineDatabase(this.home("a")) }
+      ownerReturn = {
+        task: t, item: returned,
+        native: await peerInputReceipt(stoppedA, returned, caller, { service: this.installed.b.service, session: holder },
+          { kind: "return", task: t }, (text) => matchesFixtureInput(text, input), answered.text),
+      }
+    }
     let restart: unknown
     if (this.caseID === nh10Exposed) {
       const restarted = this.#wakeRestart
@@ -1009,7 +1041,7 @@ export class TrancheDriver {
     }
     await writeNew(path.join(this.homes.run.privateDir, "copy-proof.json"), {
       boots: copy.boots.map(({ enrolled, leased, child }) => ({ enrolled, leased, pid: child.process.pid, birth: child.birth })),
-      off: off ?? null, restart: restart ?? null, untils: this.#untilSpans,
+      off: off ?? null, restart: restart ?? null, ownerReturn: ownerReturn ?? null, untils: this.#untilSpans,
     })
   }
 
