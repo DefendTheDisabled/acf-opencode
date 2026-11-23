@@ -29,6 +29,12 @@ export type Input = {
   readonly systemRoot?: string
   readonly path: readonly string[]
   readonly ports: Ports
+  /**
+   * The ordinary Windows custody rows only (CP-ocp-115 §9.1, Sean's vault-folder decision of 2026-11-23): the
+   * existing folder `acf-interlink\fixtures` in the user's own account folder. This run's vault is then its child
+   * `cp115-<run>`, on the real safe ancestor chain, instead of the scratch `Vault` beside the homes.
+   */
+  readonly vaultParent?: string
 }
 
 const windows = process.platform === "win32"
@@ -132,8 +138,11 @@ export function parseInput(raw: unknown): Input {
     if (Object.keys(declared).length !== 2 || declared.pin !== preKPin) throw new Error("Expected exactly K's named pre-K commit")
     prek = { build: absolute(declared.build), pin: preKPin }
   }
+  if (value.vaultParent !== undefined && !windows) throw new Error("An account-folder fixture vault is a Windows custody row")
+  const vaultParent = value.vaultParent === undefined ? undefined : absolute(value.vaultParent)
   return {
     ...(prek ? { prek } : {}),
+    ...(vaultParent === undefined ? {} : { vaultParent }),
     parent: absolute(value.parent),
     run,
     owner: { session: text(owner.session), project: text(owner.project) },
@@ -229,6 +238,23 @@ export function checkOwner(owner: Owner, expected: Owner) {
     throw new Error("Fixture parent belongs to another owner")
 }
 
+/**
+ * The ordinary custody rows' vault: the declared folder must be an existing `acf-interlink\fixtures`, unlinked and
+ * resolving to itself, apart from `apartFrom` (run parent, source, runtimes) and every excluded root; this run's own
+ * vault is its child `cp115-<run>`, which must not exist yet.
+ */
+export async function accountFixtureVault(declared: string, run: string, apartFrom: readonly string[], excluded: readonly string[]) {
+  const parent = await canonical(declared, "folder")
+  if (path.basename(parent) !== "fixtures" || path.basename(path.dirname(parent)) !== "acf-interlink")
+    throw new Error("The account-folder fixture vault goes in acf-interlink\\fixtures only")
+  checkIsolation([parent], excluded)
+  if (!apartFrom.every((other) => apart(parent, other)))
+    throw new Error("The fixture vault folder must be apart from the run parent, source and runtimes")
+  const vault = path.join(parent, `cp115-${run}`)
+  if (await entry(vault)) throw new Error("This run's fixture vault already exists")
+  return { parent, vault }
+}
+
 export async function allocate(input: Input) {
   if (!/^(win32|linux)$/.test(process.platform) || process.arch !== "x64") throw new Error("Unsupported fixture host")
   const excluded = excludedRoots(input.excluded, process.env)
@@ -264,6 +290,11 @@ export async function allocate(input: Input) {
   const root = path.join(parent, input.run)
   if (!beneath(parent, root) || (await entry(root)))
     throw new Error("Run path already exists or would escape its parent")
+  // Checked before anything is created; nothing is written in the container.
+  const account = input.vaultParent === undefined ? undefined
+    : await accountFixtureVault(input.vaultParent, input.run, [parent, build, bun, git, ...(prekBuild ? [prekBuild] : [])], excluded)
+  const vault = account?.vault ?? path.join(root, "Vault")
+  const vaultParent = account?.parent
   const id = randomUUID()
   await mkdir(root, { mode: 0o700 })
   await writeNew(path.join(root, "owner.json"), {
@@ -278,8 +309,8 @@ export async function allocate(input: Input) {
   const results = path.join(root, "results")
   await mkdir(privateDir, { mode: 0o700 })
   await mkdir(results, { mode: 0o700 })
-  const { prek: _declared, ...declared } = input
-  const run = { ...declared, excluded, build, bun, git, id, root, privateDir, results, vault: path.join(root, "Vault") }
+  const { prek: _declared, vaultParent: _account, ...declared } = input
+  const run = { ...declared, excluded, build, bun, git, id, root, privateDir, results, vault, ...(vaultParent ? { vaultParent } : {}) }
   const start = await fingerprint(run)
   if (!start.clean || start.pin !== run.pin || start.runtime !== run.bunSha256)
     throw new Error("Prepared source/runtime does not match the declared clean inputs")

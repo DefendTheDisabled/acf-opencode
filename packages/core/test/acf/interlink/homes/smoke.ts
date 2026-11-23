@@ -36,8 +36,9 @@ type Model = ReturnType<typeof scriptedModel>
 /** The smoke's stopped re-read row: every other row that recorded an input is provisional on it. */
 export const smokeStoppedGate = "Fixture-Smoke-Stopped-Inputs"
 
-function smokeRows(windows: boolean) {
-  const lane = windows ? "instrumented" : "ordinary"
+/** `ordinaryVault`: Windows' ordinary custody run, whose boots and helpers are ordinary (no fixture ancestry). */
+function smokeRows(windows: boolean, ordinaryVault = false) {
+  const lane = windows && !ordinaryVault ? "instrumented" : "ordinary"
   return {
     same: { id: "Fixture-Same-Service-Plain", lane: "ordinary" },
     links: { id: "Fixture-K-Linked-Status", lane },
@@ -59,16 +60,21 @@ function smokeRows(windows: boolean) {
   } as const satisfies Record<string, Case>
 }
 
-export function smokeCases(windows: boolean): readonly Case[] {
-  const rows = Object.values(smokeRows(windows))
+export function smokeCases(windows: boolean, ordinaryVault = false): readonly Case[] {
+  const rows = Object.values(smokeRows(windows, ordinaryVault))
   if (!windows) return rows
+  // The ordinary run is itself the Windows ordinary smoke; the N-off control keeps its own instrumented lane.
+  if (ordinaryVault)
+    return rows.map((row) => ({ ...row, qualification: row.lane === "ordinary"
+      ? "Windows, ordinary (account-folder vault; N's real ancestor walk)"
+      : "Windows, instrumented listener-off boot on the account-folder vault (no fixture ancestry)" }))
   return [
     ...rows.map((row) => ({ ...row, qualification: "Windows, instrumented (fixture ancestry)" })),
     {
       id: "Fixture-Windows-Ordinary-Smoke",
       lane: "ordinary",
       qualification: "Windows, ordinary",
-      missing: "MISSING: safe Windows vault custody pending the user's decision",
+      missing: "MISSING: runs only in the ordinary custody smoke (smoke-ordinary), on an account-folder vault",
     },
   ]
 }
@@ -123,8 +129,8 @@ export async function sameServiceControl(home: Home, model: Model, attempt: Atte
   })
 }
 
-export async function projectPolicyControl(home: Home, model: Model, attempt: Attempt) {
-  await attempt(smokeRows(process.platform === "win32").projectOff, async () => {
+export async function projectPolicyControl(home: Home, model: Model, attempt: Attempt, ordinaryVault = false) {
+  await attempt(smokeRows(process.platform === "win32", ordinaryVault).projectOff, async () => {
     const off = await session(home, "Fixture Project Off", "project-off")
     response(model, "a", "FixtureProjectOffTurn", "FixtureProjectOffTurn", {
       expectInterlink: false,
@@ -148,8 +154,9 @@ export async function remoteStatusControl(
   caller: string,
   peer: { readonly service: string; readonly session: string },
   inputs?: StoppedInputs,
+  ordinaryVault = false,
 ) {
-  const row = smokeRows(process.platform === "win32").query
+  const row = smokeRows(process.platform === "win32", ordinaryVault).query
   await attempt(row, async () => {
     const queried = await tool(
       home,
@@ -225,7 +232,8 @@ export async function canonicalSmoke(
   provision: (plain: (a: Home, b: Home) => Promise<() => Promise<void>>) => Promise<Pair>,
   inputs: StoppedInputs,
 ) {
-  const rows = smokeRows(process.platform === "win32")
+  const ordinaryVault = homes.run.vaultParent !== undefined
+  const rows = smokeRows(process.platform === "win32", ordinaryVault)
   // CP-ocp-115 §28: each verdict-bearing live read is recorded by native identity, and each live predicate re-run, on
   // the stopped homes. The same-service control's inputs are re-read when the still-unenrolled homes stop.
   const { a, b, plan } = await provision(async (home) => {
@@ -266,7 +274,7 @@ export async function canonicalSmoke(
 
   // Its control cites the normal project's linked status, the links row's attested tool part: provisional on the same gate.
   inputs.depends(rows.projectOff)
-  await projectPolicyControl(a.home, model, attempt)
+  await projectPolicyControl(a.home, model, attempt, ordinaryVault)
 
   const taskEvidence = await attempt(rows.task, async () => {
     const payload = "FixturePeerTaskPayload"
@@ -472,7 +480,7 @@ export async function canonicalSmoke(
     }
   })
 
-  await remoteStatusControl(a.home, model, attempt, caller, destination, inputs)
+  await remoteStatusControl(a.home, model, attempt, caller, destination, inputs, ordinaryVault)
 
   await attempt(rows.retired, async () => {
     const pendingStart = startEvidence.task
@@ -573,7 +581,8 @@ export async function canonicalSmoke(
       }, same)
     const scanWaits = beforeCuts && afterCuts ? afterCuts.scanWaits - beforeCuts.scanWaits : null
     const validityReturns = beforeCuts && afterCuts ? afterCuts.validityReturns - beforeCuts.validityReturns : null
-    if (process.platform === "win32")
+    // Only an instrumented sender reports its worker cuts; an ordinary boot has none to count (as on Linux).
+    if (process.platform === "win32" && !ordinaryVault)
       requireFact(
         scanWaits !== null && scanWaits > 0 && validityReturns !== null && validityReturns > 0,
         "The instrumented sender must show worker scans and successful validity returns around the end",
@@ -588,7 +597,7 @@ export async function canonicalSmoke(
 
   await listenerOffControl(a.home, caller, model, attempt, async () => {
     await homes.stop(a.child)
-    const prepared = controlled(homes, { type: "boot", fixtureAncestry: process.platform === "win32", listenerOff: true })
+    const prepared = controlled(homes, { type: "boot", fixtureAncestry: process.platform === "win32" && !ordinaryVault, listenerOff: true })
     a.child = await homes.start(a.home, prepared)
     await prepared.cut("n.listener.before-bind")
   }, inputs)

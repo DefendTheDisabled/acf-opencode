@@ -64,8 +64,14 @@ export type InitialSuite = keyof typeof initialCases
 export const nSuites = ["h-lease-hang", "h-helper-target", "h-roots-case", "h-offline-acts", "h-crash-recovery"] as const
 export type NSuite = (typeof nSuites)[number]
 export const isNSuite = (input: string): input is NSuite => (nSuites as readonly string[]).includes(input)
+/**
+ * The canonical smoke on Windows' ordinary lane (CP-ocp-115 §9.1's ordinary custody rows): ordinary helpers and
+ * boots, with the run's vault in the user's account folder, so N walks its real ancestor chain.
+ */
+export const ordinaryVaultSuite = "smoke-ordinary"
 const standalone = [
-  "pilot", "pair", "smoke", "n-registry-control", "n-address-control", "corpus", "corpus-unrecorded", ...nSuites,
+  "pilot", "pair", "smoke", ordinaryVaultSuite, "n-registry-control", "n-address-control", "corpus", "corpus-unrecorded",
+  ...nSuites,
 ] as const
 export type Suite = (typeof standalone)[number] | InitialSuite
 export const suites: readonly string[] = [...standalone, ...Object.keys(initialCases)]

@@ -1,13 +1,13 @@
 // CP-ocp-115: explicit functional lanes. H failure cases belong to their owning case adapters.
 import path from "node:path"
-import { copySuites, isNSuite, isSuite, preKSuites, type Suite } from "../../../../../cli/script/interlink-homes-suites"
+import { copySuites, isNSuite, isSuite, ordinaryVaultSuite, preKSuites, type Suite } from "../../../../../cli/script/interlink-homes-suites"
 import { meets } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
 import { collectorCorpus, corpusRows, unrecordedLaunch, unrecordedRows } from "./collector-corpus"
 import { passiveCorpusEvidence } from "./collector-passive"
-import { controlled, enrolledReference, holdRegistry, liveIncarnation, loadRun, peerHelper, pilot, pilotCase, probeRegistry, signedFixtureAddress, vaultCredentials, workerObservations } from "./control"
+import { controlled, enrolledReference, holdRegistry, liveIncarnation, loadRun, peerHelper, pilot, pilotCase, probeRegistry, removeFixtureVault, signedFixtureAddress, vaultCredentials, workerObservations } from "./control"
 import { type Home, Homes, type Owned, until } from "./home"
-import { entry, fingerprint, writeNew } from "./manifest"
+import { entry, fingerprint, type Run, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
 import { nSchedule } from "./n-operands"
 import { nRun } from "./n-suites"
@@ -36,15 +36,27 @@ const rows = {
   ordinaryWindows: {
     id: "Fixture-Windows-Enrolled-Positive-Ordinary",
     lane: "ordinary",
-    missing: "MISSING: safe vault custody pending the user's decision",
+    missing: "MISSING: runs only in the ordinary custody smoke (smoke-ordinary), on an account-folder vault",
   },
   wrongOwner: {
     id: "Fixture-Windows-Wrong-Vault-Owner",
     lane: "ordinary",
-    missing: "MISSING: safe Windows vault and actual wrong owner not commissioned",
+    missing: "MISSING: an object owned by another account needs an elevated step; not commissioned",
   },
   ordinaryLinux: { id: "Fixture-Linux-Enrolled-Positive-Ordinary", lane: "ordinary" },
+  // The ordinary custody smoke's own teardown rows: its account-folder vault is retired, then removed.
+  vaultRetired: {
+    id: "Fixture-Windows-Ordinary-Vault-Retirement", lane: "ordinary",
+    missing: "NOT RUN: the smoke did not complete, so A's grant was not retired here",
+  },
+  vaultRemoved: {
+    id: "Fixture-Windows-Ordinary-Vault-Removed", lane: "ordinary",
+    missing: "NOT RUN: the fixture vault is kept; it is removed only after its grants are retired and every child has exited",
+  },
 } as const satisfies Record<string, Case>
+
+/** Windows' ordinary custody run: an account-folder vault, ordinary boots and helpers, N's real ancestor walk. */
+const ordinaryVault = (homes: Homes) => homes.run.vaultParent !== undefined
 
 function pairCases(): readonly Case[] {
   return windows
@@ -54,9 +66,10 @@ function pairCases(): readonly Case[] {
 
 function bootPlan(homes: Homes) {
   const probes = new WeakMap<Owned, ReturnType<typeof controlled>>()
+  const instrumented = windows && !ordinaryVault(homes)
   return {
     async boot(home: Home) {
-      if (!windows) return homes.start(home)
+      if (!instrumented) return homes.start(home)
       const instrument = controlled(homes, { type: "boot", fixtureAncestry: true })
       const child = await homes.start(home, instrument)
       if (!instrument.events.some((event) => event.type === "fixture-ancestry"))
@@ -71,10 +84,10 @@ function bootPlan(homes: Homes) {
       return probe && workerObservations(probe.events)
     },
     enroll(home: Home) {
-      return peerHelper(homes, home, "enroll", { fixtureAncestry: windows })
+      return peerHelper(homes, home, "enroll", { fixtureAncestry: instrumented })
     },
     retire(home: Home, grant: string) {
-      return peerHelper(homes, home, "retire", { fixtureAncestry: windows, grant })
+      return peerHelper(homes, home, "retire", { fixtureAncestry: instrumented, grant })
     },
   }
 }
@@ -119,7 +132,8 @@ async function provision(
   await homes.stop(first)
   // Facts true only before enrollment are re-read here, from the two still-unenrolled homes, now stopped.
   if (stoppedRead) await stoppedRead()
-  if (windows)
+  // The refusal is the scratch vault's; an account-folder vault's chain is safe, so this enroll would succeed.
+  if (windows && !ordinaryVault(homes))
     await attempt(rows.refusal, async () => {
       const refusal = await peerHelper(homes, a, "enroll")
       if (
@@ -153,7 +167,8 @@ async function enrollPair(homes: Homes, a: Home, b: Home, plan: ReturnType<typeo
 async function pair(homes: Homes, attempt: Attempt, model: Model | undefined, plain: Plain) {
   const plan = bootPlan(homes)
   const { a, b } = await provision(homes, attempt, model, plain)
-  return attempt(windows ? rows.instrumented : rows.ordinaryLinux, async () => {
+  const ordinary = ordinaryVault(homes)
+  return attempt(windows ? (ordinary ? rows.ordinaryWindows : rows.instrumented) : rows.ordinaryLinux, async () => {
     const { a: left, b: right } = await enrollPair(homes, a, b, plan)
     const first = await plan.boot(a)
     const second = await plan.boot(b)
@@ -162,7 +177,9 @@ async function pair(homes: Homes, attempt: Attempt, model: Model | undefined, pl
     return {
       value: { a: { ...left, child: first }, b: { ...right, child: second }, plan },
       proof: {
-        observation: windows
+        observation: ordinary
+          ? "Two real ordinary Windows helper grants in the account-folder fixture vault, on N's real ancestor walk, and two ordinary managed CLI native boots"
+          : windows
           ? "Two real helper grants, native boots and early lease/bootstrap observations through separate bun test children; the helper and composition both use fixture ancestry"
           : "Two real Linux helper grants and ordinary managed CLI native boots",
         control:
@@ -353,6 +370,54 @@ async function corpusRun(homes: Homes, model: Model, attempt: Attempt, suite: Co
   return suite === "corpus" ? collectorCorpus(homes, model, attempt, parties) : unrecordedLaunch(homes, model, attempt, parties)
 }
 
+/**
+ * The ordinary custody smoke's first teardown row, after every smoke row passed: retire A's grant with the ordinary
+ * stopped helper (the smoke's retirement row already retired B's). `Homes` refuses a helper for a live home.
+ */
+async function retireOrdinaryA(homes: Homes, attempt: Attempt, enrolled: Pair | undefined) {
+  await attempt(rows.vaultRetired, async () => {
+    requireFact(enrolled !== undefined, "The ordinary smoke returned without its enrolled pair")
+    const { a } = enrolled
+    const retired = await peerHelper(homes, a.home, "retire", { grant: a.grant })
+    requireFact(retired.code === 0 && retired.result?.type === "retired" && retired.result.homeGrantID === a.grant &&
+      retired.result.serviceID === a.service, "The ordinary stopped helper did not return A's matching retirement")
+    await writeNew(path.join(homes.run.privateDir, "vault-retirement-a.json"), {
+      at: Date.now(), homeGrantID: retired.result.homeGrantID, serviceID: retired.result.serviceID,
+      endRecordID: retired.result.endRecordID, revokedAt: retired.result.revokedAt,
+    })
+    return { value: undefined, proof: {
+      observation: "The ordinary stopped helper retired A's grant in the account-folder fixture vault",
+      control: "B's grant was retired by the smoke's own retirement row; both homes were stopped by the stopped re-read row",
+      facts: { a: digest(a.grant), b: digest(enrolled.b.grant), exit: retired.code },
+    } }
+  })
+}
+
+/**
+ * The ordinary custody smoke's last row, after every child has exited and the keys were read for the scan: remove the
+ * run's account-folder vault by its exact path, then require `fixtures` empty. Taken only when both grants were
+ * retired and teardown left nothing unresolved; otherwise the vault is kept as evidence and the row reads NOT RUN.
+ */
+async function removeOrdinaryVault(run: Run, attempt: Attempt, observed: readonly Receipt[], unresolved: number) {
+  const retired = observed.some((row) => row.id === rows.vaultRetired.id && row.result === "passed")
+  if (!retired || unresolved !== 0) return
+  try {
+    await attempt(rows.vaultRemoved, async () => {
+      const removal = await removeFixtureVault(run)
+      await writeNew(path.join(run.privateDir, "vault-removal.json"), { at: Date.now(), ...removal })
+      requireFact(removal.vaultGone && removal.fixturesLeft === 0,
+        "The account-folder fixture vault was not removed, or the fixtures folder is not empty")
+      return { value: undefined, proof: {
+        observation: "This run's own account-folder fixture vault was removed entry by entry by its exact path",
+        control: "No link or second name was followed; the fixtures folder was then empty, and the container untouched",
+        facts: { entries: removal.removed.length, fixturesLeft: removal.fixturesLeft },
+      } }
+    })
+  } catch {
+    // Recorded by `attempt` as a failed row with its private diagnostics; the report stays incomplete.
+  }
+}
+
 async function execute(suite: Suite, file: string) {
   // Validate the complete requested K plan before allocating any fixture home or listening socket.
   const plan = initialSuite(suite) ? selectedPlan(suite) : undefined
@@ -361,7 +426,12 @@ async function execute(suite: Suite, file: string) {
   if ((run.prek !== undefined) !== preKSuites.includes(suite)) throw new Error("The pre-K source belongs to K's downgrade suites only")
   // The copy home's fresh port is allocated with the run, before any home exists, and only for K's copy plans.
   if ((run.ports.copy !== undefined) !== copySuites.includes(suite)) throw new Error("The copy port belongs to K's copy suites only")
-  const schedule = initialSuite(suite) ? trancheCases(suite) : corpusSuite(suite) ? corpusCases(suite)
+  // An account-folder vault belongs to exactly Windows' ordinary custody smoke, and that smoke to nothing else.
+  if ((run.vaultParent !== undefined) !== (suite === ordinaryVaultSuite) || (suite === ordinaryVaultSuite && !windows))
+    throw new Error("The account-folder fixture vault belongs to Windows' ordinary custody smoke only")
+  const schedule = suite === ordinaryVaultSuite
+    ? [rows.provision, rows.ordinaryWindows, rows.wrongOwner, ...smokeCases(true, true), rows.vaultRetired, rows.vaultRemoved]
+    : initialSuite(suite) ? trancheCases(suite) : corpusSuite(suite) ? corpusCases(suite)
     : isNSuite(suite) ? [rows.provision, ...(windows ? [rows.refusal, rows.ordinaryWindows, rows.wrongOwner] : []),
       ...nSchedule(suite, windows)]
     : suite === "pilot" ? [pilotCase] : [...pairCases(), ...(suite === "smoke" ? smokeCases(windows) :
@@ -428,7 +498,13 @@ async function execute(suite: Suite, file: string) {
           plan: bootPlan(homes),
           linked: (home, side, prefix) => linkedStatus(home, side, scripted, prefix),
         })
-      } else await canonicalSmoke(homes, model, attempt, (plain) => pair(homes, attempt, model, plain), smokeInputs = new StoppedInputs())
+      } else {
+        let enrolled: Pair | undefined
+        await canonicalSmoke(homes, model, attempt, async (plain) => (enrolled = await pair(homes, attempt, model, plain)),
+          smokeInputs = new StoppedInputs())
+        // Reached only when every smoke row passed: B's grant was retired by the retirement row, and both homes stopped.
+        if (suite === ordinaryVaultSuite) await retireOrdinaryA(homes, attempt, enrolled)
+      }
       model.assertConsumed()
     }
   } catch (error) {
@@ -456,11 +532,14 @@ async function execute(suite: Suite, file: string) {
   const end = await fingerprint(run).catch(() => undefined)
   // K's downgrade suites also depend on the pre-K checkout: re-fingerprint it at exit; missing or changed invalidates.
   const prekEnd = run.prek ? await fingerprint({ ...run, build: run.prek.build }).catch(() => undefined) : undefined
+  // The credential scan reads this run's keys before the ordinary custody run may remove its vault.
+  const keys = await vaultCredentials(run)
+  if (suite === ordinaryVaultSuite) await removeOrdinaryVault(run, attempt, observed, unresolved + Number(interrupted))
   const scored = smokeInputs ? settleProvisional(observed, smokeStoppedGate, smokeInputs.dependents()) : observed
   const report = await publish(run, schedule, scored, end, unresolved + Number(interrupted), [
     ...homes.passwords(),
     ...(model ? [{ kind: "text" as const, bytes: model.password }] : []),
-    ...(await vaultCredentials(run)),
+    ...keys,
   ], artifacts, prekEnd)
   console.log(
     JSON.stringify({
