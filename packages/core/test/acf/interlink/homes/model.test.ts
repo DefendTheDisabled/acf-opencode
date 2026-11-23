@@ -167,6 +167,67 @@ test("the native reconcile receipt has a bare header, the same peer and exactly 
     expect(() => matchIntent(request(wrong), step)).toThrow("Latest native input")
 })
 
+test("designed alternatives: K-CTL-6's two orders each match only their own exact input, and the observation names it", () => {
+  const stamp = "2000-01-01 00:00 +00:00"
+  const task = "msg_000000"
+  const peer = "fixture:fixture%2Fscripted%3Adefault@0000000000000000000000000000000000000000:ses_000000:Local%20device:FixtureB"
+  const closedText = InterlinkText.peer.closed(task, "FixtureB", "stopped")
+  const blank = InterlinkText.localTime(0)
+  const spans = InterlinkText.peer.reconciled("FixtureB", 0, [InterlinkText.peer.reconcile.closed(task, "stopped", 0)]).split(blank) as
+    unknown as readonly [string, string, string]
+  expect(spans.length).toBe(3)
+  const step: Intent = {
+    label: "FixtureOrder", reply: { text: "Fixture close read" },
+    cue: { role: "either", options: [
+      { name: "report-first", cue: { role: "fixture-input", text: closedText, peer: { kind: "notice", task, from: peer, clockLabel: "FixtureB" } } },
+      { name: "reconcile-first", cue: { role: "reconcile-return", spans } },
+    ] },
+  }
+  const request = (content: string) => ({ ...body, messages: [{ role: "user", content }] })
+  const report = `[Interlink notice · from ${peer} · task ${task} · ${stamp}]\n${closedText}`
+  const reconcile = `[Interlink notice · ${stamp}]\n${spans[0]}${stamp}${spans[1]}${stamp}${spans[2]}`
+  expect(matchIntent(request(report), step).alternative).toBe("report-first")
+  expect(matchIntent(request(reconcile), step).alternative).toBe("reconcile-first")
+  // Neither alternative is relaxed: a wrong task, the other peer, or an extra line matches nothing.
+  for (const wrong of [report.replace(`task ${task}`, "task msg_000001"), reconcile.replace("FixtureB", "FixtureA"),
+    `${reconcile}\nFixture extra finding`, closedText])
+    expect(() => matchIntent(request(wrong), step)).toThrow("exactly one designed alternative")
+  // One input matching both, or a single option, is refused.
+  const twice: Intent = { ...step, cue: { role: "either", options: [
+    { name: "one", cue: { role: "reconcile-return", spans } }, { name: "two", cue: { role: "reconcile-return", spans } }] } }
+  expect(() => matchIntent(request(reconcile), twice)).toThrow("exactly one designed alternative")
+  expect(() => matchIntent(request(reconcile), { ...step, cue: { role: "either", options: [{ name: "one", cue: { role: "reconcile-return", spans } }] } }))
+    .toThrow("two or more distinct")
+})
+
+test("the scripted model records which designed alternative it answered", async () => {
+  const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })
+  const port = free.port!
+  await free.stop(true)
+  const model = scriptedModel(port)
+  try {
+    const spans = ["Reconciled with FixtureB (it answered at ", ").\nTask msg_000000 was stopped there at ", "."] as const
+    model.enqueue("a", { label: "FixtureEither", reply: { text: "Fixture close read" }, cue: { role: "either", options: [
+      { name: "report-first", cue: { role: "fixture-input", text: "Fixture other" } },
+      { name: "reconcile-first", cue: { role: "reconcile-return", spans } },
+    ] } })
+    const stamp = "2000-01-01 00:00 +00:00"
+    const content = `[Interlink notice · ${stamp}]\n${spans[0]}${stamp}${spans[1]}${stamp}${spans[2]}`
+    const response = await fetch(`http://127.0.0.1:${port}/a/v1/chat/completions`, {
+      method: "POST", headers: { authorization: `Bearer ${model.password}`, "content-type": "application/json" },
+      body: JSON.stringify({ ...body, messages: [{ role: "user", content }] }),
+    })
+    expect(response.status).toBe(200)
+    await response.text()
+    expect(model.observations().map((step) => [step.label, step.alternative])).toEqual([["FixtureEither", "reconcile-first"]])
+    model.assertConsumed()
+  } finally {
+    const closed = await model.close()
+    expect(closed.failures).toEqual([])
+    expect(closed.unconsumed).toEqual([])
+  }
+})
+
 test("the native title wrapper cannot consume the started session's first-turn cue", () => {
   const user: Intent = {
     label: "FixtureStartedInput",

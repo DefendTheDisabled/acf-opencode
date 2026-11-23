@@ -32,6 +32,13 @@ type CancelShape = "inline" | "pending"
 type CancelContinuation = CancelText & { readonly role: "cancel-continuation"; readonly after: string }
 type AcceptedCancelNotice = { readonly role: "accepted-cancel-notice"; readonly task: string; readonly text: string }
 export const acceptedCancelReply = "Fixture accepted cancel read"
+/**
+ * A plan's designed alternatives for one waking input (K-CTL-6's two orders at A): each a complete exact cue of its
+ * own; the request must match exactly one, and the observation names which. Not a looser match: no alternative is
+ * relaxed, and one input matching both is refused.
+ */
+type AlternativeCue = FixtureInputCue | ReconcileCue | NoticeCue
+type EitherCue = { readonly role: "either"; readonly options: readonly { readonly name: string; readonly cue: AlternativeCue }[] }
 
 export type Intent = {
   readonly label: string
@@ -45,6 +52,7 @@ export type Intent = {
     | NoticeCue
     | ReconcileCue
     | FixtureInputCue
+    | EitherCue
   readonly reply: Reply
   readonly expectRemoteField?: boolean
   readonly expectInterlink?: boolean
@@ -71,7 +79,24 @@ function exactToolText(value: unknown) {
 }
 
 /** Inspect actual product requests. A marker in earlier history, or a named but unavailable tool, is not evidence. */
-export function matchIntent(input: unknown, step: Intent, previousCall?: number) {
+export function matchIntent(input: unknown, step: Intent, previousCall?: number): ReturnType<typeof matchOne> & { readonly alternative?: string } {
+  const cue = step.cue
+  if (cue.role !== "either") return matchOne(input, step, previousCall)
+  if (cue.options.length < 2 || new Set(cue.options.map((option) => option.name)).size !== cue.options.length ||
+    cue.options.some((option) => option.cue.role === "notice" && option.cue.paired))
+    throw new Error("Designed alternatives need two or more distinct, unpaired exact cues")
+  const matched = cue.options.flatMap((option) => {
+    try {
+      return [{ name: option.name, result: matchOne(input, { ...step, cue: option.cue }, previousCall) }]
+    } catch {
+      return []
+    }
+  })
+  if (matched.length !== 1) throw new Error("Latest native input does not match exactly one designed alternative")
+  return { ...matched[0]!.result, alternative: matched[0]!.name }
+}
+
+function matchOne(input: unknown, step: Intent, previousCall?: number) {
   const body = object(input)
   if (body.model !== fixtureModel.id || body.stream !== true || !Array.isArray(body.messages))
     throw new Error("Expected the scripted model and streamed chat messages")
@@ -130,6 +155,7 @@ export function matchIntent(input: unknown, step: Intent, previousCall?: number)
       }
       case "cancel-continuation": return cancelShape !== undefined
       case "accepted-cancel-notice": return noticeItem !== undefined
+      case "either": return false
     }
   })()
   if (!matches) throw new Error("Latest native input does not match the scripted case cue")
@@ -325,6 +351,7 @@ export function scriptedModel(modelPort: number) {
   const queue: Record<Side, Intent[]> = { a: [], b: [], copy: [] }
   const observations: {
     side: Side; label: string; remoteField: boolean; call: number; noticeItem?: string; cancelShape?: CancelShape
+    alternative?: string
   }[] = []
   const failures: { side: Side; expected?: string; reason: string }[] = []
   /** What was actually answered for a matched step, after any hold: a match alone is not a served response. */
@@ -381,7 +408,7 @@ export function scriptedModel(modelPort: number) {
           return answer
         }
         if (matches.length !== 1) throw new Error("Model request did not match exactly one armed native case step")
-        const { step, index, remoteField, noticeItem, cancelShape } = matches[0]
+        const { step, index, remoteField, noticeItem, cancelShape, alternative } = matches[0]
         queue[side].splice(index, 1)
         // Arm the distinct real notice before answering the pending turn, not during a later controller poll.
         const followup = cancelFollowup(step, cancelShape)
@@ -394,6 +421,7 @@ export function scriptedModel(modelPort: number) {
           call,
           ...(noticeItem === undefined ? {} : { noticeItem }),
           ...(cancelShape ? { cancelShape } : {}),
+          ...(alternative === undefined ? {} : { alternative }),
         })
         if (step.hold) {
           // A held request outlives Bun's default 10 s idle timer, which would reset it before any byte and reach

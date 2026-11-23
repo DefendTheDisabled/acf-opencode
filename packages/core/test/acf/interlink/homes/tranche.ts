@@ -11,7 +11,7 @@ import { downgradeAllowed, links, meets, verdicts, type Observation } from "../p
 import {
   armTool, type Attested, attestedRecord, canonicalJSON, countedNotices, firstTurn, fixtureProjectID, idle, liveNoticeFacts, nativeNotice,
   nativeNoticeCandidates, nativeNoticeReceipt,
-  nativePeerRecipient, nativeStoredNotices, outboxDelivery, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
+  nativePeerRecipient, nativeStoredNotices, outboxDelivery, peerNoticeLanded, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
   peerStartCreated, type Source, startedInHomeProject, startedInProject, stopFixtureTurn, type StoppedHome, stoppedAttestation, stoppedRestartReceipt, userMessageByText, waitForFirstNoSend,
 } from "./assert"
 import { type ClockBeacon, controlled, countedCuts, enrolledReference, holdRegistry, holdRegistryStopped, laterProfileEnd,
@@ -107,9 +107,16 @@ type TaskCloseProof = {
   readonly holder: string
   readonly caller: string
   readonly reply: string
+  /** K-CTL-6 only: the reconcile-first alternative's exact cue (K 4.4: B's new contact reconciles T before the report). */
+  readonly reconcile?: Extract<Intent["cue"], { role: "reconcile-return" }>
+  /** B's report as recorded at A (its own ID), in either order. */
   item?: string
+  /** K-CTL-6: which designed order woke A, from the scripted model's own match. */
+  order?: "report-first" | "reconcile-first"
   /** The live notice receipt in full (ID, sequence, time, text and the reply's identity), re-run stopped. */
   receipt?: Awaited<ReturnType<typeof nativeNoticeReceipt>>
+  /** Reconcile first: the passive report as it landed at A (K's row, read live as a labelled wait input). */
+  report?: { readonly id: string; readonly wake: unknown; readonly admitted: string }
 }
 type FirstPromptCandidate = { readonly name: "local" | "peer"; readonly recipient: string; readonly item: string;
   readonly cue: Extract<Intent["cue"], { role: "fixture-input" }>
@@ -1203,27 +1210,58 @@ export class TrancheDriver {
         peer: { kind: "notice", from: this.fixtureSender("b.h", "b", true, project), task, clockLabel: this.home("b").name } },
       task, caller: foundSession(this.sessions, "a.caller", "a").id, holder,
       reply: "Fixture S75 close read",
+      ...(this.caseID === ctl6 ? { reconcile: this.ctl6ReconcileCue(task) } : {}),
     }
     this.#taskClose = proof
-    this.model.enqueue("a", { label: proof.label, cue: proof.cue, reply: { text: proof.reply } })
+    // K-CTL-6: two designed orders wake A's caller, each with its own exact input (K's relay 4ee5dcd §4); one is answered.
+    const cue: Intent["cue"] = proof.reconcile
+      ? { role: "either", options: [{ name: "report-first", cue: proof.cue }, { name: "reconcile-first", cue: proof.reconcile }] }
+      : proof.cue
+    this.model.enqueue("a", { label: proof.label, cue, reply: { text: proof.reply } })
+  }
+
+  /** A's reconcile page for T after B's new contact: "Reconciled with B (it answered at …)." / "Task T was stopped there at …." */
+  private ctl6ReconcileCue(task: string): Extract<Intent["cue"], { role: "reconcile-return" }> {
+    const blankTime = InterlinkText.localTime(0)
+    const b = this.home("b").name
+    const [first, middle, last, ...extra] = InterlinkText.peer.reconciled(b, 0, [InterlinkText.peer.reconcile.closed(task, "stopped", 0)])
+      .split(blankTime)
+    requireFact(first && middle && last && !extra.length, "Unexpected exact native reconcile page layout")
+    return { role: "reconcile-return", spans: [first, middle, last] }
   }
 
   private async settleTaskClose() {
     const proof = this.#taskClose
     requireFact(proof && !proof.item, "Expected the one separate peer Stop notice")
     // K-CTL-6's report is written in B's boot and sent once B links: allow that boot, not only S75's release.
-    await seen(this.model, proof.label, this.caseID === ctl6 ? 60_000 : undefined)
+    const observed = await seen(this.model, proof.label, this.caseID === ctl6 ? 60_000 : undefined)
     await idle(this.home("a"), proof.caller)
-    const notice = await nativeNoticeReceipt(this.home("a"), proof.caller, proof.task,
-      (text) => matchesFixtureInput(text, proof.cue), proof.reply, { service: this.installed.b.service, session: proof.holder })
-    proof.item = notice.id
-    proof.receipt = notice
-    // S75 re-runs this receipt in its timing proof; K-CTL-6's is a gate of its own.
+    const service = this.installed.b.service
+    const reconcileFirst = this.caseID === ctl6 && observed.alternative === "reconcile-first"
+    requireFact(this.caseID !== ctl6 || observed.alternative === "report-first" || reconcileFirst,
+      "K-CTL-6's waking input matched neither designed order")
     if (this.caseID === ctl6) {
-      const service = this.installed.b.service
-      this.#replay("a", "K-CTL-6 close notice and reply", notice, (stopped) => nativeNoticeReceipt(stopped, proof.caller, proof.task,
-        (text) => matchesFixtureInput(text, proof.cue), proof.reply, { service, session: proof.holder }))
+      proof.order = reconcileFirst ? "reconcile-first" : "report-first"
+      this.facts["ctl6.order"] = proof.order
     }
+    // Report first: B's attested report woke the caller. Reconcile first: A's own reconcile page did, for the same task.
+    const select = (source: Source) => reconcileFirst
+      ? nativeNoticeReceipt(source, proof.caller, proof.task, (text) => matchesReconcileReturn(text, proof.reconcile!.spans), proof.reply)
+      : nativeNoticeReceipt(source, proof.caller, proof.task, (text) => matchesFixtureInput(text, proof.cue), proof.reply,
+        { service, session: proof.holder })
+    const notice = await select(this.home("a"))
+    proof.receipt = notice
+    if (reconcileFirst) {
+      // The report then lands passive, about an earlier state: wait for K's row under the report's own ID (a labelled
+      // live wait input; the stopped join and K's verdict score it). It wakes nothing, so no model request follows.
+      const report = await peerNoticeLanded(this.home("a"), proof.task, service, proof.holder, "stopped")
+      requireFact(report.wake === false, "FINDING: reconcile first, but B's later report woke A's caller")
+      proof.report = report
+      proof.item = report.id
+      await idle(this.home("a"), proof.caller)
+    } else proof.item = notice.id
+    // S75 re-runs this receipt in its timing proof; K-CTL-6's is a gate of its own.
+    if (this.caseID === ctl6) this.#replay("a", `K-CTL-6 ${proof.order} waking notice and reply`, notice, select)
     if (this.caseID === s75) {
       const clock = this.#s75Clock
       requireFact(clock && !clock.end, "S75's A beacon must precede the release and close once after the reply")
@@ -2014,8 +2052,14 @@ export class TrancheDriver {
       requireFact(atA.length === 1 && atA[0]!.kind === "notice" && atA[0]!.notice === "stopped" && atA[0]!.task === notice.task &&
         atA[0]!.recipient_session === notice.caller && atA[0]!.peer_service === this.installed.b.service &&
         atA[0]!.peer_session === notice.holder, "FINDING: stopped A's typed close notice does not tie to the caller, task and B's holder")
+      // The order the scripted model saw must be the order A's stopped report row records: woken first, or passive after.
+      const wake = atA[0]!.payload?.wake
+      requireFact(notice.order === "report-first" ? wake === true : notice.order === "reconcile-first" && wake === false &&
+        notice.report?.id === notice.item && notice.receipt?.id !== notice.item,
+        "FINDING: stopped A's report row does not record the designed order the model observed")
       await writeNew(path.join(this.homes.run.privateDir, "ctl6-close-join.json"), {
-        report: { id: reports[0]!.id, attempts: reports[0]!.attempts, delivery: reports[0]!.delivery }, notice: notice.item,
+        order: notice.order, report: { id: reports[0]!.id, attempts: reports[0]!.attempts, delivery: reports[0]!.delivery },
+        notice: notice.item, waking: notice.receipt?.id, wake,
       })
     }
     requireFact(!this.#failureFact, "A requested post-rerun failure count was not observed")
