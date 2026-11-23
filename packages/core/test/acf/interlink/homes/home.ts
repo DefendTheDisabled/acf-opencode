@@ -334,6 +334,11 @@ export class Homes {
   #homes = new Set<Home>()
   #passwords = new Set<string>()
   #children: Owned[] = []
+  /**
+   * Set when teardown begins. A launch still in its asynchronous checks then refuses before it spawns, so the
+   * snapshot `close` stops is every child this controller will ever have; one spawned earlier is already in it.
+   */
+  #closing = false
   #auxiliary = new Set<Owned>()
   #recentBoot = new WeakMap<Home, Owned>()
   #unretiredCrashes = new WeakSet<Owned>()
@@ -482,6 +487,7 @@ export class Homes {
 
   async #spawn(home: Home, launch: Launch) {
     const { argv, entry: expectedEntry, ipc, begin, build } = launch
+    if (this.#closing) throw new Error("Refused: this controller is tearing down; no new child")
     if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
     await verifyHome(this.run, home)
     // A pre-K launch is the plain managed start only: no IPC, no pre-effect hook, its own verified source.
@@ -495,6 +501,9 @@ export class Homes {
     try {
       const stderr = await open(log.stderr, "wx", 0o600)
       try {
+        // No await separates this check from the spawn and the push below: close() either sees this child or it
+        // was never created.
+        if (this.#closing) throw new Error("Refused: this controller is tearing down; no new child")
         const startedAt = Date.now()
         const child = Bun.spawn(argv, {
           env: { ...home.env },
@@ -763,6 +772,7 @@ export class Homes {
   }
 
   async close() {
+    this.#closing = true
     const unresolved: { pid: number; reason: string; exited?: boolean }[] = []
     for (const child of this.#children.toReversed()) {
       await this.stop(child).catch((error: Error) => {

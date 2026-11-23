@@ -78,6 +78,21 @@ test("a copy is the stopped home byte for byte except its service config and mod
   }
 })
 
+test("a controller tearing down launches nothing: a helper begun after close() refuses before it spawns", async () => {
+  const { parent, homes, a } = await fixture()
+  try {
+    // A helper launch this synthetic run cannot pass: before close() it fails on a later check, never this refusal.
+    const launch = { argv: [process.execPath, path.join(parent, "never-run.ts")], entry: path.join(parent, "never-run.ts") }
+    const before = await homes.helper(a, launch).then(() => "spawned", (error: Error) => error.message)
+    expect(before).not.toBe("spawned")
+    expect(before).not.toContain("tearing down")
+    expect(await homes.close()).toEqual([])
+    await expect(homes.helper(a, launch)).rejects.toThrow("Refused: this controller is tearing down; no new child")
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
+})
+
 test("a copy's rewritten documents: only the allowed paths change, and their recorded digests hold no password", async () => {
   const { parent, homes, a, rewrite } = await fixture()
   try {

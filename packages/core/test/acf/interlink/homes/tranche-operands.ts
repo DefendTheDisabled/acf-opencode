@@ -638,6 +638,34 @@ export function stepBudget(within: number, now: () => number = () => performance
   }
 }
 
+/**
+ * A step's planned inputs, settled inside its one budget: each wait is given only what is left, a match that returns
+ * after the budget is spent fails the step, and so does a recipient that goes idle only after it. Nothing here starts
+ * a fresh allowance.
+ */
+export async function settleWithin<T>(items: readonly T[], left: (what: string) => number,
+    wait: (item: T, within: number) => Promise<unknown>, after: () => Promise<void>) {
+  for (const item of items) {
+    await wait(item, left("a planned input"))
+    left("a planned input's match")
+  }
+  await after()
+  if (items.length) left("the planned inputs' recipients going idle")
+}
+
+/** N's stopped helper's exact refusal when the host registry's lock is held (`network/local.ts:30-33`). */
+export const registryBusyText = "The host registry is busy; no new result was recorded"
+
+/**
+ * N's registry-busy refusal, exactly as the ordinary helper CLI reports it: the helper turns the store's busy error
+ * into its operator message (`server/src/interlink-peer-helper.ts:36`), and the CLI prints that message alone on
+ * stderr with exit 1 and nothing on stdout (`cli/script/interlink-peer.ts:135-140`). The home lease's own busy, a
+ * cleanup note appended to the message, or any other output is not this refusal.
+ */
+export function registryBusyRefusal(result: { readonly code: number; readonly stdout: string; readonly stderr: string }) {
+  return result.code === 1 && result.stdout === "" && result.stderr.replace(/\r?\n$/, "") === registryBusyText
+}
+
 /** Refuse an extended plan before allocating homes rather than partially acting on a later tranche. */
 export function selectedPlan(suite: InitialSuite): Plan {
   const allowed = new Set<Step["step"]>([

@@ -3,7 +3,7 @@ import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first
 import { COPY_CLOSED, plans, type Plan, type Step } from "../peer/h/plans"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
   copyCase, downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, slice8Case, slice8Steps, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, validateSlice8, wakeBoot,
-  stepBudget, windowPlan } from "./tranche-operands"
+  registryBusyRefusal, registryBusyText, settleWithin, stepBudget, windowPlan } from "./tranche-operands"
 
 /** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
 function changed(name: Plan["case"], edit: (steps: Step[]) => void): Plan {
@@ -256,6 +256,54 @@ test("a step's one budget: settlement is charged to it, and a status poll after 
   // An over-budget settlement followed by an immediately true status still fails: no fresh allowance.
   clock += 10_000
   expect(() => left("settling the polled session")).toThrow("window was spent by settling the polled session")
+})
+
+test("slice-8 settlement: each planned input waits only what is left, and a late match or late idle fails the step", async () => {
+  const run = async (costs: { first: number; second: number; idle: number }) => {
+    let clock = 0
+    const left = stepBudget(120_000, () => clock)
+    const given: number[] = []
+    const cost = { a: costs.first, b: costs.second }
+    await settleWithin(["a", "b"] as const, left, async (label, within) => {
+      given.push(within)
+      clock += cost[label]
+    }, async () => {
+      clock += costs.idle
+    })
+    return given
+  }
+  // Two labels: the second is given what the first left, not a fresh 120 s; the idle tail fits.
+  expect(await run({ first: 100_000, second: 15_000, idle: 4_000 })).toEqual([120_000, 20_000])
+  // The reviewer's example: the first input seen at 119 s leaves 1 s; the second matching at 121 s fails the step.
+  await expect(run({ first: 119_000, second: 2_000, idle: 0 })).rejects.toThrow("window was spent by a planned input's match")
+  // Every match in time, but the recipient goes idle only after the window: fails.
+  await expect(run({ first: 60_000, second: 50_000, idle: 10_001 })).rejects.toThrow("recipients going idle")
+  // No planned input: nothing waits and the idle step costs the budget nothing.
+  let clock = 0
+  const left = stepBudget(1_000, () => clock)
+  await settleWithin([], left, async () => {}, async () => {
+    clock += 5_000
+  })
+})
+
+test("N's exact registry-busy refusal from the ordinary CLI, against its confusables", () => {
+  const busy = { code: 1, stdout: "", stderr: `${registryBusyText}\n` }
+  expect(registryBusyRefusal(busy)).toBe(true)
+  expect(registryBusyRefusal({ ...busy, stderr: `${registryBusyText}\r\n` })).toBe(true)
+  for (const confusable of [
+    // The home lease's own busy, not the registry's (`server/src/interlink-peer-helper.ts:132`).
+    { ...busy, stderr: "The exact home lease is busy; no mutation was attempted\n" },
+    // The busy refusal with the helper's cleanup note appended (`interlink-peer-helper.ts:42`).
+    { ...busy, stderr: `${registryBusyText} The private store did not close cleanly; its locks are released when this helper exits.\n` },
+    // An uncertain publication, the generic refusal, and a prefixed or second-line form.
+    { ...busy, stderr: "Registry publication durability could not be confirmed; current generation unknown. Inspect before retrying.\n" },
+    { ...busy, stderr: "The stopped-home helper refused or could not verify its result. Use inspect before retrying.\n" },
+    { ...busy, stderr: `error: ${registryBusyText}\n` },
+    { ...busy, stderr: `something else\n${registryBusyText}\n` },
+    { ...busy, stdout: "{}\n" },
+    { ...busy, code: 0 },
+    { ...busy, code: 2 },
+  ]) expect(registryBusyRefusal(confusable)).toBe(false)
 })
 
 test("K's copy plans: the wired sequences pass; a changed operand, moved copy or second copy is refused", () => {

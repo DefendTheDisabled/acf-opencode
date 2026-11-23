@@ -30,7 +30,7 @@ import {
 } from "./stopped-times"
 import { copyCase, downgradeFamily, failureFact, foundSession, stepBudget, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
   preKPermit, receiverCrashCut, resolvePlanArgs,
-  s74LocalProbes, s74PeerProbes, selectedSide, slice8Case, steppedExchange, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
+  registryBusyRefusal, registryBusyText, s74LocalProbes, s74PeerProbes, selectedSide, settleWithin, slice8Case, steppedExchange, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
 type Carrier = ReturnType<typeof controlled>
@@ -57,8 +57,7 @@ const nh12c = "K-FI-NH12 (c)"
 const nh12f = "K-FI-NH12 (f)"
 const barrierCommitCase = "K-FI-NH7 / BARRIER / H2a: commit"
 const barrierInterruptCase = "K-FI-NH7 / BARRIER / H2a: interrupt"
-/** N's stopped helper's exact refusal when the host registry is held (`network/local.ts` notBusy): K's `busy` result. */
-const registryBusy = "The host registry is busy; no new result was recorded"
+
 /**
  * NH12 (f): the two inputs B's caller receives at A's relink (A's return, and its Stop's report). Native may promote
  * both into one turn, so they are armed as one plain pair (`model.ts`).
@@ -597,7 +596,7 @@ export class TrancheDriver {
       // K's slice-8 plans: every planned input to this home is answered before it stops; none is left to truncate.
       if (slice8Case(this.caseID)) {
         requireFact(!this.#nh12fFirst && !this.#background, "A planned pair or background helper is still outstanding")
-        await this.settleSlice8Inputs(side, undefined, 60_000)
+        await this.settleSlice8Inputs(side, undefined, stepBudget(60_000))
       }
       const stopPath = await this.homes.stop(boot.child)
       this.#stopPaths.set(side, { child: boot.child, path: stopPath })
@@ -1961,6 +1960,7 @@ export class TrancheDriver {
         this.facts[`${step.as}.ran`] = false
         return
       }
+      if (retry) await this.witnessBarrierCommit()
     } else requireFact(!step.background && !step.when && !held, "Only BARRIER's commit side backgrounds or conditions a helper")
     if (this.caseID === nh12c) {
       // A's open-relationship check reads the store every 5 s and can tell its holder as soon as the helper publishes;
@@ -1973,7 +1973,11 @@ export class TrancheDriver {
       this.#preArmed = reply
     }
     const { home, grant } = this.installed[retiring]
-    const run = () => peerHelper(this.homes, home, "retire", { fixtureAncestry: process.platform === "win32", grant })
+    // BARRIER's commit side reads N's exact busy refusal, so its helpers take the ordinary CLI on both OSes, whose
+    // stderr is that refusal alone (retirement never walks the vault's ancestors, so the ordinary lane serves it on
+    // Windows: N's mapping, Principal msg0031). The other slice-8 retirements keep their reviewed route.
+    const ancestry = process.platform === "win32" && this.caseID !== barrierCommitCase
+    const run = () => peerHelper(this.homes, home, "retire", { fixtureAncestry: ancestry, grant })
     if (step.background) {
       const started = fixtureClock()
       const pending: BackgroundHelper = {
@@ -2018,18 +2022,71 @@ export class TrancheDriver {
   private async recordSlice8Retirement(side: Pair, as: string, result: HelperRun,
       background?: BackgroundHelper) {
     const { grant, service } = this.installed[side]
-    // K's two helper answers: retired by this grant, or N's exact registry-busy refusal (BARRIER's commit side only).
-    // The ordinary CLI prints the refusal alone; the instrumented Windows child's test runner prefixes it as an error.
-    const busy = this.caseID === barrierCommitCase && as === "helper" && result.code !== 0 && result.stderr.split(/\r?\n/)
-      .some((line) => line.trim().replace(/^(?:error: )?(?:[A-Za-z]*Error: )?/, "") === registryBusy)
+    // K's two helper answers: retired by this grant, or N's exact registry-busy refusal (BARRIER's commit side's first
+    // helper only, on the ordinary CLI: `registryBusyRefusal`). Anything else is a wrong result.
+    const busy = this.caseID === barrierCommitCase && as === "helper" && registryBusyRefusal(result)
     const retired = result.code === 0 && result.result?.type === "retired" && result.result.homeGrantID === grant &&
       result.result.serviceID === service
     requireFact(busy || retired, `Wrong stopped helper result for ${as}`)
     this.facts[`${as}.result`] = busy ? "busy" : "retired"
     await writeNew(path.join(this.homes.run.privateDir, `retirement-${as}.json`), {
-      side, service, grant, code: result.code, result: result.result ?? null, ...(busy ? { refusal: registryBusy } : {}),
+      side, service, grant, code: result.code, result: result.result ?? null, ...(busy ? { refusal: registryBusyText } : {}),
       ...(background ? { started: background.started, returned: background.returned } : {}),
     })
+  }
+
+  /**
+   * BARRIER's commit side, before its one retry: A's held decision has committed and left its transaction (and so
+   * released the registry lock its validity snapshot held) once A's holder is prompted with B's task, which native
+   * admits only after K's decision commits. The released cut alone is a request to the child, not that commit.
+   */
+  private async witnessBarrierCommit() {
+    const reply = this.#pending("a", "Fixture barrier")
+    requireFact(this.caseID === barrierCommitCase && reply !== undefined && !this.#held.has("a") &&
+      this.facts["helper.before-release"] === true, "BARRIER's retry needs its busy first helper, under the hold, and the planned task prompt")
+    await seen(this.model, reply.label, 60_000)
+    const at = fixtureClock()
+    this.facts["commit.witnessed.at"] = at.at
+    this.facts["commit.witnessed.at.mono"] = at.mono
+  }
+
+  /**
+   * BARRIER, from stopped records. Both sides: B's exposed T is the decision A's cut held or interrupted (A is idle
+   * when the cut is armed, and T is the only task it decides after). Commit side: N's helper takes the registry lock
+   * in one nonblocking try (`network/store.ts:1186-1191`; A's held validity snapshot holds it, `store.ts:1767-1774`),
+   * so only a busy refusal returned while A's decision was still held binds its attempt to the hold. A helper that
+   * had not returned may have tried after the release: inconclusive, rerun. One that retired under the hold is K's
+   * verdict's to fail. Interrupt side: B attempted T once, so no retry (K's first is at 10 s whatever
+   * `retryEveryMs` says: `contract.ts:110-112`, `peer/dispatch.ts:111-117`) reached A before B stopped.
+   */
+  private async proveBarrier() {
+    const t = outcomeItem(this.metadata, "t")
+    const commit = this.caseID === barrierCommitCase
+    const stoppedB = offline(await this.homes.offlineDatabase(this.installed.b.home))
+    const atA = this.snapshots.a
+    requireFact(atA, "BARRIER needs A's stopped snapshot")
+    const tasks = stoppedB.outbox.filter((row) => row.kind === "task")
+    const sent = tasks.filter((row) => row.id === t)
+    const warm = commit ? undefined : outcomeItem(this.metadata, "warm")
+    requireFact(sent.length === 1 && tasks.length === (commit ? 1 : 2) && (commit || tasks.some((row) => row.id === warm)),
+      "BARRIER: stopped B's exposed tasks are not exactly the plan's")
+    requireFact(atA.receipts.every((row) => row.id === t || row.id === warm) && (!commit || atA.receipts.some((row) => row.id === t)),
+      "BARRIER: stopped A decided something other than B's planned tasks")
+    await writeNew(path.join(this.homes.run.privateDir, "barrier-evidence.json"), {
+      t, warm: warm ?? null,
+      b: tasks.map((row) => ({ id: row.id, attempts: row.attempts, delivery: row.delivery })),
+      a: atA.receipts.map((row) => ({ id: row.id, decision: row.decision })),
+      facts: Object.fromEntries(Object.entries(this.facts).filter(([name]) => name.startsWith("helper") || name.startsWith("commit."))),
+    })
+    if (commit) {
+      const before = this.facts["helper.before-release"]
+      requireFact(typeof before === "boolean", "BARRIER's commit side never recorded its background helper")
+      if (!before)
+        throw new CaseInconclusive("BARRIER commit: the background helper had not returned while A's decision was held, so its one lock attempt is not bound to the hold; rerun")
+      if (this.facts["helper.result"] === "busy")
+        requireFact(typeof this.facts["commit.witnessed.at"] === "number", "BARRIER's retry ran without a witnessed commit")
+    } else if (sent[0]!.attempts !== 1)
+      throw new CaseInconclusive(`BARRIER interrupt: B attempted T ${sent[0]!.attempts} times before it stopped; only one attempt shows the interrupted decision alone reached A; rerun`)
   }
 
   /** NH12 (f): the user's Stop on A's held busy turn (native `captureStop` closes the task that session holds). */
@@ -2070,15 +2127,17 @@ export class TrancheDriver {
     return side === "a" && to === "was cancelled" ? "a.holder" : undefined
   }
 
-  private async settleSlice8Inputs(side: Side, session: string | undefined, within: number) {
+  /** Each planned input is seen, and its recipient idle, inside what is left of the step's one budget (`settleWithin`). */
+  private async settleSlice8Inputs(side: Side, session: string | undefined, left: (what: string) => number) {
     const replies = this.#replies.filter((reply) => reply.side === side && !reply.consumed && !reply.unhold && !reply.call &&
       this.slice8Recipient(side, reply.cue) !== undefined && (session === undefined || this.slice8Recipient(side, reply.cue) === session))
-    for (const reply of replies) {
+    await settleWithin(replies, left, async (reply, within) => {
       await seen(this.model, reply.label, within)
       reply.consumed = true
-    }
-    for (const name of new Set(replies.map((reply) => this.slice8Recipient(side, reply.cue)!)))
-      await idle(this.home(side), foundSession(this.sessions, name, side).id)
+    }, async () => {
+      for (const name of new Set(replies.map((reply) => this.slice8Recipient(side, reply.cue)!)))
+        await idle(this.home(side), foundSession(this.sessions, name, side).id)
+    })
   }
 
   private async retireWaitingA(as: string) {
@@ -2381,26 +2440,28 @@ export class TrancheDriver {
         // K's copy plans poll sessions their homes' notices and returns wake: answer those first, so no status poll's
         // turn shares a request with one (each is a distinct exact cue), then poll, all within the same budget.
         const copied = copyCase(this.caseID)
+        // Copy and slice-8 plans settle inputs before polling, so their polls take only what is left of K's window.
+        const budgeted = copied || slice8Case(this.caseID)
         if (copied) {
           const id = prepared(step.session)
           await this.settleCopyNotices(side, id, () => left("the copy notices"))
           await this.settle(side, id)
         }
         // K's slice-8 plans: the notice or late input this session awaits is answered first, inside K's window.
-        if (slice8Case(this.caseID)) await this.settleSlice8Inputs(side, step.session, left("the session's planned inputs"))
+        if (slice8Case(this.caseID)) await this.settleSlice8Inputs(side, step.session, left)
         let polls = 0
         const result = await until(async () => {
-          // A copy plan's poll starts only within K's window, and a true reading counts only if it returned within it.
-          if (copied) left("the status polls")
+          // A budgeted plan's poll starts only within K's window, and a true reading counts only if it returned within it.
+          if (budgeted) left("the status polls")
           polls++
           const { result } = await this.call(side, prepared(step.session), "session_status", args)
           requireFact(result.state === "completed", "Native status poll did not complete")
           if (!meets(step.until, result.output)) return undefined
-          if (copied) left("the last status poll")
+          if (budgeted) left("the last status poll")
           return result
           // Each poll is a native turn (two model requests). Only NH10 exposed's long wait for the copy's items to expire
           // backs off; every other status wait keeps the steady cadence its timed witnesses were reviewed with.
-        }, copied ? left("settling the polled session") : step.within, "K's status predicate",
+        }, budgeted ? left("settling the polled session") : step.within, "K's status predicate",
           this.caseID === nh10Exposed && side === "copy" && step.session === "copy.view" && args.mode === "peers" &&
             canonicalJSON(step.until) === canonicalJSON({ items: 0 }) ? STATUS_POLL_BACKOFF : undefined)
         if (copied) this.#untilSpans.push({ as: step.as ?? null, session: step.session, budget: step.within,
@@ -2766,6 +2827,15 @@ export class TrancheDriver {
       try { this.running(side).carrier.resume(cut) } catch { failures.push(side) }
     }
     this.#held.clear()
+    // A background helper outlives a failed step: with A's hold now released, let it finish its one exact action
+    // (Homes.helper bounds its exit at 40 s) before teardown's snapshot. One still unsettled is reported here, and
+    // Homes.close then refuses its launch if it has not spawned, or stops and reports the spawned child.
+    const background = this.#background
+    if (background) {
+      const settled = await Promise.race([background.answer.then(() => true), Bun.sleep(45_000).then(() => false)])
+      if (settled) this.#background = undefined
+      else failures.push(`background helper ${background.as} unsettled at teardown`)
+    }
     return failures
   }
 
@@ -2804,6 +2874,7 @@ export class TrancheDriver {
       })
     }
     if (copyCase(this.caseID)) await this.proveCopy()
+    if (this.caseID === barrierCommitCase || this.caseID === barrierInterruptCase) await this.proveBarrier()
     requireFact(!this.#failureFact, "A requested post-rerun failure count was not observed")
     requireFact(!this.#retirementNotices.length, "A commissioned native retirement reply was not witnessed")
     requireFact(this.#markedWindows === windowMarks(this.caseID).length && (!this.#markedWindows || this.#quietWindow?.finish),
