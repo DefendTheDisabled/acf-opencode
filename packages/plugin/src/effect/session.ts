@@ -18,8 +18,8 @@ import type { SessionInput } from "../session-input.js"
  * `session.synthetic({ sessionID, text, metadata: { stored_notice: { producer, key, kind } } })`. The host validates
  * the marker (a malformed one is refused), never wakes the session for it, always steers it and never queues it,
  * and keeps one stored copy per producer and key in a session: a second write returns the waiting or stored copy.
- * With no queued control (compaction or move), it is delivered before the running step's next request. Otherwise it
- * waits for the next step boundary or real input, never on its own. Omit `description` to keep it hidden in the transcript.
+ * It waits and is stored while the session runs, never on its own. Omit `description` to keep it hidden in the
+ * transcript.
  */
 export const storedNoticeKey = "stored_notice"
 

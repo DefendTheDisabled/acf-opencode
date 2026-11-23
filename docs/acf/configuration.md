@@ -7,14 +7,17 @@ The README's _Configure_ section gets you started with ACF's configuration templ
 
 Start from [acf/config/opencode.example.jsonc](../../acf/config/opencode.example.jsonc). Copy it, fill in the values in
 angle brackets, and save it as `opencode.jsonc` in OpenCode's config folder: `acf-update status` prints it, or, after
-the manual first run, `acf debug paths` does. With the manual route you can instead set `OPENCODE_CONFIG` to its path in
-the shell that starts the background service; the launcher clears that variable and uses its own folder. Save it while
-ACF's service is stopped (`acf-update stop`, or `acf service stop` on the manual route), so the service reads it when it
-starts. One provider and one model profile per agent are enough to begin. The agents' prompts come from the ACF hub: put
-its prompts folder next to your copy of the template, or delete the template's `system` lines to use OpenCode's default
-prompt. OpenCode logs a warning if a referenced prompt file is missing or unreadable; an agent whose `system` resolves
-to empty uses OpenCode's default system prompt. The template's `<OpenCode temp folder>` is the path `acf debug paths`
-prints as tmp.
+the manual first run, `acf debug paths` does. With the manual route you can instead keep the file elsewhere and set
+`OPENCODE_CONFIG` to its path in the shell that starts the background service; OpenCode still reads any configuration
+files in its config folder, and the file you name takes precedence over them. The launcher clears that variable and uses
+its own folder. Save a first configuration while ACF's service is stopped (`acf-update stop`, or `acf service stop` on
+the manual route), so the service reads it when it starts; later edits reload while it runs, though a few settings take
+effect only at the next start. One provider and one model profile per agent are enough to begin. The agents' prompts
+come from the `prompts` folder of the [ACF hub](https://github.com/DefendTheDisabled/agentic-collaboration-framework):
+put that folder next to your copy of the template, so that each agent's `system` line finds `prompts/roles/<role>.md`,
+or delete the template's `system` lines to use OpenCode's default prompt. OpenCode logs a warning if a referenced prompt
+file is missing or unreadable; an agent whose `system` resolves to empty uses OpenCode's default system prompt. The
+template's `<OpenCode temp folder>` is the path `acf debug paths` prints as tmp.
 
 ## Skills bundled with the fork
 
@@ -50,17 +53,20 @@ policy turns holds off for every agent and is reported. Between files, the usual
 
 By default OpenCode looks for configuration in the project's folder and in every folder above it, up to the root of the
 drive the project is on: `opencode.json` and `opencode.jsonc` files, and `.opencode` folders, which can hold plugins.
-`.claude` and `.agents` folders on that path can supply skills. This is upstream behaviour. If other accounts can create
-folders or files along that path, check it, including the drive root, for unexpected files or folders of these names
-before opening the project.
+`.claude` and `.agents` folders on that path can supply skills. This is upstream behaviour. A configuration file or
+`.opencode` folder there can load plugins (code that runs with your rights), start MCP servers, remove your plugins, and
+change agents, instructions and permission rules; `.claude` and `.agents` folders add skills. If other accounts can
+create folders or files along that path, check it, including the drive root, for unexpected files or folders of these
+names before opening the project.
 
 ## MCP boot wait
 
 _On by default for sessions with recorded model usage._ When a project starts after a service restart or is reopened
-after idle eviction, its MCP servers connect in the background. If a model request goes out before they are ready, the
-missing tools can invalidate the session's cached prompt prefix and Claude's [preserved
-thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks). A new chat has no
-earlier reply to protect, so its first request keeps the two-second grace this fork carries from upstream (#60490;
+after idle eviction (after 60 minutes without session activity, by default, OpenCode releases a project's in-memory
+services, MCP connections included), its MCP servers connect in the background. If a model request goes out before they
+are ready, the missing tools can invalidate the session's cached prompt prefix and Claude's [preserved
+thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks). A new chat's first
+request goes out before any usage is recorded, so it keeps the two-second grace this fork carries from upstream (#60490;
 upstream v2.2.5 has none). The longer wait uses recorded token usage from earlier requests, including title generation
 and compaction, not a count of saved replies. Sessions without recorded usage, including a fork that has not yet
 recorded its own usage, keep the two-second grace.
