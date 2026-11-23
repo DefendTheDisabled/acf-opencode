@@ -3,7 +3,7 @@ export * as InterlinkNetworkStore from "./store.js"
 
 import { Effect, Exit, Schema } from "effect"
 import { createHash, createPrivateKey, KeyObject, randomBytes, X509Certificate } from "node:crypto"
-import { lstatSync } from "node:fs"
+import { lstatSync, realpathSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, sep } from "node:path"
 import { InterlinkNetworkCodec } from "./codec.js"
 import { InterlinkNetworkFormat } from "./format.js"
@@ -819,6 +819,17 @@ function resolved(backend: Backend, folder: string): string | undefined {
   return resolvedObject(backend, folder)?.canonicalPath
 }
 /** Not-found from the adapter's initial path open itself (Windows `open`, Linux `binding-open`), never a later query. */
+/**
+ * A folder's real path as the helper's `realpath` records it: on-disk spelling, links and substituted drives resolved.
+ * The JavaScript `realpathSync` keeps a caller's case and drive on Windows; only `.native` agrees with the helper.
+ */
+function realSpelling(folder: string) {
+  try {
+    return realpathSync.native(folder)
+  } catch {
+    return undefined
+  }
+}
 const missing = (error: unknown) =>
   error instanceof BackendError &&
   ((error.operation === "open" && (error.code === 2 || error.code === 3)) ||
@@ -887,10 +898,23 @@ export class Vault {
       throw new StoreError("vault", "The private store must stay outside every enrolled copy root")
     return result
   }
-  /** A start's check before its lease (CP-ocp-114 2.2 step 3): the reference names these actual folders and this vault. */
+  /**
+   * A start's check before its lease (CP-ocp-114 2.2 step 3): the reference names these actual folders, by object and in
+   * their current spelling, and this vault. The helper records the home's real path, so a copy, a move and a rename
+   * (case-only included) are the same links-off fact here on every OS, before any lease; an alias still matches.
+   */
   matches(reference: Reference, paths: FolderPaths): boolean {
+    let named: BoundObject
+    try {
+      named = this.backend.canonical(reference.homeRoot)
+    } catch (error) {
+      if (missing(error)) return false
+      throw error
+    }
     return (
-      same(this.backend.canonical(reference.homeRoot), this.bind(paths).home) && this.locates(reference.vault) === true
+      same(named, this.bind(paths).home) &&
+      realSpelling(paths.home) === reference.homeRoot &&
+      this.locates(reference.vault) === true
     )
   }
   /**

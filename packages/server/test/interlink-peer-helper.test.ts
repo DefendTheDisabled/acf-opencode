@@ -34,6 +34,8 @@ import path from "node:path"
 import { peerStore, realOpen } from "./fixture/interlink-peer-store"
 import { InterlinkNetworkBootstrap as Bootstrap } from "@opencode/core/acf/interlink/network/bootstrap"
 import { InterlinkNetworkText as text } from "@opencode/core/acf/interlink/network/text"
+import type { Reference } from "@opencode/core/acf/interlink/network/store"
+import { Effect } from "effect"
 
 const windows = process.platform === "win32"
 /** Windows case twins need an empty folder made case-sensitive (fsutil), a capability reported as a skip when absent. */
@@ -61,6 +63,8 @@ const fsCuts: {
   lstatFault?: string
   beforeOpen?: (file: string) => void
   beforeRealpath?: (file: string) => void
+  /** Hold the nth listing of one folder until the gate opens: a helper paused at an awaited step. */
+  pause?: { folder: string; nth: number; reached: () => void; gate: Promise<void> }
 } = {}
 const fault = (code: string) => Promise.reject(Object.assign(new Error("Fixture"), { code }))
 mock.module("node:fs/promises", () => ({
@@ -92,6 +96,15 @@ mock.module("node:fs/promises", () => ({
     fsCuts.beforeRealpath?.(file)
     return (fsReal.realpath as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
   },
+  readdir: async (folder: string, ...rest: unknown[]) => {
+    const pause = fsCuts.pause
+    if (pause && folder === pause.folder && --pause.nth === 0) {
+      fsCuts.pause = undefined
+      pause.reached()
+      await pause.gate
+    }
+    return (fsReal.readdir as (...args: unknown[]) => Promise<unknown>)(folder, ...rest)
+  },
   lstat: (file: string, ...rest: unknown[]) => {
     if (file !== fsCuts.lstatFault) return (fsReal.lstat as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
     fsCuts.lstatFault = undefined
@@ -99,6 +112,7 @@ mock.module("node:fs/promises", () => ({
   },
 }))
 const { run } = await import("../src/interlink-peer-helper")
+const { InterlinkPeer } = await import("../src/interlink-peer")
 type Target = Parameters<typeof run>[1]
 const icacls = (file: string, ...args: string[]) => {
   const child = Bun.spawnSync(["icacls", file, ...args], { stdout: "pipe", stderr: "pipe" })
@@ -141,7 +155,7 @@ function check(name: string, perform: (root: string) => Promise<void>, skip = fa
       peerStore.cut = undefined
       peerStore.stubWalk = false
       fsCuts.barrier = fsCuts.afterLink = fsCuts.openFault = fsCuts.lstatFault = fsCuts.beforeOpen = undefined
-      fsCuts.beforeRealpath = undefined
+      fsCuts.beforeRealpath = fsCuts.pause = undefined
       if (!windows) await chmod(root, 0o700)
       await rm(root, { recursive: true, force: true })
     }
@@ -754,6 +768,57 @@ check("N-T-HELPER: the held lease excludes a start and an aliased home for the w
     other.close()
   }
 })
+
+check(
+  "N-T-HELPER: a helper holding the lease makes a second helper busy and a start busy naming it; both act after",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const first = (await run("enroll", a)) as { reference: Reference }
+    // Retiring G makes the next enrollment mint G2 and replace the reference: an awaited step under the held lease.
+    await run("retire", a, first.reference.homeGrantID)
+    let reached!: () => void
+    let open!: () => void
+    const paused = new Promise<void>((resolve) => (reached = resolve))
+    // The enrollment's third listing of the state folder is its last stopped check: the lease is held, its holder
+    // record and the registry are written, and the new reference is not yet placed.
+    fsCuts.pause = { folder: a.state, nth: 3, reached, gate: new Promise<void>((resolve) => (open = resolve)) }
+    const holding = run("enroll", a)
+    await paused
+    const registry = path.join(await realpath(a.vault), "registry.json")
+    const before = [await digest(registry), await digest(a.lookup)]
+    for (const [action, grant] of [
+      ["enroll", undefined],
+      ["renew", undefined],
+      ["retire", first.reference.homeGrantID],
+    ] as const)
+      expect([action, await refusal(run(action, a, grant))]).toEqual([
+        action,
+        "The exact home lease is busy; no mutation was attempted",
+      ])
+    let deadline: number | undefined
+    const started = await Effect.runPromise(
+      Effect.scoped(
+        InterlinkPeer.enrolled(
+          first.reference,
+          { home: a.home, data: a.data, state: a.state },
+          {
+            database: a.database,
+            incumbent: Effect.succeed(false),
+            window: () => (deadline ??= performance.now() + 300),
+          },
+        ),
+      ),
+    )
+    expect(started.type).toBe("busy")
+    if (started.type === "busy") expect(started.message).toContain(`an enrollment helper, PID ${process.pid}, started `)
+    expect([await digest(registry), await digest(a.lookup)]).toEqual(before)
+    open()
+    const second = (await holding) as { reference: Reference }
+    expect(second).toMatchObject({ type: "enrolled", reused: false })
+    // Released, the contender acts: the same enrollment reuses G2.
+    expect(await run("enroll", a)).toMatchObject({ type: "enrolled", reused: true, reference: second.reference })
+  },
+)
 
 check(
   "N-T-HELPER: repair-permissions refuses an unsafe vault ancestry or tightens exactly registry and key",
