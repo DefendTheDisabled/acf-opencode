@@ -100,6 +100,11 @@ export function stoppedKRows(source: StoppedHome) {
   return peerWait(source)
 }
 
+/** K's typed rows live (a labelled wait input, re-run stopped by its caller's replay) or from a proven stopped file. */
+export function kRowsOf(source: Source) {
+  return peerWait(source)
+}
+
 /** Advance the held-guard plan only after its first real, counted pre-byte attempt resolved. Not verdict evidence. */
 export function waitForFirstNoSend(home: Home, id: string, call: { session: string; message: string; call: string }) {
   return until(async () => {
@@ -567,12 +572,12 @@ function candidatesFrom(found: readonly CandidateRow[], match: (text: string) =>
 }
 
 /** Count native notices in both locations. A differently worded or unmarked delivery is still a notice. */
-export async function nativeNoticeCandidates(home: Home, session: string, task: string | undefined, match: (text: string) => boolean) {
+export async function nativeNoticeCandidates(home: Source, session: string, task: string | undefined, match: (text: string) => boolean) {
   return candidatesFrom(await rows<CandidateRow>(home, noticeCandidatesSQL, ...candidateArgs(session, task)), match)
 }
 
 /** A passive receipt additionally requires the exact persisted, native stored-notice marker. */
-export async function nativeStoredNotices(home: Home, session: string, task: string, match: (text: string) => boolean) {
+export async function nativeStoredNotices(home: Source, session: string, task: string | undefined, match: (text: string) => boolean) {
   return (await nativeNoticeCandidates(home, session, task, match)).filter((row) => {
     const data = object(JSON.parse(row.data))
     const meta = object(data.metadata)
