@@ -1142,3 +1142,68 @@ test("notice banner: only the latest choice opens, should an earlier one's famil
     fake.release.resolve()
   }
 })
+
+// Review M3 (asks-questions): a question announced while its session's form list is being read stays listed when the
+// older snapshot arrives without it, and the command opens it rather than saying nothing is waiting.
+for (const flavour of ["older", "fresh"] as const)
+  test(`notice banner: a question created during its list read stays after the ${flavour} snapshot`, async () => {
+    const release = Promise.withResolvers<void>()
+    const holding = Promise.withResolvers<void>()
+    const asked = {
+      id: "frm_during",
+      sessionID: DEEP.root,
+      title: "Questions",
+      fields: [{ key: "q0", type: "string" as const, title: "Decide the filing date", description: DEEP_QUESTION }],
+    }
+    const session = (id: string, title: string) => ({ ...info(id, title, { agent: "build" }), location: { directory } })
+    const sessions = [session(DEEP.viewer, "Viewer work"), session(DEEP.root, "Remote root")]
+    const reads = { count: 0 }
+    const fetch = async (url: URL) => {
+      const route = url.pathname
+      if (route === "/api/session/active") return json({ data: { [DEEP.root]: { type: "running" } } })
+      if (route === "/api/session" && url.searchParams.has("parentID")) return json({ data: [], cursor: {} })
+      const match = /^\/api\/session\/(ses_[^/]+)(?:\/([^/]+))?$/.exec(route)
+      const found = match && sessions.find((item) => item.id === match[1])
+      if (!found) return undefined
+      if (!match![2]) return json({ data: found })
+      if (match![2] === "message") return json({ data: [], cursor: {} })
+      if (match![2] === "permission" || match![2] === "inbox") return json({ data: [] })
+      if (match![2] !== "form" || found.id !== DEEP.root) return json({ data: [] })
+      if (++reads.count > 1) return json({ data: [asked] })
+      holding.resolve()
+      await release.promise
+      return json({ data: flavour === "fresh" ? [asked] : [] })
+    }
+    await using app = await createAppFixture({
+      width: 120,
+      height: 35,
+      args: { sessionID: DEEP.viewer },
+      config: deepConfig,
+      fetch,
+    })
+    try {
+      await app.ready
+      await holding.promise
+      // Typed as the event feed's own (a plain literal widens its IDs and field kinds).
+      app.events.emit({
+        ...announced(2, { id: asked.id, sessionID: asked.sessionID }),
+        location: { directory },
+        data: { form: asked },
+      } as Parameters<typeof app.events.emit>[0])
+      await app.waitForFrame((value) => deepRows(value).some((line) => line.includes("Decide the filing")), {
+        maxPasses: 120,
+      })
+      release.resolve()
+      await Bun.sleep(350)
+      expect(deepRows(app.captureCharFrame()).some((line) => line.includes("Decide the filing"))).toBe(true)
+      app.mockInput.pressKey("F7")
+      const after = await app.waitForFrame(
+        (value) => value.includes(DEEP_QUESTION) || value.includes("No questions waiting"),
+        { maxPasses: 120 },
+      )
+      expect(after).toContain(DEEP_QUESTION)
+      expect(after).not.toContain("No questions waiting")
+    } finally {
+      release.resolve()
+    }
+  })

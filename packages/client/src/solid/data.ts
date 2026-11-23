@@ -379,6 +379,11 @@ export function createData(config: CreateDataInput) {
   // while its permission list is being read, as the inbox read keeps its own (`pendingUpdates`). Only the current read
   // for a session records; it is dropped when that read ends, so nothing accumulates beyond one read.
   const permissionUpdates = new Map<string, Map<string, PermissionRequest | undefined>>()
+  // ACF CP-ocp-104 (asks-questions review M3): the same for a session's forms, mirroring the permission reader: the
+  // `form.created`, `form.replied` and `form.cancelled` events, and this client's own replies and cancels, that arrive
+  // while the session's form list is being read. Without them an older empty snapshot erased a question announced
+  // during the read, and the pending-asks command said nothing was waiting.
+  const formUpdates = new Map<string, Map<string, FormWithLocation | undefined>>()
 
   function setSessionActive(sessionID: string, status: DataSessionStatus) {
     activeUpdates?.set(sessionID, status)
@@ -428,6 +433,7 @@ export function createData(config: CreateDataInput) {
         if ((!isFormNotFoundError(error) && !isFormAlreadySettledError(error)) || error.id !== input.formID) throw error
       })
       .then(() => {
+        formUpdates.get(input.sessionID)?.set(input.formID, undefined)
         if (!removeForm(input.sessionID, input.formID, ref)) return
         result.session.form.invalidate(input.sessionID, ref)
         void result.session.form.sync(input.sessionID, ref).catch(() => undefined)
@@ -1566,6 +1572,7 @@ export function createData(config: CreateDataInput) {
         return
       case "form.replied":
       case "form.cancelled":
+        formUpdates.get(event.data.sessionID)?.set(event.data.id, undefined)
         removeForm(event.data.sessionID, event.data.id, event.location)
         return
     }
@@ -1627,6 +1634,7 @@ export function createData(config: CreateDataInput) {
         refreshLocation("vcs", result.location.vcs, location)
         break
       case "form.created":
+        formUpdates.get(event.data.form.sessionID)?.set(event.data.form.id, event.data.form)
         if (store.session.form[event.data.form.sessionID]?.some((form) => form.id === event.data.form.id)) break
         setStore("session", "form", event.data.form.sessionID, [
           ...(store.session.form[event.data.form.sessionID] ?? []),
@@ -2395,11 +2403,26 @@ export function createData(config: CreateDataInput) {
               return
             }
             const started = deletionEpoch
-            const list = await api().session.form.list({ sessionID }).catch(evictMissing)
-            if ((deletedAt.get(sessionID) ?? 0) > started) return
-            // ACF: as for permissions, an empty reply over no forms writes nothing.
-            if (list.length === 0 && !store.session.form[sessionID]?.length) return
-            setStore("session", "form", sessionID, list)
+            // ACF CP-ocp-104 (asks-questions review M3): as the permission reader does, record the events that overtake
+            // this read (`formUpdates`). Only global forms are read without it; they belong to no session's list.
+            const updates = new Map<string, FormWithLocation | undefined>()
+            formUpdates.set(sessionID, updates)
+            try {
+              const list = await api().session.form.list({ sessionID }).catch(evictMissing)
+              if ((deletedAt.get(sessionID) ?? 0) > started) return
+              // A form created during the read joins the snapshot and one replied or cancelled during it leaves, once
+              // by ID.
+              const current = new Map<string, FormWithLocation>(list.map((form) => [form.id, form]))
+              updates.forEach((form, id) => {
+                if (form === undefined) current.delete(id)
+                else current.set(id, form)
+              })
+              // ACF: as for permissions, an empty reply over no forms writes nothing.
+              if (current.size === 0 && !store.session.form[sessionID]?.length) return
+              setStore("session", "form", sessionID, [...current.values()])
+            } finally {
+              if (formUpdates.get(sessionID) === updates) formUpdates.delete(sessionID)
+            }
           })
         },
         invalidate(sessionID: string, ref?: LocationRef) {
