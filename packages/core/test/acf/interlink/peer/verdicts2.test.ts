@@ -520,14 +520,16 @@ routes.live(
 )
 
 routes.live(
-  "K-FI-S75: report before linked, sent after; a refused send that wrote a row, or a late report, fails",
+  "K-FI-S75: report committed before linked (witnessed by B's own peers while held), sent after; a refused send that wrote a row, an unwitnessed or late-listed report, or no receipt at A, fails",
   () =>
     Effect.gen(function* () {
       const made = yield* home
+      const holder = yield* session
       const release = NOW + 10_000
       const atB = (created: number, extra: boolean) =>
         Effect.gen(function* () {
           yield* reset(made)
+          yield* peerRow(made.base, { id: T, kind: "task", recipient: holder, state: "stopped", admitted: "read" })
           yield* outItem(made, {
             id: N,
             kind: "notice",
@@ -540,11 +542,36 @@ routes.live(
           if (extra) yield* outItem(made, { id: U, kind: "message", peer_service: A, delivery: "owed", attempts: 0 })
           return yield* rowsNow(made)
         })
+      // B's own `peers` while its resume gate holds (K `classified`, links starting), or after it linked: K's real
+      // status over the owed items committed at that read.
+      const peersAt = (readiness: InterlinkPeerScope.Readiness, owed: readonly (readonly [string, string])[]) =>
+        Effect.gen(function* () {
+          const at = yield* parts(readiness, { validity: validityDouble(() => valid).read })
+          yield* reset(at)
+          for (const [item, kind] of owed)
+            yield* outItem(at, {
+              id: item,
+              kind,
+              ...(kind === "notice" ? { notice_key: "close", task: T } : {}),
+              peer_service: A,
+              delivery: "owed",
+              attempts: 0,
+            })
+          const status = yield* InterlinkPeerStatus.make(at.base, at.sendPart.outbox)
+          return (yield* status.peers()).join("\n")
+        })
+      const witnessed = yield* peersAt("classified", [[N, "notice"]])
       yield* reset(made)
       yield* outItem(made, { id: T, kind: "task", task_state: "stopped" })
+      // A's receipt for B's report carries the item's kind, `notice` (`peer/receive.ts` `keyOf`); the harness helper's
+      // type names only the decided kinds.
+      yield* receipt(made.base, { id: N, kind: "notice" as never, decision: "accepted" })
       const atA = yield* rowsNow(made)
+      yield* reset(made)
+      yield* outItem(made, { id: T, kind: "task", task_state: "stopped" })
+      const noReceipt = yield* rowsNow(made)
       const run = observe({
-        status: { pre: InterlinkText.peer.unready({ type: "starting", since: NOW }, false) },
+        status: { pre: InterlinkText.peer.unready({ type: "starting", since: NOW }, false), "b.held.peers": witnessed },
         rows: { a: atA, b: yield* atB(NOW, false) },
         metadata: {
           t: { id: T, kind: "task", task: T, service: PEER, delivery: "accepted" },
@@ -553,8 +580,26 @@ routes.live(
         facts: { "a.service": A, "b.release.at": release },
       })
       expectPass("K-FI-S75", run)
+      // The witness decides, not the sample: a report whose `time_created` is after the release, witnessed while held,
+      // passes; one sampled before the release but not yet committed at the held read fails.
+      expectPass("K-FI-S75", withRows(run, { b: yield* atB(release + 1, false) }))
+      expectFail(
+        "K-FI-S75",
+        withStatus(run, { "b.held.peers": yield* peersAt("classified", []) }),
+        "its peers listed T's one close report owed",
+      )
+      expectFail(
+        "K-FI-S75",
+        withStatus(run, { "b.held.peers": yield* peersAt("classified", [[U, "message"]]) }),
+        "its peers listed T's one close report owed",
+      )
+      expectFail(
+        "K-FI-S75",
+        withStatus(run, { "b.held.peers": yield* peersAt("linked", [[N, "notice"]]) }),
+        "links starting",
+      )
+      expectFail("K-FI-S75", withRows(run, { a: noReceipt }), "A: its receipt for that report accepted")
       expectFail("K-FI-S75", withRows(run, { b: yield* atB(NOW, true) }), "the refused send wrote nothing")
-      expectFail("K-FI-S75", withRows(run, { b: yield* atB(release + 1, false) }), "written before linked")
       expectFail(
         "K-FI-S75",
         withStatus(run, { pre: InterlinkText.peer.unready({ type: "links-off", since: NOW, cause: "x" }, false) }),
@@ -1224,6 +1269,130 @@ routes.live(
 )
 
 routes.live(
+  "K-FI-NH12 (f): owed while off and sent once after; t2's close reaches B's caller in either designed order; a receipt written while off, a report missing at B, or two closes that woke, fails",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* home
+      const caller = yield* session
+      const [t1, t2, t3, r1, n2] = [T, U, S, id("R1"), N]
+      // A while off, and after relinking: its return for t1 and its Stop's report for t2, owed, then sent once.
+      const atA = (delivery: "owed" | "accepted", attempts: number, decidedWhileOff = false) =>
+        Effect.gen(function* () {
+          yield* reset(made)
+          yield* outItem(made, { id: r1, kind: "return", task: t1, delivery, attempts })
+          yield* outItem(made, { id: n2, kind: "notice", task: t2, notice_key: "close", delivery, attempts })
+          if (decidedWhileOff) yield* receipt(made.base, { id: t3, kind: "task", decision: "accepted" })
+          return yield* rowsNow(made)
+        })
+      const off = yield* atA("owed", 0)
+      const after = yield* atA("accepted", 1)
+      // B in each order, every input through K's producers and native's real admission and promotion (B's caller ran
+      // a turn, so each row's `payload` is cleared): A's report under its own ID, its text in K's words
+      // (`InterlinkText.peer.closed`, with the merge's history label when passive), and in the reconcile-first order
+      // the round's notice from K's own producer (`rowPart.notice`), filed under the page's first task, t1.
+      const report = (passive: boolean, at: number, reportID = n2) =>
+        Effect.gen(function* () {
+          const text = InterlinkText.peer.closed(t2, "FixtureA", "stopped")
+          const history = passive ? ` ${InterlinkText.peer.history.earlier}` : ""
+          yield* local(made, {
+            id: reportID,
+            kind: "notice",
+            notice: "stopped",
+            task: t2,
+            sender_session: null,
+            recipient_session: caller,
+            admitted: "pending",
+            time_created: at,
+            peer_service: PEER,
+            peer_context: CONTEXT,
+            payload: {
+              type: "synthetic",
+              text: `[Interlink notice · from FixtureA · task ${t2}]${history}\n${text}`,
+              description: "Interlink: notice FixtureA",
+              metadata: {},
+              delivery: "steer",
+              wake: !passive,
+            },
+          })
+          yield* delivered(made, caller, reportID)
+        })
+      const round = (at: number, passive = false) =>
+        Effect.gen(function* () {
+          const notice = yield* made.rowPart.notice({
+            kind: "delivery",
+            recipient: caller,
+            task: t1 as never,
+            text: InterlinkText.peer.reconciled("FixtureA", NOW, [
+              InterlinkText.peer.reconcile.closed(t2, "stopped", NOW),
+            ]),
+            passive,
+            bare: true,
+          })
+          yield* setRow(made, notice, { time_created: at })
+          yield* delivered(made, caller, notice)
+        })
+      const atB = (
+        order:
+          | "report"
+          | "reconcile"
+          | "both"
+          | "late-round"
+          | "quiet-round"
+          | "passive-only"
+          | "missing"
+          | "elsewhere",
+      ) =>
+        Effect.gen(function* () {
+          yield* reset(made)
+          // Each order is its own home: native's record of an earlier order's report under the same ID goes too.
+          for (const table of [SessionInboxTable, SessionMessageTable])
+            yield* made.base.db
+              .delete(table)
+              .where(inArray(table.id, [n2, Q] as never))
+              .run()
+              .pipe(Effect.orDie)
+          yield* outItem(made, { id: t1, kind: "task", task_state: "returned", local_session: caller })
+          yield* outItem(made, { id: t2, kind: "task", task_state: "stopped", local_session: caller })
+          yield* outItem(made, { id: t3, kind: "task", local_session: caller })
+          if (order === "report" || order === "both") yield* report(false, NOW + 1_000)
+          if (order === "passive-only") yield* report(true, NOW + 1_000)
+          if (order === "elsewhere") yield* report(false, NOW + 1_000, Q)
+          if (order === "reconcile" || order === "late-round" || order === "quiet-round") {
+            yield* round(order === "late-round" ? NOW + 2_000 : NOW, order === "quiet-round")
+            yield* report(true, NOW + 1_000)
+          }
+          if (order === "both") yield* round(NOW + 2_000)
+          return yield* rowsNow(made)
+        })
+      const run = observe({
+        status: { "off.own": words.links({ type: "links-off", since: NOW, cause: "" }) },
+        rows: { "a.off": off, a: after, b: yield* atB("report") },
+        metadata: Object.fromEntries(
+          [
+            ["t1", t1],
+            ["t2", t2],
+            ["t3", t3],
+          ].map(([name, task]) => [name!, { id: task, kind: "task", task, service: A, delivery: "accepted" }]),
+        ),
+      })
+      expect(expectPass("K-FI-NH12 (f)", run).checks.at(-1)).toContain("B, report first")
+      const reconciledFirst = withRows(run, { b: yield* atB("reconcile") })
+      expect(expectPass("K-FI-NH12 (f)", reconciledFirst).checks.at(-1)).toContain("B, reconcile first")
+      expectFail(
+        "K-FI-NH12 (f)",
+        withRows(run, { "a.off": yield* atA("owed", 0, true) }),
+        "no receipt at A for B's new task",
+      )
+      expectFail("K-FI-NH12 (f)", withRows(run, { b: yield* atB("missing") }), "A's report recorded under its own ID")
+      expectFail("K-FI-NH12 (f)", withRows(run, { b: yield* atB("elsewhere") }), "A's report recorded under its own ID")
+      expectFail("K-FI-NH12 (f)", withRows(run, { b: yield* atB("both") }), "B, reconcile first")
+      expectFail("K-FI-NH12 (f)", withRows(run, { b: yield* atB("late-round") }), "B, reconcile first")
+      expectFail("K-FI-NH12 (f)", withRows(run, { b: yield* atB("quiet-round") }), "B, reconcile first")
+      expectFail("K-FI-NH12 (f)", withRows(run, { b: yield* atB("passive-only") }), "B, report first")
+    }),
+)
+
+routes.live(
   "K-FI-NH10 exposed over K's real expiry: may-have-reached, never not-delivered; an unexposed item, two notices, or B holding the task fails",
   () =>
     Effect.gen(function* () {
@@ -1356,8 +1525,14 @@ routes.live(
       // What each home is told, by case: the producer and the cause the run's state gives it.
       const told: Record<string, Partial<Record<"a" | "b" | "copy", readonly string[]>>> = {
         "K-FI-NH12 (c)": { a: [ended("other")] },
-        // A Stop stores no reason, so B, t2's caller on another service, reads A's report with none.
-        "K-FI-NH12 (f)": { b: [peer.closed(T, "FixtureA", "stopped")] },
+        // A Stop stores no reason, so B, t2's caller on another service, reads A's report with none; or, when a reconcile
+        // round lands first, the round's notice wakes it. Both orders' texts are checked below.
+        "K-FI-NH12 (f)": {
+          b: [
+            peer.closed(T, "FixtureA", "stopped"),
+            peer.reconciled("FixtureA", NOW, [peer.reconcile.closed(T, "stopped", NOW)]),
+          ],
+        },
         "K-FI-NH7 / BARRIER / H2a: commit": { a: [ended("other")] },
         "K-FI-NH7 / BARRIER / H2a: interrupt": { a: [ended("other")] },
         "K-FI-S83": { a: [peer.outcome.ended(item, "FixtureB", NOW, true, "other")], b: [ended("other")] },
@@ -1383,7 +1558,68 @@ routes.live(
       for (const other of [ended("peer"), ended("other"), peer.outcome.copied([T])])
         expect(other.toLowerCase()).not.toContain(lower)
       expect(ended("copy")).not.toContain("was cancelled")
+      // NH12 (f)'s cue at B is met in either designed order: in A's report and in a round's notice alike, never only in
+      // native's notice to a local caller.
+      const stop = cues.find((cue) => cue.name === "K-FI-NH12 (f)" && cue.home === "b")!
+      for (const text of told["K-FI-NH12 (f)"]!.b!) expect(text).toContain(stop.to)
     }),
+)
+
+routes.live(
+  "K-FI-NH7 / BARRIER / H2a's plans: the helper runs once under the held decision and once after its witnessed commit, never in the background; the interrupt side's B makes no early retry",
+  () =>
+    Effect.sync(() => {
+      const steps = plans["K-FI-NH7 / BARRIER / H2a: commit"].steps
+      const at = (match: (step: Step) => boolean) => steps.findIndex(match)
+      const armed = (cut: string) =>
+        at((step) => step.step === "arm" && step.home === "a" && step.cut.cut === cut && step.cut.action === "hold")
+      const reached = (cut: string) => at((step) => step.step === "reached" && step.home === "a" && step.cut === cut)
+      const released = (cut: string) => at((step) => step.step === "release" && step.home === "a" && step.cut === cut)
+      const helper = (as: string) => at((step) => step.step === "helper" && step.as === as)
+      const sent = at((step) => step.step === "call" && step.as === "t")
+      const [tx, admit] = ["k.tx.before-commit", "il.admit.after-enqueue"]
+      const order = [
+        armed(tx),
+        armed(admit),
+        sent,
+        reached(tx),
+        helper("helper"),
+        released(tx),
+        reached(admit),
+        helper("helper.retried"),
+        released(admit),
+      ]
+      expect(order.every((index) => index >= 0)).toBe(true)
+      expect(order).toEqual([...order].sort((x, y) => x - y))
+      // One try each: no background run, no conditional retry, no wait for a helper.
+      expect(
+        steps.filter(
+          (step) => step.step === "helper-done" || (step.step === "helper" && (step.background || step.when)),
+        ),
+      ).toEqual([])
+      const b = plans["K-FI-NH7 / BARRIER / H2a: interrupt"].setup.b
+      expect(b?.boot?.settings?.peer).toMatchObject({ retrySteps: [], retryEveryMs: 600_000 })
+    }),
+)
+
+routes.live("K-FI-S75's plan reads B's own peers while its resume gate holds, before the release's clock", () =>
+  Effect.sync(() => {
+    const steps = plans["K-FI-S75"].steps
+    const gate = "k.resume.before-gate"
+    const reached = steps.findIndex((step) => step.step === "reached" && step.home === "b" && step.cut === gate)
+    const witness = steps.findIndex(
+      (step) =>
+        step.step === "until" &&
+        step.home === "b" &&
+        step.as === "b.held.peers" &&
+        step.args["mode"] === "peers" &&
+        "items" in step.until &&
+        step.until.items === 1,
+    )
+    const clock = steps.findIndex((step) => step.step === "clock" && step.as === "b.release.at")
+    const released = steps.findIndex((step) => step.step === "release" && step.home === "b" && step.cut === gate)
+    expect(reached >= 0 && reached < witness && witness < clock && clock < released).toBe(true)
+  }),
 )
 
 routes.live(

@@ -432,64 +432,8 @@ routes.live(
     }),
 )
 
-routes.live("K-FI-NH12 (f): owed while off and sent once after; a receipt written while off fails", () =>
-  Effect.gen(function* () {
-    const made = yield* parts("classified", { validity: validityDouble(() => valid).read })
-    const report = (delivery: "owed" | "accepted", attempts: number) =>
-      Effect.gen(function* () {
-        yield* reset(made)
-        yield* outItem(made, { id: "msg_000000000000FixtureHRet002", kind: "return", task: TASK, delivery, attempts })
-        yield* outItem(made, {
-          id: "msg_000000000000FixtureHNote01",
-          kind: "notice",
-          task: OTHER,
-          notice_key: "close",
-          delivery,
-          attempts,
-        })
-        return yield* snapshot(made)
-      })
-    const off = yield* report("owed", 0)
-    const after = yield* report("accepted", 1)
-    yield* reset(made)
-    yield* outItem(made, { id: TASK, kind: "task", task_state: "returned" })
-    yield* outItem(made, { id: OTHER, kind: "task", task_state: "stopped" })
-    yield* outItem(made, { id: LATE, kind: "task" })
-    const atB = yield* snapshot(made)
-    yield* reset(made)
-    yield* outItem(made, {
-      id: "msg_000000000000FixtureHRet002",
-      kind: "return",
-      task: TASK,
-      delivery: "owed",
-      attempts: 0,
-    })
-    yield* outItem(made, {
-      id: "msg_000000000000FixtureHNote01",
-      kind: "notice",
-      task: OTHER,
-      notice_key: "close",
-      delivery: "owed",
-      attempts: 0,
-    })
-    yield* receipt(made.base, { id: LATE, kind: "task", decision: "accepted" })
-    const decidedWhileOff = yield* snapshot(made)
-    const run = observe({
-      status: { "off.own": words.links({ type: "links-off", since: NOW, cause: "" }) },
-      rows: { "a.off": off, a: after, b: atB },
-      metadata: { t1: metadata.launch(TASK), t2: metadata.launch(OTHER), t3: metadata.launch(LATE) },
-    })
-    expectPass("K-FI-NH12 (f)", run)
-    expectFail(
-      "K-FI-NH12 (f)",
-      observe({ ...run, rows: { ...run.rows, "a.off": decidedWhileOff } }),
-      "no receipt at A for B's new task",
-    )
-  }),
-)
-
 routes.live(
-  "K-FI-NH7 / BARRIER / H2a over K's real end: the commit and interrupt sides pass; a helper that published before the release, a receipt on the interrupted side, or a warm task the end left open, fails",
+  "K-FI-NH7 / BARRIER / H2a over K's real end: the commit and interrupt sides pass; a helper that published under the held decision, a retry that did not publish, a receipt on the interrupted side, or a warm task the end left open, fails",
   () =>
     Effect.gen(function* () {
       const made = yield* parts("classified", { validity: validityDouble(() => valid).read })
@@ -497,17 +441,19 @@ routes.live(
       const commit = observe({
         rows: { a: after },
         metadata: { t: metadata.launch(TASK, "service-fixture-a") },
-        facts: { "b.service": PEER, "helper.result": "retired", "helper.before-release": false },
+        facts: { "b.service": PEER, "helper.result": "busy", "helper.retried.result": "retired" },
       })
       expectPass("K-FI-NH7 / BARRIER / H2a: commit", commit)
-      expectPass(
+      // The old green branch: a publication that did not answer busy under the hold is no barrier evidence.
+      expectFail(
         "K-FI-NH7 / BARRIER / H2a: commit",
-        observe({ ...commit, facts: { ...commit.facts, "helper.result": "busy", "helper.retried.result": "retired" } }),
+        observe({ ...commit, facts: { ...commit.facts, "helper.result": "retired" } }),
+        "the helper's publication answered busy",
       )
       expectFail(
         "K-FI-NH7 / BARRIER / H2a: commit",
-        observe({ ...commit, facts: { ...commit.facts, "helper.before-release": true } }),
-        "published only after A's commit",
+        observe({ ...commit, facts: { ...commit.facts, "helper.retried.result": "busy" } }),
+        "the helper's retry published the retirement",
       )
       // The interrupt side: the warm task A's holder kept open is the one the end cancelled; the interrupted one left
       // nothing.
