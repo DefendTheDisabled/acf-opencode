@@ -151,8 +151,19 @@ export async function verifyHome(run: Run, home: Home) {
     throw new Error("Service config changed; exact loopback and saved environment not verified")
 }
 
-export function cliArgv(run: Run, script: string, args: readonly string[]) {
-  const cli = path.join(run.build, "packages", "cli")
+/** The prepared source a launch runs: the build under test, or the run's separately verified pre-K source. */
+export function sourceOf(run: Run, build?: "pre-K") {
+  if (build === undefined) return run.build
+  requireBuild(run.prek, "This run has no verified pre-K source")
+  return run.prek.build
+}
+
+function requireBuild<T>(value: T | undefined, message: string): asserts value is T {
+  if (value === undefined) throw new Error(message)
+}
+
+export function cliArgv(run: Run, script: string, args: readonly string[], build?: "pre-K") {
+  const cli = path.join(sourceOf(run, build), "packages", "cli")
   const file = path.join(cli, script)
   if (!beneath(cli, file)) throw new Error("Entry must belong to the prepared CLI")
   return [
@@ -241,6 +252,8 @@ export type Owned = {
 export type Launch = {
   readonly argv: string[]
   readonly entry: string
+  /** `pre-K`: the run's verified pre-K source (K's downgrade plans). Otherwise the build under test. */
+  readonly build?: "pre-K"
   readonly ipc?: (message: unknown, subprocess: Bun.Subprocess) => void
   readonly begin?: (child: Owned) => Promise<void>
 }
@@ -272,10 +285,12 @@ export class Homes {
   }
 
   async #spawn(home: Home, launch: Launch) {
-    const { argv, entry: expectedEntry, ipc, begin } = launch
+    const { argv, entry: expectedEntry, ipc, begin, build } = launch
     if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
     await verifyHome(this.run, home)
-    if (argv[0] !== this.run.bun || !argv.includes(expectedEntry) || !beneath(this.run.build, expectedEntry))
+    // A pre-K launch is the plain managed start only: no IPC, no pre-effect hook, its own verified source.
+    if (build !== undefined && (ipc || begin)) throw new Error("A pre-K launch takes no fixture IPC or hook")
+    if (argv[0] !== this.run.bun || !argv.includes(expectedEntry) || !beneath(sourceOf(this.run, build), expectedEntry))
       throw new Error("Spawn does not name the exact prepared entry and runtime")
     await canonical(expectedEntry, "file")
     const stem = path.join(this.run.privateDir, `${home.name}-${randomUUID()}`)
@@ -308,6 +323,7 @@ export class Homes {
           pid: child.pid,
           birth: owned.birth,
           birthFailure: owned.birthFailure,
+          build: build === undefined ? { name: "under test", pin: this.run.pin } : { name: build, pin: this.run.prek?.pin },
           expectedEntry,
           argv,
           roots: home.roots,
@@ -351,6 +367,20 @@ export class Homes {
     )
     this.#recentBoot.set(home, child)
     return child
+  }
+
+  /**
+   * K's downgrade boot: the pre-K source's ordinary managed start (`serve --service`) on this home's own roots, port,
+   * password and database, the way K's §15.1 boot ran it. The same registration and authenticated ready checks apply.
+   */
+  preK(home: Home): Launch {
+    if (!this.#homes.has(home)) throw new Error("Home was not created by this controller")
+    const script = "src/index.ts"
+    return {
+      argv: cliArgv(this.run, script, ["serve", "--service"], "pre-K"),
+      entry: path.join(sourceOf(this.run, "pre-K"), "packages", "cli", script),
+      build: "pre-K",
+    }
   }
 
   /** The exact launched child's registration and authenticated readiness; once per launch. */

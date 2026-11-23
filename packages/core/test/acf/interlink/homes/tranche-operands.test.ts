@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { plans, type Plan, type Step } from "../peer/h/plans"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
-  resolvePlanArgs, selectedPlan, selectedSide, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateH2c, wakeBoot,
+  downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateDowngrade, validateH2c, wakeBoot,
   windowPlan } from "./tranche-operands"
 
 /** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
@@ -194,4 +194,51 @@ test("observer windows distinguish the same cut on the correct home, named mark 
   expect(windowPlan("K-H-WAITING control", "after")).toBeUndefined()
   expect(windowPlan("K-FI-H2d held", "resolved")).toBeUndefined()
   expect(windowPlan("K-H-WAITING restored", "armed")).toBeUndefined()
+})
+
+test("K's downgrade plans: the reviewed sequences pass; a moved pre-K boot, changed window, revert or setup is refused", () => {
+  const downgrade = ["h-r1h2", "h-r1h2-hazard", "h-r1h2-done", "h-nh4p", "h-ctl6"] as const
+  for (const suite of downgrade) {
+    const plan = selectedPlan(suite)
+    expect(downgradeFamily(plan.case)).toBe(true)
+    expect(() => validateDowngrade(plan)).not.toThrow()
+  }
+  expect(downgrade.map((suite) => preKPermit(initialCases[suite]) ?? "none")).toEqual(["checked", "bypass", "none", "checked", "bypass"])
+  expect(plannedCrash("K-FI-R1H2")).toEqual({ home: "b", cut: "k.tx.before-commit" })
+  expect(plannedCrash("K-FI-R1H2 hazard")).toEqual({ home: "b", cut: "k.tx.before-commit" })
+  expect(plannedCrash("K-FI-NH4 (p)")).toBeUndefined()
+  // The pre-K boot moved before K's downgrade reading.
+  expect(() => validateDowngrade(changed("K-FI-R1H2", (steps) => {
+    const boot = at(steps, (step) => step.step === "start" && step.boot?.build === "pre-K")
+    const [moved] = steps.splice(boot, 1)
+    steps.splice(at(steps, (step) => step.step === "until" && step.as === "b.done"), 0, moved!)
+  }))).toThrow()
+  // The pre-K boot's window shortened.
+  expect(() => validateDowngrade(changed("K-FI-NH4 (p)", (steps) => {
+    const index = steps.findLastIndex((step) => step.step === "elapse")
+    steps[index] = { ...steps[index], ms: 1_000 } as Step
+  }))).toThrow()
+  // The revert staged at another message, or committed first.
+  expect(() => validateDowngrade(changed("K-FI-NH4 (p)", (steps) => {
+    const index = at(steps, (step) => step.step === "revert")
+    steps[index] = { ...steps[index], at: "Fixture NH4 message" } as Step
+  }))).toThrow()
+  expect(() => validateDowngrade(changed("K-FI-NH4 (p)", (steps) => {
+    const index = at(steps, (step) => step.step === "revert")
+    steps[index] = { step: "revert", home: "b", session: "b.r", action: "commit" }
+  }))).toThrow()
+  // NH4 (p)'s B sample age changed.
+  const aged = structuredClone(plans["K-FI-NH4 (p)"]) as Plan
+  ;(aged.setup as { b: unknown }).b = { state: "linked", boot: { settings: { peer: { sampleAgeMs: 30_000 } } } }
+  expect(() => validateDowngrade(aged)).toThrow()
+  // K-CTL-6's Stop before its held prompt.
+  expect(() => validateDowngrade(changed("K-CTL-6", (steps) => {
+    const stop = at(steps, (step) => step.step === "stop-session")
+    const [moved] = steps.splice(stop, 1)
+    steps.splice(at(steps, (step) => step.step === "prompt"), 0, moved!)
+  }))).toThrow()
+  // A pre-K boot added to a plan outside the downgrade family.
+  expect(() => validateDowngrade(changed("K-FI-S72", (steps) => {
+    steps.push({ step: "start", home: "b", boot: { build: "pre-K" } })
+  }))).toThrow()
 })

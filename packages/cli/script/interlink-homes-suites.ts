@@ -37,7 +37,15 @@ export const initialCases = {
   "h-check-1": "K-H-CHECK-1",
   "h-check-1-control": "K-H-CHECK-1 control",
   "h-check-2": "K-H-CHECK-2",
+  "h-r1h2": "K-FI-R1H2",
+  "h-r1h2-hazard": "K-FI-R1H2 hazard",
+  "h-r1h2-done": "K-FI-R1H2 done",
+  "h-nh4p": "K-FI-NH4 (p)",
+  "h-ctl6": "K-CTL-6",
 } as const
+
+/** K's downgrade plans: their runs also name the verified pre-K source. */
+export const preKSuites: readonly string[] = ["h-r1h2", "h-r1h2-hazard", "h-nh4p", "h-ctl6"]
 
 export type InitialSuite = keyof typeof initialCases
 const standalone = ["pilot", "pair", "smoke", "n-registry-control", "n-address-control", "corpus", "corpus-unrecorded"] as const

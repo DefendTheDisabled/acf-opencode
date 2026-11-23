@@ -7,12 +7,12 @@ import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { offline, type KRows } from "../peer/h/read"
 import { H2C_STAGE_MS, H2D_CLOCK_STEP_TOLERANCE_MS, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
 import { seeds } from "../peer/h/seeds"
-import { links, meets, verdicts, type Observation } from "../peer/h/verdicts"
+import { downgradeAllowed, links, meets, verdicts, type Observation } from "../peer/h/verdicts"
 import {
   armTool, type Attested, attestedRecord, canonicalJSON, countedNotices, firstTurn, fixtureProjectID, idle, liveNoticeFacts, nativeNotice,
   nativeNoticeCandidates, nativeNoticeReceipt,
-  nativePeerRecipient, nativeStoredNotices, probeReservedSession, prompt, requireFact, seen, session, settleTool,
-  startedInProject, stopFixtureTurn, stoppedAttestation, stoppedRestartReceipt, waitForFirstNoSend,
+  nativePeerRecipient, nativeStoredNotices, outboxDelivery, probeReservedSession, prompt, requireFact, revertSession, seen, session, settleTool,
+  startedInProject, stopFixtureTurn, stoppedAttestation, stoppedRestartReceipt, userMessageByText, waitForFirstNoSend,
 } from "./assert"
 import { type ClockBeacon, controlled, countedCuts, type enrolledReference, holdRegistry, holdRegistryStopped, laterProfileEnd,
   liveIncarnation, peerHelper, signedFixtureAddress, windowCuts } from "./control"
@@ -27,7 +27,8 @@ import {
   ClockWatch, type Clocks, type derivedFact, judgeOrder, pairGuard, STOPPED_TIME_TOLERANCE_MS, storedIDs, type StoredIDs, storedTimes,
   timedOutcome, type TimedFact, watchSummary,
 } from "./stopped-times"
-import { failureFact, foundSession, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut, resolvePlanArgs,
+import { downgradeFamily, failureFact, foundSession, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
+  preKPermit, receiverCrashCut, resolvePlanArgs,
   s74LocalProbes, s74PeerProbes, selectedSide, steppedExchange, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
@@ -42,10 +43,14 @@ const s74 = "K-FI-S74"
 const s75 = "K-FI-S75"
 const h2cCase = "K-FI-H2c"
 const check2Case = "K-H-CHECK-2"
+const r1h2Hazard = "K-FI-R1H2 hazard"
+const ctl6 = "K-CTL-6"
+/** K's downgrade plans: B's own local prompts (exact plain cues); every other B input there is A's peer task or start. */
+const downgradeLocalPrompts = new Set(["Fixture NH4 first", "Fixture CTL6 busy"])
 const h2cClocks = ["free.start", "free.end", "held.start", "held.end"] as const
 const strictCue = (name: Plan["case"]) => exactCohort.has(name) || listenerLossSide(name) !== undefined || isH2d(name) ||
   isR1m1(name) || waitingCase(name) !== undefined || plannedCrash(name) !== undefined || name === knownEnd || name === h2cCase ||
-  name === check2Case
+  name === check2Case || downgradeFamily(name)
 type Session = { readonly side: Side; readonly id: string }
 type Booted = { readonly child: Owned; readonly carrier: Carrier; readonly cuts: readonly Cut[] }
 type QuietWindow = {
@@ -163,6 +168,18 @@ export class TrancheDriver {
   /** S74/S75: the controller's continuous wall-clock watch, for every timed comparison (CP-ocp-115 §30). */
   readonly #watch?: ClockWatch
   #check1?: { readonly item: string; readonly recipient: string; readonly context: string; readonly admission: string; readonly record: string }
+  /** K's downgrade plans: the pre-K child while it runs (a plain native boot, never a carrier boot). */
+  readonly #preK = new Map<Side, Owned>()
+  #preKBoots = 0
+  /** Each home's last graceful stop of a boot, and its last named `peers` reading with the boot it was read on. */
+  readonly #stopPaths = new Map<Side, { readonly child: Owned; readonly path: string }>()
+  readonly #peersReadings = new Map<Side, { readonly as: string; readonly child: Owned; readonly text: string }>()
+  /** R1H2's hazard: the reserved start's first turn and title, which the pre-K boot's native finisher runs. */
+  #preKStart?: { readonly reply: Response; readonly title: string }
+  /** K-CTL-6: the user's native Stop on the pre-K build, answered after its held reply is released. */
+  #ctl6Stop?: { readonly held: Response; readonly requestedAt: number; readonly answer: Promise<{ value: StopOutcome } | { error: unknown }> }
+  /** NH4 (p): the staged revert's exact boundary and native's answers. */
+  #revert?: { readonly messageID: string; readonly staged: unknown; committed?: unknown }
   #serial = 0
 
   constructor(homes: Homes, model: Model, installed: Readonly<Record<Side, Installed>>, caseID: Plan["case"]) {
@@ -196,7 +213,8 @@ export class TrancheDriver {
   }
 
   async start(side: Side, boot?: Boot, as?: string) {
-    requireFact(!this.boots.has(side), "The planned start would reuse a running child")
+    if (boot?.build !== undefined) return this.startPreK(side, boot, as)
+    requireFact(!this.boots.has(side) && !this.#preK.has(side), "The planned start would reuse a running child")
     // H2c alone names its boots: `<as>.ready.ms` and `<as>.lag.ms`, by the same instrument on both boots.
     const timed = as !== undefined
     requireFact(!timed || (this.caseID === h2cCase && side === "b" && (as === "free" || as === "held") &&
@@ -259,7 +277,109 @@ export class TrancheDriver {
     this.#crashDatabase.delete(side)
   }
 
+  /**
+   * K's downgrade boot (CP-ocp-113 §15.1): the pre-K source's plain managed start on B's own roots and database. A
+   * `checked` permit needs K's own downgrade predicate allowed (`downgradeAllowed`) on the named `b.done` reading of
+   * B's last K-aware boot, stopped cleanly since; a `bypass` is the plan's labelled unsafe boot.
+   */
+  private async startPreK(side: Side, boot: Boot, as?: string) {
+    const permit = preKPermit(this.caseID)
+    const prek = this.homes.run.prek
+    requireFact(permit && prek && side === "b" && as === undefined && boot.build === "pre-K" && Object.keys(boot).join() === "build" &&
+      !this.boots.has(side) && !this.#preK.has(side) && !this.#held.has(side) && !this.#unready.has(side),
+      "Only K's downgrade plans boot B on the run's verified pre-K source")
+    const home = this.home(side)
+    const database = await this.homes.offlineDatabase(home)
+    const crashed = this.#crashDatabase.get(side)
+    if (crashed !== undefined) requireFact(database === crashed, "The pre-K boot must keep the exact stopped fixture database")
+    let reading: { readonly as: string; readonly text: string } | undefined
+    if (permit === "checked") {
+      const last = this.#peersReadings.get(side)
+      const stopped = this.#stopPaths.get(side)
+      requireFact(last?.as === "b.done" && last.text === this.status["b.done"] && downgradeAllowed(last.text) &&
+        stopped?.child === last.child && stopped.path === "registration",
+        "The pre-K boot needs K's downgrade check allowed on B's last K-aware boot, stopped cleanly since")
+      reading = { as: last.as, text: last.text }
+    }
+    const child = await this.homes.start(home, this.homes.preK(home))
+    this.#preK.set(side, child)
+    this.#crashDatabase.delete(side)
+    this.#stopped.delete(side)
+    this.facts[`${side}.prek.permit`] = permit
+    this.facts[`${side}.prek.pin`] = prek.pin
+    await writeNew(path.join(this.homes.run.privateDir, `prek-boot-${++this.#preKBoots}.json`), {
+      side, permit, reading, database, pin: prek.pin, pid: child.process.pid, birth: child.birth,
+    })
+  }
+
+  private async stopPreK(side: Side) {
+    const child = this.#preK.get(side)
+    requireFact(child && !this.#held.has(side), "Expected this home's running pre-K child")
+    if (this.caseID === r1h2Hazard) await this.provePreKStart()
+    if (this.caseID === ctl6) requireFact(!this.#ctl6Stop, "K-CTL-6's native Stop must be answered before B stops")
+    const stopPath = await this.homes.stop(child)
+    this.facts[`${side}.prek.stop`] = stopPath
+    this.#preK.delete(side)
+    this.#stopped.set(side, child)
+    this.#stopPaths.set(side, { child, path: stopPath })
+  }
+
+  /** R1H2's hazard: the pre-K build's native finisher created the reserved start's session and ran its first turn. */
+  private async provePreKStart() {
+    const start = this.#preKStart
+    requireFact(start?.reply.recipient && start.reply.text && !start.reply.consumed, "Missing the hazard start's first turn")
+    const home = this.home("b")
+    await seen(this.model, start.title, 30_000)
+    await seen(this.model, start.reply.label, 30_000)
+    await idle(home, start.reply.recipient)
+    await firstTurn(home, start.reply.recipient, "Fixture H start title", start.reply.text)
+    start.reply.consumed = true
+    await writeNew(path.join(this.homes.run.privateDir, "prek-hazard-start.json"), {
+      recipient: start.reply.recipient, item: outcomeItem(this.metadata, "s"),
+    })
+    this.#preKStart = undefined
+  }
+
+  /** K-CTL-6: the user's Stop on the pre-K build, on B's exact held fixture turn. */
+  private async beginCtl6Stop(recipient: string) {
+    const held = this.#pending("b", "Fixture CTL6 busy")
+    requireFact(this.caseID === ctl6 && this.#preK.has("b") && !this.#ctl6Stop && held?.recipient === recipient && held.unhold,
+      "Only K-CTL-6's held turn on the pre-K build receives the native Stop")
+    await seen(this.model, held.label)
+    this.#ctl6Stop = { held, requestedAt: Date.now(), answer: stopFixtureTurn(this.home("b"), recipient).then(
+      (value) => ({ value }), (error: unknown) => ({ error }),
+    ) }
+  }
+
+  private async settleCtl6Stop(held: Response) {
+    const stop = this.#ctl6Stop
+    requireFact(stop?.held === held && held.recipient, "The released hold is not K-CTL-6's stopped turn")
+    const answer = await stop.answer
+    if ("error" in answer) throw answer.error
+    // Nothing cuts the pre-K child here: native answers its own Stop.
+    requireFact(answer.value.result === "interrupted", "The pre-K build's native Stop must answer interrupted")
+    held.consumed = true
+    await idle(this.home("b"), held.recipient)
+    await writeNew(path.join(this.homes.run.privateDir, "ctl6-native-stop.json"), {
+      recipient: held.recipient, requestedAt: stop.requestedAt, ...answer.value,
+    })
+    this.#ctl6Stop = undefined
+  }
+
+  /** A downgrade plan's retirement notices to a home it leaves running (R1H2's A), answered before the final stops. */
+  async settleOutstandingNotices() {
+    if (!downgradeFamily(this.caseID)) return
+    for (const side of ["a", "b"] as const)
+      if (this.boots.has(side) && this.#retirementNotices.some((notice) => notice.side === side))
+        await this.settleRetirementNotices(side, 120_000)
+    requireFact(!this.#retirementNotices.length && !this.#preK.size, "A planned native notice or pre-K child is still outstanding")
+  }
+
   async stop(side: Side, whileHeld = false) {
+    if (this.#preK.has(side)) {
+      requireFact(!whileHeld, "A pre-K child holds no K cut")
+      return this.stopPreK(side)
+    }
     const held = this.#held.get(side)
     const wake = wakeBoot(this.caseID)
     if (whileHeld) requireFact(side === "a" && wake?.action === "hold" && held?.name === wake.cut,
@@ -304,6 +424,7 @@ export class TrancheDriver {
       })
     } else {
       const stopPath = await this.homes.stop(boot.child)
+      this.#stopPaths.set(side, { child: boot.child, path: stopPath })
       if (this.#s74Original?.boot === boot) {
         const { entered, response, call } = this.#s74Original
         requireFact(stopPath === "registration" && !this.s74Events(boot, entered.item, "elapsed").length,
@@ -700,12 +821,15 @@ export class TrancheDriver {
     const returned = side === "a" && this.caseID === "K-FI-H2d control"
     const closeMessage = this.caseID === s75 && side === "a" && step.to === "Fixture S75 note"
     const localWake = side === "a" && wakeBoot(this.caseID) && step.to === "Fixture RK2c wake"
+    // K's downgrade plans: B's own prompts are plain; R1H2's hazard start is the reservation the pre-K boot finishes.
+    const localPrompt = downgradeFamily(this.caseID) && side === "b" && downgradeLocalPrompts.has(step.to)
+    const preKStart = this.caseID === r1h2Hazard && side === "b" && step.to === "Fixture R1H2 start"
     // H2c's exchange is local to B: x tasks and messages y, y returns to x. Each cue names its exact local sender.
     const h2c = this.caseID === h2cCase ? h2cInput(step.to) : undefined
     requireFact(this.caseID !== h2cCase || (h2c && side === "b" && !step.hold), "Unexpected H2c reply operand")
-    const peer = h2c ? this.h2cPeer(h2c) : strict && (side === "b" || returned) && this.caseID !== s74 ? {
+    const peer = h2c ? this.h2cPeer(h2c) : strict && (side === "b" || returned) && this.caseID !== s74 && !localPrompt ? {
       kind: returned ? "return" as const : message ? "message" as const : "task" as const,
-      ...(returned ? { task: outcomeItem(this.metadata, "t") } : start ? { task: outcomeItem(this.metadata, "s") } : {}),
+      ...(returned ? { task: outcomeItem(this.metadata, "t") } : start || preKStart ? { task: outcomeItem(this.metadata, "s") } : {}),
       from: this.fixtureSender(returned ? "b.h" : "a.caller", returned ? "b" : "a"),
       clockLabel: this.home(returned ? "b" : "a").name,
     } : closeMessage ? {
@@ -746,6 +870,13 @@ export class TrancheDriver {
         this.#s74Starts.set(slow.name, { ...slow, response, title })
       }
       if (localWake) response.recipient = foundSession(this.sessions, "a.y", "a").id
+      if (preKStart) {
+        requireFact(peer && !held && !this.#preKStart, "Expected the hazard's one reserved start reply and title")
+        response.recipient = this.reservedB()
+        const title = this.#label()
+        this.model.enqueue("b", { label: title, cue: { role: "title", text: step.to, peer }, reply: { text: "Fixture H start title" } })
+        this.#preKStart = { reply: response, title }
+      }
       if (waitingCase(this.caseID)) {
         requireFact(side === "b" && message && !held && waitingCase(this.caseID) !== "end" &&
           step.to === "Fixture K-H-WAITING message", "Only the two waiting controls commission a B message reply")
@@ -922,7 +1053,8 @@ export class TrancheDriver {
   }
 
   private async armTaskClose() {
-    requireFact(!this.#taskClose && this.caseID === s75, "Only S75 commissions the native peer Stop report")
+    // S75: B's own report after the user's Stop. K-CTL-6: the re-upgraded K's backstop writes the one missing report.
+    requireFact(!this.#taskClose && (this.caseID === s75 || this.caseID === ctl6), "Only S75 and K-CTL-6 commission the peer Stop report")
     const task = outcomeItem(this.metadata, "t")
     const holder = foundSession(this.sessions, "b.h", "b").id
     // The report is built on B's cold recovery, before its project Location is loaded: native attestation omits
@@ -942,16 +1074,20 @@ export class TrancheDriver {
   private async settleTaskClose() {
     const proof = this.#taskClose
     requireFact(proof && !proof.item, "Expected the one separate peer Stop notice")
-    await seen(this.model, proof.label)
+    // K-CTL-6's report is written in B's boot and sent once B links: allow that boot, not only S75's release.
+    await seen(this.model, proof.label, this.caseID === ctl6 ? 60_000 : undefined)
     await idle(this.home("a"), proof.caller)
     const notice = await nativeNoticeReceipt(this.home("a"), proof.caller, proof.task,
       (text) => matchesFixtureInput(text, proof.cue), proof.reply, { service: this.installed.b.service, session: proof.holder })
     proof.item = notice.id
     proof.receipt = notice
-    const clock = this.#s75Clock
-    requireFact(clock && !clock.end, "S75's A beacon must precede the release and close once after the reply")
-    clock.end = await this.running("a").carrier.clockBeacon()
-    await writeNew(path.join(this.homes.run.privateDir, "s75-native-close-notice.json"), { notice, task: proof.task, caller: proof.caller })
+    if (this.caseID === s75) {
+      const clock = this.#s75Clock
+      requireFact(clock && !clock.end, "S75's A beacon must precede the release and close once after the reply")
+      clock.end = await this.running("a").carrier.clockBeacon()
+    }
+    await writeNew(path.join(this.homes.run.privateDir, `${this.caseID === s75 ? "s75" : "ctl6"}-native-close-notice.json`),
+      { notice, task: proof.task, caller: proof.caller })
   }
 
   private async beginFixtureStop(recipient: string) {
@@ -971,10 +1107,14 @@ export class TrancheDriver {
     const smoke = this.caseID === "K-H-SMOKE"
     const h2d = isH2d(this.caseID) && this.caseID !== "K-FI-H2d control"
     const grace = this.caseID === knownEnd
-    requireFact((smoke || h2d || grace) && !this.boots.has("b") && this.boots.has("a") === h2d,
-      "Unexpected fixture side running at this retirement")
+    // K's downgrade plans retire B while A runs, except R1H2 done, whose A is stopped first.
+    const downgrade = downgradeFamily(this.caseID)
+    const done = this.caseID === "K-FI-R1H2 done"
+    requireFact((smoke || h2d || grace || downgrade) && !this.boots.has("b") && !this.#preK.has("b") &&
+      this.boots.has("a") === (h2d || (downgrade && !done)), "Unexpected fixture side running at this retirement")
     if (h2d) await this.beginQuietWindow()
     const { home, grant, service } = this.installed.b
+    if (downgrade) await this.armDowngradeNotices()
     const a = this.boots.get("a")?.child
     const before = a && await liveIncarnation(this.homes, a)
     if (h2d || grace) {
@@ -1007,13 +1147,44 @@ export class TrancheDriver {
       this.expectRetirementNotice("b", foundSession(this.sessions, "b.h", "b").id, t,
         InterlinkText.notice.endedBy(t, this.installed.a.service, 0, "other"), "Fixture H holder closure read")
     }
-    if (a && before) {
+    // A downgrade plan's A notice (R1H2) comes from A's own minute check; it is answered before A's final stop.
+    if (a && before && !downgrade) {
       // Complete the independently triggered native reply before a status prompt can co-promote it.
       await this.settleRetirementNotices("a", 60_000)
       const after = await liveIncarnation(this.homes, a)
       requireFact(before.pid === after.pid && before.born === after.born, "H2d changed A's incarnation over retirement")
       await writeNew(path.join(this.homes.run.privateDir, "h2d-retirement-witness.json"), { before, after, revokedAt: retired.result.revokedAt })
     }
+  }
+
+  /**
+   * The native notices B's retirement leads to in K's downgrade plans (K 3.8's sweep), armed before the helper runs.
+   * R1H2 and its hazard: A, running, ends its open start `s` (`peer/dispatch.ts` endItems) and tells its caller; the
+   * text's `exposed` part follows that row's delivery, read once as a labelled live input. NH4 (p): A's accepted
+   * message is final and B's withdrawn message tells no one, so nothing is armed. R1H2 done: B's next K-aware boot
+   * cancels the start's holder task with the end's notice (`peer/life.ts` sweep), as in the smoke's retirement.
+   */
+  private async armDowngradeNotices() {
+    if (this.caseID === "K-FI-NH4 (p)") return
+    const s = outcomeItem(this.metadata, "s")
+    if (this.caseID === "K-FI-R1H2 done") {
+      const stopped = offline(await this.homes.offlineDatabase(this.home("b")))
+      const holder = stopped.peerRows.find((row) => row.id === s && row.peer_service === this.installed.a.service && row.created)
+      requireFact(holder && /^ses_[A-Za-z0-9_-]+$/.test(holder.recipient_session) && holder.state === "open",
+        "R1H2 done needs the start's exact open holder at stopped B")
+      this.expectRetirementNotice("b", holder.recipient_session, s, InterlinkText.notice.endedBy(s, this.installed.a.service, 0, "other"),
+        "Fixture R1H2 holder closure read")
+      return
+    }
+    requireFact(this.caseID === "K-FI-R1H2" || this.caseID === r1h2Hazard, "Unexpected downgrade retirement")
+    const row = await outboxDelivery(this.home("a"), s)
+    requireFact(row.delivery === "owed" || row.delivery === "uncertain" || row.delivery === "accepted",
+      "R1H2 needs A's open start before B's retirement")
+    this.facts["a.s.delivery.at-retirement"] = row.delivery
+    const caller = foundSession(this.sessions, "a.caller", "a").id
+    const closed = InterlinkText.peer.outcome.ended({ id: s, kind: row.kind, task: null }, this.home("b").name, 0,
+      row.delivery !== "owed", "other")
+    this.expectRetirementNotice("a", caller, s, closed, "Fixture R1H2 closure read")
   }
 
   private reservedB() {
@@ -1236,10 +1407,15 @@ export class TrancheDriver {
     const home = this.home(side)
     const prepared = (name: string) => foundSession(this.sessions, name, side).id
     switch (step.step) {
-      case "start":
+      case "start": {
+        // K-CTL-6: B's K-aware boot after the pre-K one writes the one missing report; A's notice is armed first.
+        const reupgrade = this.caseID === ctl6 && side === "b" && step.boot === undefined && this.facts["b.prek.stop"] !== undefined
+        if (reupgrade) await this.armTaskClose()
         await this.start(side, step.boot, step.as)
         await this.settleRetirementNotices(side)
+        if (reupgrade) await this.settleTaskClose()
         return
+      }
       case "stop": {
         // The accepted control has an actual B input to answer. Do not truncate that response on teardown.
         if (this.caseID === "K-FI-NH11 (i) control" && side === "b") await this.settle(side, prepared("b.h"))
@@ -1261,7 +1437,8 @@ export class TrancheDriver {
         return this.stop(side, step.whileHeld)
       }
       case "stop-session": {
-        requireFact(side === "b" && step.session === "b.h", "Native Stop is limited to S75's held fixture turn")
+        requireFact(side === "b" && step.session === "b.h", "Native Stop is limited to S75's and K-CTL-6's held fixture turn")
+        if (this.caseID === ctl6) return this.beginCtl6Stop(prepared(step.session))
         return this.beginFixtureStop(prepared(step.session))
       }
       case "session": {
@@ -1285,6 +1462,7 @@ export class TrancheDriver {
         requireFact(responder?.unhold, "No exact planned model hold to release")
         await seen(this.model, responder.label)
         responder.unhold()
+        if (this.caseID === ctl6) await this.settleCtl6Stop(responder)
         return
       }
       case "settle": {
@@ -1322,6 +1500,8 @@ export class TrancheDriver {
         if (step.as) {
           this.status[step.as] = result.output
           this.#attestTool(side, step.as, result, "session_status")
+          // A named peers reading, with the boot it was read on: the pre-K boot's downgrade permit reads it.
+          if (args.mode === "peers") this.#peersReadings.set(side, { as: step.as, child: this.running(side).child, text: result.output })
         }
         return
       }
@@ -1398,7 +1578,7 @@ export class TrancheDriver {
         this.#crashDatabase.set(side, retired.database)
         this.#forgetBoot(side, boot)
         await writeNew(path.join(this.homes.run.privateDir, `killed-${side}-${step.cut}.json`), { cut, ...retired })
-        if (this.caseID === s75 || this.caseID === s74 || wake)
+        if (this.caseID === s75 || this.caseID === s74 || wake || downgradeFamily(this.caseID))
           requireFact(retired.registration === "removed", "Planned crash did not leave its exact still-matching registration")
         if (unserved) {
           const issued = await seen(this.model, unserved.label)
@@ -1583,8 +1763,21 @@ export class TrancheDriver {
         requireFact(!step.background && !step.when && step.action === "retire", "Only the assigned synchronous retirement is commissioned")
         return side === "b" ? this.retireB(step.as) : waitingCase(this.caseID) ? this.retireWaitingA(step.as) : this.retireCrashPlanA(step.as)
       }
+      case "revert": {
+        requireFact(this.caseID === "K-FI-NH4 (p)" && side === "b" && step.session === "b.r" && this.boots.has(side) &&
+          (step.action === "stage" ? !this.#revert : this.#revert && this.#revert.committed === undefined),
+          "Only NH4 (p)'s one staged-then-committed revert on B's idle session is commissioned")
+        const id = prepared(step.session)
+        if (step.action === "stage") {
+          const messageID = await userMessageByText(home, id, step.at)
+          const staged = await revertSession(home, id, "stage", messageID)
+          this.#revert = { messageID, staged }
+        } else this.#revert!.committed = await revertSession(home, id, "commit")
+        await writeNew(path.join(this.homes.run.privateDir, `revert-${step.action}.json`), { session: id, ...this.#revert })
+        return
+      }
       case "read": {
-        requireFact(!this.boots.has(side) && !Object.hasOwn(this.snapshots, step.as), "Duplicate or live K verdict snapshot")
+        requireFact(!this.boots.has(side) && !this.#preK.has(side) && !Object.hasOwn(this.snapshots, step.as), "Duplicate or live K verdict snapshot")
         const file = await this.homes.offlineDatabase(home)
         this.snapshots[step.as] = offline(file)
         // S74: which native inputs and sessions existed when A stopped after its first boot (first-admission witness).
@@ -1744,6 +1937,7 @@ export async function runInitialPlan(
       completed++
     }
     if (compare) requireFact(comparedRemote, "K's smoke never reached the native remote-status comparison")
+    await driver.settleOutstandingNotices()
     if (driver.boots.has("b")) await driver.stop("b")
     // Every verdict input is re-read stopped, so a home the plan left running stops here, after its last step.
     if (driver.boots.has("a")) await driver.stop("a")

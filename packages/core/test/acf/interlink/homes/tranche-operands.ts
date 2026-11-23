@@ -126,10 +126,29 @@ export function wakeBoot(name: Plan["case"]): (Cut & { readonly hits: number }) 
   }
 }
 
+/**
+ * K's downgrade plans (CP-ocp-113 §15.1): the pre-K boot's permit. `checked`: only after K's own downgrade predicate
+ * reads allowed on B's last K-aware boot (`downgradeAllowed`, the plan's `b.done`). `bypass`: a labelled unsafe boot the
+ * plan exists to show (R1H2's hazard: the crash state is real; K-CTL-6: CP-ocp-115 §5's labelled bypass).
+ */
+export function preKPermit(name: Plan["case"]) {
+  switch (name) {
+    case "K-FI-R1H2": case "K-FI-NH4 (p)": return "checked" as const
+    case "K-FI-R1H2 hazard": case "K-CTL-6": return "bypass" as const
+  }
+}
+
+/** R1H2's family and NH4 (p): B is retired with the stopped retirement helper while A runs, or after A stopped. */
+export function downgradeFamily(name: Plan["case"]) {
+  return preKPermit(name) !== undefined || name === "K-FI-R1H2 done"
+}
+
 /** Exact fixture/cut identities, not a general kill capability. */
 export function plannedCrash(name: Plan["case"]) {
   const receiver = receiverCrashCut(name)
   if (receiver) return { home: "b", cut: receiver } as const
+  // R1H2's crashed prefix: A's start reserved at B, which dies at its finisher's authorization (K's pendingStart).
+  if (name === "K-FI-R1H2" || name === "K-FI-R1H2 hazard") return { home: "b", cut: "k.tx.before-commit" } as const
   if (name === "K-FI-S74") return { home: "a", cut: "k.tx.before-commit" } as const
   if (name === "K-FI-S75") return { home: "b", cut: "k.report.before-write" } as const
   if (wakeBoot(name)) return { home: "a", cut: "il.admit.after-enqueue" } as const
@@ -247,6 +266,132 @@ export function validateCheck2(plan: Plan) {
     throw new Error("Expected CHECK-2's one lease-held A boot, its window and count inside the hold, then links on and the after count")
 }
 
+/** Every step of a downgrade plan, projected with the operands the adapter acts on. Nothing is skipped. */
+export function downgradeSteps(plan: Plan) {
+  return plan.steps.map((step) => {
+    switch (step.step) {
+      case "start": {
+        const { build, cuts, ...rest } = step.boot ?? {}
+        if (Object.keys(rest).length || step.as !== undefined) return `start:${step.home}:unexpected`
+        return `start:${step.home}${build ? `:${build}` : ""}${(cuts ?? []).map((cut) => `:${cut.cut}/${cut.action}/${cut.fire}`).join("")}`
+      }
+      case "stop": return `stop:${step.home}${step.whileHeld ? ":held" : ""}`
+      case "read": return `read:${step.home}:${step.as}`
+      case "elapse": return `elapse:${step.ms}`
+      case "reached": case "release": case "killed": return `${step.step}:${step.home}:${step.cut}`
+      case "arm": return `arm:${step.home}:${step.cut.cut}/${step.cut.action}/${step.cut.fire}`
+      case "session": return `session:${step.home}:${step.as}`
+      case "reply": return `reply:${step.home}:${step.to}:${"tool" in step.with ? `tool:${step.with.as}` : "text"}${step.hold ? ":hold" : ""}`
+      case "prompt": return `prompt:${step.home}:${step.session}:${step.text}`
+      case "settle": return `settle:${step.home}:${step.session}`
+      case "unhold": return `unhold:${step.home}:${step.to}`
+      case "stop-session": return `stop-session:${step.home}:${step.session}`
+      case "helper": return `helper:${step.home}:${step.action}:${step.as}${step.background || step.when ? ":unexpected" : ""}`
+      case "revert": return `revert:${step.home}:${step.session}:${step.action}${step.action === "stage" ? `:${step.at}` : ""}`
+      case "call": {
+        const args = step.args as Record<string, unknown>
+        return `call:${step.home}:${step.session}:${step.tool}:${String(args.kind)}${"target_project" in args ? ":start" : ""}:${step.as}`
+      }
+      case "until": return `until:${step.home}:${step.session}:${step.as ?? ""}:${JSON.stringify(step.args)}:${JSON.stringify(step.until)}`
+      default: return `${step.step}:unexpected`
+    }
+  })
+}
+
+/** K's `crashed` prefix: A's start reserved at B, B killed at its finisher's authorization, then B retired. */
+const crashedSteps = [
+  "session:a:a.caller",
+  "arm:b:k.tx.before-commit/hold/once",
+  "reply:a:Fixture begin s:tool:s",
+  "prompt:a:a.caller:Fixture begin s",
+  "reached:b:k.tx.before-commit",
+  "arm:b:k.tx.before-commit/kill/once",
+  "release:b:k.tx.before-commit",
+  "killed:b:k.tx.before-commit",
+  "settle:a:a.caller",
+  "read:b:b.before",
+  "helper:b:retire:retirement",
+]
+const peersDone = 'until:b:b.view:b.done:{"mode":"peers"}:{"completion":"done"}'
+const accepted = (task: string) => `until:a:a.caller::{"mode":"task","task":{"item":"${task}"}}:{"delivery":"accepted"}`
+/** K's downgrade plans as reviewed against this adapter, step by step. A changed plan is refused, not adapted. */
+const downgradePlans: Partial<Record<Plan["case"], readonly string[]>> = {
+  "K-FI-R1H2": [
+    ...crashedSteps,
+    "start:b:k.end.after-fence/hold/once",
+    "reached:b:k.end.after-fence",
+    "session:b:b.view",
+    "call:b:b.view:session_status:undefined:b.proof.held",
+    "release:b:k.end.after-fence",
+    peersDone, "stop:b", "read:b:b.k",
+    "start:b:pre-K", "elapse:10000", "stop:b", "read:b:b.prek",
+  ],
+  "K-FI-R1H2 hazard": [
+    ...crashedSteps,
+    "reply:b:Fixture R1H2 start:text",
+    "start:b:pre-K", "elapse:10000", "stop:b", "read:b:b.prek",
+  ],
+  "K-FI-R1H2 done": [
+    "session:a:a.caller",
+    "reply:b:Fixture R1H2 done start:text",
+    "call:a:a.caller:interlink:task:start:s",
+    accepted("s"),
+    "stop:a", "stop:b",
+    "helper:b:retire:retirement",
+    "start:b", "session:b:b.view", peersDone, "stop:b", "read:b:b",
+  ],
+  "K-FI-NH4 (p)": [
+    "session:a:a.caller", "session:b:b.r",
+    "reply:b:Fixture NH4 first:text",
+    "prompt:b:b.r:Fixture NH4 first",
+    "settle:b:b.r",
+    "revert:b:b.r:stage:Fixture NH4 first",
+    "call:a:a.caller:interlink:message:m",
+    "elapse:5000",
+    "revert:b:b.r:commit",
+    "settle:b:b.r",
+    "stop:b", "read:b:b.before",
+    "helper:b:retire:retirement",
+    "start:b", "session:b:b.view", peersDone, "stop:b", "read:b:b.k",
+    "start:b:pre-K", "elapse:10000", "stop:b", "read:b:b.prek",
+  ],
+  "K-CTL-6": [
+    "session:a:a.caller", "session:b:b.h",
+    "reply:b:Fixture CTL6 task:text",
+    "call:a:a.caller:interlink:task:t",
+    "settle:b:b.h",
+    accepted("t"),
+    "stop:b",
+    "start:b:pre-K",
+    "reply:b:Fixture CTL6 busy:text:hold",
+    "prompt:b:b.h:Fixture CTL6 busy",
+    "stop-session:b:b.h",
+    "unhold:b:Fixture CTL6 busy",
+    "stop:b", "read:b:b.prek",
+    "start:b",
+    'until:a:a.caller::{"mode":"task","task":{"item":"t"}}:{"task":"stopped"}',
+    "stop:b", "read:b:b", "stop:a", "read:a:a",
+  ],
+}
+
+/**
+ * K's downgrade plans: the exact step sequence this adapter was reviewed against, both homes linked (NH4 (p)'s B with
+ * its 3 s sample age only), and the pre-K boot only where the plan's permit allows it.
+ */
+export function validateDowngrade(plan: Plan) {
+  const expected = downgradePlans[plan.case]
+  const setupB = plan.setup.b
+  const nh4 = plan.case === "K-FI-NH4 (p)"
+  const sampleAge = setupB?.state === "linked" ? setupB.boot?.settings?.peer?.sampleAgeMs : undefined
+  if (!expected || !linkedPair(plan) || plan.setup.a?.boot !== undefined ||
+      (nh4 ? setupB?.state !== "linked" || Object.keys(setupB.boot ?? {}).join() !== "settings" ||
+        Object.keys(setupB.boot?.settings ?? {}).join() !== "peer" || Object.keys(setupB.boot?.settings?.peer ?? {}).join() !== "sampleAgeMs" ||
+        sampleAge !== 3_000 : setupB?.boot !== undefined))
+    throw new Error("Expected one of K's reviewed downgrade plans on a plainly linked pair")
+  if (downgradeSteps(plan).join("\n") !== expected.join("\n"))
+    throw new Error(`K's downgrade plan ${plan.case} differs from the step sequence this adapter was reviewed against`)
+}
+
 /** K's check-1 fixture step names its stopped home by `of`, never `home`; only A's later profile end is commissioned. */
 export function nFixtureOperand(step: Step) {
   if (step.step !== "n-fixture" || "home" in step || step.of !== "a" || step.name !== "later-profile-end")
@@ -271,6 +416,13 @@ export function selectedPlan(suite: InitialSuite): Plan {
   if (crash) for (const step of ["arm", "prompt", "killed"] as const) allowed.add(step)
   if (s74) for (const step of ["probe", "elapse", "clock"] as const) allowed.add(step)
   if (suite === "h-s75") for (const step of ["stop-session", "clock"] as const) allowed.add(step)
+  const downgrade = downgradeFamily(plan.case)
+  if (downgrade) {
+    // The exact reviewed sequence (validateDowngrade) decides every operand; this only admits the step kinds.
+    for (const step of ["elapse", "prompt", "revert", "stop-session"] as const) allowed.add(step)
+    validateDowngrade(plan)
+  } else if (plan.steps.some((step) => step.step === "start" && step.boot?.build !== undefined))
+    throw new Error("Only K's downgrade plans boot the pre-K build")
   if (isH2b(plan.case)) for (const step of ["elapse", "store-hold", "store-release", "probe"] as const) allowed.add(step)
   if (suite === "h-h2b-closed") allowed.add("seed")
   const loss = listenerLossSide(plan.case)

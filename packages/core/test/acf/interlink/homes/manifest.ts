@@ -7,7 +7,14 @@ import path from "node:path"
 export type Lane = "ordinary" | "instrumented" | "controller"
 export type Ports = { readonly a: number; readonly b: number; readonly model: number }
 export type Owner = { readonly session: string; readonly project: string }
+/**
+ * The native line before K (acf-main-v2 `7871ef6294`, CP-ocp-113 §15.1), for K's downgrade plans only. A run that
+ * names it gets a second prepared source, verified clean at exactly this commit like the build under test.
+ */
+export const preKPin = "7871ef6294977e6c2e3e296a9c7e5f950ac65e52"
+export type PreK = { readonly build: string; readonly pin: string }
 export type Input = {
+  readonly prek?: PreK
   readonly parent: string
   readonly run: string
   readonly owner: Owner
@@ -111,7 +118,14 @@ export function parseInput(raw: unknown): Input {
     throw new Error("Supply three distinct, explicit loopback ports")
   const searchPath = paths(value.path)
   if (searchPath.some((dir) => dir.includes(path.delimiter))) throw new Error("Ambiguous OS search path")
+  let prek: PreK | undefined
+  if (value.prek !== undefined) {
+    const declared = object(value.prek)
+    if (Object.keys(declared).length !== 2 || declared.pin !== preKPin) throw new Error("Expected exactly K's named pre-K commit")
+    prek = { build: absolute(declared.build), pin: preKPin }
+  }
   return {
+    ...(prek ? { prek } : {}),
     parent: absolute(value.parent),
     run,
     owner: { session: text(owner.session), project: text(owner.project) },
@@ -171,7 +185,8 @@ export async function allocate(input: Input) {
   if (!/^(win32|linux)$/.test(process.platform) || process.arch !== "x64") throw new Error("Unsupported fixture host")
   const excluded = excludedRoots(input.excluded, process.env)
   checkIsolation(
-    [input.parent, input.build, input.bun, input.git, ...input.path, ...(input.systemRoot ? [input.systemRoot] : [])],
+    [input.parent, input.build, input.bun, input.git, ...input.path, ...(input.systemRoot ? [input.systemRoot] : []),
+      ...(input.prek ? [input.prek.build] : [])],
     excluded,
   )
   const parent = await canonical(input.parent, "folder")
@@ -189,6 +204,9 @@ export async function allocate(input: Input) {
   const git = await canonical(input.git, "executable")
   if (!apart(parent, build) || !apart(parent, bun) || !apart(parent, git))
     throw new Error("Prepared executables/source and writable root must be separate")
+  const prekBuild = input.prek ? await canonical(input.prek.build, "folder") : undefined
+  if (prekBuild !== undefined && (!apart(parent, prekBuild) || !apart(build, prekBuild)))
+    throw new Error("The pre-K source must be separate from the build under test and the writable root")
   if (!equal(bun, process.execPath)) throw new Error("Invoke the controller using the declared native Bun")
   const magic = Buffer.from(await Bun.file(bun).slice(0, 4).arrayBuffer())
   if (windows ? magic.subarray(0, 2).toString() !== "MZ" : magic.toString("hex") !== "7f454c46")
@@ -212,11 +230,19 @@ export async function allocate(input: Input) {
   const results = path.join(root, "results")
   await mkdir(privateDir, { mode: 0o700 })
   await mkdir(results, { mode: 0o700 })
-  const run = { ...input, excluded, build, bun, git, id, root, privateDir, results, vault: path.join(root, "Vault") }
+  const { prek: _declared, ...declared } = input
+  const run = { ...declared, excluded, build, bun, git, id, root, privateDir, results, vault: path.join(root, "Vault") }
   const start = await fingerprint(run)
   if (!start.clean || start.pin !== run.pin || start.runtime !== run.bunSha256)
     throw new Error("Prepared source/runtime does not match the declared clean inputs")
-  return { ...run, start }
+  let prek: (PreK & { readonly start: Fingerprint }) | undefined
+  if (prekBuild !== undefined) {
+    const verified = await fingerprint({ ...run, build: prekBuild })
+    if (!verified.clean || verified.pin !== preKPin || verified.runtime !== run.bunSha256)
+      throw new Error("The pre-K source does not match its declared clean commit and runtime")
+    prek = { build: prekBuild, pin: preKPin, start: verified }
+  }
+  return { ...run, start, ...(prek ? { prek } : {}) }
 }
 
 export type Run = Awaited<ReturnType<typeof allocate>>

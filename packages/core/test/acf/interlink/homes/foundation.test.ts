@@ -16,6 +16,7 @@ import {
   homeEnv,
   homeRoots,
   parseInput,
+  preKPin,
   writeNew,
 } from "./manifest"
 import { CaseInconclusive, containsOwnedCredential, digest, hasNamedFailure, publish, type Receipt, score } from "./report"
@@ -103,6 +104,14 @@ describe("explicit bindings", () => {
       expect(() => parseInput({ ...input, ...broken })).toThrow()
     expect(() => checkOwner(input.owner, input.owner)).not.toThrow()
     expect(() => checkOwner({ ...input.owner, session: "OtherFixture" }, input.owner)).toThrow("another owner")
+  })
+
+  test("a pre-K source is K's one named commit, with exactly its build and pin", () => {
+    const prek = { build: pathOf("FixturePreK"), pin: preKPin }
+    expect(parseInput({ ...input, prek }).prek).toEqual(prek)
+    expect(parseInput(input).prek).toBeUndefined()
+    for (const broken of [{ ...prek, pin: "1".repeat(40) }, { ...prek, build: "FixturePreK" }, { ...prek, extra: true }, { build: prek.build }])
+      expect(() => parseInput({ ...input, prek: broken })).toThrow()
   })
 
   test("supplied exclusions cannot omit a selected home from the ambient root floor", () => {

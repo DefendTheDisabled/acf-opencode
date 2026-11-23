@@ -167,6 +167,56 @@ function post(home: Home, endpoint: `/${string}`, payload?: unknown, directory?:
   })
 }
 
+/**
+ * A labelled live wait input: one outbox row's kind and delivery, read once to build the exact text of the native
+ * notice the harness must answer. It scores nothing; the verdict reads the stopped rows.
+ */
+export async function outboxDelivery(home: Home, id: string) {
+  const found = await rows<{ id: string; kind: string; delivery: string; in_flight: number | null }>(home,
+    "SELECT id, kind, delivery, in_flight FROM _acf_interlink_out WHERE id = ?", id)
+  requireFact(found.length === 1, "Expected the exact outbox row")
+  return found[0]!
+}
+
+/**
+ * The one transcript user message in `session` whose whole text is exactly `text` (a labelled live wait input: it only
+ * names the boundary native's revert acts on). Native's own revert then refuses an unknown or moved boundary.
+ */
+export async function userMessageByText(home: Home, session: string, text: string) {
+  requireFact(/^ses_[A-Za-z0-9_-]+$/.test(session), "Not an exact owned fixture session ID")
+  const found = (await rows<{ id: string; data: string }>(home,
+    "SELECT id, data FROM session_message WHERE session_id = ? AND type = 'user' ORDER BY seq", session))
+    .filter((row) => {
+      const value = JSON.parse(row.data) as { text?: unknown; content?: unknown }
+      const parts = typeof value.text === "string" ? [value.text] : Array.isArray(value.content)
+        ? value.content.flatMap((part) => part !== null && typeof part === "object" && (part as { type?: unknown }).type === "text" &&
+          typeof (part as { text?: unknown }).text === "string" ? [(part as { text: string }).text] : [])
+        : []
+      return parts.join("") === text
+    })
+  requireFact(found.length === 1 && /^msg_[A-Za-z0-9_-]+$/.test(found[0]!.id), "Expected exactly one user message with the boundary's exact text")
+  return found[0]!.id
+}
+
+/**
+ * Native's revert, as a user's undo (`/api/session/:id/revert/stage` and `/commit`). Stage is messages-only
+ * (`files: false`, K's plan): the fixture project holds no file change. Returns native's staged answer.
+ */
+export async function revertSession(home: Home, session: string, action: "stage" | "commit", messageID?: string) {
+  requireFact(/^ses_[A-Za-z0-9_-]+$/.test(session) && (action === "stage") === (messageID !== undefined),
+    "A revert stage names its exact message; a commit names none")
+  if (action === "commit") {
+    const response = await post(home, `/api/session/${session}/revert/commit`)
+    requireFact(response.status === 204, `Native revert commit did not confirm (${response.status})`)
+    return { action, status: response.status } as const
+  }
+  const answer = object(object(await (await post(home, `/api/session/${session}/revert/stage`, { messageID, files: false })).json()).data)
+  // `messagesOnly` reports the transcript's snapshot coverage, not this request; files: false restores nothing.
+  requireFact(answer.messageID === messageID && (answer.restoreFiles === undefined ||
+    (Array.isArray(answer.restoreFiles) && answer.restoreFiles.length === 0)), "Native did not stage the exact revert, restoring no file")
+  return { action, status: 200, staged: answer } as const
+}
+
 export async function startedInProject(source: Source, existing: string, started: string) {
   const home = homeOf(source)
   const locations = await rows<{ id: string; project_id: string; directory: string }>(
