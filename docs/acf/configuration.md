@@ -10,11 +10,12 @@ angle brackets, and save it as `opencode.jsonc` in OpenCode's config folder: `ac
 the manual first run, `acf debug paths` does. With the manual route you can instead set `OPENCODE_CONFIG` to its path in
 the shell that starts the background service; the launcher clears that variable and uses its own folder. Save it while
 ACF's service is stopped (`acf-update stop`, or `acf service stop` on the manual route), so the service reads it when it
-starts. One provider and one model profile per agent are enough to begin. The agents' prompts come from the ACF hub: put
-its prompts folder next to your copy of the template, or delete the template's `system` lines to use OpenCode's default
-prompt. OpenCode logs a warning if a referenced prompt file is missing or unreadable; an agent whose `system` resolves
-to empty uses OpenCode's default system prompt. The template's `<OpenCode temp folder>` is the path `acf debug paths`
-prints as tmp.
+starts. One provider and one model profile per agent are enough to begin. The agents' prompts come from the `prompts`
+folder of the [ACF hub](https://github.com/DefendTheDisabled/agentic-collaboration-framework): put that folder next to
+your copy of the template, so that each agent's `system` line finds `prompts/roles/<role>.md`, or delete the template's
+`system` lines to use OpenCode's default prompt. OpenCode logs a warning if a referenced prompt file is missing or
+unreadable; an agent whose `system` resolves to empty uses OpenCode's default system prompt. The template's `<OpenCode
+temp folder>` is the path `acf debug paths` prints as tmp.
 
 ## Skills bundled with the fork
 

@@ -251,7 +251,7 @@ ICM, ACF's context-management plugin, uses this API. Its repository:
 
 | What it does | Default | Departs from upstream | Group |
 |---|---|---|---|
-| **The v1 importer** brings sessions over with permissions translated conservatively (valid legacy rules that cannot be expressed are narrowed; malformed ones stop the import), attachments, compaction counters and reasoning, and settles answers that were interrupted. It does not recreate v1's snapshot data, so imported history cannot restore files (messages-only undo). Re-importing a context-managed session is refused. | Used when importing | No | V2-28, V2-32, V2-56, V2-58, V2-61, V2-63 |
+| **The v1 importer** brings sessions over with their permissions, attachments, compaction counters and reasoning. Permissions are translated conservatively: a valid v1 rule this version cannot express exactly is narrowed so that it never grants more than before (an Allow is dropped; another rule becomes a Deny of that action for every resource; for example, a v1 `edit` rule with a path pattern other than `*`, since v1 matched those paths from the Git worktree's root and this version matches them from the session's folder), and a malformed permission value or rule stops the import before any session is copied. An answer that was interrupted (no completion time and no error, and not the session's last message) is imported as finished, and its unfinished tool calls as failed with "Tool execution was interrupted before V2 migration". It does not recreate v1's snapshot data, so imported history cannot restore files (messages-only undo). Re-importing a session that a context-management plugin manages is refused, because rewriting its messages would delete its context records but leave the rest of its context state behind. | Used when importing | **Yes**: upstream v2.2.5 copies v1 sessions without their permissions; this fork translates them and stops the import, before copying any session, when one is malformed | V2-28, V2-32, V2-56, V2-58, V2-61, V2-63 |
 | A v1-style entry `mcp.<name> = { enabled }`, holding nothing but `enabled`, turns on or off the server of that name that a configuration document loaded earlier defines; when none does, it is left out with a warning. | On | **Yes**: upstream leaves every such entry out with a warning | V2-15 |
 
 ## Upstream fixes applied ahead of the base
@@ -296,8 +296,11 @@ can be dropped.
 
 - Launchers, deployment scripts and private configuration from ACF's own installation.
 - Sign-in add-ons that are not published.
-- ACF's skills, agent prompts and guidance documents. They live in the ACF hub repository:
+- ACF's skills, other than the bundled `/sub-instance-interlink` (see *Bundled Interlink skill and CLI*), and its agent
+  prompts and guidance documents. They live in the ACF hub repository:
   <https://github.com/DefendTheDisabled/agentic-collaboration-framework>.
 - ACF's plugins (ICM, SAMS, ISC). Each has its own repository; see the README.
-- Interlink networking, which links separate OpenCode homes. It is in development and lands in a later release;
-  see the README's Interlink section.
+- Native Interlink between sessions on separate background services, such as separate OpenCode homes: the `interlink`
+  tool reaches only sessions on its own service, while the bundled CLI can already send to a session on a separately
+  selected one. Native cross-service Interlink is in development and lands in a later release; see the README's
+  Interlink section.
