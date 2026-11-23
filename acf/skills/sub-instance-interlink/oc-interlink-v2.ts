@@ -9,7 +9,7 @@ import { type Model, type Session, type Transport, ContractError, HttpError, Nat
   model, record, sid, mid, undo } from "./v2/wire.ts"
 import { type Collection, type Snapshot, type Facts, collectInterval, terminal, text,
   readSnapshot, refreshTail, loadFacts, refreshProof } from "./v2/collector.ts"
-import { type ClientMark, TEST_MODE_ENV, assertOwnedLocation, noRedirect, requireStateRoot, samePath, stateRoot, validateClientMark } from "./v2/state.ts"
+import { type ClientMark, TEST_MODE_ENV, assertOwnedLocation, assertTestPaths, authorityPath, requireStateRoot, sameAuthorityPath, sameNativePath, samePath, stateRoot, validateClientMark } from "./v2/state.ts"
 import { type Address, Target, endpoint, ownTarget } from "./v2/target.ts"
 import { describeService, querySession, senderIdentity, senderMessage, sessionRoot, sessionReadFields, subtreeBusy } from "./v2/query.ts"
 import { type Runtime, LifecycleError, connectScratch, handoffScratch, recoverScratch, retireScratch, serveScratch, serverRunner } from "./v2/lifecycle.ts"
@@ -43,7 +43,7 @@ export function validateLedger(value: unknown): Ledger {
   demand(item.clients === undefined || Array.isArray(item.clients), "malformed v2 client list")
   for (const raw of (item.clients as unknown[] | undefined) ?? []) {
     const mark = validateClientMark(raw)
-    demand(mark.watch && mark.watch.targetKey === item.targetKey && samePath(mark.watch.registrationFile, item.registrationFile as string) &&
+    demand(mark.watch && mark.watch.targetKey === item.targetKey && sameNativePath(mark.watch.registrationFile, item.registrationFile as string) &&
       !ids.has(mark.dependencyId), "external client not bound to this target, or duplicate dependency")
     ids.add(mark.dependencyId)
   }
@@ -53,20 +53,21 @@ export function validateLedger(value: unknown): Ledger {
 }
 export async function readLedger(directory: string, address: Address): Promise<Ledger> {
   const root = stateRoot()
-  demand(!address.home && samePath(directory, join(root, "targets", address.targetKey)), "external viewer ledger outside exact public namespace")
+  demand(!address.home && await sameAuthorityPath(directory, join(root, "targets", address.targetKey)), "external viewer ledger outside exact public namespace")
   await requireStateRoot(root)
   return readBoundLedger(directory, address)
 }
 async function readBoundLedger(directory: string, address: Address): Promise<Ledger> {
-  const path = join(directory, "work.json")
-  await noRedirect(path)
+  const file = join(directory, "work.json")
+  await assertTestPaths([file])
+  const path = await authorityPath(file)
   const bytes = await readFile(path, "utf8").catch((error: unknown) => {
     if (record(error)?.code === "ENOENT") return undefined
     throw error
   })
   const ledger = bytes === undefined ? { schemaVersion: 2 as const, targetKey: address.targetKey,
     registrationFile: address.registrationFile, revision: 0, work: [] } : validateLedger(JSON.parse(bytes))
-  demand(ledger.targetKey === address.targetKey && samePath(ledger.registrationFile, address.registrationFile), "ledger target conflicts with native registration path")
+  demand(ledger.targetKey === address.targetKey && sameNativePath(ledger.registrationFile, address.registrationFile), "ledger target conflicts with native registration path")
   return ledger
 }
 export type Delivery = "steer" | "queue"
@@ -97,8 +98,20 @@ export function generateID(kind: "message" | "session", timestamp = Date.now(), 
   for (const byte of entropy) suffix += BASE62[byte % 62]
   return `${kind === "session" ? "ses_" : "msg_"}${bytes.toString("hex")}${suffix}`
 }
-function selection(actual: Session, directory: string, expected: { agent?: string; model?: Model; speed?: "fast" } = {}): void {
-  demand(samePath(actual.location.directory, directory), "session actual location differs; header cannot relocate it")
+async function sameSessionDirectory(left: string, right: string): Promise<boolean> {
+  if (sameNativePath(left, right)) return true
+  // A saved session location can outlive its folder. Normalize only the proved ancestor, not a missing name's case.
+  return process.platform === "win32" && isAbsolute(left) && isAbsolute(right) && samePath(left, right) &&
+    await sameAuthorityPath(left, right).catch(() => false)
+}
+async function selectedProjectDirectory(path: string, allowMissing: boolean): Promise<string> {
+  try { return realpathSync.native(path) } catch (error) {
+    if (!allowMissing || record(error)?.code !== "ENOENT") throw error
+    return authorityPath(path)
+  }
+}
+async function selection(actual: Session, directory: string, expected: { agent?: string; model?: Model; speed?: "fast" } = {}): Promise<void> {
+  demand(await sameSessionDirectory(actual.location.directory, directory), "session actual location differs; header cannot relocate it")
   if (expected.agent !== undefined) demand(actual.agent === expected.agent, "native agent selection was not applied")
   if (expected.model !== undefined) demand(actual.model && actual.model.providerID === expected.model.providerID &&
     actual.model.id === expected.model.id && (actual.model.variant ?? "default") === (expected.model.variant ?? "default"), "native model selection was not applied")
@@ -163,13 +176,13 @@ export async function createHome(target: Target, options: { agent?: string; mode
   const made = await createSession(target.client, { id: sessionID, location: { directory: target.directory }, ...(options.agent ? { agent: options.agent } : {}),
     ...(options.model ? { model: options.model } : {}), ...(options.speed ? { metadata: { [SPEED_KEY]: options.speed } } : {}) })
   demand(made, `session creation unknown: no answer and no session ${sessionID}; read it with info --session ${sessionID} before creating another`)
-  selection(made, target.directory, options) // No prompt is posted before the created session's selection reads back.
+  await selection(made, target.directory, options) // No prompt is posted before the created session's selection reads back.
   return made
 }
 export async function sendHome(target: Target, sessionID: string, value: string, options: { agent?: string; model?: Model;
   messageID?: string; delivery: Delivery; claimedSender?: string | null }): Promise<Record<string, unknown>> {
   const info = await target.client.getSession(sessionID)
-  selection(info, target.directory)
+  await selection(info, target.directory)
   if (target.address.home) await assertOwnedLocation(target.address.home, info.location.directory)
   const selecting = options.agent !== undefined || options.model !== undefined
   const busy = await sample(target, info, options.delivery, selecting)
@@ -178,7 +191,7 @@ export async function sendHome(target: Target, sessionID: string, value: string,
   demand(mid(request.id), "invalid --message-id")
   if (options.agent !== undefined) await target.client.request("POST", `/api/session/${encodeURIComponent(sessionID)}/agent`, { body: { agent: options.agent } })
   if (options.model !== undefined) await target.client.request("POST", `/api/session/${encodeURIComponent(sessionID)}/model`, { body: { model: options.model } })
-  if (selecting) selection(await target.client.getSession(sessionID), target.directory, options)
+  if (selecting) await selection(await target.client.getSession(sessionID), target.directory, options)
   announce(target, sessionID, { messageId: request.id, delivery: request.delivery })
   const result = await admit(target.client, sessionID, request).catch((error: unknown) => { // An answer that stops the send keeps S and M.
     throw new RecordedWorkError({ ...homeReceipt(target, sessionID, request.id), delivery: request.delivery, targetBusy: busy, admission: "unknown",
@@ -345,7 +358,10 @@ async function runMain(args: string[], injected?: Runtime, watchEffects?: WatchE
   }
   // Client operations, one path for every home (CP-ocp-086/088). An Interlink-owned scratch home, chosen by the RESOLVED
   // binding, adds only its exact generation and retirement fence, both carried by its Target.
-  const directory = flags.directory ? realpathSync.native(flags.directory) : undefined
+  const storedProject = !watching && (flags.session || (parsed.command === "collect" && flags.dependency)) &&
+    ["info", "read", "inspect", "where", "busy", "collect", "send", "interrupt", "task"].includes(parsed.command) &&
+    !(parsed.command === "task" && flags.home && !flags.instance && !flags.generation)
+  const directory = flags.directory ? await selectedProjectDirectory(flags.directory, !!storedProject) : undefined
   demand(directory || !(composed || ["create", "sessions", "agents"].includes(parsed.command) || (parsed.command === "task" && !flags.session)),
     "--directory names the project for a new session or a project listing")
   demand(!(flags.steer && flags.queue), "--steer and --queue conflict; nothing sent")
@@ -391,7 +407,7 @@ async function runMain(args: string[], injected?: Runtime, watchEffects?: WatchE
     const client = base?.client ?? new NativeClient(endpoint(`http://127.0.0.1:${flags.port}`).origin,
       process.env.OPENCODE_PASSWORD ?? process.env.OPENCODE_SERVER_PASSWORD, directory ?? "")
     const info = flags.session ? await client.getSession(flags.session) : undefined // The server finds the session's project.
-    demand(!info || !directory || samePath(info.location.directory, directory), "--directory differs from the session's stored project; Interlink never moves a session")
+    demand(!info || !directory || await sameSessionDirectory(info.location.directory, directory), "--directory differs from the session's stored project; Interlink never moves a session")
     const place = info?.location.directory ?? directory ?? ""
     const target = base && place ? base.at(place) : base
     const reader = target?.client ?? client
@@ -478,9 +494,9 @@ async function runMain(args: string[], injected?: Runtime, watchEffects?: WatchE
       })().catch(() => undefined) : undefined
       const old = ledger && legacy(ledger, flags.dependency!)
       demand(!flags.dependency || old, "--dependency handles are retired: collect with --session S --message M from the send receipt")
-      demand(!old || ((!flags.session || flags.session === old.sessionId) && (!directory || samePath(directory, old.directory))), "--session/--directory disagree with the recorded dependency")
+      demand(!old || ((!flags.session || flags.session === old.sessionId) && (!directory || await sameSessionDirectory(directory, old.directory))), "--session/--directory disagree with the recorded dependency")
       if (old) console.error("note: --dependency is deprecated; use --session/--message")
-      if (old?.kind === "session-create") { selection(await target.client.getSession(old.sessionId), old.directory, old) // Read-only: no prompt, no record.
+      if (old?.kind === "session-create") { await selection(await target.client.getSession(old.sessionId), old.directory, old) // Read-only: no prompt, no record.
         output({ ...homeReceipt(target, old.sessionId), directory: old.directory, ...(old.speed ? { speed: old.speed } : {}), warning: "exact creation recovered; no prompt sent" }); return }
       const sessionID = old?.sessionId ?? flags.session, messageID = old?.messageId ?? flags.message
       demand(sessionID && messageID, "collect needs --session S --message M from the send receipt")
