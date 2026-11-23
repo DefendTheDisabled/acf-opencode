@@ -113,7 +113,7 @@ and, by design, leaves its background subagents running.
 
 #### Model profiles
 
-_On in ACF's configuration: an agent uses profiles once its configuration lists them, and the template lists example
+_On in ACF's configuration: an agent uses profiles once its opencode.json lists them, and the template lists example
 profiles to fill in._ Stock OpenCode gives an agent one configured default model, and its subagent tool instructs the
 caller, the agent delegating the task, to override that model only when the user explicitly asks, with a full provider
 and model identifier. In this fork an agent's configuration can list model profiles, each an alias for a provider and
