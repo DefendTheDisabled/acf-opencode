@@ -3,7 +3,7 @@
 // The shared lock helper can query THIS test process's creation time; ordinary units need no host admission.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
-import { chmod, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises"
+import { chmod, mkdir, readFile, readdir, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { type HomeState, type Identity, type ServerLease, DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, VIEWER_STATE_HOME_ENV,
@@ -343,6 +343,31 @@ describe("C3 confinement, source command grammar and secret boundary", () => {
     await assertFreshHome(home)
     await writeFile(join(home, "unexpected-data"), "fixture")
     await expect(assertFreshHome(home)).rejects.toThrow("fresh scratch home")
+  })
+  test("first serve accepts a pre-made empty project but not a populated or redirected project or existing data", async () => {
+    const f = await fixture(true, true), project = join(f.home, "project"), share = join(f.home, "share")
+    const serve = () => serveScratch({ home: f.home, database: f.database, directory: project, effects: f.effects })
+    const other = join(scope.scratch, `other-project-${randomUUID()}`)
+    await mkdir(other, { mode: 0o700 })
+    await symlink(other, project, process.platform === "win32" ? "junction" : "dir")
+    await expect(serve()).rejects.toThrow("fresh scratch home")
+    if (process.platform === "win32") await rmdir(project); else await unlink(project)
+    await mkdir(project, { mode: 0o700 })
+    const data = join(project, "not-fresh.txt")
+    await writeFile(data, "retain me")
+    await expect(serve()).rejects.toThrow("empty project directory")
+    expect(await readFile(data, "utf8")).toBe("retain me")
+    await unlink(data)
+    await mkdir(share, { mode: 0o700 })
+    await expect(serve()).rejects.toThrow("do not adopt another home's data")
+    expect(await readdir(share)).toEqual([])
+    expect(await readHome(f.home)).toBeUndefined()
+    expect(f.control.spawns).toEqual([])
+    await rmdir(share)
+    f.control.publishOnSleep = true
+    expect(await serve()).toMatchObject({ state: "listening", reused: false })
+    expect(f.control.spawns.map(({ kind }) => kind)).toEqual(["runner"])
+    expect(await readdir(project)).toEqual([])
   })
   test("marked absolute DB succeeds; unmarked credential/DB escape and v1 ports refuse before spawn", async () => {
     const f = await fixture()

@@ -685,8 +685,8 @@ export async function assertOwnedLocation(home: string, location: string): Promi
   }
 }
 export async function assertFreshHome(home: string, lock?: Lock, database?: string): Promise<void> {
-  const allowed = new Set(["test-root-owner.json", "config", ...(lock ? ["interlink-v2"] : [])])
-  const refusal = "fresh scratch home may contain only its marker and contained config/opencode setup; do not adopt another home's data"
+  const allowed = new Set(["test-root-owner.json", "config", "project", ...(lock ? ["interlink-v2"] : [])])
+  const refusal = "fresh scratch home may contain only its marker, contained config/opencode setup, and an empty project directory; do not adopt another home's data"
   if (database) demand(!await lstat(database).then(() => true, (error: unknown) => { if (record(error)?.code === "ENOENT") return false; throw error }),
     "fresh scratch home database already exists; no adoption")
   for (const item of await readdir(home, { withFileTypes: true })) {
@@ -695,6 +695,7 @@ export async function assertFreshHome(home: string, lock?: Lock, database?: stri
     await noRedirect(folder)
     if (item.name === "test-root-owner.json") { demand(item.isFile(), refusal); continue }
     demand(item.isDirectory(), refusal)
+    if (item.name === "project") { demand((await readdir(folder)).length === 0, refusal); continue }
     if (item.name === "interlink-v2") {
       demand(lock && (await readdir(folder)).every((name) => name === basename(lock.canonicalPath) || name === basename(lock.intentPath)), refusal)
       continue

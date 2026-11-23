@@ -20,7 +20,9 @@ export type Address = { class: "external-service" | "agent-task"; owner: null; t
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex")
 export function endpoint(value: string): URL {
   const url = (() => { try { return new URL(value) } catch { throw new Error("invalid loopback service endpoint") } })()
-  demand(url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) &&
+  // Match revalidated ISC registration: a parsed numeric IPv4 hostname already has four valid octets.
+  const loopback = url.hostname === "localhost" || url.hostname === "[::1]" || /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(url.hostname)
+  demand(url.protocol === "http:" && loopback &&
     !url.username && !url.password && !url.search && !url.hash && url.pathname === "/", "service endpoint must be credential-free loopback HTTP")
   return url
 }
