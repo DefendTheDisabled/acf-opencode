@@ -19,7 +19,7 @@ on for hours, often with a limited need for user oversight.
 
 ACF's other parts live in their own repositories: its agent roles, protocols and skills in the ACF hub, and each of its
 plugins in a repository of its own (see _Part of ACF_). acf-opencode is the version of OpenCode that ACF's plugins
-require. However, it also runs without them, and its innovations and fixes are meant to be merged into upstream
+require. However, acf-opencode also runs without them, and its innovations and fixes are meant to be merged into upstream
 OpenCode or patched into a user's own build.
 
 Delegation-heavy work focused on agentic collaboration exposed limits in OpenCode. Three stood out in OpenCode v2.2.5.
@@ -35,12 +35,12 @@ wait time, those retries, ten at most, were scheduled to wait about 84 seconds i
 use them up and end the turn, even when nobody was watching and a lead agent was waiting on that turn's result.
 
 Two capabilities were missing from OpenCode itself. One was a way for lead agents in different top-level sessions to
-give each other work inside OpenCode (see _Interlink_). The other was support for context management: letting the agent
-decide what stays in the context its model sees, instead of leaving automatic compaction to summarize the conversation
-for it. ACF's context-management plugin, ICM (Intelligent Context Management), first ran on OpenCode v1, where it
-applied the agent's decisions by rewriting each request's messages in a plugin hook, work that grew with the length of
-the conversation. On OpenCode v2 that approach was even less efficient, and it ran into problems that came from
-OpenCode having no place to keep ICM's decisions. ICM had to repeat OpenCode's conversion of the stored conversation
+give each other or the user work inside OpenCode (see _Interlink_, which includes User Tasks). The other was support for context
+management: letting the agent decide what stays in the context its model sees, instead of leaving automatic compaction
+to summarize the conversation for it. ACF's context-management plugin, ICM (Intelligent Context Management), first ran on
+OpenCode v1, where it applied the agent's decisions by rewriting each request's messages in a plugin hook, work that grew
+with the length of the conversation. On OpenCode v2 that approach was even less efficient, and it ran into problems that
+came from OpenCode having no place to keep ICM's decisions. ICM had to repeat OpenCode's conversion of the stored conversation
 into a request on every model call; OpenCode's `/compact` command could put back into the model's view what ICM had
 removed from it; and undo, forking a session or a restart could lose ICM's decisions. So rather than work around
 OpenCode again, we, ACF's developers, gave OpenCode full support for context management: an API through which OpenCode
