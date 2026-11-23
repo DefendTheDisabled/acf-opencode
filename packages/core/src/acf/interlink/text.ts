@@ -59,10 +59,8 @@ export const field = {
   description:
     "Optional short title for this input, shown in some lists and clients; it is not sent to the recipient's model.",
   cancel: "Cancel a task you sent, by its ID. Use it alone; prompt may give a reason.",
-  /** CP-ocp-121 §4.2: registered only where `interlink.user_tasks` is on. */
-  user: "With `kind: task`, true sends a User Task: for a decision that is the user's or input you cannot continue without, not for updates. It is listed across this service and asks the user to review the assistant message that makes this call; write your explanation there, before the call.",
-  /** CP-ocp-121 §4.2: `prompt`'s text where `interlink.user_tasks` is on; `prompt` above stays where it is off. */
-  userPrompt: "The body, delivered in full. For a User Task, only a short subject. For a cancel, an optional reason.",
+  /** CP-ocp-121 §14.5: registered only where `interlink.user_tasks` is on; `prompt` keeps its text either way. */
+  user: "With `kind: task`, true sends a User Task: for a decision that is the user's or input you cannot continue without, not for updates. It is listed across this service by its `description`, a short subject. Opening it shows the user this call, with `prompt`, your full explanation, word for word.",
 }
 
 /** CP-ocp-111 §2.8: the subagent's tool. It states the contract; it names no role or configuration. */
@@ -182,8 +180,6 @@ export const refusal = {
   userKind: 'A User Task is a task: send kind "task" with "user": true. The user cannot be sent messages or returns.',
   userFields: (fields: readonly string[]) =>
     `${fields.join(", ")} do not apply to a User Task: it goes to the user, not to a session.`,
-  userSubject: (limit: number) =>
-    `A User Task's prompt is its subject, at most ${limit} characters. Put the explanation in your response before the call: the task points at that message.`,
   userDenied: "Permission denied: you may not send User Tasks.",
   /** The message the task would point at no longer exists (an undo committed while the call ran). */
   userGone: "The message this User Task would point at no longer exists, so nothing was sent.",
