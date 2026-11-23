@@ -9,7 +9,7 @@ export const off: Readonly<Record<PeerSetupCause, string>> = {
   reference:
     "Links to other homes are off: this home's enrollment reference could not be read. Use the commissioned helper's inspect action.",
   "home-mismatch":
-    "Links to other homes are off: these folders do not match this enrollment. If this is a copy, stop and enroll the copy under its commission.",
+    "Links to other homes are off: these folders do not match this enrollment. If this home was copied, moved or renamed, stop and enroll it under its commission.",
   vault:
     "Links to other homes are off: this home's key folder or identity could not be verified. Inspect the named component before repairing it.",
   identity:

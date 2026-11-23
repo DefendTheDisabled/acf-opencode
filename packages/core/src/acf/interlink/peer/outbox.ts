@@ -76,9 +76,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     /**
      * One item about a peer row, from B's holder to the row's caller: the envelope from the row's own peer columns
      * and N's fact, the holder's first-hand attestation (read by the caller before any transaction), frozen by N's
-     * codec. Undefined when a part is missing.
+     * codec. `too-large` when the frozen item is over N's bound; undefined when a part is missing.
      */
-    const build = Effect.fnUntraced(function* (
+    const assemble = Effect.fnUntraced(function* (
       row: PeerRow,
       body: InterlinkPeerItems.Body,
       at: number,
@@ -109,9 +109,13 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         options.pairReset === undefined ? {} : { pairReset: port.stamp(options.pairReset) },
       )
       const frozen = InterlinkPeerItems.freeze(item)
-      if (frozen.type !== "frozen") return undefined
+      if (frozen.type !== "frozen") return "too-large" as const
       return { id, frozen, expires } satisfies Built
     })
+
+    /** `assemble` for the writers that park or skip whatever cannot be built (reports, notices). */
+    const build = (...input: Parameters<typeof assemble>) =>
+      Effect.map(assemble(...input), (built) => (built === "too-large" ? undefined : built))
 
     /**
      * An outbox row for a built item about `row`, under `key`; a tool call's item records its call triple, so a
@@ -385,7 +389,14 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       | { readonly type: "not-closable" }
       | {
           readonly type: "refused"
-          readonly why: "ended" | "not-accepted" | "start-pending" | "earlier-close" | "busy"
+          readonly why:
+            | "ended"
+            | "not-accepted"
+            | "start-pending"
+            | "earlier-close"
+            | "not-ready"
+            | "too-large"
+            | "busy"
         }
 
     /** The outbox row a tool call already wrote, by its call triple (L-076). */
@@ -427,8 +438,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         if (earlier !== undefined)
           return { type: "existing", id: earlier.id as ID, kind: earlier.kind } satisfies Returned as Returned
       }
+      // No active surface here (K 2.8.2a): the links are not ready, as K's own state says; never "busy", which is N's.
       if (validity === undefined || peer.items === undefined || own() === undefined)
-        return { type: "refused", why: "busy" } satisfies Returned as Returned
+        return { type: "refused", why: "not-ready" } satisfies Returned as Returned
       const port = peer.items
       const at = yield* now
       const facts = row.created ? yield* port.describe(row.recipient_session) : undefined
@@ -441,7 +453,9 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
               row.recipient_session,
               InterlinkPeerScope.remoteParty(row.peer_service, row.peer_session),
             )
-      const result = yield* InterlinkPeerScope.peerTx(
+      // ACF: CP-ocp-113 (slice 8): the holder's own return or citation; contention for N's shared guard is waited out
+      // briefly before the agent is refused.
+      const result = yield* InterlinkPeerScope.peerTxPatient(
         atomically,
         validity(row.peer_service, row.peer_context as ContextID),
         (snapshot) =>
@@ -486,7 +500,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
             if (origin === undefined) return { type: "refused", why: "not-accepted" } satisfies Returned as Returned
             const source: TaskState = InterlinkPeerItems.taskState(current, port.stamp)
             const options = { ...(reset === undefined ? {} : { pairReset: reset.at }) }
-            const built = yield* build(
+            const built = yield* assemble(
               current,
               input.kind === "return"
                 ? {
@@ -514,7 +528,11 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
               attestation,
               input.kind === "return" ? options : { ...options, period: settings.ordinaryPeriodMs },
             )
-            if (built === undefined) return { type: "refused", why: "busy" } satisfies Returned as Returned
+            // ACF: CP-ocp-113 (slice 8): over N's item bound, the agent's own text is what to change. A start's settlement
+            // above commits with this refusal (the doc above); a shortened resend finds it settled and goes on.
+            if (built === "too-large") return { type: "refused", why: "too-large" } satisfies Returned as Returned
+            // A missing part: none here for a row K's receive wrote (its host is the authenticated member's).
+            if (built === undefined) return { type: "refused", why: "not-ready" } satisfies Returned as Returned
             // History in order at B: the predecessor's report first, built from the facts it closed with.
             if (due) {
               const report = yield* build(current, reportBody(current, origin, at), at, attestation)
@@ -545,8 +563,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
           }),
         peer,
       )
-      if ("type" in result && result.type === "busy")
-        return { type: "refused", why: "busy" } satisfies Returned as Returned
+      if (InterlinkPeerScope.busyRead(result)) return { type: "refused", why: "busy" } satisfies Returned as Returned
       const settled = result as Returned
       if (reset !== undefined && (settled.type === "returned" || settled.type === "cited")) reset.done()
       return settled

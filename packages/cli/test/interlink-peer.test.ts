@@ -387,3 +387,79 @@ check(
     })
   },
 )
+
+check(
+  "N-T-HELPER target: data and state must be the opencode folders native resolves; every layout of those passes",
+  async (root) => {
+    const f = await fixture(root, "Fixture")
+    const replaced = (args: string[], flag: string, value: string) =>
+      args.map((item, at) => (args[at - 1] === flag ? value : item))
+    // The named failure: a live, never-enrolled home. Its raw state base lists no registration, so the stopped check
+    // passed, and the reference went to <base>/interlink-peer.json, which native never reads (it reads <base>/opencode).
+    const registration = path.join(f.state, "service-local.json")
+    await writeFile(registration, '{"pid":1}')
+    for (const [flag, raw] of [
+      ["--state-root", path.dirname(f.state)],
+      ["--data-root", path.dirname(f.data)],
+    ] as const)
+      for (const action of ["enroll", "inspect", "renew", "repair-permissions"])
+        await expect(run([action, ...replaced(f.args, flag, raw)])).rejects.toThrow(
+          `${flag} must be the "opencode" folder inside its base folder, as OpenCode itself resolves it; ${JSON.stringify(raw)} is not.`,
+        )
+    expect([await readdir(root), await readdir(path.dirname(f.state))]).toEqual([["Fixture"], ["opencode"]])
+    // The actual state folder shows the live registration.
+    await expect(run(["enroll", ...f.args])).rejects.toThrow(JSON.stringify(registration))
+    await rm(registration)
+
+    // Valid but different: base folders with other names (a config folder named freely, as OPENCODE_CONFIG_DIR
+    // allows), the state folder reached through an alias and (Windows) in another case, and an `opencode` folder that
+    // is a link to another name. Each passes the rule and reaches native's own files.
+    const layout = async (label: string, linked: boolean) => {
+      const home = path.join(root, label)
+      const data = path.join(home, "xdg data", "opencode")
+      const state = path.join(home, "Local State", "opencode")
+      const store = linked ? path.join(home, "state-store") : state
+      const config = path.join(home, "settings")
+      for (const dir of [data, store, path.dirname(state), config]) await mkdir(dir, { recursive: true })
+      if (linked) await symlink(store, state, windows ? "junction" : "dir")
+      const vault = path.join(root, "Fixture-vault")
+      const database = path.join(data, "Fixture.db")
+      const args = ["--home-root", home, "--data-root", data, "--state-root", state, "--config-root", config]
+      return {
+        home,
+        data,
+        state,
+        store,
+        args: [...args, "--database", database, "--vault", vault, "--channel", "local"],
+      }
+    }
+    const plain = await layout("Fixture-layout", false)
+    const { reference } = (await run(["enroll", ...plain.args])) as { reference: { homeGrantID: string } }
+    expect(JSON.parse(await readFile(path.join(plain.state, "interlink-peer.json"), "utf8"))).toEqual(reference)
+    const alias = path.join(plain.home, "state-alias")
+    await symlink(plain.state, alias, windows ? "junction" : "dir")
+    for (const spelling of [alias, ...(windows ? [plain.state.toUpperCase()] : [])])
+      expect(await run(["inspect", ...replaced(plain.args, "--state-root", spelling)])).toMatchObject({
+        type: "inspected",
+        reference: "present",
+        observation: "The reference matches its verified home grant.",
+      })
+    const linked = await layout("Fixture-linked", true)
+    const placed = (await run(["enroll", ...linked.args])) as { reference: object }
+    // The receipt names the folders it bound and the file it wrote, resolved: here the link's own target.
+    const store = await realpath(linked.store)
+    expect(placed).toMatchObject({
+      bound: { dataRoot: await realpath(linked.data), stateRoot: store },
+      lookup: path.join(store, "interlink-peer.json"),
+    })
+    expect(JSON.parse(await readFile(path.join(linked.store, "interlink-peer.json"), "utf8"))).toEqual(placed.reference)
+    // Retirement keeps the folders its grant binds: a raw base is refused by that binding, not by this rule.
+    const grant = reference.homeGrantID
+    const ended = run(["retire", ...replaced(plain.args, "--state-root", path.dirname(plain.state)), "--grant", grant])
+    await expect(ended).rejects.toThrow("does not bind these actual folders")
+    expect(await run(["retire", ...plain.args, "--grant", grant])).toMatchObject({
+      type: "retired",
+      homeGrantID: grant,
+    })
+  },
+)

@@ -1,7 +1,7 @@
 export * as InterlinkPeerScope from "./scope.js"
 
 import { and, eq } from "drizzle-orm"
-import { Cause, Context, Deferred, Effect, Exit, Fiber, Option, Scope } from "effect"
+import { Cause, Context, Deferred, Duration, Effect, Exit, Fiber, Option, Scope } from "effect"
 import type { Database } from "../../../database/database.js"
 import type { InterlinkSql } from "../tables.js"
 import type {
@@ -370,6 +370,16 @@ export const scopeOf = (db: DB, peerService: string, context: string) =>
 
 // ---- peerTx: the one acquirer of N's guard (K 2.8.7, C20) ------------------------------------------------------
 
+/**
+ * ACF: CP-ocp-113 (slice 8): the busy reads `peerTx` itself returned, by identity, so a caller tells N's busy read
+ * from a body's result of the same shape (a body that ran and committed is never taken for one, nor tried again).
+ */
+const readsBusy = new WeakSet<object>()
+
+/** Whether a `peerTx` result is its own busy read of N's validity: nothing ran and nothing committed. */
+export const busyRead = (result: unknown): result is Busy =>
+  typeof result === "object" && result !== null && readsBusy.has(result)
+
 const InPeerTx = Context.Reference<boolean>("@opencode/AcfInterlink/PeerTx", { defaultValue: () => false })
 
 export class Nested extends Error {}
@@ -406,7 +416,10 @@ export const peerTx = <A>(
           Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
               const taken = yield* validity
-              if ("type" in taken) return taken
+              if ("type" in taken) {
+                readsBusy.add(taken)
+                return taken
+              }
               // The mask's own gap. An external interruption landing here is deferred by the mask, so any cause this
               // cut exits with is the cut's own (a failure, its own interruption, a join on an interrupted fiber);
               // each is dropped, because nothing may exit before the release is owed.
@@ -429,6 +442,47 @@ export const peerTx = <A>(
         )
       }),
     )
+  })
+
+/**
+ * ACF: CP-ocp-113 (slice 8, the guard-fitness standard): the waits before an agent's own call is refused because N's
+ * guard read busy, about 0.8 s in all. In 1a every home on this computer shares N's registry guard, and its one try
+ * reads busy while another home's ordinary peer work holds it for milliseconds: no failure an agent should see.
+ */
+export const AGENT_GUARD_WAITS_MS: readonly number[] = [25, 50, 100, 200, 400]
+
+/** `peerTx`'s own busy read that names no failure: contention for N's guard (N's `Busy.failure` is absent for it). */
+const contended = (result: unknown) => busyRead(result) && result.failure === undefined
+
+/**
+ * `peerTx` for an agent's own call (a send, a holder's return or citation). A busy read with no failure is tried
+ * again after each of `waits` before the agent sees a refusal. Each try is one top-level `peerTx`, whose busy read ran
+ * nothing and committed nothing, and each wait is between tries: no transaction is open and neither the database's
+ * permit nor N's guard is held (`peerTx` refuses to nest, so this cannot run inside a transaction). A busy read that
+ * names a failure is returned at once; the last busy read is returned as before, and logged.
+ */
+export const peerTxPatient = <A>(
+  atomically: <X>(effect: Effect.Effect<X>) => Effect.Effect<X>,
+  validity: Effect.Effect<ValidatedSnapshot | Busy>,
+  body: (snapshot: ValidatedSnapshot) => Effect.Effect<A>,
+  peer?: Peer,
+  waits: readonly number[] = AGENT_GUARD_WAITS_MS,
+): Effect.Effect<A | Busy> =>
+  Effect.gen(function* () {
+    let result = yield* peerTx(atomically, validity, body, peer)
+    let tries = 1
+    for (const wait of waits) {
+      if (!contended(result)) break
+      yield* Effect.sleep(Duration.millis(wait))
+      result = yield* peerTx(atomically, validity, body, peer)
+      tries++
+    }
+    if (busyRead(result))
+      yield* Effect.logWarning("interlink: an agent's call refused, N's registry read busy", {
+        tries,
+        failure: result.failure?.cause ?? "none (the guard was held)",
+      })
+    return result
   })
 
 // ---- The admission guard's decision (K 2.8.5, CP-ocp-113 2.19) ------------------------------------------------

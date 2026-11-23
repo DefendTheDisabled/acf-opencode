@@ -234,7 +234,7 @@ export const refusal = {
   /** ACF: CP-ocp-113 (K 3.4 step 8, 3.5, 2.8.3 item 7): a return on a peer task that wrote nothing, and why. */
   remoteReturn: (
     task: string,
-    why: "ended" | "not-accepted" | "start-pending" | "earlier-close" | "busy",
+    why: "ended" | "not-accepted" | "start-pending" | "earlier-close" | "not-ready" | "too-large" | "busy",
     what: "return" | "message" = "return",
   ) =>
     ({
@@ -242,7 +242,10 @@ export const refusal = {
       "not-accepted": `Task ${task}'s start was not accepted here: its first prompt never reached this session before the task was closed. Nothing can be sent to its caller about that task; send a new message instead.`,
       "start-pending": `Your ${what} about task ${task} cannot be recorded yet: this session's start is still being recorded on this service. Send it again in a moment.`,
       "earlier-close": `Task ${task}'s earlier close is still being recorded on this service, so your ${what} cannot be sent yet. Nothing was sent. Send it again in a moment.`,
-      busy: `Your ${what} about task ${task} cannot be recorded yet: this service's links to other services are not ready. Nothing was sent. Send it again in a moment.`,
+      "not-ready": `Your ${what} about task ${task} cannot be recorded yet: this service's links to other services are not ready. Nothing was sent. Send it again in a moment.`,
+      "too-large": `Your ${what} about task ${task} is too large to send to another service. Nothing was sent; shorten it and send it again.`,
+      // ACF: CP-ocp-113 (slice 8): N's shared registry guard stayed busy past the waits; the links are up.
+      busy: `Your ${what} about task ${task} cannot be recorded yet: the shared Interlink store on this computer is busy. Nothing was sent. Send it again in a moment.`,
     })[why],
   /** ACF: CP-ocp-113 (K 3.1 step 7, 3.3): a caller's message citing its own remote task that wrote nothing, and why. */
   remoteCitation: (task: string, why: "ended" | "older-lifetime" | "links-off" | "busy" | "too-large" | "no-port") =>
@@ -250,7 +253,7 @@ export const refusal = {
       ended: `Your message about task ${task} cannot be delivered: the relationship with its service ended. Nothing was sent.`,
       "older-lifetime": `Your message about task ${task} cannot be delivered: that task belongs to an earlier relationship with its service, which has ended. Nothing was sent.`,
       "links-off": `This service's links to other services are off, so your message about task ${task} was not recorded. Nothing was sent.`,
-      busy: `Your message about task ${task} cannot be recorded yet: this service's links to other services are not ready. Nothing was sent. Send it again in a moment.`,
+      busy: `Your message about task ${task} cannot be recorded yet: the shared Interlink store on this computer is busy. Nothing was sent. Send it again in a moment.`,
       "too-large": `Your message about task ${task} is too large to send to another service. Nothing was sent; shorten it and send it again.`,
       "no-port": `This service is not joined to other services now, so your message about task ${task} was not recorded. Nothing was sent.`,
     })[why],
@@ -521,7 +524,7 @@ export const peer = {
             : ""
         }. Nothing was sent.`
       case "busy":
-        return "This service's link records are busy. Nothing was sent. Send it again in a moment."
+        return "The shared Interlink store on this computer is busy. Nothing was sent. Send it again in a moment."
       case "too-large":
         return "This item is over 1 MiB once framed for another service. Nothing was sent; shorten it and send it again."
       case "no-port":
