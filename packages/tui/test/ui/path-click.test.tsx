@@ -129,9 +129,14 @@ test("clicks resolve the path the reader sees, on any wrapped row", async () => 
     type: "shown",
     path: deep,
   })
-  // A path that does not exist, on whichever rows it is drawn: a shorter root can wrap it mid-name.
-  for (const [x, y] of drawn("Missing: ", path.join(root, "gone.txt")))
-    expect(await shown(await view.clickAt(x, y))).toBe("missing")
+  // A path that does not exist, on whichever rows it is drawn: a shorter root can wrap it mid-name. Each click reads
+  // the whole path first, not the part on its row.
+  const gone = path.join(root, "gone.txt")
+  for (const [x, y] of drawn("Missing: ", gone)) {
+    const candidates = await view.clickAt(x, y)
+    expect(candidates?.[0]).toBe(gone)
+    expect(await shown(candidates)).toBe("missing")
+  }
   // Code block lines, including one indented with a tab.
   expect(await shown(await view.click("notes.txt", 2))).toBe(plain)
   expect(await shown(await view.click("notes.txt", 3))).toBe(plain)
