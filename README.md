@@ -508,14 +508,20 @@ and fail.
 This release was tested on Windows 10 and on Ubuntu 24.04 under WSL 2 (ext4 file system), with Bun 1.4.4, the version
 the repository declares, and Node.js 24.12. The runs covered the test suites of 14 packages, listed in [Platform status
 details](docs/acf/platform-status.md), and the repository's three type checks: `bun run typecheck:tsc`,
-`bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except in the three packages
-whose tests later commits changed: `client` at `1f3e77c015`, `tui` at `68441a2a4b` and `script` at `e874892279`. Those
-commits change only tests. The test counts are the pass, fail and skip totals Bun prints for each package, added up.
+`bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except in five packages:
+`client` at `1f3e77c015`, `tui` at `68441a2a4b`, `script` at `e874892279`, and `core` and `cli` at `ec5df33a6e`. Each
+package's folder is the same at the commit its suite ran at as in this release. After that commit, this release adds
+only documentation, contributor and security files, and tests elsewhere in the repository; for the packages that ran
+before `ec5df33a6e`, it also adds a change to one function in `packages/core` (`src/database/v1-attachment.ts`, used
+when importing OpenCode 1.x history), which their runs did not include. The type checks ran at `ac6673aa50`;
+`typecheck:tsc` ran again for `client` and `tui` at their later commits, and at `ec5df33a6e` `typecheck:tsc` and
+`typecheck` ran again for `core` and `cli`, and `typecheck:acf` ran again; each rerun passed. The test counts are the
+pass, fail and skip totals Bun prints for each package, added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
-| Windows  | 16,415 |   13 | 1,182 |
-| Linux    | 17,200 |    3 |   406 |
+| Windows  | 16,417 |   12 | 1,182 |
+| Linux    | 17,201 |    3 |   406 |
 
 | Type check              | Windows                | Linux                  |
 | ----------------------- | ---------------------- | ---------------------- |
@@ -523,12 +529,12 @@ commits change only tests. The test counts are the pass, fail and skip totals Bu
 | `bun run typecheck`     | 33 of 35 packages pass | 35 of 35 packages pass |
 | `bun run typecheck:acf` | passes                 | passes                 |
 
-On Windows, 11 of the 13 failures are upstream tests that need permission to create symbolic links; they fail the same
-way on upstream OpenCode v2.2.5. The other 2 failed once, in the runs counted here, and passed when run again alone: an
-upstream test that failed when Windows reported its temporary folder busy (EBUSY) as the test removed it, and an
-upstream session-dialog test that ACF has changed. The Windows type checks fail in `packages/app` and `packages/desktop`
-because Git checked out a symbolic link there as plain text. On Linux, the 3 failures are upstream tests that fail only
-when run as root, as they do on upstream v2.2.5.
+On Windows, 11 of the 12 failures are upstream tests that need permission to create symbolic links; they fail the same
+way on upstream OpenCode v2.2.5. The other failed in the run counted here, its only failure in 7 Windows runs of the
+`packages/tui` suite with Bun 1.4.4, and passed when run again alone: an upstream session-dialog test that ACF has
+changed. The Windows type checks fail in `packages/app` and `packages/desktop` because Git checked out a symbolic link
+there as plain text. On Linux, the 3 failures are upstream tests that fail only when run as root, as they do on upstream
+v2.2.5.
 
 [Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including an
 ACF test that fails intermittently in full Windows runs. [The bundled Interlink

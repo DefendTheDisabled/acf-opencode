@@ -12,8 +12,10 @@ README counts one run of each of those packages (the counted run below), at the 
 counts are the totals Bun prints for that package. The type checks ran at `ac6673aa50`. The two package checks,
 `typecheck:tsc` and `typecheck`, ran through Turbo, with `--continue` on Windows so that one failing package did not
 stop the others; `typecheck:acf` ran the launcher's and the bundled skills' checks directly with Bun. `typecheck:tsc`
-ran again in `packages/client` and `packages/tui` at their later commits and passed. Failures were compared by test name
-across runs, and the tests that failed in every run were also run on upstream OpenCode v2.2.5.
+ran again in `packages/client` and `packages/tui` at their later commits; at `ec5df33a6e`, `typecheck:tsc` and
+`typecheck` ran again in `packages/core` and `packages/cli`, and `typecheck:acf` ran again. Each of these passed on both
+platforms. Failures were compared by test name across runs, and the tests that failed in every run were also run on
+upstream OpenCode v2.2.5.
 
 **Windows:**
 
@@ -26,9 +28,9 @@ across runs, and the tests that failed in every run were also run on upstream Op
   real link needs both Git's `core.symlinks` setting and Windows permission to create links (Developer Mode or
   administrator rights). Both checks passed when the file held the target's contents instead. `typecheck:acf` does not
   check these two packages, and passes.
-- `stdin EOF exits cleanly`, an upstream test in `packages/cli/test/acp/lifecycle.subprocess.test.ts`, failed in the
-  counted run when Windows reported its temporary folder busy (EBUSY) as the test removed it, and passed in 3 runs
-  alone.
+- `stdin EOF exits cleanly`, an upstream test in `packages/cli/test/acp/lifecycle.subprocess.test.ts`, failed once, in a
+  run of the `packages/cli` suite at `ac6673aa50`, when Windows reported its temporary folder busy (EBUSY) as the test
+  removed it. It passed in 3 runs alone and in the counted run at `ec5df33a6e`.
 - `finds and opens an exact session ID outside the recent list`, an upstream test in
   `packages/tui/test/cli/tui/dialog-open.test.tsx` that ACF has changed, failed once, in the counted run: it timed out
   waiting for the expected screen while the dialog showed `No recent sessions or projects`. It passed in the six earlier
@@ -36,8 +38,8 @@ across runs, and the tests that failed in every run were also run on upstream Op
 - `the first client and the managed reconnect client both send x-acf-client: tui`, an ACF test in
   `packages/tui/test/acf-client-header.test.tsx`, fails intermittently when the whole `packages/tui` suite runs on
   Windows, with `NativeSession graceful close timed out; output cancelled without restoration`. With Bun 1.4.4 it failed
-  in 5 of the 7 recorded runs of that suite: in 2 of the 3 on this release's product code (at `ac6673aa50` and
-  `1f3e77c015`; it passed in the counted run at `68441a2a4b`) and in 3 of the 4 on earlier product code. It passed in
+  in 5 of the 7 recorded runs of that suite: in 2 of the 3 at the commits named for this release (at `ac6673aa50` and
+  `1f3e77c015`; it passed in the counted run at `68441a2a4b`) and in 3 of the 4 at earlier commits. It passed in
   single-file Windows reruns and on Linux, but one single-file Windows run also failed. The cause is not established.
 - `package operational Git launch sites use constructed environments`, an ACF test in
   `packages/script/test/git-environment.test.ts`, reads the non-test JavaScript and TypeScript source under `packages/`
@@ -70,14 +72,15 @@ In a shallow clone, 2 tests that compare a file with an earlier ACF commit are s
 clone, so these 2 are among its skips.
 
 **Launcher:** the launcher (`acf/launcher`) has its own tests, which run against fixture builds rather than this
-repository's packages. On the launcher code this release carries, they pass on Windows 10 (102 passed, 2 skipped) and on
-Ubuntu 24.04 under WSL 2 (103 passed, 1 skipped, a Windows-only test). Each of 87 deliberately altered copies of the
-launcher made a test fail. On a real build of this release, at `ac6673aa50`, a qualification run on each platform
-installed the launcher; adopted a home made by the first-run guide's manual steps, keeping its sessions and a saved fake
-API key; prepared, applied and rolled back builds without a migration; after a test migration, put back a saved copy of
-the data folder and returned by preparing and applying the earlier build, not with `acf-rollback`; refused to install
-into a guide home, without changing it, if its service was running, the chosen release would migrate its database, or a
-newer build had already migrated it; stopped ACF and let `acf` start it again; loaded the build's bundled skills beside
-the user's and the project's; and ran `acf` in the caller's folder. Windows passed 200 checks and WSL 212, with none
-failed. Not covered: a window held back during a switch, `acf-rollback.cmd` started from Explorer, a fresh Windows user
-profile, a real model request, macOS and Linux outside WSL.
+repository's packages. On the launcher code this release carries, run at `ec5df33a6e` (`acf/launcher` tree
+`be221b2b94`), they pass on Windows 10 (102 passed, 2 skipped) and on Ubuntu 24.04 under WSL 2 (103 passed, 1 skipped, a
+Windows-only test). On WSL, each of 87 deliberately altered copies of the launcher made a test fail. A separate
+qualification on a real build at `ac6673aa50`, before the change to the v1 history-import function, used the same
+launcher code. On each platform it installed the launcher; adopted a home made by the first-run guide's manual steps,
+keeping its sessions and a saved fake API key; prepared, applied and rolled back builds without a migration; after a
+test migration, put back a saved copy of the data folder and returned by preparing and applying the earlier build, not
+with `acf-rollback`; refused to install into a guide home, without changing it, if its service was running, the chosen
+release would migrate its database, or a newer build had already migrated it; stopped ACF and let `acf` start it again;
+loaded the build's bundled skills beside the user's and the project's; and ran `acf` in the caller's folder. Windows
+passed 200 checks and WSL 212, with none failed. Not covered: a window held back during a switch, `acf-rollback.cmd`
+started from Explorer, a fresh Windows user profile, a real model request, macOS and Linux outside WSL.
