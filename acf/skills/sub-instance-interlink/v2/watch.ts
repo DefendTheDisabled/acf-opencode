@@ -330,11 +330,12 @@ function watchFailure(stage: WatchStage, error: unknown, executable: string): Wa
     if (typeof c === "string" && /^[A-Z][A-Z0-9_]{0,39}$/.test(c)) code = c
     if (typeof s === "string" && /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(s)) syscall = s
   } catch { /* No safely readable OS details. */ }
-  const packaged = /(?:^|[\\/])WindowsApps[\\/]Microsoft\.WindowsTerminal(?:Preview|Canary)?_[^\\/]+[\\/]wt\.exe$/i.test(executable)
+  const packaged = /(?:^|[\\/])WindowsApps[\\/]Microsoft\.WindowsTerminal(?:Preview|Canary)?_\d+(?:\.\d+){3}_[a-z0-9]+__[a-z0-9]+[\\/]wt\.exe$/i.test(executable)
   return { stage, code, syscall, executable, ...(stage === "dispatch" && packaged &&
-    (code === "EACCES" || code === "ACCESS_DENIED" || code === "ERROR_ACCESS_DENIED") ? {
-      remedy: "Start Windows Terminal through its App Execution Alias (normally %LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe). " +
-        "The copy in the package folder cannot be run directly.",
+    (code === "EPERM" || code === "EACCES" || code === "ACCESS_DENIED" || code === "ERROR_ACCESS_DENIED") ? {
+      remedy: "Windows refused this launch of the Windows Terminal executable in its package folder. " +
+        "Turn on Windows Terminal's App Execution Alias in Windows Settings → Apps → Advanced app settings → App execution aliases " +
+        "and make sure the shell running Interlink finds the alias first on PATH (normally %LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe).",
     } : {}) } // This is the selected executable, not a claim dispatch was reached or created no window.
 }
 export class WatchError extends Error {
@@ -417,7 +418,9 @@ export async function watchManaged(target: Target, input: { sessionID: string; p
   }
   const kept = await update(file, item, (current) => { if (current.state === "pending") current.state = "lifecycle-ambiguous" }).catch(() => undefined)
   if (kept?.child) return watchReceipt(kept, file, true, paths) // The runner may acknowledge as the deadline is handled.
-  const note = kept?.state === "released" ? "The viewer exited without an acknowledgment. No working viewer was proved." :
+  const note = caught?.stage === "publication" || caught?.stage === "recheck" ?
+    "No window was started by this request. Keep any published mark and follow its exact recovery rules." :
+    kept?.state === "released" ? "The viewer exited without an acknowledgment. No working viewer was proved." :
     "No viewer acknowledgment was observed. This exact window may still attach; check it before taking any action. " +
     "The mark stays held while its processes are unresolved. Do not close a working window or start another watch as a retry; use repair-dependency only after both processes are gone."
   const receipt = watchReceipt(kept ?? item, file, !!kept, paths, note)

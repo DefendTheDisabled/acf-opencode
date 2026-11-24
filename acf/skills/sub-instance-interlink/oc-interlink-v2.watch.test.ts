@@ -279,19 +279,21 @@ describe("C4 native explicit-client path and external-service boundary", () => {
   test("reports a safe dispatch failure and the alias remedy only for denied package images", async () => {
     const packaged = "C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_1.0.0.0_x64__fixture\\wt.exe"
     const alias = "C:\\Fixture Profile\\Microsoft\\WindowsApps\\wt.exe"
-    for (const [executable, code, needsAlias] of [[packaged, "EACCES", true], [packaged, "ACCESS_DENIED", true],
-      [alias, "EACCES", false], [packaged, "ENOENT", false]] as const) {
+    const perPackageAlias = "C:\\Fixture Profile\\Microsoft\\WindowsApps\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\wt.exe"
+    for (const [executable, code, needsAlias] of [[packaged, "EPERM", true], [packaged, "EACCES", true], [packaged, "ACCESS_DENIED", true],
+      [alias, "EPERM", false], [perPackageAlias, "EPERM", false], [packaged, "ENOENT", false]] as const) {
       const f = await fixture()
       f.control.terminal = executable
       f.control.onOpen = async () => {
-        throw Object.assign(new Error(`raw failure ${PASSWORD}`), { code, syscall: "spawn", path: PASSWORD, spawnargs: [PASSWORD] })
+        throw Object.assign(new Error(`raw failure ${PASSWORD}`), { code, syscall: "uv_spawn", path: PASSWORD, spawnargs: [PASSWORD] })
       }
       const error = await f.watch().catch((value: unknown) => value)
       expect(error).toBeInstanceOf(WatchError)
       const receipt = (error as WatchError).receipt
-      expect(receipt.failure).toEqual({ stage: "dispatch", code, syscall: "spawn", executable, ...(needsAlias ? {
-        remedy: "Start Windows Terminal through its App Execution Alias (normally %LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe). " +
-          "The copy in the package folder cannot be run directly.",
+      expect(receipt.failure).toEqual({ stage: "dispatch", code, syscall: "uv_spawn", executable, ...(needsAlias ? {
+        remedy: "Windows refused this launch of the Windows Terminal executable in its package folder. " +
+          "Turn on Windows Terminal's App Execution Alias in Windows Settings → Apps → Advanced app settings → App execution aliases " +
+          "and make sure the shell running Interlink finds the alias first on PATH (normally %LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe).",
       } : {}) })
       expect(JSON.stringify(receipt)).not.toContain(PASSWORD)
       expect(receipt.publicationVerified).toBe(true)
@@ -311,6 +313,8 @@ describe("C4 native explicit-client path and external-service boundary", () => {
     expect(blocked).toBeInstanceOf(WatchError)
     expect(blocked.receipt.failure).toEqual({ stage: "publication", code: null, syscall: null, executable: published.control.terminal! })
     expect(blocked.receipt.publicationVerified).toBe(false)
+    expect(blocked.receipt.note).toStartWith("No window was started by this request.")
+    expect(blocked.receipt.note).not.toContain("may still attach")
     expect(published.control.opens).toEqual([])
 
     const rechecked = await fixture(), changing = await rechecked.target(), verify = changing.verify.bind(changing)
@@ -324,6 +328,8 @@ describe("C4 native explicit-client path and external-service boundary", () => {
     expect(stale).toBeInstanceOf(WatchError)
     expect(stale.receipt.failure).toEqual({ stage: "recheck", code: null, syscall: null, executable: rechecked.control.terminal! })
     expect(stale.receipt.publicationVerified).toBe(true)
+    expect(stale.receipt.note).toStartWith("No window was started by this request.")
+    expect(stale.receipt.note).not.toContain("may still attach")
     expect(rechecked.control.opens).toEqual([])
 
     const unreadable = await fixture()
@@ -333,6 +339,7 @@ describe("C4 native explicit-client path and external-service boundary", () => {
     expect(read).toBeInstanceOf(WatchError)
     expect(read.receipt.failure).toEqual({ stage: "read", code: null, syscall: null, executable: unreadable.control.terminal! })
     expect(read.receipt.publicationVerified).toBe(false)
+    expect(read.receipt.note).toContain("This exact window may still attach")
     expect(await readFile(ledger, "utf8")).toBe("{invalid fixture JSON") // Failure does not rewrite a record it cannot prove.
   })
   test("failed/unknown terminal launcher keeps its mark; no alternate window or service fallback", async () => {
