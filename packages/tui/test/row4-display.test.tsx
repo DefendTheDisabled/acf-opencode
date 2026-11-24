@@ -1,6 +1,7 @@
-import { beforeEach, expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, test } from "bun:test"
 import { TextAttributes, type CapturedFrame } from "@opentui/core"
 import { homeDraftKey, takeDraft } from "../src/component/prompt/draft-stash"
+import { resetSubagentSummaries } from "../src/routes/session/subagent-history"
 import { createAppFixture } from "./fixture/app"
 import { tmpdir } from "./fixture/fixture"
 import { json } from "./fixture/tui-client"
@@ -12,6 +13,9 @@ beforeEach(() => {
   // Each fixture is a fresh window, but test files share the native module's in-memory home slot.
   takeDraft(homeDraftKey({ directory: process.cwd() }))
 })
+
+// A finished subagent's card caches its summary by session ID for the life of the process; leave none for later files.
+afterEach(() => resetSubagentSummaries())
 
 const located = (directory: string) => ({ directory, project: { id: "project", directory, canonical: directory } })
 
