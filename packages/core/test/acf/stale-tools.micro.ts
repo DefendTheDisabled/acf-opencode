@@ -52,18 +52,19 @@ for (const count of [4400, 20000])
           const observe = <T extends object>(value: T): T =>
             new Proxy(value, {
               get(target, key) {
+                // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding: the property is chosen at run time.
                 const method = Reflect.get(target, key, target)
                 if (typeof method !== "function") return method
                 return (...args: unknown[]) => {
                   if (key === "all") {
-                    const getter = Reflect.get(target, "toSQL")
-                    if (typeof getter !== "function") throw new Error("Missing statement formatter")
-                    const formatted = Reflect.apply(getter, target, [])
+                    if (!("toSQL" in target) || typeof target.toSQL !== "function")
+                      throw new Error("Missing statement formatter")
+                    const formatted = target.toSQL()
                     const statement: string = formatted.sql
                     if (statement.includes("case when exists"))
                       reads[statement.includes("with candidates") ? "delta" : "full"]++
                   }
-                  const result = Reflect.apply(method, target, args)
+                  const result = method.apply(target, args)
                   return result &&
                     typeof result === "object" &&
                     (typeof result.from === "function" || typeof result.all === "function")
@@ -74,6 +75,7 @@ for (const count of [4400, 20000])
             })
           Object.defineProperty(db, "select", {
             configurable: true,
+            // oxlint-disable-next-line no-restricted-globals -- One stand-in for every overload of select forwards its arguments as given.
             value: (...args: unknown[]) => observe(Reflect.apply(select, db, args)),
           })
           yield* Effect.addFinalizer(() =>

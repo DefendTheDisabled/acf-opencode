@@ -54,10 +54,11 @@ const error = { type: "unknown" as const, message: "fixture" }
 const observe = <T extends object>(value: T, before: (query: object) => Effect.Effect<void>): T =>
   new Proxy(value, {
     get(target, key) {
+      // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding: the property is chosen at run time.
       const method = Reflect.get(target, key, target)
       if (typeof method !== "function") return method
       return (...args: unknown[]) => {
-        const result = Reflect.apply(method, target, args)
+        const result = method.apply(target, args)
         if (key === "all") return before(target).pipe(Effect.andThen(result))
         return result &&
           typeof result === "object" &&
@@ -207,13 +208,15 @@ describe("S14 changes", () => {
       const select = db.select
       const stub = spyOn(db, "select").mockImplementation(
         (...args: unknown[]) =>
+          // oxlint-disable-next-line no-restricted-globals -- One stand-in for every overload of select forwards its arguments as given.
           new Proxy(Reflect.apply(select, db, args), {
             get(target, key) {
+              // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding: the property is chosen at run time.
               const method = Reflect.get(target, key, target)
               if (key !== "from" || typeof method !== "function") return method
               return (table: unknown) => {
                 if (table === SessionMessageTable) reads.messages++
-                return Reflect.apply(method, target, [table])
+                return method.call(target, table)
               }
             },
           }),
@@ -581,7 +584,8 @@ describe("S14 changes", () => {
         const queries: SQL[] = []
         const watched = observe(db, (query) =>
           Effect.sync(() => {
-            queries.push(Reflect.apply(Reflect.get(query, "getSQL"), query, []))
+            if (!("getSQL" in query) || typeof query.getSQL !== "function") throw new Error("Observed read without SQL")
+            queries.push(query.getSQL())
           }),
         )
         const initial = (yield* SessionChangeLog.read(watched, id))!

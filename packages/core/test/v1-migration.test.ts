@@ -1141,6 +1141,7 @@ describe("V1Migration database workflow", () => {
                     }),
                   ),
                 )
+            // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding: the property is chosen at run time.
             return Reflect.get(target, key, target)
           },
         })
