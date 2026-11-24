@@ -22,13 +22,23 @@ test.each(files)(
       child.exited,
     ])
     const plain = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "")
-    // Bun ends stderr with the file's counts; a test's own output can print anything, so only those count. A run that
-    // found no test, skipped them all or stopped before its summary is not a pass.
-    const count = (kind: string) =>
-      Array.from(plain(stderr).matchAll(new RegExp(`^\\s*(\\d+) ${kind}$`, "gm"))).at(-1)?.[1]
-    if (exit === 0 && Number(count("pass") ?? 0) > 0 && count("fail") === "0") return
+    // Bun ends stderr with the file's summary: its counts, then "Ran N tests across 1 file." on the last line. A test's
+    // own output can print anything, so only the counts just above that footer count. A run that found no test,
+    // skipped them all or stopped before Bun finished its report is not a pass. (A test file that forges Bun's whole
+    // summary and then exits is not guarded against: these files are this repository's own.)
+    const lines = plain(stderr).trimEnd().split(/\r?\n/)
+    const footer = /^Ran \d+ tests? across 1 file\./.test(lines.at(-1) ?? "")
+    const block = lines.slice(0, -1).reverse()
+    const end = block.findIndex((line) => !/^\s*\d+ \S/.test(line))
+    const counts = new Map(
+      block
+        .slice(0, end === -1 ? undefined : end)
+        .flatMap((line) => Array.from(line.matchAll(/^\s*(\d+) (pass|skip|todo|fail|filtered out)$/g)))
+        .map((match) => [match[2]!, Number(match[1])] as const),
+    )
+    if (exit === 0 && footer && (counts.get("pass") ?? 0) > 0 && counts.get("fail") === 0) return
     throw new Error(
-      `${name}.case.tsx in its own process: exit ${exit}, ${count("pass") ?? "no"} pass, ${count("fail") ?? "no"} fail\n${plain(stdout + stderr).slice(-6000)}`,
+      `${name}.case.tsx in its own process: exit ${exit}, ${footer ? "" : "no Bun footer, "}${counts.get("pass") ?? "no"} pass, ${counts.get("fail") ?? "no"} fail\n${plain(stdout + stderr).slice(-6000)}`,
     )
   },
   180_000,
