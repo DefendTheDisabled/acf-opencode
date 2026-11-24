@@ -101,19 +101,24 @@ const content = [
 
 test("clicks resolve the path the reader sees, on any wrapped row", async () => {
   using view = await mount(content, 40)
-  // The spaced path wraps; a click on the first character of every row it is drawn on resolves it, and its existence
-  // picks the right reading. The rows are found from the frame, since where it wraps depends on the temp folder.
-  const rows = view.rows()
-  const starts: (readonly [number, number])[] = []
-  let rest = spaced
-  for (let y = rows.findIndex((row) => row.includes("Saved ")), x = rows[y]!.indexOf("Saved ") + 6; rest && y < rows.length; y++, x = 3) {
-    const piece = rows[y]!.slice(x).trimEnd()
-    if (!piece || !rest.startsWith(piece.slice(0, rest.length))) break
-    starts.push([x, y])
-    // Word wrap drops the space at a break.
-    rest = rest.slice(piece.length).replace(/^ /, "")
+  // Where a path is drawn after `before`: the first character of every row it is on. The rows are found from the
+  // frame, since where a path wraps depends on the fixture root's length.
+  const drawn = (before: string, text: string) => {
+    const rows = view.rows()
+    const starts: (readonly [number, number])[] = []
+    let rest = text
+    for (let y = rows.findIndex((row) => row.includes(before)), x = rows[y]!.indexOf(before) + before.length; rest && y < rows.length; y++, x = 3) {
+      const piece = rows[y]!.slice(x).trimEnd()
+      if (!piece || !rest.startsWith(piece.slice(0, rest.length))) break
+      starts.push([x, y])
+      // Word wrap drops the space at a break.
+      rest = rest.slice(piece.length).replace(/^ /, "")
+    }
+    expect(rest).toBe("")
+    return starts
   }
-  expect(rest).toBe("")
+  // The spaced path wraps; a click on every row it is drawn on resolves it, and its existence picks the right reading.
+  const starts = drawn("Saved ", spaced)
   expect(starts.length).toBeGreaterThan(1)
   for (const [x, y] of starts) expect(await shown(await view.clickAt(x, y))).toBe(spaced)
   expect(await shown(await view.click("notes.txt"))).toBe(plain)
@@ -124,7 +129,9 @@ test("clicks resolve the path the reader sees, on any wrapped row", async () => 
     type: "shown",
     path: deep,
   })
-  expect(await shown(await view.click("gone.txt"))).toBe("missing")
+  // A path that does not exist, on whichever rows it is drawn: a shorter root can wrap it mid-name.
+  for (const [x, y] of drawn("Missing: ", path.join(root, "gone.txt")))
+    expect(await shown(await view.clickAt(x, y))).toBe("missing")
   // Code block lines, including one indented with a tab.
   expect(await shown(await view.click("notes.txt", 2))).toBe(plain)
   expect(await shown(await view.click("notes.txt", 3))).toBe(plain)
