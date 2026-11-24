@@ -74,13 +74,13 @@ clone, so these 2 are among its skips.
 **Launcher:** the launcher (`acf/launcher`) has its own tests, which run against fixture builds rather than this
 repository's packages. On the launcher code this release carries, run at `ec5df33a6e` (`acf/launcher` tree
 `be221b2b94`), they pass on Windows 10 (102 passed, 2 skipped) and on Ubuntu 24.04 under WSL 2 (103 passed, 1 skipped, a
-Windows-only test). On WSL, each of 87 deliberately altered copies of the launcher made a test fail. On a real build of
-this release, at `ac6673aa50`, a qualification run on each platform installed the launcher; adopted a home made by the
-first-run guide's manual steps, keeping its sessions and a saved fake API key; prepared, applied and rolled back builds
-without a migration; after a test migration, put back a saved copy of the data folder and returned by preparing and
-applying the earlier build, not with `acf-rollback`; refused to install into a guide home, without changing it, if its
-service was running, the chosen release would migrate its database, or a newer build had already migrated it; stopped
-ACF and let `acf` start it again; loaded the build's bundled skills beside the user's and the project's; and ran `acf`
-in the caller's folder. Windows passed 200 checks and WSL 212, with none failed. Not covered: a window held back during
-a switch, `acf-rollback.cmd` started from Explorer, a fresh Windows user profile, a real model request, macOS and Linux
-outside WSL.
+Windows-only test). On WSL, each of 87 deliberately altered copies of the launcher made a test fail. A separate
+qualification on a real build at `ac6673aa50`, before the change to the v1 history-import function, used the same
+launcher code. On each platform it installed the launcher; adopted a home made by the first-run guide's manual steps,
+keeping its sessions and a saved fake API key; prepared, applied and rolled back builds without a migration; after a
+test migration, put back a saved copy of the data folder and returned by preparing and applying the earlier build, not
+with `acf-rollback`; refused to install into a guide home, without changing it, if its service was running, the chosen
+release would migrate its database, or a newer build had already migrated it; stopped ACF and let `acf` start it again;
+loaded the build's bundled skills beside the user's and the project's; and ran `acf` in the caller's folder. Windows
+passed 200 checks and WSL 212, with none failed. Not covered: a window held back during a switch, `acf-rollback.cmd`
+started from Explorer, a fresh Windows user profile, a real model request, macOS and Linux outside WSL.
