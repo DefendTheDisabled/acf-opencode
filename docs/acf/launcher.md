@@ -264,9 +264,8 @@ loaded.
   `acf` from, and ignores its `[test]` and `[install]` sections, which do not affect a run; a build whose file sets
   anything else is refused, at `prepare` and at `acf`, with the setting named.
 - `acf` starts OpenCode without `--cwd`, so a service an `acf` window starts gets the launcher's Bun settings from
-  OpenCode itself, which passes them on from v2.2.5-acf.1 (TODO(release): confirm the tag carries it). `prepare` refuses
-  an older build, since its test start fails. Installing this launcher over a home whose builds are older does not check
-  them; set that home up fresh instead.
+  OpenCode itself, which passes them on from v2.2.5-acf.1. `prepare` refuses an older build, since its test start fails.
+  Installing this launcher over a home whose builds are older does not check them; set that home up fresh instead.
 - Moving or deleting your clone breaks the slots, which are its worktrees; `git -C <clone> worktree repair` mends them
   after a move.
 - `acf-update stop` runs OpenCode's own stop for the service it identifies, which needs the home's folders to be
@@ -275,7 +274,9 @@ loaded.
   in a held or unidentified message does not say whose the process is.
 - When it reads the database, SQLite can leave its side files (`acf.db-wal`, `acf.db-shm`) beside it; this changes
   nothing in the database.
-- TODO(release): Windows 10 and Ubuntu 24.04 under WSL 2 were tested; macOS is refused until it is tested.
+- The launcher implements Windows and Linux process discovery. It was tested on Windows 10 (22H2) and on Ubuntu 24.04
+  under WSL 2, with Bun 1.4.4; Linux outside WSL has not been tested. It does not implement macOS process discovery, so
+  it refuses to run on macOS.
 
 ## Removing the launcher
 

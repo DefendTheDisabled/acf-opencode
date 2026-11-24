@@ -93,31 +93,31 @@ checked. For the Bun version the client needs, see the README's [Requirements](.
 
 ## How it was tested
 
-Its tests and test home runs are separate from the counts in the README's Platform status. The full runs used Bun 1.4.4
-on the client code as it was just before one later two-line fix, before it was merged with the release's other changes,
-and not on this release's tag:
+Its tests and test home runs are separate from the counts in the README's Platform status. Except where noted, these
+runs used Bun 1.4.4 at commit `ac6673aa50`. This release carries the same bundled Interlink client code.
 
-- Windows 10: 462 tests pass, 20 are skipped as tests for other platforms, 0 fail. Nine deliberately broken copies of
-  the client's safety checks each made a test fail. A separate check confirmed the parent-folder rule above: a `.claude`
-  folder holding only settings was accepted, and one holding a `skills` folder was refused. Live runs on earlier code: a
-  real test home was started with no viewer (headless); the client gave it a task for a credential-free local test model
-  that returns a fixed reply, collected the reply and retired the test home. In a separate headless install, the
-  launcher installed this repository on a simulated redirected Windows profile whose path contains spaces, starting with
-  an empty Bun cache: OpenCode listed the bundled skill and loaded its instructions only when the skill was explicitly
-  activated (the test did not run a model). The launcher then stopped its own test home, and the test confirmed that its
-  process, registration and listener were gone.
-- Ubuntu 24.04 under WSL 2 (ext4, Linux Bun): 374 pass, 108 are skipped as Windows-only tests, 0 fail, and the same
-  nine broken copies each made a test fail. With no `rg` on `PATH`, a native Linux run started a test home headless,
-  sent and collected a task, interrupted a test session and retired the home gracefully. OpenCode's terminal interface,
-  started in a private terminal and attached to the test service with `--server`, showed the reply and disconnected
-  without starting a replacement service; that is not a tracked viewer. On Linux the client stops a test home's service
-  only gracefully: if it cannot prove the process has exited, it does not kill it, and keeps the test home recorded as
-  held for the session that started it; the skill's lifecycle reference covers what that session does next. Tests
-  cover that case.
-- Tracked viewers (Windows only) have not passed their check. In the one real run, on earlier code that waited only 15
-  seconds for the tab's report, the Windows Terminal tab opened but did not report in time, so the client reported the
-  outcome as uncertain (`lifecycle-ambiguous`) and kept its record of the viewer. The longer wait described above has
-  not been tried with a real Windows Terminal yet.
-
-TODO(release): rerun the client's tests, its test home runs and the redirected-profile install on the release tag; run
-the Windows Terminal viewer check, which has not passed yet, and a real sign-in in a separate home.
+- Windows 10: across the client's nine test files, 484 tests pass, 20 are skipped as tests for other platforms, 0 fail.
+  13 checks that put back the client's earlier behaviour each made a test fail, as they should. In a separate headless
+  install, the launcher installed this repository on a simulated redirected Windows profile whose path contains spaces,
+  in 143 seconds, keeping that profile's existing configuration and files: OpenCode listed the bundled skill and loaded
+  its instructions only when the skill was explicitly activated (the test did not run a model). The test home's service
+  then exited by itself 4.4 seconds after its registration was withdrawn, without being sent a signal, and the test
+  confirmed that its process and listener were gone. On earlier client code, a Windows run also started a headless test
+  home, sent a task to a credential-free local test model that returns a fixed reply, collected the reply and retired
+  the home.
+- Ubuntu 24.04 under WSL 2 (ext4, Linux Bun): 389 pass, 115 are skipped as Windows-only tests, 0 fail. With no `rg` on
+  `PATH`, a native Linux run started a test home headless, sent and collected a task for a credential-free local test
+  model that returns a fixed reply, interrupted a test session and retired the home gracefully. OpenCode's terminal
+  interface, started in a private terminal and attached to the test service with `--server`, showed the reply and
+  disconnected without starting a replacement service; that is not a tracked viewer. On Linux the client stops a test
+  home's service only gracefully: if it cannot prove the process has exited, it does not kill it, and keeps the test
+  home recorded as held for the session that started it; the skill's lifecycle reference covers what that session does
+  next. Tests cover that case.
+- Tracked viewers (Windows only): one real run opened a tracked viewer in Windows Terminal (version 1.25.3131.0). The
+  viewer's processes acknowledged it 8.5 seconds after the launch was recorded, within the 60-second wait. The tab
+  showed the expected title and the test session's reply; the service counted one event stream, the viewer's. The window
+  was then closed, and its processes were gone.
+- A separate home set up for signing in: OpenCode's title began with `ACF TEST HOME` at startup and still did at the
+  **Connect an integration** chooser, on Windows in Windows Terminal and on Linux under WSL (on Linux, checked in the
+  title OpenCode sets, not in a particular terminal program). No provider was chosen, so a real sign-in has not been
+  tried.

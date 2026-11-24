@@ -1,39 +1,83 @@
 # Platform status: details
 
 The README's [Platform status](../../README.md#platform-status) gives the test counts for this release; this page
-explains each known failure. The bundled Interlink client's own results are in [The bundled Interlink
-client](interlink-client.md#how-it-was-tested).
+explains how the runs were made and each known failure. The bundled Interlink client's own results are in [The bundled
+Interlink client](interlink-client.md#how-it-was-tested).
+
+**How the runs were made:** the test command in the `package.json` of each of 14 packages (`ai`, `cli`, `client`,
+`core`, `gui-plugins`, `plugin`, `protocol`, `schema`, `script`, `sdk`, `server`, `session-ui`, `tui` and `util`) ran in
+its package directory, with JUnit reporting, in a fresh clone installed with `bun install --frozen-lockfile`. Each run
+had its own home, temporary, configuration and data folders and its own database, and no model-provider credentials. The
+README counts one run of each of those packages (the counted run below), at the commit the README names for it, and its
+counts are the totals Bun prints for that package. The type checks ran at `ac6673aa50`. The two package checks,
+`typecheck:tsc` and `typecheck`, ran through Turbo, with `--continue` on Windows so that one failing package did not
+stop the others; `typecheck:acf` ran the launcher's and the bundled skills' checks directly with Bun. `typecheck:tsc`
+ran again in `packages/client` and `packages/tui` at their later commits and passed. Failures were compared by test name
+across runs, and the tests that failed in every run were also run on upstream OpenCode v2.2.5.
 
 **Windows:**
 
-- 11 tests that create symbolic links fail with a permission error (EPERM): 3 in `packages/core`, 8 in `packages/tui`.
-  By default Windows lets a program create symbolic links only with Developer Mode on or with administrator rights;
-  these runs had neither.
-- 2 tests can time out while the machine is busy and pass when it is not: one in
-  `packages/tui/test/acf-client-header.test.tsx` (seen with Bun 1.4.2 as well) and one in
-  `packages/script/test/git-environment.test.ts` (seen with Bun 1.4.4 only; its work takes about 1.5 seconds against a
-  5-second limit). The cause is not established.
-- The type check fails in `packages/app` and `packages/desktop` on `packages/app/src/custom-elements.d.ts`, which
-  upstream stores as a symbolic link. Git for Windows checks such links out as small text files unless `core.symlinks`
-  is enabled. Every other package passes the type check.
+- 11 upstream tests that create symbolic links fail with a permission error (EPERM): 3 in `packages/core`, 8 in
+  `packages/tui`. By default Windows lets a program create symbolic links only with Developer Mode on or with
+  administrator rights; these runs had neither. The same 11 tests fail the same way on upstream OpenCode v2.2.5.
+- The type checks fail only in `packages/app` and `packages/desktop`, on `packages/app/src/custom-elements.d.ts`, which
+  upstream stores as a symbolic link; `packages/desktop` includes that file. This checkout had `core.symlinks` off, so
+  Git wrote the link as a small text file holding the target's path, which TypeScript could not parse. Checking out a
+  real link needs both Git's `core.symlinks` setting and Windows permission to create links (Developer Mode or
+  administrator rights). Both checks passed when the file held the target's contents instead. `typecheck:acf` does not
+  check these two packages, and passes.
+- `stdin EOF exits cleanly`, an upstream test in `packages/cli/test/acp/lifecycle.subprocess.test.ts`, failed in the
+  counted run when Windows reported its temporary folder busy (EBUSY) as the test removed it, and passed in 3 runs
+  alone.
+- `finds and opens an exact session ID outside the recent list`, an upstream test in
+  `packages/tui/test/cli/tui/dialog-open.test.tsx` that ACF has changed, failed once, in the counted run: it timed out
+  waiting for the expected screen while the dialog showed `No recent sessions or projects`. It passed in the six earlier
+  Windows runs of the `packages/tui` suite with Bun 1.4.4 and in 3 runs alone. The cause is not established.
+- `the first client and the managed reconnect client both send x-acf-client: tui`, an ACF test in
+  `packages/tui/test/acf-client-header.test.tsx`, fails intermittently when the whole `packages/tui` suite runs on
+  Windows, with `NativeSession graceful close timed out; output cancelled without restoration`. With Bun 1.4.4 it failed
+  in 5 of the 7 recorded runs of that suite: in 2 of the 3 on this release's product code (at `ac6673aa50` and
+  `1f3e77c015`; it passed in the counted run at `68441a2a4b`) and in 3 of the 4 on earlier product code. It passed in
+  single-file Windows reruns and on Linux, but one single-file Windows run also failed. The cause is not established.
+- `package operational Git launch sites use constructed environments`, an ACF test in
+  `packages/script/test/git-environment.test.ts`, reads the non-test JavaScript and TypeScript source under `packages/`
+  and parses the files that mention Git. It reached Bun's 5-second limit in all three recorded Windows runs of the 14
+  packages' suites with Bun 1.4.4. Some Windows reruns of the test alone or of `packages/script` also timed out; others
+  passed with the same limit, usually in about 1.3 to 1.5 seconds. That difference is consistent with file caching, but
+  the runs did not measure the cache. One rerun with a 60-second limit took 15.6 seconds. Commit `e874892279` gives the
+  test 30 seconds. The counted Windows run passed in 1.29 seconds, which is not a measured cold-start time. The test
+  passed in the recorded Linux runs.
 
 **Linux:**
 
-- 3 upstream tests fail only when the suites run as root, and pass as an ordinary user. Upstream v2.2.5 fails them as
-  root too.
-- 2 upstream tests failed on timing. `packages/core/test/config/reload.test.ts` waits about one second for a
-  configuration reload; run alone 20 times, it had one failing test in 4 runs on upstream v2.2.5 and in 3 runs on this
-  release, a different test each time. A lock test in `packages/core/test/util/flock.test.ts` failed in the full run and
-  passed 5 times alone, as it does on upstream v2.2.5.
-- The type check passes in every package.
+- 3 upstream tests in `packages/core` fail only when the suites run as root, and pass as an ordinary user: one in
+  `packages/core/test/shell-parse.test.ts` and the unwritable-lock-root tests in `packages/core/test/util/flock.test.ts`
+  and `packages/core/test/util/effect-flock.test.ts`. Upstream v2.2.5 fails them as root too.
+- Two earlier timing failures in `packages/core` did not recur in the counted run. When
+  `packages/core/test/config/reload.test.ts` was run alone, a test failed in 4 of 20 runs on upstream v2.2.5 and in 3 of
+  20 runs at ACF commit `7881876820`; its reload checks wait about one second. The timed lock test in
+  `packages/core/test/util/flock.test.ts` failed in an earlier full run, then passed in five runs alone at that ACF
+  commit and in five on upstream.
+- The type checks pass in every package.
 
-**Bun 1.4.2:** before this release's last code changes, the suites also ran with Bun 1.4.2 on both platforms. Compared
-by failing test name with the Bun 1.4.4 runs, the only differences, apart from the timeouts above, were 4 tests in
-`packages/script` that check for Bun 1.4.4 and fail on 1.4.2. That was an earlier observation, not a supported setup:
-this release was tested with Bun 1.4.4 only (see the README's [Requirements](../../README.md#requirements) for which
-commands check the Bun version). Bun 1.4.2 also lacks `bun check`, which the repository's type check
-(`bun run typecheck`) uses.
+**Bun 1.4.2:** earlier runs of the suites on both platforms used Bun 1.4.2, at older commits. Four `packages/script`
+tests stopped at the Bun version check on 1.4.2 (three of them were run separately). These were not comparisons of the
+two Bun versions at the same commit; the figures in the README use Bun 1.4.4 only. See the README's
+[Requirements](../../README.md#requirements) for which commands check the Bun version. Bun 1.4.2 also lacks `bun check`,
+which `bun run typecheck` uses.
 
-In a shallow clone, 2 tests that compare a file with an earlier ACF commit are skipped.
+In a shallow clone, 2 tests that compare a file with an earlier ACF commit are skipped. The Linux runs used a shallow
+clone, so these 2 are among its skips.
 
-TODO(release): the launcher's tests (`acf/launcher`) and its qualification on a real build, on both platforms.
+**Launcher:** the launcher (`acf/launcher`) has its own tests, which run against fixture builds rather than this
+repository's packages. On the launcher code this release carries, they pass on Windows 10 (102 passed, 2 skipped) and on
+Ubuntu 24.04 under WSL 2 (103 passed, 1 skipped, a Windows-only test). Each of 87 deliberately altered copies of the
+launcher made a test fail. On a real build of this release, at `ac6673aa50`, a qualification run on each platform
+installed the launcher; adopted a home made by the first-run guide's manual steps, keeping its sessions and a saved fake
+API key; prepared, applied and rolled back builds without a migration; after a test migration, put back a saved copy of
+the data folder and returned by preparing and applying the earlier build, not with `acf-rollback`; refused to install
+into a guide home, without changing it, if its service was running, the chosen release would migrate its database, or a
+newer build had already migrated it; stopped ACF and let `acf` start it again; loaded the build's bundled skills beside
+the user's and the project's; and ran `acf` in the caller's folder. Windows passed 200 checks and WSL 212, with none
+failed. Not covered: a window held back during a switch, `acf-rollback.cmd` started from Explorer, a fresh Windows user
+profile, a real model request, macOS and Linux outside WSL.
