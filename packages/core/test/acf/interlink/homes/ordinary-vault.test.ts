@@ -1,11 +1,9 @@
-// CP-ocp-115: the ordinary custody smoke's account-folder vault, its validation and its exact-path removal.
+// CP-ocp-115: the ordinary custody smoke's account-folder vault and its validation before any run root exists.
 import { describe, expect, test } from "bun:test"
-import { existsSync } from "node:fs"
-import { link, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { removeFixtureVault } from "./control"
-import { accountFixtureVault, parseInput, type Run } from "./manifest"
+import { accountFixtureVault, parseInput } from "./manifest"
 
 const windows = process.platform === "win32"
 
@@ -55,6 +53,14 @@ describe("account-folder fixture vault", () => {
     await expect(accountFixtureVault(folder, "r", [run], [])).rejects.toThrow("already exists")
   })
 
+  test.skipIf(!windows)("only the stored spelling: another case of the same folder is refused", async () => {
+    await using s = await scratch()
+    const folder = await fixtures(s.base)
+    expect((await accountFixtureVault(folder, "r", [], [])).parent).toBe(folder)
+    for (const other of [path.join(s.base, "ACF-INTERLINK", "fixtures"), path.join(s.base, "acf-interlink", "Fixtures")])
+      await expect(accountFixtureVault(other, "r", [], [])).rejects.toThrow("stored spelling")
+  })
+
   test("a linked fixtures folder is refused, not followed", async () => {
     await using s = await scratch()
     const real = await fixtures(s.base, "real", "fixtures")
@@ -62,77 +68,5 @@ describe("account-folder fixture vault", () => {
     await mkdir(container)
     await symlink(real, path.join(container, "fixtures"), windows ? "junction" : "dir")
     await expect(accountFixtureVault(path.join(container, "fixtures"), "r", [], [])).rejects.toThrow()
-  })
-})
-
-const runFor = (vaultParent: string, run: string, vault = path.join(vaultParent, `cp115-${run}`)) =>
-  ({ vault, vaultParent, run }) as unknown as Run
-
-async function vaultAt(folder: string, run: string) {
-  const vault = path.join(folder, `cp115-${run}`)
-  await mkdir(path.join(vault, "keys"), { recursive: true })
-  await mkdir(path.join(vault, "leases"))
-  await writeFile(path.join(vault, "registry.json"), "{}")
-  await writeFile(path.join(vault, "registry.lock"), "")
-  await writeFile(path.join(vault, "keys", "fixture.pk8"), "fixture")
-  await writeFile(path.join(vault, "leases", "fixture.lock"), "")
-  return vault
-}
-
-describe("removing the run's own fixture vault", () => {
-  test("removes every entry by exact path and reports the fixtures folder empty", async () => {
-    await using s = await scratch()
-    const folder = await fixtures(s.base)
-    const vault = await vaultAt(folder, "r")
-    const removal = await removeFixtureVault(runFor(folder, "r"))
-    expect(removal).toEqual({
-      removed: ["keys", path.join("keys", "fixture.pk8"), "leases", path.join("leases", "fixture.lock"), "registry.json", "registry.lock"],
-      vaultGone: true, fixturesLeft: 0,
-    })
-    expect(existsSync(vault)).toBe(false)
-    expect(existsSync(folder)).toBe(true)
-  })
-
-  test("another entry left in the fixtures folder is counted, not removed", async () => {
-    await using s = await scratch()
-    const folder = await fixtures(s.base)
-    await vaultAt(folder, "r")
-    await mkdir(path.join(folder, "cp115-other"))
-    expect((await removeFixtureVault(runFor(folder, "r"))).fixturesLeft).toBe(1)
-    expect(await readdir(folder)).toEqual(["cp115-other"])
-  })
-
-  test("a link inside the vault is refused and its target is untouched", async () => {
-    await using s = await scratch()
-    const folder = await fixtures(s.base)
-    const vault = await vaultAt(folder, "r")
-    const outside = path.join(s.base, "outside")
-    await mkdir(outside)
-    await writeFile(path.join(outside, "kept.txt"), "kept")
-    await symlink(outside, path.join(vault, "aaa-link"), windows ? "junction" : "dir")
-    await expect(removeFixtureVault(runFor(folder, "r"))).rejects.toThrow("A link inside the fixture vault")
-    expect(await readFile(path.join(outside, "kept.txt"), "utf8")).toBe("kept")
-    expect(existsSync(vault)).toBe(true)
-  })
-
-  test("a second name inside the vault is refused and the other name is untouched", async () => {
-    await using s = await scratch()
-    const folder = await fixtures(s.base)
-    const vault = await vaultAt(folder, "r")
-    const other = path.join(s.base, "other.bin")
-    await writeFile(other, "other")
-    await link(other, path.join(vault, "aaa-second"))
-    await expect(removeFixtureVault(runFor(folder, "r"))).rejects.toThrow("second name")
-    expect(await readFile(other, "utf8")).toBe("other")
-  })
-
-  test("only this run's own cp115-<run> child of the fixtures folder", async () => {
-    await using s = await scratch()
-    const folder = await fixtures(s.base)
-    const vault = await vaultAt(folder, "r")
-    for (const run of [runFor(folder, "other", vault), runFor(path.join(s.base, "acf-interlink"), "r", vault),
-      { vault, run: "r" } as unknown as Run])
-      await expect(removeFixtureVault(run)).rejects.toThrow("Not this run's own")
-    expect(existsSync(path.join(vault, "registry.json"))).toBe(true)
   })
 })

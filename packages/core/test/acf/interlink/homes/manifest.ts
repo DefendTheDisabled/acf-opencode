@@ -30,8 +30,8 @@ export type Input = {
   readonly path: readonly string[]
   readonly ports: Ports
   /**
-   * The ordinary Windows custody rows only (CP-ocp-115 §9.1, Sean's vault-folder decision of 2026-11-23): the
-   * existing folder `acf-interlink\fixtures` in the user's own account folder. This run's vault is then its child
+   * The ordinary Windows custody rows only (CP-ocp-115 §9.1; the vault folder per CP-ocp-114 §8.2): the existing
+   * folder `acf-interlink\fixtures` in the user's own account folder. This run's vault is then its child
    * `cp115-<run>`, on the real safe ancestor chain, instead of the scratch `Vault` beside the homes.
    */
   readonly vaultParent?: string
@@ -240,11 +240,13 @@ export function checkOwner(owner: Owner, expected: Owner) {
 
 /**
  * The ordinary custody rows' vault: the declared folder must be an existing `acf-interlink\fixtures`, unlinked and
- * resolving to itself, apart from `apartFrom` (run parent, source, runtimes) and every excluded root; this run's own
+ * resolving to itself in exactly the spelling given, apart from `apartFrom` (run parent, source, runtimes) and every excluded root; this run's own
  * vault is its child `cp115-<run>`, which must not exist yet.
  */
 export async function accountFixtureVault(declared: string, run: string, apartFrom: readonly string[], excluded: readonly string[]) {
   const parent = await canonical(declared, "folder")
+  // Exactly the stored spelling: Windows comparisons fold case, so another case of the request would otherwise pass.
+  if (parent !== absolute(declared)) throw new Error("The fixture vault folder must be named in its stored spelling")
   if (path.basename(parent) !== "fixtures" || path.basename(path.dirname(parent)) !== "acf-interlink")
     throw new Error("The account-folder fixture vault goes in acf-interlink\\fixtures only")
   checkIsolation([parent], excluded)

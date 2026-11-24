@@ -1,4 +1,4 @@
-import { lstat, readdir, readFile, rmdir, unlink } from "node:fs/promises"
+import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import type { ClockStamp, ControlPlan, CutEvent, CutInstruction, LagWindow } from "../../../../../cli/script/interlink-homes-controls"
 import type { AddressPlan, AddressReceipt } from "../../../../../server/test/fixture/interlink-homes-address"
@@ -561,36 +561,6 @@ export async function vaultCredentials(run: Run): Promise<OwnedCredential[]> {
   )
 }
 
-/**
- * The ordinary custody run's teardown, after every child has exited and the credential scan has read the keys: remove
- * this run's own vault by its exact path, entry by entry, refusing any link or second name inside it rather than
- * following it; then read the `fixtures` folder, which the caller requires empty. The container is never touched.
- */
-export async function removeFixtureVault(run: Run) {
-  const parent = run.vaultParent
-  if (parent === undefined || path.dirname(run.vault) !== parent || path.basename(run.vault) !== `cp115-${run.run}`)
-    throw new Error("Not this run's own account-folder fixture vault")
-  const removed: string[] = []
-  const empty = async (folder: string) => {
-    for (const name of await readdir(folder)) {
-      const item = path.join(folder, name)
-      const info = await lstat(item)
-      if (info.isSymbolicLink()) throw new Error("A link inside the fixture vault; nothing past it was removed")
-      if (info.isDirectory()) {
-        await empty(item)
-        await rmdir(item)
-      } else if (info.isFile() && info.nlink === 1) await unlink(item)
-      else throw new Error("A second name or special file inside the fixture vault")
-      removed.push(path.relative(run.vault, item))
-    }
-  }
-  await canonical(run.vault, "folder")
-  await empty(run.vault)
-  await rmdir(run.vault)
-  const left = await readdir(parent)
-  return { removed: removed.sort(), vaultGone: !(await entry(run.vault)), fixturesLeft: left.length }
-}
-
 export const pilotCase = { id: "Fixture-Pilot", lane: "ordinary" } as const
 
 export async function pilot(homes: Homes): Promise<Receipt> {
@@ -628,7 +598,8 @@ export async function pilot(homes: Homes): Promise<Receipt> {
   }
 }
 
-export async function loadRun(file: string) {
+/** `accountVault`: whether the suite is Windows' ordinary custody smoke, the one run whose input names a vault folder. */
+export async function loadRun(file: string, accountVault = false) {
   const filename = absolute(file)
   for (const name of Object.keys(process.env)) {
     if (/^(http|https|all)_proxy$/i.test(name) && process.env[name])
@@ -645,5 +616,8 @@ export async function loadRun(file: string) {
   const checkout = await canonical(path.resolve(import.meta.dir, "../../../../../.."), "folder")
   if (path.relative(checkout, input.build) !== "")
     throw new Error("Run the controller from the declared prepared checkout")
+  // Before anything is allocated: an account-folder vault belongs to exactly that suite, on Windows.
+  if ((input.vaultParent !== undefined) !== accountVault || (accountVault && process.platform !== "win32"))
+    throw new Error("The account-folder fixture vault belongs to Windows' ordinary custody smoke only")
   return allocate(input)
 }
