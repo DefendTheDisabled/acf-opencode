@@ -183,6 +183,11 @@ leaves out requests and questions from that session and its known subagents, sin
 them; in a subagent's view, the banner can include those from its own family too. Choose a permission request to answer
 it here, or a question to open its family's top session view.
 
+![The Sessions window in the full TUI](docs/images/TUI-session-tree-view.png)
+
+_The Sessions window: a lead session with its subagents, inactive sessions folded, and the sessions it has exchanged
+Interlink messages or tasks with, grouped by project._
+
 ### Unattended work
 
 #### Permission request timeouts
