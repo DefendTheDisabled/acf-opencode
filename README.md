@@ -331,10 +331,11 @@ acf-rollback                             # only if you need to go back
 ```
 
 On Windows the commands are `.cmd` files, and `acf-rollback.cmd` can be double-clicked; on Linux they are shell scripts.
-TODO(release): Linux was tested on Ubuntu 24.04 under WSL 2 (Windows Subsystem for Linux); macOS is not supported yet.
-Run `apply` and `acf-rollback` in a terminal of your own, not in a shell inside OpenCode, and close ACF windows you
-started some other way, including the desktop app. [docs/acf/launcher.md](docs/acf/launcher.md) has the details,
-including [what a switch costs running sessions](docs/acf/launcher.md#what-a-switch-costs-running-sessions).
+The launcher was tested on Windows 10 and on Ubuntu 24.04 under WSL 2 (Windows Subsystem for Linux). It refuses to run
+on macOS, because it does not implement macOS process discovery. Run `apply` and `acf-rollback` in a terminal of your
+own, not in a shell inside OpenCode, and close ACF windows not started with the launcher's `acf` command, including the
+desktop app. [docs/acf/launcher.md](docs/acf/launcher.md) has the details, including [what a switch costs running
+sessions](docs/acf/launcher.md#what-a-switch-costs-running-sessions).
 
 ### Also changed
 
@@ -459,11 +460,10 @@ acf /home/you/project                  # on Windows: acf C:\Users\you\project
 acf-update stop                        # stop ACF's service when you are done
 ```
 
-TODO(release): confirm after the fresh-install qualification on Windows and Linux. Start in a project you trust:
-OpenCode reads configuration from the project and the folders above it. To set things up by hand instead, follow the
-[first-run guide](docs/acf/first-run.md), which defines its own `acf` command. If you set a home up that way first,
-stop its service with that `acf service stop` and close its windows before you install the launcher there. Then turn
-on ACF's features as _Configure_ describes.
+Start in a project you trust: OpenCode reads configuration from the project and the folders above it. To set things up
+by hand instead, follow the [first-run guide](docs/acf/first-run.md), which defines its own `acf` command. If you set a
+home up that way first, stop its service with that `acf service stop` and close its windows before you install the
+launcher there. Then turn on ACF's features as _Configure_ describes.
 
 ## Configure
 
@@ -505,12 +505,12 @@ and fail.
 
 ## Platform status
 
-This release was tested with Bun 1.4.4, the version the repository declares, and Node.js 24.12, on Windows 10 and on
-Ubuntu 24.04 under WSL 2 (ext4 file system): the test suites of all 14 packages and the repository's three type checks,
-`bun run typecheck:tsc`, `bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except
-in the three packages whose tests later commits changed: `client` at `1f3e77c015`, `tui` at `68441a2a4b` and `script` at
-`e874892279`. Those commits change only tests. The test counts are the pass, fail and skip totals Bun prints for each
-package, added up.
+This release was tested on Windows 10 and on Ubuntu 24.04 under WSL 2 (ext4 file system), with Bun 1.4.4, the version
+the repository declares, and Node.js 24.12. The runs covered the test suites of 14 packages, listed in [Platform status
+details](docs/acf/platform-status.md), and the repository's three type checks: `bun run typecheck:tsc`,
+`bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except in the three packages
+whose tests later commits changed: `client` at `1f3e77c015`, `tui` at `68441a2a4b` and `script` at `e874892279`. Those
+commits change only tests. The test counts are the pass, fail and skip totals Bun prints for each package, added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
@@ -526,9 +526,9 @@ package, added up.
 On Windows, 11 of the 13 failures are upstream tests that need permission to create symbolic links; they fail the same
 way on upstream OpenCode v2.2.5. The other 2 failed once, in the runs counted here, and passed when run again alone: an
 upstream test that failed when Windows reported its temporary folder busy (EBUSY) as the test removed it, and an
-upstream session-dialog test that ACF has changed. The Windows type-check failures, in `packages/app` and
-`packages/desktop`, have the same cause as the symbolic-link tests: they read a file that upstream stores as a symbolic
-link. On Linux, the 3 failures are upstream tests that fail only when run as root, as they do on upstream v2.2.5.
+upstream session-dialog test that ACF has changed. The Windows type checks fail in `packages/app` and `packages/desktop`
+because Git checked out a symbolic link there as plain text. On Linux, the 3 failures are upstream tests that fail only
+when run as root, as they do on upstream v2.2.5.
 
 [Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including an
 ACF test that fails intermittently in full Windows runs. [The bundled Interlink
@@ -551,8 +551,9 @@ change proposals and coordination records, which are not all public.
 
 Report problems with ACF's changes in this repository's
 [issues](https://github.com/DefendTheDisabled/acf-opencode/issues). If a problem also happens in upstream OpenCode,
-report it upstream: <https://github.com/anomalyco/opencode/issues>. Offering ACF's changes upstream is separate from
-these releases.
+report it upstream: <https://github.com/anomalyco/opencode/issues>. Report a possible security vulnerability privately
+instead, as [.github/SECURITY.md](.github/SECURITY.md) describes, and never in a public issue. Offering ACF's changes
+upstream is separate from these releases.
 
 ## Your data
 
