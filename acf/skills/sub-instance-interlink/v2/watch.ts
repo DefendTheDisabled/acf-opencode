@@ -334,8 +334,8 @@ function watchFailure(stage: WatchStage, error: unknown, executable: string): Wa
   return { stage, code, syscall, executable, ...(stage === "dispatch" && packaged &&
     (code === "EPERM" || code === "EACCES" || code === "ACCESS_DENIED" || code === "ERROR_ACCESS_DENIED") ? {
       remedy: "Windows refused this launch of the Windows Terminal executable in its package folder. " +
-        "Turn on Windows Terminal's App Execution Alias in Windows Settings → Apps → Advanced app settings → App execution aliases " +
-        "and make sure the shell running Interlink finds the alias first on PATH (normally %LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe).",
+        "Try Windows Terminal's App Execution Alias: search Windows Settings for 'App execution aliases' and make sure it is on. " +
+        "In the shell running Interlink, put the alias directory ahead of the package folder on PATH (the alias is normally %LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe).",
     } : {}) } // This is the selected executable, not a claim dispatch was reached or created no window.
 }
 export class WatchError extends Error {
@@ -419,7 +419,9 @@ export async function watchManaged(target: Target, input: { sessionID: string; p
   const kept = await update(file, item, (current) => { if (current.state === "pending") current.state = "lifecycle-ambiguous" }).catch(() => undefined)
   if (kept?.child) return watchReceipt(kept, file, true, paths) // The runner may acknowledge as the deadline is handled.
   const note = caught?.stage === "publication" || caught?.stage === "recheck" ?
-    "No window was started by this request. Keep any published mark and follow its exact recovery rules." :
+    "No window was started by this request. If it left a mark without recorded runner and client identities, repair-dependency cannot clear it. " +
+    "A nonreleased mark on an owned scratch home blocks creator-only retirement; ask the user before stopping it, " +
+    "and use a user-approved: reason and the exact current acceptance." :
     kept?.state === "released" ? "The viewer exited without an acknowledgment. No working viewer was proved." :
     "No viewer acknowledgment was observed. This exact window may still attach; check it before taking any action. " +
     "The mark stays held while its processes are unresolved. Do not close a working window or start another watch as a retry; use repair-dependency only after both processes are gone."

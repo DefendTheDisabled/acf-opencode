@@ -292,8 +292,8 @@ describe("C4 native explicit-client path and external-service boundary", () => {
       const receipt = (error as WatchError).receipt
       expect(receipt.failure).toEqual({ stage: "dispatch", code, syscall: "uv_spawn", executable, ...(needsAlias ? {
         remedy: "Windows refused this launch of the Windows Terminal executable in its package folder. " +
-          "Turn on Windows Terminal's App Execution Alias in Windows Settings → Apps → Advanced app settings → App execution aliases " +
-          "and make sure the shell running Interlink finds the alias first on PATH (normally %LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe).",
+          "Try Windows Terminal's App Execution Alias: search Windows Settings for 'App execution aliases' and make sure it is on. " +
+          "In the shell running Interlink, put the alias directory ahead of the package folder on PATH (the alias is normally %LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe).",
       } : {}) })
       expect(JSON.stringify(receipt)).not.toContain(PASSWORD)
       expect(receipt.publicationVerified).toBe(true)
@@ -314,6 +314,7 @@ describe("C4 native explicit-client path and external-service boundary", () => {
     expect(blocked.receipt.failure).toEqual({ stage: "publication", code: null, syscall: null, executable: published.control.terminal! })
     expect(blocked.receipt.publicationVerified).toBe(false)
     expect(blocked.receipt.note).toStartWith("No window was started by this request.")
+    expect(blocked.receipt.note).toContain("If it left a mark without recorded runner and client identities")
     expect(blocked.receipt.note).not.toContain("may still attach")
     expect(published.control.opens).toEqual([])
 
@@ -329,6 +330,9 @@ describe("C4 native explicit-client path and external-service boundary", () => {
     expect(stale.receipt.failure).toEqual({ stage: "recheck", code: null, syscall: null, executable: rechecked.control.terminal! })
     expect(stale.receipt.publicationVerified).toBe(true)
     expect(stale.receipt.note).toStartWith("No window was started by this request.")
+    expect(stale.receipt.note).toContain("repair-dependency cannot clear it")
+    expect(stale.receipt.note).toContain("blocks creator-only retirement")
+    expect(stale.receipt.note).toContain("a user-approved: reason and the exact current acceptance")
     expect(stale.receipt.note).not.toContain("may still attach")
     expect(rechecked.control.opens).toEqual([])
 
