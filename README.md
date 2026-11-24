@@ -515,8 +515,8 @@ only documentation, contributor and security files, and tests elsewhere in the r
 before `ec5df33a6e`, it also adds a change to one function in `packages/core` (`src/database/v1-attachment.ts`, used
 when importing OpenCode 1.x history), which their runs did not include. The type checks ran at `ac6673aa50`;
 `typecheck:tsc` ran again for `client` and `tui` at their later commits, and at `ec5df33a6e` `typecheck:tsc` and
-`typecheck` ran again for `core` and `cli`, and `typecheck:acf` ran again. The test counts are the pass, fail and skip
-totals Bun prints for each package, added up.
+`typecheck` ran again for `core` and `cli`, and `typecheck:acf` ran again; each rerun passed. The test counts are the
+pass, fail and skip totals Bun prints for each package, added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
