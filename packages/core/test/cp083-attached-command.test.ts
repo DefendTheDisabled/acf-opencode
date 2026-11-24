@@ -61,12 +61,12 @@ const replace = <O extends object, K extends keyof O>(object: O, key: K, value: 
   Effect.acquireRelease(
     Effect.sync(() => {
       const old = object[key]
-      Reflect.set(object, key, value)
+      object[key] = value
       return old
     }),
     (old) =>
       Effect.sync(() => {
-        Reflect.set(object, key, old)
+        object[key] = old
       }),
   )
 

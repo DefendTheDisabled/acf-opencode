@@ -340,10 +340,11 @@ for (const managed of [false, true])
       const transactions: string[] = []
       const observed = new Proxy(f.db, {
         get(target, property, receiver) {
+          // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding requires receiver-aware property access.
           if (property !== "transaction") return Reflect.get(target, property, receiver)
-          return (...args: unknown[]) => {
+          return (...args: Parameters<typeof target.transaction>) => {
             transactions.push("transaction")
-            return Reflect.apply(target.transaction, target, args)
+            return target.transaction(...args)
           }
         },
       })

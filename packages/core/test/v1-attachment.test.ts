@@ -133,8 +133,8 @@ function trace(real: FileSystem.FileSystem, fault: Fault = {}) {
     openAtRead: [] as Array<boolean>,
   }
   const descriptor = (file: FileSystem.File) => {
-    const fd: unknown = Reflect.get(file, "fd")
-    return typeof fd === "number" ? fd : -1
+    // The handle's descriptor is not part of the File interface.
+    return "fd" in file && typeof file.fd === "number" ? file.fd : -1
   }
   const handle = (file: FileSystem.File) =>
     new Proxy(file, {
@@ -165,12 +165,14 @@ function trace(real: FileSystem.FileSystem, fault: Fault = {}) {
               })),
             )
           })
+        // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding: the property is chosen at run time.
         const value: unknown = Reflect.get(target, key, target)
         return typeof value === "function" ? value.bind(target) : value
       },
     })
   const files = new Proxy(real, {
     get(target, key) {
+      // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding: the property is chosen at run time.
       const value: unknown = Reflect.get(target, key, target)
       if (typeof key !== "string" || typeof value !== "function") return value
       if (key === "open")
@@ -213,7 +215,7 @@ function trace(real: FileSystem.FileSystem, fault: Fault = {}) {
       }
       return (...args: Array<unknown>) => {
         probe.ops.push(key)
-        return Reflect.apply(value, target, args)
+        return value.apply(target, args)
       }
     },
   })
@@ -994,6 +996,52 @@ describe("V1Attachment", () => {
         expect(first.result).toEqual({ id: "part_1", status: "unreadable" })
         expect(second.result).toEqual({ id: "part_1", status: "missing" })
         for (const run of [first, second]) expect(run.probe.ops).toEqual(["readLink"])
+      }))
+
+    // readlink answers EINVAL for a component that is not a link. Only an Unknown failure whose cause carries that code
+    // lets the walk go on; any other cause, code or tag stops it as unreadable.
+    it("takes readlink's failure as not-a-link only when its cause has code EINVAL", () =>
+      Effect.gen(function* () {
+        const dir = yield* sandbox()
+        const file = put(dir, "present.txt", "x")
+        const unknown = (cause: unknown) =>
+          systemError({ _tag: "Unknown", module: "FileSystem", method: "readLink", cause })
+        const cases: ReadonlyArray<readonly [string, PlatformError]> = [
+          ["an error with code EINVAL", unknown(Object.assign(new Error("not a link"), { code: "EINVAL" }))],
+          ["an object that inherits code EINVAL", unknown(Object.create({ code: "EINVAL" }))],
+          ["no cause", systemError({ _tag: "Unknown", module: "FileSystem", method: "readLink" })],
+          ["an undefined cause", unknown(undefined)],
+          ["a null cause", unknown(null)],
+          ["the string EINVAL", unknown("EINVAL")],
+          ["a number", unknown(22)],
+          ["an error with another code", unknown(Object.assign(new Error("denied"), { code: "EPERM" }))],
+          ["an error without a code", unknown(new Error("no code"))],
+          [
+            "another tag with code EINVAL",
+            systemError({
+              _tag: "PermissionDenied",
+              module: "FileSystem",
+              method: "readLink",
+              cause: Object.assign(new Error("not a link"), { code: "EINVAL" }),
+            }),
+          ],
+        ]
+        const seen: Record<string, string> = {}
+        for (const [name, link] of cases)
+          seen[name] = (yield* serve(V1Attachment.inspect(candidate(file)), { link })).result.status
+
+        expect(seen).toEqual({
+          "an error with code EINVAL": "eligible",
+          "an object that inherits code EINVAL": "eligible",
+          "no cause": "unreadable",
+          "an undefined cause": "unreadable",
+          "a null cause": "unreadable",
+          "the string EINVAL": "unreadable",
+          "a number": "unreadable",
+          "an error with another code": "unreadable",
+          "an error without a code": "unreadable",
+          "another tag with code EINVAL": "unreadable",
+        })
       }))
 
     it("repeats the checks on the path the filesystem says it would open", () =>
