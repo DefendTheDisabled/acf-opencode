@@ -46,13 +46,25 @@ Only if you use the client:
     15 seconds for Windows Terminal to return, then up to 60 seconds for confirmation that the viewer's processes
     started; that confirmation does not prove the interface finished drawing or attached. A slow Windows Terminal alone
     does not mean the viewer failed. If no confirmation arrives and the viewer's processes are unresolved, the client
-    keeps its record and says
-    `No viewer acknowledgment was observed. This exact window may still attach; check it before taking any action. The
-    mark stays held while its processes are unresolved. Do not close a working window or start another watch as a retry;
-    use repair-dependency only after both processes are gone.` If the record shows that the viewer exited before
-    confirming, the client reports that separately. Either way, a `task` still tries to send its task, and a
-    synchronous one waits for the reply only if the session accepted it. Check the task's receipt before trying again,
-    and don't send it again as a new task (under a new message ID).
+    keeps its record and says `No viewer acknowledgment was observed. This exact window may still attach; check it
+    before taking any action. The mark stays held while its processes are unresolved. Do not close a working window or
+    start another watch as a retry; use repair-dependency only after both processes are gone.` If the record shows that
+    the viewer exited before confirming, the client reports that separately. The launch has four steps: `publication`
+    (saving the viewer's record), `recheck` (checking the service and session again before the launch), `dispatch`
+    (asking Windows Terminal for the tab) and `read` (reading the viewer's record while waiting for confirmation). If
+    the client hits an error in one of these steps and cannot confirm the viewer started, the receipt names the step and
+    includes the operating system's error code when available. For a `publication` or `recheck` failure, the note says
+    this request started no window, even if it left a record. For `dispatch` or `read`, the note says the viewer exited
+    before confirming if the record shows that; otherwise it says no acknowledgment was observed and the exact window
+    may still attach. If `dispatch` fails with `EPERM`, `EACCES`, `ACCESS_DENIED` or `ERROR_ACCESS_DENIED` for the
+    Windows Terminal package's `wt.exe`, the receipt adds
+    `Windows refused this launch of the Windows Terminal executable in its package folder.` and suggests launching it
+    through its App Execution Alias instead, normally `%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe`; the skill's
+    lifecycle reference gives the steps under
+    [Viewers](../../acf/skills/sub-instance-interlink/references/instance-lifecycle-v2.md#viewers). That suggestion
+    helps diagnose the refusal; it is not a guaranteed fix. In each of these cases, a `task` still tries to send its
+    task, and a synchronous one waits for the reply only if the session accepted it. Check the task's receipt before
+    trying again, and don't send it again as a new task (under a new message ID).
 - On Windows, permission to run the client's bundled PowerShell scripts, which it uses to verify processes, ports and
   private folders. It can need them for any command on a test home it manages, even a status read or a headless task; a
   plain call to a separate launcher home does not use them. A command that detects a Group Policy block in its initial
