@@ -1,3 +1,11 @@
+> **This repository is acf-opencode, the Agentic Collaboration Framework (ACF) fork of OpenCode.** Its main branch is
+> `acf-main-v2`: where the rules below name `dev` or `origin/dev`, base work on and diff against `acf-main-v2`
+> instead. Run manual and story tests in a separate setup such as the README's *First run: keep it separate* (stories
+> still take `OPENCODE_STORY=<story-id>`), not with `dev:live`: that script attaches to whichever service
+> `opencode service status` reports and works on its live sessions. This fork's issue, pull-request, branch-name and
+> commit rules are in `.github/CONTRIBUTING.md`; they replace the *Branch Names* and *Commits and PR Titles* sections
+> below, including the `### Visual` requirement. Every other rule below applies here too.
+
 - After changing the public Protocol or Server `HttpApi`, run `bun run generate` from `packages/client`. Do not edit generated client files directly.
 - Keep runtime dependencies directed from Schema to Core and Protocol, then from Core and Protocol to Server. Client runtime code may depend on Schema and Protocol but never Core or Server; `sdk` composes Client, Core, and Server.
 - This repository does not use Changesets. Do not add `.changeset` files; follow the existing release workflow instead.
