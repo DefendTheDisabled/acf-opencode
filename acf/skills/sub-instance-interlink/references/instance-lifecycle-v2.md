@@ -107,6 +107,8 @@ bun "--config=$ILCFG" --no-env-file --no-install $IL2 status --session $SID --js
 
 `task`: synchronous ⇒ viewer when available, `--async` ⇒ headless; explicit `--watch`/`--headless`, then `OPENCODE_INTERLINK_HEADLESS`, override. A plain synchronous task continues headless with one note when Windows Terminal is missing or on Linux. An explicit viewer request (`--watch`, `--terminal` for a task's selected viewer, or `watch`) refuses if its terminal is unavailable. Contradictory flags and invalid source, path, terminal or policy still refuse before any service, session or window effect; they do not become headless. Managed viewers, `watch`, `focus` and `repair-dependency` are Windows-only. A viewer uses `packages/cli` from the source tree containing this driver.
 
+If Windows refuses to launch the Windows Terminal executable in its package folder, try its App Execution Alias: search Windows Settings for **App execution aliases**, make sure the alias is on, and put its directory ahead of the package folder on your shell's `PATH`.
+
 ```powershell
 bun "--config=$ILCFG" --no-env-file --no-install $IL2 watch --session $SID --terminal wt --json
 bun "--config=$ILCFG" --no-env-file --no-install $IL2 repair-dependency --ledger $LEDGER --dependency $WATCH_DEP --json

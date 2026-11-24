@@ -321,8 +321,25 @@ export function watchReceipt(item: WatchMark, file: string, publicationVerified 
       "A viewer is only a client of the home's service: it blocks nothing. Its local record exists only to clean its disposable root after it exits; after a service restart, reopen it.",
     cleanup: "Private state retained; disposable root retained until repairWatch proves BOTH runner and child exited.", ...(note ? { note } : {}) }
 }
+type WatchStage = "publication" | "recheck" | "dispatch" | "read"
+type WatchFailure = { stage: WatchStage; code: string | null; syscall: string | null; executable: string; remedy?: string }
+function watchFailure(stage: WatchStage, error: unknown, executable: string): WatchFailure {
+  let code: string | null = null, syscall: string | null = null
+  try { // Only OS-shaped fields. Error messages, stacks, paths and arguments may carry authentication material.
+    const fields = record(error), c = fields?.code, s = fields?.syscall
+    if (typeof c === "string" && /^[A-Z][A-Z0-9_]{0,39}$/.test(c)) code = c
+    if (typeof s === "string" && /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(s)) syscall = s
+  } catch { /* No safely readable OS details. */ }
+  const packaged = /(?:^|[\\/])WindowsApps[\\/]Microsoft\.WindowsTerminal(?:Preview|Canary)?_\d+(?:\.\d+){3}_[a-z0-9]+__[a-z0-9]+[\\/]wt\.exe$/i.test(executable)
+  return { stage, code, syscall, executable, ...(stage === "dispatch" && packaged &&
+    (code === "EPERM" || code === "EACCES" || code === "ACCESS_DENIED" || code === "ERROR_ACCESS_DENIED") ? {
+      remedy: "Windows refused this launch of the Windows Terminal executable in its package folder. " +
+        "Try Windows Terminal's App Execution Alias: search Windows Settings for 'App execution aliases' and make sure it is on. " +
+        "In the shell running Interlink, put the alias directory ahead of the package folder on PATH (the alias is normally %LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe).",
+    } : {}) } // This is the selected executable, not a claim dispatch was reached or created no window.
+}
 export class WatchError extends Error {
-  constructor(readonly receipt: ReturnType<typeof watchReceipt>) { super("Viewer acknowledgment not observed; inspect the exact receipt before acting.") }
+  constructor(readonly receipt: ReturnType<typeof watchReceipt> & { failure?: WatchFailure }) { super("Viewer acknowledgment not observed; inspect the exact receipt before acting.") }
 }
 // Only an unavailable adapter can turn an implicit task viewer into headless work. Other preflight refusals stay exact.
 export class ViewerUnavailable extends Error {}
@@ -374,16 +391,20 @@ export async function watchManaged(target: Target, input: { sessionID: string; p
   demand(await sameAuthorityPath(root, control), "control root changed during watch setup")
   await repairReleased(file, effects) // Before this watch publishes a mark; no lock is held across exact-exit repair.
   let paths: ClientPaths | undefined
+  let stage: WatchStage = "publication", caught: { stage: WatchStage; error: unknown } | undefined
   try {
     paths = await edit(file, async (clients) => {
       await target.assertAdmission(); clients.push(item)
       return prepare(item, !!target.address.home) // Serialize first-use shared preference markers with the existing ledger lock.
     }, target) // Pending publication completes BEFORE any window/process launch.
+    stage = "recheck"
     await target.verify() // A replaced/dead server cannot cause native missing-SID reservation at launch.
     demand(sameNativePath((await target.client.getSession(input.sessionID)).location.directory, target.directory), "session changed before window launch")
+    stage = "dispatch"
     const command = [terminal, "-w", watchWindowName(item.dependencyId), "new-tab", "--", ...shellCommand(file, item)]
     // wt.exe's exit is not the native client's ACK. A slow or uncertain launcher can still open the exact window.
     await effects.open(command, clientEnvironment(paths, build, process.env, launch), paths.disposable)
+    stage = "read"
     const deadline = effects.now() + Math.min(MAX_WATCH_ACK_MS, Math.max(1, input.timeoutMs ?? WATCH_ACK_MS))
     do {
       const current = await readWatch(file, item.dependencyId)
@@ -391,13 +412,21 @@ export async function watchManaged(target: Target, input: { sessionID: string; p
       if (current.state === "released") break // Exited before any ACK: not a working window.
       await effects.sleep(100)
     } while (effects.now() < deadline)
-  } catch { /* The pending record may already have a live runner. Never compensate with stop/restart/release. */ }
+  } catch (error) {
+    // The pending record may already have a live runner. Never compensate with stop/restart/release.
+    caught = { stage, error }
+  }
   const kept = await update(file, item, (current) => { if (current.state === "pending") current.state = "lifecycle-ambiguous" }).catch(() => undefined)
   if (kept?.child) return watchReceipt(kept, file, true, paths) // The runner may acknowledge as the deadline is handled.
-  const note = kept?.state === "released" ? "The viewer exited without an acknowledgment. No working viewer was proved." :
+  const note = caught?.stage === "publication" || caught?.stage === "recheck" ?
+    "No window was started by this request. If it left a mark without recorded runner and client identities, repair-dependency cannot clear it. " +
+    "A nonreleased mark on an owned scratch home blocks creator-only retirement; ask the user before stopping it, " +
+    "and use a user-approved: reason and the exact current acceptance." :
+    kept?.state === "released" ? "The viewer exited without an acknowledgment. No working viewer was proved." :
     "No viewer acknowledgment was observed. This exact window may still attach; check it before taking any action. " +
     "The mark stays held while its processes are unresolved. Do not close a working window or start another watch as a retry; use repair-dependency only after both processes are gone."
-  throw new WatchError(watchReceipt(kept ?? item, file, !!kept, paths, note))
+  const receipt = watchReceipt(kept ?? item, file, !!kept, paths, note)
+  throw new WatchError(caught ? { ...receipt, failure: watchFailure(caught.stage, caught.error, terminal) } : receipt)
 }
 export async function watchRunner(file: string, dependency: string, injected?: WatchEffects): Promise<void> {
   const effects = runtime(injected)

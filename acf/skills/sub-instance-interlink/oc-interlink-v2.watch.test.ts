@@ -19,7 +19,7 @@ import { watchWindowName } from "./watch-window.ts"
 import { ensureWorkOwner, resolveWatchWorkDir, workBase, WORK_HOLD } from "./v2/work-dir.ts"
 import { ATTACH, VIEWER_STATE_HOME_ENV, WATCH, type WatchEffects, type WatchMark, WatchError, assertWatchArguments, bunRecipe, clientAcknowledged,
   clientCommand, clientEnvironment, clientPaths, externalLedgerFile, ownedViewerHints, readWatch, repairWatch, runnerAcknowledged, shellCommand,
-  watchManaged, watchPreflight, watchRunner, watchRunnerCommand } from "./v2/watch.ts"
+  watchManaged, watchPreflight, watchReceipt, watchRunner, watchRunnerCommand } from "./v2/watch.ts"
 
 const ROOT = process.env[TEST_ROOT_ENV] || ""
 const describe = suite.skipIf(process.platform !== "win32")
@@ -252,20 +252,99 @@ describe("C4 native explicit-client path and external-service boundary", () => {
     expect((await repairWatch(result.file, result.item.dependencyId, f.effects)).repaired).toBe(false)
   })
   test("same watchManaged path returns active ONLY after the actual injected runner/native-child ACK", async () => {
-    const f = await fixture()
-    f.control.onOpen = async () => {
-      const file = join(await (await f.target()).ledgerDirectory(f.root), "work.json")
-      const clients = JSON.parse(await readFile(file, "utf8")).clients as WatchMark[]
-      const item = clients.at(-1)!
-      expect(item.state).toBe("pending")
-      await f.startRunner(file, item)
-      await f.waitState(file, item.dependencyId, "active")
+    for (const throwsAfterAck of [false, true]) {
+      const f = await fixture()
+      f.control.onOpen = async () => {
+        const file = join(await (await f.target()).ledgerDirectory(f.root), "work.json")
+        const clients = JSON.parse(await readFile(file, "utf8")).clients as WatchMark[]
+        const item = clients.at(-1)!
+        expect(item.state).toBe("pending")
+        await f.startRunner(file, item)
+        await f.waitState(file, item.dependencyId, "active")
+        if (throwsAfterAck) throw Object.assign(new Error("fixture launcher lost its result"), { code: "EIO", syscall: "spawn" })
+      }
+      try {
+        const receipt = await f.watch()
+        expect(receipt.dependencyState).toBe("active")
+        expect(receipt.runner?.pid).toBe(process.pid)
+        expect(receipt.child?.pid).toBe(f.control.child?.pid)
+        expect(receipt).not.toHaveProperty("failure")
+        expect(receipt).not.toHaveProperty("note")
+        const mark = await readWatch(receipt.ledgerFile, receipt.dependencyId)
+        const paths = clientPaths(f.root, mark.watch.targetKey, mark.dependencyId)
+        expect(JSON.stringify(receipt)).toBe(JSON.stringify(watchReceipt(mark, receipt.ledgerFile, true, paths)))
+      } finally { f.control.finish?.(); await f.control.run }
     }
-    const receipt = await f.watch()
-    expect(receipt.dependencyState).toBe("active")
-    expect(receipt.runner?.pid).toBe(process.pid)
-    expect(receipt.child?.pid).toBe(f.control.child?.pid)
-    f.control.finish!(); await f.control.run
+  })
+  test("reports a safe dispatch failure and the alias remedy only for denied package images", async () => {
+    const packaged = "C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_1.0.0.0_x64__fixture\\wt.exe"
+    const alias = "C:\\Fixture Profile\\Microsoft\\WindowsApps\\wt.exe"
+    const perPackageAlias = "C:\\Fixture Profile\\Microsoft\\WindowsApps\\Microsoft.WindowsTerminal_8wekyb3d8bbwe\\wt.exe"
+    for (const [executable, code, needsAlias] of [[packaged, "EPERM", true], [packaged, "EACCES", true], [packaged, "ACCESS_DENIED", true],
+      [alias, "EPERM", false], [perPackageAlias, "EPERM", false], [packaged, "ENOENT", false]] as const) {
+      const f = await fixture()
+      f.control.terminal = executable
+      f.control.onOpen = async () => {
+        throw Object.assign(new Error(`raw failure ${PASSWORD}`), { code, syscall: "uv_spawn", path: PASSWORD, spawnargs: [PASSWORD] })
+      }
+      const error = await f.watch().catch((value: unknown) => value)
+      expect(error).toBeInstanceOf(WatchError)
+      const receipt = (error as WatchError).receipt
+      expect(receipt.failure).toEqual({ stage: "dispatch", code, syscall: "uv_spawn", executable, ...(needsAlias ? {
+        remedy: "Windows refused this launch of the Windows Terminal executable in its package folder. " +
+          "Try Windows Terminal's App Execution Alias: search Windows Settings for 'App execution aliases' and make sure it is on. " +
+          "In the shell running Interlink, put the alias directory ahead of the package folder on PATH (the alias is normally %LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe).",
+      } : {}) })
+      expect(JSON.stringify(receipt)).not.toContain(PASSWORD)
+      expect(receipt.publicationVerified).toBe(true)
+      expect(receipt.dependencyState).toBe("lifecycle-ambiguous")
+      expect(receipt.note).toContain("This exact window may still attach")
+      expect((await readWatch(receipt.ledgerFile, receipt.dependencyId)).state).toBe("lifecycle-ambiguous")
+      expect(f.control.opens.map(({ command }) => command[0])).toEqual([executable])
+      expect(f.control.spawns).toEqual([])
+      expect(f.control.requests.every(({ method }) => method === "GET")).toBe(true)
+    }
+  })
+  test("distinguishes publication, recheck and ACK-read failures from terminal dispatch", async () => {
+    const published = await fixture(), target = await published.target()
+    await ensureStateRoot()
+    await mkdir(join(published.root, "clients", target.address.targetKey, "config"), { recursive: true })
+    const blocked = await published.watch().catch((value: unknown) => value) as WatchError
+    expect(blocked).toBeInstanceOf(WatchError)
+    expect(blocked.receipt.failure).toEqual({ stage: "publication", code: null, syscall: null, executable: published.control.terminal! })
+    expect(blocked.receipt.publicationVerified).toBe(false)
+    expect(blocked.receipt.note).toStartWith("No window was started by this request.")
+    expect(blocked.receipt.note).toContain("If it left a mark without recorded runner and client identities")
+    expect(blocked.receipt.note).not.toContain("may still attach")
+    expect(published.control.opens).toEqual([])
+
+    const rechecked = await fixture(), changing = await rechecked.target(), verify = changing.verify.bind(changing)
+    let checks = 0
+    changing.verify = async () => {
+      if (++checks === 2) throw Object.assign(new Error(PASSWORD), { code: `EACCES ${PASSWORD}`, syscall: `open(${PASSWORD})` })
+      await verify()
+    }
+    const stale = await watchManaged(changing, { sessionID: SID, terminal: "wt", root: rechecked.root, effects: rechecked.effects })
+      .catch((value: unknown) => value) as WatchError
+    expect(stale).toBeInstanceOf(WatchError)
+    expect(stale.receipt.failure).toEqual({ stage: "recheck", code: null, syscall: null, executable: rechecked.control.terminal! })
+    expect(stale.receipt.publicationVerified).toBe(true)
+    expect(stale.receipt.note).toStartWith("No window was started by this request.")
+    expect(stale.receipt.note).toContain("repair-dependency cannot clear it")
+    expect(stale.receipt.note).toContain("blocks creator-only retirement")
+    expect(stale.receipt.note).toContain("a user-approved: reason and the exact current acceptance")
+    expect(stale.receipt.note).not.toContain("may still attach")
+    expect(rechecked.control.opens).toEqual([])
+
+    const unreadable = await fixture()
+    const ledger = join(await (await unreadable.target()).ledgerDirectory(unreadable.root), "work.json")
+    unreadable.control.onOpen = async () => { await writeFile(ledger, "{invalid fixture JSON") }
+    const read = await unreadable.watch().catch((value: unknown) => value) as WatchError
+    expect(read).toBeInstanceOf(WatchError)
+    expect(read.receipt.failure).toEqual({ stage: "read", code: null, syscall: null, executable: unreadable.control.terminal! })
+    expect(read.receipt.publicationVerified).toBe(false)
+    expect(read.receipt.note).toContain("This exact window may still attach")
+    expect(await readFile(ledger, "utf8")).toBe("{invalid fixture JSON") // Failure does not rewrite a record it cannot prove.
   })
   test("failed/unknown terminal launcher keeps its mark; no alternate window or service fallback", async () => {
     const f = await fixture(); f.control.openCode = -1
@@ -298,6 +377,7 @@ describe("C4 native explicit-client path and external-service boundary", () => {
         expect(outcome).toBeInstanceOf(WatchError)
         const receipt = (outcome as WatchError).receipt
         expect(receipt.dependencyState).toBe("lifecycle-ambiguous")
+        expect(receipt.failure).toBeUndefined()
         expect(receipt.note).toContain("This exact window may still attach")
         expect(receipt.note).toContain("Do not close a working window")
         expect(f.control.spawns).toHaveLength(0)
