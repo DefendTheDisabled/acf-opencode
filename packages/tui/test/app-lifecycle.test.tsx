@@ -934,7 +934,8 @@ const composerLines = (frame: string) => {
 
 // ACF CP-ocp-104 2.1: no one typed the `--prompt` start-up message (a script may launch the terminal), so its request
 // names OpenCode's command line; what is then typed into the same window names the terminal. Home's prompt binding is
-// module state set once per process, so this is the file's only home start-up test.
+// module state set once per process, so this is the package run's only home start-up test; the others run in their own
+// processes (launch-prompt.test.ts).
 test("home startup prompt is submitted exactly once, naming the command line, and typed text names the terminal", async () => {
   await using state = await tmpdir()
   const cwd = process.cwd()

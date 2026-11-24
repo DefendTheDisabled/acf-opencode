@@ -6,7 +6,8 @@ import { createAppFixture } from "./fixture/app"
 
 // ACF CP-ocp-104 2.1: what the terminal sends without anyone pressing Enter on it names its route honestly. The
 // `--prompt` start-up message goes by itself once per launch, only from the draft it was put into and only while that
-// draft is unchanged; a recalled message that Subscribe sends again keeps the route it first came by.
+// draft is unchanged; a recalled message that Subscribe sends again names the command line if it came by it, and is
+// otherwise unidentified. Run in its own process by launch-prompt.test.ts.
 
 type Sent = { text: string; client: string | null }
 
@@ -23,7 +24,7 @@ const until = async (check: () => boolean, what: string) => {
   }
 }
 
-// Home's start-up binding is module state set once per process, so this is the file's only home start-up test.
+// Home's start-up binding is module state set once per process, so this is the process's only home start-up test.
 test("the home start-up message goes once: a Home opened later sends the same text only on Enter, from the terminal", async () => {
   await using state = await tmpdir()
   const where = location()

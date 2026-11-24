@@ -5,8 +5,8 @@ import { createAppFixture } from "./fixture/app"
 
 // ACF CP-ocp-104 2.1: a start-up message still unsent when the user moves on (the model was not ready yet) is sent by
 // itself only from the draft it was put into. In another session, or a later Home that restores the saved draft, the
-// same text waits for Enter and names the terminal. Its own file: this Home is the process's first, so it is given the
-// message.
+// same text waits for Enter and names the terminal. Run in its own process by launch-prompt.test.ts: this Home must be
+// the process's first, to be given the message.
 test("a start-up message left unsent is never sent by itself from another draft", async () => {
   await using state = await tmpdir()
   const cwd = process.cwd()
