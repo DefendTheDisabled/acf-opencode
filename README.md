@@ -505,20 +505,34 @@ and fail.
 
 ## Platform status
 
-This release's code was tested with Bun 1.4.4, the version the repository declares, and Node.js 24.12: the test
-suites of all 14 packages on Windows 10 and on Ubuntu 24.04 under WSL 2 (ext4 file system), and the repository's
-type check (`bun run typecheck`). Failures are compared by test name. A failing test that also exists upstream was
-run on upstream OpenCode v2.2.5.
+This release was tested with Bun 1.4.4, the version the repository declares, and Node.js 24.12, on Windows 10 and on
+Ubuntu 24.04 under WSL 2 (ext4 file system): the test suites of all 14 packages and the repository's three type checks,
+`bun run typecheck:tsc`, `bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except
+in the three packages whose tests later commits changed: `client` at `1f3e77c015`, `tui` at `68441a2a4b` and `script` at
+`e874892279`. Those commits change only tests. The test counts are the pass, fail and skip totals Bun prints for each
+package, added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
-| Windows  | 15,673 |   13 | 1,186 |
-| Linux    | 16,438 |    5 |   428 |
+| Windows  | 16,415 |   13 | 1,182 |
+| Linux    | 17,200 |    3 |   406 |
 
-On Windows, 11 of the 13 failures are tests that need permission to create symbolic links, and 2 are tests that can time
-out while the machine is busy. On Linux, 3 upstream tests fail only when run as root, and 2 upstream tests failed on
-timing. [Platform status details](docs/acf/platform-status.md) explains each failure and the type check, and [the
-bundled Interlink client](docs/acf/interlink-client.md#how-it-was-tested) has its own test results.
+| Type check              | Windows                | Linux                  |
+| ----------------------- | ---------------------- | ---------------------- |
+| `bun run typecheck:tsc` | 32 of 34 packages pass | 34 of 34 packages pass |
+| `bun run typecheck`     | 33 of 35 packages pass | 35 of 35 packages pass |
+| `bun run typecheck:acf` | passes                 | passes                 |
+
+On Windows, 11 of the 13 failures are upstream tests that need permission to create symbolic links; they fail the same
+way on upstream OpenCode v2.2.5. The other 2 failed once, in the runs counted here, and passed when run again alone: an
+upstream test that failed when Windows reported its temporary folder busy (EBUSY) as the test removed it, and an
+upstream session-dialog test that ACF has changed. The Windows type-check failures, in `packages/app` and
+`packages/desktop`, have the same cause as the symbolic-link tests: they read a file that upstream stores as a symbolic
+link. On Linux, the 3 failures are upstream tests that fail only when run as root, as they do on upstream v2.2.5.
+
+[Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including an
+ACF test that fails intermittently in full Windows runs. [The bundled Interlink
+client](docs/acf/interlink-client.md#how-it-was-tested) has its own test results.
 
 macOS has not been tested.
 
