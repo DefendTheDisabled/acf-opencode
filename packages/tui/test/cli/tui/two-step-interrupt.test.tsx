@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import type { Config } from "../../../src/config"
+import { resetSubagentSummaries } from "../../../src/routes/session/subagent-history"
 import { createAppFixture } from "../../fixture/app"
 import { json } from "../../fixture/tui-client"
 import { tmpdir } from "../../fixture/fixture"
@@ -135,6 +136,9 @@ async function open(
 const disposers: Array<() => Promise<void>> = []
 afterEach(async () => {
   for (const dispose of disposers.splice(0)) await dispose()
+  // A finished subagent's card caches its summary by session ID for the life of the process, and other files reuse
+  // these IDs.
+  resetSubagentSummaries()
 })
 
 const press = (app: Awaited<ReturnType<typeof createAppFixture>>) => {
