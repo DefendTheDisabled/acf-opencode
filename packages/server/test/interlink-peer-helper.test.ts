@@ -63,6 +63,8 @@ const fsCuts: {
   lstatFault?: string
   beforeOpen?: (file: string) => void
   beforeRealpath?: (file: string) => void
+  /** One EACCES from realpath of this exact path. */
+  realpathFault?: string
   /** Hold the nth listing of one folder until the gate opens: a helper paused at an awaited step. */
   pause?: { folder: string; nth: number; reached: () => void; gate: Promise<void> }
 } = {}
@@ -94,6 +96,10 @@ mock.module("node:fs/promises", () => ({
   },
   realpath: (file: string, ...rest: unknown[]) => {
     fsCuts.beforeRealpath?.(file)
+    if (file === fsCuts.realpathFault) {
+      fsCuts.realpathFault = undefined
+      return fault("EACCES")
+    }
     return (fsReal.realpath as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
   },
   readdir: async (folder: string, ...rest: unknown[]) => {
@@ -155,7 +161,7 @@ function check(name: string, perform: (root: string) => Promise<void>, skip = fa
       peerStore.cut = undefined
       peerStore.stubWalk = false
       fsCuts.barrier = fsCuts.afterLink = fsCuts.openFault = fsCuts.lstatFault = fsCuts.beforeOpen = undefined
-      fsCuts.beforeRealpath = fsCuts.pause = undefined
+      fsCuts.beforeRealpath = fsCuts.pause = fsCuts.realpathFault = undefined
       if (!windows) await chmod(root, 0o700)
       await rm(root, { recursive: true, force: true })
     }
@@ -200,6 +206,8 @@ check("N-T-HELPER: exact results; receipts claim persistence only, never K compl
     reference,
     generation: "1",
     reused: false,
+    // The vault's first enrollment creates the account's identity; the operator sees which.
+    accountIdentity: "created",
     // The folders bound and the file written, resolved, so an operator can check them against the target's launch roots.
     bound: { dataRoot: a.data, stateRoot: a.state },
     lookup: a.lookup,
@@ -664,6 +672,70 @@ check(
     expect(await run("retire", declared, enrolled.reference.homeGrantID)).toMatchObject({ type: "retired" })
   },
 )
+
+check(
+  "N-T-HELPER: a reuse proves the home key loads and names the account identity; a lost or unreadable key is not reused",
+  async (root) => {
+    const a = await home(root, "Fixture-A"),
+      b = await home(root, "Fixture-B")
+    expect(await run("enroll", a)).toMatchObject({ reused: false, accountIdentity: "created" })
+    const keys = path.join(await realpath(a.vault), "keys")
+    const before = new Set(await readdir(keys))
+    const second = (await run("enroll", b)) as { reference: Reference }
+    // The second home's grant is new; the account's identity, the vault's enroll signer, is the one already made.
+    expect(second).toMatchObject({ reused: false, accountIdentity: "reused" })
+    const added = (await readdir(keys)).filter((name) => !before.has(name))
+    expect(added.length).toBe(1)
+    const keyB = path.join(keys, added[0])
+    // Valid: a lost public reference whose key is present is recovered by reuse, byte for byte.
+    const original = await readFile(a.lookup)
+    await rm(a.lookup)
+    expect(await run("enroll", a)).toMatchObject({ reused: true, accountIdentity: "reused" })
+    expect((await readFile(a.lookup)).equals(original)).toBe(true)
+    const id = second.reference.homeGrantID
+    const lookupB = await readFile(b.lookup)
+    // Invalid, repairable: a key the start could not load is named, with repair before retirement.
+    await widen(keyB)
+    const unreadable = await refusal(run("enroll", b))
+    expect(unreadable).toStartWith(`This home's existing grant ${id} cannot load its home key (`)
+    expect(unreadable).toEndWith(
+      `so it was not reused. Inspect the vault or run repair-permissions; if the key cannot be restored, retire it with retire --grant ${id}, then enroll again.`,
+    )
+    // Invalid, lost: no reuse claim, no reference change; retirement then a fresh grant is the way back.
+    await rm(keyB, { force: true })
+    expect(await refusal(run("enroll", b))).toBe(
+      `This home's existing grant ${id} has lost its home key, so it was not reused. Retire it with retire --grant ${id}, then enroll again.`,
+    )
+    expect((await readFile(b.lookup)).equals(lookupB)).toBe(true)
+    expect(await run("retire", b, id)).toMatchObject({ type: "retired" })
+    const fresh = (await run("enroll", b)) as { reference: Reference }
+    expect(fresh).toMatchObject({ reused: false, accountIdentity: "reused" })
+    expect(fresh.reference.homeGrantID).not.toBe(id)
+  },
+)
+
+check("N-T-ESCAPE: a recorded vault that cannot be read refuses, naming it; a readable one proceeds", async (root) => {
+  const a = await home(root, "Fixture-A")
+  const enrolled = (await run("enroll", a)) as { reference: Reference }
+  const startup = await import("../src/interlink-peer-startup")
+  const target = {
+    home: a.home,
+    state: a.state,
+    vault: enrolled.reference.vault,
+    channel: "local",
+    registrations: a.registrations,
+  }
+  const original = await readFile(a.lookup)
+  fsCuts.realpathFault = enrolled.reference.vault
+  expect(await refusal(startup.recover("disable-startup", target, true))).toBe(
+    `The recorded vault ${JSON.stringify(enrolled.reference.vault)} could not be read to compare with --vault`,
+  )
+  expect(fsCuts.realpathFault).toBeUndefined()
+  expect((await readFile(a.lookup)).equals(original)).toBe(true)
+  expect(await startup.recover("disable-startup", target, true)).toMatchObject({ kind: "disabled-startup" })
+  await startup.recover("enable-startup", target, true)
+  expect((await readFile(a.lookup)).equals(original)).toBe(true)
+})
 
 check("N-T-HELPER: the store applies the approved existence and location to the folder it resolves", async (root) => {
   const a = await home(root, "Fixture-A"),

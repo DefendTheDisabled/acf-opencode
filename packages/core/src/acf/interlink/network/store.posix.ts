@@ -350,8 +350,14 @@ export function make(controls: BackendControls = {}): Backend {
           const value = stat(fd)
           const owner = value.readUInt32LE(20)
           if (owner !== native.geteuid() && owner !== 0) throw new RepairRefused(ancestor, "wrong ancestor owner")
-          if (value.readUInt16LE(28) & 0o022)
-            throw new RepairRefused(ancestor, "other accounts can write to the ancestor")
+          const mode = value.readUInt16LE(28)
+          if (mode & 0o002) throw new RepairRefused(ancestor, "other accounts can write to the ancestor")
+          // Group write stays refused: membership is not checked. The remedy names both honest ways out.
+          if (mode & 0o020)
+            throw new RepairRefused(
+              ancestor,
+              `the folder's group can write to it; if that group is yours alone, run chmod g-w ${JSON.stringify(ancestor)}, otherwise move the vault`,
+            )
         } finally {
           close(fd)
         }

@@ -223,9 +223,17 @@ describe("ancestor custody (read-only walk)", () => {
       for (const dir of [root.path, outer, inner]) await chmod(dir, 0o755)
       const vault = join(inner, "vault")
       io.checkAncestors(vault)
-      for (const mode of [0o757, 0o775]) {
+      // Other-write and group-write are both refused, each with its own true reason; group write names its remedy.
+      for (const [mode, problem] of [
+        [0o757, "other accounts can write to the ancestor"],
+        [
+          0o775,
+          `the folder's group can write to it; if that group is yours alone, run chmod g-w ${JSON.stringify(outer)}, otherwise move the vault`,
+        ],
+      ] as const) {
         await chmod(outer, mode)
-        expect(refused(() => io.checkAncestors(vault)).path).toBe(outer)
+        const refusal = refused(() => io.checkAncestors(vault))
+        expect([refusal.path, refusal.problem]).toEqual([outer, problem])
         await chmod(outer, 0o755)
       }
       io.checkAncestors(vault)

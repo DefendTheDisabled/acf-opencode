@@ -79,6 +79,8 @@ export async function enroll(
     const found = existingGrant(previous, binding, at)
     if (found) {
       if (unissuedOwnAddress(helperProfile(previous), found)) throw new StoreError("identity", unissued)
+      // A reuse claims a working identity: the grant's home key must load as the start will load it.
+      notBusy(reusable(vault, lease, paths, previous, found))
       return {
         reference: {
           format: 1,
@@ -90,6 +92,8 @@ export async function enroll(
         } satisfies Reference,
         generation: previous.generation,
         reused: true,
+        // The account's identity, the vault's enroll signer, is the one this vault already held.
+        accountIdentity: "reused" as const,
       }
     }
   }
@@ -201,6 +205,33 @@ export async function enroll(
     reference: { format: 1, ...locator, bindingID, serviceID, homeGrantID, profileID: hostID } satisfies Reference,
     generation: publish(vault, lease, previous, next),
     reused: false,
+    // A first enrollment into this vault creates the account's identity; any later one reuses it.
+    accountIdentity: previous ? ("reused" as const) : ("created" as const),
+  }
+}
+
+function reusable(
+  vault: Vault,
+  lease: HomeLease,
+  paths: FolderPaths,
+  previous: Registry,
+  found: NonNullable<ReturnType<typeof existingGrant>>,
+) {
+  const id = found.grant.grantID
+  try {
+    return vault.reusedKey(lease, paths, previous, found)
+  } catch (error) {
+    // A missing key file cannot come back: retire and enroll afresh. Anything else may be repairable, so name it.
+    if (error instanceof BackendError && (error.code === 2 || error.code === 3))
+      throw new StoreError(
+        "identity",
+        `This home's existing grant ${id} has lost its home key, so it was not reused. Retire it with retire --grant ${id}, then enroll again.`,
+      )
+    const reason = error instanceof StoreError || error instanceof BackendError ? error.message.replace(/\.$/, "") : ""
+    throw new StoreError(
+      "identity",
+      `This home's existing grant ${id} cannot load its home key${reason ? ` (${reason})` : ""}, so it was not reused. Inspect the vault or run repair-permissions; if the key cannot be restored, retire it with retire --grant ${id}, then enroll again.`,
+    )
   }
 }
 

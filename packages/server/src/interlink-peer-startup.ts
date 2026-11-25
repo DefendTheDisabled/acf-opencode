@@ -327,9 +327,15 @@ export async function recover(
 
   const lookup = path.join(state, lookupName)
   // The recorded vault by its real path now, as the helper and the start compare it: a case-only rename of a parent
-  // keeps the same folder; a folder moved away no longer resolves and is compared as recorded.
+  // keeps the same folder; a folder moved away no longer resolves and is compared as recorded. Any other failure to
+  // read that path proves nothing about which folder it names, so it refuses, naming it.
+  const recorded = (vault: string) =>
+    realpath(vault).catch((error) => {
+      if (code(error) === "ENOENT") return vault
+      throw new OperatorError(`The recorded vault ${JSON.stringify(vault)} could not be read to compare with --vault`)
+    })
   const matches = async (ref: Reference) =>
-    samePath(ref.homeRoot, home) && samePath(await realpath(ref.vault).catch(() => ref.vault), target.vault)
+    samePath(ref.homeRoot, home) && samePath(await recorded(ref.vault), target.vault)
   const before = await referenceBytes(lookup)
   let restore: Buffer | undefined
   if ("kind" in before.value) {

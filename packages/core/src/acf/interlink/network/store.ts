@@ -1519,11 +1519,22 @@ export class Vault {
       throw new StoreError("identity", "The exact grant cannot be renewed")
     if (unissuedOwnAddress(profile, value))
       throw new StoreError("identity", "A signed own address lacks a retained issuance ID")
+    return this.snapshotKey(snapshot, value, "renewal")
+  }
+
+  /** An enrollment's reuse of an existing grant claims a working identity: its home key loads as the start loads it. */
+  reusedKey(lease: HomeLease, paths: FolderPaths, snapshot: Registry, value: Grant): KeyObject | Busy {
+    if (!same(this.bind(paths).home, this.requireHelper(lease).home))
+      throw new StoreError("home-mismatch", "The reuse target is not the leased home")
+    return this.snapshotKey(snapshot, value, "enrollment")
+  }
+
+  private snapshotKey(snapshot: Registry, value: Grant, during: string): KeyObject | Busy {
     const release = this.guard()
     if (!release) return busy("The host registry is busy")
     try {
       const current = this.readHeld()
-      if (current.generation !== snapshot.generation) return busy("The host registry changed during renewal")
+      if (current.generation !== snapshot.generation) return busy(`The host registry changed during ${during}`)
       const id = InterlinkNetworkIdentity.keyID(InterlinkNetworkIdentity.readKey(value.grant.homePublicKey))
       return this.keyHeld(current, id, value.grant.homePublicKey)
     } finally {
