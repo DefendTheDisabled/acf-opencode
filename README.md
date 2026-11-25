@@ -514,8 +514,9 @@ package's folder is the same at the commit its suite ran at as in this release. 
 only documentation, contributor and security files, and tests elsewhere in the repository; for the packages that ran
 before `c214be83e9`, it also adds two changes in `packages/core` that their runs did not include: one function in
 `src/database/v1-attachment.ts`, used when importing OpenCode 1.x history, and how Interlink contacts an agent whose
-selected model is in no listed profile (`src/acf/interlink`). The type checks ran at `c214be83e9`. The test counts are
-the pass, fail and skip totals Bun prints for each package, added up.
+selected model is in none of that agent's model profiles (`src/acf/interlink`). None of those packages depends on
+`packages/core`, directly or through another package. The type checks ran at `c214be83e9`. The test counts are the pass,
+fail and skip totals Bun prints for each package, added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
