@@ -129,7 +129,12 @@ export const refusal = {
   profileUnknown: (sessionID: string, reason: string) =>
     reason === "catalog-unavailable"
       ? `The model profile of ${sessionID} cannot be verified: its project's plugins or configuration have not loaded completely (catalog-unavailable). Try again shortly, or check that project's configuration.`
-      : `The model profile of ${sessionID} is not known (${reason}), so profile-qualified contact is refused.`,
+      : reason === "selection-unavailable"
+        ? `${sessionID}'s model isn't known yet, so contact rules that name a model can't be checked; try again after it has run.`
+        : `The model profile of ${sessionID} is not known (${reason}), so profile-qualified contact is refused.`,
+  /** A deny matched through a model outside the agent's listed profiles, named by its ID (CP-ocp-103 P-2). */
+  modelDenied: (sessionID: string, model: string) =>
+    `Permission denied: you may not contact ${sessionID}: its model \`${model}\` is denied by an \`interlink\` rule.`,
   changed: "The target's agent or profile changed while waiting for your answer; send again.",
   evidence: (reason: string) => `This call's sender cannot be identified: ${reason}.`,
   target: "Give exactly one of sessionID and target_project.",

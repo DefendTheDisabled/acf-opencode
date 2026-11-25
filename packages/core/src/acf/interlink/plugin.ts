@@ -272,12 +272,21 @@ export const Plugin = {
       if (!read.on) return yield* fail(InterlinkText.refusal.off(recipientID))
       if (kind === "task" && !reachable) return yield* fail(InterlinkText.refusal.noReturnTool(recipientID))
       const profile = read.identity.profile
-      if (profile.state === "unknown")
+      // P-2: an unknown profile fails closed, except a selected model outside the agent's listed profiles, which is
+      // named by its model ID (`InterlinkIdentity.contact`).
+      const model = InterlinkIdentity.unlistedModel(read.identity)
+      if (profile.state === "unknown" && model === undefined)
         return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, profile.reason))
       // The agent the recipient runs as: P-2 resolves an unset stored agent to its project's default (`Agent.select`).
       const agentID = read.identity.agentID ?? recipient.agent
       if (agentID === undefined) return yield* fail(InterlinkText.refusal.noDefaultAgent(recipientID))
-      const resources = InterlinkIdentity.resources(agentID, profile)
+      const resources = InterlinkIdentity.contact(agentID, read.identity)
+      // Not reached after the check above; kept so a send never asserts an empty set.
+      if (resources === undefined) return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, "unlisted"))
+      // A deny matched through the model ID is named here, without asking: the assertion's own refusal names only the
+      // rule's action, and the sender would not learn that the model is what its rules refuse.
+      if (model !== undefined && !(yield* contactable(context, [InterlinkIdentity.modelResource(agentID, model)])))
+        return yield* fail(InterlinkText.refusal.modelDenied(recipientID, model.id))
       return { recipient, identity: read.identity, resources }
     })
 
@@ -391,9 +400,9 @@ export const Plugin = {
       const reachable = yield* service.reachable(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       yield* afterAsk({ reachable, holder: current.id, label: current.id }, kind)
       const resources =
-        again.identity.profile.state === "unknown" || again.identity.agentID === undefined
+        again.identity.agentID === undefined
           ? undefined
-          : InterlinkIdentity.resources(again.identity.agentID, again.identity.profile)
+          : InterlinkIdentity.contact(again.identity.agentID, again.identity)
       if (resources === undefined || resources.join("\n") !== checked.resources.join("\n"))
         return yield* fail(InterlinkText.refusal.changed)
       return again.identity
@@ -969,16 +978,17 @@ export const Plugin = {
     const status = Effect.fnUntraced(function* (input: StatusInput, context: Tool.Context) {
       const text = yield* InterlinkStatus.render(service, input, {
         sessionID: context.sessionID,
-        // The bare agent for a cold target; the full set, `#alias` included, once its profile is read (§2.7, A1-01).
-        // A session whose agent is not known is not visible: there is nothing to judge it on.
-        visible: (agent, profile) =>
+        // The bare agent for a cold target; once its profile is read, the set a send would assert, `#alias` or
+        // `#<model ID>` included (§2.7, A1-01). A session whose agent is not known is not visible: there is nothing to
+        // judge it on.
+        visible: (agent, identity) =>
           agent === undefined
             ? Effect.succeed(false)
             : contactable(
                 context,
-                profile === undefined
-                  ? [InterlinkIdentity.resource(agent)]
-                  : InterlinkIdentity.resources(agent, profile),
+                (identity === undefined ? undefined : InterlinkIdentity.contact(agent, identity)) ?? [
+                  InterlinkIdentity.resource(agent),
+                ],
               ),
       })
       return { output: text, content: text, metadata: { title: "session_status" } }
