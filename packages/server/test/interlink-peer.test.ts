@@ -363,6 +363,7 @@ describe("N1: the start's home is its record's own, and the record's binding hol
     const io = windows
       ? (await import("../../core/src/acf/interlink/network/store.win32")).InterlinkNetworkStoreWin32.make()
       : (await import("../../core/src/acf/interlink/network/store.posix")).InterlinkNetworkStorePosix.make()
+    io.directory(f.vault.path, false) // A POSIX lock is taken through its held private parent.
     const held = io.lock(path.join(f.vault.path, "registry.lock"), false)
     if (!held) throw new Error("Fixture guard unexpectedly busy")
     try {

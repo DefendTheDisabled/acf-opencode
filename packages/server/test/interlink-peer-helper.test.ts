@@ -598,8 +598,11 @@ check(
     await mkdir(different)
     const elsewhere = { ...a, vault: path.join(different, "vault") }
     if (!windows) {
-      // Where the namespace keeps case, the declared parent is another folder, and absent: refused, nothing made.
-      expect(await refusal(run("enroll", declared))).toContain("the vault's parent folder could not be resolved")
+      // Where the namespace keeps case, the declared parent is another folder, and absent: refused with the true
+      // reason (`ACF` is not the Linux convention `acf`, so enrollment makes nothing), nothing made.
+      expect(await refusal(run("enroll", declared))).toStartWith(
+        `The folder ${JSON.stringify(path.join(root, "ACF", "interlink"))} does not exist.`,
+      )
       expect([await readdir(shared), existsSync(a.lookup)]).toEqual([[], false])
       return
     }
