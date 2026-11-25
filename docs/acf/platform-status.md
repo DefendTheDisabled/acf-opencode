@@ -9,12 +9,15 @@ Interlink client](interlink-client.md#how-it-was-tested).
 its package directory, with JUnit reporting, in a fresh clone installed with `bun install --frozen-lockfile`. Each run
 had its own home, temporary, configuration and data folders and its own database, and no model-provider credentials. The
 README counts one run of each of those packages (the counted run below), at the commit the README names for it, and its
-counts are the totals Bun prints for that package. After the Interlink change in `c214be83e9`, `core` and the four
-packages that depend on it, directly or through another package (`cli`, `server`, `sdk` and `tui`), ran again; the other
-packages keep their earlier counted runs. The type checks ran at `c214be83e9`. The two package checks, `typecheck:tsc`
-and `typecheck`, ran through Turbo, with `--continue` so that one failing package did not stop the others;
-`typecheck:acf` ran the launcher's and the bundled skills' checks directly with Bun. Failures were compared by test name
-across runs, and the tests that failed in every run were also run on upstream OpenCode v2.2.5.
+counts are the totals Bun prints for that package. After the Interlink change in `c214be83e9`, `core` and the four other
+counted packages with a declared dependency on it, directly or through another package (`cli`, `server`, `sdk` and
+`tui`), ran again; the other counted suites keep their earlier runs. Some of those suites' tests still use Core:
+`client` starts a real server, without native Interlink, for its event-stream tests, and its Interlink contact tests use
+stub responses; a `gui-plugins` test imports a Core test helper. None of them exercises the changed contact rules. The
+type checks ran at `c214be83e9`. The two package checks, `typecheck:tsc` and `typecheck`, ran through Turbo, with
+`--continue` so that one failing package did not stop the others; `typecheck:acf` ran the launcher's and the bundled
+skills' checks directly with Bun. Failures were compared by test name across runs, and the tests that failed in every
+run were also run on upstream OpenCode v2.2.5.
 
 **Windows:**
 
