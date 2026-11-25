@@ -13,11 +13,12 @@ counts are the totals Bun prints for that package. After the Interlink change in
 counted packages with a declared dependency on it, directly or through another package (`cli`, `server`, `sdk` and
 `tui`), ran again; the other counted suites keep their earlier runs. Some of those suites' tests still use Core:
 `client` starts a real server, without native Interlink, for its event-stream tests, and its Interlink contact tests use
-stub responses; a `gui-plugins` test imports a Core test helper. None of them exercises the changed contact rules. The
-type checks ran at `c214be83e9`. The two package checks, `typecheck:tsc` and `typecheck`, ran through Turbo, with
-`--continue` so that one failing package did not stop the others; `typecheck:acf` ran the launcher's and the bundled
-skills' checks directly with Bun. Failures were compared by test name across runs, and the tests that failed in every
-run were also run on upstream OpenCode v2.2.5.
+stub responses; a `gui-plugins` test imports a Core test helper. None of them imports OpenCode 1.x history (the server's
+start-up check finds no 1.x sessions in a test's new database) or exercises the changed contact rules. The type checks
+ran at `c214be83e9`. The two package checks, `typecheck:tsc` and `typecheck`, ran through Turbo, with `--continue` so
+that one failing package did not stop the others; `typecheck:acf` ran the launcher's and the bundled skills' checks
+directly with Bun. Failures were compared by test name across runs, and the tests that failed in every run were also run
+on upstream OpenCode v2.2.5.
 
 **Windows:**
 
