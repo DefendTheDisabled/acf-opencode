@@ -25,6 +25,7 @@ import {
   realpath,
   rename,
   rm,
+  stat,
   symlink,
   unlink,
   writeFile,
@@ -38,6 +39,9 @@ import type { Reference } from "@opencode/core/acf/interlink/network/store"
 import { Effect } from "effect"
 
 const windows = process.platform === "win32"
+/** The refusal of a vault inside the home names 1a's isolated-home requirement and both ways to meet it. */
+const insideHome =
+  "The vault must be outside the commissioned home and its copy roots. If this home contains the account's vault folder, as an account's profile folder does, networking in 1a needs an isolated home instead: the ACF launcher's home, or OpenCode's XDG config, data and state folders set inside one folder."
 /** Windows case twins need an empty folder made case-sensitive (fsutil), a capability reported as a skip when absent. */
 const caseSensitiveFolders =
   !windows ||
@@ -526,9 +530,7 @@ check("N-T-HELPER: the vault's location, opened store and locator are one resolv
   await mkdir(inside)
   const alias = path.join(root, "Fixture-vault-alias")
   link(inside, alias)
-  expect(await refusal(run("enroll", { ...a, vault: alias }))).toBe(
-    "The vault must be outside the commissioned home and its copy roots",
-  )
+  expect(await refusal(run("enroll", { ...a, vault: alias }))).toBe(insideHome)
   expect([await readdir(inside), await exists(a.lookup)]).toEqual([[], false])
   // An alias retargeted after resolution: the grant and its locator stay with the folder actually opened.
   const first = path.join(root, "Fixture-vault-1"),
@@ -736,6 +738,66 @@ check("N-T-ESCAPE: a recorded vault that cannot be read refuses, naming it; a re
   await startup.recover("enable-startup", target, true)
   expect((await readFile(a.lookup)).equals(original)).toBe(true)
 })
+
+check(
+  "N-T-HELPER: enrollment makes a fresh account's missing ACF/interlink tail only, under a safe folder of its own, after every read-only check",
+  async (root) => {
+    const a = await home(root, "Fixture-A"),
+      b = await home(root, "Fixture-B"),
+      c = await home(root, "Fixture-C")
+    const base = path.join(root, "Fixture-base")
+    await mkdir(base)
+    const [acf, interlink] = windows ? ["ACF", "interlink"] : ["acf", "interlink"]
+    const tail = path.join(base, acf)
+    const at = (target: Target, vault: string) => ({ ...target, vault })
+    // Read-only refusals come first: a live registration refuses and nothing is made.
+    await writeFile(path.join(a.state, "service-local.json"), "{}")
+    expect(await refusal(run("enroll", at(a, path.join(tail, interlink, "vault"))))).toContain("registration")
+    expect(await readdir(base)).toEqual([])
+    await rm(path.join(a.state, "service-local.json"))
+    // Not the convention: the true reason, the nearest missing folder named, nothing made.
+    for (const [vault, absent] of [
+      [path.join(base, "Other", interlink, "vault"), path.join(base, "Other")],
+      [path.join(base, acf, "other", "vault"), path.join(base, acf)],
+      [path.join(root, "Fixture-missing", acf, interlink, "vault"), path.join(root, "Fixture-missing")],
+    ])
+      expect(await refusal(run("enroll", at(a, vault)))).toStartWith(
+        `The folder ${JSON.stringify(absent)} does not exist.`,
+      )
+    expect(await readdir(base)).toEqual([])
+    // Unsafe nearest folder: refused before anything is made (Linux: group-writable; Windows: the real scratch walk).
+    if (windows) peerStore.stubWalk = false
+    else await chmod(base, 0o775)
+    expect(await refusal(run("enroll", at(a, path.join(tail, interlink, "vault"))))).toContain(
+      windows ? "other accounts can write to the ancestor" : "if that group is yours alone, run chmod g-w",
+    )
+    expect(await readdir(base)).toEqual([])
+    if (windows) peerStore.stubWalk = true
+    else await chmod(base, 0o755)
+    // Valid: the missing tail is made, then the vault, and the grant enrolled there.
+    const enrolled = (await run("enroll", at(a, path.join(tail, interlink, "vault")))) as { reference: Reference }
+    expect(enrolled.reference.vault).toBe(await realpath(path.join(tail, interlink, "vault")))
+    if (!windows)
+      for (const folder of [tail, path.join(tail, interlink)])
+        expect([folder, (await stat(folder)).mode & 0o777]).toEqual([folder, 0o700])
+    // Valid, partial: an existing first level (Windows: in another case) is kept as it is; only the rest is made.
+    const other = path.join(root, "Fixture-other-base")
+    const existing = path.join(other, windows ? "acf" : acf)
+    await mkdir(existing, { recursive: true })
+    if (!windows) await chmod(existing, 0o755)
+    const declared = path.join(other, acf, interlink, "vault")
+    const second = (await run("enroll", at(b, declared))) as { reference: Reference }
+    expect(second.reference.vault).toBe(path.join(await realpath(existing), interlink, "vault"))
+    if (!windows) expect((await stat(existing)).mode & 0o777).toBe(0o755)
+    // Linux keeps case: an existing `ACF` is another folder, and `acf` under it is not the convention.
+    if (!windows) {
+      await mkdir(path.join(root, "Fixture-upper", "ACF"), { recursive: true })
+      expect(
+        await refusal(run("enroll", at(c, path.join(root, "Fixture-upper", "ACF", interlink, "vault")))),
+      ).toStartWith(`The folder ${JSON.stringify(path.join(root, "Fixture-upper", "ACF", interlink))} does not exist.`)
+    }
+  },
+)
 
 check("N-T-HELPER: the store applies the approved existence and location to the folder it resolves", async (root) => {
   const a = await home(root, "Fixture-A"),
@@ -1237,9 +1299,7 @@ check(
     }
     const a = await home(folder, "Fixture-twin")
     const inside = { ...a, vault: path.join(a.home, "Fixture-vault") }
-    expect(await refusal(run("enroll", inside))).toBe(
-      "The vault must be outside the commissioned home and its copy roots",
-    )
+    expect(await refusal(run("enroll", inside))).toBe(insideHome)
     // Opposite: the twin's tree is another folder, so a vault there is outside this home.
     await mkdir(path.join(folder, "fixture-twin"))
     const twin = { ...a, vault: path.join(folder, "fixture-twin", "Fixture-vault") }

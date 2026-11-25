@@ -84,6 +84,8 @@ export interface Backend {
   repairFile(path: string): boolean
   /** Keep an existing folder from becoming a reparse point until the release, while a new vault is created in it. */
   holdParent(path: string): Release
+  /** Read-only: whether this exact folder, not a link to one, is owned by this account itself. */
+  ownedByUser(path: string): boolean
   close(): void
 }
 
@@ -745,6 +747,29 @@ export async function custody(path: string): Promise<Custody> {
       real = join(parent, basename(path))
     }
     backend.checkAncestors(real)
+    return { type: "safe" }
+  } catch (error) {
+    if (error instanceof RepairRefused || error instanceof CustodyRefused)
+      return { type: "unsafe", path: error.path, problem: error.problem }
+    throw error
+  } finally {
+    backend.close()
+  }
+}
+
+/**
+ * Read-only, for enrollment's own creation of a fresh account's conventional vault parents: the nearest existing
+ * folder is this account's own and its chain passes the same walk the vault's does. `ancestors: false` only for the
+ * test-only Windows stub, as with `open`; the ownership check always runs.
+ */
+export async function ownCustody(folder: string, options: { ancestors?: boolean } = {}): Promise<Custody> {
+  const backend = await platformBackend(folder)
+  try {
+    const real = resolved(backend, folder)
+    if (real === undefined) return { type: "unsafe", path: folder, problem: "the folder could not be resolved" }
+    if (!backend.ownedByUser(real))
+      return { type: "unsafe", path: real, problem: "the folder is not this account's own" }
+    if (options.ancestors !== false) backend.checkAncestors(join(real, "child"))
     return { type: "safe" }
   } catch (error) {
     if (error instanceof RepairRefused || error instanceof CustodyRefused)

@@ -412,5 +412,14 @@ export function make(controls: BackendControls = {}): Backend {
     },
     // A safe POSIX parent grants no other account write, so nothing can replace it before the vault exists.
     holdParent: () => () => {},
+    ownedByUser(path) {
+      const fd = native.open(pathBytes(path), directory | cloexec | nofollow, 0)
+      if (fd < 0) throw new RepairRefused(path, "the folder is unavailable or a symbolic link")
+      try {
+        return stat(fd).readUInt32LE(20) === native.geteuid()
+      } finally {
+        close(fd)
+      }
+    },
   }
 }

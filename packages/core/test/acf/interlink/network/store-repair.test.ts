@@ -262,6 +262,43 @@ describe("ancestor custody (read-only walk)", () => {
     },
   )
 
+  test("ownership of a folder enrollment would create in: this account's own folder is; a link to it is refused", async () => {
+    await using root = await tmpdir("peer-own-folder-")
+    const io = await backend()
+    try {
+      const own = join(root.path, "own")
+      await mkdir(own)
+      expect(io.ownedByUser(own)).toBe(true)
+      const alias = join(root.path, "alias")
+      await symlink(own, alias, windows ? "junction" : "dir")
+      expect(refused(() => io.ownedByUser(alias)).path).toBe(alias)
+      if (root0) {
+        // Root lane: another account's folder is not this account's own; the root-owned control is.
+        await chown(own, 65534, 65534)
+        expect(io.ownedByUser(own)).toBe(false)
+        await chown(own, 0, 0)
+        expect(io.ownedByUser(own)).toBe(true)
+      }
+    } finally {
+      io.close()
+    }
+  })
+
+  test.skipIf(!root0)("root lane: enrollment's nearest folder owned by another account is unsafe", async () => {
+    await using root = await tmpdir("peer-own-custody-")
+    const own = join(root.path, "base")
+    await mkdir(own)
+    await chmod(root.path, 0o755)
+    await chmod(own, 0o755)
+    expect(await Store.ownCustody(own)).toEqual({ type: "safe" })
+    await chown(own, 65534, 65534)
+    expect(await Store.ownCustody(own)).toEqual({
+      type: "unsafe",
+      path: own,
+      problem: "the folder is not this account's own",
+    })
+  })
+
   test.skipIf(!windows)(
     "Windows: protected ancestors pass, create-only and denied or inherit-only grants pass, change rights refuse",
     async () => {
