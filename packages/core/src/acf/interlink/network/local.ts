@@ -9,6 +9,7 @@ import {
   exactGrant,
   existingGrant,
   helperProfile,
+  KeyMissing,
   RepairIncomplete,
   RepairRefused,
   unissuedOwnAddress,
@@ -221,8 +222,9 @@ function reusable(
   try {
     return vault.reusedKey(lease, paths, previous, found)
   } catch (error) {
-    // A missing key file cannot come back: retire and enroll afresh. Anything else may be repairable, so name it.
-    if (error instanceof BackendError && (error.code === 2 || error.code === 3))
+    // Only the key file itself, positively absent, cannot come back: retire and enroll afresh. Any other failure on the
+    // way to it (the binding, the guard, the registry, the key folder, the key's content) proves nothing about the key.
+    if (error instanceof KeyMissing)
       throw new StoreError(
         "identity",
         `This home's existing grant ${id} has lost its home key, so it was not reused. Retire it with retire --grant ${id}, then enroll again.`,
@@ -230,7 +232,7 @@ function reusable(
     const reason = error instanceof StoreError || error instanceof BackendError ? error.message.replace(/\.$/, "") : ""
     throw new StoreError(
       "identity",
-      `This home's existing grant ${id} cannot load its home key${reason ? ` (${reason})` : ""}, so it was not reused. Inspect the vault or run repair-permissions; if the key cannot be restored, retire it with retire --grant ${id}, then enroll again.`,
+      `This home's existing grant ${id} could not be proved reusable${reason ? ` (${reason})` : ""}, so it was not reused and nothing was changed. Inspect the vault, or run repair-permissions if its permissions are damaged, then enroll again; retire the grant only if inspection shows its home key is gone.`,
     )
   }
 }

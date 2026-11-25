@@ -228,7 +228,7 @@ describe("ancestor custody (read-only walk)", () => {
         [0o757, "other accounts can write to the ancestor"],
         [
           0o775,
-          `the folder's group can write to it; if that group is yours alone, run chmod g-w ${JSON.stringify(outer)}, otherwise move the vault`,
+          `the folder's group can write to it; if that group is yours alone, run chmod g-w -- '${outer}', otherwise move the vault`,
         ],
       ] as const) {
         await chmod(outer, mode)
@@ -241,6 +241,32 @@ describe("ancestor custody (read-only walk)", () => {
       io.close()
     }
   })
+
+  test.skipIf(windows)(
+    "the group-write remedy is a command a POSIX shell runs as shown, for an ordinary name and a shell-sensitive one",
+    async () => {
+      await using root = await tmpdir("peer-ancestor-quote-")
+      const io = await backend()
+      try {
+        // A decoy that an unquoted or double-quoted `$HOME` would reach instead of the named folder.
+        for (const name of ["Fixture-plain", "Fixture $HOME 'q' `x`"]) {
+          const outer = join(root.path, name)
+          await mkdir(join(outer, "inner"), { recursive: true })
+          for (const dir of [root.path, outer, join(outer, "inner")]) await chmod(dir, 0o755)
+          await chmod(outer, 0o775)
+          const problem = refused(() => io.checkAncestors(join(outer, "inner", "vault"))).problem
+          const command = /run (chmod g-w -- '(?:[^']|'\\'')*')/.exec(problem)?.[1]
+          expect([name, command]).toEqual([name, `chmod g-w -- '${outer.replaceAll("'", "'\\''")}'`])
+          const shell = Bun.spawnSync(["sh", "-c", command!], { stdout: "pipe", stderr: "pipe" })
+          expect([name, shell.exitCode]).toEqual([name, 0])
+          // The named folder, and only it, lost group write: the walk now passes.
+          io.checkAncestors(join(outer, "inner", "vault"))
+        }
+      } finally {
+        io.close()
+      }
+    },
+  )
 
   test.skipIf(!root0)(
     "root lane: a foreign-owned ancestor is refused; the root-owned control is accepted",
@@ -272,6 +298,15 @@ describe("ancestor custody (read-only walk)", () => {
       const alias = join(root.path, "alias")
       await symlink(own, alias, windows ? "junction" : "dir")
       expect(refused(() => io.ownedByUser(alias)).path).toBe(alias)
+      // Not a folder: a file of this account's own is refused, never taken as a folder to make a vault parent in.
+      const file = join(root.path, "file")
+      await Bun.write(file, "Fixture")
+      expect(refused(() => io.ownedByUser(file)).path).toBe(file)
+      // The custody check reads the name itself: the link is unsafe where the folder it leads to is safe.
+      const walk = windows ? { ancestors: false } : {} // TEST-ONLY: Windows' scratch chain is unsafe (see above).
+      if (!windows) for (const dir of [root.path, own]) await chmod(dir, 0o755)
+      expect(await Store.ownCustody(own, walk)).toEqual({ type: "safe" })
+      expect(await Store.ownCustody(alias, walk)).toMatchObject({ type: "unsafe", path: alias })
       if (root0) {
         // Root lane: another account's folder is not this account's own; the root-owned control is.
         await chown(own, 65534, 65534)

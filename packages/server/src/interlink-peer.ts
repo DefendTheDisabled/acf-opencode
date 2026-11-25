@@ -13,7 +13,7 @@ import { Duration, Effect, Option, type Scope } from "effect"
 export type Started =
   /** The lease is held until the caller's scope closes, after every later cleanup. */
   | { readonly type: "leased"; readonly peer: Bootstrap.NetworkBootstrap }
-  /** A fault before any contention: native start, links off. */
+  /** A fault before any contention, or an unproved binding whose lease was free: native start, links off. */
   | { readonly type: "off"; readonly peer: Bootstrap.NetworkBootstrap }
   /** A usable incumbent answered: the existing clean result. */
   | { readonly type: "incumbent" }
@@ -54,11 +54,19 @@ export const enrolled = <R>(
   Effect.gen(function* () {
     const paths: FolderPaths = { home: reference.homeRoot, data: roots.data, state: roots.state }
     // Bracketed from the moment it opens: an interruption at any later point, contention included, closes the vault.
-    const prepared = yield* Effect.acquireRelease(
+    const opened = yield* Effect.acquireRelease(
       Effect.promise(() => Bootstrap.prepare(reference, paths, options.database, options.controls)),
-      (prepared) => Effect.sync(() => ("vault" in prepared ? Bootstrap.abandon(prepared) : undefined)),
+      (opened) =>
+        Effect.sync(() => {
+          const held = "vault" in opened ? opened : "unproved" in opened ? opened.unproved : undefined
+          if (held) Bootstrap.abandon(held)
+        }),
     )
-    if (!("vault" in prepared)) return { type: "off", peer: fixed(prepared) } as const
+    if (!("vault" in opened) && !("unproved" in opened)) return { type: "off", peer: fixed(opened) } as const
+    // A registry busy past its wait leaves the binding unproved: the start still fences on the exact home lease as
+    // before N1 (a held lease is contention, as below), but lets a free one go at once and is links off, store-busy.
+    const unproved = "unproved" in opened ? opened.fixed : undefined
+    const prepared = "unproved" in opened ? opened.unproved : opened
     let deadline: number | undefined
     // The most recent acquisition's outcome: a definitive Busy, or a fault's observed detail after one.
     let last: { type: "busy" } | { type: "fault"; detail: string } = { type: "busy" }
@@ -81,6 +89,11 @@ export const enrolled = <R>(
       const taken = yield* Effect.uninterruptible(
         Effect.gen(function* () {
           const taken = Bootstrap.lease(prepared, holder)
+          if ("release" in taken && unproved) {
+            // Free: no helper or start holds this home, so a native start crosses no fence. Never kept unproved.
+            taken.release()
+            return { type: "free" } as const
+          }
           if ("release" in taken)
             yield* Effect.addFinalizer(() =>
               Effect.promise(() => Bootstrap.release(prepared, taken)).pipe(
@@ -94,6 +107,7 @@ export const enrolled = <R>(
         yield* options.controls?.cut?.("n.lease.acquired") ?? Effect.void
         return { type: "leased", peer: Bootstrap.handle(prepared, taken) } as const
       }
+      if (taken.type === "free") return { type: "off", peer: fixed(unproved!) } as const
       // A fault before any contention is links off with native on; the unused vault closes now, not at shutdown. After
       // a definitive Busy a fault proves nothing about the holder: the fence against a native start across that lease
       // stays until the lease or an incumbent settles it, and an expiry then reports what it last observed.

@@ -47,6 +47,16 @@ export interface Prepared {
   readonly controls: NTestControls
 }
 
+/**
+ * The registry stayed busy past its setup wait, so the binding is unproved (CP-ocp-114 2.2 step 3). The start still
+ * fences on the exact home lease, as before N1: a held lease is contention, while a free one is let go at once and the
+ * start is links off with `fixed`. An unproved binding never keeps that lease.
+ */
+export interface Unproved {
+  readonly unproved: Prepared
+  readonly fixed: Fixed
+}
+
 /** A fault before positive proof: links off, native on. Only a store error's own message is shown. */
 export function unavailable(cause: PeerSetupCause, error?: unknown, clock: () => number = Date.now): Fixed {
   const known = error instanceof Store.StoreError
@@ -68,7 +78,7 @@ export async function prepare(
   paths: Store.FolderPaths,
   database: string,
   controls: NTestControls = {},
-): Promise<Prepared | Fixed> {
+): Promise<Prepared | Fixed | Unproved> {
   if (!Store.runtimeSupported()) return unavailable("runtime", undefined, controls.clock)
   let vault: Store.Vault
   try {
@@ -96,7 +106,7 @@ export async function prepare(
   try {
     // N1: attach's binding predicate, before the lease, under 2.3's same bounded guard wait. The home is the record's
     // own, so data and state must be the very folders it binds: a copy, a nested one included, never reaches the
-    // original's lease. Persistent Busy ends as attach's does, store-busy, until the next start.
+    // original's lease. Persistent Busy leaves it unproved: store-busy until the next start, after the lease fence.
     const settings = InterlinkNetworkSettings.make(controls.settings)
     const bound = await Effect.runPromise(
       InterlinkNetworkSetup.acquire(() => vault.bindsBeforeLease(reference, paths), {
@@ -104,14 +114,17 @@ export async function prepare(
       }),
     )
     if (bound === true) return { vault, reference, paths, controls }
+    if (bound !== false)
+      return {
+        unproved: { vault, reference, paths, controls },
+        fixed: unavailable("store-busy", undefined, controls.clock),
+      }
     close(vault)
-    return bound === false
-      ? unavailable(
-          "home-mismatch",
-          new Store.StoreError("home-mismatch", "The actual home, data or state folder does not match its binding"),
-          controls.clock,
-        )
-      : unavailable("store-busy", undefined, controls.clock)
+    return unavailable(
+      "home-mismatch",
+      new Store.StoreError("home-mismatch", "The actual home, data or state folder does not match its binding"),
+      controls.clock,
+    )
   } catch (error) {
     close(vault)
     return unavailable("vault", error, controls.clock)

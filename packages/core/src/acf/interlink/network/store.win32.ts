@@ -599,8 +599,9 @@ export function make(controls: BackendControls = {}): Backend {
       }
       try {
         try {
-          info(handle)
+          const file = info(handle)
           ntfs(handle)
+          if ((file.readUInt32LE(0) & 0x10) === 0) throw new BackendError("binding", "not-directory")
         } catch {
           throw new RepairRefused(path, "reparse point or unqualified folder object")
         }

@@ -232,6 +232,13 @@ export class CustodyRefused extends StoreError {
 }
 export type Custody = { type: "safe" } | { type: "unsafe"; path: string; problem: string }
 
+/** A home key's own file, positively absent once its key folder opened: the one not-found that proves the key lost. */
+export class KeyMissing extends Error {
+  constructor(readonly file: string) {
+    super("The home key file does not exist")
+  }
+}
+
 /** A later refusal after earlier tightening: report exactly what changed, and nothing else. */
 export class RepairIncomplete extends Error {
   constructor(
@@ -697,7 +704,15 @@ export async function open(
     if (options.outside?.length) {
       if (real === undefined) throw new StoreError("vault", "The private store folder could not be resolved")
       for (const folder of options.outside) {
-        const other = backend.canonical(folder).canonicalPath
+        let other: string
+        try {
+          other = backend.canonical(folder).canonicalPath
+        } catch (error) {
+          // A folder that positively does not exist holds no object to overlap: a start then reports its moved home
+          // itself (C-4), not a vault fault. Any other failure to resolve it still refuses.
+          if (missing(error)) continue
+          throw error
+        }
         if (!outside(real, other) || !outside(other, real))
           throw new StoreError("vault", "The private store must stay outside every enrolled copy root")
       }
@@ -767,17 +782,19 @@ export async function custody(path: string): Promise<Custody> {
 }
 
 /**
- * Read-only, for enrollment's own creation of a fresh account's conventional vault parents: the nearest existing
- * folder is this account's own and its chain passes the same walk the vault's does. `ancestors: false` only for the
- * test-only Windows stub, as with `open`; the ownership check always runs.
+ * Read-only, for enrollment's own creation of a fresh account's conventional vault parents: the folder named, the
+ * nearest existing one or one just made or found at a missing level, is this account's own and not a link, and its
+ * chain passes the same walk the vault's does. `ancestors: false` only for the test-only Windows stub, as with `open`;
+ * the ownership check always runs.
  */
 export async function ownCustody(folder: string, options: { ancestors?: boolean } = {}): Promise<Custody> {
   const backend = await platformBackend(folder)
   try {
     const real = resolved(backend, folder)
     if (real === undefined) return { type: "unsafe", path: folder, problem: "the folder could not be resolved" }
-    if (!backend.ownedByUser(real))
-      return { type: "unsafe", path: real, problem: "the folder is not this account's own" }
+    // The name itself, not only what it leads to: a link or junction standing there is refused, never made through.
+    if (!backend.ownedByUser(folder))
+      return { type: "unsafe", path: folder, problem: "the folder is not this account's own" }
     if (options.ancestors !== false) backend.checkAncestors(join(real, "child"))
     return { type: "safe" }
   } catch (error) {
@@ -1520,7 +1537,16 @@ export class Vault {
     )
       throw new StoreError("identity", "The private key reference does not bind its expected public key")
     this.backend.directory(join(this.path, "keys"), false)
-    const bytes = this.backend.read(join(this.path, stored.relativeFile), 4096)
+    let bytes: Uint8Array
+    try {
+      bytes = this.backend.read(join(this.path, stored.relativeFile), 4096)
+    } catch (error) {
+      // Code 2 from this file's own open, its folder just opened: Windows ERROR_FILE_NOT_FOUND (the last component) or
+      // Linux ENOENT (relative to that held folder). Only that proves the key itself gone; every other failure is not.
+      if (error instanceof BackendError && error.operation === "open" && error.code === 2)
+        throw new KeyMissing(stored.relativeFile)
+      throw error
+    }
     try {
       const input = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
       const key = createPrivateKey({ key: input, format: "der", type: "pkcs8" })
