@@ -703,7 +703,7 @@ export async function scratchHome(home: string, database?: string): Promise<{ ho
 }
 const setupRootHint = () => process.platform === "win32" ?
   "Use the documented private-directory setup outside your profile, then point OPENCODE_INTERLINK_V2_SCRATCH_ROOT at the new scratch parent." :
-  "In a workspace assigned to you, such as /srv/acf/$(id -u): mkdir -m 700 \"/srv/acf/$(id -u)/interlink\" \"/srv/acf/$(id -u)/interlink/scratch\"; export OPENCODE_INTERLINK_V2_SCRATCH_ROOT=\"/srv/acf/$(id -u)/interlink/scratch\""
+  "In a workspace assigned to you, such as /srv/acf/$(id -u): mkdir -m 700 \"/srv/acf/$(id -u)/interlink\" \"/srv/acf/$(id -u)/interlink/scratch\" && export OPENCODE_INTERLINK_V2_SCRATCH_ROOT=\"/srv/acf/$(id -u)/interlink/scratch\""
 export async function assertOwnedLocation(home: string, location: string): Promise<void> {
   demand(isLocalAbsolute(location), "owned project must be an absolute local directory")
   home = await authorityPath(home)

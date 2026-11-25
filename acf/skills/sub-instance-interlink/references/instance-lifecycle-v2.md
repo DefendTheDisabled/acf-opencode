@@ -185,7 +185,9 @@ function New-PrivateInterlinkDirectory([string]$Path) {
     else { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path), $acl) }
 }
 $acf = Join-Path $env:SystemDrive 'ACF' # or 'D:\ACF' on a suitable local drive
-if (-not (Test-Path -LiteralPath $acf)) { New-Item -ItemType Directory -Path $acf | Out-Null } # ordinary folder: inherited permissions
+if (-not (Test-Path -LiteralPath $acf)) { New-Item -ItemType Directory -Path $acf -ErrorAction Stop | Out-Null } # ordinary folder: inherited permissions
+$item = Get-Item -LiteralPath $acf -Force -ErrorAction Stop
+if ($item -isnot [IO.DirectoryInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$acf must be a real folder, not a link or junction" }
 $base = Join-Path $acf 'interlink'
 $root = Join-Path $base 'scratch'
 New-PrivateInterlinkDirectory $base
@@ -193,15 +195,15 @@ New-PrivateInterlinkDirectory $root
 $env:OPENCODE_INTERLINK_V2_SCRATCH_ROOT = $root
 ```
 
-If neither path is permitted, use an assigned private local workspace outside your profile as the protected base; create a new private scratch parent there. The scratch parent must be **inside** a protected base, not directly under the drive root. For a previously prepared private base/parent set the variable without recreating it. The exact built-in Administrators SID is also permitted; no other allowed SID, wrong owner, shared or redirected folder is accepted. Interlink also checks the folder above the base, such as `ACF`, without changing it: whoever controls it could rename or replace the base. It must be owned by you, SYSTEM, Administrators or TrustedInstaller, and no other account may hold delete-child, change-permissions, take-ownership or full control there. A folder created normally under a drive root passes. A base directly under a drive root has no folder above it to check. Prepare a new private directory rather than changing another folder's permissions. Do not elevate or move a live scratch home to pass preflight. Keep the Windows control root in its private profile default, or select a private directory you own; a Windows override's ACL is not verified by the control-root marker.
+If neither path is permitted, use an assigned private local workspace outside your profile as the protected base; create a new private scratch parent there. The scratch parent must be **inside** a protected base, not directly under the drive root. For a previously prepared private base/parent set the variable without recreating it. The exact built-in Administrators SID is also permitted; no other allowed SID, wrong owner, shared or redirected folder is accepted. Interlink also checks the folder above the base, such as `ACF`, without changing it: whoever controls it could rename or replace the base. It must be owned by you, SYSTEM, Administrators or TrustedInstaller, and no other account may hold delete-child, change-permissions, take-ownership or full control there. A folder created normally under a drive root passes. A base directly under a drive root has no folder above it to check. Like the other folder checks, this is a preflight for cooperating users, not protection against replacement while Interlink runs: an ordinary inherited ACL still lets other local users rename `ACF` itself, and a command trusts a folder it has already checked for the rest of its run. Prepare a new private directory rather than changing another folder's permissions. Do not elevate or move a live scratch home to pass preflight. Keep the Windows control root in its private profile default, or select a private directory you own; a Windows override's ACL is not verified by the control-root marker.
 
 On Linux, use an unprivileged account. Scratch and control state and their records need a local POSIX filesystem with enforced private modes and exclusive file creation and rename. The type and filesystem probe must agree. Ext2/3/4, XFS, Btrfs, F2FS and tmpfs are accepted; the test platform was Ubuntu 24.04 on WSL2 with ext4. Windows/host shares, network and clustered filesystems, overlay, FUSE and ambiguous mount evidence do not prove that an earlier writer is gone. Use persistent local storage if you need records after reboot: tmpfs does not retain them. The default scratch parent is `/var/tmp/acf-<numeric uid>/interlink/scratch`; its base is `interlink`. First setup only, create the folder above the base if it is missing, then the base and scratch parent as new (stop if either already exists or creation fails):
 
 ```bash
-level="/var/tmp/acf-$(id -u)"
-[ -d "$level" ] || mkdir -m 755 -- "$level"
-base="$level/interlink"
-mkdir -m 700 -- "$base" && mkdir -m 700 -- "$base/scratch"
+level="/var/tmp/acf-$(id -u)"; base="$level/interlink"
+{ [ -e "$level" ] || [ -L "$level" ] || mkdir -m 755 -- "$level"; } &&
+  [ -d "$level" ] && [ ! -L "$level" ] && [ "$(stat -c %u -- "$level")" = "$(id -u)" ] &&
+  mkdir -m 700 -- "$base" && mkdir -m 700 -- "$base/scratch" || printf '%s\n' 'Scratch setup refused or failed; stop.' >&2
 ```
 
 Before use, check `stat -c '%n %u %a' "$level" "$base" "$base/scratch"` and `findmnt -n -o FSTYPE --target "$base/scratch"`. The base and scratch parent must be owned by your `id -u`, mode `700`, nonredirected and on eligible local storage. Interlink also checks the folder above the base without changing it, since whoever controls it could rename or replace the base: it must be owned by you or root, and sticky if group or others can write it. If another user creates `/var/tmp/acf-<numeric uid>` first, the check refuses it. If this location is unavailable or might be cleaned before retirement, use an assigned workspace outside your profile. For example, when `/srv/acf/<your numeric uid>` is already assigned to you:
