@@ -63,13 +63,13 @@ export function scratchRoot(env: NodeJS.ProcessEnv = process.env): string {
   if (env[SCRATCH_ROOT_ENV] !== undefined) return fullRoot(env[SCRATCH_ROOT_ENV], SCRATCH_ROOT_ENV)
   if (process.platform === "win32") {
     demand(env.SystemDrive && /^[a-z]:$/i.test(env.SystemDrive), `set ${SCRATCH_ROOT_ENV} to an absolute local scratch parent (SystemDrive is unavailable)`)
-    return join(`${env.SystemDrive}\\`, "acf-test", "scratch")
+    return join(`${env.SystemDrive}\\`, "ACF", "interlink", "scratch")
   }
-  return `/var/tmp/acf-test-${process.getuid?.()}/scratch`
+  return `/var/tmp/acf-${process.getuid?.()}/interlink/scratch`
 }
 export function stateRoot(env: NodeJS.ProcessEnv = process.env): string {
   const base = process.platform === "win32" ? env.LOCALAPPDATA : join(homedir(), ".local", "state")
-  const folder = process.platform === "win32" ? ["ACF", "Interlink", "v2", "control"] : ["acf-interlink", "v2", "control"]
+  const folder = process.platform === "win32" ? ["ACF", "Interlink", "v2", "control"] : ["acf", "interlink", "v2", "control"]
   const root = fullRoot(env[STATE_ROOT_ENV] ?? (base && isLocalAbsolute(base) ? join(base, ...folder) : undefined), STATE_ROOT_ENV)
   const parent = scratchRoot(env)
   demand(!exactWithin(parent, root) && !exactWithin(root, parent), "Interlink control and scratch roots must not overlap")
@@ -691,7 +691,7 @@ export async function scratchHome(home: string, database?: string): Promise<{ ho
 }
 const setupRootHint = () => process.platform === "win32" ?
   "Use the documented private-directory setup outside your profile, then point OPENCODE_INTERLINK_V2_SCRATCH_ROOT at the new scratch parent." :
-  "In an assigned private 0700 workspace: mkdir -m 700 \"/srv/acf-test/$(id -u)/scratch\"; export OPENCODE_INTERLINK_V2_SCRATCH_ROOT=\"/srv/acf-test/$(id -u)/scratch\""
+  "In a workspace assigned to you, such as /srv/acf/$(id -u): mkdir -m 700 \"/srv/acf/$(id -u)/interlink\" \"/srv/acf/$(id -u)/interlink/scratch\"; export OPENCODE_INTERLINK_V2_SCRATCH_ROOT=\"/srv/acf/$(id -u)/interlink/scratch\""
 export async function assertOwnedLocation(home: string, location: string): Promise<void> {
   demand(isLocalAbsolute(location), "owned project must be an absolute local directory")
   home = await authorityPath(home)

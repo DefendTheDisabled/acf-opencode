@@ -217,7 +217,7 @@ describe("host epoch", () => {
 })
 
 describe("private scratch root", () => {
-  const ROOT = "/var/tmp/acf-test-1000/scratch"
+  const ROOT = "/var/tmp/acf-1000/interlink/scratch"
   const facts: RootFacts = { real: ROOT, directory: true, uid: UID, mode: 0o40700, filesystem: 0xef53, mountType: "ext4" }
 
   test("select the unique closest covering mount, not a lexical prefix or a particular ext release", () => {
