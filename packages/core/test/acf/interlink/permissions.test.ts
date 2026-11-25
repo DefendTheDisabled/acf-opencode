@@ -8,6 +8,7 @@ import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Permission } from "@opencode/core/permission"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { Session } from "@opencode/core/session"
 import {
@@ -57,6 +58,10 @@ const asked = (scoped: Party["scoped"]) =>
 
 /** A deny on a listed profile's `#alias`: the native assertion's refusal, unchanged by the unlisted-model cause. */
 const LISTED_DENIED = "Permission denied: interlink"
+
+/** A plain native denial of a contact whose model (`third`) none of the agent's profiles names. */
+const MODEL_DENIED = (sessionID: string) =>
+  `Permission denied: you may not contact ${sessionID}: your \`interlink\` rules don't allow its model \`third\`.`
 
 /** `profiled`, but with two aliases naming one model: that model's membership is ambiguous. */
 const twinned = (sender: unknown[]) => {
@@ -149,9 +154,7 @@ describe("native Interlink, permissions and targets", () => {
             })
             const refused = yield* call(a, "interlink", { kind: "task", sessionID: off.id, prompt: "x" })
             expect(refused.status).toBe("error")
-            expect(text(refused)).toBe(
-              `Permission denied: you may not contact ${off.id}: its model \`third\` is denied by an \`interlink\` rule.`,
-            )
+            expect(text(refused)).toBe(MODEL_DENIED(off.id))
             expect(yield* sessions.inbox(off.id)).toHaveLength(0)
             expect((yield* call(a, "interlink", { kind: "task", sessionID: one.id, prompt: "x" })).status).toBe(
               "completed",
@@ -160,31 +163,168 @@ describe("native Interlink, permissions and targets", () => {
         ),
     )
 
-  for (const denied of [false, true])
-    enabled.live(
-      `an ambiguous model, named by two aliases, is contacted by its model ID as an unlisted one is (${denied ? "denied" : "allowed"})`,
-      () =>
-        withDir((dir) =>
+  enabled.live(
+    "a model two profiles name stays closed, even under an allow on <agent>#*; an unlisted model beside it is reached",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(
+            dir,
+            twinned([...allow, { action: "interlink", resource: "profiled#*", effect: "allow" }]),
+          )
+          const a = yield* party(where, "principal")
+          const sessions = yield* Session.Service
+          const doubled = yield* sessions.create({
+            location: where,
+            agent: Agent.ID.make("profiled"),
+            model: ref("test/third"),
+          })
+          const free = yield* sessions.create({
+            location: where,
+            agent: Agent.ID.make("profiled"),
+            model: ref("test/fourth"),
+          })
+          const refused = yield* call(a, "interlink", { kind: "task", sessionID: doubled.id, prompt: "x" })
+          expect(refused.status).toBe("error")
+          expect(text(refused)).toBe(
+            `${doubled.id}'s model \`third\` is named by more than one profile of its agent, so contact rules that name a profile can't be checked; remove the duplicate from that agent's model_profiles, or select a model with one profile.`,
+          )
+          expect(yield* sessions.inbox(doubled.id)).toHaveLength(0)
+          const listed = text(yield* call(a, "session_status", { mode: "active" }))
+          expect(listed).toContain(`${doubled.id}`)
+          expect(listed).toContain(" · profile not verified (ambiguous)")
+          expect((yield* call(a, "interlink", { kind: "task", sessionID: free.id, prompt: "x" })).status).toBe(
+            "completed",
+          )
+        }),
+      ),
+  )
+
+  enabled.live(
+    "a second alias for a model does not lift a deny on its first alias; a genuinely unlisted model is still reached",
+    () =>
+      withDir((home) =>
+        withDir((other) =>
           Effect.gen(function* () {
-            const where = yield* location(
-              dir,
-              twinned(denied ? [...allow, { action: "interlink", resource: "profiled#third", effect: "deny" }] : allow),
-            )
-            const a = yield* party(where, "principal")
-            const sessions = yield* Session.Service
-            const target = yield* sessions.create({
-              location: where,
-              agent: Agent.ID.make("profiled"),
-              model: ref("test/third"),
+            const restricted = { alias: "gpt-restricted", model: "test/same-model" }
+            const rules = [...allow, { action: "interlink", resource: "profiled#*gpt*", effect: "deny" }]
+            const once = profiled(rules)
+            const one = [...once.agents.profiled.model_profiles, restricted]
+            const two = [...one, { alias: "second-name", model: "test/same-model" }]
+            const at = (model_profiles: typeof two) => ({
+              agents: { ...once.agents, profiled: { ...once.agents.profiled, model_profiles } },
             })
-            const sent = yield* call(a, "interlink", { kind: "task", sessionID: target.id, prompt: "x" })
-            if (!denied) return expect(sent.status).toBe("completed")
-            expect(text(sent)).toBe(
-              `Permission denied: you may not contact ${target.id}: its model \`third\` is denied by an \`interlink\` rule.`,
-            )
+            const here = yield* location(home, at(one))
+            const there = yield* location(other, at(two))
+            const a = yield* party(here, "principal")
+            const sessions = yield* Session.Service
+            const create = (where: typeof here, model: string) =>
+              sessions.create({ location: where, agent: Agent.ID.make("profiled"), model: ref(model) })
+            const unique = yield* create(here, "test/same-model")
+            const doubled = yield* create(there, "test/same-model")
+            const unlisted = yield* create(there, "test/new-model")
+            const listed = text(yield* call(a, "session_status", { mode: "active" }))
+            const send = (session: { readonly id: string }) =>
+              call(a, "interlink", { kind: "task", sessionID: session.id, prompt: "x" })
+            expect((yield* send(unique)).status).toBe("error")
+            expect((yield* send(doubled)).status).toBe("error")
+            expect((yield* send(unlisted)).status).toBe("completed")
+            expect(yield* sessions.inbox(doubled.id)).toHaveLength(0)
+            expect(listed).not.toContain(unique.id)
+            expect(listed).toContain(unlisted.id)
           }),
         ),
-    )
+      ),
+  )
+
+  enabled.live(
+    "a policy that wants the bare agent in every qualified check sees the whole contact: the unlisted send succeeds as status shows (M1)",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir, profiled(allow))
+          const a = yield* party(where, "principal")
+          const sessions = yield* Session.Service
+          const target = yield* sessions.create({
+            location: where,
+            agent: Agent.ID.make("profiled"),
+            model: ref("test/third"),
+          })
+          const hooks = yield* PluginHooks.Service.pipe(Effect.provide(a.scoped))
+          const seen: string[][] = []
+          yield* hooks.register("permission", "evaluate", (event) =>
+            Effect.sync(() => {
+              if (event.action !== "interlink") return
+              seen.push([...event.resources])
+              if (event.resources.length === 1 && event.resources[0]!.startsWith("profiled#")) {
+                event.effect = "deny"
+                event.message = "Qualified checks must include the bare agent."
+              }
+            }),
+          )
+          const listed = text(yield* call(a, "session_status", { mode: "active" }))
+          const sent = yield* call(a, "interlink", { kind: "task", sessionID: target.id, prompt: "x" })
+          expect(listed).toContain(target.id)
+          expect(sent.status).toBe("completed")
+          expect(yield* sessions.inbox(target.id)).toHaveLength(1)
+          // No check of the qualifier alone was made.
+          expect(seen.some((resources) => resources.length === 1 && resources[0]!.startsWith("profiled#"))).toBe(false)
+          expect(seen).toContainEqual(["profiled", "profiled#third"])
+        }),
+      ),
+  )
+
+  enabled.live("a policy's own reason for denying an unlisted contact is kept as it is (M1)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir, profiled(allow))
+        const a = yield* party(where, "principal")
+        const sessions = yield* Session.Service
+        const denied = yield* sessions.create({
+          location: where,
+          agent: Agent.ID.make("profiled"),
+          model: ref("test/third"),
+        })
+        const reason = "This team's policy requires you to contact its intake session."
+        const hooks = yield* PluginHooks.Service.pipe(Effect.provide(a.scoped))
+        yield* hooks.register("permission", "evaluate", (event) =>
+          Effect.sync(() => {
+            if (event.action === "interlink" && event.resources.includes("profiled#third")) {
+              event.effect = "deny"
+              event.message = reason
+            }
+          }),
+        )
+        const refused = yield* call(a, "interlink", { kind: "task", sessionID: denied.id, prompt: "x" })
+        expect(refused.status).toBe("error")
+        expect(text(refused)).toBe(reason)
+      }),
+    ),
+  )
+
+  enabled.live(
+    "a model no rule names falls to the default deny: refused with its cause, and nothing is asked (M1)",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir, profiled([{ action: "interlink", resource: "profiled", effect: "allow" }]))
+          const a = yield* party(where, "principal")
+          const sessions = yield* Session.Service
+          const target = yield* sessions.create({
+            location: where,
+            agent: Agent.ID.make("profiled"),
+            model: ref("test/third"),
+          })
+          const refused = yield* call(a, "interlink", { kind: "task", sessionID: target.id, prompt: "x" })
+          expect(text(refused)).toBe(MODEL_DENIED(target.id))
+          const pending = yield* Permission.Service.use((permission) => permission.list()).pipe(
+            Effect.provide(a.scoped),
+          )
+          expect(pending).toHaveLength(0)
+          expect(yield* sessions.inbox(target.id)).toHaveLength(0)
+        }),
+      ),
+  )
 
   enabled.live(
     "after an ask, an unlisted target is admitted unchanged; a move to a listed profile or to another unlisted model is refused as changed (§2.11)",
@@ -199,7 +339,8 @@ describe("native Interlink, permissions and targets", () => {
             agent: Agent.ID.make("profiled"),
             model: ref("test/third#fast"),
           })
-          const changed = "The target's agent or profile changed while waiting for your answer; send again."
+          // A target named by its model ID may have changed only its model, and the refusal says so.
+          const changed = "The target's agent or model changed while waiting for your answer; send again."
 
           const steady = yield* call(a, "interlink", { sessionID: target.id, prompt: "steady" }).pipe(Effect.forkChild)
           const first = yield* asked(a.scoped)
@@ -487,24 +628,31 @@ describe("InterlinkIdentity.contact: the resources a contact asserts (CP-ocp-103
     expect(InterlinkIdentity.contact("profiled", { profile: { state: "none" }, selectedModel: model })).toEqual([
       "profiled",
     ])
-    for (const reason of ["unlisted", "ambiguous"] as const)
-      expect(
-        InterlinkIdentity.contact("profiled", { profile: { state: "unknown", reason }, selectedModel: model }),
-      ).toEqual(["profiled", "profiled#third"])
+    expect(
+      InterlinkIdentity.contact("profiled", {
+        profile: { state: "unknown", reason: "unlisted" },
+        selectedModel: model,
+      }),
+    ).toEqual(["profiled", "profiled#third"])
   })
 
-  test("a profile that cannot be judged fails closed, the unlisted one without a model included", () => {
-    for (const reason of ["catalog-unavailable", "selection-unavailable"] as const)
+  test("a profile that cannot be judged fails closed: a model two profiles name, and an unlisted one without a model", () => {
+    for (const reason of ["catalog-unavailable", "selection-unavailable", "ambiguous"] as const)
       expect(
         InterlinkIdentity.contact("profiled", { profile: { state: "unknown", reason }, selectedModel: model }),
       ).toBeUndefined()
-    for (const reason of ["unlisted", "ambiguous"] as const)
-      expect(InterlinkIdentity.contact("profiled", { profile: { state: "unknown", reason } })).toBeUndefined()
+    expect(InterlinkIdentity.contact("profiled", { profile: { state: "unknown", reason: "unlisted" } })).toBeUndefined()
   })
 
-  test("a target whose model is not yet known is refused in plain words; a catalog that has not loaded keeps its text", () => {
+  test("refusals for a profile that cannot be judged say what to do; a catalog that has not loaded keeps its text", () => {
     expect(InterlinkText.refusal.profileUnknown("ses_x", "selection-unavailable")).toBe(
-      "ses_x's model isn't known yet, so contact rules that name a model can't be checked; try again after it has run.",
+      "ses_x has no model selected, so contact rules that name a model can't be checked; try again once a model is selected in that session.",
+    )
+    expect(InterlinkText.refusal.profileUnknown("ses_x", "ambiguous", "third")).toBe(
+      "ses_x's model `third` is named by more than one profile of its agent, so contact rules that name a profile can't be checked; remove the duplicate from that agent's model_profiles, or select a model with one profile.",
+    )
+    expect(InterlinkText.refusal.profileUnknown("ses_x", "ambiguous")).toBe(
+      "ses_x's model is named by more than one profile of its agent, so contact rules that name a profile can't be checked; remove the duplicate from that agent's model_profiles, or select a model with one profile.",
     )
     expect(InterlinkText.refusal.profileUnknown("ses_x", "catalog-unavailable")).toBe(
       "The model profile of ses_x cannot be verified: its project's plugins or configuration have not loaded completely (catalog-unavailable). Try again shortly, or check that project's configuration.",

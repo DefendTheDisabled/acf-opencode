@@ -272,22 +272,23 @@ export const Plugin = {
       if (!read.on) return yield* fail(InterlinkText.refusal.off(recipientID))
       if (kind === "task" && !reachable) return yield* fail(InterlinkText.refusal.noReturnTool(recipientID))
       const profile = read.identity.profile
-      // P-2: an unknown profile fails closed, except a selected model outside the agent's listed profiles, which is
-      // named by its model ID (`InterlinkIdentity.contact`).
+      // P-2: an unknown profile fails closed, except a selected model none of the agent's listed profiles names, which
+      // is named by its model ID (`InterlinkIdentity.contact`).
       const model = InterlinkIdentity.unlistedModel(read.identity)
       if (profile.state === "unknown" && model === undefined)
-        return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, profile.reason))
+        return yield* fail(
+          InterlinkText.refusal.profileUnknown(recipientID, profile.reason, read.identity.selectedModel?.id),
+        )
       // The agent the recipient runs as: P-2 resolves an unset stored agent to its project's default (`Agent.select`).
       const agentID = read.identity.agentID ?? recipient.agent
       if (agentID === undefined) return yield* fail(InterlinkText.refusal.noDefaultAgent(recipientID))
       const resources = InterlinkIdentity.contact(agentID, read.identity)
       // Not reached after the check above; kept so a send never asserts an empty set.
       if (resources === undefined) return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, "unlisted"))
-      // A deny matched through the model ID is named here, without asking: the assertion's own refusal names only the
-      // rule's action, and the sender would not learn that the model is what its rules refuse.
-      if (model !== undefined && !(yield* contactable(context, [InterlinkIdentity.modelResource(agentID, model)])))
-        return yield* fail(InterlinkText.refusal.modelDenied(recipientID, model.id))
-      return { recipient, identity: read.identity, resources }
+      // The model a plain denial of the whole contact names (`authorize`): only where the bare agent it asserts is the
+      // stored one the check above already found not denied, so the qualifier is what the rules refused.
+      const cause = model !== undefined && recipient.agent === agentID ? model : undefined
+      return { recipient, identity: read.identity, resources, cause }
     })
 
     /**
@@ -320,7 +321,28 @@ export const Plugin = {
       context: Tool.Context,
       checked: Effect.Success<ReturnType<typeof target>>,
       kind: "task" | "message",
-    ) => authorizeOver(context, checked.resources, { kind, target: InterlinkIdentity.label(checked.identity) })
+    ) =>
+      authorizeOver(context, checked.resources, { kind, target: InterlinkIdentity.label(checked.identity) }).pipe(
+        // The native denial of the whole contact (the host's `Tool.Error` carries its `Permission.BlockedError`, whose
+        // message is what the session error shows): a policy's own reason is kept as it is; a plain one for an unlisted
+        // model gets a reason saying that model is what was refused, and stays the same typed denial.
+        Effect.catchTag("Tool.Error", (error) => {
+          if (
+            checked.cause === undefined ||
+            !(error.error instanceof Permission.BlockedError) ||
+            error.error.reason !== undefined
+          )
+            return Effect.fail(error)
+          const reason = InterlinkText.refusal.modelDenied(checked.recipient.id, checked.cause.id)
+          const denied = new Permission.BlockedError({
+            rules: error.error.rules,
+            permission: error.error.permission,
+            resources: error.error.resources,
+            reason,
+          })
+          return Effect.fail(new ToolSchema.Error({ message: reason, error: denied }))
+        }),
+      )
 
     /**
      * §2.13 the pair-limit reset ask: native Allow once or Reject, with no `save`. Its default is ask; a configured
@@ -404,7 +426,13 @@ export const Plugin = {
           ? undefined
           : InterlinkIdentity.contact(again.identity.agentID, again.identity)
       if (resources === undefined || resources.join("\n") !== checked.resources.join("\n"))
-        return yield* fail(InterlinkText.refusal.changed)
+        return yield* fail(
+          // A target named by its model ID, before or after the ask, may have changed only its model.
+          InterlinkIdentity.unlistedModel(checked.identity) !== undefined ||
+            InterlinkIdentity.unlistedModel(again.identity) !== undefined
+            ? InterlinkText.refusal.modelChanged
+            : InterlinkText.refusal.changed,
+        )
       return again.identity
     })
 
