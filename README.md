@@ -86,8 +86,8 @@ Each feature has one of five statuses:
 | [A busy service is waited for](#a-busy-service-is-waited-for) | A background service that stops answering is waited for, not replaced, which would interrupt every session | On by default |
 | [Tools wait for a finished response](#tools-wait-for-a-finished-response) | Tools OpenCode runs start only after the response that called them has finished normally and been accepted | On by default |
 | [Safer undo](#safer-undo) | Undo never deletes a directory, and won't restore files across a snapshot that failed | On by default |
-| [Stored notices](#stored-notices) | Supported notices are stored in the conversation instead of being added to one request at a time, avoiding needless changes that can invalidate Claude's earlier reasoning or GPT's cached prompt | On by default |
-| [MCP boot wait](#mcp-boot-wait) | After a restart, a session waits briefly for its MCP tools, which avoids some needless losses of its cached prompt | On by default for sessions with recorded token usage |
+| [Stored notices](#stored-notices) | Supported notices are stored in the conversation instead of being added to one request at a time, avoiding needless changes that can cost the model its earlier reasoning (on Claude, and on GPT-6.2 and later) or its cached prompt | On by default |
+| [MCP boot wait](#mcp-boot-wait) | After a restart, a session waits briefly for its MCP tools, which avoids some needless losses of its cached prompt and earlier reasoning | On by default for sessions with recorded token usage |
 | [Context-management API](#context-management-api) | A plugin such as ICM can manage what the model sees, in place of automatic compaction | For plugins |
 | [Update and rollback launcher](#update-and-rollback-launcher) | Prepare a new build while you work, switch to it with one command and go back with another, unless the new build has updated the database to its own version (a migration), after which the launcher won't go back | Separate tool |
 
@@ -263,21 +263,25 @@ request without storing it, so a later request can carry it somewhere else or no
 Anthropic's [preserved thinking][preserved-thinking], requests send the model's earlier reasoning (thinking blocks)
 back, and a change to the conversation above such a block makes the API, depending on the model and settings, reject the
 request, drop that reasoning, or give the model reasoning about content that has since changed. On GPT models, a change
-can shorten the part of the prompt the cache reuses. This fork stores supported notices as messages in the conversation.
-Unless a model is set back to request-only notices, OpenCode also undoes, with a warning, an external plugin's changes
-that would move an agent request's messages or add text to just one request.
+can shorten the part of the prompt the cache reuses, and from GPT-6.2 on, OpenAI's API also [drops the model's earlier
+reasoning][openai-prefix] that follows content inserted or edited before it, so the model may have to redo that
+reasoning. This fork stores supported notices as messages in the conversation. Unless a model is set back to
+request-only notices, OpenCode also undoes, with a warning, an external plugin's changes that would move an agent
+request's messages or add text to just one request.
 [ACF-CHANGES.md](ACF-CHANGES.md#model-requests-and-caching) has the details and figures.
 
 [preserved-thinking]: https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+[openai-prefix]: https://developers.openai.com/api/docs/guides/keep-prefix-unchanged
 
 #### MCP boot wait
 
 _On by default, with nothing to enable: it applies to any session for which OpenCode has recorded token usage from an
 earlier model request, which it does automatically._ After a service restart, or when an idle project is reopened, the
 project's MCP servers reconnect in the background. A model request sent before they are ready lacks their tools, and
-that change to the tool list can invalidate the session's cached prompt and Claude's [preserved
-thinking][preserved-thinking]. In this fork, a session with recorded token usage can wait up to 15 seconds, counted from
-the project's first connection attempts, then goes ahead with the tools that are ready; a new chat waits at most two
+that change to the tool list can invalidate the session's cached prompt and the model's earlier reasoning: Claude's
+[preserved thinking][preserved-thinking], and from GPT-6.2 on, the reasoning items OpenAI's API [drops after a prefix
+change][openai-prefix]. In this fork, a session with recorded token usage can wait up to 15 seconds, counted from the
+project's first connection attempts, then goes ahead with the tools that are ready; a new chat waits at most two
 seconds, as later upstream releases do. Setting `mcp_boot_wait_ms` to a whole number from 0 to 2000 turns the longer
 wait off ([details](docs/acf/configuration.md#mcp-boot-wait)).
 
@@ -296,9 +300,10 @@ item by item, with the work ahead in view, what to keep, what to reduce to exact
 what to remove, instead of a separate summarizer replacing everything older at once. ICM chooses what to set aside
 itself only when the next request risks exceeding the model's input limit: it first tries the usable edits the agent has
 queued, then may set aside eligible recent tool output, which stays in storage. Managing context has costs: it takes the
-agent's turns, and an edit to earlier context can stop prompt-cache reuse past that point and, on Claude models with
-preserved thinking, invalidate the thinking blocks after it. [ACF-CHANGES.md](ACF-CHANGES.md#context-management-api)
-describes the API; ICM's README gives its
+agent's turns, and an edit to earlier context can stop prompt-cache reuse past that point and cost the model its
+reasoning after it: on Claude models with preserved thinking it invalidates the thinking blocks after the edit, and from
+GPT-6.2 on, OpenAI's API [drops the reasoning items][openai-prefix] that follow it.
+[ACF-CHANGES.md](ACF-CHANGES.md#context-management-api) describes the API; ICM's README gives its
 [benchmarks](https://github.com/DefendTheDisabled/intelligent-context-management#benchmarks),
 [performance](https://github.com/DefendTheDisabled/intelligent-context-management#performance) and costs.
 

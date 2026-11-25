@@ -143,8 +143,10 @@ then.
 A provider that caches prompts can reuse a session's cache only for the part of its next request before the first
 change. Tool definitions and system prompt text come first, so a switch that changes them makes each session that
 resumes rebuild nearly all of its cache, once, at its next request. On Claude models that keep earlier thinking, a
-change before a kept thinking block also
-[makes that block unusable](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks).
+change before a kept thinking block also [makes that block
+unusable](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks), and from GPT-6.2 on,
+OpenAI's API [drops earlier reasoning](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged) that follows
+such a change.
 Where you can, put nonurgent changes like these into one switch, at a time when fewer sessions are likely to resume
 with warm caches: a session whose cache has expired (at most an hour on Anthropic) rebuilds it anyway.
 

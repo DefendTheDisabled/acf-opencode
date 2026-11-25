@@ -77,8 +77,10 @@ names before opening the project.
 _On by default for sessions with recorded model usage._ When a project starts after a service restart or is reopened
 after idle eviction (after 60 minutes without session activity, by default, OpenCode releases a project's in-memory
 services, MCP connections included), its MCP servers connect in the background. If a model request goes out before they
-are ready, the missing tools can invalidate the session's cached prompt prefix and Claude's [preserved
-thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks). A new chat's first
+are ready, the missing tools can invalidate the session's cached prompt prefix and the model's earlier reasoning:
+Claude's [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks),
+and from GPT-6.2 on, the reasoning items OpenAI's API [drops after a prefix
+change](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged). A new chat's first
 request goes out before any usage is recorded, so it keeps the two-second grace this fork carries from upstream (#60490;
 upstream v2.2.5 has none). The longer wait uses recorded token usage from earlier requests, including title generation
 and compaction, not a count of saved replies. Sessions without recorded usage, including a fork that has not yet
