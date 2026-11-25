@@ -2,7 +2,7 @@
 import path from "node:path"
 import { copySuites, isNSuite, isSuite, ordinaryVaultSuite, preKSuites, type Suite } from "../../../../../cli/script/interlink-homes-suites"
 import { meets } from "../peer/h/verdicts"
-import { type Release, releaseAccountVault } from "./account-vault"
+import { applyAccountVaultRelease, passedAsScored, planAccountVaultRelease, type Release } from "./account-vault"
 import { requireFact, session, tool } from "./assert"
 import { collectorCorpus, corpusRows, unrecordedLaunch, unrecordedRows } from "./collector-corpus"
 import { passiveCorpusEvidence } from "./collector-passive"
@@ -29,6 +29,8 @@ export type Pair = { readonly a: Enrolled; readonly b: Enrolled; readonly plan: 
 /** The same-service control on the unenrolled homes; it may return a read to run once both are stopped again. */
 type Plain = (a: Home, b: Home) => Promise<void | (() => Promise<void>)>
 const windows = process.platform === "win32"
+/** The canonical smoke's collector row, NOT RUN in every smoke (its own suite exports it). */
+const corpusRowId = "Fixture-Collector-Corpus"
 
 const rows = {
   provision: { id: "Fixture-Plain-Provision", lane: "ordinary" },
@@ -538,17 +540,28 @@ async function execute(suite: Suite, file: string) {
     ...(model ? [{ kind: "text" as const, bytes: model.password }] : []),
     ...(await vaultCredentials(run)),
   ], artifacts, prekEnd)
-  // The ordinary custody smoke releases its own account-folder vault last: after the report is published (its
-  // credential scan reads the vault's keys) and only when teardown left nothing unresolved, so no child of this run
-  // can still hold it. The record is this run's evidence of the release (CP-ocp-115 32).
+  // The ordinary custody smoke releases its own account-folder vault last (CP-ocp-115 32): after the report is
+  // published (its credential scan reads the vault's keys), and only when the run passed as scored: stable provenance,
+  // nothing unresolved at teardown, and every scheduled row passed, wrong-owner MISSING and the corpus NOT RUN alone
+  // excepted. A failed or unfinished run keeps its vault for the owner's decision. An intent record, written once
+  // before the first deletion, names exactly what will be removed; the terminal record follows. An intent with no
+  // readable terminal record means the outcome is unknown, never permission to release again.
   let vaultRelease: Release | undefined
   if (suite === ordinaryVaultSuite && run.vaultParent !== undefined) {
-    vaultRelease = report.teardown.unresolved === 0
-      ? await releaseAccountVault(run.vaultParent, run.vault).catch((error): Release => ({
-          outcome: "kept", reason: "error before any effect", problems: [], planned: [], removed: [],
-          error: error instanceof Error ? error.message : String(error),
-        }))
-      : { outcome: "kept", reason: "teardown unresolved", problems: [], planned: [], removed: [] }
+    const kept = (reason: string, error?: unknown): Release => ({ outcome: "kept", reason, problems: [], planned: [], removed: [],
+      ...(error === undefined ? {} : { error: error instanceof Error ? error.message : String(error) }) })
+    if (!passedAsScored(report, schedule.map((row) => row.id), rows.wrongOwner.id, corpusRowId)) vaultRelease = kept("the run did not pass as scored; the vault is kept for the owner's decision")
+    else {
+      try {
+        const plan = await planAccountVaultRelease(run.vaultParent, run.vault)
+        if (!plan.problems.length)
+          await writeNew(path.join(run.results, "vault-release-intent.json"), { at: Date.now(), parent: run.vaultParent, vault: run.vault,
+            planned: plan.planned.map((item) => path.relative(plan.parent, item.path)) })
+        vaultRelease = await applyAccountVaultRelease(plan)
+      } catch (error) {
+        vaultRelease = kept("error before any effect", error)
+      }
+    }
     await writeNew(path.join(run.results, "vault-release.json"), { at: Date.now(), parent: run.vaultParent, vault: run.vault, ...vaultRelease })
   }
   console.log(

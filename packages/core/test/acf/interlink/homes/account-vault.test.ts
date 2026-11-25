@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test"
 import { link, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { applyAccountVaultRelease, planAccountVaultRelease, releaseAccountVault } from "./account-vault"
+import { applyAccountVaultRelease, passedAsScored, planAccountVaultRelease, releaseAccountVault, type ScoredRow } from "./account-vault"
 import { entry } from "./manifest"
 
 const kind = process.platform === "win32" ? "junction" : "dir"
@@ -140,6 +140,27 @@ describe("account-folder vault release", () => {
       expect(release.vaultPresent).toBeUndefined()
       expect(await files(real)).toBe(10)
     }
+  })
+
+  test("the gate: only a stable, fully resolved report with every scheduled row passed, but the two expected not-run rows", () => {
+    const scheduled = ["P", "W", "S", "C", "R"]
+    const row = (id: string, result = "passed", observation = "ok"): ScoredRow => ({ id, result, observation })
+    const good = [row("P"), row("W", "not-run", "MISSING: elevated"), row("S"), row("C", "not-run", "NOT RUN: separate"), row("R")]
+    const report = (result: ScoredRow[], stable = true, unresolved = 0) => ({ stable, teardown: { unresolved }, result })
+    expect(passedAsScored(report(good), scheduled, "W", "C")).toBe(true)
+    const misses: [string, ReturnType<typeof report>][] = [
+      ["a row failed", report([...good.slice(0, 4), row("R", "failed")])],
+      ["a row invalidated", report([...good.slice(0, 4), row("R", "invalidated")])],
+      ["another row not run", report([row("P", "not-run", "MISSING: x"), ...good.slice(1)])],
+      ["wrong-owner not run without MISSING", report([good[0]!, row("W", "not-run", "skipped"), ...good.slice(2)])],
+      ["corpus not run without NOT RUN", report([...good.slice(0, 3), row("C", "not-run", "MISSING: x"), good[4]!])],
+      ["unstable provenance", report(good, false)],
+      ["unresolved teardown", report(good, true, 1)],
+      ["a scheduled row missing", report(good.slice(0, 4))],
+      ["a row twice", report([...good.slice(0, 4), good[0]!])],
+      ["an extra row", report([...good, row("X")])],
+    ]
+    for (const [name, value] of misses) expect(passedAsScored(value, scheduled, "W", "C"), name).toBe(false)
   })
 
   test("an object changed after the preflight stops the release at it", async () => {

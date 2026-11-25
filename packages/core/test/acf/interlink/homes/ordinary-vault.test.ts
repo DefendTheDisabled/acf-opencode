@@ -13,11 +13,15 @@ async function scratch() {
   return { base, [Symbol.asyncDispose]: () => rm(base, { recursive: true, force: true }) }
 }
 
-/** A stand-in for N's custody walk: records each target and answers from `answers` in order (default safe). */
+/**
+ * A stand-in for N's custody walk: records each target; like N, a target whose parent folder is missing cannot be
+ * resolved (unsafe); otherwise answers from `answers` in order (default safe).
+ */
 function custodyStub(...answers: Awaited<ReturnType<CustodyCheck>>[]) {
   const targets: string[] = []
   const check: CustodyCheck = async (target) => {
     targets.push(target)
+    if (!(await entry(path.dirname(target)))) return { type: "unsafe", path: target, problem: "the vault folder could not be resolved" }
     return answers.shift() ?? { type: "safe" }
   }
   return { check, targets }
@@ -68,7 +72,9 @@ describe("account-folder fixture vault", () => {
       parent: folder, vault: path.join(folder, "cp115-win-smoke-ordinary-01"),
       setup: { created: ["interlink", "vault-fixtures"], custody: { before: "safe", after: "safe" } },
     })
-    expect(stub.targets).toEqual([path.join(folder, "cp115-win-smoke-ordinary-01"), path.join(folder, "cp115-win-smoke-ordinary-01")])
+    // N walks each missing level from its existing parent before it is created, then the vault path twice.
+    expect(stub.targets).toEqual([path.dirname(folder), folder, path.join(folder, "cp115-win-smoke-ordinary-01"),
+      path.join(folder, "cp115-win-smoke-ordinary-01")])
     // Existing folders are reused, nothing created; this run's own vault present is refused.
     const again = custodyStub()
     expect((await accountFixtureVault(folder, "r", [run], [], again.check)).setup.created).toEqual([])
@@ -99,7 +105,8 @@ describe("account-folder fixture vault", () => {
       await expect(accountFixtureVault(declare(s.base, ...names), "r", [], [], custodyStub().check)).rejects.toThrow("vault-fixtures only")
     }
     await nothingCreated()
-    // N's walk unsafe before: nothing created. Overlap with the run parent or an excluded root: refused first.
+    // N's walk unsafe at the first missing level: nothing created. Overlap with the run parent or an excluded root:
+    // refused first.
     await expect(accountFixtureVault(declare(s.base), "r", [], [], custodyStub(unsafe).check)).rejects.toThrow("unsafe")
     await expect(accountFixtureVault(declare(s.base), "r", [path.join(s.base, "ACF")], [], custodyStub().check)).rejects.toThrow("apart")
     await expect(accountFixtureVault(declare(s.base), "r", [], [s.base], custodyStub().check)).rejects.toThrow("overlap excluded roots")
@@ -108,7 +115,13 @@ describe("account-folder fixture vault", () => {
     await using t = await scratch()
     await expect(accountFixtureVault(declare(t.base), "r", [], [], custodyStub().check)).rejects.toThrow("ACF folder does not exist")
     expect(await entry(path.join(t.base, "ACF"))).toBeUndefined()
-    // N's walk unsafe after the folders exist: refused.
+    // N's walk unsafe at the second level: interlink was created, vault-fixtures is not.
+    await expect(accountFixtureVault(declare(s.base), "r", [], [], custodyStub({ type: "safe" }, unsafe).check)).rejects.toThrow("unsafe")
+    expect(await entry(path.join(s.base, "ACF", "interlink"))).toBeDefined()
+    expect(await entry(declare(s.base))).toBeUndefined()
+    // With both folders present: unsafe for the vault path before, or in its stored spelling after, is refused.
+    await mkdir(declare(s.base))
+    await expect(accountFixtureVault(declare(s.base), "r", [], [], custodyStub(unsafe).check)).rejects.toThrow("unsafe")
     await expect(accountFixtureVault(declare(s.base), "r", [], [], custodyStub({ type: "safe" }, unsafe).check)).rejects.toThrow("unsafe")
   })
 

@@ -260,12 +260,14 @@ const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "
 /**
  * The ordinary custody rows' vault, set up by this program before any run root exists (agents do not reach the
  * account's ACF folder with their own tools; CP-ocp-115 32). The declaration names `<account>\ACF\interlink\vault-fixtures`
- * exactly. N's `custody` must find this run's vault path safe first; `ACF` must already exist as a plain folder;
- * `interlink` and `vault-fixtures` are each created if missing, one level at a time and with no permissions set, and
- * each that exists must be a plain folder. The resolved folder must then be the declared one except for the ASCII
- * case of those three names (`sameStoredName`: whichever program created `ACF\interlink` first fixed its spelling),
- * with no link on the chain (`canonical`), apart from `apartFrom` (run parent, source, runtimes) and every excluded
- * root; N's `custody` must find the vault path safe again; and this run's vault `cp115-<run>` must not exist yet.
+ * exactly. `ACF` must already exist as a plain folder; this program never creates it. `interlink`, then
+ * `vault-fixtures`, must each be a plain folder or else is created: only after N's `custody` finds that folder's path
+ * safe (N resolves a missing path through its existing parent, so each level is walked from the one before it), one
+ * level at a time and with no permissions set. N's `custody` must then find this run's vault path safe (`before`).
+ * The resolved folder must be the declared one except for the ASCII case of those three names (`sameStoredName`:
+ * whichever program created `ACF\interlink` first fixed its spelling), with no link on the chain (`canonical`), apart
+ * from `apartFrom` (run parent, source, runtimes) and every excluded root; this run's vault `cp115-<run>` must not
+ * exist yet; and N's `custody` must find it safe again in its stored spelling (`after`).
  */
 export async function accountFixtureVault(
   declared: string, run: string, apartFrom: readonly string[], excluded: readonly string[], custody: CustodyCheck,
@@ -277,20 +279,25 @@ export async function accountFixtureVault(
   checkIsolation([typed], excluded)
   if (!apartFrom.every((other) => apart(typed, other)))
     throw new Error("The fixture vault folder must be apart from the run parent, source and runtimes")
-  const before = await custody(path.join(typed, `cp115-${run}`))
-  if (before.type !== "safe") throw new Error(`N finds the vault's folders unsafe: ${before.problem}`)
   const plain = async (folder: string) => {
     const info = await lstat(folder).catch((error) => (missing(error) ? undefined : Promise.reject(error)))
     if (info !== undefined && (info.isSymbolicLink() || !info.isDirectory())) throw new Error(`${path.basename(folder)} is not a plain folder`)
     return info !== undefined
   }
+  const safe = async (target: string) => {
+    const result = await custody(target)
+    if (result.type !== "safe") throw new Error(`N finds the vault's folders unsafe: ${result.problem}`)
+    return result.type
+  }
   if (!(await plain(acf))) throw new Error("The account's ACF folder does not exist")
   const created: string[] = []
   for (const folder of [interlink, fixtures]) {
     if (await plain(folder)) continue
+    await safe(folder)
     await mkdir(folder)
     created.push(path.basename(folder))
   }
+  const before = await safe(path.join(typed, `cp115-${run}`))
   const parent = await canonical(typed, "folder")
   const prefix = (folder: string) => path.dirname(path.dirname(path.dirname(folder)))
   const stored = [path.basename(path.dirname(path.dirname(parent))), path.basename(path.dirname(parent)), path.basename(parent)]
@@ -299,9 +306,8 @@ export async function accountFixtureVault(
   checkIsolation([parent], excluded)
   const vault = path.join(parent, `cp115-${run}`)
   if (await entry(vault)) throw new Error("This run's fixture vault already exists")
-  const after = await custody(vault)
-  if (after.type !== "safe") throw new Error(`N finds the vault's folders unsafe: ${after.problem}`)
-  return { parent, vault, setup: { created, custody: { before: before.type, after: after.type } } }
+  const after = await safe(vault)
+  return { parent, vault, setup: { created, custody: { before, after } } }
 }
 
 /** `custody`: N's walk, required exactly when the input names an account-folder vault. */

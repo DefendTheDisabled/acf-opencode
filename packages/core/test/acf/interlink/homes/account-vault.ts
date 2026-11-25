@@ -136,3 +136,21 @@ export async function applyAccountVaultRelease(plan: ReleasePlan): Promise<Relea
 export async function releaseAccountVault(parent: string, vault: string): Promise<Release> {
   return applyAccountVaultRelease(await planAccountVaultRelease(parent, vault))
 }
+
+export type ScoredRow = { readonly id: string; readonly result: string; readonly observation: string }
+
+/**
+ * The release gate: the published report passed as scored. Its provenance is stable, nothing was unresolved at
+ * teardown, it holds each scheduled row exactly once and no other, and every row passed, except exactly the `missing`
+ * row not run with a `MISSING: ` observation and the `notRun` row not run with a `NOT RUN: ` observation.
+ */
+export function passedAsScored(
+  report: { readonly stable: boolean; readonly teardown: { readonly unresolved: number }; readonly result: readonly ScoredRow[] },
+  scheduled: readonly string[], missing: string, notRun: string,
+) {
+  const expected = (row: ScoredRow) => row.result === "passed" ||
+    (row.id === missing && row.result === "not-run" && row.observation.startsWith("MISSING: ")) ||
+    (row.id === notRun && row.result === "not-run" && row.observation.startsWith("NOT RUN: "))
+  return report.stable === true && report.teardown.unresolved === 0 && report.result.length === scheduled.length &&
+    scheduled.every((id) => report.result.filter((row) => row.id === id).length === 1) && report.result.every(expected)
+}
