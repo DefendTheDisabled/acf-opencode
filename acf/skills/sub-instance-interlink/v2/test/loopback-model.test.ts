@@ -73,8 +73,8 @@ public static class InterlinkFixtureDirectory {
 } elseif ($r.action -eq 'inspect') {
   $acl = Get-Acl -LiteralPath $r.path
   $d = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
-  $aces = @($d.DiscretionaryAcl | ForEach-Object { @{sid=$_.SecurityIdentifier.Value; type=$_.AceType.ToString(); inherited=[bool]$_.IsInherited} })
-  [Console]::Write((ConvertTo-Json -Compress -Depth 5 -InputObject @{owner=$d.Owner.Value; user=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; protected=$acl.AreAccessRulesProtected; aces=$aces}))
+  $aces = @($d.DiscretionaryAcl | ForEach-Object { @{sid=$_.SecurityIdentifier.Value; type=$_.AceType.ToString(); inherited=[bool]$_.IsInherited; mask=[long]$_.AccessMask} })
+  [Console]::Write((ConvertTo-Json -Compress -Depth 5 -InputObject @{owner=$d.Owner.Value; user=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; protected=$acl.AreAccessRulesProtected; aces=$aces; sddl=$acl.Sddl}))
 } else { throw 'invalid test operation' }
 `
 
@@ -224,6 +224,9 @@ describe("folder above a private base (Windows ACL decision)", () => {
     for (const mask of [0x1f01ff, 0x40, 0x40000, 0x80000, 0x10000000, 0x1301bf | 0x40])
       expect(windowsBaseAncestorVerdict(facts([...ordinary, allow(EVERYONE, mask)]))).toEqual({ sid: EVERYONE })
     expect(windowsBaseAncestorVerdict(facts([allow(OTHER, 0x1f01ff, 0x10)]))).toEqual({ sid: OTHER }) // inherited, applies here
+    // AccessMask arrives as a signed Int32: GENERIC_READ (0x80000000) alone is -2147483648.
+    expect(windowsBaseAncestorVerdict(facts([allow(EVERYONE, -0x80000000 | 0x40)]))).toEqual({ sid: EVERYONE })
+    expect(windowsBaseAncestorVerdict(facts([allow(EVERYONE, -0x80000000)]))).toBeUndefined()
   })
   test("confusable entries that grant no control of this folder's entries pass", () => {
     expect(windowsBaseAncestorVerdict(facts([allow(EVERYONE, 0x1301bf)]))).toBeUndefined() // Modify: DELETE of the folder itself
@@ -245,7 +248,9 @@ test.skipIf(process.platform !== "win32")("the folder above a private base: driv
   const acf = level("ACF")
   const inherited = JSON.parse(setupAcl({ action: "inspect", path: acf }))
   expect(inherited.owner).toBe(inherited.user)
-  expect(inherited.aces.some((ace: any) => ace.sid === "S-1-5-11" && ace.type === "AccessAllowed" && ace.inherited)).toBe(true)
+  // Inherited Authenticated Users Modify, without delete-child: the case a folder created normally under C:\ presents.
+  expect(inherited.aces.some((ace: any) => ace.sid === "S-1-5-11" && ace.type === "AccessAllowed" && ace.inherited &&
+    (ace.mask & 0x1301bf) === 0x1301bf && (ace.mask & 0x40) === 0)).toBe(true)
   await requirePrivateWindowsDirectories([{ folder: acf, ancestor: true }])
   expect(JSON.parse(setupAcl({ action: "inspect", path: acf }))).toEqual(inherited) // checked, never changed
   for (const rights of ["FullControl", "DeleteSubdirectoriesAndFiles", "ChangePermissions", "TakeOwnership"]) {
@@ -261,6 +266,11 @@ test.skipIf(process.platform !== "win32")("the folder above a private base: driv
     await requirePrivateWindowsDirectories([{ folder, ancestor: true }])
   }
   await expect(requirePrivateWindowsDirectories([{ folder: join(driveRoot, "missing"), ancestor: true }])).rejects.toThrow("cannot inspect the folder above the scratch base")
+  // In one batch the ancestor is judged first; a safe ancestor leaves a later folder's refusal to be reported.
+  const missing = { folder: join(acf, "missing base"), protectedRoot: true }
+  await expect(requirePrivateWindowsDirectories([{ folder: join(driveRoot, "shared FullControl"), ancestor: true }, missing]))
+    .rejects.toThrow("the folder above the scratch base")
+  await expect(requirePrivateWindowsDirectories([{ folder: acf, ancestor: true }, missing])).rejects.toThrow(`cannot prove a private Windows directory: ${missing.folder}`)
 }, 30000)
 
 test.skipIf(process.platform !== "win32")("production scratch privacy refuses a base whose folder above it another SID controls, before parsing the marker", async () => {

@@ -109,7 +109,8 @@ try {
         }
         'acl' {
             if ($request.folders -isnot [Array] -or $request.folders.Count -lt 1 -or $request.folders.Count -gt 4 -or
-                @($request.folders | Where-Object { $_.ancestor -eq $true }).Count -gt 1) {
+                @($request.folders | Where-Object { $_.ancestor -eq $true }).Count -gt 1 -or
+                @($request.folders | Where-Object { $_.ancestor -ne $true }).Count -gt 3) {
                 throw 'Expected one to four folder checks, at most one of them a base ancestor'
             }
             $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
