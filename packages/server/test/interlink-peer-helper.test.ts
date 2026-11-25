@@ -777,8 +777,12 @@ check(
     expect(await readdir(base)).toEqual([])
     if (windows) peerStore.stubWalk = true
     else await chmod(base, 0o755)
-    // Valid: the missing tail is made, then the vault, and the grant enrolled there.
-    const enrolled = (await run("enroll", at(a, path.join(tail, interlink, "vault")))) as { reference: Reference }
+    // Valid: the missing tail is made, then the vault, and the grant enrolled there. An ordinary umask, so 0700 is
+    // the helper's own choice rather than a restrictive mask's.
+    const mask = windows ? undefined : process.umask(0o022)
+    const enrolled = (await run("enroll", at(a, path.join(tail, interlink, "vault"))).finally(() => {
+      if (mask !== undefined) process.umask(mask)
+    })) as { reference: Reference }
     expect(enrolled.reference.vault).toBe(await realpath(path.join(tail, interlink, "vault")))
     if (!windows)
       for (const folder of [tail, path.join(tail, interlink)])
