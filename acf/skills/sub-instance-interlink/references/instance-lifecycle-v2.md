@@ -164,7 +164,7 @@ bun "--config=$ILCFG" --no-env-file --no-install $IL2 read --session $SID --sinc
 
 ## Owned scratch homes
 
-A scratch home is Interlink's isolated test home for testing changed builds. On Windows its parent defaults to `%SystemDrive%\acf-test\scratch`, outside your profile. This first-setup recipe creates both the base and scratch parent on a local fixed drive with a protected ACL, owner and SYSTEM only. A plain `mkdir` at the drive root can inherit other users' access. Use a new path, not an existing shared directory, and do not change another folder's permissions.
+A scratch home is Interlink's isolated test home for testing changed builds. On Windows its parent defaults to `%SystemDrive%\ACF\interlink\scratch`, outside your profile; its base is `ACF\interlink`. `ACF` is an ordinary folder shared with other ACF components, which rely on it keeping the permissions it inherits: this first-setup recipe creates it if it is missing and never changes its permissions. It then creates the base and scratch parent on a local fixed drive with a protected ACL, owner and SYSTEM only. A plain `mkdir` at the drive root can inherit other users' access. Use a new base and scratch parent, not existing shared directories, and do not change another folder's permissions.
 
 ```powershell
 function New-PrivateInterlinkDirectory([string]$Path) {
@@ -184,37 +184,41 @@ function New-PrivateInterlinkDirectory([string]$Path) {
     if ($PSVersionTable.PSEdition -eq 'Desktop') { [void][IO.Directory]::CreateDirectory($Path, $acl) }
     else { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path), $acl) }
 }
-$base = Join-Path $env:SystemDrive 'acf-test' # or 'D:\acf-test' on a suitable local drive
+$acf = Join-Path $env:SystemDrive 'ACF' # or 'D:\ACF' on a suitable local drive
+if (-not (Test-Path -LiteralPath $acf)) { New-Item -ItemType Directory -Path $acf | Out-Null } # ordinary folder: inherited permissions
+$base = Join-Path $acf 'interlink'
 $root = Join-Path $base 'scratch'
 New-PrivateInterlinkDirectory $base
 New-PrivateInterlinkDirectory $root
 $env:OPENCODE_INTERLINK_V2_SCRATCH_ROOT = $root
 ```
 
-If neither path is permitted, use an assigned private local workspace outside your profile as the protected base; create a new private scratch parent there. The scratch parent must be **inside** a protected base, not directly under the drive root. For a previously prepared private base/parent set the variable without recreating it. The exact built-in Administrators SID is also permitted; no other allowed SID, wrong owner, shared or redirected folder is accepted. Prepare a new private directory rather than changing another folder's permissions. Do not elevate or move a live scratch home to pass preflight. Keep the Windows control root in its private profile default, or select a private directory you own; a Windows override's ACL is not verified by the control-root marker.
+If neither path is permitted, use an assigned private local workspace outside your profile as the protected base; create a new private scratch parent there. The scratch parent must be **inside** a protected base, not directly under the drive root. For a previously prepared private base/parent set the variable without recreating it. The exact built-in Administrators SID is also permitted; no other allowed SID, wrong owner, shared or redirected folder is accepted. Interlink also checks the folder above the base, such as `ACF`, without changing it: whoever controls it could rename or replace the base. It must be owned by you, SYSTEM, Administrators or TrustedInstaller, and no other account may hold delete-child, change-permissions, take-ownership or full control there. A folder created normally under a drive root passes. A base directly under a drive root has no folder above it to check. Prepare a new private directory rather than changing another folder's permissions. Do not elevate or move a live scratch home to pass preflight. Keep the Windows control root in its private profile default, or select a private directory you own; a Windows override's ACL is not verified by the control-root marker.
 
-On Linux, use an unprivileged account. Scratch and control state and their records need a local POSIX filesystem with enforced private modes and exclusive file creation and rename. The type and filesystem probe must agree. Ext2/3/4, XFS, Btrfs, F2FS and tmpfs are accepted; the test platform was Ubuntu 24.04 on WSL2 with ext4. Windows/host shares, network and clustered filesystems, overlay, FUSE and ambiguous mount evidence do not prove that an earlier writer is gone. Use persistent local storage if you need records after reboot: tmpfs does not retain them. The default scratch parent is `/var/tmp/acf-test-<numeric uid>/scratch`. First setup only, create both directories as new (stop if either already exists or creation fails):
+On Linux, use an unprivileged account. Scratch and control state and their records need a local POSIX filesystem with enforced private modes and exclusive file creation and rename. The type and filesystem probe must agree. Ext2/3/4, XFS, Btrfs, F2FS and tmpfs are accepted; the test platform was Ubuntu 24.04 on WSL2 with ext4. Windows/host shares, network and clustered filesystems, overlay, FUSE and ambiguous mount evidence do not prove that an earlier writer is gone. Use persistent local storage if you need records after reboot: tmpfs does not retain them. The default scratch parent is `/var/tmp/acf-<numeric uid>/interlink/scratch`; its base is `interlink`. First setup only, create the folder above the base if it is missing, then the base and scratch parent as new (stop if either already exists or creation fails):
 
 ```bash
-base="/var/tmp/acf-test-$(id -u)"
+level="/var/tmp/acf-$(id -u)"
+[ -d "$level" ] || mkdir -m 755 -- "$level"
+base="$level/interlink"
 mkdir -m 700 -- "$base" && mkdir -m 700 -- "$base/scratch"
 ```
 
-Before use, check `stat -c '%n %u %a' "$base" "$base/scratch"` and `findmnt -n -o FSTYPE --target "$base/scratch"`: both directories must be owned by your `id -u`, mode `700`, nonredirected and on eligible local storage. If this location is unavailable or might be cleaned before retirement, use an assigned private workspace outside your profile. For example, when `/srv/acf-test/<your numeric uid>` is already assigned to you:
+Before use, check `stat -c '%n %u %a' "$level" "$base" "$base/scratch"` and `findmnt -n -o FSTYPE --target "$base/scratch"`. The base and scratch parent must be owned by your `id -u`, mode `700`, nonredirected and on eligible local storage. Interlink also checks the folder above the base without changing it, since whoever controls it could rename or replace the base: it must be owned by you or root, and sticky if group or others can write it. If another user creates `/var/tmp/acf-<numeric uid>` first, the check refuses it. If this location is unavailable or might be cleaned before retirement, use an assigned workspace outside your profile. For example, when `/srv/acf/<your numeric uid>` is already assigned to you:
 
 ```bash
-root="/srv/acf-test/$(id -u)/scratch"
-mkdir -m 700 -- "$root" && export OPENCODE_INTERLINK_V2_SCRATCH_ROOT="$root"
+base="/srv/acf/$(id -u)/interlink"
+mkdir -m 700 -- "$base" "$base/scratch" && export OPENCODE_INTERLINK_V2_SCRATCH_ROOT="$base/scratch"
 ```
 
-Verify the assigned parent and scratch directory's ownership, `700` permissions, canonical paths and local filesystem before use. For a previously verified private override set the variable without recreating it. Do not use root, adopt or `chmod` a shared directory, or relocate a live generation. On either OS an ancestor refusal names the offending config or `.claude/skills` or `.agents/skills` path. Use a different private scratch parent or project whose ancestors do not load that outside source; other files under `.claude` or `.agents` are not themselves a conflict.
+Verify the base and scratch directory's ownership, `700` permissions, canonical paths and local filesystem, and that the assigned folder above them is yours or root's and not writable by group or others, before use. For a previously verified private override set the variable without recreating it. Do not use root, adopt or `chmod` a shared directory, or relocate a live generation. On either OS an ancestor refusal names the offending config or `.claude/skills` or `.agents/skills` path. Use a different private scratch parent or project whose ancestors do not load that outside source; other files under `.claude` or `.agents` are not themselves a conflict.
 
 In that parent, create a fresh labeled child. Create its `test-root-owner.json` with `owner` or `owner_session`, `purpose`, `retention`, `credential_free: true` and its absolute, contained `database`. Before first `serve`, the home may contain that marker, its contained `config/opencode` setup and an empty, nonredirected `project/` directory. A populated or redirected project, existing data directories or a database refuse rather than being adopted. Put any disposable project files there after `serve`. Its native registration is `<home>/state/opencode/service-local.json`.
 
 For example on Windows, after preparing the parent and before creating the fixture config:
 
 ```powershell
-$Parent = if ($env:OPENCODE_INTERLINK_V2_SCRATCH_ROOT) { $env:OPENCODE_INTERLINK_V2_SCRATCH_ROOT } else { Join-Path $env:SystemDrive 'acf-test\scratch' }
+$Parent = if ($env:OPENCODE_INTERLINK_V2_SCRATCH_ROOT) { $env:OPENCODE_INTERLINK_V2_SCRATCH_ROOT } else { Join-Path $env:SystemDrive 'ACF\interlink\scratch' }
 $HOME_ = Join-Path $Parent ('test-' + [guid]::NewGuid().ToString('N'))
 $DB = Join-Path $HOME_ 'data\opencode.db'
 New-Item -ItemType Directory -Path $HOME_ -ErrorAction Stop | Out-Null
@@ -230,7 +234,7 @@ New-Item -ItemType Directory -Path (Join-Path $HOME_ 'config\opencode') -Force |
 On Linux, use the verified default parent or your explicitly set override. The fresh directory and marker must both be new:
 
 ```bash
-parent="${OPENCODE_INTERLINK_V2_SCRATCH_ROOT:-/var/tmp/acf-test-$(id -u)/scratch}"
+parent="${OPENCODE_INTERLINK_V2_SCRATCH_ROOT:-/var/tmp/acf-$(id -u)/interlink/scratch}"
 prepare_scratch() {
   HOME_="$(mktemp -d "$parent/test-XXXXXXXX")" || return 1
   DB="$HOME_/data/opencode.db"
@@ -375,12 +379,12 @@ The creating `serve`/self-start `task` receipt carries the only creator handle, 
 | Scratch home: lifecycle audit | `<home>\interlink-v2\lifecycle-audit.jsonl` (an older client's `work.json` is only read, for `--dependency`) |
 | Home viewers: local cleanup marks | `<control root>\targets\<registration-path key>\work.json` |
 | Viewer state, and settings where the home's own are not used (retained) | `<control root>\clients\<key>\` |
-| Viewer disposable roots (cache/temp/data) | `<work folder>\interlink-v2\<key>\<dependency>\`, chosen when the watch is created and recorded with it; with no captured work folder: `<recorded control root>/viewer-disposable/<key>/<dependency>` |
+| Viewer disposable roots (cache/temp/data) | `<work folder>\acf-interlink-v2\<key>\<dependency>\`, chosen when the watch is created and recorded with it; with no captured work folder: `<recorded control root>/viewer-disposable/<key>/<dependency>` |
 | Port reservations | `<control root>\ports\` |
 
-The control root can be set with `OPENCODE_INTERLINK_V2_STATE_ROOT`. On Windows it defaults to `%LOCALAPPDATA%/ACF/Interlink/v2/control`; on Linux to `$HOME/.local/state/acf-interlink/v2/control`. It is never derived from caller XDG and it holds no password. No record is kept for sent work on any home, scratch homes included: its own rows are the record.
+The control root can be set with `OPENCODE_INTERLINK_V2_STATE_ROOT`. On Windows it defaults to `%LOCALAPPDATA%/ACF/Interlink/v2/control`; on Linux to `$HOME/.local/state/acf/interlink/v2/control`. It is never derived from caller XDG and it holds no password. On Windows the default follows the `LOCALAPPDATA` variable. Interlink starts a scratch home's runner and service with `OPENCODE_INTERLINK_V2_STATE_ROOT` and `OPENCODE_INTERLINK_V2_SCRATCH_ROOT` set to the roots recorded for that home, so commands run inside the home use those, not the `<home>\local` folder its `LOCALAPPDATA` names. No record is kept for sent work on any home, scratch homes included: its own rows are the record.
 
-At watch creation, the caller's `OPENCODE_WORK_DIR` takes precedence; otherwise the authenticated service's ordered, normalized `GET /api/config` documents for the watched session's location supply top-level `work_dir`, with Core's last-defining-document rule. Core translates deprecated file aliases before this reply; the client does not read a raw `experimental.work_dir` alias. That read may load a cold location; an HTTP failure or the client's ordinary timeout refuses the watch before publication. A service-process variable is not returned by this route: a no-variable caller follows config, so homes that set a separate service-process variable must keep their sources consistent. The selected work folder must be absolute, canonical and separate from the canonical OS temporary folder in both directions. A missing or rejected value uses the recorded control root's disposable area with no `workDir` field; an unreadable or malformed config response is not evidence that the key is absent. No live-tree config file is substituted for the service's selected config. The runner, lineage check and exact-exit repair use only the mark's optional `workDir`; absence means this mark stays under its recorded control root, even when a caller's variable later changes. The variable is not forwarded to the viewer. `<work folder>\interlink-v2\owner.json` holds these roots for Interlink's exact-exit repair, never an age sweep.
+At watch creation, the caller's `OPENCODE_WORK_DIR` takes precedence; otherwise the authenticated service's ordered, normalized `GET /api/config` documents for the watched session's location supply top-level `work_dir`, with Core's last-defining-document rule. Core translates deprecated file aliases before this reply; the client does not read a raw `experimental.work_dir` alias. That read may load a cold location; an HTTP failure or the client's ordinary timeout refuses the watch before publication. A service-process variable is not returned by this route: a no-variable caller follows config, so homes that set a separate service-process variable must keep their sources consistent. The selected work folder must be absolute, canonical and separate from the canonical OS temporary folder in both directions. A missing or rejected value uses the recorded control root's disposable area with no `workDir` field; an unreadable or malformed config response is not evidence that the key is absent. No live-tree config file is substituted for the service's selected config. The runner, lineage check and exact-exit repair use only the mark's optional `workDir`; absence means this mark stays under its recorded control root, even when a caller's variable later changes. The variable is not forwarded to the viewer. `<work folder>\acf-interlink-v2\owner.json` holds these roots for Interlink's exact-exit repair, never an age sweep.
 
 The `workDir` field is compatible only with a tolerant reader: older closed-key readers refuse the whole ledger, including released new-form marks. Every reader of a ledger must be tolerant before new-form marks are written; rolling back the writer does not remove the field, and an older reader is safe only once no record carries it. The public client's recorded launch description and control namespace differ from the daily client's; neither client adopts the other's records. Do not migrate or prune records to bypass a reader refusal. The exact top-level marker text is a cross-version contract: malformed, truncated, unexpected or unmarked roots remain held for owner resolution, not automatic normalization or adoption.
 
