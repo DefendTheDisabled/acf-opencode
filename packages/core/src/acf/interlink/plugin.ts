@@ -285,9 +285,16 @@ export const Plugin = {
       const resources = InterlinkIdentity.contact(agentID, read.identity)
       // Not reached after the check above; kept so a send never asserts an empty set.
       if (resources === undefined) return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, "unlisted"))
-      // The model a plain denial of the whole contact names (`authorize`): only where the bare agent it asserts is the
-      // stored one the check above already found not denied, so the qualifier is what the rules refused.
-      const cause = model !== undefined && recipient.agent === agentID ? model : undefined
+      // What a plain denial of the whole contact may name (`authorize`): the model, with the two resources whose rules
+      // decide whether the model is what was refused.
+      const cause =
+        model === undefined
+          ? undefined
+          : {
+              model,
+              bare: InterlinkIdentity.resource(agentID),
+              qualifier: InterlinkIdentity.modelResource(agentID, model),
+            }
       return { recipient, identity: read.identity, resources, cause }
     })
 
@@ -324,16 +331,20 @@ export const Plugin = {
     ) =>
       authorizeOver(context, checked.resources, { kind, target: InterlinkIdentity.label(checked.identity) }).pipe(
         // The native denial of the whole contact (the host's `Tool.Error` carries its `Permission.BlockedError`, whose
-        // message is what the session error shows): a policy's own reason is kept as it is; a plain one for an unlisted
-        // model gets a reason saying that model is what was refused, and stays the same typed denial.
+        // message is what the session error shows). A policy's own reason is kept as it is. A plain one names the
+        // model only when the denial's own rule snapshot shows the model-ID qualifier denied and the bare agent not:
+        // a pure read of the rules it was decided on, never a further check. It stays the same typed denial.
         Effect.catchTag("Tool.Error", (error) => {
+          const cause = checked.cause
           if (
-            checked.cause === undefined ||
+            cause === undefined ||
             !(error.error instanceof Permission.BlockedError) ||
-            error.error.reason !== undefined
+            error.error.reason !== undefined ||
+            Permission.evaluate(error.error.permission, cause.qualifier, error.error.rules).effect !== "deny" ||
+            Permission.evaluate(error.error.permission, cause.bare, error.error.rules).effect === "deny"
           )
             return Effect.fail(error)
-          const reason = InterlinkText.refusal.modelDenied(checked.recipient.id, checked.cause.id)
+          const reason = InterlinkText.refusal.modelDenied(checked.recipient.id, cause.model.id)
           const denied = new Permission.BlockedError({
             rules: error.error.rules,
             permission: error.error.permission,
@@ -427,10 +438,11 @@ export const Plugin = {
           : InterlinkIdentity.contact(again.identity.agentID, again.identity)
       if (resources === undefined || resources.join("\n") !== checked.resources.join("\n"))
         return yield* fail(
-          // A target named by its model ID, before or after the ask, may have changed only its model.
+          // A target named by its model ID, before or after the ask: its agent, model or profile membership may be
+          // what changed.
           InterlinkIdentity.unlistedModel(checked.identity) !== undefined ||
             InterlinkIdentity.unlistedModel(again.identity) !== undefined
-            ? InterlinkText.refusal.modelChanged
+            ? InterlinkText.refusal.contactChanged
             : InterlinkText.refusal.changed,
         )
       return again.identity

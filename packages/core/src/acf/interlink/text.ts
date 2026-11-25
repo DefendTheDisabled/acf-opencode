@@ -138,7 +138,7 @@ export const refusal = {
   modelDenied: (sessionID: string, model: string) =>
     `Permission denied: you may not contact ${sessionID}: your \`interlink\` rules don't allow its model \`${model}\`.`,
   changed: "The target's agent or profile changed while waiting for your answer; send again.",
-  modelChanged: "The target's agent or model changed while waiting for your answer; send again.",
+  contactChanged: "The target's agent, model or profile changed while waiting for your answer; send again.",
   evidence: (reason: string) => `This call's sender cannot be identified: ${reason}.`,
   target: "Give exactly one of sessionID and target_project.",
   creationFields: (fields: readonly string[]) =>

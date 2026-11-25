@@ -1,8 +1,10 @@
 // CP-ocp-103 §2.3 send step 1, §2.11 and proofs 16/17: profile resources, fail-closed unknown profiles, the recheck
 // after an ask, cold targets (sent to after a load; listed without one) and a target whose activation is held.
 import { beforeEach, describe, expect, test } from "bun:test"
+import path from "node:path"
 import { Deferred, Effect, Fiber, RcMap } from "effect"
 import { InterlinkIdentity } from "@opencode/core/acf/interlink/identity"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -16,14 +18,17 @@ import {
   call,
   configuration,
   enabled,
+  eventually,
   execution,
   location,
   party,
+  pendingAsks,
   ref,
   text,
   withDir,
   type Party,
 } from "./harness"
+import { reload } from "./user-tasks-harness"
 
 beforeEach(() => {
   execution.running.clear()
@@ -62,6 +67,49 @@ const LISTED_DENIED = "Permission denied: interlink"
 /** A plain native denial of a contact whose model (`third`) none of the agent's profiles names. */
 const MODEL_DENIED = (sessionID: string) =>
   `Permission denied: you may not contact ${sessionID}: your \`interlink\` rules don't allow its model \`third\`.`
+
+/** The recheck's refusal when the target was or is named by its model ID. */
+const CONTACT_CHANGED = "The target's agent, model or profile changed while waiting for your answer; send again."
+
+const rule = (resource: string, effect: "allow" | "ask" | "deny") => ({ action: "interlink", resource, effect })
+
+/** One listed profile (`one`); `third` is unlisted unless `listed`. A legacy `old` points at the agent. */
+const snapshotting = (sender: unknown[] = allow, listed = false) => ({
+  default_agent: "profiled",
+  agents: {
+    ...configuration.agents,
+    principal: { ...configuration.agents.principal, permissions: sender },
+    profiled: {
+      mode: "primary",
+      permissions: allow,
+      model_profiles: [
+        { alias: "one", model: "test/parent" },
+        ...(listed ? [{ alias: "three", model: "test/third" }] : []),
+      ],
+    },
+    old: { superseded_by: "profiled#one" },
+  },
+})
+
+/** The typed denials an Interlink send raised, and what their own rules give each resource. */
+const denials = (scoped: Party["scoped"]) =>
+  Effect.gen(function* () {
+    const hooks = yield* PluginHooks.Service.pipe(Effect.provide(scoped))
+    const seen: Permission.BlockedError[] = []
+    yield* hooks.register("tool", "execute.after", (event) =>
+      Effect.sync(() => {
+        if (
+          event.tool === "interlink" &&
+          event.status === "error" &&
+          event.error.error instanceof Permission.BlockedError
+        )
+          seen.push(event.error.error)
+      }),
+    )
+    return seen
+  })
+const effects = (denial: Permission.BlockedError) =>
+  denial.resources.map((resource) => Permission.evaluate(denial.permission, resource, denial.rules).effect)
 
 /** `profiled`, but with two aliases naming one model: that model's membership is ambiguous. */
 const twinned = (sender: unknown[]) => {
@@ -339,8 +387,8 @@ describe("native Interlink, permissions and targets", () => {
             agent: Agent.ID.make("profiled"),
             model: ref("test/third#fast"),
           })
-          // A target named by its model ID may have changed only its model, and the refusal says so.
-          const changed = "The target's agent or model changed while waiting for your answer; send again."
+          // A target named by its model ID may have changed its agent, model or profile membership.
+          const changed = CONTACT_CHANGED
 
           const steady = yield* call(a, "interlink", { sessionID: target.id, prompt: "steady" }).pipe(Effect.forkChild)
           const first = yield* asked(a.scoped)
@@ -613,6 +661,142 @@ describe("native Interlink, permissions and targets", () => {
         expect(listed).toContain(asking.id)
         expect(listed).not.toContain(denied.id)
         expect(raised).toEqual([])
+      }),
+    ),
+  )
+})
+
+describe("native Interlink, the cause of a denied unlisted contact is read from the denial's own rules", () => {
+  enabled.live("a reasonless task policy on the bare agent keeps the native denial; a message still goes", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir, snapshotting())
+        const a = yield* party(where, "principal")
+        const sessions = yield* Session.Service
+        const target = yield* sessions.create({
+          location: where,
+          agent: Agent.ID.make("profiled"),
+          model: ref("test/third"),
+        })
+        const seen = yield* denials(a.scoped)
+        const hooks = yield* PluginHooks.Service.pipe(Effect.provide(a.scoped))
+        yield* hooks.register("permission", "evaluate", (event) =>
+          Effect.sync(() => {
+            if (event.action === "interlink" && event.metadata?.kind === "task" && event.resources.includes("profiled"))
+              event.effect = "deny"
+          }),
+        )
+        const task = yield* call(a, "interlink", { kind: "task", sessionID: target.id, prompt: "x" })
+        expect(task.status).toBe("error")
+        expect(text(task)).toBe(LISTED_DENIED)
+        expect(seen).toHaveLength(1)
+        expect(effects(seen[0]!)).toEqual(["allow", "allow"])
+        expect(yield* sessions.inbox(target.id)).toHaveLength(0)
+        expect((yield* call(a, "interlink", { kind: "message", sessionID: target.id, prompt: "x" })).status).toBe(
+          "completed",
+        )
+        expect(yield* pendingAsks(a.scoped)).toHaveLength(0)
+      }),
+    ),
+  )
+
+  enabled.live("a bare-agent deny added while the target's project loads keeps the native denial", () =>
+    withDir((home) =>
+      withDir((cold) =>
+        Effect.gen(function* () {
+          const held = yield* Deferred.make<void>()
+          const entered = yield* Deferred.make<void>()
+          const sdk = yield* SdkPlugins.Service
+          yield* sdk.register({
+            id: "test.unlisted-cause.held-activation",
+            effect: (host) =>
+              host.location.directory.includes(path.basename(cold))
+                ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(held)))
+                : Effect.void,
+          })
+          const a = yield* party(yield* location(home, snapshotting()), "principal")
+          const there = yield* location(cold, snapshotting())
+          const seen = yield* denials(a.scoped)
+          const sessions = yield* Session.Service
+          const target = yield* sessions.create({
+            location: there,
+            agent: Agent.ID.make("profiled"),
+            model: ref("test/third"),
+          })
+          const sending = yield* call(a, "interlink", { sessionID: target.id, prompt: "x" }).pipe(Effect.forkChild)
+          // The stored bare-agent check has passed before the target's Location activates.
+          yield* Deferred.await(entered)
+          yield* sessions.setPermissions({ sessionID: a.session.id, permissions: [rule("profiled", "deny")] })
+          yield* Deferred.succeed(held, undefined)
+          const denied = yield* Fiber.join(sending)
+          expect(denied.status).toBe("error")
+          expect(text(denied)).toBe(LISTED_DENIED)
+          expect(seen).toHaveLength(1)
+          expect(effects(seen[0]!)).toEqual(["deny", "allow"])
+          expect(yield* sessions.inbox(target.id)).toHaveLength(0)
+          expect(yield* pendingAsks(a.scoped)).toHaveLength(0)
+        }),
+      ),
+    ),
+  )
+
+  enabled.live(
+    "a project-default or legacy-pointer target names its model only when its canonical bare agent is not what refused",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir, snapshotting([...allow, rule("profiled", "deny")]))
+          const a = yield* party(where, "principal")
+          const sessions = yield* Session.Service
+          const defaulted = yield* sessions.create({ location: where, model: ref("test/third") })
+          const legacy = yield* sessions.create({
+            location: where,
+            agent: Agent.ID.make("old"),
+            model: ref("test/third"),
+          })
+          for (const target of [defaulted, legacy])
+            expect(text(yield* call(a, "interlink", { sessionID: target.id, prompt: "x" }))).toBe(LISTED_DENIED)
+          // With both resources denied, the bare agent is part of what refused: the model is not named. (The
+          // project-default target has no stored agent, so no earlier check stops it before the assertion.)
+          yield* sessions.setPermissions({ sessionID: a.session.id, permissions: [rule("*", "deny")] })
+          expect(text(yield* call(a, "interlink", { sessionID: defaulted.id, prompt: "x" }))).toBe(LISTED_DENIED)
+          // With the bare agent allowed and the model refused, the model is named for both.
+          yield* sessions.setPermissions({
+            sessionID: a.session.id,
+            permissions: [rule("profiled", "allow"), rule("profiled#third", "deny")],
+          })
+          for (const target of [defaulted, legacy])
+            expect(text(yield* call(a, "interlink", { sessionID: target.id, prompt: "x" }))).toBe(
+              MODEL_DENIED(target.id),
+            )
+        }),
+      ),
+  )
+
+  enabled.live("a reload that only lists the model during the ask is refused as a changed contact", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const rules = [rule("*", "ask")]
+        const where = yield* location(dir, snapshotting(rules))
+        const a = yield* party(where, "principal")
+        const sessions = yield* Session.Service
+        const target = yield* sessions.create({
+          location: where,
+          agent: Agent.ID.make("profiled"),
+          model: ref("test/third"),
+        })
+        const service = yield* AcfInterlink.Service
+        const candidate = yield* call(a, "interlink", { sessionID: target.id, prompt: "x" }).pipe(Effect.forkChild)
+        const request = yield* asked(a.scoped)
+        expect(request.resources).toEqual(["profiled", "profiled#third"])
+        yield* location(dir, snapshotting(rules, true))
+        yield* reload(a.scoped)
+        yield* eventually(service.identify(target).pipe(Effect.map((read) => read.identity.profile.state === "known")))
+        yield* reply(a.scoped, request.id, "once")
+        const denied = yield* Fiber.join(candidate)
+        expect(text(denied)).toBe(CONTACT_CHANGED)
+        expect(yield* sessions.inbox(target.id)).toHaveLength(0)
+        expect(yield* pendingAsks(a.scoped)).toHaveLength(0)
       }),
     ),
   )
