@@ -626,7 +626,7 @@ check(
         {
           home: a.home,
           state: a.state,
-          vault: await realpath(declared.vault),
+          vault: await realpath(declared.vault).catch(() => declared.vault),
           channel: "local",
           registrations: a.registrations,
         },
@@ -642,9 +642,17 @@ check(
     await rename(`${shared}-step`, upper)
     expect(await started()).toBe("prepared")
     expect(await run("renew", declared)).toMatchObject({ type: "renewed" })
+    const current = await readFile(a.lookup)
+    expect(await escape("disable-startup")).toMatchObject({ kind: "disabled-startup" })
+    await escape("enable-startup")
+    expect((await readFile(a.lookup)).equals(current)).toBe(true)
     // Opposite: renamed away, the recorded vault is gone and the start's links are off, the vault fact named.
     const moved = path.join(root, "ACF", "Interlink-moved")
     await rename(upper, moved)
+    expect(await refusal(escape("disable-startup"))).toBe(
+      "No matching disabled marker or enrollment reference for this action",
+    )
+    expect((await readFile(a.lookup)).equals(current)).toBe(true)
     expect(await started()).toMatchObject({
       type: "unavailable",
       failure: {
