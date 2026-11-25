@@ -574,6 +574,97 @@ check("N-T-HELPER: the vault's location, opened store and locator are one resolv
   })
 })
 
+check(
+  "N-T-HELPER: a vault parent named in another case is that folder for every action and the start; another parent is not",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const paths = { home: a.home, data: a.data, state: a.state }
+    // The shared ACF layout: another program made the folder `ACF\Interlink`; the operator names `ACF\interlink\vault`.
+    const shared = path.join(root, "ACF", "Interlink")
+    await mkdir(shared, { recursive: true })
+    const declared = { ...a, vault: path.join(root, "ACF", "interlink", "vault") }
+    // A truly different folder beside it.
+    const different = path.join(root, "ACF", "Interlinked")
+    await mkdir(different)
+    const elsewhere = { ...a, vault: path.join(different, "vault") }
+    if (!windows) {
+      // Where the namespace keeps case, the declared parent is another folder, and absent: refused, nothing made.
+      expect(await refusal(run("enroll", declared))).toContain("the vault's parent folder could not be resolved")
+      expect([await readdir(shared), existsSync(a.lookup)]).toEqual([[], false])
+      return
+    }
+    const enrolled = (await run("enroll", declared)) as { reference: Reference }
+    // The locator is the folder's own spelling on disk, which every later spelling of it resolves to.
+    expect(enrolled.reference.vault).toBe(await realpath(path.join(shared, "vault")))
+    expect(enrolled.reference.vault.includes(`${path.sep}Interlink${path.sep}`)).toBe(true)
+    const started = async () => {
+      const prepared = await Bootstrap.prepare(enrolled.reference, paths, a.database)
+      if ("vault" in prepared) Bootstrap.abandon(prepared)
+      return "vault" in prepared ? "prepared" : (prepared as Bootstrap.Fixed).fact
+    }
+    expect(await started()).toBe("prepared")
+    expect(await run("renew", declared)).toMatchObject({ type: "renewed" })
+    expect(await run("inspect", declared)).toMatchObject({
+      reference: "present",
+      homeGrantID: enrolled.reference.homeGrantID,
+    })
+    // Opposite: a truly different parent extends nothing and creates nothing.
+    for (const action of ["enroll", "renew"] as const)
+      expect([action, await refusal(run(action, elsewhere))]).toEqual([
+        action,
+        "The exact home's existing reference names a different vault, or one not proved to be this one; no alternate lease or identity was accepted",
+      ])
+    expect(await refusal(run("retire", elsewhere, enrolled.reference.homeGrantID))).toBe(
+      "The private store folder could not be resolved",
+    )
+    expect(await readdir(different)).toEqual([])
+    // The startup escape, given the vault as the CLI's recovery target resolves it, disables and restores exactly.
+    const startup = await import("../src/interlink-peer-startup")
+    const escape = async (action: "disable-startup" | "enable-startup") =>
+      startup.recover(
+        action,
+        {
+          home: a.home,
+          state: a.state,
+          vault: await realpath(declared.vault).catch(() => declared.vault),
+          channel: "local",
+          registrations: a.registrations,
+        },
+        true,
+      )
+    const original = await readFile(a.lookup)
+    expect(await escape("disable-startup")).toMatchObject({ kind: "disabled-startup" })
+    await escape("enable-startup")
+    expect((await readFile(a.lookup)).equals(original)).toBe(true)
+    // After enrollment, the shared folder renamed in case only is still this vault to the start and the helper.
+    const upper = path.join(root, "ACF", "INTERLINK")
+    await rename(shared, `${shared}-step`)
+    await rename(`${shared}-step`, upper)
+    expect(await started()).toBe("prepared")
+    expect(await run("renew", declared)).toMatchObject({ type: "renewed" })
+    const current = await readFile(a.lookup)
+    expect(await escape("disable-startup")).toMatchObject({ kind: "disabled-startup" })
+    await escape("enable-startup")
+    expect((await readFile(a.lookup)).equals(current)).toBe(true)
+    // Opposite: renamed away, the recorded vault is gone and the start's links are off, the vault fact named.
+    const moved = path.join(root, "ACF", "Interlink-moved")
+    await rename(upper, moved)
+    expect(await refusal(escape("disable-startup"))).toBe(
+      "No matching disabled marker or enrollment reference for this action",
+    )
+    expect((await readFile(a.lookup)).equals(current)).toBe(true)
+    expect(await started()).toMatchObject({
+      type: "unavailable",
+      failure: {
+        cause: "vault",
+        observation: text.failure("vault", "The private store folder could not be resolved"),
+      },
+    })
+    await rename(moved, shared)
+    expect(await run("retire", declared, enrolled.reference.homeGrantID)).toMatchObject({ type: "retired" })
+  },
+)
+
 check("N-T-HELPER: the store applies the approved existence and location to the folder it resolves", async (root) => {
   const a = await home(root, "Fixture-A"),
     b = await home(root, "Fixture-B"),
