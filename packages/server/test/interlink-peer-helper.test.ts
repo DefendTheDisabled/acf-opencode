@@ -710,7 +710,7 @@ check(
     const notProved = (observed: string) => {
       expect(observed).toStartWith(`This home's existing grant ${id} could not be proved reusable (`)
       expect(observed).toEndWith(
-        "so it was not reused and nothing was changed. Inspect the vault, or run repair-permissions if its permissions are damaged, then enroll again; retire the grant only if inspection shows its home key is gone.",
+        "so it was not reused; no grant or public reference was changed. Check the vault (repair-permissions restores damaged permissions), then enroll again; retire the grant only once its home key file is known to be gone.",
       )
     }
     // Not found, but not the key: the registry gone between the snapshot and the reuse's own reread is no lost key, so
@@ -885,6 +885,41 @@ check(
     expect(enrolled.reference.vault).toBe(path.join(await realpath(winner), "vault"))
     if (windows) expect(path.basename(path.dirname(enrolled.reference.vault))).toBe("INTERLINK")
     else expect((await stat(winner)).mode & 0o777).toBe(0o755)
+    // A proved level swapped for a link before the next is made inside it. Windows: the held level cannot move, so the
+    // swap fails and enrollment proceeds in the proved folder. POSIX (no hold; only a trusted mover can do this in a safe
+    // chain): the next level, made through the link, is not the proved folder's child, so it is refused before any vault.
+    const base4 = path.join(root, "Fixture-base-4")
+    await mkdir(base4)
+    if (!windows) await chmod(base4, 0o755)
+    const decoy4 = path.join(root, "Fixture-decoy-4")
+    await mkdir(decoy4)
+    if (!windows) await chmod(decoy4, 0o755)
+    const g = await home(root, "Fixture-G")
+    let swapped: boolean | undefined
+    fsCuts.beforeMkdir = (folder) => {
+      if (path.basename(folder) !== interlink) return
+      fsCuts.beforeMkdir = undefined
+      try {
+        renameSync(path.join(base4, acf), path.join(base4, `${acf}-moved`))
+        symlinkSync(decoy4, path.join(base4, acf), windows ? "junction" : "dir")
+        swapped = true
+      } catch {
+        swapped = false
+      }
+    }
+    const vault4 = path.join(base4, acf, interlink, "vault")
+    if (windows) {
+      const kept = (await run("enroll", at(g, vault4))) as { reference: Reference }
+      expect(swapped).toBe(false)
+      expect(kept.reference.vault).toBe(path.join(await realpath(path.join(base4, acf)), interlink, "vault"))
+    } else {
+      expect(await refusal(run("enroll", at(g, vault4)))).toContain("the folder changed")
+      expect(swapped).toBe(true)
+      // The level made through the link stays empty: no vault, no lease, no key.
+      expect(await readdir(decoy4)).toEqual([interlink])
+      expect(await readdir(path.join(decoy4, interlink))).toEqual([])
+    }
+    expect(existsSync(g.lookup)).toBe(windows)
     // S1 and every read-only refusal at a missing tail make nothing: a disabled marker, a reference naming another
     // vault, a contradicting saved database and a database path the start refuses.
     const tail2 = path.join(root, "Fixture-base-2")
@@ -943,8 +978,26 @@ check(
     const dangling = path.join(root, "Fixture-dangling")
     symlinkSync(path.join(root, "Fixture-nowhere"), dangling, windows ? "junction" : "dir")
     expect(await refusal(run("enroll", { ...a, vault: path.join(dangling, "vault") }))).toBe(
-      `${JSON.stringify(dangling)} is not a usable folder (a file, or a link that leads nowhere), so no vault can be placed beneath it.`,
+      `${JSON.stringify(dangling)} is a link that leads nowhere, so no vault can be placed beneath it.`,
     )
+    // Invalid, and not the same: a real folder that could not be read is named with its error, not as a dangling link.
+    const [acf, interlink] = windows ? ["ACF", "interlink"] : ["acf", "interlink"]
+    const unreadable = path.join(root, "Fixture-unreadable")
+    await mkdir(unreadable)
+    fsCuts.realpathFault = unreadable
+    expect(await refusal(run("enroll", { ...a, vault: path.join(unreadable, acf, interlink, "vault") }))).toBe(
+      `The folder ${JSON.stringify(unreadable)} could not be read (EACCES), so no vault can be placed beneath it yet.`,
+    )
+    expect(fsCuts.realpathFault).toBeUndefined()
+    expect(await readdir(unreadable)).toEqual([])
+    // Windows: a file where the nearest folder should be is named as one (Linux refuses its path earlier).
+    if (windows) {
+      const file = path.join(root, "Fixture-file")
+      await writeFile(file, "Fixture")
+      expect(await refusal(run("enroll", { ...a, vault: path.join(file, acf, interlink, "vault") }))).toBe(
+        `${JSON.stringify(file)} is not a folder, so no vault can be placed beneath it.`,
+      )
+    }
     // Valid but different: the same name as a link to a real folder is an ordinary parent, reached through it.
     const real = path.join(root, "Fixture-real")
     await mkdir(real)
@@ -979,16 +1032,23 @@ check(
       const previous = process.umask(mask)
       return perform().finally(() => process.umask(previous))
     }
-    // Invalid: the owner's own write bit removed. Named, and nothing made.
-    expect(await under(0o277, () => refusal(run("enroll", { ...a, vault })))).toBe(
-      "This process's file-creation mask (umask 0277) removes the owner's own access, so the vault's owner-only folders and files cannot be made as they are verified. Run the helper with a mask that keeps the owner's bits, such as 0077, then retry.",
-    )
-    expect(await readdir(base)).toEqual([])
+    const refused = (mask: string) =>
+      `This process's file-creation mask (umask ${mask}) removes owner access that the vault's owner-only folders and files need, so they cannot be made as they are verified. Run the helper with a mask that keeps the owner's bits, such as 0077, then retry.`
+    // Invalid: the owner's own write bit removed, or (where folders must be made) only its search bit. Named; nothing made.
+    for (const [mask, octal] of [
+      [0o277, "0277"],
+      [0o177, "0177"],
+    ] as const) {
+      expect(await under(mask, () => refusal(run("enroll", { ...a, vault })))).toBe(refused(octal))
+      expect(await readdir(base)).toEqual([])
+    }
     // Valid but different: a stricter mask than usual that keeps the owner's bits.
     const enrolled = (await under(0o077, () => run("enroll", { ...a, vault }))) as { reference: Reference }
     expect(enrolled.reference.vault).toBe(path.join(await realpath(base), "acf", "interlink", "vault"))
     for (const folder of [path.join(base, "acf"), path.join(base, "acf", "interlink")])
       expect([folder, (await stat(folder)).mode & 0o777]).toEqual([folder, 0o700])
+    // Valid but different: 0177 where every folder exists; reuse makes only files, which need no search bit.
+    expect(await under(0o177, () => run("enroll", { ...a, vault }))).toMatchObject({ reused: true })
   },
   windows,
 )

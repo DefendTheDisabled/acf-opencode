@@ -232,7 +232,7 @@ function reusable(
     const reason = error instanceof StoreError || error instanceof BackendError ? error.message.replace(/\.$/, "") : ""
     throw new StoreError(
       "identity",
-      `This home's existing grant ${id} could not be proved reusable${reason ? ` (${reason})` : ""}, so it was not reused and nothing was changed. Inspect the vault, or run repair-permissions if its permissions are damaged, then enroll again; retire the grant only if inspection shows its home key is gone.`,
+      `This home's existing grant ${id} could not be proved reusable${reason ? ` (${reason})` : ""}, so it was not reused; no grant or public reference was changed. Check the vault (repair-permissions restores damaged permissions), then enroll again; retire the grant only once its home key file is known to be gone.`,
     )
   }
 }

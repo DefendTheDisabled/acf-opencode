@@ -113,33 +113,56 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
   }
   const extending = action === "enroll" || action === "renew"
   if (extending) databaseShape(await Store.checkDatabase(target.home, target.database))
-  // Linux: N makes its folders and files owner-only and verifies them exactly. A creation mask that removes any of the
-  // owner's own bits defeats that, so enrollment refuses it before making anything, rather than leave unusable folders.
+  // Linux: N makes its folders 0700 and its files 0600 and verifies them exactly. A creation mask that removes an owner
+  // bit the creation path needs defeats that, so enrollment refuses it before making anything, rather than leave
+  // unusable folders. Only a path that makes folders (a tail, a new vault, or its missing key or lease folder) needs
+  // the owner's search bit as well.
   const mask = windows ? 0 : process.umask()
-  if (action === "enroll" && (mask & 0o700) !== 0)
-    throw new startup.OperatorError(
-      `This process's file-creation mask (umask ${mask.toString(8).padStart(4, "0")}) removes the owner's own access, so the vault's owner-only folders and files cannot be made as they are verified. Run the helper with a mask that keeps the owner's bits, such as 0077, then retry.`,
-    )
-  // A fresh account's conventional vault parents, only after every read-only refusal above.
-  if (tail) {
-    vault = path.join(await createTail(tail), path.basename(vault))
-    approved = await approve()
+  if (action === "enroll" && mask !== 0) {
+    const present = (folder: string) =>
+      lstat(folder).then(
+        () => true,
+        () => false,
+      )
+    const makesFolders =
+      tail !== undefined ||
+      !existed ||
+      !(await present(path.join(vault, "keys"))) ||
+      !(await present(path.join(vault, "leases")))
+    if ((mask & (makesFolders ? 0o700 : 0o600)) !== 0)
+      throw new startup.OperatorError(
+        `This process's file-creation mask (umask ${mask.toString(8).padStart(4, "0")}) removes owner access that the vault's owner-only ${makesFolders ? "folders and files" : "files"} need, so they cannot be made as they are verified. Run the helper with a mask that keeps the owner's bits, such as 0077, then retry.`,
+      )
   }
-  // A new vault's empty lock namespace must exist before we can acquire its first lease. No registry or key IO here.
-  const store = (opened.store = await Store.open(vault, {
-    create: action === "enroll",
-    leaseOnly: action === "enroll",
-    repair: action === "repair-permissions",
-    // New or extended authority needs a vault no other account can rename or replace; retirement is never blocked.
-    ancestors: action === "enroll" || action === "renew",
-    // The store re-checks that same object and the location rule on its own resolution before any write, so the
-    // published locator, the approved path, names the folder the store opened.
-    approved,
-    outside: [target.home, target.data, target.state],
-  }))
-  // The published locator must still be the opened vault's own real path to that very object, never a new alias.
-  if (!startup.samePath(await realpath(vault).catch(() => ""), vault) || store.locates(vault) !== true)
-    throw new startup.OperatorError(changed)
+  // A fresh account's conventional vault parents, only after every read-only refusal above. They stay held until the
+  // vault inside them exists and is proved the one opened.
+  const made = tail ? await createTail(tail) : undefined
+  const store = await (async () => {
+    try {
+      if (made) {
+        vault = path.join(made.folder, path.basename(vault))
+        approved = await approve()
+      }
+      // A new vault's empty lock namespace must exist before we can acquire its first lease. No registry or key IO here.
+      const store = (opened.store = await Store.open(vault, {
+        create: action === "enroll",
+        leaseOnly: action === "enroll",
+        repair: action === "repair-permissions",
+        // New or extended authority needs a vault no other account can rename or replace; retirement is never blocked.
+        ancestors: action === "enroll" || action === "renew",
+        // The store re-checks that same object and the location rule on its own resolution before any write, so the
+        // published locator, the approved path, names the folder the store opened.
+        approved,
+        outside: [target.home, target.data, target.state],
+      }))
+      // The published locator must still be the opened vault's own real path to that very object, never a new alias.
+      if (!startup.samePath(await realpath(vault).catch(() => ""), vault) || store.locates(vault) !== true)
+        throw new startup.OperatorError(changed)
+      return store
+    } finally {
+      made?.release()
+    }
+  })()
   opening = store
   const lease = store.lease(
     target.home,
@@ -283,18 +306,24 @@ async function conventionalTail(vault: string): Promise<Tail | { absent: string 
     levels.unshift(path.basename(existing))
     existing = up
   }
-  // The nearest name that exists must lead to a folder: a file, or a link that leads nowhere, is said as such.
-  const real = await realpath(existing).catch(() => undefined)
-  if (
-    real === undefined ||
-    !(await stat(real).then(
-      (found) => found.isDirectory(),
-      () => false,
-    ))
-  )
-    throw new startup.OperatorError(
-      `${Store.display(existing)} is not a usable folder (a file, or a link that leads nowhere), so no vault can be placed beneath it.`,
+  // The nearest name that exists must lead to a folder. A link that leads nowhere, a file, and a folder that could not
+  // be read are each said as such.
+  const unread = (error: NodeJS.ErrnoException) =>
+    new startup.OperatorError(
+      `The folder ${Store.display(existing)} could not be read (${error.code ?? "error"}), so no vault can be placed beneath it yet.`,
     )
+  const real = await realpath(existing).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT")
+      throw new startup.OperatorError(
+        `${Store.display(existing)} is a link that leads nowhere, so no vault can be placed beneath it.`,
+      )
+    throw unread(error)
+  })
+  const found = await stat(real).catch((error: NodeJS.ErrnoException) => {
+    throw unread(error)
+  })
+  if (!found.isDirectory())
+    throw new startup.OperatorError(`${Store.display(existing)} is not a folder, so no vault can be placed beneath it.`)
   if (!levels.length) return { existing: real, levels }
   // ASCII names only: a fold of another script must not pass for these two.
   const named = (actual: string, name: string) =>
@@ -310,39 +339,49 @@ async function conventionalTail(vault: string): Promise<Tail | { absent: string 
 
 /**
  * Makes a planned conventional tail, after the read-only checks and before the store opens; returns its last folder's
- * real path. Nothing is made in a folder before it is proved this account's own, not a link, with a chain passing the
- * custody walk: the nearest existing one first, then each level, whether made here or found made by another creator.
- * A level made here is 0700 on Linux (the mask, checked above, keeps the owner's bits) and inherits on Windows; one that
- * already existed is never changed. The store walks the full chain again at open.
+ * real path and the release of its holds. Nothing is made in a folder before it is held and proved this account's own,
+ * not a link, the child of the folder before it, with a chain passing the custody walk: the nearest existing one first,
+ * then each level, whether made here or found made by another creator (`Store.holdTail`). On Windows the holds keep each
+ * proved folder from becoming a junction or moving until the caller's vault exists. A level made here is 0700 on Linux
+ * (the mask, checked above, keeps the owner's bits) and inherits on Windows; one that already existed is never changed.
  */
 async function createTail(tail: Tail) {
   const made: string[] = []
-  const prove = async (folder: string) => {
-    const custody = await Store.ownCustody(folder)
-    if (custody.type === "safe") return
-    const before = made.length ? ` Already made here: ${made.map(Store.display).join(", ")}; nothing else.` : ""
-    throw new startup.OperatorError(`${new Store.CustodyRefused(custody.path, custody.problem).message}${before}`)
+  const hold = await Store.holdTail(tail.existing)
+  try {
+    const prove = (folder: string) => {
+      try {
+        hold.prove(folder)
+      } catch (error) {
+        if (!(error instanceof Store.CustodyRefused)) throw error
+        const before = made.length ? ` Already made here: ${made.map(Store.display).join(", ")}; nothing else.` : ""
+        throw new startup.OperatorError(`${error.message}${before}`)
+      }
+    }
+    prove(tail.existing)
+    let folder = tail.existing
+    for (const level of tail.levels) {
+      const next = path.join(folder, level)
+      const created = await mkdir(next, { mode: 0o700 }).then(
+        () => true,
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "EEXIST") return false
+          const before = made.length ? ` after creating ${made.map(Store.display).join(", ")}` : ""
+          throw new startup.OperatorError(
+            `The folder ${Store.display(next)} could not be created (${error.code ?? "error"})${before}`,
+          )
+        },
+      )
+      if (created) made.push(next)
+      prove(next)
+      // The real spelling on disk (another creator's case on Windows) is the one carried on.
+      folder = await realpath(next)
+    }
+    return { folder, release: () => hold.release() }
+  } catch (error) {
+    hold.release()
+    throw error
   }
-  await prove(tail.existing)
-  let folder = tail.existing
-  for (const level of tail.levels) {
-    const next = path.join(folder, level)
-    const created = await mkdir(next, { mode: 0o700 }).then(
-      () => true,
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "EEXIST") return false
-        const before = made.length ? ` after creating ${made.map(Store.display).join(", ")}` : ""
-        throw new startup.OperatorError(
-          `The folder ${Store.display(next)} could not be created (${error.code ?? "error"})${before}`,
-        )
-      },
-    )
-    if (created) made.push(next)
-    await prove(next)
-    // The real spelling on disk (another creator's case on Windows) is the one carried on.
-    folder = await realpath(next)
-  }
-  return folder
 }
 
 const databaseObservation =

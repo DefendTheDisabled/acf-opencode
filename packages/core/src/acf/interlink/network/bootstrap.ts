@@ -86,7 +86,8 @@ export async function prepare(
     vault = await Store.open(reference.vault, {
       ancestors: true,
       leaseOnly: true,
-      outside: [paths.home, paths.data, paths.state],
+      outside: [paths.data, paths.state],
+      outsideIfPresent: paths.home,
       controls: controls.store,
     })
   } catch (error) {
@@ -103,15 +104,21 @@ export async function prepare(
     close(vault)
     return unavailable("home-mismatch", error, controls.clock)
   }
+  let sawBusy = false
   try {
     // N1: attach's binding predicate, before the lease, under 2.3's same bounded guard wait. The home is the record's
     // own, so data and state must be the very folders it binds: a copy, a nested one included, never reaches the
     // original's lease. Persistent Busy leaves it unproved: store-busy until the next start, after the lease fence.
     const settings = InterlinkNetworkSettings.make(controls.settings)
     const bound = await Effect.runPromise(
-      InterlinkNetworkSetup.acquire(() => vault.bindsBeforeLease(reference, paths), {
-        budgetMs: settings.registrySetupWaitMs,
-      }),
+      InterlinkNetworkSetup.acquire(
+        () => {
+          const result = vault.bindsBeforeLease(reference, paths)
+          if (result !== true && result !== false) sawBusy = true
+          return result
+        },
+        { budgetMs: settings.registrySetupWaitMs },
+      ),
     )
     if (bound === true) return { vault, reference, paths, controls }
     if (bound !== false)
@@ -126,6 +133,9 @@ export async function prepare(
       controls.clock,
     )
   } catch (error) {
+    // After a Busy, a fault proves no free home either: the start still fences on its lease, then reports this fault.
+    if (sawBusy)
+      return { unproved: { vault, reference, paths, controls }, fixed: unavailable("vault", error, controls.clock) }
     close(vault)
     return unavailable("vault", error, controls.clock)
   }
@@ -138,9 +148,11 @@ export async function prepare(
 export function lease(
   prepared: Prepared,
   holder: Store.LeaseHolder,
+  /** False for an unproved start's probe, which lets the lease go at once: no holder diagnostic is written for it. */
+  describe = true,
 ): Store.HomeLease | { type: "busy" } | { type: "fault"; fixed: Fixed; detail: string } {
   try {
-    const taken = prepared.vault.lease(prepared.paths.home, holder)
+    const taken = prepared.vault.lease(prepared.paths.home, holder, false, describe)
     return "type" in taken ? { type: "busy" } : taken
   } catch (error) {
     const detail =

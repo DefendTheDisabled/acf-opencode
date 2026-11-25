@@ -21,6 +21,8 @@ const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect)
 const opened: StoreFixture[] = []
 afterEach(async () => {
   peerStore.stubWalk = false
+  peerStore.cut = undefined
+  peerStore.leaseFault = undefined
   for (const f of opened.splice(0)) {
     try {
       f.vault.close() // Its remaining fixture leases with it; a vault a test already released is closed already.
@@ -165,6 +167,24 @@ describe("before the lease: the vault's parent folders and the folders the refer
     expect(await readdir(leases)).toEqual(listed)
     expect(await start(f.pathsA.home)).toBe("leased")
   })
+  test("the location rule skips only the start's recorded home when it is positively missing; every other folder stays strict", async () => {
+    const f = await fixture()
+    const missing = path.join(f.root, "Fixture-gone")
+    const open = (options: Parameters<typeof Store.open>[1]) =>
+      Store.open(f.vault.path, options).then(
+        (vault) => (vault.close(), "opened"),
+        (error: Error) => error.message,
+      )
+    // Valid: a recorded home moved away holds nothing the vault could overlap.
+    expect(await open({ outsideIfPresent: missing })).toBe("opened")
+    // Invalid: the same missing folder as one of the actual roots, as the helper passes them, still refuses.
+    expect(await open({ outside: [missing] })).not.toBe("opened")
+    // Invalid: a recorded home that is present and holds the vault keeps the overlap refusal.
+    expect(await open({ outsideIfPresent: f.root })).toBe(
+      "The private store must stay outside every enrolled copy root",
+    )
+  })
+
   test("the start's database outside this home is links off before any lease; inside its data folder it is prepared", async () => {
     const f = await fixture()
     peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
@@ -391,65 +411,123 @@ describe("N1: the start's home is its record's own, and the record's binding hol
     expect(await outcome(f, f.pathsA)).toBe("prepared")
   })
 
-  test("a registry busy past its wait leaves the binding unproved: the start still fences on the exact home lease, and never keeps it", async () => {
-    const f = await fixture()
-    peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
-    const io = windows
-      ? (await import("../../core/src/acf/interlink/network/store.win32")).InterlinkNetworkStoreWin32.make()
-      : (await import("../../core/src/acf/interlink/network/store.posix")).InterlinkNetworkStorePosix.make()
-    io.directory(f.vault.path, false) // A POSIX lock is taken through its held private parent.
+  describe("a registry busy past its wait leaves the binding unproved: the start still fences on the exact home lease, and never keeps it", () => {
     const busyStore = {
       cause: "store-busy" as const,
       observation: text.failure("store-busy"),
       since: expect.any(Number),
     }
-    const options = (ms: number, incumbent: Effect.Effect<boolean> = Effect.succeed(false)) => ({
-      database: database(f),
-      incumbent,
-      window: window(ms),
-      controls: { settings: { registrySetupWaitMs: 100 } },
-    })
-    const start = (ms: number, incumbent?: Effect.Effect<boolean>) =>
+    /** The fixture's vault guard held from this process, as a long registry write elsewhere would hold it. */
+    const guarded = async (f: StoreFixture, perform: () => Promise<void>) => {
+      const io = windows
+        ? (await import("../../core/src/acf/interlink/network/store.win32")).InterlinkNetworkStoreWin32.make()
+        : (await import("../../core/src/acf/interlink/network/store.posix")).InterlinkNetworkStorePosix.make()
+      io.directory(f.vault.path, false) // A POSIX lock is taken through its held private parent.
+      const held = io.lock(path.join(f.vault.path, "registry.lock"), false)
+      if (!held) throw new Error("Fixture guard unexpectedly busy")
+      try {
+        await perform()
+      } finally {
+        held()
+        io.close()
+      }
+    }
+    /** The managed start; when it is links off, whether its lease is free while its own scope is still open. */
+    const start = (f: StoreFixture, ms: number, incumbent: Effect.Effect<boolean> = Effect.succeed(false)) =>
       run(
         Effect.scoped(
           Effect.gen(function* () {
-            const started = yield* InterlinkPeer.enrolled(f.referenceA, roots(f.pathsA.home), options(ms, incumbent))
-            return started.type === "off"
-              ? { type: "off" as const, fact: (yield* boot(started.peer)).fixed.fact }
-              : started
+            const started = yield* InterlinkPeer.enrolled(f.referenceA, roots(f.pathsA.home), {
+              database: database(f),
+              incumbent,
+              window: window(ms),
+              controls: { settings: { registrySetupWaitMs: 100 } },
+            })
+            if (started.type !== "off") return started
+            const probe = f.vault.lease(f.pathsA.home, holder())
+            const freeInScope = !("type" in probe)
+            if (!("type" in probe)) probe.release()
+            return { type: "off" as const, fact: (yield* boot(started.peer)).fixed.fact, freeInScope }
           }),
         ),
       )
-    const held = io.lock(path.join(f.vault.path, "registry.lock"), false)
-    if (!held) throw new Error("Fixture guard unexpectedly busy")
-    try {
-      // Invalid to cross: a helper holds this home's lease (the fixture's) while the guard is busy. Contention as before
-      // N1: no native start, the window ends busy naming that helper.
-      const started = performance.now()
-      const fenced = await start(300)
-      expect(performance.now() - started).toBeGreaterThanOrEqual(290)
-      expect(fenced).toMatchObject({ type: "busy" })
-      if (fenced.type === "busy") expect(fenced.message).toContain(`an enrollment helper, PID ${process.pid}`)
-      // The holder lets go during the contention: the lease now taken is let go at once, links off, never leased.
-      const released = await start(
-        5_000,
-        Effect.sync(() => (f.leaseA.release(), false)),
-      )
-      expect(released).toEqual({ type: "off", fact: { type: "unavailable", failure: busyStore } })
-      // Valid: no holder at all: the free lease is let go at once and the start is links off with the cause named.
-      expect(await start(300)).toEqual({ type: "off", fact: { type: "unavailable", failure: busyStore } })
-      const lease = f.vault.lease(f.pathsA.home, holder())
-      expect("type" in lease).toBe(false)
-      if (!("type" in lease)) lease.release()
-    } finally {
-      held()
-      io.close()
-    }
-    // The guard free, the binding is proved and the same start keeps its lease.
-    expect((await start(300)).type).toBe("leased")
+
+    test("held: contention, never a native start; let go mid-window or free: links off with the lease free at once; the guard free: leased", async () => {
+      const f = await fixture()
+      peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+      await guarded(f, async () => {
+        // Invalid to cross: a helper holds this home's lease (the fixture's). Contention as before N1: no native start,
+        // the window ends busy naming that helper.
+        const started = performance.now()
+        const fenced = await start(f, 300)
+        expect(performance.now() - started).toBeGreaterThanOrEqual(290)
+        expect(fenced).toMatchObject({ type: "busy" })
+        if (fenced.type === "busy") expect(fenced.message).toContain(`an enrollment helper, PID ${process.pid}`)
+        // The holder lets go during the contention: the lease then taken is let go at once, links off, never leased.
+        const released = await start(
+          f,
+          5_000,
+          Effect.sync(() => (f.leaseA.release(), false)),
+        )
+        expect(released).toEqual({ type: "off", fact: { type: "unavailable", failure: busyStore }, freeInScope: true })
+        // Valid: no holder at all: the free lease is let go at once and the start is links off with the cause named.
+        expect(await start(f, 300)).toEqual({
+          type: "off",
+          fact: { type: "unavailable", failure: busyStore },
+          freeInScope: true,
+        })
+      })
+      // The guard free, the binding is proved and the same start keeps its lease.
+      expect((await start(f, 300)).type).toBe("leased")
+    })
+
+    test("a lease fault proves no free home: the start keeps fencing, unverified at the window, never native; a fault after a Busy in the check is fenced too", async () => {
+      const f = await fixture()
+      peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+      f.leaseA.release()
+      await guarded(f, async () => {
+        // Invalid: every acquisition faults, from the first. No native start and no exit 75: unverified at the window.
+        peerStore.leaseFault = new Error("Fixture lease fault")
+        const started = performance.now()
+        const faulted = await start(
+          f,
+          300,
+          Effect.sync(() => ((peerStore.leaseFault = new Error("Fixture lease fault")), false)),
+        )
+        peerStore.leaseFault = undefined
+        expect(performance.now() - started).toBeGreaterThanOrEqual(290)
+        expect(faulted.type).toBe("unverified")
+        // Valid but different: one fault, then the lease answers free: links off with the busy cause, the lease free.
+        peerStore.leaseFault = new Error("Fixture lease fault")
+        expect(await start(f, 5_000)).toEqual({
+          type: "off",
+          fact: { type: "unavailable", failure: busyStore },
+          freeInScope: true,
+        })
+        // The pre-lease check meets the busy guard, then faults: still fenced. Held: contention, ending busy.
+        let checks = 0
+        peerStore.cut = (name) => {
+          if (name === "binding-check" && ++checks === 2) throw new Error("Fixture check fault")
+        }
+        const relock = f.vault.lease(f.pathsA.home, holder())
+        if ("type" in relock) throw new Error("Fixture lease unexpectedly busy")
+        expect((await start(f, 300)).type).toBe("busy")
+        relock.release()
+        // Free: links off with the fault's own cause, the lease free.
+        checks = 0
+        expect(await start(f, 300)).toEqual({
+          type: "off",
+          fact: {
+            type: "unavailable",
+            failure: { cause: "vault", observation: text.failure("vault"), since: expect.any(Number) },
+          },
+          freeInScope: true,
+        })
+        peerStore.cut = undefined
+      })
+    })
   })
 })
-
 describe("the exact home lease, immediately before start, within the start's one contender window", () => {
   const options = (window: number, incumbent = Effect.succeed(false), controls?: NTestControls, f?: StoreFixture) => {
     let deadline: number | undefined

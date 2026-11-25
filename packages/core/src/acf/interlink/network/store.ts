@@ -638,6 +638,11 @@ export async function open(
     approved?: Approval
     /** Folders the resolved vault must lie outside, and not contain, checked before any write. */
     outside?: readonly string[]
+    /**
+     * Only the start's recorded home: the same rule, except that a folder positively missing is skipped. A moved home
+     * holds no object to overlap, and the start then reports the move itself (C-4). Every other caller stays strict.
+     */
+    outsideIfPresent?: string
     controls?: BackendControls
   } = {},
 ): Promise<Vault> {
@@ -701,16 +706,16 @@ export async function open(
       }
     }
     // Location policy applies to the folder actually resolved here, before anything is written.
-    if (options.outside?.length) {
+    const outsideOf = [...(options.outside ?? []), ...(options.outsideIfPresent ? [options.outsideIfPresent] : [])]
+    if (outsideOf.length) {
       if (real === undefined) throw new StoreError("vault", "The private store folder could not be resolved")
-      for (const folder of options.outside) {
+      for (const folder of outsideOf) {
         let other: string
         try {
           other = backend.canonical(folder).canonicalPath
         } catch (error) {
-          // A folder that positively does not exist holds no object to overlap: a start then reports its moved home
-          // itself (C-4), not a vault fault. Any other failure to resolve it still refuses.
-          if (missing(error)) continue
+          // Only the recorded home may be positively missing (above); any other failure to resolve it still refuses.
+          if (folder === options.outsideIfPresent && missing(error)) continue
           throw error
         }
         if (!outside(real, other) || !outside(other, real))
@@ -781,31 +786,49 @@ export async function custody(path: string): Promise<Custody> {
   }
 }
 
-/**
- * Read-only, for enrollment's own creation of a fresh account's conventional vault parents: the folder named, the
- * nearest existing one or one just made or found at a missing level, is this account's own and not a link, and its
- * chain passes the same walk the vault's does. `ancestors: false` only for the test-only Windows stub, as with `open`;
- * the ownership check always runs.
- */
-export async function ownCustody(folder: string, options: { ancestors?: boolean } = {}): Promise<Custody> {
-  const backend = await platformBackend(folder)
-  try {
-    const real = resolved(backend, folder)
-    if (real === undefined) return { type: "unsafe", path: folder, problem: "the folder could not be resolved" }
-    // The name itself, not only what it leads to: a link or junction standing there is refused, never made through.
-    if (!backend.ownedByUser(folder))
-      return { type: "unsafe", path: folder, problem: "the folder is not this account's own" }
-    if (options.ancestors !== false) backend.checkAncestors(join(real, "child"))
-    return { type: "safe" }
-  } catch (error) {
-    if (error instanceof RepairRefused || error instanceof CustodyRefused)
-      return { type: "unsafe", path: error.path, problem: error.problem }
-    throw error
-  } finally {
-    backend.close()
-  }
+/** Enrollment's held proof of a fresh account's conventional vault parents (CP-ocp-114 8.2, N3). */
+export interface TailHold {
+  /**
+   * Holds this folder (Windows: write and delete sharing refused, so an empty one can neither become a junction nor
+   * move), then proves it this account's own folder, not a link, the very child of the folder last proved, with a chain
+   * passing the walk the vault's does. Throws `CustodyRefused` naming the folder.
+   */
+  prove(folder: string): void
+  /** Releases every hold, once the vault exists inside the last folder proved. */
+  release(): void
 }
 
+/**
+ * Starts the held proof of a tail. `ancestors: false` only for the test-only Windows stub, as with `open`; the hold,
+ * ownership and parentage checks always run. A POSIX hold is a no-op: a chain no other account can write already keeps
+ * a proved folder in place, against all but the trusted movers of 14.15.
+ */
+export async function holdTail(start: string, options: { ancestors?: boolean } = {}): Promise<TailHold> {
+  const backend = await platformBackend(start)
+  const holds: Release[] = []
+  let last: string | undefined
+  return {
+    prove(folder) {
+      try {
+        holds.push(backend.holdParent(folder))
+        // The name itself, not only what it leads to: a link or junction standing there is refused, never made through.
+        if (!backend.ownedByUser(folder)) throw new CustodyRefused(folder, "the folder is not this account's own")
+        const real = resolved(backend, folder)
+        if (real === undefined) throw new CustodyRefused(folder, "the folder could not be resolved")
+        if (last !== undefined && dirname(real) !== last) throw new CustodyRefused(folder, "the folder changed")
+        if (options.ancestors !== false) backend.checkAncestors(join(real, "child"))
+        last = real
+      } catch (error) {
+        if (error instanceof RepairRefused) throw new CustodyRefused(error.path, error.problem)
+        throw error
+      }
+    },
+    release() {
+      for (const hold of holds.splice(0).reverse()) hold()
+      backend.close()
+    },
+  }
+}
 /** Read-only, for the enrollment helper: the start's own database-path check, with no vault opened. */
 export async function checkDatabase(homeRoot: string, file: string): Promise<string | undefined> {
   const backend = await platformBackend(homeRoot)

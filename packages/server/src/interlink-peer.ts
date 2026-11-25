@@ -88,10 +88,11 @@ export const enrolled = <R>(
       // (after every later cleanup, the address worker joined first) then closes the vault before the bracket does.
       const taken = yield* Effect.uninterruptible(
         Effect.gen(function* () {
-          const taken = Bootstrap.lease(prepared, holder)
+          const taken = Bootstrap.lease(prepared, holder, !unproved)
           if ("release" in taken && unproved) {
-            // Free: no helper or start holds this home, so a native start crosses no fence. Never kept unproved.
+            // Free when probed: no helper or start held this home then. Never kept unproved; the vault closes now.
             taken.release()
+            Bootstrap.abandon(prepared)
             return { type: "free" } as const
           }
           if ("release" in taken)
@@ -109,9 +110,10 @@ export const enrolled = <R>(
       }
       if (taken.type === "free") return { type: "off", peer: fixed(unproved!) } as const
       // A fault before any contention is links off with native on; the unused vault closes now, not at shutdown. After
-      // a definitive Busy a fault proves nothing about the holder: the fence against a native start across that lease
-      // stays until the lease or an incumbent settles it, and an expiry then reports what it last observed.
-      if (taken.type === "fault" && deadline === undefined) {
+      // a definitive Busy, or with the binding unproved, a fault proves nothing about the holder: the fence against a
+      // native start across that lease stays until the lease or an incumbent settles it, and an expiry then reports
+      // what it last observed (unverified, never exit 75 without a Busy).
+      if (taken.type === "fault" && deadline === undefined && !unproved) {
         Bootstrap.abandon(prepared)
         return { type: "off", peer: fixed(taken.fixed) } as const
       }

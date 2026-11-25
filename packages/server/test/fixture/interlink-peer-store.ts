@@ -49,9 +49,10 @@ mock.module("@opencode/core/acf/interlink/network/store", () => ({
   ...real,
   InterlinkNetworkStore: {
     ...real.InterlinkNetworkStore,
-    // The same TEST-ONLY Windows stub for enrollment's own creation of conventional vault parents: ownership still checked.
-    ownCustody: (folder: string, options: { ancestors?: boolean } = {}) =>
-      real.InterlinkNetworkStore.ownCustody(folder, {
+    // The same TEST-ONLY Windows stub for enrollment's own creation of conventional vault parents: the hold, ownership
+    // and parentage are still checked.
+    holdTail: (start: string, options: { ancestors?: boolean } = {}) =>
+      real.InterlinkNetworkStore.holdTail(start, {
         ancestors: windows && peerStore.stubWalk ? false : options.ancestors,
       }),
     open: async (vault: string, options: Parameters<typeof realOpen>[1] = {}) => {

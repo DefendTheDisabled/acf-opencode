@@ -51,6 +51,20 @@ const caseSensitiveFolders =
     }
   })()
 
+/** A tail's held proof of these folders in turn: "proved", or the refusal's path and problem. Released either way. */
+async function tailProof(start: string, folders: string[], options: { ancestors?: boolean } = {}) {
+  const hold = await Store.holdTail(start, options)
+  try {
+    for (const folder of folders) hold.prove(folder)
+    return "proved" as const
+  } catch (error) {
+    if (error instanceof Store.CustodyRefused) return { path: error.path, problem: error.problem }
+    throw error
+  } finally {
+    hold.release()
+  }
+}
+
 function refused(run: () => unknown): Store.RepairRefused {
   try {
     run()
@@ -302,11 +316,16 @@ describe("ancestor custody (read-only walk)", () => {
       const file = join(root.path, "file")
       await Bun.write(file, "Fixture")
       expect(refused(() => io.ownedByUser(file)).path).toBe(file)
-      // The custody check reads the name itself: the link is unsafe where the folder it leads to is safe.
+      // The tail's held proof reads the name itself: the link is refused where the folder it leads to is proved. A
+      // folder not the child of the one proved before it is refused too.
       const walk = windows ? { ancestors: false } : {} // TEST-ONLY: Windows' scratch chain is unsafe (see above).
       if (!windows) for (const dir of [root.path, own]) await chmod(dir, 0o755)
-      expect(await Store.ownCustody(own, walk)).toEqual({ type: "safe" })
-      expect(await Store.ownCustody(alias, walk)).toMatchObject({ type: "unsafe", path: alias })
+      expect(await tailProof(root.path, [root.path, own], walk)).toBe("proved")
+      expect(await tailProof(alias, [alias], walk)).toMatchObject({ path: alias })
+      const elsewhere = join(root.path, "elsewhere")
+      await mkdir(elsewhere)
+      if (!windows) await chmod(elsewhere, 0o755)
+      expect(await tailProof(own, [own, elsewhere], walk)).toEqual({ path: elsewhere, problem: "the folder changed" })
       if (root0) {
         // Root lane: another account's folder is not this account's own; the root-owned control is.
         await chown(own, 65534, 65534)
@@ -325,13 +344,9 @@ describe("ancestor custody (read-only walk)", () => {
     await mkdir(own)
     await chmod(root.path, 0o755)
     await chmod(own, 0o755)
-    expect(await Store.ownCustody(own)).toEqual({ type: "safe" })
+    expect(await tailProof(own, [own])).toBe("proved")
     await chown(own, 65534, 65534)
-    expect(await Store.ownCustody(own)).toEqual({
-      type: "unsafe",
-      path: own,
-      problem: "the folder is not this account's own",
-    })
+    expect(await tailProof(own, [own])).toEqual({ path: own, problem: "the folder is not this account's own" })
   })
 
   test.skipIf(!windows)(
