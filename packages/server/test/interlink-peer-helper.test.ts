@@ -1047,7 +1047,7 @@ check(
         Effect.scoped(
           InterlinkPeer.enrolled(
             first.reference,
-            { home: a.home, data: a.data, state: a.state },
+            { data: a.data, state: a.state },
             {
               database: a.database,
               incumbent: Effect.succeed(false),

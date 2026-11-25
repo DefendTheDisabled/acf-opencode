@@ -288,6 +288,97 @@ describe("before the lease: the vault's parent folders and the folders the refer
   })
 })
 
+describe("N1: the start's home is its record's own, and the record's binding holds before the lease", () => {
+  const roots = (home: string) => ({
+    data: path.join(home, "data", "opencode"),
+    state: path.join(home, "state", "opencode"),
+  })
+  const outcome = async (f: StoreFixture, paths: Store.FolderPaths, controls: NTestControls = {}) => {
+    const result = await Bootstrap.prepare(f.referenceA, paths, path.join(paths.data, "opencode.db"), controls)
+    if ("vault" in result) Bootstrap.abandon(result)
+    return "vault" in result ? "prepared" : result.fact
+  }
+  const off = (cause: "home-mismatch", observation: string) => ({
+    type: "unavailable" as const,
+    failure: { cause, observation: text.failure(cause, observation), since: expect.any(Number) },
+  })
+  const notBound = "The actual home, data or state folder does not match its binding"
+  const window = (ms: number) => {
+    let deadline: number | undefined
+    return () => (deadline ??= performance.now() + ms)
+  }
+
+  test("the start passes no home: its record's home is leased; a copy beside or nested inside it is links off at once, never contending", async () => {
+    const f = await fixture()
+    peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+    f.leaseA.release()
+    const options = (paths: { data: string }) => ({
+      database: path.join(paths.data, "opencode.db"),
+      incumbent: Effect.succeed(false),
+      window: window(5_000),
+    })
+    const scope = await run(Scope.make())
+    // Valid: only the folders the start actually uses, data and state; the home is the record's own.
+    const original = await run(
+      InterlinkPeer.enrolled(f.referenceA, roots(f.pathsA.home), options(f.pathsA)).pipe(Scope.provide(scope)),
+    )
+    expect(original.type).toBe("leased")
+    // While the original runs, a copy carrying its reference: beside it, or nested inside its home.
+    for (const copy of [path.join(f.root, "home-a-copy"), path.join(f.pathsA.home, "Fixture-copy")]) {
+      for (const folder of Object.values(roots(copy))) await mkdir(folder, { recursive: true })
+      const started = performance.now()
+      const result = await run(Effect.scoped(InterlinkPeer.enrolled(f.referenceA, roots(copy), options(roots(copy)))))
+      expect([copy, result.type]).toEqual([copy, "off"])
+      expect(performance.now() - started).toBeLessThan(1_000)
+    }
+    // The nested copy's own refusal is the binding, not the database rule.
+    expect(await outcome(f, { home: f.pathsA.home, ...roots(path.join(f.pathsA.home, "Fixture-copy")) })).toEqual(
+      off("home-mismatch", notBound),
+    )
+    await run(Scope.close(scope, Exit.void))
+    expect("type" in f.vault.lease(f.pathsA.home, holder())).toBe(false)
+  })
+
+  test("a renamed data or state folder, named by its new spelling, is links off before the lease; restored, it is prepared", async () => {
+    const f = await fixture()
+    peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+    f.leaseA.release()
+    const leases = path.join(f.root, "vault", "leases")
+    const listed = await readdir(leases)
+    for (const name of ["data", "state"] as const) {
+      const folder = path.join(f.pathsA.home, name)
+      await rename(folder, `${folder}-renamed`)
+      const moved = { ...f.pathsA, [name]: path.join(`${folder}-renamed`, "opencode") }
+      expect([name, await outcome(f, moved)]).toEqual([name, off("home-mismatch", notBound)])
+      await rename(`${folder}-renamed`, folder)
+    }
+    expect(await readdir(leases)).toEqual(listed)
+    expect(await outcome(f, f.pathsA)).toBe("prepared")
+  })
+
+  test("the registry guard held past the setup wait is store-busy before the lease; free, the same start is prepared", async () => {
+    const f = await fixture()
+    peerStore.stubWalk = true // TEST-ONLY STUB on Windows.
+    f.leaseA.release()
+    const io = windows
+      ? (await import("../../core/src/acf/interlink/network/store.win32")).InterlinkNetworkStoreWin32.make()
+      : (await import("../../core/src/acf/interlink/network/store.posix")).InterlinkNetworkStorePosix.make()
+    const held = io.lock(path.join(f.vault.path, "registry.lock"), false)
+    if (!held) throw new Error("Fixture guard unexpectedly busy")
+    try {
+      const controls = { settings: { registrySetupWaitMs: 100 } }
+      expect(await outcome(f, f.pathsA, controls)).toEqual({
+        type: "unavailable" as const,
+        failure: { cause: "store-busy" as const, observation: text.failure("store-busy"), since: expect.any(Number) },
+      })
+    } finally {
+      held()
+      io.close()
+    }
+    expect(await outcome(f, f.pathsA)).toBe("prepared")
+  })
+})
+
 describe("the exact home lease, immediately before start, within the start's one contender window", () => {
   const options = (window: number, incumbent = Effect.succeed(false), controls?: NTestControls, f?: StoreFixture) => {
     let deadline: number | undefined

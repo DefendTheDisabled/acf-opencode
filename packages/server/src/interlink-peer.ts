@@ -41,12 +41,18 @@ const holder = {
 }
 const CADENCE_MS = 100
 
+/**
+ * The managed start's N half for a home whose actual state folder holds this reference. Its home is the record's own,
+ * not a launch variable (N1): the folders the start actually uses, data and state, are then held to the record's binding
+ * before any lease, so a copy carrying the reference is links off and never contends for the original's lease.
+ */
 export const enrolled = <R>(
   reference: Reference,
-  paths: FolderPaths,
+  roots: Pick<FolderPaths, "data" | "state">,
   options: Options<R>,
 ): Effect.Effect<Started, never, Scope.Scope | R> =>
   Effect.gen(function* () {
+    const paths: FolderPaths = { home: reference.homeRoot, data: roots.data, state: roots.state }
     // Bracketed from the moment it opens: an interruption at any later point, contention included, closes the vault.
     const prepared = yield* Effect.acquireRelease(
       Effect.promise(() => Bootstrap.prepare(reference, paths, options.database, options.controls)),

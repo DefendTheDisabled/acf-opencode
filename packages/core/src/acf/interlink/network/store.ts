@@ -53,6 +53,8 @@ export type StoreCut =
   | "validity-return"
   | "repair-held"
   | "vault-parent-held"
+  | "binding-check"
+  | "binding-checked"
   | "vault-resolved"
 export type BackendControls = {
   readonly cut?: (name: StoreCut) => void
@@ -348,6 +350,13 @@ function certificate(value: string): Uint8Array {
 }
 function same(left: unknown, right: unknown): boolean {
   return InterlinkNetworkCodec.canonical(left) === InterlinkNetworkCodec.canonical(right)
+}
+/** Attach's binding predicate, shared with the start's check before its lease: the grant binds exactly these folders. */
+function boundTo(registry: Registry, own: Grant, reference: Reference, actual: HomeBinding): boolean {
+  return (
+    own.grant.bindingID === reference.bindingID &&
+    same(actual, InterlinkNetworkCodec.body(bindingShape, registry.bindings[reference.bindingID]))
+  )
 }
 /** Containment by exact whole components of resolved paths; no second case rule (such as `path.relative`'s). */
 function outside(vault: string, root: string): boolean {
@@ -945,6 +954,24 @@ export class Vault {
       realSpelling(paths.home) === reference.homeRoot &&
       this.locates(reference.vault) === true
     )
+  }
+  /**
+   * The start's binding check before its lease (CP-ocp-114 2.2 step 3, N1): attach's own predicate, so a copy anywhere,
+   * one nested inside its original included, is links off here and never contends for the original's lease. One
+   * existing-only guard and registry read, released before return; Busy is the guard's contention.
+   */
+  bindsBeforeLease(reference: Reference, paths: FolderPaths): boolean | Busy {
+    this.controls.cut?.("binding-check")
+    const release = this.guard(true)
+    if (!release) return busy("The host registry is busy")
+    try {
+      const registry = this.readHeld()
+      const own = grant(localProfile(registry, reference.profileID), reference.homeGrantID, reference.serviceID)
+      return boundTo(registry, own, reference, this.bind(paths))
+    } finally {
+      release()
+      this.controls.cut?.("binding-checked")
+    }
   }
   /**
    * The late check at attach and address publication: the reference's home locator names this actual home by path and
@@ -1584,10 +1611,7 @@ export class Vault {
     try {
       const profile = localProfile(taken.registry, reference.profileID)
       const ownGrant = grant(profile, reference.homeGrantID, reference.serviceID)
-      if (
-        ownGrant.grant.bindingID !== reference.bindingID ||
-        !same(actual, InterlinkNetworkCodec.body(bindingShape, taken.registry.bindings[reference.bindingID]))
-      )
+      if (!boundTo(taken.registry, ownGrant, reference, actual))
         throw new StoreError("home-mismatch", "The actual home, data or state folder does not match its binding")
       const own = ownIdentity(profile, ownGrant)
       const end = ended(profile, ownGrant, own.admission, clock())

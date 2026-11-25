@@ -255,15 +255,15 @@ const enrolledStart = Effect.fnUntraced(function* <R>(global: Global.Interface, 
   const [{ InterlinkPeerStartup: startup }, { InterlinkPeerHandle: handle }] = yield* Effect.promise(() =>
     Promise.all([import("@opencode/server/interlink-peer-startup"), import("@opencode/server/interlink-peer-handle")]),
   )
-  const observed = yield* Effect.promise(() =>
-    startup.observe({ home: global.home, state: global.state, channel: OPENCODE_CHANNEL }),
-  )
+  // N's home is its record's own, found through the actual state folder; Global.home (which only some launchers set
+  // through OPENCODE_TEST_HOME) is left to every non-peer use as it was.
+  const observed = yield* Effect.promise(() => startup.observe({ state: global.state, channel: OPENCODE_CHANNEL }))
   if (observed.type !== "reference") return { type: "fixed" as const, peer: handle.fromObservation(observed) }
   const runtime = yield* Effect.tryPromise(() => import("@opencode/server/interlink-peer")).pipe(Effect.option)
   if (Option.isNone(runtime)) return { type: "fixed" as const, peer: handle.unavailable("runtime") }
   return yield* runtime.value.InterlinkPeer.enrolled(
     observed.reference,
-    { home: global.home, data: global.data, state: global.state },
+    { data: global.data, state: global.state },
     options,
   )
 })

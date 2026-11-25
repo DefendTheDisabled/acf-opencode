@@ -89,10 +89,32 @@ export async function prepare(
     // The observed reason is the detail; the enrollment helper refuses the same shapes before enrolling.
     const problem = vault.databaseProblem(paths.home, database)
     if (problem !== undefined) throw new Store.StoreError("home-mismatch", problem)
-    return { vault, reference, paths, controls }
   } catch (error) {
     close(vault)
     return unavailable("home-mismatch", error, controls.clock)
+  }
+  try {
+    // N1: attach's binding predicate, before the lease, under 2.3's same bounded guard wait. The home is the record's
+    // own, so data and state must be the very folders it binds: a copy, a nested one included, never reaches the
+    // original's lease. Persistent Busy ends as attach's does, store-busy, until the next start.
+    const settings = InterlinkNetworkSettings.make(controls.settings)
+    const bound = await Effect.runPromise(
+      InterlinkNetworkSetup.acquire(() => vault.bindsBeforeLease(reference, paths), {
+        budgetMs: settings.registrySetupWaitMs,
+      }),
+    )
+    if (bound === true) return { vault, reference, paths, controls }
+    close(vault)
+    return bound === false
+      ? unavailable(
+          "home-mismatch",
+          new Store.StoreError("home-mismatch", "The actual home, data or state folder does not match its binding"),
+          controls.clock,
+        )
+      : unavailable("store-busy", undefined, controls.clock)
+  } catch (error) {
+    close(vault)
+    return unavailable("vault", error, controls.clock)
   }
 }
 
