@@ -21,10 +21,8 @@ function Row($rowValue) {
     if ($rowValue.birth -isnot [string] -or $rowValue.birth -cnotmatch '^[1-9][0-9]{0,18}$') { throw 'Invalid birth' }
     return @{pid=$foundId; parentPid=$parentId; birth=$rowValue.birth}
 }
-function DirectoryAcl($folder, $protectedRoot, $user, $system, $administrators) {
-    # Inspect the raw DACL, not localized names or a filtered list of familiar groups.
-    if ($folder -isnot [string] -or $folder -cnotmatch '^[A-Za-z]:\\' -or
-        $protectedRoot -isnot [bool] -or $folder -match '[\x00-\x1f*?<>|"/]' -or
+function RealDirectory($folder) {
+    if ($folder -isnot [string] -or $folder -cnotmatch '^[A-Za-z]:\\' -or $folder -match '[\x00-\x1f*?<>|"/]' -or
         $folder.Substring(2).Contains(':')) { throw 'Invalid private directory path' }
     $root = [IO.Path]::GetPathRoot($folder)
     $drive = [IO.DriveInfo]::new($root)
@@ -45,6 +43,11 @@ function DirectoryAcl($folder, $protectedRoot, $user, $system, $administrators) 
             throw 'Not a real filesystem directory'
         }
     }
+}
+function DirectoryAcl($folder, $protectedRoot, $user, $system, $administrators) {
+    # Inspect the raw DACL, not localized names or a filtered list of familiar groups.
+    if ($protectedRoot -isnot [bool]) { throw 'Invalid private directory path' }
+    RealDirectory $folder
     $security = Get-Acl -LiteralPath $folder -ErrorAction Stop
     if ($security -isnot [Security.AccessControl.DirectorySecurity]) { throw 'Directory ACL unavailable' }
     $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($security.GetSecurityDescriptorBinaryForm(), 0)
@@ -74,6 +77,27 @@ function DirectoryAcl($folder, $protectedRoot, $user, $system, $administrators) 
     }
     return $otherSid
 }
+# The folder above a private base is not private and is never changed here. Report its owner and raw DACL entries;
+# the caller decides who could rename or replace the base inside it.
+function BaseAncestorFacts($folder, $user) {
+    RealDirectory $folder
+    $security = Get-Acl -LiteralPath $folder -ErrorAction Stop
+    if ($security -isnot [Security.AccessControl.DirectorySecurity]) { throw 'Directory ACL unavailable' }
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($security.GetSecurityDescriptorBinaryForm(), 0)
+    $flags = $descriptor.ControlFlags
+    if ($null -eq $descriptor.Owner -or -not ($flags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclPresent) -or
+        ($flags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclUntrusted) -or $null -eq $descriptor.DiscretionaryAcl) {
+        throw 'Owner or DACL not proved'
+    }
+    $aces = @(foreach ($ace in $descriptor.DiscretionaryAcl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or $null -eq $ace.SecurityIdentifier -or
+            ($ace.AceType -ne [Security.AccessControl.AceType]::AccessAllowed -and
+             $ace.AceType -ne [Security.AccessControl.AceType]::AccessDenied)) { throw 'Unexpected DACL entry' }
+        @{sid=$ace.SecurityIdentifier.Value; allow=($ace.AceType -eq [Security.AccessControl.AceType]::AccessAllowed);
+          mask=[long]$ace.AccessMask; flags=[int]$ace.AceFlags}
+    })
+    return @{user=$user.Value; owner=$descriptor.Owner.Value; aces=$aces}
+}
 
 try {
     $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
@@ -84,8 +108,9 @@ try {
             $result = @{local=([System.IO.DriveInfo]::new($request.root).DriveType -eq 'Fixed')}
         }
         'acl' {
-            if ($request.folders -isnot [Array] -or $request.folders.Count -lt 1 -or $request.folders.Count -gt 3) {
-                throw 'Expected one to three folder checks'
+            if ($request.folders -isnot [Array] -or $request.folders.Count -lt 1 -or $request.folders.Count -gt 4 -or
+                @($request.folders | Where-Object { $_.ancestor -eq $true }).Count -gt 1) {
+                throw 'Expected one to four folder checks, at most one of them a base ancestor'
             }
             $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
             try { $user = $identity.User } finally { $identity.Dispose() }
@@ -93,14 +118,22 @@ try {
             $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
             $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
             $result = @{checked=0}
+            $ancestor = $null
             foreach ($directory in $request.folders) {
                 $index = $result.checked
+                if ($directory.ancestor -is [bool] -and $directory.ancestor) {
+                    try { $ancestor = BaseAncestorFacts $directory.folder $user } catch { $result = @{refused=$index}; break }
+                    $result.checked++
+                    continue
+                }
                 try {
                     $otherSid = DirectoryAcl $directory.folder $directory.protectedRoot $user $system $administrators
                 } catch { $result = @{refused=$index}; break }
                 if ($otherSid) { $result = @{refused=$index; otherSid=$otherSid}; break }
                 $result.checked++
             }
+            # Facts already sampled are returned even when a later folder is refused, so the caller reports the outer one first.
+            if ($null -ne $ancestor) { $result.ancestor = $ancestor }
         }
         'process' {
             $found = Incarnation $request.pid

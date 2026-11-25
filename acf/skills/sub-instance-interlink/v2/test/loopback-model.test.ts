@@ -4,7 +4,7 @@ import { tmpdir, userInfo } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, homeDirectory, readHome, scratchHome } from "../state.ts"
-import { requirePrivateWindowsDirectories, requirePrivateWindowsDirectory, systemPowerShell } from "../windows.ts"
+import { requirePrivateWindowsDirectories, requirePrivateWindowsDirectory, systemPowerShell, windowsBaseAncestorVerdict } from "../windows.ts"
 
 const fixture = fileURLToPath(new URL("./loopback-model.ts", import.meta.url))
 const roots: string[] = []
@@ -35,8 +35,18 @@ public static class InterlinkFixtureDirectory {
   $security = [Security.AccessControl.DirectorySecurity]::new()
   $security.SetOwner($user)
   $security.SetAccessRuleProtection($true, $false)
-  foreach ($sid in @($user, $system)) {
-    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+  $rule = { param($sid, $rights, $inherit, $propagation) [Security.AccessControl.FileSystemAccessRule]::new(
+    [Security.Principal.SecurityIdentifier]::new($sid), $rights, $inherit, $propagation, 'Allow') }
+  if ($r.model -eq 'drive-root') {
+    # What a folder created normally at a Windows system drive's root inherits; this caller owns it but has no entry.
+    foreach ($sid in @('S-1-5-32-544', 'S-1-5-18')) { $security.AddAccessRule((& $rule $sid 'FullControl' 'ContainerInherit,ObjectInherit' 'None')) }
+    $security.AddAccessRule((& $rule 'S-1-5-32-545' 'ReadAndExecute' 'ContainerInherit,ObjectInherit' 'None'))
+    $security.AddAccessRule((& $rule 'S-1-5-11' 'Modify' 'ContainerInherit,ObjectInherit' 'InheritOnly'))
+    $security.AddAccessRule((& $rule 'S-1-5-11' 'AppendData' 'None' 'None'))
+  } else {
+    foreach ($sid in @($user, $system)) {
+      $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    }
   }
   $bytes = $security.GetSecurityDescriptorBinaryForm()
   $pointer = [Runtime.InteropServices.Marshal]::AllocHGlobal($bytes.Length)
@@ -56,7 +66,8 @@ public static class InterlinkFixtureDirectory {
 } elseif ($r.action -eq 'allow') {
   $acl = [IO.Directory]::GetAccessControl($r.path, [Security.AccessControl.AccessControlSections]::Access)
   $sid = [Security.Principal.SecurityIdentifier]::new($r.sid)
-  $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, $r.rights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+  $propagation = if ($r.propagation) { $r.propagation } else { 'None' }
+  $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, $r.rights, 'ContainerInherit,ObjectInherit', $propagation, 'Allow')
   $acl.AddAccessRule($rule)
   [IO.Directory]::SetAccessControl($r.path, $acl)
 } elseif ($r.action -eq 'inspect') {
@@ -194,6 +205,87 @@ test.skipIf(process.platform !== "win32")("a private-directory batch refuses an 
   await expect(requirePrivateWindowsDirectories(scopes, join(parent, "missing PowerShell.exe")))
     .rejects.toThrow("probe did not complete the batch; no folder-specific evidence")
 }, 20000)
+
+describe("folder above a private base (Windows ACL decision)", () => {
+  const USER = "S-1-5-21-1111-2222-3333-1001", OTHER = "S-1-5-21-1111-2222-3333-1002", EVERYONE = "S-1-1-0", AUTHENTICATED = "S-1-5-11"
+  const TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+  const allow = (sid: string, mask: number, flags = 0x03) => ({ sid, allow: true, mask, flags })
+  // A folder created normally under a system drive's root: Administrators and SYSTEM full, Users read, Authenticated Users Modify.
+  const ordinary = [allow("S-1-5-32-544", 0x1f01ff, 0x13), allow("S-1-5-18", 0x1f01ff, 0x13), allow("S-1-5-32-545", 0x1200a9, 0x13),
+    allow(AUTHENTICATED, 0x1301bf, 0x13)]
+  const facts = (aces: object[], owner = USER) => ({ user: USER, owner, aces })
+  test("an ordinary inherited ACL passes, owned by the caller or a trusted system principal", () => {
+    for (const owner of [USER, "S-1-5-18", "S-1-5-32-544", TRUSTED_INSTALLER]) expect(windowsBaseAncestorVerdict(facts(ordinary, owner))).toBeUndefined()
+    expect(windowsBaseAncestorVerdict(facts([]))).toBeUndefined()
+  })
+  test("another owner, or another SID with delete-child, change-permissions, take-ownership or full control, is refused", () => {
+    expect(windowsBaseAncestorVerdict(facts(ordinary, OTHER))).toEqual({ owner: OTHER })
+    expect(windowsBaseAncestorVerdict(facts(ordinary, EVERYONE))).toEqual({ owner: EVERYONE })
+    for (const mask of [0x1f01ff, 0x40, 0x40000, 0x80000, 0x10000000, 0x1301bf | 0x40])
+      expect(windowsBaseAncestorVerdict(facts([...ordinary, allow(EVERYONE, mask)]))).toEqual({ sid: EVERYONE })
+    expect(windowsBaseAncestorVerdict(facts([allow(OTHER, 0x1f01ff, 0x10)]))).toEqual({ sid: OTHER }) // inherited, applies here
+  })
+  test("confusable entries that grant no control of this folder's entries pass", () => {
+    expect(windowsBaseAncestorVerdict(facts([allow(EVERYONE, 0x1301bf)]))).toBeUndefined() // Modify: DELETE of the folder itself
+    expect(windowsBaseAncestorVerdict(facts([allow(EVERYONE, 0x1f01ff, 0x0b)]))).toBeUndefined() // inherit-only: applies below it
+    expect(windowsBaseAncestorVerdict(facts([{ sid: EVERYONE, allow: false, mask: 0x1f01ff, flags: 0 }]))).toBeUndefined()
+    expect(windowsBaseAncestorVerdict(facts([allow(USER, 0x1f01ff), allow(TRUSTED_INSTALLER, 0x1f01ff)]))).toBeUndefined()
+  })
+  test("malformed evidence is not a verdict", () => {
+    for (const bad of [undefined, {}, { ...facts(ordinary), extra: 1 }, facts([{ sid: EVERYONE, allow: true, mask: 1.5, flags: 0 }]),
+      facts([{ sid: "Everyone", allow: true, mask: 0x40, flags: 0 }]), { user: USER, owner: USER, aces: "none" }])
+      expect(() => windowsBaseAncestorVerdict(bad)).toThrow("malformed")
+  })
+})
+
+test.skipIf(process.platform !== "win32")("the folder above a private base: drive-root inheritance passes; another SID's delete-child, permission, ownership or full control refuses; nothing is changed", async () => {
+  const driveRoot = join(root(false), "drive root")
+  setupAcl({ action: "create", path: driveRoot, model: "drive-root" })
+  const level = (name: string) => { const folder = join(driveRoot, name); mkdirSync(folder); return folder } // a normal mkdir: inherited ACL
+  const acf = level("ACF")
+  const inherited = JSON.parse(setupAcl({ action: "inspect", path: acf }))
+  expect(inherited.owner).toBe(inherited.user)
+  expect(inherited.aces.some((ace: any) => ace.sid === "S-1-5-11" && ace.type === "AccessAllowed" && ace.inherited)).toBe(true)
+  await requirePrivateWindowsDirectories([{ folder: acf, ancestor: true }])
+  expect(JSON.parse(setupAcl({ action: "inspect", path: acf }))).toEqual(inherited) // checked, never changed
+  for (const rights of ["FullControl", "DeleteSubdirectoriesAndFiles", "ChangePermissions", "TakeOwnership"]) {
+    const folder = level(`shared ${rights}`)
+    setupAcl({ action: "allow", path: folder, sid: "S-1-1-0", rights })
+    const before = JSON.parse(setupAcl({ action: "inspect", path: folder }))
+    await expect(requirePrivateWindowsDirectories([{ folder, ancestor: true }])).rejects.toThrow(`the folder above the scratch base, ${folder}, gives S-1-1-0`)
+    expect(JSON.parse(setupAcl({ action: "inspect", path: folder }))).toEqual(before)
+  }
+  for (const [rights, propagation] of [["Modify", "None"], ["FullControl", "InheritOnly"]]) {
+    const folder = level(`confusable ${rights} ${propagation}`)
+    setupAcl({ action: "allow", path: folder, sid: "S-1-1-0", rights, propagation })
+    await requirePrivateWindowsDirectories([{ folder, ancestor: true }])
+  }
+  await expect(requirePrivateWindowsDirectories([{ folder: join(driveRoot, "missing"), ancestor: true }])).rejects.toThrow("cannot inspect the folder above the scratch base")
+}, 30000)
+
+test.skipIf(process.platform !== "win32")("production scratch privacy refuses a base whose folder above it another SID controls, before parsing the marker", async () => {
+  const outer = root(false)
+  const prior = [STATE_ROOT_ENV, SCRATCH_ROOT_ENV, TEST_MODE_ENV].map((key) => [key, process.env[key]] as const)
+  try {
+    delete process.env[TEST_MODE_ENV] // Exercise the production guard, on testArea()'s uniquely created directories only.
+    for (const shared of [false, true]) {
+      const above = join(outer, shared ? "shared ACF" : "ACF")
+      mkdirSync(above)
+      if (shared) setupAcl({ action: "allow", path: above, sid: "S-1-1-0", rights: "DeleteSubdirectoriesAndFiles" })
+      const base = join(above, "interlink"), parent = join(base, "scratch"), home = join(parent, "home")
+      setupAcl({ action: "create", path: base }); setupAcl({ action: "create", path: parent }); mkdirSync(home)
+      const database = join(home, "fixture.sqlite")
+      writeFileSync(join(home, "test-root-owner.json"), shared ? "not JSON" : JSON.stringify({ owner: "test", purpose: "ancestor wiring",
+        retention: "remove on test exit", credential_free: true, database }))
+      process.env[STATE_ROOT_ENV] = join(outer, `control ${shared}`)
+      process.env[SCRATCH_ROOT_ENV] = parent
+      const before = JSON.parse(setupAcl({ action: "inspect", path: above }))
+      if (shared) await expect(scratchHome(home)).rejects.toThrow(`the folder above the scratch base, ${above}, gives S-1-1-0`)
+      else expect(await scratchHome(home)).toEqual({ home, database })
+      expect(JSON.parse(setupAcl({ action: "inspect", path: above }))).toEqual(before)
+    }
+  } finally { for (const [key, value] of prior) value === undefined ? delete process.env[key] : process.env[key] = value }
+}, 25000)
 
 describe("explicit loopback fixture", () => {
   test("serves fixed streaming and nonstream answers, never reflects input, and expires", async () => {

@@ -10,8 +10,8 @@ import { fileURLToPath } from "node:url"
 import { demand, record, sid, stable } from "./wire.ts"
 import { validateWatchWindow } from "../watch-window.ts"
 import { PowerShellPolicyError, requirePrivateWindowsDirectories, windowsProof } from "./windows.ts"
-import { type LinuxHost, assertLinuxHost, linuxEpoch, linuxProcess, linuxRecordVerdict, requireLocalLinuxPaths, requirePrivateLinuxRoot,
-  validLinuxBootId, writerEpochVerdict } from "./linux.ts"
+import { type LinuxHost, assertLinuxHost, linuxEpoch, linuxProcess, linuxRecordVerdict, requireLinuxBaseAncestor, requireLocalLinuxPaths,
+  requirePrivateLinuxRoot, validLinuxBootId, writerEpochVerdict } from "./linux.ts"
 
 export const DRIVER = fileURLToPath(new URL("../oc-interlink-v2.ts", import.meta.url))
 export const STATE_ROOT_ENV = "OPENCODE_INTERLINK_V2_STATE_ROOT"
@@ -647,17 +647,29 @@ export function validateHomeState(value: unknown): HomeState {
   demand(Object.keys(item).every((key) => ["schemaVersion", "home", "database", "revision", "current", "generations", "clients", "holds"].includes(key)), "unexpected home field")
   return item as HomeState
 }
-const provedPrivateWindows = new Set<string>()
-async function requireScratchPrivacy(parent: string, home: string): Promise<void> {
+/** The folders a scratch home's privacy rests on, outermost first. The base and scratch parent are private; the folder
+ * above the base is not (it can be a shared ACF folder), but whoever controls it can rename or replace the base, so it
+ * is checked for that control. A base directly under a filesystem root has no such folder. */
+export function scratchBoundaries(parent: string, home: string): { ancestor?: string; base: string; parent: string; home: string } {
   const base = dirname(parent)
   demand(base !== parse(parent).root, `put ${SCRATCH_ROOT_ENV} inside a private base folder, not directly under the drive/filesystem root`)
+  const above = dirname(base)
+  return { ...(above === parse(base).root ? {} : { ancestor: above }), base, parent, home }
+}
+const provedPrivateWindows = new Set<string>()
+async function requireScratchPrivacy(parent: string, home: string): Promise<void> {
+  const folders = scratchBoundaries(parent, home)
   if (process.platform === "linux") {
-    for (const folder of [base, parent, home]) await requirePrivateLinuxRoot(folder)
+    if (folders.ancestor) await requireLinuxBaseAncestor(folders.ancestor)
+    for (const folder of [folders.base, folders.parent, folders.home]) await requirePrivateLinuxRoot(folder)
   } else if (process.platform === "win32") {
     // Every CLI/runner samples these boundaries independently; native HTTP callbacks can recheck the same paths many times.
     // Cache only this short-lived process's positive ACL sample. This is not a fence against ACL changes after a sample.
-    const unchecked = [base, parent, home].map((folder, index) => ({ folder, protectedRoot: index !== 2,
-      key: `${index === 2 ? "child" : "protected"}:${folder}` })).filter(({ key }) => !provedPrivateWindows.has(key))
+    const unchecked = [
+      ...(folders.ancestor ? [{ folder: folders.ancestor, ancestor: true as const, key: `ancestor:${folders.ancestor}` }] : []),
+      ...[folders.base, folders.parent, folders.home].map((folder, index) => ({ folder, protectedRoot: index !== 2,
+        key: `${index === 2 ? "child" : "protected"}:${folder}` })),
+    ].filter(({ key }) => !provedPrivateWindows.has(key))
     if (unchecked.length) {
       await requirePrivateWindowsDirectories(unchecked)
       for (const { key } of unchecked) provedPrivateWindows.add(key)

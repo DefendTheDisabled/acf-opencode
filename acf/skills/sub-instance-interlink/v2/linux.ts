@@ -280,6 +280,28 @@ export async function requirePrivateLinuxRoot(path: string): Promise<void> {
     filesystem: Number(filesystem.type), mountType: coveringFileSystem(path, mounts) }, uid)
 }
 
+// The folder above the private scratch base is not itself private: it can be shared, such as /var/tmp or an ACF
+// folder other components use. Whoever owns it, or can write it without the sticky bit, can rename or replace the base
+// between checks, so it must belong to this user or root and be sticky when group or others can write it.
+export type BaseAncestorFacts = { real: string; directory: boolean; uid: number; mode: number }
+export function assertLinuxBaseAncestor(path: string, facts: BaseAncestorFacts, uid: number): void {
+  demand(posix.isAbsolute(path) && facts.real === path,
+    `the folder above the scratch base must be an absolute canonical path: no symlink, no relative part: ${path}`)
+  demand(facts.directory, `the folder above the scratch base is not a directory: ${path}`)
+  demand(facts.uid === uid || facts.uid === 0,
+    `the folder above the scratch base, ${path}, is owned by another user, who could rename or replace the base inside it. Put the base under a folder that you or root own.`)
+  demand((facts.mode & 0o022) === 0 || (facts.mode & 0o1000) !== 0,
+    `the folder above the scratch base, ${path}, is writable by group or others and not sticky, so they could rename or replace the base inside it. Put the base under a folder only you or root can write, or a sticky one such as /var/tmp.`)
+}
+// For an existing path. Checks only: it never creates, chmods or adopts anything.
+export async function requireLinuxBaseAncestor(path: string): Promise<void> {
+  requireLinux()
+  const uid = unprivileged(process.getuid!(), process.geteuid!())
+  demand(posix.isAbsolute(path), `the folder above the scratch base must be an absolute canonical path: no symlink, no relative part: ${path}`)
+  const [info, real] = await Promise.all([lstat(path), realpath(path)])
+  assertLinuxBaseAncestor(path, { real, directory: info.isDirectory(), uid: info.uid, mode: info.mode }, uid)
+}
+
 /** The private outer directory is not evidence for a nested mount containing the journal, locks, DB or registration. */
 export async function requireLocalLinuxPaths(paths: readonly string[]): Promise<void> {
   requireLinux()
