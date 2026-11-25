@@ -21,11 +21,14 @@ type Session = SessionSchema.Info
 export interface Caller {
   readonly sessionID: SessionSchema.ID
   /**
-   * Whether the caller may contact (and so see the workload of) a session: Allow or Ask, never asking. Without a
-   * profile only the bare agent resource is evaluated; with one, the full set a send would assert.
+   * Whether the caller may contact (and so see the workload of) a session: Allow or Ask, never asking. Without an
+   * identity only the bare agent resource is evaluated; with one, the full set a send would assert
+   * (`InterlinkIdentity.contact`). False for an agent that is not known.
    */
-  /** Whether the caller may contact this agent (and profile); false for an agent that is not known. */
-  readonly visible: (agent: string | undefined, profile?: AcfAgentIdentity.Profile) => Effect.Effect<boolean>
+  readonly visible: (
+    agent: string | undefined,
+    identity?: Pick<AcfAgentIdentity.Info, "profile" | "selectedModel">,
+  ) => Effect.Effect<boolean>
 }
 
 /**
@@ -41,16 +44,18 @@ const reach = Effect.fnUntraced(function* (service: AcfInterlink.Interface, call
     return session.agent === undefined ? undefined : { identity: yield* service.stored(session), cold: true }
   const read = yield* service.identify(session).pipe(Effect.option)
   const identity = read._tag === "Some" ? read.value.identity : yield* service.stored(session)
-  const known = identity.profile.state === "known" ? identity.profile : undefined
+  // A known profile, or a selected model outside the listed profiles (named by its model ID), extends the set a send
+  // asserts beyond the bare agent.
+  const full = identity.profile.state === "known" || InterlinkIdentity.unlistedModel(identity) !== undefined
   // The agent it runs as: the read's, else (an unread or incomplete catalog) its project's default, resolved natively in
   // its own Location (already loaded here); undefined when none resolves or the read fails, which `visible` refuses.
   const agent =
     identity.agentID ??
     (yield* service.agentOf(session).pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(undefined))))
-  // Already judged above only for the same stored bare agent with no profile known; otherwise judge what a send would
-  // assert. An unset agent is never taken as judged.
-  const judged = session.agent !== undefined && agent === session.agent && known === undefined
-  if (!judged && !(yield* caller.visible(agent, known))) return undefined
+  // Already judged above only for the same stored bare agent with no further resource; otherwise judge what a send
+  // would assert. An unset agent is never taken as judged.
+  const judged = session.agent !== undefined && agent === session.agent && !full
+  if (!judged && !(yield* caller.visible(agent, full ? identity : undefined))) return undefined
   // 2.1: a loaded Location with Interlink off; its sessions are not recipients.
   return { identity, cold: false, off: read._tag === "Some" && !read.value.on }
 })
@@ -232,17 +237,21 @@ const active = Effect.fnUntraced(function* (
     if (seen === undefined || seen.off) return undefined
     const state = yield* condition(service, session, running)
     const identity = seen.identity
-    // An unknown profile is shown with its reason. A loaded project whose plugin or configuration scan is incomplete
-    // (CP-102's inventory guard) reads catalog-unavailable: told apart from a cold one, which is never loaded here.
+    // An unknown profile is shown with its reason, and a selected model outside the listed profiles by its ID. A loaded
+    // project whose plugin or configuration scan is incomplete (CP-102's inventory guard) reads catalog-unavailable:
+    // told apart from a cold one, which is never loaded here.
+    const unlisted = InterlinkIdentity.unlistedModel(identity)
     const profile = seen.cold
       ? " · profile not verified (project not loaded)"
       : identity.profile.state === "known"
         ? ` · profile ${identity.profile.alias}`
-        : identity.profile.state === "unknown"
-          ? identity.profile.reason === "catalog-unavailable"
-            ? " · profile not verified (project loaded, but its plugins or configuration did not load completely)"
-            : ` · profile not verified (${identity.profile.reason})`
-          : ""
+        : unlisted !== undefined
+          ? ` · model ${unlisted.id}, not a listed profile`
+          : identity.profile.state === "unknown"
+            ? identity.profile.reason === "catalog-unavailable"
+              ? " · profile not verified (project loaded, but its plugins or configuration did not load completely)"
+              : ` · profile not verified (${identity.profile.reason})`
+            : ""
     return `- ${InterlinkIdentity.label(identity)} · ${state} · last activity ${ago(now, updated(session))}${profile}`
   })
   // Every running record is read and shown: the running set is never truncated.

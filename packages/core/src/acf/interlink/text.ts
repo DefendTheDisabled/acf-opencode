@@ -126,11 +126,19 @@ export const refusal = {
   denied: (sessionID: string) => `Permission denied: you may not contact ${sessionID}.`,
   noReturnTool: (sessionID: string) =>
     `${sessionID} cannot use Interlink, so it could never return a task. Send a message instead, or contact another session.`,
-  profileUnknown: (sessionID: string, reason: string) =>
+  profileUnknown: (sessionID: string, reason: string, model?: string) =>
     reason === "catalog-unavailable"
       ? `The model profile of ${sessionID} cannot be verified: its project's plugins or configuration have not loaded completely (catalog-unavailable). Try again shortly, or check that project's configuration.`
-      : `The model profile of ${sessionID} is not known (${reason}), so profile-qualified contact is refused.`,
+      : reason === "selection-unavailable"
+        ? `${sessionID} has no model selected, so contact rules that name a model can't be checked; try again once a model is selected in that session.`
+        : reason === "ambiguous"
+          ? `${sessionID}'s model${model === undefined ? "" : ` \`${model}\``} is named by more than one profile of its agent, so contact rules that name a profile can't be checked; remove the duplicate from that agent's model_profiles, or select a model with one profile.`
+          : `The model profile of ${sessionID} is not known (${reason}), so profile-qualified contact is refused.`,
+  /** The native denial of a contact whose model none of the agent's profiles names (CP-ocp-103 P-2). */
+  modelDenied: (sessionID: string, model: string) =>
+    `Permission denied: you may not contact ${sessionID}: your \`interlink\` rules don't allow its model \`${model}\`.`,
   changed: "The target's agent or profile changed while waiting for your answer; send again.",
+  contactChanged: "The target's agent, model or profile changed while waiting for your answer; send again.",
   evidence: (reason: string) => `This call's sender cannot be identified: ${reason}.`,
   target: "Give exactly one of sessionID and target_project.",
   creationFields: (fields: readonly string[]) =>

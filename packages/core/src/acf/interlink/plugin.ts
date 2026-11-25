@@ -272,13 +272,30 @@ export const Plugin = {
       if (!read.on) return yield* fail(InterlinkText.refusal.off(recipientID))
       if (kind === "task" && !reachable) return yield* fail(InterlinkText.refusal.noReturnTool(recipientID))
       const profile = read.identity.profile
-      if (profile.state === "unknown")
-        return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, profile.reason))
+      // P-2: an unknown profile fails closed, except a selected model none of the agent's listed profiles names, which
+      // is named by its model ID (`InterlinkIdentity.contact`).
+      const model = InterlinkIdentity.unlistedModel(read.identity)
+      if (profile.state === "unknown" && model === undefined)
+        return yield* fail(
+          InterlinkText.refusal.profileUnknown(recipientID, profile.reason, read.identity.selectedModel?.id),
+        )
       // The agent the recipient runs as: P-2 resolves an unset stored agent to its project's default (`Agent.select`).
       const agentID = read.identity.agentID ?? recipient.agent
       if (agentID === undefined) return yield* fail(InterlinkText.refusal.noDefaultAgent(recipientID))
-      const resources = InterlinkIdentity.resources(agentID, profile)
-      return { recipient, identity: read.identity, resources }
+      const resources = InterlinkIdentity.contact(agentID, read.identity)
+      // Not reached after the check above; kept so a send never asserts an empty set.
+      if (resources === undefined) return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, "unlisted"))
+      // What a plain denial of the whole contact may name (`authorize`): the model, with the two resources whose rules
+      // decide whether the model is what was refused.
+      const cause =
+        model === undefined
+          ? undefined
+          : {
+              model,
+              bare: InterlinkIdentity.resource(agentID),
+              qualifier: InterlinkIdentity.modelResource(agentID, model),
+            }
+      return { recipient, identity: read.identity, resources, cause }
     })
 
     /**
@@ -311,7 +328,32 @@ export const Plugin = {
       context: Tool.Context,
       checked: Effect.Success<ReturnType<typeof target>>,
       kind: "task" | "message",
-    ) => authorizeOver(context, checked.resources, { kind, target: InterlinkIdentity.label(checked.identity) })
+    ) =>
+      authorizeOver(context, checked.resources, { kind, target: InterlinkIdentity.label(checked.identity) }).pipe(
+        // The native denial of the whole contact (the host's `Tool.Error` carries its `Permission.BlockedError`, whose
+        // message is what the session error shows). A policy's own reason is kept as it is. A plain one names the
+        // model only when the denial's own rule snapshot shows the model-ID qualifier denied and the bare agent not:
+        // a pure read of the rules it was decided on, never a further check. It stays the same typed denial.
+        Effect.catchTag("Tool.Error", (error) => {
+          const cause = checked.cause
+          if (
+            cause === undefined ||
+            !(error.error instanceof Permission.BlockedError) ||
+            error.error.reason !== undefined ||
+            Permission.evaluate(error.error.permission, cause.qualifier, error.error.rules).effect !== "deny" ||
+            Permission.evaluate(error.error.permission, cause.bare, error.error.rules).effect === "deny"
+          )
+            return Effect.fail(error)
+          const reason = InterlinkText.refusal.modelDenied(checked.recipient.id, cause.model.id)
+          const denied = new Permission.BlockedError({
+            rules: error.error.rules,
+            permission: error.error.permission,
+            resources: error.error.resources,
+            reason,
+          })
+          return Effect.fail(new ToolSchema.Error({ message: reason, error: denied }))
+        }),
+      )
 
     /**
      * §2.13 the pair-limit reset ask: native Allow once or Reject, with no `save`. Its default is ask; a configured
@@ -391,11 +433,18 @@ export const Plugin = {
       const reachable = yield* service.reachable(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       yield* afterAsk({ reachable, holder: current.id, label: current.id }, kind)
       const resources =
-        again.identity.profile.state === "unknown" || again.identity.agentID === undefined
+        again.identity.agentID === undefined
           ? undefined
-          : InterlinkIdentity.resources(again.identity.agentID, again.identity.profile)
+          : InterlinkIdentity.contact(again.identity.agentID, again.identity)
       if (resources === undefined || resources.join("\n") !== checked.resources.join("\n"))
-        return yield* fail(InterlinkText.refusal.changed)
+        return yield* fail(
+          // A target named by its model ID, before or after the ask: its agent, model or profile membership may be
+          // what changed.
+          InterlinkIdentity.unlistedModel(checked.identity) !== undefined ||
+            InterlinkIdentity.unlistedModel(again.identity) !== undefined
+            ? InterlinkText.refusal.contactChanged
+            : InterlinkText.refusal.changed,
+        )
       return again.identity
     })
 
@@ -969,16 +1018,17 @@ export const Plugin = {
     const status = Effect.fnUntraced(function* (input: StatusInput, context: Tool.Context) {
       const text = yield* InterlinkStatus.render(service, input, {
         sessionID: context.sessionID,
-        // The bare agent for a cold target; the full set, `#alias` included, once its profile is read (§2.7, A1-01).
-        // A session whose agent is not known is not visible: there is nothing to judge it on.
-        visible: (agent, profile) =>
+        // The bare agent for a cold target; once its profile is read, the set a send would assert, `#alias` or
+        // `#<model ID>` included (§2.7, A1-01). A session whose agent is not known is not visible: there is nothing to
+        // judge it on.
+        visible: (agent, identity) =>
           agent === undefined
             ? Effect.succeed(false)
             : contactable(
                 context,
-                profile === undefined
-                  ? [InterlinkIdentity.resource(agent)]
-                  : InterlinkIdentity.resources(agent, profile),
+                (identity === undefined ? undefined : InterlinkIdentity.contact(agent, identity)) ?? [
+                  InterlinkIdentity.resource(agent),
+                ],
               ),
       })
       return { output: text, content: text, metadata: { title: "session_status" } }
