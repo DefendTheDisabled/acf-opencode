@@ -252,29 +252,60 @@ export function sameStoredName(stored: string, name: string, win = windows) {
   return win ? /^[\x21-\x7e]+$/.test(stored) && stored.toLowerCase() === name.toLowerCase() : stored === name
 }
 
+/** N's read-only parent-folder walk (`network/store.ts` `custody`), injected so this module imports no product code. */
+export type CustodyCheck = (target: string) => Promise<{ type: "safe" } | { type: "unsafe"; path: string; problem: string }>
+
+const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT"
+
 /**
- * The ordinary custody rows' vault: the declared folder must be an existing `ACF\interlink\vault-fixtures` (each name
- * as `sameStoredName` compares it), unlinked and resolving to itself in exactly the spelling given, apart from
- * `apartFrom` (run parent, source, runtimes) and every excluded root; this run's own vault is its child `cp115-<run>`,
- * which must not exist yet.
+ * The ordinary custody rows' vault, set up by this program before any run root exists (agents do not reach the
+ * account's ACF folder with their own tools; CP-ocp-115 32). The declaration names `<account>\ACF\interlink\vault-fixtures`
+ * exactly. N's `custody` must find this run's vault path safe first; `ACF` must already exist as a plain folder;
+ * `interlink` and `vault-fixtures` are each created if missing, one level at a time and with no permissions set, and
+ * each that exists must be a plain folder. The resolved folder must then be the declared one except for the ASCII
+ * case of those three names (`sameStoredName`: whichever program created `ACF\interlink` first fixed its spelling),
+ * with no link on the chain (`canonical`), apart from `apartFrom` (run parent, source, runtimes) and every excluded
+ * root; N's `custody` must find the vault path safe again; and this run's vault `cp115-<run>` must not exist yet.
  */
-export async function accountFixtureVault(declared: string, run: string, apartFrom: readonly string[], excluded: readonly string[]) {
-  const parent = await canonical(declared, "folder")
-  // Exactly the stored spelling: Windows comparisons fold case, so another case of the request would otherwise pass.
-  // A link anywhere on the chain also fails here, because the resolved path then differs from the declared one.
-  if (parent !== absolute(declared)) throw new Error("The fixture vault folder must be named in its stored spelling")
-  const stored = [path.basename(path.dirname(path.dirname(parent))), path.basename(path.dirname(parent)), path.basename(parent)]
-  if (!stored.every((name, index) => sameStoredName(name, accountFixtureNames[index])))
+export async function accountFixtureVault(
+  declared: string, run: string, apartFrom: readonly string[], excluded: readonly string[], custody: CustodyCheck,
+) {
+  const typed = absolute(declared)
+  const fixtures = typed, interlink = path.dirname(fixtures), acf = path.dirname(interlink)
+  if ([acf, interlink, fixtures].some((folder, index) => path.basename(folder) !== accountFixtureNames[index]))
     throw new Error("The account-folder fixture vault goes in ACF\\interlink\\vault-fixtures only")
-  checkIsolation([parent], excluded)
-  if (!apartFrom.every((other) => apart(parent, other)))
+  checkIsolation([typed], excluded)
+  if (!apartFrom.every((other) => apart(typed, other)))
     throw new Error("The fixture vault folder must be apart from the run parent, source and runtimes")
+  const before = await custody(path.join(typed, `cp115-${run}`))
+  if (before.type !== "safe") throw new Error(`N finds the vault's folders unsafe: ${before.problem}`)
+  const plain = async (folder: string) => {
+    const info = await lstat(folder).catch((error) => (missing(error) ? undefined : Promise.reject(error)))
+    if (info !== undefined && (info.isSymbolicLink() || !info.isDirectory())) throw new Error(`${path.basename(folder)} is not a plain folder`)
+    return info !== undefined
+  }
+  if (!(await plain(acf))) throw new Error("The account's ACF folder does not exist")
+  const created: string[] = []
+  for (const folder of [interlink, fixtures]) {
+    if (await plain(folder)) continue
+    await mkdir(folder)
+    created.push(path.basename(folder))
+  }
+  const parent = await canonical(typed, "folder")
+  const prefix = (folder: string) => path.dirname(path.dirname(path.dirname(folder)))
+  const stored = [path.basename(path.dirname(path.dirname(parent))), path.basename(path.dirname(parent)), path.basename(parent)]
+  if (prefix(parent) !== prefix(typed) || !stored.every((name, index) => sameStoredName(name, accountFixtureNames[index])))
+    throw new Error("The fixture vault folder resolves elsewhere than ACF\\interlink\\vault-fixtures")
+  checkIsolation([parent], excluded)
   const vault = path.join(parent, `cp115-${run}`)
   if (await entry(vault)) throw new Error("This run's fixture vault already exists")
-  return { parent, vault }
+  const after = await custody(vault)
+  if (after.type !== "safe") throw new Error(`N finds the vault's folders unsafe: ${after.problem}`)
+  return { parent, vault, setup: { created, custody: { before: before.type, after: after.type } } }
 }
 
-export async function allocate(input: Input) {
+/** `custody`: N's walk, required exactly when the input names an account-folder vault. */
+export async function allocate(input: Input, custody?: CustodyCheck) {
   if (!/^(win32|linux)$/.test(process.platform) || process.arch !== "x64") throw new Error("Unsupported fixture host")
   const excluded = excludedRoots(input.excluded, process.env)
   checkIsolation(
@@ -309,11 +340,13 @@ export async function allocate(input: Input) {
   const root = path.join(parent, input.run)
   if (!beneath(parent, root) || (await entry(root)))
     throw new Error("Run path already exists or would escape its parent")
-  // Checked before anything is created; nothing is written in the container.
-  const account = input.vaultParent === undefined ? undefined
-    : await accountFixtureVault(input.vaultParent, input.run, [parent, build, bun, git, ...(prekBuild ? [prekBuild] : [])], excluded)
+  // Set up and checked before the run root exists; only `interlink` and `vault-fixtures` may be created there.
+  if ((input.vaultParent !== undefined) !== (custody !== undefined)) throw new Error("N's custody walk belongs to the account-folder vault")
+  const account = input.vaultParent === undefined || custody === undefined ? undefined
+    : await accountFixtureVault(input.vaultParent, input.run, [parent, build, bun, git, ...(prekBuild ? [prekBuild] : [])], excluded, custody)
   const vault = account?.vault ?? path.join(root, "Vault")
   const vaultParent = account?.parent
+  const accountVault = account?.setup
   const id = randomUUID()
   await mkdir(root, { mode: 0o700 })
   await writeNew(path.join(root, "owner.json"), {
@@ -329,7 +362,8 @@ export async function allocate(input: Input) {
   await mkdir(privateDir, { mode: 0o700 })
   await mkdir(results, { mode: 0o700 })
   const { prek: _declared, vaultParent: _account, ...declared } = input
-  const run = { ...declared, excluded, build, bun, git, id, root, privateDir, results, vault, ...(vaultParent ? { vaultParent } : {}) }
+  const run = { ...declared, excluded, build, bun, git, id, root, privateDir, results, vault,
+    ...(vaultParent ? { vaultParent } : {}), ...(accountVault ? { accountVault } : {}) }
   const start = await fingerprint(run)
   if (!start.clean || start.pin !== run.pin || start.runtime !== run.bunSha256)
     throw new Error("Prepared source/runtime does not match the declared clean inputs")

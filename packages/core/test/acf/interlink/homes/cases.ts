@@ -2,6 +2,7 @@
 import path from "node:path"
 import { copySuites, isNSuite, isSuite, ordinaryVaultSuite, preKSuites, type Suite } from "../../../../../cli/script/interlink-homes-suites"
 import { meets } from "../peer/h/verdicts"
+import { type Release, releaseAccountVault } from "./account-vault"
 import { requireFact, session, tool } from "./assert"
 import { collectorCorpus, corpusRows, unrecordedLaunch, unrecordedRows } from "./collector-corpus"
 import { passiveCorpusEvidence } from "./collector-passive"
@@ -537,15 +538,29 @@ async function execute(suite: Suite, file: string) {
     ...(model ? [{ kind: "text" as const, bytes: model.password }] : []),
     ...(await vaultCredentials(run)),
   ], artifacts, prekEnd)
+  // The ordinary custody smoke releases its own account-folder vault last: after the report is published (its
+  // credential scan reads the vault's keys) and only when teardown left nothing unresolved, so no child of this run
+  // can still hold it. The record is this run's evidence of the release (CP-ocp-115 32).
+  let vaultRelease: Release | undefined
+  if (suite === ordinaryVaultSuite && run.vaultParent !== undefined) {
+    vaultRelease = report.teardown.unresolved === 0
+      ? await releaseAccountVault(run.vaultParent, run.vault).catch((error): Release => ({
+          outcome: "kept", reason: "error before any effect", problems: [], planned: [], removed: [],
+          error: error instanceof Error ? error.message : String(error),
+        }))
+      : { outcome: "kept", reason: "teardown unresolved", problems: [], planned: [], removed: [] }
+    await writeNew(path.join(run.results, "vault-release.json"), { at: Date.now(), parent: run.vaultParent, vault: run.vault, ...vaultRelease })
+  }
   console.log(
     JSON.stringify({
       suite,
       stable: report.stable,
       teardown: report.teardown,
       cases: report.result.map(({ id, result }) => ({ id, result })),
+      ...(vaultRelease ? { vaultRelease: vaultRelease.outcome } : {}),
     }),
   )
-  process.exitCode = report.complete ? 0 : 1
+  process.exitCode = report.complete && (!vaultRelease || vaultRelease.outcome === "removed") ? 0 : 1
 }
 
 if (import.meta.main) {

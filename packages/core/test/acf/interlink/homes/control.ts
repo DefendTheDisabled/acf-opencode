@@ -619,5 +619,7 @@ export async function loadRun(file: string, accountVault = false) {
   // Before anything is allocated: an account-folder vault belongs to exactly that suite, on Windows.
   if ((input.vaultParent !== undefined) !== accountVault || (accountVault && process.platform !== "win32"))
     throw new Error("The account-folder fixture vault belongs to Windows' ordinary custody smoke only")
-  return allocate(input)
+  // N's own read-only parent-folder walk, loaded only for that run (CP-ocp-114 2.1).
+  const custody = accountVault ? (await import("../../../../src/acf/interlink/network/store")).custody : undefined
+  return allocate(input, custody)
 }
