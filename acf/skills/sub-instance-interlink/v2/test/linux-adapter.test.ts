@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { type AddressInfo, createServer } from "node:net"
-import { LINUX_ONLY, type FolderAboveFacts, type ProcIo, type RawEpoch, type RootFacts, assertLinuxFolderAbove, assertLinuxHost,
+import { LINUX_ONLY, type FolderAboveFacts, LinuxScratchRefusal, type ProcIo, type RawEpoch, type RootFacts, assertLinuxFolderAbove, assertLinuxHost,
   assertPrivateLinuxRoot, coveringFileSystem, linuxEpoch, linuxEpochFrom, linuxFoldersAbove, linuxHost, linuxListeners, linuxProcess,
   linuxRecordVerdict, parseLinuxCmdline, parseLinuxStat, parseSsListeners, requireLinuxFoldersAbove, requirePrivateLinuxRoot,
   sampleLinuxProcess, writerEpochVerdict } from "../linux.ts"
@@ -260,7 +260,7 @@ describe("private scratch root", () => {
 
 describe("folders above the private scratch base", () => {
   const LEVEL = "/var/tmp/acf-1000"
-  const facts: FolderAboveFacts = { directory: true, uid: UID, mode: 0o40755 }
+  const facts: FolderAboveFacts = { directory: true, uid: UID, gid: UID, mode: 0o40755 }
   test("every folder from the base's parent up to / is checked, nearest first", () => {
     expect(linuxFoldersAbove(`${LEVEL}/interlink`)).toEqual([LEVEL, "/var/tmp", "/var", "/"])
     expect(linuxFoldersAbove("/shared/me/interlink")).toEqual(["/shared/me", "/shared", "/"])
@@ -279,6 +279,22 @@ describe("folders above the private scratch base", () => {
     expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, uid: 1001 }, UID)).toThrow("owned by another user")
     expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, uid: 1001, mode: 0o41777 }, UID)).toThrow("owned by another user")
     expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, directory: false }, UID)).toThrow("symlink or not a directory")
+    for (const refusal of [() => assertLinuxFolderAbove(LEVEL, { ...facts, mode: 0o40777 }, UID), () => linuxFoldersAbove("interlink"),
+      () => assertPrivateLinuxRoot("/var/tmp/x", { real: "/var/tmp/x", directory: true, uid: UID, mode: 0o40700, filesystem: 0x01021997, mountType: "9p" }, UID)])
+      expect(refusal).toThrow(LinuxScratchRefusal) // a refusal, as distinct from a failed inspection
+  })
+  test("only your own folder that only its group can write is offered chmod g-w, with its gid", () => {
+    const remedy = (path: string, gid: number) => `${path}, above the scratch base, is yours, but its group (gid ${gid}) can write it and it is not sticky`
+    for (const mode of [0o40775, 0o40770, 0o42775]) {
+      expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, gid: 1234, mode }, UID)).toThrow(remedy(LEVEL, 1234))
+      expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, gid: 1234, mode }, UID)).toThrow(`run chmod g-w '${LEVEL}'`)
+    }
+    expect(() => assertLinuxFolderAbove("/srv/o'brien", { ...facts, mode: 0o40775 }, UID)).toThrow(`run chmod g-w '/srv/o'\\''brien'`)
+    // Root's group-writable folder (Debian's root:staff 2775 /usr/local), and your own folder others can write: no chmod offered.
+    for (const [uid, mode] of [[0, 0o42775], [0, 0o40775], [UID, 0o40777], [UID, 0o40757]] as const) {
+      const refusal = (() => { try { assertLinuxFolderAbove("/usr/local", { ...facts, uid, gid: 50, mode }, UID) } catch (error) { return (error as Error).message } })()
+      expect(refusal).toBe("/usr/local, above the scratch base, is writable by group or others and not sticky, so they could rename or replace the base below it.")
+    }
   })
 })
 
@@ -356,7 +372,9 @@ describe.skipIf(process.platform !== "linux")("live Linux", () => {
       await requireLinuxFoldersAbove(base)
       for (const folder of [c, b, a]) { // the base's parent, grandparent and great-grandparent
         chmodSync(folder, 0o770)
-        await expect(requireLinuxFoldersAbove(base)).rejects.toThrow(`${folder}, above the scratch base, is writable by group or others and not sticky`)
+        await expect(requireLinuxFoldersAbove(base)).rejects.toThrow(
+          `${folder}, above the scratch base, is yours, but its group (gid ${statSync(folder).gid}) can write it and it is not sticky`)
+        await expect(requireLinuxFoldersAbove(base)).rejects.toThrow(`run chmod g-w '${folder}'`)
         expect(statSync(folder).mode & 0o7777).toBe(0o770)
         chmodSync(folder, 0o1770)
         await requireLinuxFoldersAbove(base)

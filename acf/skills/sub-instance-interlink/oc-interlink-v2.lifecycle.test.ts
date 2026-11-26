@@ -9,14 +9,15 @@ import { homedir } from "node:os"
 import { basename, dirname, join, parse } from "node:path"
 import { type HomeState, type Identity, type ServerLease, DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, VIEWER_STATE_HOME_ENV,
   LockConflict, acquireLock, assertFreshHome, canonicalJson, currentServer, ensureStateRoot, homeDirectory, nativeFile, readHome, releaseLock, saveHome,
-  scratchHome, scratchRoot, stateRoot, validateHomeState, withLock } from "./v2/state.ts"
+  scratchHome, scratchRoot, scratchSetupProblem, stateRoot, validateHomeState, withLock } from "./v2/state.ts"
 import { type Runtime, type ProcessRow, LifecycleError, accepts, childMatches, commandMatches, connectScratch, handoffScratch, killOwnedTree, ownedTree,
   lifecycleReceipt, predecessorsDead, recoverScratch, retireScratch, retirementAuthority, runnerCommand, scratchEnvironment,
   serveScratch, serverRunner, serviceCommand, windowsTokens } from "./v2/lifecycle.ts"
 import { Target, bootInfo } from "./v2/target.ts"
 import { ContractError, record } from "./v2/wire.ts"
 import { bunArgv, nativeArgv } from "./v2/source.ts"
-import { linuxProcess } from "./v2/linux.ts"
+import { LinuxScratchRefusal, linuxProcess, requireLinuxFoldersAbove } from "./v2/linux.ts"
+import { PowerShellPolicyError } from "./v2/windows.ts"
 import { describeService } from "./v2/query.ts"
 import { collectHome, main, parseArgs, sendHome } from "./oc-interlink-v2.ts"
 import { ROOT, TEST_ROOT, assistant, fixtureBuild, fixtureLaunch, fixtureScope, idle, memoryTransport, user } from "./v2/test/fixtures.ts"
@@ -378,6 +379,16 @@ describe("C3 confinement, source command grammar and secret boundary", () => {
     } finally { for (const [key, value] of prior) value === undefined ? delete process.env[key] : process.env[key] = value }
     expect(existsSync(parent)).toBe(false)
   })
+  test("only a refusal or a missing folder gets the setup pointer; a failed inspection or probe does not", () => {
+    const missing = Object.assign(new Error("scratch root does not exist: /var/tmp/x"), { code: "ENOENT" })
+    for (const error of [new ContractError("put it inside a private base"), new LinuxScratchRefusal("scratch root must be mode 0700"), missing,
+      new Error("not a private Windows directory: C:\\x; its ACL allows S-1-1-0."), new Error("cannot prove a private Windows directory: C:\\x; require a local fixed NTFS/ReFS folder")])
+      expect(scratchSetupProblem(error)).toBe(true)
+    for (const error of [new Error("Windows private-directory probe did not complete the batch; no folder-specific evidence is available"),
+      new Error("private directory ownership, ACL or local drive could not be proved"), new PowerShellPolicyError(),
+      Object.assign(new Error("cannot inspect /var/tmp/x, above the scratch base: EACCES"), { code: "EACCES" }), "not an Error"])
+      expect(scratchSetupProblem(error)).toBe(false)
+  })
   test("a fresh home admits only its seed and contained config, before any launch", async () => {
     const home = join(scope.scratch, `fresh-${randomUUID()}`)
     const database = join(home, "share", "fixture.db")
@@ -637,6 +648,10 @@ describe("one home across callers, exact binding and crash-safe spawn admission"
     expect(changed.control.spawns).toEqual([])
   })
   linuxTest("Q6 Linux production scratch privacy rejects each 0750 boundary, and a folder above the base group can write without the sticky bit, before parsing marker or ledger", async () => {
+    // The production walk below also covers TEST_ROOT and every folder above it, which the runner chose: check that first.
+    await requireLinuxFoldersAbove(dirname(scope.root)).catch((error: unknown) => {
+      throw new Error(`test precondition, not a product failure (see "Shipped tests" in references/instance-lifecycle-v2.md): ${error instanceof Error ? error.message : String(error)}`)
+    })
     const f = await fixture()
     const folders = [scope.root, scope.scratch, f.home]
     const marker = join(f.home, "test-root-owner.json"), ledger = join(homeDirectory(f.home), "servers.json")
@@ -660,7 +675,8 @@ describe("one home across callers, exact binding and crash-safe spawn admission"
       const above = dirname(scope.root), aboveMode = (await stat(above)).mode & 0o7777
       try {
         await chmod(above, 0o770)
-        await expect(scratchHome(f.home)).rejects.toThrow(`${above}, above the scratch base, is writable by group or others and not sticky`)
+        await expect(scratchHome(f.home)).rejects.toThrow(`${above}, above the scratch base, is yours, but its group (gid ${(await stat(above)).gid}) can write it`)
+        await expect(scratchHome(f.home)).rejects.toThrow(`run chmod g-w '${above}'`)
         await expect(scratchHome(f.home)).rejects.toThrow(SCRATCH_ROOT_ENV) // the refusal says how to set up instead
         await chmod(scope.root, 0o750) // the base's own verdict is reported before the folders above it
         try { await expect(scratchHome(f.home)).rejects.toThrow("mode 0700") } finally { await chmod(scope.root, 0o700) }
