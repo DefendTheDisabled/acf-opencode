@@ -16,8 +16,8 @@ import { type Runtime, type ProcessRow, LifecycleError, accepts, childMatches, c
 import { Target, bootInfo } from "./v2/target.ts"
 import { ContractError, record } from "./v2/wire.ts"
 import { bunArgv, nativeArgv } from "./v2/source.ts"
-import { LinuxScratchRefusal, linuxProcess, requireLinuxFoldersAbove } from "./v2/linux.ts"
-import { PowerShellPolicyError } from "./v2/windows.ts"
+import { LinuxScratchRefusal, assertLinuxFolderAbove, linuxProcess, requireLinuxFoldersAbove } from "./v2/linux.ts"
+import { PowerShellPolicyError, WindowsPrivacyRefusal } from "./v2/windows.ts"
 import { describeService } from "./v2/query.ts"
 import { collectHome, main, parseArgs, sendHome } from "./oc-interlink-v2.ts"
 import { ROOT, TEST_ROOT, assistant, fixtureBuild, fixtureLaunch, fixtureScope, idle, memoryTransport, user } from "./v2/test/fixtures.ts"
@@ -380,12 +380,15 @@ describe("C3 confinement, source command grammar and secret boundary", () => {
     expect(existsSync(parent)).toBe(false)
   })
   test("only a refusal or a missing folder gets the setup pointer; a failed inspection or probe does not", () => {
-    const missing = Object.assign(new Error("scratch root does not exist: /var/tmp/x"), { code: "ENOENT" })
-    for (const error of [new ContractError("put it inside a private base"), new LinuxScratchRefusal("scratch root must be mode 0700"), missing,
-      new Error("not a private Windows directory: C:\\x; its ACL allows S-1-1-0."), new Error("cannot prove a private Windows directory: C:\\x; require a local fixed NTFS/ReFS folder")])
+    const verdict = (() => { try { assertLinuxFolderAbove("/srv/x", { directory: true, uid: 1, gid: 1, mode: 0o40777 }, 1000) } catch (error) { return error } })()
+    for (const error of [verdict, new LinuxScratchRefusal("scratch root must be mode 0700"), new WindowsPrivacyRefusal("not a private Windows directory: C:\\x")])
       expect(scratchSetupProblem(error)).toBe(true)
-    for (const error of [new Error("Windows private-directory probe did not complete the batch; no folder-specific evidence is available"),
-      new Error("private directory ownership, ACL or local drive could not be proved"), new PowerShellPolicyError(),
+    // The shapes a failed probe or inspection takes: unusable Windows evidence is a ContractError, a one-folder Windows probe
+    // that never ran has a refusal's text, and an ENOENT from the mount table is not a missing scratch folder.
+    for (const error of [new ContractError("private directory ownership, ACL or local drive could not be proved"),
+      new Error("cannot prove a private Windows directory: C:\\x; require a local fixed NTFS/ReFS folder"),
+      new Error("Windows private-directory probe did not complete the batch; no folder-specific evidence is available"), new PowerShellPolicyError(),
+      Object.assign(new Error("ENOENT: no such file or directory, open '/proc/self/mountinfo'"), { code: "ENOENT" }),
       Object.assign(new Error("cannot inspect /var/tmp/x, above the scratch base: EACCES"), { code: "EACCES" }), "not an Error"])
       expect(scratchSetupProblem(error)).toBe(false)
   })
@@ -650,7 +653,7 @@ describe("one home across callers, exact binding and crash-safe spawn admission"
   linuxTest("Q6 Linux production scratch privacy rejects each 0750 boundary, and a folder above the base group can write without the sticky bit, before parsing marker or ledger", async () => {
     // The production walk below also covers TEST_ROOT and every folder above it, which the runner chose: check that first.
     await requireLinuxFoldersAbove(dirname(scope.root)).catch((error: unknown) => {
-      throw new Error(`test precondition, not a product failure (see "Shipped tests" in references/instance-lifecycle-v2.md): ${error instanceof Error ? error.message : String(error)}`)
+      throw new Error(`test precondition could not be established (see "Shipped tests" in references/instance-lifecycle-v2.md): ${error instanceof Error ? error.message : String(error)}`)
     })
     const f = await fixture()
     const folders = [scope.root, scope.scratch, f.home]
@@ -676,7 +679,7 @@ describe("one home across callers, exact binding and crash-safe spawn admission"
       try {
         await chmod(above, 0o770)
         await expect(scratchHome(f.home)).rejects.toThrow(`${above}, above the scratch base, is yours, but its group (gid ${(await stat(above)).gid}) can write it`)
-        await expect(scratchHome(f.home)).rejects.toThrow(`run chmod g-w '${above}'`)
+        await expect(scratchHome(f.home)).rejects.toThrow(`run chmod g-w '${above.replaceAll("'", "'\\''")}'`) // shell-quoted
         await expect(scratchHome(f.home)).rejects.toThrow(SCRATCH_ROOT_ENV) // the refusal says how to set up instead
         await chmod(scope.root, 0o750) // the base's own verdict is reported before the folders above it
         try { await expect(scratchHome(f.home)).rejects.toThrow("mode 0700") } finally { await chmod(scope.root, 0o700) }

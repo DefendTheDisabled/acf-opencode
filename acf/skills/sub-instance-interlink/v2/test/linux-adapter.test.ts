@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { type AddressInfo, createServer } from "node:net"
-import { LINUX_ONLY, type FolderAboveFacts, LinuxScratchRefusal, type ProcIo, type RawEpoch, type RootFacts, assertLinuxFolderAbove, assertLinuxHost,
+import { LINUX_ONLY, type FolderAboveFacts, LinuxScratchRefusal, missingScratchFolder, type ProcIo, type RawEpoch, type RootFacts, assertLinuxFolderAbove, assertLinuxHost,
   assertPrivateLinuxRoot, coveringFileSystem, linuxEpoch, linuxEpochFrom, linuxFoldersAbove, linuxHost, linuxListeners, linuxProcess,
   linuxRecordVerdict, parseLinuxCmdline, parseLinuxStat, parseSsListeners, requireLinuxFoldersAbove, requirePrivateLinuxRoot,
   sampleLinuxProcess, writerEpochVerdict } from "../linux.ts"
@@ -282,6 +282,7 @@ describe("folders above the private scratch base", () => {
     for (const refusal of [() => assertLinuxFolderAbove(LEVEL, { ...facts, mode: 0o40777 }, UID), () => linuxFoldersAbove("interlink"),
       () => assertPrivateLinuxRoot("/var/tmp/x", { real: "/var/tmp/x", directory: true, uid: UID, mode: 0o40700, filesystem: 0x01021997, mountType: "9p" }, UID)])
       expect(refusal).toThrow(LinuxScratchRefusal) // a refusal, as distinct from a failed inspection
+    expect(missingScratchFolder(Object.assign(new Error("ENOENT"), { code: "ENOENT" }))).toBe(false) // only the walk and root checks mark one
   })
   test("only your own folder that only its group can write is offered chmod g-w, with its gid", () => {
     const remedy = (path: string, gid: number) => `${path}, above the scratch base, is yours, but its group (gid ${gid}) can write it and it is not sticky`
@@ -360,6 +361,7 @@ describe.skipIf(process.platform !== "linux")("live Linux", () => {
     try {
       const missing = await requirePrivateLinuxRoot(`${outer}/missing`).catch((error: unknown) => error)
       expect(missing).toMatchObject({ code: "ENOENT", message: `scratch root does not exist: ${outer}/missing` }) // callers still see ENOENT
+      expect(missingScratchFolder(missing)).toBe(true)
     }
     finally { rmSync(outer, { recursive: true, force: true }) }
   })
@@ -384,7 +386,9 @@ describe.skipIf(process.platform !== "linux")("live Linux", () => {
       expect(statSync(wrapper).mode & 0o7777).toBe(0o700)
       symlinkSync(c, `${b}/link`)
       await expect(requireLinuxFoldersAbove(`${b}/link/interlink`)).rejects.toThrow(`${b}/link, above the scratch base, is a symlink`)
-      await expect(requireLinuxFoldersAbove(`${b}/missing/interlink`)).rejects.toMatchObject({ code: "ENOENT", message: `${b}/missing, above the scratch base, does not exist.` })
+      const gone = await requireLinuxFoldersAbove(`${b}/missing/interlink`).catch((error: unknown) => error)
+      expect(gone).toMatchObject({ code: "ENOENT", message: `${b}/missing, above the scratch base, does not exist.` })
+      expect(missingScratchFolder(gone)).toBe(true)
     } finally { rmSync(wrapper, { recursive: true, force: true }) }
   })
 })

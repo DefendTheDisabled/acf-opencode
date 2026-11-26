@@ -71,6 +71,8 @@ export async function checkPowerShellPolicy(shell: string): Promise<void> {
 }
 
 type PrivateDirectory = { folder: string; protectedRoot: boolean }
+/** The probe inspected a folder and it does not qualify, as distinct from a probe that failed or returned unusable evidence. */
+export class WindowsPrivacyRefusal extends Error {}
 
 // Sample all requested boundaries in one bounded process, without sharing filesystem evidence across folders.
 // This is a cooperating-operator check, not a handle-bound defence against concurrent path replacement.
@@ -82,7 +84,7 @@ export async function requirePrivateWindowsDirectories(directories: readonly Pri
       "private directory must be an absolute local drive path")
     return { folder: folder.replace(/\//g, "\\").replace(/\\+$/, ""), protectedRoot }
   })
-  const unavailable = ({ folder, protectedRoot }: PrivateDirectory) => new Error(
+  const unavailable = ({ folder, protectedRoot }: PrivateDirectory, Kind: new (message: string) => Error = Error) => new Kind(
     `cannot prove a private Windows directory: ${folder}; require a local fixed NTFS/ReFS folder owned by you, with only your SID, SYSTEM and optionally built-in Administrators allowed${protectedRoot ? " and inheritance disabled" : ""}`)
   const evidence = await windowsProof("acl", { folders }, shell).catch((error: unknown) => {
     if (error instanceof PowerShellPolicyError) throw error
@@ -93,8 +95,8 @@ export async function requirePrivateWindowsDirectories(directories: readonly Pri
   const refused = typeof result?.refused === "number" && Number.isInteger(result.refused) ? directories[result.refused] : undefined
   if (refused && result) {
     if (Object.keys(result).length === 2 && typeof result.otherSid === "string" && /^S-\d+(?:-\d+){2,15}$/.test(result.otherSid))
-      throw new Error(`not a private Windows directory: ${refused.folder}; its ACL allows ${result.otherSid}. Prepare a new owner/SYSTEM-only directory; do not change another folder's permissions.`)
-    throw unavailable(refused)
+      throw new WindowsPrivacyRefusal(`not a private Windows directory: ${refused.folder}; its ACL allows ${result.otherSid}. Prepare a new owner/SYSTEM-only directory; do not change another folder's permissions.`)
+    throw unavailable(refused, WindowsPrivacyRefusal)
   }
   demand(result && Object.keys(result).length === 1 && result.checked === directories.length,
     "private directory ownership, ACL or local drive could not be proved")

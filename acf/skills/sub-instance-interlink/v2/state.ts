@@ -7,11 +7,11 @@ import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
-import { ContractError, demand, record, sid, stable } from "./wire.ts"
+import { demand, record, sid, stable } from "./wire.ts"
 import { validateWatchWindow } from "../watch-window.ts"
-import { PowerShellPolicyError, requirePrivateWindowsDirectories, windowsProof } from "./windows.ts"
-import { type LinuxHost, LinuxScratchRefusal, assertLinuxHost, linuxEpoch, linuxProcess, linuxRecordVerdict, requireLinuxFoldersAbove,
-  requireLocalLinuxPaths, requirePrivateLinuxRoot, validLinuxBootId, writerEpochVerdict } from "./linux.ts"
+import { PowerShellPolicyError, WindowsPrivacyRefusal, requirePrivateWindowsDirectories, windowsProof } from "./windows.ts"
+import { type LinuxHost, LinuxScratchRefusal, assertLinuxHost, linuxEpoch, linuxProcess, linuxRecordVerdict, missingScratchFolder,
+  requireLinuxFoldersAbove, requireLocalLinuxPaths, requirePrivateLinuxRoot, validLinuxBootId, writerEpochVerdict } from "./linux.ts"
 
 export const DRIVER = fileURLToPath(new URL("../oc-interlink-v2.ts", import.meta.url))
 export const STATE_ROOT_ENV = "OPENCODE_INTERLINK_V2_STATE_ROOT"
@@ -648,9 +648,10 @@ export function validateHomeState(value: unknown): HomeState {
   return item as HomeState
 }
 const provedPrivateWindows = new Set<string>()
+const SCRATCH_SETUP = `For a new scratch home, set up the folders as "Owned scratch homes" in the sub-instance-interlink skill's references/instance-lifecycle-v2.md shows, or set ${SCRATCH_ROOT_ENV} to a scratch parent inside a private base of your own; an existing home keeps the scratch root it was recorded under.`
 async function requireScratchPrivacy(parent: string, home: string): Promise<void> {
   const base = dirname(parent)
-  demand(base !== parse(parent).root, `put ${SCRATCH_ROOT_ENV} inside a private base folder, not directly under the drive/filesystem root`)
+  demand(base !== parse(parent).root, `put ${SCRATCH_ROOT_ENV} inside a private base folder, not directly under the drive/filesystem root. ${SCRATCH_SETUP}`)
   if (process.platform === "linux") {
     // The base's own verdicts come first: on a Windows drive such as /mnt/c the filesystem is the reason to report, not
     // the permissions of the folders above it.
@@ -667,16 +668,15 @@ async function requireScratchPrivacy(parent: string, home: string): Promise<void
     }
   }
 }
-/** Whether a privacy-check error says the folders are not set up as required (a refusal, or a missing folder), as distinct
- * from an inspection or probe that failed. Only those get the setup pointer. Windows refusals are matched by their text. */
+/** Whether a privacy-check error says a folder was inspected and is not set up as required, or does not exist, as distinct
+ * from an inspection or probe that failed or returned unusable evidence. Only those get the setup pointer. */
 export function scratchSetupProblem(error: unknown): boolean {
-  return error instanceof ContractError || error instanceof LinuxScratchRefusal || record(error)?.code === "ENOENT" ||
-    (error instanceof Error && /^(?:not a|cannot prove a) private Windows directory: /.test(error.message))
+  return error instanceof LinuxScratchRefusal || error instanceof WindowsPrivacyRefusal || missingScratchFolder(error)
 }
 // A refusal says how to set the folders up, not only what is wrong. The same error object is rethrown: callers tell a
-// ContractError (a refusal) from I/O failure by its class, and a disappearance by its ENOENT code.
+// ContractError from I/O failure by its class, and a disappearance by its ENOENT code.
 const scratchSetupRefusal = (error: unknown): never => {
-  if (error instanceof Error && scratchSetupProblem(error)) error.message = `${error.message} For a new scratch home, set up the folders as "Owned scratch homes" in the sub-instance-interlink skill's references/instance-lifecycle-v2.md shows, or set ${SCRATCH_ROOT_ENV} to a scratch parent inside a private base of your own; an existing home keeps the scratch root it was recorded under.`
+  if (error instanceof Error && scratchSetupProblem(error)) error.message = `${error.message} ${SCRATCH_SETUP}`
   throw error
 }
 export async function scratchHome(home: string, database?: string): Promise<{ home: string; database: string }> {
