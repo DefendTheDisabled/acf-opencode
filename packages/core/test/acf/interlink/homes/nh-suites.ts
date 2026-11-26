@@ -16,8 +16,9 @@ import { bindingCause, copyBesideCause } from "./n-operands"
 import { heldLockReading, leaseRecords, ownLinks, requireUnchanged, thenCleanup, vaultFiles } from "./n-suites"
 import {
   activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, busyFreeLockProblems, busyHeldProblems, busyWait, C20,
-  c20Verdict, type Cut, environmentProblems, fencedCuts, HELPER_KIND_HOLDER, helperExitProblems, LEASE_WINDOW_MS, leaseLockProblems,
-  neverPresent, nthRows, REAL_HELPER_LANE, REGISTRATION_WATCH, storeBusyCause, TIMING_STARTS, type TimingSample, timingSample,
+  C20_RECORD, c20Record, type Cut, environmentProblems, fencedCuts, HELPER_KIND_HOLDER, helperExitProblems, LEASE_WINDOW_MS,
+  leaseLockProblems, neverPresent, nthRows, REAL_HELPER_LANE, REGISTRATION_WATCH, storeBusyCause, TIMING_STARTS, type TimingSample,
+  type TimingStart, timingSample,
 } from "./nh-operands"
 import { watchPresence } from "./presence"
 import { CaseInconclusive, digest } from "./report"
@@ -149,9 +150,10 @@ async function noTestHome(kit: NthKit) {
   try {
     await functionalRows(kit, a, samples, sampled)
   } finally {
+    // Observational numbers only: no summary or verdict over them is written here.
     await record(homes, "nth-samples", {
       informational: "no C20 verdict here: ordinary load claim, no timing credit (the verdict is h-no-test-home-timing's)",
-      clock: "child monotonic, integer ms", starts: timed, summary: c20Verdict(samples),
+      clock: "child monotonic, integer ms", starts: timed,
     }).catch(() => undefined)
   }
 }
@@ -331,33 +333,69 @@ async function functionalRows(kit: NthKit, a: Home, samples: TimingSample[], sam
  * C20 alone, under an exclusive timing claim: enrolled A started launcher-shaped `TIMING_STARTS` times, each an active
  * start that keeps its lease and reads links on, stopped between; each start's one binding-check window is a sample.
  */
+/**
+ * One C20 start, recorded as it goes: attempted when pushed, its fenced stream and sample once started, completed only
+ * once active, linked and gracefully stopped. A failure is kept on the entry and rethrown.
+ */
+async function timedStart(kit: NthKit, a: Home, starts: TimingStart[]) {
+  const entry: TimingStart = { start: starts.length + 1, completed: false }
+  starts.push(entry)
+  try {
+    const started = await shapedStart(kit.homes, a)
+    Object.assign(entry, { pid: started.child.process.pid, birth: started.child.birth ?? null, readyMs: started.readyMs,
+      cuts: started.cuts, sample: timingSample(started.cuts) })
+    await thenCleanup(() => stopped(kit.homes, started.child), async () => {
+      problemsFact(activeProblems(started.trace), "The start was not an active, leased start")
+      const own = await ownLinks(a, "a", kit.model, `FixtureNTHTiming${entry.start}`)
+      requireFact(own.links.type === "on", `The active start's links line read ${JSON.stringify(own.links)}, not on`)
+    })
+    entry.completed = true
+  } catch (error) {
+    entry.failure = error instanceof Error ? error.message : String(error)
+    throw error
+  }
+}
+
+/**
+ * C20 alone, under an exclusive timing claim: enrolled A started launcher-shaped `TIMING_STARTS` times, each an active
+ * start that keeps its lease and reads links on, stopped between; each start's one binding-check window is a sample.
+ * The private record `C20_RECORD` keeps every attempted start and the verdict the official row reports; on a pass its
+ * SHA-256 is the row's `recordSha256` fact.
+ */
 async function noTestHomeTiming(kit: NthKit) {
   const { homes, attempt } = kit
   const { a } = await provision(kit, false)
   await enrolled(kit, a)
-  const samples: TimingSample[] = []
-  const starts: { readonly start: number; readonly pid: number; readonly readyMs: number; readonly sample: TimingSample }[] = []
+  const starts: TimingStart[] = []
+  const file = path.join(homes.run.privateDir, `${C20_RECORD}.json`)
   await attempt(rows.timing, async () => {
+    let failure: string | undefined
+    let judged: ReturnType<typeof c20Record> | undefined
     try {
-      for (let index = 0; index < TIMING_STARTS; index++) {
-        const started = await activeStart(kit, a, "a", `FixtureNTHTiming${index}`, samples)
-        starts.push({ start: index + 1, pid: started.child.process.pid, readyMs: started.readyMs, sample: started.sample })
-        await stopped(homes, started.child)
-      }
+      for (let index = 0; index < TIMING_STARTS; index++) await timedStart(kit, a, starts)
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+      throw error
     } finally {
-      // Every start taken is reported, whatever ended the loop.
-      await record(homes, "nth-c20-timing", {
+      judged = c20Record(starts, failure)
+      const written = record(homes, C20_RECORD, {
+        suite: "h-no-test-home-timing", row: rows.timing.id, run: homes.run.id,
         bound: { spanMaxMs: C20.spanMaxMs, spanNoneMs: C20.spanNoneMs, minSamples: C20.minSamples, holdBounded: false },
-        clock: "child monotonic, integer ms", planned: TIMING_STARTS, starts, verdict: c20Verdict(samples),
+        clock: "child monotonic, integer ms; span = binding-checked minus binding-check, hold = binding-checked minus guard-acquired",
+        planned: TIMING_STARTS, ...judged, starts,
       })
+      // The record of a failed schedule is best effort; the case's own failure is what stands.
+      await (failure === undefined ? written : written.catch(() => undefined))
     }
-    const verdict = c20Verdict(samples)
-    if (verdict.result === "inconclusive") throw new CaseInconclusive(`C20: ${verdict.reason}`)
-    requireFact(verdict.result === "passed", `C20: ${verdict.reason}`)
+    const recordSha256 = digest(await readFile(file))
+    const verdict = judged!.verdict
+    if (verdict.result === "inconclusive") throw new CaseInconclusive(`C20: ${verdict.reason} (record ${C20_RECORD}.json sha256 ${recordSha256})`)
+    requireFact(verdict.result === "passed", `C20: ${verdict.reason} (record ${C20_RECORD}.json sha256 ${recordSha256})`)
     return proved(undefined, `C20 on ${verdict.samples} active launcher-shaped starts: ${verdict.reason}`,
       "Each window is one binding check, its completion and the one guard cut between them, in the child's own clock; " +
-        "the hold is reported, not bounded",
-      { samples: verdict.samples, spanMaxMs: verdict.spanMaxMs ?? -1, holdMaxMs: verdict.holdMaxMs ?? -1 })
+        "the hold is reported, not bounded. The private record keeps every start's fenced cut stream and the same verdict",
+      { samples: verdict.samples, spanMaxMs: verdict.spanMaxMs ?? -1, holdMaxMs: verdict.holdMaxMs ?? -1,
+        attempted: judged!.attempted, completed: judged!.completed, record: `${C20_RECORD}.json`, recordSha256 })
   })
 }
 

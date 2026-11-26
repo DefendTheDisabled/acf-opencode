@@ -6,7 +6,7 @@ import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/netw
 import { homeEnv, homeRoots, launcherEnv, launcherShapeProblems, profileFolder } from "./manifest"
 import {
   activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, busyFreeLockProblems, busyHeldProblems, busyWait, C20,
-  c20Verdict, type Cut, environmentProblems, fencedCuts, helperExitProblems, leaseLockProblems, neverPresent, nthSchedule,
+  c20Record, c20Verdict, type Cut, environmentProblems, fencedCuts, helperExitProblems, leaseLockProblems, neverPresent, nthSchedule,
   REGISTRATION_WATCH, storeBusyCause, TIMING_STARTS, timingSample, type TimingSample,
 } from "./nh-operands"
 
@@ -173,6 +173,24 @@ test("C20's verdict: pass at 250 ms, fail above it or at 1 s, no verdict below f
   expect(c20Verdict(five(C20.spanNoneMs)).reason).toContain("reached 1000 ms")
   expect(c20Verdict(five(4).slice(0, 4)).result).toBe("inconclusive")
   expect(c20Verdict([...five(4), { type: "inconclusive", reason: "two checks" }]).result).toBe("inconclusive")
+})
+
+test("C20's record: the official row's verdict, over completed starts only; a schedule that did not complete never passes", () => {
+  const sample = (spanMs: number): TimingSample => ({ type: "sample", spanMs, holdMs: 1, check: 1, checked: 3, guard: 2 })
+  const done = (start: number, spanMs = 5) => ({ start, completed: true, sample: sample(spanMs) })
+  const six = [1, 2, 3, 4, 5, 6].map((start) => done(start))
+  expect(c20Record(six, undefined)).toMatchObject({ attempted: 6, completed: 6, verdict: { result: "passed", official: "passed" } })
+  // Six good samples, but the sixth start's links read failed after its sample: the record is failed, like the row.
+  const broken = [...six.slice(0, 5), { start: 6, completed: false, sample: sample(5), failure: "links line read failed" }]
+  expect(c20Record(broken, "links line read failed")).toMatchObject({ attempted: 6, completed: 5,
+    verdict: { result: "failed", official: "failed", reason: "the schedule did not complete: links line read failed" } })
+  // An incomplete start is never a sample even when the run ended: four completed starts are too few.
+  expect(c20Record([...six.slice(0, 4), { start: 5, completed: false, sample: sample(5) }], undefined).verdict)
+    .toMatchObject({ result: "inconclusive", official: "invalidated" })
+  expect(c20Record(six.map((start, index) => (index === 2 ? done(3, 251) : start)), undefined).verdict)
+    .toMatchObject({ result: "failed", official: "failed" })
+  // A completed start with no sample recorded is an unbound window: no verdict.
+  expect(c20Record([...six.slice(0, 5), { start: 6, completed: true }], undefined).verdict.result).toBe("inconclusive")
 })
 
 test("the child's environment report: exactly one, test home and config folder absent, home folder the run's profile", () => {

@@ -211,6 +211,40 @@ export function c20Verdict(samples: readonly TimingSample[]) {
   return { ...verdict, samples: bound.length, spanMaxMs, holdMaxMs }
 }
 
+/** The timing suite's private record (`<privateDir>/nth-c20-timing.json`); its SHA-256 is the timing row's `recordSha256`. */
+export const C20_RECORD = "nth-c20-timing"
+
+/**
+ * One attempted C20 start, as the timing record keeps it: completed only once active, linked and stopped; its whole
+ * fenced cut stream and child-clock values, so each span and hold can be recomputed from the record alone.
+ */
+export type TimingStart = {
+  start: number
+  completed: boolean
+  pid?: number
+  birth?: unknown
+  readyMs?: number
+  sample?: TimingSample
+  cuts?: readonly Cut[]
+  failure?: string
+}
+
+/**
+ * The C20 record's counts and verdict, which is the official row's own: judged over completed starts only, and a
+ * schedule that did not complete is failed whatever its samples. `official` is the row's result for that verdict.
+ */
+export function c20Record(starts: readonly TimingStart[], failure: string | undefined) {
+  const completed = starts.filter((start) => start.completed)
+  const verdict = failure !== undefined
+    ? { result: "failed" as const, reason: `the schedule did not complete: ${failure}` }
+    : c20Verdict(completed.map((start): TimingSample => start.sample ?? { type: "inconclusive", reason: "no sample recorded" }))
+  return {
+    attempted: starts.length,
+    completed: completed.length,
+    verdict: { ...verdict, official: verdict.result === "inconclusive" ? ("invalidated" as const) : verdict.result },
+  }
+}
+
 /**
  * The child's own report of the environment native sees in the launcher's shape: exactly one, with the test home and
  * config folder variables absent and the user's home folder the run's profile.
