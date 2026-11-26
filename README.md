@@ -516,13 +516,17 @@ details](docs/acf/platform-status.md), and the repository's three type checks: `
 `bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except in seven packages:
 `client` at `1f3e77c015`, `script` at `e874892279`, and `core`, `cli`, `server`, `sdk` and `tui` at `c214be83e9`. Each
 package's folder is the same at the commit its suite ran at as in this release. After that commit, this release adds
-only documentation, contributor and security files, and tests elsewhere in the repository; for the packages that ran
+only documentation, contributor and security files, tests elsewhere in the repository, a comment in the example config,
+and, outside the packages, the bundled Interlink client's new default folders and its check of the folders above a
+scratch base (its own results are in [The bundled Interlink client](docs/acf/interlink-client.md#how-it-was-tested));
+for the packages that ran
 before `c214be83e9`, it also adds two changes in `packages/core` that their runs did not include: one function in
 `src/database/v1-attachment.ts`, used when importing OpenCode 1.x history, and how Interlink contacts an agent whose
 selected model is in none of that agent's model profiles (`src/acf/interlink`). None of those nine declares a dependency
 on `@opencode/core`, directly or through another package. The tests of two of them, `client` and `gui-plugins`, use
 Core, but none of those tests imports OpenCode 1.x history or exercises the changed Interlink rules. The type checks ran
-at `c214be83e9`. The test counts are the pass, fail and skip totals Bun prints for each package, added up.
+at `c214be83e9`; `bun run typecheck:acf` and `bun run typecheck` also ran at `f3022006a7`, the client's last change,
+with the same results. The test counts are the pass, fail and skip totals Bun prints for each package, added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |

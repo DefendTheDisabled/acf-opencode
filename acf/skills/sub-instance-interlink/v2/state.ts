@@ -9,9 +9,9 @@ import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } fr
 import { fileURLToPath } from "node:url"
 import { demand, record, sid, stable } from "./wire.ts"
 import { validateWatchWindow } from "../watch-window.ts"
-import { PowerShellPolicyError, requirePrivateWindowsDirectories, windowsProof } from "./windows.ts"
-import { type LinuxHost, assertLinuxHost, linuxEpoch, linuxProcess, linuxRecordVerdict, requireLocalLinuxPaths, requirePrivateLinuxRoot,
-  validLinuxBootId, writerEpochVerdict } from "./linux.ts"
+import { PowerShellPolicyError, WindowsPrivacyRefusal, requirePrivateWindowsDirectories, windowsProof } from "./windows.ts"
+import { type LinuxHost, LinuxScratchRefusal, assertLinuxHost, linuxEpoch, linuxProcess, linuxRecordVerdict, missingScratchFolder,
+  requireLinuxFoldersAbove, requireLocalLinuxPaths, requirePrivateLinuxRoot, validLinuxBootId, writerEpochVerdict } from "./linux.ts"
 
 export const DRIVER = fileURLToPath(new URL("../oc-interlink-v2.ts", import.meta.url))
 export const STATE_ROOT_ENV = "OPENCODE_INTERLINK_V2_STATE_ROOT"
@@ -63,13 +63,13 @@ export function scratchRoot(env: NodeJS.ProcessEnv = process.env): string {
   if (env[SCRATCH_ROOT_ENV] !== undefined) return fullRoot(env[SCRATCH_ROOT_ENV], SCRATCH_ROOT_ENV)
   if (process.platform === "win32") {
     demand(env.SystemDrive && /^[a-z]:$/i.test(env.SystemDrive), `set ${SCRATCH_ROOT_ENV} to an absolute local scratch parent (SystemDrive is unavailable)`)
-    return join(`${env.SystemDrive}\\`, "acf-test", "scratch")
+    return join(`${env.SystemDrive}\\`, "ACF", "interlink", "scratch")
   }
-  return `/var/tmp/acf-test-${process.getuid?.()}/scratch`
+  return `/var/tmp/acf-${process.getuid?.()}/interlink/scratch`
 }
 export function stateRoot(env: NodeJS.ProcessEnv = process.env): string {
   const base = process.platform === "win32" ? env.LOCALAPPDATA : join(homedir(), ".local", "state")
-  const folder = process.platform === "win32" ? ["ACF", "Interlink", "v2", "control"] : ["acf-interlink", "v2", "control"]
+  const folder = process.platform === "win32" ? ["ACF", "Interlink", "v2", "control"] : ["acf", "interlink", "v2", "control"]
   const root = fullRoot(env[STATE_ROOT_ENV] ?? (base && isLocalAbsolute(base) ? join(base, ...folder) : undefined), STATE_ROOT_ENV)
   const parent = scratchRoot(env)
   demand(!exactWithin(parent, root) && !exactWithin(root, parent), "Interlink control and scratch roots must not overlap")
@@ -648,11 +648,15 @@ export function validateHomeState(value: unknown): HomeState {
   return item as HomeState
 }
 const provedPrivateWindows = new Set<string>()
+const SCRATCH_SETUP = `For a new scratch home, set up the folders as "Owned scratch homes" in the sub-instance-interlink skill's references/instance-lifecycle-v2.md shows, or set ${SCRATCH_ROOT_ENV} to a scratch parent inside a private base of your own; an existing home keeps the scratch root it was recorded under.`
 async function requireScratchPrivacy(parent: string, home: string): Promise<void> {
   const base = dirname(parent)
-  demand(base !== parse(parent).root, `put ${SCRATCH_ROOT_ENV} inside a private base folder, not directly under the drive/filesystem root`)
+  demand(base !== parse(parent).root, `put ${SCRATCH_ROOT_ENV} inside a private base folder, not directly under the drive/filesystem root. ${SCRATCH_SETUP}`)
   if (process.platform === "linux") {
+    // The base's own verdicts come first: on a Windows drive such as /mnt/c the filesystem is the reason to report, not
+    // the permissions of the folders above it.
     for (const folder of [base, parent, home]) await requirePrivateLinuxRoot(folder)
+    await requireLinuxFoldersAbove(base)
   } else if (process.platform === "win32") {
     // Every CLI/runner samples these boundaries independently; native HTTP callbacks can recheck the same paths many times.
     // Cache only this short-lived process's positive ACL sample. This is not a fence against ACL changes after a sample.
@@ -664,6 +668,17 @@ async function requireScratchPrivacy(parent: string, home: string): Promise<void
     }
   }
 }
+/** Whether a privacy-check error says a folder was inspected and is not set up as required, or does not exist, as distinct
+ * from an inspection or probe that failed or returned unusable evidence. Only those get the setup pointer. */
+export function scratchSetupProblem(error: unknown): boolean {
+  return error instanceof LinuxScratchRefusal || error instanceof WindowsPrivacyRefusal || missingScratchFolder(error)
+}
+// A refusal says how to set the folders up, not only what is wrong. The same error object is rethrown: callers tell a
+// ContractError from I/O failure by its class, and a disappearance by its ENOENT code.
+const scratchSetupRefusal = (error: unknown): never => {
+  if (error instanceof Error && scratchSetupProblem(error)) error.message = `${error.message} ${SCRATCH_SETUP}`
+  throw error
+}
 export async function scratchHome(home: string, database?: string): Promise<{ home: string; database: string }> {
   demand(isLocalAbsolute(home), `explicit labeled direct child of ${SCRATCH_ROOT_ENV} required; owned home cannot become external`)
   await assertTestPaths([home])
@@ -671,7 +686,7 @@ export async function scratchHome(home: string, database?: string): Promise<{ ho
   home = await authorityPath(home)
   demand(exactPath(dirname(home), parent),
     `explicit labeled direct child of ${SCRATCH_ROOT_ENV} required; owned home cannot become external`)
-  if (process.env[TEST_MODE_ENV] !== "1") await requireScratchPrivacy(parent, home)
+  if (process.env[TEST_MODE_ENV] !== "1") await requireScratchPrivacy(parent, home).catch(scratchSetupRefusal)
   const markerPath = join(home, "test-root-owner.json")
   await noRedirect(markerPath)
   if (process.platform === "linux") await requireLocalLinuxPaths([markerPath])
@@ -691,7 +706,7 @@ export async function scratchHome(home: string, database?: string): Promise<{ ho
 }
 const setupRootHint = () => process.platform === "win32" ?
   "Use the documented private-directory setup outside your profile, then point OPENCODE_INTERLINK_V2_SCRATCH_ROOT at the new scratch parent." :
-  "In an assigned private 0700 workspace: mkdir -m 700 \"/srv/acf-test/$(id -u)/scratch\"; export OPENCODE_INTERLINK_V2_SCRATCH_ROOT=\"/srv/acf-test/$(id -u)/scratch\""
+  "In a workspace assigned to you, such as /srv/acf/$(id -u): mkdir -m 700 \"/srv/acf/$(id -u)/interlink\" \"/srv/acf/$(id -u)/interlink/scratch\" && export OPENCODE_INTERLINK_V2_SCRATCH_ROOT=\"/srv/acf/$(id -u)/interlink/scratch\""
 export async function assertOwnedLocation(home: string, location: string): Promise<void> {
   demand(isLocalAbsolute(location), "owned project must be an absolute local directory")
   home = await authorityPath(home)

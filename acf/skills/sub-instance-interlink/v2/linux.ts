@@ -252,6 +252,17 @@ export function coveringFileSystem(path: string, rows: string): string | undefin
   return type
 }
 export type RootFacts = { real: string; directory: boolean; uid: number; mode: number; filesystem: number; mountType: string | undefined }
+/** A scratch folder or one above it was inspected and does not qualify, as distinct from a failed inspection. */
+export class LinuxScratchRefusal extends Error {}
+function refuse(condition: unknown, message: string): asserts condition { if (!condition) throw new LinuxScratchRefusal(message) }
+// A scratch folder, or one above it, that does not exist. Its ENOENT error is kept, code and all, and only marked here:
+// an ENOENT from anything else, such as the mount table, is not a missing scratch folder.
+const missingFolders = new WeakSet<object>()
+export const missingScratchFolder = (error: unknown): boolean => typeof error === "object" && error !== null && missingFolders.has(error)
+function markMissing(error: unknown, message: string): never {
+  if (errno(error) === "ENOENT" && error instanceof Error) { error.message = message; missingFolders.add(error) }
+  throw error
+}
 function assertLocalLinuxFs(path: string, type: string | undefined, magic: number): void {
   const expected = type === undefined ? undefined : LOCAL_FILESYSTEMS.get(type)
   if (expected === (magic >>> 0)) return
@@ -260,24 +271,63 @@ function assertLocalLinuxFs(path: string, type: string | undefined, magic: numbe
       /^(?:nfs4?|cifs|smb[23]?|ceph|afs|gfs2|ocfs2|lustre)$/.test(type) ? "another kernel can share this filesystem; a recorded writer may still be live" :
         type === "overlay" ? "the overlay's backing files may be shared" : /^fuse(?:\.|$)/.test(type) ? "FUSE ownership and locking are not established" :
           "cannot establish that independent kernels cannot share this filesystem and its lock files"
-  throw new Error(`Linux scratch state requires a local POSIX filesystem (tested on ext4): ${path} (${type ?? "unknown"}); ${reason}. Choose a private directory on a local Linux filesystem.`)
+  throw new LinuxScratchRefusal(`Linux scratch state requires a local POSIX filesystem (tested on ext4): ${path} (${type ?? "unknown"}); ${reason}. Choose a private directory on a local Linux filesystem.`)
 }
 export function assertPrivateLinuxRoot(path: string, facts: RootFacts, uid: number): void {
-  demand(posix.isAbsolute(path) && facts.real === path, "scratch root must be an absolute canonical path: no symlink, no relative part")
-  demand(facts.directory, "scratch root is not a directory")
-  demand(facts.uid === uid, "scratch root is owned by another user; it is never adopted, create your own")
-  demand((facts.mode & 0o777) === 0o700, "scratch root must be mode 0700: your own directory, closed to group and others")
+  refuse(posix.isAbsolute(path) && facts.real === path, "scratch root must be an absolute canonical path: no symlink, no relative part")
+  refuse(facts.directory, "scratch root is not a directory")
+  // The filesystem first: on a Windows drive such as /mnt/c, modes and owners are not what to fix.
   assertLocalLinuxFs(path, facts.mountType, facts.filesystem)
+  refuse(facts.uid === uid, "scratch root is owned by another user; it is never adopted, create your own")
+  refuse((facts.mode & 0o777) === 0o700, "scratch root must be mode 0700: your own directory, closed to group and others")
 }
 // For an existing path. Checks only: it never creates, chmods or adopts anything, and it does not vouch for the
 // directories above this one.
 export async function requirePrivateLinuxRoot(path: string): Promise<void> {
   requireLinux()
   const uid = unprivileged(process.getuid!(), process.geteuid!())
-  demand(posix.isAbsolute(path), "scratch root must be an absolute canonical path: no symlink, no relative part")
-  const [info, real, filesystem, mounts] = await Promise.all([lstat(path), realpath(path), statfs(path), readFile("/proc/self/mountinfo", "utf8")])
+  refuse(posix.isAbsolute(path), "scratch root must be an absolute canonical path: no symlink, no relative part")
+  // The same error object, so callers that tell disappearance by its ENOENT code still can.
+  const missing = (error: unknown): never => markMissing(error, `scratch root does not exist: ${path}`)
+  const info = await lstat(path).catch(missing)
+  const [real, filesystem, mounts] = await Promise.all([realpath(path).catch(missing), statfs(path).catch(missing), readFile("/proc/self/mountinfo", "utf8")])
   assertPrivateLinuxRoot(path, { real, directory: info.isDirectory(), uid: info.uid, mode: info.mode,
     filesystem: Number(filesystem.type), mountType: coveringFileSystem(path, mounts) }, uid)
+}
+
+// The folders above the private scratch base, up to /, are not themselves private: /var/tmp or an assigned workspace can
+// be shared. Whoever owns one of them, or can write one that is not sticky, can rename or replace the next folder down
+// the path, and so the base; on Linux a rename succeeds even while Interlink's files are open. Each must belong to this
+// user or root, and be sticky when group or others can write it, as /var/tmp is. Nearest first, ending at /.
+export function linuxFoldersAbove(base: string): string[] {
+  refuse(posix.isAbsolute(base) && posix.normalize(base) === base && !base.endsWith("/"),
+    `the scratch base must be an absolute path below /, with no relative part: ${base}`)
+  const above = posix.dirname(base)
+  return above === "/" ? ["/"] : [above, ...linuxFoldersAbove(above)]
+}
+export type FolderAboveFacts = { directory: boolean; uid: number; gid: number; mode: number }
+// Mode bits, not group membership: membership cannot be proved reliably (directory services, containers), and the group
+// bits of a folder with an ACL are its mask, which caps every named writer.
+export function assertLinuxFolderAbove(path: string, facts: FolderAboveFacts, uid: number): void {
+  refuse(facts.directory, `${path}, above the scratch base, is a symlink or not a directory, so the base's path is not fixed.`)
+  refuse(facts.uid === uid || facts.uid === 0, `${path}, above the scratch base, is owned by another user, who could rename or replace the base below it.`)
+  if ((facts.mode & 0o022) === 0 || (facts.mode & 0o1000) !== 0) return
+  // Only for the caller's own folder that only its group can write: never a chmod of root's or anyone else's folder.
+  refuse(!(facts.uid === uid && (facts.mode & 0o002) === 0),
+    `${path}, above the scratch base, is yours, but its group (gid ${facts.gid}) can write it and it is not sticky: other members of that group, or accounts named in its ACL, could rename or replace the base below it. Interlink checks mode bits, not group membership. If no one else needs to write to this folder, run chmod g-w '${path.replaceAll("'", "'\\''")}'; otherwise choose a scratch parent whose folders above it only you or root can write.`)
+  throw new LinuxScratchRefusal(`${path}, above the scratch base, is writable by group or others and not sticky, so they could rename or replace the base below it.`)
+}
+// Checks only: it never creates, chmods or adopts anything.
+export async function requireLinuxFoldersAbove(base: string): Promise<void> {
+  requireLinux()
+  const uid = unprivileged(process.getuid!(), process.geteuid!())
+  for (const folder of linuxFoldersAbove(base)) {
+    const info = await lstat(folder).catch((error: unknown) => {
+      if (errno(error) !== "ENOENT" && error instanceof Error) error.message = `cannot inspect ${folder}, above the scratch base: ${error.message}`
+      return markMissing(error, `${folder}, above the scratch base, does not exist.`)
+    })
+    assertLinuxFolderAbove(folder, { directory: info.isDirectory(), uid: info.uid, gid: info.gid, mode: info.mode }, uid)
+  }
 }
 
 /** The private outer directory is not evidence for a nested mount containing the journal, locks, DB or registration. */
