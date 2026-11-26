@@ -279,8 +279,9 @@ const sameSample = (left: TimingSample, right: TimingSample) => JSON.stringify(l
 
 /**
  * The C20 record's own validity, checked before it is written: each start has an integer ordinal equal to its place
- * (1, 2, ...), so unique, and a Boolean `completed`; a bound sample's span and hold are non-negative integers with the
- * hold inside the span, and recompute exactly from that start's own cuts; a completed start has its PID, cuts and
+ * (1, 2, ...), so unique, and a Boolean `completed`; its kept cuts contiguous from sequence 1 with ticks that never go
+ * back; a bound sample's span and hold are non-negative integers with the hold inside the span, and recompute exactly
+ * from that start's own cuts; a completed start has its PID, cuts and
  * sample; the counts match the starts; and no two completed starts repeat one witnessed incarnation (PID and birth).
  * A start without a witnessed birth is left to the capture's own incarnation check.
  */
@@ -297,6 +298,11 @@ export function c20RecordProblems(record: { readonly attempted: number; readonly
         if (!Number.isInteger(value) || value < 0) problems.push(`${label}: ${name} ${JSON.stringify(value)} is not a non-negative integer`)
       if (sample.holdMs > sample.spanMs) problems.push(`${label}: hold ${sample.holdMs} ms exceeds span ${sample.spanMs} ms`)
     }
+    // The kept cuts are the fenced stream as read (`fencedCuts`): sequences 1, 2, ... with no gap, integer ticks that
+    // never go back.
+    const broken = start.cuts?.findIndex((cut, at, all) => cut.sequence !== at + 1 || !Number.isSafeInteger(cut.mono) ||
+      (at > 0 && cut.mono < all[at - 1]!.mono))
+    if (broken !== undefined && broken >= 0) problems.push(`${label}: its cuts break at position ${broken + 1} (sequence or tick)`)
     if (sample && start.cuts && !sameSample(sample, timingSample(start.cuts)))
       problems.push(`${label}: its sample does not recompute from its own cuts`)
     if (start.completed === true) {

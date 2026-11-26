@@ -267,6 +267,14 @@ test("C20's record validity before it is written: each malformed start beside th
     "start 6: hold 0 ms exceeds span -3 ms", "start 6: completed without its cuts"])
   const tampered = { ...started(6), sample: { type: "sample" as const, spanMs: 4, holdMs: 3, check: 1, checked: 3, guard: 2 } }
   expect(c20RecordProblems(of([...six.slice(0, 5), tampered]))).toEqual(["start 6: its sample does not recompute from its own cuts"])
+  // Kept cuts with a sequence hole, or a tick that goes back (sample kept as recomputed, so only the stream is wrong).
+  const holed = started(6)
+  const gap = { ...holed, cuts: holed.cuts!.map((item, index) => (index >= 2 ? { ...item, sequence: item.sequence + 1 } : item)) }
+  expect(c20RecordProblems(of([...six.slice(0, 5), { ...gap, sample: timingSample(gap.cuts) }])))
+    .toEqual(["start 6: its cuts break at position 3 (sequence or tick)"])
+  const back = { ...holed, cuts: holed.cuts!.map((item, index) => (index === 3 ? { ...item, mono: 50 } : item)) }
+  expect(c20RecordProblems(of([...six.slice(0, 5), { ...back, sample: timingSample(back.cuts) }])))
+    .toEqual(["start 6: its cuts break at position 4 (sequence or tick)"])
   // The same witnessed incarnation twice (the reviewer's repeated synthetic PID and birth).
   expect(c20RecordProblems(of([...six.slice(0, 5), started(6, 5, 4_001, "birth-1")]))).toEqual(["start 6: repeats start 1's incarnation"])
   // A completed start without its PID, and counts that disagree with the starts.
