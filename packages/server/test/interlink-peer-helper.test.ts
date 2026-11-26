@@ -710,7 +710,7 @@ check(
     const notProved = (observed: string) => {
       expect(observed).toStartWith(`This home's existing grant ${id} could not be proved reusable (`)
       expect(observed).toEndWith(
-        "so it was not reused; no grant or public reference was changed. Check the vault (repair-permissions restores damaged permissions), then enroll again; retire the grant only once its home key file is known to be gone.",
+        `so it was not reused; no grant or public reference was changed. Check the vault (repair-permissions restores damaged permissions), then enroll again. This refusal alone is no reason to retire the grant; retire it with retire --grant ${id}, then enroll again, only when its home key is known to be lost, damaged beyond repair or exposed.`,
       )
     }
     // Not found, but not the key: the registry gone between the snapshot and the reuse's own reread is no lost key, so
@@ -994,8 +994,21 @@ check(
     expect(await refusal(run("enroll", { ...a, vault: path.join(dangling, "vault") }))).toBe(
       `${JSON.stringify(dangling)} is a link that leads nowhere, so no vault can be placed beneath it.`,
     )
-    // Invalid, and not the same: a real folder that could not be read is named with its error, not as a dangling link.
     const [acf, interlink] = windows ? ["ACF", "interlink"] : ["acf", "interlink"]
+    // Invalid, and not the same: an ordinary folder removed between its two reads is not called a link.
+    const gone = path.join(root, "Fixture-gone")
+    await mkdir(gone)
+    fsCuts.beforeRealpath = (file) => {
+      if (file !== gone) return
+      fsCuts.beforeRealpath = undefined
+      rmdirSync(gone)
+    }
+    expect(await refusal(run("enroll", { ...a, vault: path.join(gone, acf, interlink, "vault") }))).toBe(
+      `${JSON.stringify(gone)} no longer resolves; it was moved or removed while this was checked. Check it, then retry.`,
+    )
+    expect(fsCuts.beforeRealpath).toBeUndefined()
+    expect(existsSync(gone)).toBe(false)
+    // Invalid, and not the same: a real folder that could not be read is named with its error, not as a dangling link.
     const unreadable = path.join(root, "Fixture-unreadable")
     await mkdir(unreadable)
     fsCuts.realpathFault = unreadable

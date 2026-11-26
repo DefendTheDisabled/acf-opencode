@@ -98,13 +98,23 @@ export function busy(home: string, holder: string): string {
   return head + place + middle + fit(holder, room - size(place)) + tail
 }
 
-// Provisional wording; not in the §2.10 table. An ordinary failure, not exit 75: no holder is asserted.
-export const leaseUnverified =
-  "The enrolled start found this home's identity held, then could not check its lease again before the 15-second window ended, so native OpenCode did not start. Inspect this home with the commissioned helper before retrying."
+// Provisional wordings; not in the §2.10 table. Ordinary failures, not exit 75: no holder is asserted.
+// Each wording names the way back as well as the check: the escape parks this home's links, so OpenCode starts
+// without them meanwhile.
+const unverifiedRemedy =
+  "Inspect this home with the commissioned helper before retrying; to start OpenCode without its links meanwhile, park them with the helper's disable-startup (its enable-startup restores them)."
+/** A definitive Busy was seen, then only faults. */
+export const leaseUnverified = `The enrolled start found this home's identity held, then could not check its lease again before the 15-second window ended, so native OpenCode did not start. ${unverifiedRemedy}`
+/** The binding was left unproved by a busy registry, and the lease then only faulted: nothing was seen held. */
+export const bindingUnverified = `The enrolled start could not prove this home's binding because the host registry stayed busy, then could not read its lease before the 15-second window ended, so native OpenCode did not start. ${unverifiedRemedy}`
 
-/** After a definitive Busy, the lease's later observations were faults: what was last observed, never a holder. */
-export function unverified(home: string, observed: string): string {
-  return within(`${leaseUnverified} Home `, `${JSON.stringify(home)}; last observed: ${observed}`, ".")
+/** The lease's last observations were faults: what was last observed, never a holder. */
+export function unverified(home: string, observed: string, held: boolean): string {
+  return within(
+    `${held ? leaseUnverified : bindingUnverified} Home `,
+    `${JSON.stringify(home)}; last observed: ${observed}`,
+    ".",
+  )
 }
 
 /** Local date and time with the numeric UTC offset, as `2026-01-02 03:04 -06:00`. */

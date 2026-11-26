@@ -293,8 +293,9 @@ async function conventionalTail(vault: string): Promise<Tail | { absent: string 
   const parent = path.dirname(vault)
   const levels: string[] = []
   let existing = parent
+  let seen: Awaited<ReturnType<typeof lstat>> | null
   while (
-    (await lstat(existing).catch((error: NodeJS.ErrnoException) => {
+    (seen = await lstat(existing).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return null
       throw new startup.OperatorError(
         `The folder ${Store.display(existing)} could not be read (${error.code ?? "error"})`,
@@ -307,15 +308,18 @@ async function conventionalTail(vault: string): Promise<Tail | { absent: string 
     existing = up
   }
   // The nearest name that exists must lead to a folder. A link that leads nowhere, a file, and a folder that could not
-  // be read are each said as such.
+  // be read are each said as such; a name seen as a link is said to be one only when it was.
   const unread = (error: NodeJS.ErrnoException) =>
     new startup.OperatorError(
       `The folder ${Store.display(existing)} could not be read (${error.code ?? "error"}), so no vault can be placed beneath it yet.`,
     )
+  const link = seen.isSymbolicLink()
   const real = await realpath(existing).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT")
       throw new startup.OperatorError(
-        `${Store.display(existing)} is a link that leads nowhere, so no vault can be placed beneath it.`,
+        link
+          ? `${Store.display(existing)} is a link that leads nowhere, so no vault can be placed beneath it.`
+          : `${Store.display(existing)} no longer resolves; it was moved or removed while this was checked. Check it, then retry.`,
       )
     throw unread(error)
   })

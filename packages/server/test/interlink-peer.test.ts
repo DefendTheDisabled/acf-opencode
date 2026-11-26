@@ -497,6 +497,12 @@ describe("N1: the start's home is its record's own, and the record's binding hol
         peerStore.leaseFault = undefined
         expect(performance.now() - started).toBeGreaterThanOrEqual(290)
         expect(faulted.type).toBe("unverified")
+        // Nothing was seen held: the unproved wording, never the held one, and the way back named.
+        if (faulted.type === "unverified") {
+          expect(faulted.message.startsWith(text.bindingUnverified)).toBe(true)
+          expect(faulted.message).not.toContain("identity held")
+          expect(faulted.message).toContain("disable-startup")
+        }
         // Valid but different: one fault, then the lease answers free: links off with the busy cause, the lease free.
         peerStore.leaseFault = new Error("Fixture lease fault")
         expect(await start(f, 5_000)).toEqual({
@@ -577,6 +583,7 @@ describe("the exact home lease, immediately before start, within the start's one
     expect(result.type).toBe("unverified")
     if (result.type === "unverified") {
       expect(result.message.startsWith(text.leaseUnverified)).toBe(true)
+      expect(result.message).toContain("disable-startup")
       expect(result.message).toContain(JSON.stringify(f.pathsA.home))
       expect(result.message).not.toContain("last record of its holder")
       expect(result.message).not.toContain("INTERLINK_ENROLLED_START_BUSY")

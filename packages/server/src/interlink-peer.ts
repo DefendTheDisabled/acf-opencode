@@ -70,10 +70,12 @@ export const enrolled = <R>(
     let deadline: number | undefined
     // The most recent acquisition's outcome: a definitive Busy, or a fault's observed detail after one.
     let last: { type: "busy" } | { type: "fault"; detail: string } = { type: "busy" }
+    // Whether any acquisition found the lease held: only then may an expiry say the identity was seen held.
+    let held = false
     const left = () => deadline! - performance.now()
     const expired = () => {
       if (last.type === "fault")
-        return { type: "unverified", message: text.unverified(paths.home, last.detail) } as const
+        return { type: "unverified", message: text.unverified(paths.home, last.detail, held) } as const
       const seen = Bootstrap.holder(prepared)
       const detail =
         seen === undefined
@@ -118,6 +120,7 @@ export const enrolled = <R>(
         return { type: "off", peer: fixed(taken.fixed) } as const
       }
       last = taken.type === "fault" ? { type: "fault", detail: taken.detail } : { type: "busy" }
+      if (taken.type === "busy") held = true
       deadline ??= options.window()
       if (left() <= 0) return expired()
       const found = yield* options.incumbent.pipe(Effect.timeoutOption(Duration.millis(Math.max(1, left()))))
