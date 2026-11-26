@@ -301,15 +301,17 @@ async function functionalRows(kit: NthKit, a: Home, samples: TimingSample[], sam
   let home = a
   for (const [row, base] of [[rows.renamedData, "data"], [rows.renamedState, "state"]] as const) {
     await attempt(row, async () => {
+      // A's lease probed free just before the rename and just after the restore, with no other owned child alive in
+      // between but the start: free when it ran, so a lease it took around its check would show as a lock cut. (The
+      // probe child runs in the fixture's own shape, which knows only A's first folder names: so not while renamed.)
+      const freeBefore = await probeLease(homes, home, home, windows)
       const renamed = await homes.renameRoot(home, base)
       home = renamed
-      // A failure leaves the start to `Homes.close`, which stops every child and then moves the folder back. A's lease is
-      // probed free before and after the start, so a lease taken around its check would show as a lock cut.
-      const freeBefore = await probeLease(homes, renamed, renamed, windows)
+      // A failure leaves the start to `Homes.close`, which stops every child and then moves the folder back.
       const off = await offStart(kit, renamed, "a", `FixtureNTHRenamed${base}`, bindingCause)
       const offExit = await stopped(homes, off.child)
-      const freeAfter = await probeLease(homes, renamed, renamed, windows)
       home = await homes.restoreRoot(renamed)
+      const freeAfter = await probeLease(homes, home, home, windows)
       const restored = await activeStart(kit, home, "a", `FixtureNTHRestored${base}`, samples)
       sampled(`${row.id} (restored)`, restored.sample)
       const restoredExit = await stopped(homes, restored.child)
@@ -318,13 +320,14 @@ async function functionalRows(kit: NthKit, a: Home, samples: TimingSample[], sam
           startToLinksOffMs: off.startToLinksOffMs, exit: offExit, probeBefore: freeBefore, probeAfter: freeAfter },
         restored: { ...runningRecord(restored), own: restored.own, exit: restoredExit },
       })
-      requireFact(freeBefore.result === "free" && freeAfter.result === "free", "A's lease was not free around the renamed start")
+      requireFact(freeBefore.result === "free" && freeAfter.result === "free", "A's lease was not free before the rename and after the restore")
       problemsFact(bindingRefusedProblems(off.trace, process.platform),
         `With its ${base} folder renamed, A was not refused at its binding check alone, taking no lease`)
       return proved(undefined,
         `A's ${base} folder renamed, the launcher pointed at the new name: native on, links off with N1's binding text, ` +
           "before any lease",
-        "With A's lease free (owned probes before and after), its one binding check completed and it took no lock before or " +
+        "With A's lease free (owned probes just before the rename and just after the restore, no other owned child alive " +
+          "between), its one binding check completed and it took no lock before or " +
           "after the check's window (only the guard's own lock inside it on Linux), so it took no lease; the text was " +
           `${JSON.stringify(off.own.links.type === "links-off" ? off.own.links.cause : "")}. Restored, A started active and linked`,
         { readyMs: off.readyMs, startToLinksOffMs: off.startToLinksOffMs })
