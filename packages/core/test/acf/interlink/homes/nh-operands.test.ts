@@ -6,7 +6,7 @@ import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/netw
 import { homeEnv, homeRoots, launcherEnv, launcherShapeProblems, profileFolder } from "./manifest"
 import {
   activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, busyFreeLockProblems, busyHeldProblems, busyWait, C20,
-  c20Record, c20Verdict, type Cut, environmentProblems, fencedCuts, helperExitProblems, leaseLockProblems, neverPresent, nthSchedule,
+  c20Record, c20Verdict, controlCaught, type Cut, environmentProblems, fencedCuts, helperExitProblems, leaseLockProblems, neverPresent, nthSchedule,
   REGISTRATION_WATCH, storeBusyCause, TIMING_STARTS, timingSample, type TimingSample,
 } from "./nh-operands"
 
@@ -262,14 +262,39 @@ test("guard busy streams: (b) took no lock and completed no check; (a) took exac
   expect(busyFreeLockProblems(early)).toEqual(["1 lock(s) during the busy setup attempts"])
 })
 
-test("a watched never-present negative: any present or unreadable observation fails; a gap above the resolution is lost", () => {
-  const watch = (maxGapMs: number, notAbsent: { atMs: number; result: string }[] = []) =>
-    ({ maxGapMs, notAbsentCount: notAbsent.length, notAbsent })
-  expect(neverPresent(watch(30), REGISTRATION_WATCH.resolutionMs)).toEqual({ problems: [], lost: undefined })
-  expect(neverPresent(watch(30, [{ atMs: 900, result: "present" }]), 500).problems).toHaveLength(1)
-  expect(neverPresent(watch(30, [{ atMs: 900, result: "unreadable" }]), 500).problems).toHaveLength(1)
-  expect(neverPresent(watch(501), 500)).toMatchObject({ problems: [], lost: expect.stringContaining("501 ms") })
-  expect(neverPresent(watch(500), 500).lost).toBeUndefined()
+const watched = (maxBracketMs: number, notAbsent: { atMs: number; endMs: number; result: "present" | "unreadable" }[] = []) =>
+  ({ maxBracketMs, notAbsentCount: notAbsent.length, presentCount: notAbsent.filter((item) => item.result === "present").length, notAbsent })
+
+test("a watched not-observed-present negative: any present or unreadable observation fails; a bracket above the resolution is lost", () => {
+  expect(neverPresent(watched(30), REGISTRATION_WATCH.resolutionMs)).toEqual({ problems: [], lost: undefined })
+  expect(neverPresent(watched(30, [{ atMs: 900, endMs: 901, result: "present" }]), 500).problems).toHaveLength(1)
+  expect(neverPresent(watched(30, [{ atMs: 900, endMs: 901, result: "unreadable" }]), 500).problems).toHaveLength(1)
+  expect(neverPresent(watched(501), 500)).toMatchObject({ problems: [], lost: expect.stringContaining("501 ms") })
+  expect(neverPresent(watched(500), 500).lost).toBeUndefined()
+})
+
+test("the watch's control: a present reading inside its own interval catches it; unreadable only, outside, failed or lost do not", () => {
+  const made = { type: "made and removed" as const, madeMs: 3_000, removedMs: 3_210 }
+  const present = (atMs: number, endMs = atMs + 1) => ({ atMs, endMs, result: "present" as const })
+  const unreadable = (atMs: number) => ({ atMs, endMs: atMs + 1, result: "unreadable" as const })
+  // Caught: present readings inside the interval, unreadables beside them recorded but not counted.
+  expect(controlCaught(watched(40, [present(3_020), present(3_050), unreadable(3_080)]), made, 500)).toEqual([])
+  // A read that began before the create and completed after it may have seen it: a catch.
+  expect(controlCaught(watched(40, [present(2_990, 3_005)]), made, 500)).toEqual([])
+  // The reviewer's case: a control whose only not-absent readings are unreadable saw nothing.
+  expect(controlCaught(watched(40, [unreadable(3_020), unreadable(3_050)]), made, 500))
+    .toEqual(["no read saw the control present between 3000 and 3210 ms (0 present, 2 unreadable)"])
+  // Present, but completed before the create began or begun after the removal ended: not this control's.
+  expect(controlCaught(watched(40, [present(2_900, 2_999)]), made, 500)).toEqual([
+    "no read saw the control present between 3000 and 3210 ms (1 present, 0 unreadable)",
+    "1 present reading(s) outside the control's own interval",
+  ])
+  expect(controlCaught(watched(40, [present(3_020), present(3_211)]), made, 500))
+    .toEqual(["1 present reading(s) outside the control's own interval"])
+  // A transient that failed is no control; a caught one under a lost bracket does not calibrate the negative.
+  expect(controlCaught(watched(40, [present(3_020)]), { type: "failed", reason: "EEXIST" }, 500))
+    .toEqual(["the control transient was not made and removed: EEXIST"])
+  expect(controlCaught(watched(551, [present(3_020)]), made, 500)).toEqual([expect.stringContaining("was 551 ms")])
 })
 
 test("N1's store-busy cause is the product's own: the busy setup wait, no detail, before the lease", async () => {

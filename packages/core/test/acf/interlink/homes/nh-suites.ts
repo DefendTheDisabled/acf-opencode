@@ -16,7 +16,7 @@ import { bindingCause, copyBesideCause } from "./n-operands"
 import { heldLockReading, leaseRecords, ownLinks, requireUnchanged, thenCleanup, vaultFiles } from "./n-suites"
 import {
   activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, busyFreeLockProblems, busyHeldProblems, busyWait, C20,
-  C20_RECORD, c20Record, type Cut, environmentProblems, fencedCuts, HELPER_KIND_HOLDER, helperExitProblems, LEASE_WINDOW_MS,
+  C20_RECORD, c20Record, controlCaught, type Cut, environmentProblems, fencedCuts, HELPER_KIND_HOLDER, helperExitProblems, LEASE_WINDOW_MS,
   leaseLockProblems, neverPresent, nthRows, REAL_HELPER_LANE, REGISTRATION_WATCH, storeBusyCause, TIMING_STARTS, type TimingSample,
   type TimingStart, timingSample,
 } from "./nh-operands"
@@ -463,13 +463,16 @@ async function noTestHomeBusy(kit: NthKit) {
       requireFact((await canonical(folder, "folder")) === folder, "A's state folder is not its plain fixture folder")
       const watched = watchPresence(a.registration, REGISTRATION_WATCH.intervalMs)
       const controlWatch = watchPresence(control, REGISTRATION_WATCH.intervalMs)
+      // The control's interval in the control watch's frame: from before its create began to after its removal ended.
       const transient = (async () => {
         await Bun.sleep(3_000)
+        const madeMs = Math.floor(performance.now() - controlWatch.began)
         await writeFile(control, "{}", { flag: "wx" })
         await Bun.sleep(200)
         await unlink(control)
-        return "made and removed" as const
-      })().catch((error: Error) => `failed: ${error.message}`)
+        const removedMs = Math.ceil(performance.now() - controlWatch.began)
+        return { type: "made and removed" as const, madeMs, removedMs }
+      })().catch((error: Error) => ({ type: "failed" as const, reason: error.message }))
       const carrier = controlled(homes, { type: "boot", fixtureAncestry: windows, returnFence: true }, { shape: "launcher" })
       const outcome = await homes.startToExit(a, carrier, 60_000).then((value) => ({ value }), (error: unknown) => ({ error }))
       const registration = await watched.stop()
@@ -488,7 +491,7 @@ async function noTestHomeBusy(kit: NthKit) {
     const cuts = returned ? fencedCuts(carrier.events, returned) : undefined
     const wait = cuts && returned ? busyWait(cuts, returned.mono) : undefined
     const registration = neverPresent(exited.registration, REGISTRATION_WATCH.resolutionMs)
-    const controlCheck = neverPresent(exited.controlSeen, REGISTRATION_WATCH.resolutionMs)
+    const controlCheck = controlCaught(exited.controlSeen, exited.controlTransient, REGISTRATION_WATCH.resolutionMs)
     await record(homes, "nth-busy-helper", {
       holderKind: HELPER_KIND_HOLDER, realHelper: REAL_HELPER_LANE,
       hold: { pid: hold.pid, born: hold.born, holder: hold.holder, released }, diagnostic: exited.diagnostic,
@@ -511,19 +514,23 @@ async function noTestHomeBusy(kit: NthKit) {
     problemsFact(busyHeldProblems(cuts), "The start's complete stream is not busy attempts with no lock, completion or kept lease")
     if (!wait || wait.type === "inconclusive") throw new CaseInconclusive(`The wait has no start: ${wait?.reason ?? "no stream"}`)
     problemsFact(wait.problems, "The start's wait in its own clock was not the 2 s setup wait and the 15 s window")
-    if (exited.controlTransient !== "made and removed" || !controlCheck.problems.length || controlCheck.lost)
-      throw new CaseInconclusive(`The registration watch did not catch its own control transient (${exited.controlTransient}; ` +
-        `${controlCheck.lost ?? `${exited.controlSeen.notAbsentCount} observations not absent`})`)
+    if (controlCheck.length)
+      throw new CaseInconclusive(`The registration watch did not catch its own control transient: ${controlCheck.join("; ")}`)
     if (registration.lost) throw new CaseInconclusive(`A's registration watch lost observations: ${registration.lost}`)
     const retried = await activeStart(kit, a, "a", "FixtureNTHBusyRetry", [])
     const retriedExit = await stopped(homes, retried.child)
     await record(homes, "nth-busy-helper-retry", { ...runningRecord(retried), own: retried.own, exit: retriedExit })
     return proved(undefined,
-      `With ${HELPER_KIND_HOLDER} holding A's lease and the registry guard, A's start registered nothing and ended in ` +
-        "exit 75 after the 2 s setup wait and its 15 s window, naming that helper",
-      `A's registration name was absent at all ${exited.registration.observations} observations, at most ` +
-        `${exited.registration.maxGapMs} ms apart, from before the start was spawned until after it exited (a ` +
-        `${REGISTRATION_WATCH.intervalMs} ms poll; the same watch caught a ~200 ms control made beside it). Its complete cut ` +
+      `With ${HELPER_KIND_HOLDER} holding A's lease and the registry guard, A's start ended in exit 75 after the 2 s setup ` +
+        `wait and its 15 s window, naming that helper; no registration observed at the stated resolution ` +
+        `(${exited.registration.maxBracketMs} ms); the pinned busy return precedes native registration`,
+      `A's registration name was absent at all ${exited.registration.observations} observations, from before the start was ` +
+        `spawned until after it exited: a ${REGISTRATION_WATCH.intervalMs} ms poll whose largest bracket, from one read's start ` +
+        `to the next read's completion, was ${exited.registration.maxBracketMs} ms (the poll-start interval at most ` +
+        `${exited.registration.maxStartIntervalMs} ms); a presence shorter than that could fall between reads, so polling ` +
+        "does not prove uninterrupted absence. The same kind of watch saw a ~200 ms control present within its own " +
+        "interval. That no registration is made at all is the source's: the busy return (cli/src/server-process.ts:121-125) " +
+        "returns before `start` (:128), whose listener registers (:178-187). Its complete cut " +
         `stream up to its run's return shows ${wait.attempts} busy setup attempts, no lock, none completed and no kept lease; ` +
         `in its own clock the first attempt to the return took ${wait.totalMs} ms (at least 2 s + 15 s) and the last ` +
         `attempt to the return ${wait.afterLastCheckMs} ms (at least the 15 s window; the 2 s / 15 s split is the source's, ` +
@@ -532,7 +539,8 @@ async function noTestHomeBusy(kit: NthKit) {
         `here: ${REAL_HELPER_LANE}`,
       { exit: result.code, endToEndMs: Math.round(result.endToEndMs), waitMs: wait.totalMs, afterLastCheckMs: wait.afterLastCheckMs,
         firstToLastCheckMs: wait.firstToLastCheckMs, registrationObservations: exited.registration.observations,
-        registrationMaxGapMs: exited.registration.maxGapMs, holder: HELPER_KIND_HOLDER, realHelper: REAL_HELPER_LANE })
+        registrationMaxBracketMs: exited.registration.maxBracketMs, registrationMaxStartIntervalMs: exited.registration.maxStartIntervalMs,
+        holder: HELPER_KIND_HOLDER, realHelper: REAL_HELPER_LANE })
   })
 }
 

@@ -321,23 +321,62 @@ export function busyFreeLockProblems(cuts: readonly Cut[]) {
   ]
 }
 
-/** Guard busy (b)'s registration watch: one `lstat` about every 25 ms; a gap above 500 ms is a lost observation. */
+/**
+ * Guard busy (b)'s registration watch: one `lstat` about every 25 ms; a bracket (one read's start to the next read's
+ * completion, `presence.ts`) above 500 ms is a lost observation.
+ */
 export const REGISTRATION_WATCH = { intervalMs: 25, resolutionMs: 500 } as const
 
+type Watched = {
+  readonly maxBracketMs: number
+  readonly notAbsentCount: number
+  readonly presentCount: number
+  readonly notAbsent: readonly { readonly atMs: number; readonly endMs: number; readonly result: string }[]
+}
+
+const lostAt = (watch: Pick<Watched, "maxBracketMs">, resolutionMs: number) =>
+  watch.maxBracketMs > resolutionMs
+    ? `the largest bracket between observations (a read's start to the next read's completion) was ${watch.maxBracketMs} ms, ` +
+      `above the ${resolutionMs} ms resolution`
+    : undefined
+
 /**
- * A watched "never present" negative: every observation absent, and none lost (no gap above `resolutionMs`). A present
- * or unreadable observation is a failure whatever the gaps; a lost observation alone is no negative and no failure.
+ * A watched "not observed present" negative: every observation absent, and none lost (no bracket above
+ * `resolutionMs`). A present or unreadable observation is a failure whatever the brackets; a lost observation alone is
+ * no negative and no failure. Polling cannot prove uninterrupted absence: a presence shorter than the bracket can
+ * fall between reads, so the negative holds only at the watch's stated resolution.
  */
-export function neverPresent(
-  watch: { readonly maxGapMs: number; readonly notAbsentCount: number; readonly notAbsent: readonly { atMs: number; result: string }[] },
-  resolutionMs: number,
-) {
+export function neverPresent(watch: Watched, resolutionMs: number) {
   return {
     problems: watch.notAbsentCount
       ? [`${watch.notAbsentCount} observation(s) not absent, the first ${JSON.stringify(watch.notAbsent[0])}`] : [],
-    lost: watch.maxGapMs > resolutionMs
-      ? `the largest gap between observations was ${watch.maxGapMs} ms, above the ${resolutionMs} ms resolution` : undefined,
+    lost: lostAt(watch, resolutionMs),
   }
+}
+
+/**
+ * The control a watch's negative is calibrated by: a name the controller made and removed once while the same kind of
+ * watch ran, `transient` giving when, in the watch's own frame (milliseconds after it began): `madeMs` before the
+ * create began, `removedMs` after the removal completed. The watch caught it only if at least one read saw the name
+ * **present** within that interval (a read's start no later than `removedMs`, its completion no earlier than
+ * `madeMs`); an unreadable reading saw nothing and is not a catch. A present reading outside it is not this control's
+ * and refuses the instrument. A bracket above `resolutionMs` is lost, as for the negative.
+ */
+export function controlCaught(
+  watch: Watched,
+  transient: { readonly type: "made and removed"; readonly madeMs: number; readonly removedMs: number } | { readonly type: "failed"; readonly reason: string },
+  resolutionMs: number,
+) {
+  if (transient.type !== "made and removed") return [`the control transient was not made and removed: ${transient.reason}`]
+  const present = watch.notAbsent.filter((item) => item.result === "present")
+  const inside = present.filter((item) => item.atMs <= transient.removedMs && item.endMs >= transient.madeMs)
+  const lost = lostAt(watch, resolutionMs)
+  return [
+    ...(inside.length ? [] : [`no read saw the control present between ${transient.madeMs} and ${transient.removedMs} ms ` +
+      `(${watch.presentCount} present, ${watch.notAbsentCount - watch.presentCount} unreadable)`]),
+    ...(present.length > inside.length ? [`${present.length - inside.length} present reading(s) outside the control's own interval`] : []),
+    ...(lost ? [lost] : []),
+  ]
 }
 
 /**
