@@ -529,6 +529,18 @@ describe("N1: the start's home is its record's own, and the record's binding hol
           },
           freeInScope: true,
         })
+        // Busy once, then the check faults, and every lease probe faults: unverified with the binding wording, which
+        // claims only the Busy actually seen, and no holder.
+        checks = 0
+        peerStore.leaseFault = new Error("Fixture lease fault")
+        const both = await start(
+          f,
+          300,
+          Effect.sync(() => ((peerStore.leaseFault = new Error("Fixture lease fault")), false)),
+        )
+        peerStore.leaseFault = undefined
+        expect(both.type).toBe("unverified")
+        if (both.type === "unverified") expect(both.message.startsWith(text.bindingUnverified)).toBe(true)
         peerStore.cut = undefined
       })
     })
