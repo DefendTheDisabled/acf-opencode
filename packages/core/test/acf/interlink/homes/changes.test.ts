@@ -431,9 +431,28 @@ test("a copy nested inside its source: made in the source's own folder on the b 
     expect(await entry(path.join(nested.roots.home, "FixtureNested"))).toBeUndefined()
     expect(record.files.some((file) => file.path.startsWith("FixtureNested"))).toBe(false)
     expect(JSON.parse(await readFile(nested.serviceConfig, "utf8")).env.OPENCODE_DB).toBe(nested.roots.database)
+    // A home-lease child's target: the source itself, or a sibling, from this controller; never the nested copy (not
+    // beside its anchor), from it, or a home another controller made.
+    expect(bare.leaseTarget(source, source)).toBe("FixtureC")
+    expect(homes.leaseTarget(a, other)).toBe("FixtureB")
+    expect(() => bare.leaseTarget(source, nested)).toThrow("beside its anchor")
+    expect(() => bare.leaseTarget(nested, source)).toThrow("beside its anchor")
+    expect(() => homes.leaseTarget(a, source)).toThrow("beside its anchor")
   } finally {
     await rm(parent, { recursive: true, force: true })
   }
+})
+
+test("a home-lease child's target is bound to a real home of this controller: an alias or a copied Home value is refused", async () => {
+  await using(async ({ homes, a, b }) => {
+    expect(homes.leaseTarget(a, b)).toBe("FixtureB")
+    expect(homes.leaseTarget(b, b)).toBe("FixtureB")
+    const alias = await homes.aliasHome(b, "FixtureAlias")
+    expect(() => homes.leaseTarget(a, alias)).toThrow("beside its anchor")
+    expect(() => homes.leaseTarget(alias, a)).toThrow("beside its anchor")
+    expect(() => homes.leaseTarget(a, { ...b })).toThrow("beside its anchor")
+    await homes.unaliasHome(alias)
+  })
 })
 
 test("the launcher-shape profile: made once, then re-proved on every use; a linked or replaced folder, or one already there, is refused", async () => {

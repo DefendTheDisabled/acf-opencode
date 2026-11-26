@@ -557,6 +557,19 @@ export class Homes {
     return home
   }
 
+  /**
+   * CP-ocp-114 §14.21: the name a home-lease probe or holder child is given, bound here before any child is made: a
+   * real home this controller created, by its current spelling, beside `anchor`'s own (the child's own sibling rule),
+   * never an alias, a home nested in another, or a Home value made elsewhere.
+   */
+  leaseTarget(anchor: Home, target: Home) {
+    const created = [...this.#homes].find((item) => !this.#aliases.has(item) && item.roots.home === target.roots.home)
+    if (created !== target || !this.#homes.has(anchor) || this.#aliases.has(anchor) ||
+        path.dirname(target.roots.home) !== path.dirname(anchor.roots.home))
+      throw new Error("A home-lease child names only a real home this controller created, beside its anchor")
+    return target.name
+  }
+
   /** The home's canonical tuple, and its folder still the very object this controller created. */
   async #identity(home: Home) {
     await verifyHome(this.run, home)

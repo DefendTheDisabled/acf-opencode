@@ -388,7 +388,8 @@ async function guardHold(homes: Homes, launch: ReturnType<typeof controlled>, ch
  * only the existing lease lock, nonblocking, and lets it go; it creates and describes nothing.
  */
 export async function probeLease(homes: Homes, anchor: Owned | Home, target: Home, fixtureAncestry: boolean) {
-  const launch = controlled(homes, { type: "home-lease", mode: "probe", target: target.name, fixtureAncestry })
+  const named = homes.leaseTarget("process" in anchor ? anchor.home : anchor, target)
+  const launch = controlled(homes, { type: "home-lease", mode: "probe", target: named, fixtureAncestry })
   const child = "process" in anchor ? await homes.auxiliary(anchor, launch) : await homes.stoppedAuxiliary(anchor, launch)
   const observed = await launch.lease("home-lease-probe")
   await homes.joinAuxiliary(child)
@@ -402,7 +403,8 @@ export async function probeLease(homes: Homes, anchor: Owned | Home, target: Hom
  * `maxHoldMs`. Its holder record is the child's own report; the controller checks it names this very child.
  */
 export async function holdLease(homes: Homes, anchor: Home, target: Home, fixtureAncestry: boolean, guard: boolean, maxHoldMs: number) {
-  const launch = controlled(homes, { type: "home-lease", mode: "hold", target: target.name, fixtureAncestry, guard, maxHoldMs })
+  const named = homes.leaseTarget(anchor, target)
+  const launch = controlled(homes, { type: "home-lease", mode: "hold", target: named, fixtureAncestry, guard, maxHoldMs })
   const child = await homes.stoppedAuxiliary(anchor, launch)
   const held = await launch.lease("home-lease-held")
   const heldAt = receiptTime(held.at)
