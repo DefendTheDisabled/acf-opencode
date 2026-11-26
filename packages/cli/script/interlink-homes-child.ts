@@ -228,6 +228,8 @@ export async function driveFixtureChild() {
       configDir: "OPENCODE_CONFIG_DIR" in process.env ? "present" : "absent",
       homedir: os.homedir(),
     })
+    // Native would read and change into this folder: never let it run where that is not the run's own profile.
+    if (os.homedir() !== process.env.HOME) throw new Error("The launcher-shaped child's home folder is not the run's profile")
   }
   if (plan.fixtureAncestry) {
     if (process.platform !== "win32") throw new Error("Fixture ancestry wrapper is Windows only")
