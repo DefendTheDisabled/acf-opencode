@@ -663,6 +663,29 @@ export function registryBusyRefusal(result: { readonly code: number; readonly st
   return result.code === 1 && result.stdout === "" && result.stderr.replace(/\r?\n$/, "") === registryBusyText
 }
 
+/**
+ * An enrolled boot started while the run holds the vault's registry guard (K-H-CHECK-1's control, H2c's held boot), read
+ * from its carrier's cut stream up to a fence. At 9c6a47fff8 (CP-ocp-114 N1) the start checks its binding before its
+ * lease under the guard (`network/store.ts:1003-1015`): each try cuts `binding-check` and, busy, returns before
+ * `binding-checked`. After the 2 s setup wait the binding is unproved, so the start takes its free lease only to fence,
+ * lets it go at once and runs links off with store-busy (`network/bootstrap.ts:123-128`, `server/src/interlink-peer.ts:93-98,113`):
+ * a lock taken after the last check, and never `n.lease.acquired`, which the server cuts only after a kept lease (`:110`).
+ * Before N1 the same boot kept its lease and met the guard at attach. Empty `problems` is this shape.
+ */
+export function unprovedBoot(events: readonly Record<string, unknown>[]) {
+  const names = events.filter((event) => event.type === "cut").map((event) => event.name)
+  const checks = names.filter((name) => name === "n.store.binding-check").length
+  const last = names.lastIndexOf("n.store.binding-check")
+  const probe = last < 0 ? -1 : names.indexOf("n.store.lock-acquired", last + 1)
+  const problems = [
+    ...(checks ? [] : ["no binding check was cut"]),
+    ...(names.includes("n.store.binding-checked") ? ["a binding check completed, so the guard was not held across it"] : []),
+    ...(names.includes("n.lease.acquired") ? ["the start kept its home lease"] : []),
+    ...(checks && probe < 0 ? ["no lock was taken after the last binding check (the lease fence)"] : []),
+  ]
+  return { checks, problems }
+}
+
 /** Refuse an extended plan before allocating homes rather than partially acting on a later tranche. */
 export function selectedPlan(suite: InitialSuite): Plan {
   const allowed = new Set<Step["step"]>([

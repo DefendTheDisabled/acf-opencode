@@ -31,7 +31,8 @@ import {
 } from "./stopped-times"
 import { copyCase, downgradeFamily, failureFact, foundSession, stepBudget, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
   preKPermit, receiverCrashCut, resolvePlanArgs,
-  registryBusyRefusal, registryBusyText, s74LocalProbes, s74PeerProbes, selectedSide, settleWithin, slice8Case, steppedExchange, stoppedReservation, waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
+  registryBusyRefusal, registryBusyText, s74LocalProbes, s74PeerProbes, selectedSide, settleWithin, slice8Case, steppedExchange, stoppedReservation, unprovedBoot,
+  waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
 
 type Model = ReturnType<typeof scriptedModel>
 type Carrier = ReturnType<typeof controlled>
@@ -185,6 +186,8 @@ export class TrancheDriver {
   readonly #replies: Response[] = []
   readonly #held = new Map<Side, Awaited<ReturnType<Carrier["cut"]>>>()
   readonly #guards = new Map<string, Awaited<ReturnType<typeof holdRegistry>>>()
+  /** Enrolled boots started under a held guard, numbered for their records. */
+  #guardBoots = 0
   /** A launched child not yet proved ready because its plan holds a pre-service cut (CHECK-2's lease). */
   readonly #unready = new Map<Side, Owned>()
   readonly #armCursors = new Map<string, number>()
@@ -380,8 +383,21 @@ export class TrancheDriver {
     }
     if (fixtureAncestry)
       requireFact(carrier.events.some((event) => event.type === "fixture-ancestry"), "Missing fixture ancestry receipt")
+    const enrolled = side !== "copy" || this.#copy?.enrolled !== undefined
+    if (enrolled && this.#guards.size) {
+      // CP-ocp-114 N1 (9c6a47fff8): with the run's registry guard held across this boot, its binding stays unproved, so
+      // it fences on its free lease, lets it go and runs store-busy; it never cuts `n.lease.acquired` (`unprovedBoot`).
+      // The clock beacon is the fence: the child answers it on the same stream after every cut it had already sent.
+      const fence = await carrier.clockBeacon()
+      const unproved = unprovedBoot(carrier.events.slice(0, fence.cursor))
+      await writeNew(path.join(this.homes.run.privateDir, `boot-guard-held-${as ?? side}-${this.#guardBoots++}.json`), {
+        scope: "An enrolled boot started under the run's held registry guard, read from its carrier stream up to a clock-beacon fence",
+        checks: unproved.checks, problems: unproved.problems, fence, birth: child.birth,
+      })
+      requireFact(!unproved.problems.length, `The guard-held boot was not N1's unproved, lease-fenced start: ${unproved.problems.join("; ")}`)
+    }
     // An unenrolled copy's reference names its source's folders: N refuses it home-mismatch before any lease (links off).
-    if (side !== "copy" || this.#copy?.enrolled) await carrier.cut("n.lease.acquired")
+    else if (enrolled) await carrier.cut("n.lease.acquired")
     this.boots.set(side, { child, carrier, cuts })
     this.#stopped.delete(side)
     this.#crashDatabase.delete(side)
