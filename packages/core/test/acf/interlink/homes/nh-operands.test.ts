@@ -6,7 +6,7 @@ import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/netw
 import { homeEnv, homeRoots, launcherEnv, launcherShapeProblems, profileFolder } from "./manifest"
 import {
   activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, C20, c20Verdict, type Cut, environmentProblems, fencedCuts,
-  helperExitProblems, nthSchedule, storeBusyCause, timingSample, type TimingSample,
+  helperExitProblems, nthSchedule, storeBusyCause, TIMING_STARTS, timingSample, type TimingSample,
 } from "./nh-operands"
 
 const windows = process.platform === "win32"
@@ -28,8 +28,13 @@ test("the H-NO-TEST-HOME suites: standalone, wrapper-named, not N's, distinct ro
     }
   }
   expect(copyPortSuites.includes("h-no-test-home")).toBe(true)
-  expect(copyPortSuites.includes("h-no-test-home-busy")).toBe(false)
+  expect(copyPortSuites.includes("h-no-test-home-busy") || copyPortSuites.includes("h-no-test-home-timing")).toBe(false)
   expect(isNthSuite("h-lease-hang")).toBe(false)
+  // C20's verdict is the timing suite's alone; the functional suite records its samples without one.
+  const timing = (suite: (typeof nthSuites)[number]) => nthSchedule(suite, windows).filter((row) => row.id.includes("C20"))
+  expect(timing("h-no-test-home-timing").length).toBe(1)
+  expect(timing("h-no-test-home").length + timing("h-no-test-home-busy").length).toBe(0)
+  expect(TIMING_STARTS).toBeGreaterThan(C20.minSamples)
   // The ordinary CLI active row is Linux's alone.
   expect(nthSchedule("h-no-test-home", false).some((row) => row.lane === "ordinary" && row.id.includes("ordinary CLI"))).toBe(true)
   expect(nthSchedule("h-no-test-home", true).some((row) => row.id.includes("ordinary CLI"))).toBe(false)

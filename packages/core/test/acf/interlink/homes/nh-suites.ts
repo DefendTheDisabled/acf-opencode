@@ -15,8 +15,9 @@ import type { scriptedModel, Side } from "./model"
 import { bindingCause, copyBesideCause } from "./n-operands"
 import { leaseRecords, ownLinks, requireUnchanged, thenCleanup, vaultFiles } from "./n-suites"
 import {
-  activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, c20Verdict, type Cut, environmentProblems, EXTRA_ACTIVE_STARTS,
-  fencedCuts, helperExitProblems, LEASE_WINDOW_MS, nthRows, storeBusyCause, type TimingSample, timingSample,
+  activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, C20, c20Verdict, type Cut, environmentProblems, fencedCuts,
+  HELPER_KIND_HOLDER, helperExitProblems, LEASE_WINDOW_MS, nthRows, REAL_HELPER_LANE, storeBusyCause, TIMING_STARTS, type TimingSample,
+  timingSample,
 } from "./nh-operands"
 import { CaseInconclusive, digest } from "./report"
 import { unprovedBoot } from "./tranche-operands"
@@ -133,13 +134,26 @@ const runningRecord = (started: Started) => ({
 })
 
 async function noTestHome(kit: NthKit) {
-  const { homes, attempt, model } = kit
+  const { homes } = kit
   const { a } = await provision(kit, false)
   await enrolled(kit, a)
   const samples: TimingSample[] = []
   const timed: { readonly row: string; readonly sample: TimingSample }[] = []
   const sampled = (row: string, sample: TimingSample) => timed.push({ row, sample })
+  // This suite runs under an ordinary load claim: its active starts' C20 windows are kept for information only, whatever
+  // the rows' outcome; the verdict is `h-no-test-home-timing`'s alone.
+  try {
+    await functionalRows(kit, a, samples, sampled)
+  } finally {
+    await record(homes, "nth-samples", {
+      informational: "no C20 verdict here: ordinary load claim, no timing credit (the verdict is h-no-test-home-timing's)",
+      clock: "child monotonic, integer ms", starts: timed, summary: c20Verdict(samples),
+    }).catch(() => undefined)
+  }
+}
 
+async function functionalRows(kit: NthKit, a: Home, samples: TimingSample[], sampled: (row: string, sample: TimingSample) => void) {
+  const { homes, attempt, model } = kit
   await attempt(rows.active, async () => {
     const started = await activeStart(kit, a, "a", "FixtureNTHActive", samples)
     sampled(rows.active.id, started.sample)
@@ -278,17 +292,33 @@ async function noTestHome(kit: NthKit) {
     })
   }
 
+}
+
+/**
+ * C20 alone, under an exclusive timing claim: enrolled A started launcher-shaped `TIMING_STARTS` times, each an active
+ * start that keeps its lease and reads links on, stopped between; each start's one binding-check window is a sample.
+ */
+async function noTestHomeTiming(kit: NthKit) {
+  const { homes, attempt } = kit
+  const { a } = await provision(kit, false)
+  await enrolled(kit, a)
+  const samples: TimingSample[] = []
+  const starts: { readonly start: number; readonly pid: number; readonly readyMs: number; readonly sample: TimingSample }[] = []
   await attempt(rows.timing, async () => {
-    for (let index = 0; index < EXTRA_ACTIVE_STARTS; index++) {
-      const started = await activeStart(kit, home, "a", `FixtureNTHTiming${index}`, samples, false)
-      sampled(`${rows.timing.id} (extra ${index + 1})`, started.sample)
-      await stopped(homes, started.child)
+    try {
+      for (let index = 0; index < TIMING_STARTS; index++) {
+        const started = await activeStart(kit, a, "a", `FixtureNTHTiming${index}`, samples)
+        starts.push({ start: index + 1, pid: started.child.process.pid, readyMs: started.readyMs, sample: started.sample })
+        await stopped(homes, started.child)
+      }
+    } finally {
+      // Every start taken is reported, whatever ended the loop.
+      await record(homes, "nth-c20-timing", {
+        bound: { spanMaxMs: C20.spanMaxMs, spanNoneMs: C20.spanNoneMs, minSamples: C20.minSamples, holdBounded: false },
+        clock: "child monotonic, integer ms", planned: TIMING_STARTS, starts, verdict: c20Verdict(samples),
+      })
     }
     const verdict = c20Verdict(samples)
-    await record(homes, "nth-c20-timing", {
-      bound: { spanMaxMs: 250, spanNoneMs: 1_000, holdBounded: false }, clock: "child monotonic, integer ms",
-      starts: timed, verdict,
-    })
     if (verdict.result === "inconclusive") throw new CaseInconclusive(`C20: ${verdict.reason}`)
     requireFact(verdict.result === "passed", `C20: ${verdict.reason}`)
     return proved(undefined, `C20 on ${verdict.samples} active launcher-shaped starts: ${verdict.reason}`,
@@ -355,6 +385,7 @@ async function noTestHomeBusy(kit: NthKit) {
     // The child has exited: its stream is what it delivered (no fence is possible after exit).
     const names = carrier.events.filter((event) => event.type === "cut").map((event) => event.name)
     await record(homes, "nth-busy-helper", {
+      holderKind: HELPER_KIND_HOLDER, realHelper: REAL_HELPER_LANE,
       hold: { pid: hold.pid, born: hold.born, holder: hold.holder, released }, diagnostic: exited.diagnostic,
       start: { pid: result.child.process.pid, birth: result.child.birth, witness: result.witness, code: result.code,
         stdout: result.stdout, stderr: result.stderr, endToEndMs: result.endToEndMs, events: carrier.events },
@@ -371,11 +402,11 @@ async function noTestHomeBusy(kit: NthKit) {
     const retriedExit = await stopped(homes, retried.child)
     await record(homes, "nth-busy-helper-retry", { ...runningRecord(retried), own: retried.own, exit: retriedExit })
     return proved(undefined,
-      "With a helper-kind owned child holding A's lease and the registry guard, A's start registered nothing and ended in " +
+      `With ${HELPER_KIND_HOLDER} holding A's lease and the registry guard, A's start registered nothing and ended in ` +
         "exit 75 after its 15 s window, naming that helper",
       "The busy line repeats the lease's own diagnostic read just before and names the holder child's PID; released, the " +
-        "next launcher-shaped start kept its lease and read links on",
-      { exit: result.code, endToEndMs: Math.round(result.endToEndMs) })
+        `next launcher-shaped start kept its lease and read links on. Not covered here: ${REAL_HELPER_LANE}`,
+      { exit: result.code, endToEndMs: Math.round(result.endToEndMs), holder: HELPER_KIND_HOLDER, realHelper: REAL_HELPER_LANE })
   })
 }
 
@@ -385,5 +416,7 @@ export async function nthRun(suite: NthSuite, kit: NthKit) {
       return noTestHome(kit)
     case "h-no-test-home-busy":
       return noTestHomeBusy(kit)
+    case "h-no-test-home-timing":
+      return noTestHomeTiming(kit)
   }
 }

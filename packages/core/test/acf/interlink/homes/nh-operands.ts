@@ -14,8 +14,14 @@ import type { Case } from "./report"
 export const C20 = { spanMaxMs: 250, spanNoneMs: 1_000, minSamples: 5 } as const
 /** The product's one lease window (`cli/src/server-process.ts`, `server/src/interlink-peer.ts`). */
 export const LEASE_WINDOW_MS = 15_000
-/** The extra active restarts C20 samples after the commissioned active rows. */
-export const EXTRA_ACTIVE_STARTS = 4
+/** The timing suite's launcher-shaped active starts, each one C20 sample (at least `C20.minSamples`, with a margin). */
+export const TIMING_STARTS = 6
+
+/** Guard busy (b)'s holder, as its row names it: N's real helper cannot be held mid-action without a product seam. */
+export const HELPER_KIND_HOLDER =
+  "a helper-kind holder: an owned child that takes the home lease as the stopped-home helper does (same holder record)"
+/** Where the real stopped-home helper as the lease holder is proved instead. */
+export const REAL_HELPER_LANE = "the real stopped-home helper as holder: N's unit lane (server/test/interlink-peer.test.ts)"
 
 /** N1's store-busy cause: the setup wait stayed busy, so the binding is unproved (`network/bootstrap.ts:123-128`). */
 export const storeBusyCause = text.failure("store-busy")
@@ -41,23 +47,29 @@ export function nthRows(windows: boolean) {
     renamedData: row("H-NO-TEST-HOME renamed data"),
     renamedState: row("H-NO-TEST-HOME renamed state"),
     timing: row("H-NO-TEST-HOME pre-lease timing (C20)",
-      "the child's own monotonic clock, integer milliseconds; judged against the co-owner's bound set beforehand"),
+      `${TIMING_STARTS} active starts, each linked, stopped between; the child's own monotonic clock, integer milliseconds; ` +
+        "judged against the co-owner's bound set beforehand; exclusive timing claim"),
     busyFree: row("H-NO-TEST-HOME guard busy (a) no lease holder",
       "the vault's real registry guard held by an owned stopped auxiliary past the 2 s setup wait"),
     busyHelper: row("H-NO-TEST-HOME guard busy (b) helper holds the lease",
-      "an owned child holds the home's lease as a stopped-home helper does, and the registry guard"),
+      `${HELPER_KIND_HOLDER}, and the registry guard; the real helper as holder is N's unit lane`),
   } as const satisfies Record<string, Case>
 }
 
-/** Each H-NO-TEST-HOME suite's own cases. The timed suite runs under an exclusive timing claim; the busy suite need not. */
+/**
+ * Each H-NO-TEST-HOME suite's own cases. Only the timing suite is judged on time (exclusive timing claim); the other two
+ * run under an ordinary load claim, `h-no-test-home` recording its active starts' samples for information only.
+ */
 export function nthSchedule(suite: NthSuite, windows: boolean): readonly Case[] {
   const rows = nthRows(windows)
   switch (suite) {
     case "h-no-test-home":
       return [rows.provision, rows.enrolled, rows.active, ...(windows ? [] : [rows.activeOrdinary]), rows.copyBeside, rows.copyNested,
-        rows.renamedData, rows.renamedState, rows.timing]
+        rows.renamedData, rows.renamedState]
     case "h-no-test-home-busy":
       return [rows.provision, rows.enrolled, rows.busyFree, rows.busyHelper]
+    case "h-no-test-home-timing":
+      return [rows.provision, rows.enrolled, rows.timing]
   }
 }
 
