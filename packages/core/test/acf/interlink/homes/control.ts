@@ -10,7 +10,7 @@ import {
   type RootFlag, rootOf, until, type VariantFlag,
 } from "./home"
 import { absolute, allocate, canonical, entry, object, parseInput, type Run } from "./manifest"
-import type { HelperRefusal } from "./n-operands"
+import { accountIdentityProblem, type HelperRefusal, type RegistryPresence } from "./n-operands"
 import { type OwnedCredential, type Receipt } from "./report"
 
 export function workerObservations(events: readonly Record<string, unknown>[]) {
@@ -41,10 +41,12 @@ export async function liveIncarnation(homes: Homes, child: Owned) {
 /** `zone`: the child's own time zone at the beacon, when it reported one. */
 export type ClockBeacon = ClockStamp & { readonly cursor: number; readonly cutSequence: number; readonly zone?: string }
 
-export function controlled(homes: Homes, plan: ControlPlan) {
+/** `shape`: a boot carrier started in the ACF launcher's environment shape (CP-ocp-114 §14.21 H-NO-TEST-HOME). */
+export function controlled(homes: Homes, plan: ControlPlan, options?: { readonly shape?: "launcher" }) {
   const { run } = homes
   // An account-folder vault's run is the ordinary lane's proof: no child of it may stub N's ancestor walk.
   if (run.vaultParent !== undefined && plan.fixtureAncestry) throw new Error("The ordinary custody run takes no fixture ancestry")
+  if (options?.shape !== undefined && plan.type !== "boot") throw new Error("Only a boot carrier takes the launcher's shape")
   const script = path.join(run.build, "packages", "cli", "script", "interlink-homes-child.ts")
   const argv = [
     run.bun,
@@ -88,11 +90,19 @@ export function controlled(homes: Homes, plan: ControlPlan) {
       throw new Error("Registry child did not acknowledge the Windows fixture ancestry wrapper")
     return result
   }
+  const lease = async (type: "home-lease-held" | "home-lease-released" | "home-lease-probe") => {
+    if (plan.type !== "home-lease") throw new Error("Not the home lease child")
+    const result = await wait(() => events.find((event) => event.type === type), type)
+    if (plan.fixtureAncestry && !events.some((event) => event.type === "fixture-ancestry"))
+      throw new Error("Lease child did not acknowledge the Windows fixture ancestry wrapper")
+    return result
+  }
   const launch: Launch = {
     entry: script,
     argv,
     // A helper plan's arguments are its operands: `Homes` binds them before the child can exist.
     ...(plan.type === "helper" ? { operands: { args: plan.args, allow: [] } } : {}),
+    ...(options?.shape ? { shape: options.shape } : {}),
     ipc(message: unknown, subprocess: Bun.Subprocess) {
       if (subprocess !== (created?.process ?? sender ?? subprocess)) return
       sender ??= subprocess
@@ -104,10 +114,14 @@ export function controlled(homes: Homes, plan: ControlPlan) {
           subprocess.send({ type: `received-${event.type}` })
         if ((event.type === "registry-released" || event.type === "registry-probe") && plan.type === "registry-guard")
           subprocess.send({ type: "received-registry-result" })
+        if ((event.type === "home-lease-released" || event.type === "home-lease-probe") && plan.type === "home-lease")
+          subprocess.send({ type: "received-home-lease-result" })
         if (event.type === "fixture-address-result" && plan.type === "fixture-address")
           subprocess.send({ type: "received-fixture-address" })
         if (event.type === "profile-end-result" && plan.type === "profile-end")
           subprocess.send({ type: "received-profile-end" })
+        if (event.type === "boot-returned" && plan.type === "boot" && plan.returnFence === true)
+          subprocess.send({ type: "received-boot-returned" })
       }
     },
     async begin(child, admit) {
@@ -131,6 +145,7 @@ export function controlled(homes: Homes, plan: ControlPlan) {
     ...launch,
     events,
     registry,
+    lease,
     cut(name: string, from = 0, action?: CutEvent["action"]) {
       return wait(
         () =>
@@ -172,6 +187,21 @@ export function controlled(homes: Homes, plan: ControlPlan) {
         const cutSequence = sequenceNumber(event.cutSequence)
         return { ...sample, cursor: index, cutSequence, ...(typeof event.zone === "string" ? { zone: event.zone } : {}) }
       }, "owned fixture child clock beacon")
+    },
+    /**
+     * A boot planned with `returnFence`: the run's terminal fence once delivered (its child-clock stamp, the cut count it
+     * had emitted, how the run ended and the exit code set by then), or undefined if it never arrived. Read after exit.
+     */
+    returned() {
+      if (plan.type !== "boot" || plan.returnFence !== true) throw new Error("This boot planned no return fence")
+      const fences = events.flatMap((event, index) => (event.type === "boot-returned" ? [index] : []))
+      if (fences.length > 1) throw new Error("More than one return fence")
+      if (!fences.length) return undefined
+      const event = events[fences[0]!]!
+      if (event.outcome !== "returned" && event.outcome !== "threw") throw new Error("Malformed return fence outcome")
+      if (event.exitCode !== null && !Number.isSafeInteger(event.exitCode)) throw new Error("Malformed return fence exit code")
+      return { ...readClock(event), cursor: fences[0]!, cutSequence: sequenceNumber(event.cutSequence),
+        outcome: event.outcome, exitCode: event.exitCode as number | null }
     },
     /** H2c: close and read the child's one lag window (see `lagSampler`). Only a boot planned with `lagWindow`. */
     async lagWindow(): Promise<LagWindow & ClockStamp> {
@@ -352,6 +382,49 @@ async function guardHold(homes: Homes, launch: ReturnType<typeof controlled>, ch
   return { heldAt, pid: identity.pid, born: identity.born, release: () => released ??= release() }
 }
 
+/**
+ * CP-ocp-114 §14.21 H-NO-TEST-HOME: whether `target`'s exact lease is held now, read by a distinct owned child: an
+ * auxiliary of a live, bound anchor, or with every home stopped a stopped auxiliary on `anchor`'s roots. The probe opens
+ * only the existing lease lock, nonblocking, and lets it go; it creates and describes nothing.
+ */
+export async function probeLease(homes: Homes, anchor: Owned | Home, target: Home, fixtureAncestry: boolean) {
+  const named = homes.leaseTarget("process" in anchor ? anchor.home : anchor, target)
+  const launch = controlled(homes, { type: "home-lease", mode: "probe", target: named, fixtureAncestry })
+  const child = "process" in anchor ? await homes.auxiliary(anchor, launch) : await homes.stoppedAuxiliary(anchor, launch)
+  const observed = await launch.lease("home-lease-probe")
+  await homes.joinAuxiliary(child)
+  if (observed.result !== "held" && observed.result !== "free") throw new Error("No real home lease probe result")
+  return { result: observed.result, at: receiptTime(observed.at), pid: child.process.pid }
+}
+
+/**
+ * With every home stopped, a distinct owned child on `anchor`'s roots takes `target`'s exact lease as a stopped-home
+ * helper does (its holder diagnostic written) and, with `guard`, the vault's registry guard, until `release` or
+ * `maxHoldMs`. Its holder record is the child's own report; the controller checks it names this very child.
+ */
+export async function holdLease(homes: Homes, anchor: Home, target: Home, fixtureAncestry: boolean, guard: boolean, maxHoldMs: number) {
+  const named = homes.leaseTarget(anchor, target)
+  const launch = controlled(homes, { type: "home-lease", mode: "hold", target: named, fixtureAncestry, guard, maxHoldMs })
+  const child = await homes.stoppedAuxiliary(anchor, launch)
+  const held = await launch.lease("home-lease-held")
+  const heldAt = receiptTime(held.at)
+  const holder = object(held.holder)
+  const identity = await liveIncarnation(homes, child)
+  if (holder.kind !== "helper" || holder.pid !== child.process.pid || held.guard !== guard)
+    throw new Error("The lease holder's report does not name this owned child as a helper with the asked guard")
+  let released: Promise<{ heldAt: number; releasedAt: number }> | undefined
+  const release = async () => {
+    await liveIncarnation(homes, child)
+    child.process.send({ type: "release-home-lease" })
+    const event = await launch.lease("home-lease-released")
+    await homes.joinAuxiliary(child)
+    const releasedAt = receiptTime(event.at)
+    if (event.heldAt !== heldAt || releasedAt < heldAt) throw new Error("Lease hold and release are not from one window")
+    return { heldAt, releasedAt }
+  }
+  return { heldAt, holder, pid: identity.pid, born: identity.born, child, release: () => released ??= release() }
+}
+
 type HelperOptions = {
   fixtureAncestry?: boolean
   grant?: string
@@ -423,11 +496,29 @@ function ordinaryLaunch(run: Run, operands: Operands) {
   }
 }
 
-/** The test cannot call the stopped-home helper until the matching (caller's) home is stopped. */
+/** Whether the run's vault holds `registry.json` now: absent (none, the vault folder included) or a regular file. */
+export async function registryPresence(run: Run): Promise<RegistryPresence> {
+  const found = await entry(path.join(run.vault, "registry.json"))
+  if (found === undefined) return "absent"
+  if (!found.isFile()) throw new Error("The vault's registry name is not a regular file")
+  return "present"
+}
+
+/**
+ * The test cannot call the stopped-home helper until the matching (caller's) home is stopped. An enroll that succeeds
+ * must say whether it created the account's identity exactly as the registry's presence just before it makes it (N5,
+ * `accountIdentityProblem`); helpers run one at a time here, so nothing else enrolls between the read and the helper.
+ */
 export async function peerHelper(homes: Homes, home: Home, action: HelperAction, options?: HelperOptions) {
   const { launch, answer } = helperLaunch(homes, home, action, options)
+  const registry = action === "enroll" ? await registryPresence(homes.run) : undefined
   const child = await homes.helper(home, launch)
-  return { ...child, result: await answer(child) }
+  const result = await answer(child)
+  if (registry !== undefined && child.code === 0) {
+    const problem = accountIdentityProblem(result, registry)
+    if (problem) throw new Error(problem)
+  }
+  return { ...child, result, ...(registry === undefined ? {} : { registry }) }
 }
 
 type EscapeOptions = {

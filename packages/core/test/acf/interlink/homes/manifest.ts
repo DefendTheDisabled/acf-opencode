@@ -481,3 +481,57 @@ export function homeEnv(run: Pick<Input, "path" | "systemRoot"> & { readonly id:
     OPENCODE_FIXTURE_RUN: run.id,
   }
 }
+
+/** The run's separate user profile for the launcher's environment shape: holds neither a home nor the vault. */
+export const profileFolder = (run: Pick<Run, "root">) => path.join(run.root, "Profile")
+
+/**
+ * CP-ocp-114 §14.21 H-NO-TEST-HOME: a home's environment as the ACF launcher shapes it (`acf/launcher/launcher.ts`
+ * `LAYOUT_NAMES`, `layoutEnv`). The launcher clears `OPENCODE_TEST_HOME` and `OPENCODE_CONFIG_DIR` (among its layout
+ * names) and sets XDG config, data, state and cache and `OPENCODE_DB` inside the home, inheriting the user's profile;
+ * here that profile is the run's own `Profile` folder, so `os.homedir()` (native's home without the test variable)
+ * names neither the home nor the vault, and nothing reaches the real one. The home's own XDG and database values are
+ * kept as its fixture environment has them (a renamed data or state folder included). The fixture carrier is told its
+ * home only by `OPENCODE_FIXTURE_HOME`, which no product code reads; temporary folders stay the home's own (the
+ * controller's ready check reads native's temporary root there), a stated deviation from the launcher, which inherits
+ * them.
+ */
+export function launcherEnv(env: Readonly<Record<string, string>>, home: string, profile: string): Record<string, string> {
+  const kept: Record<string, string> = { ...env }
+  // Removed, not emptied: native reads `OPENCODE_TEST_HOME ?? os.homedir()` (`util/src/global.ts:19`).
+  delete kept.OPENCODE_TEST_HOME
+  delete kept.OPENCODE_CONFIG_DIR
+  return {
+    ...kept,
+    HOME: profile,
+    USERPROFILE: profile,
+    APPDATA: path.join(profile, "AppData", "Roaming"),
+    LOCALAPPDATA: path.join(profile, "AppData", "Local"),
+    OPENCODE_FIXTURE_HOME: home,
+  }
+}
+
+/**
+ * Every way `env` departs from the launcher's shape for `home`: the test home or config folder variable present (even
+ * empty), the profile not exactly `profile` or holding the home or vault, an XDG folder outside the home, or the
+ * database outside its data folder. Empty when it has the shape.
+ */
+export function launcherShapeProblems(env: Readonly<Record<string, string | undefined>>,
+    expected: { readonly home: string; readonly vault: string; readonly profile: string }, platform = process.platform) {
+  const { home, vault, profile } = expected
+  const inside = (parent: string, child: string | undefined) => child !== undefined && beneath(parent, child, platform)
+  const flavor = platform === "win32" ? path.win32 : path.posix
+  return [
+    ...("OPENCODE_TEST_HOME" in env ? ["OPENCODE_TEST_HOME is set"] : []),
+    ...("OPENCODE_CONFIG_DIR" in env ? ["OPENCODE_CONFIG_DIR is set"] : []),
+    ...(env.HOME !== profile ? ["HOME is not the run's profile"] : []),
+    ...(platform === "win32" && env.USERPROFILE !== profile ? ["USERPROFILE is not the run's profile"] : []),
+    ...(inside(profile, home) || profile === home || inside(home, profile) ? ["the profile and the home overlap"] : []),
+    ...(inside(profile, vault) || profile === vault ? ["the profile holds the vault"] : []),
+    ...(["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] as const)
+      .filter((name) => !inside(home, env[name])).map((name) => `${name} is not inside the home`),
+    ...(env.OPENCODE_DB === undefined || env.XDG_DATA_HOME === undefined || !inside(env.XDG_DATA_HOME, env.OPENCODE_DB) ||
+      flavor.extname(env.OPENCODE_DB) !== ".db" ? ["OPENCODE_DB is not a database inside the data folder"] : []),
+    ...(env.OPENCODE_FIXTURE_HOME !== home ? ["the carrier's home binding is not the home"] : []),
+  ]
+}

@@ -4,11 +4,15 @@ import { expect, test } from "bun:test"
 import { InterlinkNetworkText } from "../../../../src/acf/interlink/network/text"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { matchesNotice } from "./model"
+import { copyBesideCause, renamedCause } from "./n-operands"
 
 const task = "msg_000000FixtureOwed"
 const service = "srv_000000FixtureB"
-const mismatch = InterlinkNetworkText.failure("home-mismatch", "The enrollment reference does not name these folders and this vault")
+/** The copy beside its source at 9c6a47fff8 (N1): its database is not inside the reference's home. */
+const mismatch = copyBesideCause
 const off = InterlinkText.peer.linksOffNote(mismatch)
+/** Before N1 the same copy failed at the reference comparison: a confusable cause that must not match the cue. */
+const preN1 = InterlinkText.peer.linksOffNote(renamedCause)
 const header = (id: string, at: number) => `${InterlinkText.notice.label(id, at)}`
 const split = (text: string) => text.split(InterlinkText.localTime(0))
 
@@ -34,6 +38,10 @@ test("NH10's two expiry forms: each home's own cue matches its own notice only",
   // The restart form names neither cause: never this cue.
   const restart = `${header(task, expires + 9)}\n${InterlinkText.peer.outcome.expired(row(expires, null), service, false, expires + 3, off, { startedAt: expires + 1 })}`
   expect(matchesNotice(restart, copyCue)).toBe(false)
+  // The pre-N1 cause in the same notice: not the copy's cause at 9c6a47fff8, so never this cue.
+  const before = `${header(task, expires + 9)}\n${InterlinkText.peer.outcome.expired(row(expires, expires - 59_000), service, false, expires + 3, preN1)}`
+  expect(matchesNotice(before, copyCue)).toBe(false)
+  expect(mismatch).toBe(InterlinkNetworkText.failure("home-mismatch", "The service database is not inside this home's folder"))
 })
 
 test("NH10 exposed: the uncertain task's two timestamps and the reserved start's one", () => {

@@ -726,11 +726,13 @@ export function scriptedModel(modelPort: number) {
      * A copied home's configuration: exactly its source home's own, with only the model address moved to `/copy/v1`, so
      * each request reaches the queue of the home that sent it. A labelled fixture deviation: neither K nor N reads it.
      */
-    copyConfig(source: unknown, from: "a" | "b") {
+    copyConfig(source: unknown, from: "a" | "b", to: Side = "copy") {
       const enabled = object(object(source).interlink).enabled
       if (typeof enabled !== "boolean" || !isDeepStrictEqual(source, modelConfig(origin, from, password, enabled)))
         throw new Error("A copy's configuration must be its named source home's exact fixture configuration")
-      return modelConfig(origin, "copy", password, enabled)
+      // CP-ocp-114 §14.21's second copy of one source (a run with no B home) answers on the free `b` queue.
+      if (to === from) throw new Error("A copy answers on a queue other than its source's")
+      return modelConfig(origin, to, password, enabled)
     },
     enqueue,
     /**

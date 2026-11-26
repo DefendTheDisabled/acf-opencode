@@ -1,6 +1,7 @@
 // Controller-side only. The ordinary lane invokes the prepared native CLI, not a server import.
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { appendFile, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
+import { constants } from "node:fs"
+import { appendFile, type FileHandle, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -13,8 +14,8 @@ import {
 } from "../../../../../cli/test/fixture/owned-process"
 import { s74PluginName, s74PluginSource } from "../../../../../cli/script/interlink-homes-first-prompt"
 import {
-  beneath, canonical, canonicalDatabase, entry, hashFile, homeEnv, homeRoots, object, registerSecondName, releaseSecondName,
-  type Roots, type Run, secondName, writeNew,
+  beneath, canonical, canonicalDatabase, entry, hashFile, homeEnv, homeRoots, launcherEnv, launcherShapeProblems, object,
+  profileFolder, registerSecondName, releaseSecondName, type Roots, type Run, secondName, writeNew,
 } from "./manifest"
 
 export type Registration = {
@@ -422,6 +423,11 @@ export type Launch = {
   readonly begin?: (child: Owned, admit: () => void) => Promise<void>
   /** A stopped-home helper's or startup escape's explicit operands, bound by `Homes` before it may spawn. */
   readonly operands?: Operands
+  /**
+   * `launcher`: a service start in the ACF launcher's environment shape (`launcherEnv`, CP-ocp-114 §14.21
+   * H-NO-TEST-HOME), not the fixture's; never a helper, an auxiliary or a pre-K start.
+   */
+  readonly shape?: "launcher"
 }
 
 /**
@@ -439,6 +445,17 @@ export class ForcedFixtureStop extends Error {}
 
 type Identity = { readonly dev: bigint; readonly ino: bigint }
 
+async function identityOf(file: string): Promise<Identity> {
+  const { dev, ino } = await lstat(file, { bigint: true })
+  return { dev, ino }
+}
+
+/**
+ * A rename's saved service config: its bytes before and after the rename, and the one file object holding them (a
+ * rewrite keeps the object), which every later read or write through the saved path must prove it reached.
+ */
+type SavedConfig = { readonly original: string; readonly written: string; readonly object: Identity }
+
 /**
  * A journaled fixture filesystem change of N's suites, open until exactly undone. `made`: its link exists (a rename
  * finds its folder by object identity instead, at whichever journaled name holds it).
@@ -451,9 +468,25 @@ type Change = { readonly seq: number; made: boolean } & (
       readonly through: string | undefined
       /** The undo's own temporary name (a case-only restore), recorded before the folder moves there. */
       restoring?: string
-      readonly config: { readonly original: string; readonly written: string }
+      readonly config: SavedConfig
+      /** The run root folder object every journaled name is in. */
+      readonly parent: Identity
     }
   | { readonly kind: "alias"; readonly alias: Home; readonly target: Home }
+  /**
+   * CP-ocp-114 §14.21's renamed data or state folder: the base folder `<home>/<base>` (the launcher's XDG folder) moved
+   * to `<base>-renamed` inside the same home, by object; a data rename also rewrote the saved database path.
+   */
+  | {
+      readonly kind: "root-rename"
+      readonly from: Home
+      readonly to: Home
+      readonly base: "data" | "state"
+      readonly object: Identity
+      /** The home folder object the base folder was renamed in. */
+      readonly parent: Identity
+      readonly config?: SavedConfig
+    }
   | { readonly kind: "second-name"; readonly home: Home; readonly database: string; readonly second: string }
   /**
    * `done`: how many of `entries`, in order, were made; `proofs[i]`: the object entry `i` was made as and the path it
@@ -472,6 +505,8 @@ function changePaths(change: Change) {
   if (change.kind === "rename")
     return { from: change.from.roots.home, through: change.through ?? null, to: change.to.roots.home, restoring: change.restoring ?? null }
   if (change.kind === "alias") return { alias: change.alias.roots.home, target: change.target.roots.home }
+  if (change.kind === "root-rename")
+    return { from: path.join(change.from.roots.home, change.base), to: path.join(change.from.roots.home, `${change.base}-renamed`) }
   if (change.kind === "entries") return { home: change.home.roots.home, entries: change.entries }
   return { database: change.database, second: change.second }
 }
@@ -520,6 +555,19 @@ export class Homes {
     const home = [...this.#homes].find((item) => !this.#aliases.has(item) && item.roots.home === spelling)
     if (!home) throw new Error("The helper's home names no home this controller created")
     return home
+  }
+
+  /**
+   * CP-ocp-114 §14.21: the name a home-lease probe or holder child is given, bound here before any child is made: a
+   * real home this controller created, by its current spelling, beside `anchor`'s own (the child's own sibling rule),
+   * never an alias, a home nested in another, or a Home value made elsewhere.
+   */
+  leaseTarget(anchor: Home, target: Home) {
+    const created = [...this.#homes].find((item) => !this.#aliases.has(item) && item.roots.home === target.roots.home)
+    if (created !== target || !this.#homes.has(anchor) || this.#aliases.has(anchor) ||
+        path.dirname(target.roots.home) !== path.dirname(anchor.roots.home))
+      throw new Error("A home-lease child names only a real home this controller created, beside its anchor")
+    return target.name
   }
 
   /** The home's canonical tuple, and its folder still the very object this controller created. */
@@ -631,15 +679,22 @@ export class Homes {
    * database is edited. Every file is hashed on both sides, so the record shows nothing else changed. The fixture vault
    * stays where it is, outside every home: the copied reference names the same one.
    */
-  async copy(source: Home, name: string, rewriteConfig: (config: unknown) => unknown, secrets: readonly string[] = []) {
-    const port = this.run.ports.copy
+  async copy(source: Home, name: string, rewriteConfig: (config: unknown) => unknown, secrets: readonly string[] = [],
+      /**
+       * CP-ocp-114 §14.21 H-NO-TEST-HOME's nested copy: `within` the source's own home folder (never elsewhere), on the
+       * manifest's `b` port when the run has no B home. Default: beside the source, on the copy port.
+       */
+      options?: { readonly within?: Home; readonly port?: "copy" | "b" }) {
+    if (options?.within !== undefined && (options.within !== source || this.#aliases.has(source)))
+      throw new Error("A nested copy goes only inside its own real source home")
+    const port = options?.port === "b" ? this.run.ports.b : this.run.ports.copy
     if (!this.#homes.has(source) || source.s74Project || port === undefined || [...this.#homes].some((home) => home.port === port))
       throw new Error("A copy needs a home created here and the manifest's unassigned copy port")
     await this.assertStopped(source)
     if (this.#children.some((child) => child.home === source && this.#unretiredCrashes.has(child)))
       throw new Error("A copy waits for the source's exact crash registration to be retired")
     await verifyHome(this.run, source)
-    const roots = homeRoots(this.run.root, name)
+    const roots = homeRoots(options?.within ? source.roots.home : this.run.root, name)
     if (await entry(roots.home)) throw new Error("The copy's folder already exists")
     if (beneath(roots.home, this.run.vault) || beneath(source.roots.home, this.run.vault))
       throw new Error("The fixture vault must stay outside every home")
@@ -669,6 +724,8 @@ export class Homes {
       for (const item of await readdir(from, { withFileTypes: true })) {
         const there = path.join(from, item.name)
         const here = path.join(to, item.name)
+        // A nested copy's own folder, made inside the source a moment ago, is never part of what it copies.
+        if (there === roots.home) continue
         const info = await lstat(there)
         if (info.isSymbolicLink()) throw new Error("A fixture home holds no links; refusing to copy one")
         if (info.isDirectory()) {
@@ -768,6 +825,7 @@ export class Homes {
     if (argv[0] !== this.run.bun || !argv.includes(expectedEntry) || !beneath(sourceOf(this.run, build), expectedEntry))
       throw new Error("Spawn does not name the exact prepared entry and runtime")
     await canonical(expectedEntry, "file")
+    const env = launch.shape === "launcher" ? await this.#launcherEnv(home, launch) : { ...home.env }
     const stem = path.join(this.run.privateDir, `${home.name}-${randomUUID()}`)
     const log = { stdout: `${stem}.stdout`, stderr: `${stem}.stderr` }
     const stdout = await open(log.stdout, "wx", 0o600)
@@ -779,7 +837,7 @@ export class Homes {
         if (this.#closing) throw new Error("Refused: this controller is tearing down; no new child")
         const startedAt = Date.now()
         const child = Bun.spawn(argv, {
-          env: { ...home.env },
+          env,
           cwd: home.roots.project,
           stdin: "ignore",
           stdout: stdout.fd,
@@ -811,6 +869,7 @@ export class Homes {
           argv,
           roots: home.roots,
           origin: home.origin,
+          ...(launch.shape ? { shape: launch.shape, profile: env.HOME, testHome: "OPENCODE_TEST_HOME" in env ? "set" : "absent" } : {}),
         })
         if (begin) {
           if (!owned.birth) throw new Error(`Pre-effect child witness ${owned.birthFailure ?? "unavailable"}`)
@@ -856,6 +915,50 @@ export class Homes {
     }
   }
 
+  /** The ordinary managed CLI start in the ACF launcher's environment shape (CP-ocp-114 §14.21 H-NO-TEST-HOME). */
+  launcherStart(): Launch {
+    return { ...this.#managedStart(), shape: "launcher" }
+  }
+
+  #profileMade: Promise<{ readonly profile: string; readonly folders: readonly (readonly [string, Identity])[] }> | undefined
+  /**
+   * The run's own user profile for launcher-shaped starts: a plain folder in the run root, beside every home and the
+   * vault, with the two Windows application-data folders a profile has, made once and never a real user's profile. Every
+   * use re-proves each of the three: canonical (no linked component), and still the very folder object made then.
+   */
+  async #profile() {
+    const made = await (this.#profileMade ??= (async () => {
+      const profile = profileFolder(this.run)
+      if (await entry(profile)) throw new Error("The run's profile folder already exists")
+      await mkdir(profile, { mode: 0o700 })
+      for (const part of [["AppData"], ["AppData", "Roaming"], ["AppData", "Local"]])
+        await mkdir(path.join(profile, ...part), { mode: 0o700 })
+      const folders = [[], ["AppData", "Roaming"], ["AppData", "Local"]].map((part) => path.join(profile, ...part))
+      return { profile, folders: await Promise.all(folders.map(async (folder) => [folder, await identityOf(folder)] as const)) }
+    })())
+    for (const [folder, known] of made.folders) {
+      const now = (await canonical(folder, "folder")) === folder ? await identityOf(folder) : undefined
+      if (!now || now.dev !== known.dev || now.ino !== known.ino) throw new Error("The run's profile is no longer its own plain folder")
+    }
+    return made.profile
+  }
+
+  /** The run's launcher-shape profile, as a launcher-shaped start receives it (made on first use, re-proved on each). */
+  launcherProfile() {
+    return this.#profile()
+  }
+
+  /** A launcher-shaped start's environment, checked against that shape before any child can have it. */
+  async #launcherEnv(home: Home, launch: Launch) {
+    if (launch.operands || launch.build !== undefined || this.#aliases.has(home))
+      throw new Error("Only a service start of a real home takes the launcher's shape")
+    const profile = await this.#profile()
+    const env = launcherEnv(home.env, home.roots.home, profile)
+    const problems = launcherShapeProblems(env, { home: home.roots.home, vault: this.run.vault, profile })
+    if (problems.length) throw new Error(`The launcher-shaped environment is wrong: ${problems.join("; ")}`)
+    return env
+  }
+
   /**
    * N's H-LEASE-HANG and H-OFFLINE-ACTS: a second owned process for the same home (an enrolled start by default, or a
    * stopped-home helper) while the home's one live child is its latest launch, unbound and unregistered: a start held
@@ -878,6 +981,20 @@ export class Homes {
     const exitedAt = Date.now()
     if (code === undefined) throw new Error("The contender did not exit within its bound")
     return { child, exitedAt, endToEndMs, ...(await this.#finished(child, code)) }
+  }
+
+  /**
+   * CP-ocp-114 §14.21 H-NO-TEST-HOME's guard-busy row (b): an enrolled start of a stopped home, launched like any start,
+   * expected to end on its own (the lease deadline's exit 75) while another owned process holds the home's lease. It is
+   * awaited within `boundMs`, with the controller's own monotonic span from asking for the spawn to seeing the exit.
+   */
+  async startToExit(home: Home, launch: Launch, boundMs: number) {
+    const from = performance.now()
+    const child = await this.launch(home, launch)
+    const code = await deadline(child.process.exited, boundMs)
+    const endToEndMs = performance.now() - from
+    if (code === undefined) throw new Error("The start did not exit within its bound")
+    return { child, endToEndMs, ...(await this.#finished(child, code)) }
   }
 
   /**
@@ -1002,7 +1119,8 @@ export class Homes {
     const entry = path.join(this.run.build, "packages", "cli", "script", "interlink-homes-child.ts")
     const binding = anchor.binding
     const birth = anchor.birth
-    if (!this.#children.includes(anchor) || !binding || !birth || !alive(anchor) || launch.entry !== entry || !launch.begin || !launch.ipc)
+    if (!this.#children.includes(anchor) || !binding || !birth || !alive(anchor) || launch.entry !== entry || !launch.begin || !launch.ipc ||
+        launch.shape !== undefined)
       throw new Error("Auxiliary child requires an owned, live and bound fixture and its test entry")
     const current = await readBirth(birth.pid, this.run.systemRoot)
     const registered = await readRegistration(anchor.home.registration)
@@ -1020,7 +1138,7 @@ export class Homes {
    */
   async stoppedAuxiliary(anchor: Home, launch: Launch) {
     const entry = path.join(this.run.build, "packages", "cli", "script", "interlink-homes-child.ts")
-    if (!this.#homes.has(anchor) || launch.entry !== entry || !launch.begin || !launch.ipc)
+    if (!this.#homes.has(anchor) || launch.entry !== entry || !launch.begin || !launch.ipc || launch.shape !== undefined)
       throw new Error("Stopped auxiliary requires a home created here and the test entry")
     for (const home of this.#homes) await this.assertStopped(home)
     if (this.#children.some((child) => alive(child))) throw new Error("Stopped auxiliary requires no live fixture child")
@@ -1144,9 +1262,17 @@ export class Homes {
           await rmdir(item.path)
         }
       }
-    } else await this.#unrename(change)
+    } else if (change.kind === "root-rename") await this.#unrenameRoot(change)
+    else await this.#unrename(change)
     this.#open.splice(this.#open.indexOf(change), 1)
     await this.#journal(change, "undone")
+  }
+
+  /** A rename's saved config, recorded before its effect: the canonical one-link file, its object and its bytes. */
+  async #saved(home: Home, written: string): Promise<SavedConfig> {
+    await canonical(home.serviceConfig, "file")
+    const object = await identityOf(home.serviceConfig)
+    return { original: await this.#ownedConfig(home.serviceConfig, object, async (_, bytes) => bytes), written, object }
   }
 
   /** Whether `place` holds the home's own folder object under exactly that on-disk name. */
@@ -1169,20 +1295,61 @@ export class Homes {
     return true
   }
 
+  /**
+   * A rename's saved service config, reached only as the very file object the rename recorded: its path canonical (no
+   * linked component, a plain file with one link), then opened, and the open file proved that object with one link
+   * before its bytes are read, so `use` reads and writes exactly it. A second name, a link or a same-byte file reached
+   * through another name is refused here, before any read through it or any write.
+   */
+  async #ownedConfig<T>(file: string, known: Identity, use: (handle: FileHandle, bytes: string) => Promise<T>) {
+    await canonical(file, "file")
+    const handle = await open(file, process.platform === "win32" ? "r+" : constants.O_RDWR | constants.O_NOFOLLOW)
+    try {
+      const info = await handle.stat({ bigint: true })
+      if (!info.isFile() || info.nlink !== 1n || info.dev !== known.dev || info.ino !== known.ino)
+        throw new Error("The saved service config is no longer the rename's own one-link file")
+      return await use(handle, await handle.readFile("utf8"))
+    } finally {
+      await handle.close()
+    }
+  }
+
+  /**
+   * Rewrite a rename's saved service config from `from` to `to` through its proved object (`#ownedConfig`). Already `to`
+   * is done (a retry after an interruption); any other bytes are held with no write.
+   */
+  async #rewriteConfig(file: string, config: SavedConfig, from: string, to: string) {
+    await this.#ownedConfig(file, config.object, async (handle, bytes) => {
+      if (bytes === to) return
+      if (bytes !== from) throw new Error("The saved service config is not what the rename wrote")
+      const written = Buffer.from(to, "utf8")
+      await handle.truncate(0)
+      await handle.write(written, 0, written.length, 0)
+      await handle.sync()
+    })
+  }
+
+  /** The saved config's bytes, through its proved object, when they are the rename's own (written or original). */
+  async #savedConfig(file: string, config: SavedConfig, held: string) {
+    const bytes = await this.#ownedConfig(file, config.object, async (_, read) => read)
+    if (bytes !== config.written && bytes !== config.original) throw new Error(held)
+    return bytes
+  }
+
   async #unrename(change: Extract<Change, { kind: "rename" }>) {
     const known = this.#identities.get(change.to) ?? this.#identities.get(change.from)
     if (!known) throw new Error("No recorded folder object for the renamed home")
     const first = change.from.roots.home
+    // Before any effect, every object the undo will touch is re-proved: the run root the names are in, the moved folder
+    // at one journaled name, and the saved config at that folder's current name. Anything unexpected is held as it is.
+    if (!(await this.#holds(this.run.root, change.parent))) throw new Error("The run root is no longer the folder the home was renamed in")
     const at = await (async () => {
       for (const place of [change.to.roots.home, change.through, change.restoring, first])
         if (await this.#holds(place, known)) return place
     })()
     if (!at) throw new Error("The renamed folder is not at any name its journal gives")
-    // The saved service config, checked where it is before anything moves: exactly what the rename wrote, or the
-    // original. Anything else is held with the folder where it is.
-    const config = await readFile(path.join(at, path.relative(first, change.from.serviceConfig)), "utf8")
-    if (config !== change.config.written && config !== change.config.original)
-      throw new Error("The renamed home's service config is not what the rename wrote")
+    await this.#savedConfig(path.join(at, path.relative(first, change.from.serviceConfig)), change.config,
+      "The renamed home's service config is not what the rename wrote")
     if (at !== first) {
       const through = (await this.#slot(at, first, known)) ? path.join(this.run.root, `${change.from.name}-restore-${randomUUID()}`) : undefined
       // A retry (or `close`'s report) must find the folder at this name if the second hop fails.
@@ -1193,8 +1360,9 @@ export class Homes {
         await rename(through, first)
       } else await rename(at, first)
     }
-    // Its original bytes again, only over exactly what the rename wrote.
-    if (config === change.config.written) await writeFile(change.from.serviceConfig, change.config.original, { flag: "w", mode: 0o600 })
+    // Its original bytes again, only over exactly what the rename wrote, through the proved object again at the first
+    // name: a retry after an interruption between the move back and this write starts here.
+    await this.#rewriteConfig(change.from.serviceConfig, change.config, change.config.written, change.config.original)
     this.#homes.delete(change.to)
     this.#homes.add(change.from)
     this.#identities.delete(change.to)
@@ -1240,28 +1408,30 @@ export class Homes {
     if (!this.#homes.has(home) || this.#aliases.has(home) || [...this.#aliases.values()].includes(home) || home.s74Project)
       throw new Error("Only a home created here, with no alias, can be renamed")
     await this.assertStopped(home)
-    await verifyHome(this.run, home)
     const roots = homeRoots(this.run.root, name)
     const back = this.#open.find((item): item is Extract<Change, { kind: "rename" }> =>
       item.kind === "rename" && item.to === home && item.from.roots.home === roots.home)
+    // The undo re-proves everything it touches itself, wherever an interrupted earlier undo left the folder.
     if (back) {
       await this.#settle(back)
       return back.from
     }
+    await verifyHome(this.run, home)
     const known = this.#identities.get(home)
     if (!known || roots.home === home.roots.home) throw new Error("The new home name is not free")
     const through = (await this.#slot(home.roots.home, roots.home, known))
       ? path.join(this.run.root, `${home.name}-rename-${randomUUID()}`) : undefined
     const renamed = this.#named(home, name, roots)
     const service = { hostname: "127.0.0.1", port: home.port, password: home.password, env: { OPENCODE_DB: roots.database } }
-    const config = { original: await readFile(home.serviceConfig, "utf8"), written: `${JSON.stringify(service, null, 2)}\n` }
-    const change = await this.#plan<Extract<Change, { kind: "rename" }>>({ kind: "rename", from: home, to: renamed, through, config })
+    const config = await this.#saved(home, `${JSON.stringify(service, null, 2)}\n`)
+    const parent = await identityOf(this.run.root)
+    const change = await this.#plan<Extract<Change, { kind: "rename" }>>({ kind: "rename", from: home, to: renamed, through, config, parent })
     change.made = true
     if (through) {
       await rename(home.roots.home, through)
       await rename(through, roots.home)
     } else await rename(home.roots.home, roots.home)
-    await writeFile(renamed.serviceConfig, config.written, { flag: "w", mode: 0o600 })
+    await this.#rewriteConfig(renamed.serviceConfig, config, config.original, config.written)
     this.#homes.delete(home)
     this.#homes.add(renamed)
     // The same folder object under its new name: what binds the home's helpers from here on.
@@ -1293,6 +1463,86 @@ export class Homes {
     await this.#verify(alias)
     await this.#journal(change, "made")
     return alias
+  }
+
+  /**
+   * CP-ocp-114 §14.21 H-NO-TEST-HOME's renamed data or state folder: move a stopped real home's base folder `<base>`
+   * (the folder the launcher's XDG variable names, holding native's `opencode` folder) to `<base>-renamed` in the same
+   * home, by object, and return the home as a start pointed at the new name sees it. A data rename rewrites only the saved
+   * database path, as an operator would. One open root rename per home; journaled before any effect; `restoreRoot`
+   * moves it back, and `close` does if a case could not.
+   */
+  async renameRoot(home: Home, base: "data" | "state") {
+    if (!this.#homes.has(home) || this.#aliases.has(home) || [...this.#aliases.values()].includes(home) || home.s74Project ||
+        this.#open.some((item) => (item.kind === "root-rename" || item.kind === "rename") && (item.to === home || item.from === home)))
+      throw new Error("Only a real home created here, with no alias or open rename, can have a folder renamed")
+    await this.assertStopped(home)
+    await verifyHome(this.run, home)
+    const from = path.join(home.roots.home, base)
+    const to = `${from}-renamed`
+    if ((await canonical(from, "folder")) !== from || (await entry(to))) throw new Error("The folder's new name is not free")
+    const { dev, ino } = await lstat(from, { bigint: true })
+    const root = path.join(to, "opencode")
+    const roots: Roots = Object.freeze(base === "data"
+      ? { ...home.roots, data: root, database: path.join(root, "Fixture.db") }
+      : { ...home.roots, state: root })
+    const renamed = this.#named(home, home.name, roots)
+    const service = { hostname: "127.0.0.1", port: home.port, password: home.password, env: { OPENCODE_DB: roots.database } }
+    const config = base === "data" ? await this.#saved(home, `${JSON.stringify(service, null, 2)}\n`) : undefined
+    const parent = await identityOf(home.roots.home)
+    const change = await this.#plan<Extract<Change, { kind: "root-rename" }>>({
+      kind: "root-rename", from: home, to: renamed, base, object: { dev, ino }, parent, ...(config ? { config } : {}),
+    })
+    await rename(from, to)
+    change.made = true
+    if (config) await this.#rewriteConfig(renamed.serviceConfig, config, config.original, config.written)
+    this.#homes.delete(home)
+    this.#homes.add(renamed)
+    // The home folder itself did not move: the same object binds its helpers.
+    const known = this.#identities.get(home)
+    if (known) this.#identities.set(renamed, known)
+    this.#identities.delete(home)
+    await verifyHome(this.run, renamed)
+    await this.#journal(change, "made")
+    return renamed
+  }
+
+  /** Move a renamed data or state folder back, once no child of this controller is alive; returns the original home. */
+  async restoreRoot(renamed: Home) {
+    const change = this.#open.find((item): item is Extract<Change, { kind: "root-rename" }> => item.kind === "root-rename" && item.to === renamed)
+    if (!change) throw new Error("Not an open folder rename of this controller")
+    await this.#settle(change)
+    return change.from
+  }
+
+  /**
+   * The renamed folder back to its first name. Before any effect: the home it was renamed in is still that plain folder
+   * object at its name, the moved folder is the recorded object at one of its two names (plain, at exactly that name),
+   * the first name is free, and the saved service config is the rename's own file holding what the rename wrote (or
+   * still the original). Anything else is held where it is. A retry after the move back restores only the config.
+   */
+  async #unrenameRoot(change: Extract<Change, { kind: "root-rename" }>) {
+    const from = path.join(change.from.roots.home, change.base)
+    const to = `${from}-renamed`
+    if (change.made) {
+      if (!(await this.#holds(change.from.roots.home, change.parent)))
+        throw new Error("The renamed folder's home is no longer the folder it was renamed in")
+      const at = (await this.#holds(to, change.object)) ? to : (await this.#holds(from, change.object)) ? from : undefined
+      if (!at) throw new Error("The renamed folder is at neither name")
+      if (change.config)
+        await this.#savedConfig(change.from.serviceConfig, change.config, "The saved service config is not what the folder rename wrote")
+      if (at === to) {
+        if (await entry(from)) throw new Error("The folder's first name is taken")
+        await rename(to, from)
+      }
+      if (change.config) await this.#rewriteConfig(change.from.serviceConfig, change.config, change.config.written, change.config.original)
+    }
+    this.#homes.delete(change.to)
+    this.#homes.add(change.from)
+    const known = this.#identities.get(change.to)
+    if (known) this.#identities.set(change.from, known)
+    this.#identities.delete(change.to)
+    await verifyHome(this.run, change.from)
   }
 
   /** Remove the alias link again (never its target), once no child of this controller is alive. */

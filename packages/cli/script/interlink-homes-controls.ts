@@ -77,6 +77,11 @@ type Boot = {
   readonly slowPromptMs?: number
   /** H2c only: sample the child's event loop from just before the native service runs until the controller asks. */
   readonly lagWindow?: true
+  /**
+   * H-NO-TEST-HOME guard busy (b) only: when the native run returns, send its terminal fence (the child's clock, its
+   * exit code so far and how many cuts it emitted) and wait, bounded, for the controller's acknowledgement.
+   */
+  readonly returnFence?: true
 }
 /** `target`: N's H-HELPER-TARGET, a sibling fixture home of the same marked run whose operands the helper names. */
 type Helper = { readonly type: "helper"; readonly args: string[]; readonly fixtureAncestry: boolean; readonly target?: string }
@@ -86,7 +91,16 @@ type Registry = { readonly type: "registry-guard"; readonly fixtureAncestry: boo
 )
 type Address = { readonly type: "fixture-address"; readonly fixtureAncestry: boolean; readonly action: AddressPlan }
 type ProfileEnd = { readonly type: "profile-end"; readonly fixtureAncestry: boolean; readonly action: ProfileEndPlan }
-export type ControlPlan = Boot | Helper | Registry | Address | ProfileEnd
+/**
+ * CP-ocp-114 §14.21 H-NO-TEST-HOME: `target`, this child's own fixture home or a sibling the run's controller created;
+ * its exact lease probed (nothing created or described), or held as a stopped-home helper holds it, with `guard` the
+ * vault's registry guard too, until released or `maxHoldMs`.
+ */
+type HomeLease = { readonly type: "home-lease"; readonly fixtureAncestry: boolean; readonly target: string } & (
+  | { readonly mode: "probe" }
+  | { readonly mode: "hold"; readonly guard: boolean; readonly maxHoldMs: number }
+)
+export type ControlPlan = Boot | Helper | Registry | Address | ProfileEnd | HomeLease
 
 type ListenerEvent = {
   readonly type: "listener-close-requested" | "listener-closed" | "listener-close-failed"

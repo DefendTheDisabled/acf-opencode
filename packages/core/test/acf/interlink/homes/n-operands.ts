@@ -105,16 +105,34 @@ export function nRows(windows: boolean) {
   } as const satisfies Record<string, Case>
 }
 
-/** `network/bootstrap.ts:87-88` (b4deb4ca31): the start's own comparison of the reference with these folders. */
+/** `network/bootstrap.ts:98-99` (9c6a47fff8): the start's own comparison of the reference with these folders. */
 export const copyMismatch = "The enrollment reference does not name these folders and this vault"
 
 /**
  * The links-off cause of an enrolled home started after its folder was renamed, case-only included, on every OS
- * (`text.failure`, rendered by K verbatim): before any lease, `Vault.matches` is false (`network/store.ts:910-923`, `realSpelling` `:826`: the
+ * (`text.failure`, rendered by K verbatim): before any lease, `Vault.matches` is false (`network/store.ts:984-997`, `realSpelling` `:900`: the
  * home's real spelling is not the one the helper recorded, or the recorded folder is gone), so `prepare` reports
- * `home-mismatch` with that detail (`bootstrap.ts:85-96`) under the "copied, moved or renamed" remedy (`text.ts:11-12`).
+ * `home-mismatch` with that detail (`bootstrap.ts:96-106`) under the "copied, moved or renamed" remedy (`text.ts:11-12`).
  */
 export const renamedCause = text.failure("home-mismatch", copyMismatch)
+
+/** `network/store.ts:862` (9c6a47fff8): the database check's detail when the database is not inside the named home. */
+export const databaseAway = "The service database is not inside this home's folder"
+/**
+ * The links-off cause of a copy beside its original, started on the original's reference (9c6a47fff8, N1). The start's
+ * home is now the reference's own (`server/src/interlink-peer.ts:55`), which still exists, so `Vault.matches` passes and
+ * the copy's own database, outside that home, is the first fact refused (`bootstrap.ts:101-102`, `store.ts:862-871`).
+ * Before N1 the start's home was the copy's own and the same copy failed at the comparison: `renamedCause`'s detail.
+ */
+export const copyBesideCause = text.failure("home-mismatch", databaseAway)
+/** `network/bootstrap.ts:130-133` (9c6a47fff8): N1's binding check before the lease found other folders bound. */
+export const bindingMismatch = "The actual home, data or state folder does not match its binding"
+/**
+ * The links-off cause of a start whose data or state folder is not the one its grant binds, though its home and
+ * database pass (9c6a47fff8, N1): a copy nested inside its original, or a home whose data or state folder was renamed
+ * with the start pointed at the new name. `bindsBeforeLease` is false (`store.ts:1003-1015`), before any lease.
+ */
+export const bindingCause = text.failure("home-mismatch", bindingMismatch)
 
 /** Each N suite's own cases, after the shared provision rows. */
 export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
@@ -168,8 +186,26 @@ export const hardLinkProblem =
 /** `server/src/interlink-peer-helper.ts:97-102`: the start's own database check, refused before enroll or renew. */
 export const shapeRefusal = (problem: string, action: "enroll" | "renew") =>
   `${problem}. An enrolled start would turn this home's links off, so nothing was ${action === "enroll" ? "enrolled" : "renewed"}.`
-/** `server/src/interlink-peer-helper.ts:132`. */
+/** `server/src/interlink-peer-helper.ts:178`. */
 export const leaseBusy = "The exact home lease is busy; no mutation was attempted"
+
+/** Whether the vault's `registry.json` existed when a controller read it just before an enroll. */
+export type RegistryPresence = "absent" | "present"
+/**
+ * CP-ocp-114 N5 (9c6a47fff8): an enroll receipt says whether it created the account's identity, the vault's enroll
+ * signer. The helper reads the registry under the lease, and only a missing `registry.json` is no previous registry
+ * (`network/store.ts:1188-1216`), so a fresh vault's first enrolment is "created" and every later one, a reuse of a
+ * grant included, "reused" (`network/local.ts:78,97,210`). Undefined when the receipt says exactly what the
+ * registry's presence before it makes it; otherwise the problem. A receipt without the field (pre-N5) is a problem.
+ */
+export function accountIdentityProblem(result: unknown, registry: RegistryPresence) {
+  const value = typeof result === "object" && result !== null ? (result as Record<string, unknown>) : {}
+  const expected = registry === "absent" ? "created" : "reused"
+  return value.accountIdentity === expected
+    ? undefined
+    : `The enroll receipt's accountIdentity is ${JSON.stringify(value.accountIdentity) ?? "missing"}, but the vault's ` +
+      `registry was ${registry} just before it, so it must be ${JSON.stringify(expected)}`
+}
 
 /** `network/local.ts:292`: a retirement receipt claims only the signed registry record. */
 export const retiredObservation = "Signed retirement in the local registry only; no K completion or process state is proved."

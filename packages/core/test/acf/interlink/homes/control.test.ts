@@ -1,7 +1,28 @@
 import { expect, test } from "bun:test"
 import { Cause, Effect, Exit, Fiber } from "effect"
 import { type CutEvent, fixtureClock, fixtureCuts, issuedLoopbackPort } from "../../../../../cli/script/interlink-homes-controls"
-import { countedCuts, windowCuts, workerObservations } from "./control"
+import { controlled, countedCuts, windowCuts, workerObservations } from "./control"
+import type { Homes } from "./home"
+
+test("a boot's return fence: read only when planned, exactly one, well-formed; absent until delivered", () => {
+  const homes = { run: { build: "FixtureBuild", bun: "bun", channel: "local" } } as unknown as Homes
+  const delivered = (plan: Parameters<typeof controlled>[1], ...messages: Record<string, unknown>[]) => {
+    const carrier = controlled(homes, plan)
+    const sent: unknown[] = []
+    const subprocess = { send: (message: unknown) => sent.push(message) } as unknown as Bun.Subprocess
+    for (const message of messages) carrier.ipc!(message, subprocess)
+    return carrier
+  }
+  const fenced = { type: "boot", fixtureAncestry: false, returnFence: true } as const
+  const fence = { type: "boot-returned", outcome: "returned", exitCode: 75, cutSequence: 7, ...fixtureClock() }
+  expect(delivered(fenced, { type: "ready" }, fence).returned()).toMatchObject({ cursor: 1, cutSequence: 7, outcome: "returned", exitCode: 75 })
+  expect(delivered(fenced, { type: "ready" }).returned()).toBeUndefined()
+  expect(() => delivered(fenced, fence, fence).returned()).toThrow("More than one")
+  expect(() => delivered(fenced, { ...fence, outcome: "other" }).returned()).toThrow("outcome")
+  expect(() => delivered(fenced, { ...fence, exitCode: "75" }).returned()).toThrow("exit code")
+  // An unplanned boot has no fence to read, whatever it was sent.
+  expect(() => delivered({ type: "boot", fixtureAncestry: false }, fence).returned()).toThrow("no return fence")
+})
 
 test("retirement counters keep only observed wait-boundary cuts and successful validity returns", () => {
   const observed = (name: string) => ({ type: "cut", action: "observe", name })

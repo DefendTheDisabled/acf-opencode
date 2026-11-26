@@ -1,6 +1,6 @@
 // CP-ocp-115: explicit functional lanes. H failure cases belong to their owning case adapters.
 import path from "node:path"
-import { copySuites, isNSuite, isSuite, ordinaryVaultSuite, preKSuites, type Suite } from "../../../../../cli/script/interlink-homes-suites"
+import { copyPortSuites, isNSuite, isNthSuite, isSuite, ordinaryVaultSuite, preKSuites, type Suite } from "../../../../../cli/script/interlink-homes-suites"
 import { meets } from "../peer/h/verdicts"
 import { applyAccountVaultRelease, passedAsScored, planAccountVaultRelease, type Release } from "./account-vault"
 import { requireFact, session, tool } from "./assert"
@@ -12,6 +12,8 @@ import { entry, fingerprint, writeNew } from "./manifest"
 import { scriptedModel } from "./model"
 import { nSchedule } from "./n-operands"
 import { nRun } from "./n-suites"
+import { nthSchedule } from "./nh-operands"
+import { nthRun } from "./nh-suites"
 import { digest, CaseInconclusive, type Case, type CaseArtifact, hasNamedFailure, type Receipt, publish, settleProvisional } from "./report"
 import {
   canonicalSmoke, listenerOffControl, projectPolicyControl, remoteStatusControl, sameServiceControl, smokeCases,
@@ -426,13 +428,15 @@ async function execute(suite: Suite, file: string) {
   const run = await loadRun(file, suite === ordinaryVaultSuite)
   // A pre-K source is part of exactly K's downgrade runs: verified at allocation, named nowhere else.
   if ((run.prek !== undefined) !== preKSuites.includes(suite)) throw new Error("The pre-K source belongs to K's downgrade suites only")
-  // The copy home's fresh port is allocated with the run, before any home exists, and only for K's copy plans.
-  if ((run.ports.copy !== undefined) !== copySuites.includes(suite)) throw new Error("The copy port belongs to K's copy suites only")
+  // The copy home's fresh port is allocated with the run, before any home exists, and only for K's copy plans and
+  // H-NO-TEST-HOME's beside copy.
+  if ((run.ports.copy !== undefined) !== copyPortSuites.includes(suite)) throw new Error("The copy port belongs to the copy suites only")
   const schedule = suite === ordinaryVaultSuite
     ? [rows.provision, rows.ordinaryWindows, rows.wrongOwner, ...smokeCases(true, true), rows.ordinarySmoke, rows.vaultRetired]
     : initialSuite(suite) ? trancheCases(suite) : corpusSuite(suite) ? corpusCases(suite)
     : isNSuite(suite) ? [rows.provision, ...(windows ? [rows.refusal, rows.ordinaryWindows, rows.wrongOwner] : []),
       ...nSchedule(suite, windows)]
+    : isNthSuite(suite) ? nthSchedule(suite, windows)
     : suite === "pilot" ? [pilotCase] : [...pairCases(), ...(suite === "smoke" ? smokeCases(windows) :
       suite === "n-registry-control" ? [registryControlCase] : suite === "n-address-control" ? [addressControlCase] : [])]
   const homes = new Homes(run)
@@ -497,6 +501,9 @@ async function execute(suite: Suite, file: string) {
           plan: bootPlan(homes),
           linked: (home, side, prefix) => linkedStatus(home, side, scripted, prefix),
         })
+      } else if (isNthSuite(suite)) {
+        const plan = bootPlan(homes)
+        await nthRun(suite, { homes, model, attempt, enroll: (home) => plan.enroll(home) })
       } else {
         let enrolled: Pair | undefined
         await canonicalSmoke(homes, model, attempt, async (plain) => (enrolled = await pair(homes, attempt, model, plain)),

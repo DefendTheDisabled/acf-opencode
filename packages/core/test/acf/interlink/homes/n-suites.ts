@@ -12,9 +12,9 @@ import type { Attempt, Pass } from "./cases"
 import { controlled, enrolledReference, escapeHelper, helperLaunch, liveIncarnation, peerHelper } from "./control"
 import { type FixtureEntry, type Home, type Homes, type Owned, until } from "./home"
 import { canonical, entry, hashFile, object, writeNew } from "./manifest"
-import type { scriptedModel } from "./model"
+import type { scriptedModel, Side } from "./model"
 import {
-  alreadyPrivate, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
+  accountIdentityProblem, alreadyPrivate, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
   nativeFolderRefusal, noMatch, nRows, receiptProblems,
   outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registrationRefusal, renamedCause, repairRefused, restored,
   retiredObservation, shapeRefusal, unverifiedMetadata, wrongDisabled,
@@ -117,7 +117,7 @@ function enrollRow(kit: NKit, home: Home) {
  * The vault's lease diagnostics (`<lease>.json` beside each lease lock, `network/store.ts` `writeDiagnostic`): what the
  * last holder of each home lease recorded. Diagnostic only; never ownership (`store.ts:921-923`).
  */
-async function leaseRecords(homes: Homes) {
+export async function leaseRecords(homes: Homes) {
   const leases = await canonical(path.join(homes.run.vault, "leases"), "folder")
   const names = (await readdir(leases)).filter((name) => name.endsWith(".json")).sort()
   return Promise.all(names.map(async (name) =>
@@ -166,18 +166,31 @@ export function unreadIn(value: unknown, at = ""): string[] {
 
 /**
  * Two snapshots compared for a refusal or read-only claim: equal, with every reading present on both sides. A failed
- * reading is never equal bytes. A lease lock's bytes may be unread while a live holder has it open: those are returned
- * as `unproved` (their names and sizes still compared); any other unread reading leaves the claim unproved.
+ * reading is never equal bytes. A lock's bytes may be unread while a live holder has it open exclusively (Windows,
+ * `store.win32.ts:455-480`): only its bytes, so its name and size were read and are compared, and those bytes are
+ * returned as `unproved`, never credited as equal. A lock whose entry itself is unread is not exempt. With `held` (the
+ * exact readings, `/leases/<name>.lock/bytes`, of locks a known live owned holder has open), only those are exempt.
+ * Any other unread reading leaves the claim unproved.
  */
-export function unchanged(before: unknown, after: unknown) {
+export function unchanged(before: unknown, after: unknown, held?: readonly string[]) {
   const unread = [...new Set([...unreadIn(before), ...unreadIn(after)])].sort()
-  const lock = (at: string) => /\.lock(?:\/bytes)?$/.test(at)
+  const lock = (at: string) => (held ? held.includes(at) : /\.lock\/bytes$/.test(at))
   return { equal: same(before, after), unproved: unread.filter(lock), unread: unread.filter((at) => !lock(at)) }
 }
 
+/**
+ * The exact reading of the lease lock the lease diagnostic names as held by the owned child `pid`: what `unchanged`
+ * may exempt for that holder. Refuses when not exactly one diagnostic names it.
+ */
+export async function heldLockReading(homes: Homes, pid: number) {
+  const named = (await leaseRecords(homes)).filter((item) => item.record.pid === pid)
+  requireFact(named.length === 1, `${named.length} lease diagnostics name the holder ${pid}; expected exactly one`)
+  return `/leases/${named[0]!.name.replace(/\.json$/, ".lock")}/bytes`
+}
+
 /** Require `unchanged`'s claim; returns the lease-lock bytes left unproved, as a fact ("none" when all were read). */
-function requireUnchanged(before: unknown, after: unknown, message: string) {
-  const compared = unchanged(before, after)
+export function requireUnchanged(before: unknown, after: unknown, message: string, held?: readonly string[]) {
+  const compared = unchanged(before, after, held)
   requireFact(compared.unread.length === 0, `Not proved unchanged: these could not be read: ${compared.unread.join(", ")}`)
   requireFact(compared.equal, message)
   return compared.unproved.length ? compared.unproved.join(", ") : "none"
@@ -232,7 +245,7 @@ const leased = (events: readonly Record<string, unknown>[] | undefined) =>
  * `peers` mode exists only on a home whose enrolment fact is present (`core/plugin.ts:58-87,1176-1185`); a home whose
  * fact is absent (a disable marker, or never enrolled) is read through `ownView`.
  */
-export async function ownLinks(home: Home, side: "a" | "b", model: Model, prefix: string) {
+export async function ownLinks(home: Home, side: Side, model: Model, prefix: string) {
   const caller = await session(home, `${prefix} Fixture`)
   let call = 0
   return until(async () => {
@@ -372,7 +385,7 @@ async function leaseHang(kit: NKit) {
  * untouched. Refusals before any mutation: a root outside B, a data or state root that is not native's `opencode`
  * folder (`:136-147`), a running B or any channel's registration file in B's state folder
  * (`interlink-peer-startup.ts:178-197`), and B's database with a second name, which a real start then reports as links
- * off for the same reason (`network/store.ts`, `network/bootstrap.ts:85-96`). No wrong-channel row: a stopped home
+ * off for the same reason (`network/store.ts:849-872`, `network/bootstrap.ts:101-102`). No wrong-channel row: a stopped home
  * started under another channel has no named failure (it runs with links off for its true reason).
  */
 async function helperTarget(kit: NKit) {
@@ -404,7 +417,8 @@ async function helperTarget(kit: NKit) {
       "The A-environment helper changed A's state folder or database")
     return proved(value, "A helper in A's environment enrolled and then inspected B through B's explicit operands",
       "B's stored reference and inspect name B's roots, saved database and grant; A's state folder, database and missing " +
-        "reference are unchanged", { service: digest(value.service) })
+        "reference are unchanged; the fresh vault's first enrolment created the account's identity",
+      { service: digest(value.service), accountIdentity: String(object(enrolled.result).accountIdentity) })
   })
   await attempt(rows.outside, async () => {
     const before = await authority(homes, [a, b])
@@ -542,7 +556,7 @@ async function helperTarget(kit: NKit) {
       const started = await observedStart(homes, b)
       const own = await ownLinks(b, "b", model, "FixtureTargetDatabase")
       // Windows: `observedStart` required the carrier's acknowledgement, so its stream is live. Linux: no stream; the
-      // database check precedes the lease in source (`network/bootstrap.ts:85-96` before `:103-115`).
+      // database check precedes the binding check and the lease in source (`network/bootstrap.ts:96-106` before `:107-141`, `:148`).
       const leaseCut = started.events
         ? leased(started.events) ? "observed" : "absent on the acknowledged carrier stream"
         : "no cut stream (ordinary Linux start); no lease taken is source-backed ordering, not a recorded negative"
@@ -567,7 +581,7 @@ async function helperTarget(kit: NKit) {
 
 /**
  * H-ROOTS C-4: the helper records the enrolled home's real path, and a start compares its own real spelling with it
- * before any lease (`network/store.ts:910-923`). The same enrolled A links first; after a rename (Windows: by case only,
+ * before any lease (`network/store.ts:984-997`). The same enrolled A links first; after a rename (Windows: by case only,
  * the same folder) a real start runs native with links off for `renamedCause`, before the lease, on every OS. Restored
  * to its name and started through a junction or directory symlink, every root reaches that real path, and it links.
  */
@@ -586,7 +600,7 @@ async function rootsCase(kit: NKit) {
     const own = await ownLinks(renamed, "a", model, "FixtureRootsRenamed")
     await liveIncarnation(homes, started.child)
     // Windows: `observedStart` required the carrier's acknowledgement, so its stream is live. Linux: no stream; the
-    // comparison precedes the lease in source (`network/bootstrap.ts:85-96` before `:103-115`).
+    // comparison precedes the binding check and the lease in source (`network/bootstrap.ts:96-106` before `:107-141`, `:148`).
     const leaseCut = started.events
       ? leased(started.events) ? "observed" : "absent on the acknowledged carrier stream"
       : "no cut stream (ordinary Linux start); before the lease is source-backed ordering, not a recorded negative"
@@ -657,6 +671,13 @@ async function offlineActs(kit: NKit) {
       "The race did not add exactly one home key")
     requireFact(fresh.length === 1 && fresh[0]!.grantID === value.grant && fresh[0]!.serviceID === value.service,
       "The stopped registry does not hold exactly one new home grant, the winner's")
+    // B's enrolment made the registry (read above), so every receipt of A's, the winner's and a reusing loser's, reuses
+    // the account's identity (N5).
+    for (const side of results)
+      if (side.result !== undefined) {
+        const problem = accountIdentityProblem(side.result, "present")
+        requireFact(!problem, `A race side's receipt: ${problem}`)
+      }
     return proved(value, "Two first enrolments of A over its one lease left exactly one fresh grant and reference",
       (outcome.loser === "busy" ? "The other refused at the held lease before any write" :
         "The other ran after it and reused that same grant: no contention was observed this run") +

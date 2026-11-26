@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test"
+import path from "node:path"
 import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { COPY_CLOSED, plans, type Plan, type Step } from "../peer/h/plans"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
   copyCase, downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, slice8Case, slice8Steps, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, validateSlice8, wakeBoot,
-  registryBusyRefusal, registryBusyText, settleWithin, stepBudget, windowPlan } from "./tranche-operands"
+  registryBusyRefusal, registryBusyText, settleWithin, stepBudget, unprovedBoot, windowPlan } from "./tranche-operands"
 
 /** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
 function changed(name: Plan["case"], edit: (steps: Step[]) => void): Plan {
@@ -304,6 +305,43 @@ test("N's exact registry-busy refusal from the ordinary CLI, against its confusa
     { ...busy, code: 0 },
     { ...busy, code: 2 },
   ]) expect(registryBusyRefusal(confusable)).toBe(false)
+})
+
+test("a guard-held boot at N1: busy binding checks, a fenced lease let go, never a kept lease; a proved boot is not one", () => {
+  const cut = (name: string, action = "observe") => ({ type: "cut", name, action })
+  const busyChecks = [cut("n.store.binding-check"), cut("n.store.binding-check"), cut("n.store.binding-check")]
+  // The unproved boot: tries refused busy, then the free lease taken (a lock) and let go; native K cuts may follow.
+  const unproved = [{ type: "ready" }, ...busyChecks, cut("n.store.lock-acquired"), cut("k.open.before-cut")]
+  expect(unprovedBoot(unproved)).toEqual({ checks: 3, problems: [] })
+  // The proved boot (guard free): its check completes, the lease is kept and cut. Every part of it is refused.
+  const proved = [cut("n.store.binding-check"), cut("n.store.guard-acquired"), cut("n.store.binding-checked"),
+    cut("n.store.lock-acquired"), cut("n.lease.acquired")]
+  expect(unprovedBoot(proved).problems).toEqual([
+    "a binding check completed, so the guard was not held across it", "the start kept its home lease"])
+  // A kept lease after busy checks (a held or resumed lease cut included): refused.
+  expect(unprovedBoot([...unproved, cut("n.lease.acquired", "hold")]).problems).toEqual(["the start kept its home lease"])
+  // The only lock before the last check: no lease fence after it.
+  expect(unprovedBoot([...busyChecks.slice(0, 2), cut("n.store.lock-acquired"), busyChecks[2]!]).problems)
+    .toEqual(["no lock was taken after the last binding check (the lease fence)"])
+  // No binding check at all (a pre-N1 boot, or the stream not yet read): refused, even with a lock.
+  expect(unprovedBoot([cut("n.store.lock-acquired")]).problems).toEqual(["no binding check was cut"])
+  // A non-cut event named like a cut is not one.
+  expect(unprovedBoot([{ type: "note", name: "n.store.binding-check" }, cut("n.store.lock-acquired")]).checks).toBe(0)
+})
+
+test("the guard-held boot's shape is the product's: busy returns before the checked cut; a free probe returns before the lease cut", async () => {
+  const read = async (file: string) =>
+    (await Bun.file(path.resolve(import.meta.dir, "../../../../..", file)).text()).replace(/\r\n/g, "\n")
+  const store = await read("core/src/acf/interlink/network/store.ts")
+  const check = store.slice(store.indexOf("  bindsBeforeLease(reference: Reference, paths: FolderPaths): boolean | Busy {"))
+  expect(check.indexOf('this.controls.cut?.("binding-check")')).toBeLessThan(check.indexOf('if (!release) return busy("The host registry is busy")'))
+  expect(check.indexOf('if (!release) return busy("The host registry is busy")')).toBeLessThan(check.indexOf("    try {"))
+  expect(check.indexOf("    try {")).toBeLessThan(check.indexOf('this.controls.cut?.("binding-checked")'))
+  const peer = await read("server/src/interlink-peer.ts")
+  const probe = peer.indexOf('return { type: "free" } as const')
+  expect(peer.indexOf("taken.release()")).toBeLessThan(probe)
+  expect(probe).toBeLessThan(peer.indexOf('options.controls?.cut?.("n.lease.acquired")'))
+  expect(peer).toContain('if (taken.type === "free") return { type: "off", peer: fixed(unproved!) } as const')
 })
 
 test("K's copy plans: the wired sequences pass; a changed operand, moved copy or second copy is refused", () => {
