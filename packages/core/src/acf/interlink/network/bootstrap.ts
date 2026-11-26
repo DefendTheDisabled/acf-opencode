@@ -47,6 +47,16 @@ export interface Prepared {
   readonly controls: NTestControls
 }
 
+/**
+ * The registry stayed busy past its setup wait, so the binding is unproved (CP-ocp-114 2.2 step 3). The start still
+ * fences on the exact home lease, as before N1: a held lease is contention, while a free one is let go at once and the
+ * start is links off with `fixed`. An unproved binding never keeps that lease.
+ */
+export interface Unproved {
+  readonly unproved: Prepared
+  readonly fixed: Fixed
+}
+
 /** A fault before positive proof: links off, native on. Only a store error's own message is shown. */
 export function unavailable(cause: PeerSetupCause, error?: unknown, clock: () => number = Date.now): Fixed {
   const known = error instanceof Store.StoreError
@@ -68,7 +78,7 @@ export async function prepare(
   paths: Store.FolderPaths,
   database: string,
   controls: NTestControls = {},
-): Promise<Prepared | Fixed> {
+): Promise<Prepared | Fixed | Unproved> {
   if (!Store.runtimeSupported()) return unavailable("runtime", undefined, controls.clock)
   let vault: Store.Vault
   try {
@@ -76,7 +86,8 @@ export async function prepare(
     vault = await Store.open(reference.vault, {
       ancestors: true,
       leaseOnly: true,
-      outside: [paths.home, paths.data, paths.state],
+      outside: [paths.data, paths.state],
+      outsideIfPresent: paths.home,
       controls: controls.store,
     })
   } catch (error) {
@@ -89,10 +100,44 @@ export async function prepare(
     // The observed reason is the detail; the enrollment helper refuses the same shapes before enrolling.
     const problem = vault.databaseProblem(paths.home, database)
     if (problem !== undefined) throw new Store.StoreError("home-mismatch", problem)
-    return { vault, reference, paths, controls }
   } catch (error) {
     close(vault)
     return unavailable("home-mismatch", error, controls.clock)
+  }
+  let sawBusy = false
+  try {
+    // N1: attach's binding predicate, before the lease, under 2.3's same bounded guard wait. The home is the record's
+    // own, so data and state must be the very folders it binds: a copy, a nested one included, never reaches the
+    // original's lease. Persistent Busy leaves it unproved: store-busy until the next start, after the lease fence.
+    const settings = InterlinkNetworkSettings.make(controls.settings)
+    const bound = await Effect.runPromise(
+      InterlinkNetworkSetup.acquire(
+        () => {
+          const result = vault.bindsBeforeLease(reference, paths)
+          if (result !== true && result !== false) sawBusy = true
+          return result
+        },
+        { budgetMs: settings.registrySetupWaitMs },
+      ),
+    )
+    if (bound === true) return { vault, reference, paths, controls }
+    if (bound !== false)
+      return {
+        unproved: { vault, reference, paths, controls },
+        fixed: unavailable("store-busy", undefined, controls.clock),
+      }
+    close(vault)
+    return unavailable(
+      "home-mismatch",
+      new Store.StoreError("home-mismatch", "The actual home, data or state folder does not match its binding"),
+      controls.clock,
+    )
+  } catch (error) {
+    // After a Busy, a fault proves no free home either: the start still fences on its lease, then reports this fault.
+    if (sawBusy)
+      return { unproved: { vault, reference, paths, controls }, fixed: unavailable("vault", error, controls.clock) }
+    close(vault)
+    return unavailable("vault", error, controls.clock)
   }
 }
 
@@ -103,9 +148,11 @@ export async function prepare(
 export function lease(
   prepared: Prepared,
   holder: Store.LeaseHolder,
+  /** False for an unproved start's probe, which lets the lease go at once: no holder diagnostic is written for it. */
+  describe = true,
 ): Store.HomeLease | { type: "busy" } | { type: "fault"; fixed: Fixed; detail: string } {
   try {
-    const taken = prepared.vault.lease(prepared.paths.home, holder)
+    const taken = prepared.vault.lease(prepared.paths.home, holder, false, describe)
     return "type" in taken ? { type: "busy" } : taken
   } catch (error) {
     const detail =

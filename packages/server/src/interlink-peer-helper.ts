@@ -9,7 +9,7 @@ import {
   unreferenced,
 } from "@opencode/core/acf/interlink/network/local"
 import { InterlinkNetworkStore as Store } from "@opencode/core/acf/interlink/network/store"
-import { lstat, open, realpath } from "node:fs/promises"
+import { lstat, mkdir, open, realpath, stat } from "node:fs/promises"
 import path from "node:path"
 import { InterlinkPeerStartup as startup } from "./interlink-peer-startup"
 
@@ -61,11 +61,19 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
         },
       ),
     )
-  const { vault, existed } = await commissionedVault(target, action === "repair-permissions")
-  // The object approved now is the one the store must open: the vault itself, or the parent a new vault goes in.
-  const approved = await Store.identify(vault, { repair: action === "repair-permissions" })
+  const commissioned = await commissionedVault(target, action === "repair-permissions", action === "enroll")
+  const { existed, tail } = commissioned
+  // A tail made below carries its folders' real spelling into the vault's locator.
+  let vault = commissioned.vault
   const changed = "The vault folder changed after it was selected; no grant or lease was written"
-  if (approved.existed !== existed) throw new startup.OperatorError(changed)
+  // The object approved now is the one the store must open: the vault itself, or the parent a new vault goes in. A
+  // fresh account's conventional parents are made, and that parent approved, only after the read-only checks below.
+  const approve = async () => {
+    const approved = await Store.identify(vault, { repair: action === "repair-permissions" })
+    if (approved.existed !== existed) throw new startup.OperatorError(changed)
+    return approved
+  }
+  let approved = tail ? undefined : await approve()
   // Before the store opens, a locator is compared by real path; afterwards, with the store actually opened.
   let opening: Store.Vault | undefined
   const isThisVault = async (other: string) => (opening ? opening.locates(other) : await sameVault(vault, other))
@@ -91,7 +99,10 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
   // Read-only preflight: a live target or a contradicting saved database is refused before any vault or lease exists.
   await registerCheck()
   await databaseCheck()
-  await checkExistingVault(await startup.helperReference(target))
+  const known = await startup.helperReference(target)
+  await checkExistingVault(known)
+  // A disabled marker already seen refuses enrollment before anything is made; the check under the lease remains.
+  if (action === "enroll" && known?.disabled) throw new startup.OperatorError(enableFirst)
   // A database path an enrolled start would not accept is refused before enrolling or renewing: the start's own check
   // on the declared path, which the saved setting was just proved to name exactly. The start stays the authority.
   const databaseShape = (problem: string | undefined) => {
@@ -102,21 +113,56 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
   }
   const extending = action === "enroll" || action === "renew"
   if (extending) databaseShape(await Store.checkDatabase(target.home, target.database))
-  // A new vault's empty lock namespace must exist before we can acquire its first lease. No registry or key IO here.
-  const store = (opened.store = await Store.open(vault, {
-    create: action === "enroll",
-    leaseOnly: action === "enroll",
-    repair: action === "repair-permissions",
-    // New or extended authority needs a vault no other account can rename or replace; retirement is never blocked.
-    ancestors: action === "enroll" || action === "renew",
-    // The store re-checks that same object and the location rule on its own resolution before any write, so the
-    // published locator, the approved path, names the folder the store opened.
-    approved,
-    outside: [target.home, target.data, target.state],
-  }))
-  // The published locator must still be the opened vault's own real path to that very object, never a new alias.
-  if (!startup.samePath(await realpath(vault).catch(() => ""), vault) || store.locates(vault) !== true)
-    throw new startup.OperatorError(changed)
+  // Linux: N makes its folders 0700 and its files 0600 and verifies them exactly. A creation mask that removes an owner
+  // bit the creation path needs defeats that, so enrollment refuses it before making anything, rather than leave
+  // unusable folders. Only a path that makes folders (a tail, a new vault, or its missing key or lease folder) needs
+  // the owner's search bit as well.
+  const mask = windows ? 0 : process.umask()
+  if (action === "enroll" && mask !== 0) {
+    const present = (folder: string) =>
+      lstat(folder).then(
+        () => true,
+        () => false,
+      )
+    const makesFolders =
+      tail !== undefined ||
+      !existed ||
+      !(await present(path.join(vault, "keys"))) ||
+      !(await present(path.join(vault, "leases")))
+    if ((mask & (makesFolders ? 0o700 : 0o600)) !== 0)
+      throw new startup.OperatorError(
+        `This process's file-creation mask (umask ${mask.toString(8).padStart(4, "0")}) removes owner access that the vault's owner-only ${makesFolders ? "folders and files" : "files"} need, so they cannot be made as they are verified. Run the helper with a mask that keeps the owner's bits, such as 0077, then retry.`,
+      )
+  }
+  // A fresh account's conventional vault parents, only after every read-only refusal above. They stay held until the
+  // vault inside them exists and is proved the one opened.
+  const made = tail ? await createTail(tail) : undefined
+  const store = await (async () => {
+    try {
+      if (made) {
+        vault = path.join(made.folder, path.basename(vault))
+        approved = await approve()
+      }
+      // A new vault's empty lock namespace must exist before we can acquire its first lease. No registry or key IO here.
+      const store = (opened.store = await Store.open(vault, {
+        create: action === "enroll",
+        leaseOnly: action === "enroll",
+        repair: action === "repair-permissions",
+        // New or extended authority needs a vault no other account can rename or replace; retirement is never blocked.
+        ancestors: action === "enroll" || action === "renew",
+        // The store re-checks that same object and the location rule on its own resolution before any write, so the
+        // published locator, the approved path, names the folder the store opened.
+        approved,
+        outside: [target.home, target.data, target.state],
+      }))
+      // The published locator must still be the opened vault's own real path to that very object, never a new alias.
+      if (!startup.samePath(await realpath(vault).catch(() => ""), vault) || store.locates(vault) !== true)
+        throw new startup.OperatorError(changed)
+      return store
+    } finally {
+      made?.release()
+    }
+  })()
   opening = store
   const lease = store.lease(
     target.home,
@@ -138,8 +184,7 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
   await checkExistingVault(prior)
   if (action !== "repair-permissions") store.describe(lease)
   if (action === "enroll") {
-    if (prior?.disabled)
-      throw new startup.OperatorError("Enable the preserved startup reference before enrolling this home")
+    if (prior?.disabled) throw new startup.OperatorError(enableFirst)
     store.prepareKeys(lease, true)
     const result = await enroll(store, lease, paths, { homeRoot: target.home, vault })
     if (!prior || JSON.stringify(prior.reference) !== JSON.stringify(result.reference)) {
@@ -174,6 +219,8 @@ async function act(action: Action, target: Target, opened: { store?: Store.Vault
   return await renew(store, lease, paths, prior.reference)
 }
 
+const enableFirst = "Enable the preserved startup reference before enrolling this home"
+
 /**
  * A fresh grant whose reference was not published (concurrent first enrollments into different vaults, or a stop
  * after the registry write). Only a placement known not to have happened leaves it unreferenced and retirable.
@@ -200,17 +247,27 @@ async function sameVault(a: string, b: string) {
 }
 
 /** Resolved once, its final alias too, so the location checked, the store opened and the locator are one folder. */
-async function commissionedVault(target: Target, repair = false) {
+async function commissionedVault(target: Target, repair = false, enrolling = false) {
   // An unresolvable path names its exact folder; repair keeps the manual-owner remedy.
   const refuse = (folder: string, problem: string) =>
     repair ? new Store.RepairRefused(folder, problem) : new Store.CustodyRefused(folder, problem)
   let existed = true
+  let tail: Tail | undefined
   const vault = await realpath(target.vault).catch(async (error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw refuse(target.vault, "the vault path could not be resolved")
     existed = false
     const parent = path.dirname(target.vault)
-    const real = await realpath(parent).catch(() => {
-      throw refuse(parent, "the vault's parent folder could not be resolved")
+    const real = await realpath(parent).catch(async (error: NodeJS.ErrnoException) => {
+      if (!enrolling || error.code !== "ENOENT") throw refuse(parent, "the vault's parent folder could not be resolved")
+      // Enrollment makes only a fresh account's conventional parents, later; anything else missing is said plainly.
+      const planned = await conventionalTail(target.vault)
+      if ("absent" in planned)
+        throw new startup.OperatorError(
+          `The folder ${Store.display(planned.absent)} does not exist. Create the vault's parent folder, or name a vault whose parent exists; enrollment itself creates only the conventional ${windows ? "ACF\\interlink" : "acf/interlink"} folders above a vault.`,
+        )
+      // A parent that appeared meanwhile is the ordinary case: nothing to make.
+      if (planned.levels.length) tail = planned
+      return path.join(planned.existing, ...planned.levels)
     })
     return path.join(real, path.basename(target.vault))
   })
@@ -219,8 +276,116 @@ async function commissionedVault(target: Target, repair = false) {
     startup.beneath(target.home, vault) ||
     startup.beneath(vault, target.home)
   )
-    throw new startup.OperatorError("The vault must be outside the commissioned home and its copy roots")
-  return { vault, existed }
+    throw new startup.OperatorError(
+      "The vault must be outside the commissioned home and its copy roots. If this home contains the account's vault folder, as an account's profile folder does, networking in 1a needs an isolated home instead: the ACF launcher's home, or OpenCode's XDG config, data and state folders set inside one folder.",
+    )
+  return { vault, existed, tail }
+}
+
+type Tail = { existing: string; levels: string[] }
+const windows = process.platform === "win32"
+
+/**
+ * A fresh account's missing conventional folders above its vault: `ACF\interlink` on Windows (any letter case, as the
+ * file system ignores it) or `acf/interlink` on Linux, and only those. Otherwise the nearest missing folder.
+ */
+async function conventionalTail(vault: string): Promise<Tail | { absent: string }> {
+  const parent = path.dirname(vault)
+  const levels: string[] = []
+  let existing = parent
+  let seen: Awaited<ReturnType<typeof lstat>> | null
+  while (
+    (seen = await lstat(existing).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null
+      throw new startup.OperatorError(
+        `The folder ${Store.display(existing)} could not be read (${error.code ?? "error"})`,
+      )
+    })) === null
+  ) {
+    const up = path.dirname(existing)
+    if (up === existing) return { absent: existing }
+    levels.unshift(path.basename(existing))
+    existing = up
+  }
+  // The nearest name that exists must lead to a folder. A link that leads nowhere, a file, and a folder that could not
+  // be read are each said as such; a name seen as a link is said to be one only when it was.
+  const unread = (error: NodeJS.ErrnoException) =>
+    new startup.OperatorError(
+      `The folder ${Store.display(existing)} could not be read (${error.code ?? "error"}), so no vault can be placed beneath it yet.`,
+    )
+  const link = seen.isSymbolicLink()
+  const real = await realpath(existing).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT")
+      throw new startup.OperatorError(
+        link
+          ? `${Store.display(existing)} is a link that leads nowhere, so no vault can be placed beneath it.`
+          : `${Store.display(existing)} no longer resolves; it was moved or removed while this was checked. Check it, then retry.`,
+      )
+    throw unread(error)
+  })
+  const found = await stat(real).catch((error: NodeJS.ErrnoException) => {
+    throw unread(error)
+  })
+  if (!found.isDirectory())
+    throw new startup.OperatorError(`${Store.display(existing)} is not a folder, so no vault can be placed beneath it.`)
+  if (!levels.length) return { existing: real, levels }
+  // ASCII names only: a fold of another script must not pass for these two.
+  const named = (actual: string, name: string) =>
+    windows ? /^[A-Za-z]+$/.test(actual) && actual.toLowerCase() === name : actual === name
+  if (
+    levels.length > 2 ||
+    !named(path.basename(path.dirname(parent)), "acf") ||
+    !named(path.basename(parent), "interlink")
+  )
+    return { absent: path.join(existing, levels[0]) }
+  return { existing: real, levels }
+}
+
+/**
+ * Makes a planned conventional tail, after the read-only checks and before the store opens; returns its last folder's
+ * real path and the release of its holds. Nothing is made in a folder before it is held and proved this account's own,
+ * not a link, the child of the folder before it, with a chain passing the custody walk: the nearest existing one first,
+ * then each level, whether made here or found made by another creator (`Store.holdTail`). On Windows the holds keep each
+ * proved folder from becoming a junction or moving until the caller's vault exists. A level made here is 0700 on Linux
+ * (the mask, checked above, keeps the owner's bits) and inherits on Windows; one that already existed is never changed.
+ */
+async function createTail(tail: Tail) {
+  const made: string[] = []
+  const hold = await Store.holdTail(tail.existing)
+  try {
+    const prove = (folder: string) => {
+      try {
+        hold.prove(folder)
+      } catch (error) {
+        if (!(error instanceof Store.CustodyRefused)) throw error
+        const before = made.length ? ` Already made here: ${made.map(Store.display).join(", ")}; nothing else.` : ""
+        throw new startup.OperatorError(`${error.message}${before}`)
+      }
+    }
+    prove(tail.existing)
+    let folder = tail.existing
+    for (const level of tail.levels) {
+      const next = path.join(folder, level)
+      const created = await mkdir(next, { mode: 0o700 }).then(
+        () => true,
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "EEXIST") return false
+          const before = made.length ? ` after creating ${made.map(Store.display).join(", ")}` : ""
+          throw new startup.OperatorError(
+            `The folder ${Store.display(next)} could not be created (${error.code ?? "error"})${before}`,
+          )
+        },
+      )
+      if (created) made.push(next)
+      prove(next)
+      // The real spelling on disk (another creator's case on Windows) is the one carried on.
+      folder = await realpath(next)
+    }
+    return { folder, release: () => hold.release() }
+  } catch (error) {
+    hold.release()
+    throw error
+  }
 }
 
 const databaseObservation =

@@ -67,8 +67,21 @@ describe("N's text", () => {
     const both = text.busy("家".repeat(5_000), "😀".repeat(5_000))
     expect(bytes(both)).toBeLessThanOrEqual(4096)
     expect(both).toContain(`…${recorded}😀`)
-    expect(text.unverified("家".repeat(5_000), "fixture").startsWith(text.leaseUnverified)).toBe(true)
-    expect(bytes(text.unverified("家".repeat(5_000), "fixture"))).toBeLessThanOrEqual(4096)
+    expect(text.unverified("家".repeat(5_000), "fixture", true).startsWith(text.leaseUnverified)).toBe(true)
+    expect(bytes(text.unverified("家".repeat(5_000), "fixture", false))).toBeLessThanOrEqual(4096)
+  })
+
+  test("an expiry that saw only faults says which: the identity seen held, or the binding left unproved by a busy registry; both name the way back", () => {
+    const remedy =
+      "Inspect this home with the commissioned helper before retrying. To start OpenCode without its links meanwhile, run the helper's disable-startup once this home is stopped and no restart is in progress; after fixing the fault, its enable-startup restores the saved enrollment reference."
+    expect(text.unverified("C:\\Fixture-home", "Fixture fault", true)).toBe(
+      `The enrolled start found this home's identity held, then could not check its lease again before the 15-second window ended, so native OpenCode did not start. ${remedy} Home "C:\\\\Fixture-home"; last observed: Fixture fault.`,
+    )
+    expect(text.unverified("C:\\Fixture-home", "Fixture fault", false)).toBe(
+      `The enrolled start could not prove this home's binding before taking its lease, then could not read its lease before the 15-second window ended, so native OpenCode did not start. ${remedy} Home "C:\\\\Fixture-home"; last observed: Fixture fault.`,
+    )
+    // The unproved wording asserts nothing it did not observe.
+    expect(text.bindingUnverified).not.toContain("held")
   })
 
   test("the marker's diagnostic uses its own time with a numeric UTC offset and its escaped target", () => {

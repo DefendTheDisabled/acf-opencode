@@ -590,5 +590,25 @@ export function make(controls: BackendControls = {}): Backend {
         close(handle)
       }
     },
+    ownedByUser(path) {
+      let handle: bigint
+      try {
+        handle = open(path, readControl, 7, 3, backup | noReparse)
+      } catch {
+        throw new RepairRefused(path, "the folder is unavailable")
+      }
+      try {
+        try {
+          const file = info(handle)
+          ntfs(handle)
+          if ((file.readUInt32LE(0) & 0x10) === 0) throw new BackendError("binding", "not-directory")
+        } catch {
+          throw new RepairRefused(path, "reparse point or unqualified folder object")
+        }
+        return repairSecurity(handle, path, (sid) => sid === owner)
+      } finally {
+        close(handle)
+      }
+    },
   }
 }

@@ -156,7 +156,15 @@ function decode(bytes: Uint8Array): Reference | Marker {
   throw new Error("Invalid public startup metadata")
 }
 
-export async function observe(target: StartupTarget, signal?: AbortSignal): Promise<Observation> {
+/**
+ * The start's first look, through the actual state folder alone: its home is the record's own, never a launch variable
+ * (N1). A marker is this home's when its channel matches and this state folder lies beneath its recorded home; a copy
+ * nested inside its original therefore shows the original's marker, a named residual that changes no link state.
+ */
+export async function observe(
+  target: Pick<StartupTarget, "state" | "channel">,
+  signal?: AbortSignal,
+): Promise<Observation> {
   for (let retry = 0; ; retry++) {
     try {
       signal?.throwIfAborted()
@@ -164,7 +172,7 @@ export async function observe(target: StartupTarget, signal?: AbortSignal): Prom
       if (bytes === null) return { type: "absent" }
       const data = decode(bytes)
       if (!("kind" in data)) return { type: "reference", reference: data }
-      return data.channel === target.channel && samePath(data.homeRoot, await realpath(target.home))
+      return data.channel === target.channel && beneath(await realpath(data.homeRoot), await realpath(target.state))
         ? { type: "disabled", marker: data }
         : { type: "unavailable" }
     } catch (error) {
@@ -327,9 +335,15 @@ export async function recover(
 
   const lookup = path.join(state, lookupName)
   // The recorded vault by its real path now, as the helper and the start compare it: a case-only rename of a parent
-  // keeps the same folder; a folder moved away no longer resolves and is compared as recorded.
+  // keeps the same folder; a folder moved away no longer resolves and is compared as recorded. Any other failure to
+  // read that path proves nothing about which folder it names, so it refuses, naming it.
+  const recorded = (vault: string) =>
+    realpath(vault).catch((error) => {
+      if (code(error) === "ENOENT") return vault
+      throw new OperatorError(`The recorded vault ${JSON.stringify(vault)} could not be read to compare with --vault`)
+    })
   const matches = async (ref: Reference) =>
-    samePath(ref.homeRoot, home) && samePath(await realpath(ref.vault).catch(() => ref.vault), target.vault)
+    samePath(ref.homeRoot, home) && samePath(await recorded(ref.vault), target.vault)
   const before = await referenceBytes(lookup)
   let restore: Buffer | undefined
   if ("kind" in before.value) {

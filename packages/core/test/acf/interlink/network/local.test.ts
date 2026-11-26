@@ -57,6 +57,7 @@ test("an unissued own address blocks reuse and renewal and is reported; its issu
       reference: { format: 1, ...locator, ...pick(f.referenceA) },
       generation: "4",
       reused: true,
+      accountIdentity: "reused",
     })
   } finally {
     f.vault.close()

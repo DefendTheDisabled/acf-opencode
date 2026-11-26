@@ -166,7 +166,11 @@ check("N-T-HELPER: an enrolled home cannot choose an alternate vault to evade th
   expect(await readdir(root)).not.toContain(path.basename(alternate))
   expect(await readFile(f.lookup, "utf8")).toBe(lookup)
   // Opposite: the exact recorded vault proceeds through the same lease and reuses the grant.
-  expect((await run(["enroll", ...f.args])) as unknown).toEqual({ ...(first as object), reused: true })
+  expect((await run(["enroll", ...f.args])) as unknown).toEqual({
+    ...(first as object),
+    reused: true,
+    accountIdentity: "reused",
+  })
   // A different home may use that alternate vault: the refusal is the home's recorded custody, not the path.
   const other = await fixture(root, "Fixture-other")
   const otherArgs = other.args.map((argument) => (argument === other.vault ? alternate : argument))

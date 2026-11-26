@@ -53,6 +53,8 @@ export type StoreCut =
   | "validity-return"
   | "repair-held"
   | "vault-parent-held"
+  | "binding-check"
+  | "binding-checked"
   | "vault-resolved"
 export type BackendControls = {
   readonly cut?: (name: StoreCut) => void
@@ -84,6 +86,8 @@ export interface Backend {
   repairFile(path: string): boolean
   /** Keep an existing folder from becoming a reparse point until the release, while a new vault is created in it. */
   holdParent(path: string): Release
+  /** Read-only: whether this exact folder, not a link to one, is owned by this account itself. */
+  ownedByUser(path: string): boolean
   close(): void
 }
 
@@ -228,6 +232,13 @@ export class CustodyRefused extends StoreError {
 }
 export type Custody = { type: "safe" } | { type: "unsafe"; path: string; problem: string }
 
+/** A home key's own file, positively absent once its key folder opened: the one not-found that proves the key lost. */
+export class KeyMissing extends Error {
+  constructor(readonly file: string) {
+    super("The home key file does not exist")
+  }
+}
+
 /** A later refusal after earlier tightening: report exactly what changed, and nothing else. */
 export class RepairIncomplete extends Error {
   constructor(
@@ -346,6 +357,13 @@ function certificate(value: string): Uint8Array {
 }
 function same(left: unknown, right: unknown): boolean {
   return InterlinkNetworkCodec.canonical(left) === InterlinkNetworkCodec.canonical(right)
+}
+/** Attach's binding predicate, shared with the start's check before its lease: the grant binds exactly these folders. */
+function boundTo(registry: Registry, own: Grant, reference: Reference, actual: HomeBinding): boolean {
+  return (
+    own.grant.bindingID === reference.bindingID &&
+    same(actual, InterlinkNetworkCodec.body(bindingShape, registry.bindings[reference.bindingID]))
+  )
 }
 /** Containment by exact whole components of resolved paths; no second case rule (such as `path.relative`'s). */
 function outside(vault: string, root: string): boolean {
@@ -620,6 +638,11 @@ export async function open(
     approved?: Approval
     /** Folders the resolved vault must lie outside, and not contain, checked before any write. */
     outside?: readonly string[]
+    /**
+     * Only the start's recorded home: the same rule, except that a folder positively missing is skipped. A moved home
+     * holds no object to overlap, and the start then reports the move itself (C-4). Every other caller stays strict.
+     */
+    outsideIfPresent?: string
     controls?: BackendControls
   } = {},
 ): Promise<Vault> {
@@ -683,10 +706,18 @@ export async function open(
       }
     }
     // Location policy applies to the folder actually resolved here, before anything is written.
-    if (options.outside?.length) {
+    const outsideOf = [...(options.outside ?? []), ...(options.outsideIfPresent ? [options.outsideIfPresent] : [])]
+    if (outsideOf.length) {
       if (real === undefined) throw new StoreError("vault", "The private store folder could not be resolved")
-      for (const folder of options.outside) {
-        const other = backend.canonical(folder).canonicalPath
+      for (const folder of outsideOf) {
+        let other: string
+        try {
+          other = backend.canonical(folder).canonicalPath
+        } catch (error) {
+          // Only the recorded home may be positively missing (above); any other failure to resolve it still refuses.
+          if (folder === options.outsideIfPresent && missing(error)) continue
+          throw error
+        }
         if (!outside(real, other) || !outside(other, real))
           throw new StoreError("vault", "The private store must stay outside every enrolled copy root")
       }
@@ -755,6 +786,49 @@ export async function custody(path: string): Promise<Custody> {
   }
 }
 
+/** Enrollment's held proof of a fresh account's conventional vault parents (CP-ocp-114 8.2, N3). */
+export interface TailHold {
+  /**
+   * Holds this folder (Windows: write and delete sharing refused, so an empty one can neither become a junction nor
+   * move), then proves it this account's own folder, not a link, the very child of the folder last proved, with a chain
+   * passing the walk the vault's does. Throws `CustodyRefused` naming the folder.
+   */
+  prove(folder: string): void
+  /** Releases every hold, once the vault exists inside the last folder proved. */
+  release(): void
+}
+
+/**
+ * Starts the held proof of a tail. `ancestors: false` only for the test-only Windows stub, as with `open`; the hold,
+ * ownership and parentage checks always run. A POSIX hold is a no-op: a chain no other account can write already keeps
+ * a proved folder in place, against all but the trusted movers of 14.15.
+ */
+export async function holdTail(start: string, options: { ancestors?: boolean } = {}): Promise<TailHold> {
+  const backend = await platformBackend(start)
+  const holds: Release[] = []
+  let last: string | undefined
+  return {
+    prove(folder) {
+      try {
+        holds.push(backend.holdParent(folder))
+        // The name itself, not only what it leads to: a link or junction standing there is refused, never made through.
+        if (!backend.ownedByUser(folder)) throw new CustodyRefused(folder, "the folder is not this account's own")
+        const real = resolved(backend, folder)
+        if (real === undefined) throw new CustodyRefused(folder, "the folder could not be resolved")
+        if (last !== undefined && dirname(real) !== last) throw new CustodyRefused(folder, "the folder changed")
+        if (options.ancestors !== false) backend.checkAncestors(join(real, "child"))
+        last = real
+      } catch (error) {
+        if (error instanceof RepairRefused) throw new CustodyRefused(error.path, error.problem)
+        throw error
+      }
+    },
+    release() {
+      for (const hold of holds.splice(0).reverse()) hold()
+      backend.close()
+    },
+  }
+}
 /** Read-only, for the enrollment helper: the start's own database-path check, with no vault opened. */
 export async function checkDatabase(homeRoot: string, file: string): Promise<string | undefined> {
   const backend = await platformBackend(homeRoot)
@@ -920,6 +994,24 @@ export class Vault {
       realSpelling(paths.home) === reference.homeRoot &&
       this.locates(reference.vault) === true
     )
+  }
+  /**
+   * The start's binding check before its lease (CP-ocp-114 2.2 step 3, N1): attach's own predicate, so a copy anywhere,
+   * one nested inside its original included, is links off here and never contends for the original's lease. One
+   * existing-only guard and registry read, released before return; Busy is the guard's contention.
+   */
+  bindsBeforeLease(reference: Reference, paths: FolderPaths): boolean | Busy {
+    this.controls.cut?.("binding-check")
+    const release = this.guard(true)
+    if (!release) return busy("The host registry is busy")
+    try {
+      const registry = this.readHeld()
+      const own = grant(localProfile(registry, reference.profileID), reference.homeGrantID, reference.serviceID)
+      return boundTo(registry, own, reference, this.bind(paths))
+    } finally {
+      release()
+      this.controls.cut?.("binding-checked")
+    }
   }
   /**
    * The late check at attach and address publication: the reference's home locator names this actual home by path and
@@ -1468,7 +1560,16 @@ export class Vault {
     )
       throw new StoreError("identity", "The private key reference does not bind its expected public key")
     this.backend.directory(join(this.path, "keys"), false)
-    const bytes = this.backend.read(join(this.path, stored.relativeFile), 4096)
+    let bytes: Uint8Array
+    try {
+      bytes = this.backend.read(join(this.path, stored.relativeFile), 4096)
+    } catch (error) {
+      // Code 2 from this file's own open, its folder just opened: Windows ERROR_FILE_NOT_FOUND (the last component) or
+      // Linux ENOENT (relative to that held folder). Only that proves the key itself gone; every other failure is not.
+      if (error instanceof BackendError && error.operation === "open" && error.code === 2)
+        throw new KeyMissing(stored.relativeFile)
+      throw error
+    }
     try {
       const input = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
       const key = createPrivateKey({ key: input, format: "der", type: "pkcs8" })
@@ -1519,11 +1620,22 @@ export class Vault {
       throw new StoreError("identity", "The exact grant cannot be renewed")
     if (unissuedOwnAddress(profile, value))
       throw new StoreError("identity", "A signed own address lacks a retained issuance ID")
+    return this.snapshotKey(snapshot, value, "renewal")
+  }
+
+  /** An enrollment's reuse of an existing grant claims a working identity: its home key loads as the start loads it. */
+  reusedKey(lease: HomeLease, paths: FolderPaths, snapshot: Registry, value: Grant): KeyObject | Busy {
+    if (!same(this.bind(paths).home, this.requireHelper(lease).home))
+      throw new StoreError("home-mismatch", "The reuse target is not the leased home")
+    return this.snapshotKey(snapshot, value, "enrollment")
+  }
+
+  private snapshotKey(snapshot: Registry, value: Grant, during: string): KeyObject | Busy {
     const release = this.guard()
     if (!release) return busy("The host registry is busy")
     try {
       const current = this.readHeld()
-      if (current.generation !== snapshot.generation) return busy("The host registry changed during renewal")
+      if (current.generation !== snapshot.generation) return busy(`The host registry changed during ${during}`)
       const id = InterlinkNetworkIdentity.keyID(InterlinkNetworkIdentity.readKey(value.grant.homePublicKey))
       return this.keyHeld(current, id, value.grant.homePublicKey)
     } finally {
@@ -1548,10 +1660,7 @@ export class Vault {
     try {
       const profile = localProfile(taken.registry, reference.profileID)
       const ownGrant = grant(profile, reference.homeGrantID, reference.serviceID)
-      if (
-        ownGrant.grant.bindingID !== reference.bindingID ||
-        !same(actual, InterlinkNetworkCodec.body(bindingShape, taken.registry.bindings[reference.bindingID]))
-      )
+      if (!boundTo(taken.registry, ownGrant, reference, actual))
         throw new StoreError("home-mismatch", "The actual home, data or state folder does not match its binding")
       const own = ownIdentity(profile, ownGrant)
       const end = ended(profile, ownGrant, own.admission, clock())
