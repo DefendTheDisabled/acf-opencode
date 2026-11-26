@@ -7,6 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { holdFixtureHomeLease, probeFixtureHomeLease } from "../../../../../server/test/fixture/interlink-homes-lease"
 import { InterlinkNetworkStore } from "../../../../src/acf/interlink/network/store"
+import { storeFixture } from "../network/store.fixtures"
 
 const windows = process.platform === "win32"
 
@@ -54,6 +55,36 @@ test("a hold that cannot also take the guard keeps nothing: its lease is free ag
     await expect(holdFixtureHomeLease(vault, home, windows, true, open)).rejects.toThrow()
     expect(await probeFixtureHomeLease(vault, home, windows, open)).toBe("free")
   })
+})
+
+test("with a registry, a guarded hold takes both locks: the lease and the registry guard, each busy to another; release frees both", async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "cp115-lease-guard-")))
+  // A published registry and two fixture leases held by the fixture's own store (CP-ocp-114's store fixture).
+  const f = await storeFixture(root)
+  const vault = path.join(root, "vault")
+  const other = await open(vault)
+  try {
+    const home = path.join(root, "home-c")
+    await mkdir(home)
+    const held = await holdFixtureHomeLease(vault, home, windows, true, open)
+    if (held === "busy") throw new Error("Expected the scratch lease and guard")
+    expect([held.guard, held.holder.kind]).toEqual([true, "helper"])
+    // Both taken: the lease probes held, and another store's registry read is busy on the guard.
+    expect(await probeFixtureHomeLease(vault, home, windows, open)).toBe("held")
+    expect(other.read()).toMatchObject({ type: "busy" })
+    held.release()
+    expect(await probeFixtureHomeLease(vault, home, windows, open)).toBe("free")
+    const read = other.read()
+    if ("type" in read) throw new Error("The guard was not let go")
+    // The confusable: the guard already held elsewhere, so the guarded hold is busy and keeps nothing, lease included.
+    expect(await holdFixtureHomeLease(vault, home, windows, true, open)).toBe("busy")
+    expect(await probeFixtureHomeLease(vault, home, windows, open)).toBe("free")
+    read.release()
+  } finally {
+    other.close()
+    f.vault.close()
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 test("the lease instrument refuses the other platform's ancestry lane", async () => {

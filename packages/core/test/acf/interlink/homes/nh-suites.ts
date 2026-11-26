@@ -187,8 +187,11 @@ async function functionalRows(kit: NthKit, a: Home, samples: TimingSample[], sam
     await attempt(rows.activeOrdinary, async () => {
       const child = await homes.start(a, homes.launcherStart())
       const result = await thenCleanup(() => homes.stop(child), async () => {
-        // The started process's own environment, as the kernel holds it.
+        // The started process's own environment, as the kernel holds it, bound to the owned process: its witnessed birth
+        // is the live one just before and just after the read, so the PID named no other process in between.
+        await liveIncarnation(homes, child)
         const environ = (await readFile(`/proc/${child.process.pid}/environ`, "utf8")).split("\0")
+        await liveIncarnation(homes, child)
         const value = (name: string) => environ.find((item) => item.startsWith(`${name}=`))?.slice(name.length + 1)
         const own = await ownLinks(a, "a", model, "FixtureNTHOrdinary")
         const probe = await probeLease(homes, child, a, windows)
@@ -199,7 +202,8 @@ async function functionalRows(kit: NthKit, a: Home, samples: TimingSample[], sam
       requireFact(result.own.links.type === "on", `The ordinary start's links line read ${JSON.stringify(result.own.links)}`)
       requireFact(result.probe.result === "held", "A's lease was not held while the ordinary start ran")
       return proved(undefined, "The plain managed CLI start of enrolled A, launcher-shaped, kept its lease and read links on",
-        "Its own /proc environment had no OPENCODE_TEST_HOME and HOME the run's profile; an owned probe found the lease held",
+        "Its own /proc environment, read between two checks that the owned process was the same live birth, had no " +
+          "OPENCODE_TEST_HOME and HOME the run's profile; an owned probe found the lease held",
         { probeWhileRunning: result.probe.result })
     })
 

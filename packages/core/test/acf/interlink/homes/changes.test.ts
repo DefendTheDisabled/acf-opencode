@@ -436,6 +436,30 @@ test("a copy nested inside its source: made in the source's own folder on the b 
   }
 })
 
+test("the launcher-shape profile: made once, then re-proved on every use; a linked or replaced folder, or one already there, is refused", async () => {
+  await using(async ({ parent, run, homes }) => {
+    const profile = await homes.launcherProfile()
+    expect(profile).toBe(path.join(run.root, "Profile"))
+    expect(await homes.launcherProfile()).toBe(profile)
+    const roaming = path.join(profile, "AppData", "Roaming")
+    // Roaming moved aside and a link to an outside folder put in its place: refused, and nothing is moved back.
+    const outside = path.join(parent, "Fixture-outside")
+    await mkdir(outside)
+    await rename(roaming, `${roaming}-aside`)
+    await symlink(outside, roaming, windows ? "junction" : "dir")
+    await expect(homes.launcherProfile()).rejects.toThrow()
+    await (windows ? rmdir(roaming) : unlink(roaming))
+    // A distinct plain folder at that name: canonical, but not the folder made, so refused too.
+    await mkdir(roaming)
+    await expect(homes.launcherProfile()).rejects.toThrow("no longer its own plain folder")
+    await rmdir(roaming)
+    await rename(`${roaming}-aside`, roaming)
+    expect(await homes.launcherProfile()).toBe(profile)
+    // Another controller of the same run finds the profile already there: not its own, refused.
+    await expect(new Homes(run).launcherProfile()).rejects.toThrow("already exists")
+  })
+})
+
 test("a case's cleanup never hides the case's own failure, and does fail a case that passed", async () => {
   const ok = async () => "ok"
   const broken = async () => {

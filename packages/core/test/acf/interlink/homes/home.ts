@@ -907,25 +907,32 @@ export class Homes {
     return { ...this.#managedStart(), shape: "launcher" }
   }
 
-  #profileMade: Promise<string> | undefined
+  #profileMade: Promise<{ readonly profile: string; readonly folders: readonly (readonly [string, Identity])[] }> | undefined
   /**
-   * The run's own user profile for launcher-shaped starts, made once: a plain folder in the run root, beside every home
-   * and the vault, with the two Windows application-data folders a profile has. Never a real user's profile.
+   * The run's own user profile for launcher-shaped starts: a plain folder in the run root, beside every home and the
+   * vault, with the two Windows application-data folders a profile has, made once and never a real user's profile. Every
+   * use re-proves each of the three: canonical (no linked component), and still the very folder object made then.
    */
-  #profile() {
-    return (this.#profileMade ??= (async () => {
+  async #profile() {
+    const made = await (this.#profileMade ??= (async () => {
       const profile = profileFolder(this.run)
-      if (!(await entry(profile))) {
-        await mkdir(profile, { mode: 0o700 })
-        for (const part of [["AppData"], ["AppData", "Roaming"], ["AppData", "Local"]])
-          await mkdir(path.join(profile, ...part), { mode: 0o700 })
-      }
-      for (const part of [[], ["AppData", "Roaming"], ["AppData", "Local"]]) {
-        const folder = path.join(profile, ...part)
-        if ((await canonical(folder, "folder")) !== folder) throw new Error("The run's profile is not its own plain folder")
-      }
-      return profile
+      if (await entry(profile)) throw new Error("The run's profile folder already exists")
+      await mkdir(profile, { mode: 0o700 })
+      for (const part of [["AppData"], ["AppData", "Roaming"], ["AppData", "Local"]])
+        await mkdir(path.join(profile, ...part), { mode: 0o700 })
+      const folders = [[], ["AppData", "Roaming"], ["AppData", "Local"]].map((part) => path.join(profile, ...part))
+      return { profile, folders: await Promise.all(folders.map(async (folder) => [folder, await identityOf(folder)] as const)) }
     })())
+    for (const [folder, known] of made.folders) {
+      const now = (await canonical(folder, "folder")) === folder ? await identityOf(folder) : undefined
+      if (!now || now.dev !== known.dev || now.ino !== known.ino) throw new Error("The run's profile is no longer its own plain folder")
+    }
+    return made.profile
+  }
+
+  /** The run's launcher-shape profile, as a launcher-shaped start receives it (made on first use, re-proved on each). */
+  launcherProfile() {
+    return this.#profile()
   }
 
   /** A launcher-shaped start's environment, checked against that shape before any child can have it. */
