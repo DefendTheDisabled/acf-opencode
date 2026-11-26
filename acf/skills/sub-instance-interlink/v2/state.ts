@@ -667,10 +667,11 @@ async function requireScratchPrivacy(parent: string, home: string): Promise<void
     }
   }
 }
-// A privacy refusal says how to set the folders up, not only what is wrong.
+// A privacy refusal says how to set the folders up, not only what is wrong. The same error object is rethrown: callers
+// tell a ContractError (a refusal) from I/O failure by its class.
 const scratchSetupRefusal = (error: unknown): never => {
-  if (error instanceof PowerShellPolicyError || !(error instanceof Error)) throw error
-  throw new Error(`${error.message} Set up the scratch folders as "Owned scratch homes" in the sub-instance-interlink skill's references/instance-lifecycle-v2.md shows, or set ${SCRATCH_ROOT_ENV} to a scratch parent inside a private base of your own.`)
+  if (error instanceof Error && !(error instanceof PowerShellPolicyError)) error.message = `${error.message} For a new scratch home, set up the folders as "Owned scratch homes" in the sub-instance-interlink skill's references/instance-lifecycle-v2.md shows, or set ${SCRATCH_ROOT_ENV} to a scratch parent inside a private base of your own; an existing home keeps the scratch root it was recorded under.`
+  throw error
 }
 export async function scratchHome(home: string, database?: string): Promise<{ home: string; database: string }> {
   demand(isLocalAbsolute(home), `explicit labeled direct child of ${SCRATCH_ROOT_ENV} required; owned home cannot become external`)

@@ -344,24 +344,26 @@ describe.skipIf(process.platform !== "linux")("live Linux", () => {
     try { await expect(requirePrivateLinuxRoot(`${outer}/missing`)).rejects.toThrow(`scratch root does not exist: ${outer}/missing`) }
     finally { rmSync(outer, { recursive: true, force: true }) }
   })
-  test("folders above the base: own 0755 folders under root-owned /var/tmp pass; group-writable without the sticky bit refuses at the parent and the grandparent; symlink and missing refuse; nothing is changed", async () => {
-    // outer (0755) / level (0755) / base: the walk also reaches /var/tmp (root, sticky), /var and /.
-    const outer = mkdtempSync("/var/tmp/acf-linux-adapter-walk-"), level = `${outer}/level`, base = `${level}/interlink`
+  test("folders above the base: own 0755 folders under root-owned /var/tmp pass; group-writable without the sticky bit refuses at each of three levels; symlink and missing refuse; nothing is changed", async () => {
+    // wrapper (0700, never widened) / a / b / c (0755) / base: the walk also reaches /var/tmp (root, sticky), /var and /.
+    const wrapper = mkdtempSync("/var/tmp/acf-linux-adapter-walk-"), a = `${wrapper}/a`, b = `${a}/b`, c = `${b}/c`, base = `${c}/interlink`
     try {
       mkdirSync(base, { recursive: true, mode: 0o700 })
-      chmodSync(outer, 0o755); chmodSync(level, 0o755)
+      for (const folder of [a, b, c]) chmodSync(folder, 0o755)
       await requireLinuxFoldersAbove(base)
-      for (const folder of [level, outer]) { // the base's parent, then its grandparent
+      for (const folder of [c, b, a]) { // the base's parent, grandparent and great-grandparent
         chmodSync(folder, 0o770)
         await expect(requireLinuxFoldersAbove(base)).rejects.toThrow(`${folder}, above the scratch base, is writable by group or others and not sticky`)
         expect(statSync(folder).mode & 0o7777).toBe(0o770)
         chmodSync(folder, 0o1770)
         await requireLinuxFoldersAbove(base)
+        expect(statSync(folder).mode & 0o7777).toBe(0o1770)
         chmodSync(folder, 0o755)
       }
-      symlinkSync(level, `${outer}/link`)
-      await expect(requireLinuxFoldersAbove(`${outer}/link/interlink`)).rejects.toThrow(`${outer}/link, above the scratch base, is a symlink`)
-      await expect(requireLinuxFoldersAbove(`${outer}/missing/interlink`)).rejects.toThrow(`${outer}/missing, above the scratch base, does not exist`)
-    } finally { rmSync(outer, { recursive: true, force: true }) }
+      expect(statSync(wrapper).mode & 0o7777).toBe(0o700)
+      symlinkSync(c, `${b}/link`)
+      await expect(requireLinuxFoldersAbove(`${b}/link/interlink`)).rejects.toThrow(`${b}/link, above the scratch base, is a symlink`)
+      await expect(requireLinuxFoldersAbove(`${b}/missing/interlink`)).rejects.toThrow(`${b}/missing, above the scratch base, does not exist`)
+    } finally { rmSync(wrapper, { recursive: true, force: true }) }
   })
 })

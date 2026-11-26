@@ -276,8 +276,9 @@ export async function requirePrivateLinuxRoot(path: string): Promise<void> {
   requireLinux()
   const uid = unprivileged(process.getuid!(), process.geteuid!())
   demand(posix.isAbsolute(path), "scratch root must be an absolute canonical path: no symlink, no relative part")
-  const info = await lstat(path).catch((error: unknown) => { throw errno(error) === "ENOENT" ? new Error(`scratch root does not exist: ${path}`) : error })
-  const [real, filesystem, mounts] = await Promise.all([realpath(path), statfs(path), readFile("/proc/self/mountinfo", "utf8")])
+  const missing = (error: unknown): never => { throw errno(error) === "ENOENT" ? new Error(`scratch root does not exist: ${path}`) : error }
+  const info = await lstat(path).catch(missing)
+  const [real, filesystem, mounts] = await Promise.all([realpath(path).catch(missing), statfs(path).catch(missing), readFile("/proc/self/mountinfo", "utf8")])
   assertPrivateLinuxRoot(path, { real, directory: info.isDirectory(), uid: info.uid, mode: info.mode,
     filesystem: Number(filesystem.type), mountType: coveringFileSystem(path, mounts) }, uid)
 }

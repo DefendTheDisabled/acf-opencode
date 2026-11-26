@@ -6,7 +6,7 @@ import { existsSync } from "node:fs"
 import { chmod, mkdir, readFile, readdir, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
-import { basename, dirname, join } from "node:path"
+import { basename, dirname, join, parse } from "node:path"
 import { type HomeState, type Identity, type ServerLease, DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, VIEWER_STATE_HOME_ENV,
   LockConflict, acquireLock, assertFreshHome, canonicalJson, currentServer, ensureStateRoot, homeDirectory, nativeFile, readHome, releaseLock, saveHome,
   scratchHome, scratchRoot, stateRoot, validateHomeState, withLock } from "./v2/state.ts"
@@ -14,7 +14,7 @@ import { type Runtime, type ProcessRow, LifecycleError, accepts, childMatches, c
   lifecycleReceipt, predecessorsDead, recoverScratch, retireScratch, retirementAuthority, runnerCommand, scratchEnvironment,
   serveScratch, serverRunner, serviceCommand, windowsTokens } from "./v2/lifecycle.ts"
 import { Target, bootInfo } from "./v2/target.ts"
-import { record } from "./v2/wire.ts"
+import { ContractError, record } from "./v2/wire.ts"
 import { bunArgv, nativeArgv } from "./v2/source.ts"
 import { linuxProcess } from "./v2/linux.ts"
 import { describeService } from "./v2/query.ts"
@@ -362,6 +362,21 @@ describe("C3 confinement, source command grammar and secret boundary", () => {
     expect(scratchRoot({ SystemDrive: "C:" })).toBe(process.platform === "win32" ? "C:\\ACF\\interlink\\scratch" : `/var/tmp/acf-${process.getuid!()}/interlink/scratch`)
     expect(stateRoot({ SystemDrive: "C:", LOCALAPPDATA: "C:\\Users\\fixture\\AppData\\Local" })).toBe(process.platform === "win32" ?
       "C:\\Users\\fixture\\AppData\\Local\\ACF\\Interlink\\v2\\control" : join(homedir(), ".local", "state", "acf", "interlink", "v2", "control"))
+  })
+  test("a production privacy refusal keeps its class and says how to set up a new home; nothing is created", async () => {
+    // A scratch parent directly under the filesystem root is refused before any folder is read for privacy.
+    const parent = join(parse(scope.root).root, `interlink-scratch-${randomUUID()}`), home = join(parent, "home")
+    const prior = [TEST_MODE_ENV, SCRATCH_ROOT_ENV].map((key) => [key, process.env[key]] as const)
+    try {
+      delete process.env[TEST_MODE_ENV]
+      process.env[SCRATCH_ROOT_ENV] = parent
+      const refusal = await scratchHome(home).catch((error: unknown) => error)
+      expect(refusal).toBeInstanceOf(ContractError)
+      expect((refusal as Error).message).toContain("not directly under the drive/filesystem root")
+      expect((refusal as Error).message).toContain(`For a new scratch home, set up the folders as "Owned scratch homes"`)
+      expect((refusal as Error).message).toContain(SCRATCH_ROOT_ENV)
+    } finally { for (const [key, value] of prior) value === undefined ? delete process.env[key] : process.env[key] = value }
+    expect(existsSync(parent)).toBe(false)
   })
   test("a fresh home admits only its seed and contained config, before any launch", async () => {
     const home = join(scope.scratch, `fresh-${randomUUID()}`)
