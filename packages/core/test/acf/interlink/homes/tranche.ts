@@ -22,6 +22,7 @@ import { object, writeNew } from "./manifest"
 import { type CancelText, type ExactPeerInput, isPassiveText, isReconcileNotice, passiveDigest, matchesFixtureInput, matchesHistoryInput, matchesNotice, matchesReconcileReturn,
   type Intent, type PassiveInput, type Side, type Tool, type scriptedModel } from "./model"
 import { cancelContinuation, cancelRetryWindow, cancelTexts, settleCancelOutcome } from "./cancel"
+import { copyBesideCause } from "./n-operands"
 import { CaseInconclusive, digest } from "./report"
 import { s74Timing } from "./s74-timing"
 import {
@@ -78,8 +79,11 @@ const nh10 = "K-FI-NH10"
 const nh10Exposed = "K-FI-NH10 exposed"
 /** K's NH10 expiry reply cue: each home's own expiry notice for the owed item, armed by the plan. */
 const notDelivered = "was not delivered"
-/** N's links-off observation for a copy booting on its source's enrolment reference (`network/bootstrap.ts` prepare). */
-const copyMismatch = InterlinkNetworkText.failure("home-mismatch", "The enrollment reference does not name these folders and this vault")
+/**
+ * N's links-off observation for a copy booting beside its source on the source's enrolment reference (`network/bootstrap.ts`
+ * prepare). At 9c6a47fff8 (N1) the start's home is the reference's own, so the copy's database outside it is the detail.
+ */
+const copyMismatch = copyBesideCause
 /**
  * One notice the copy plans expect a home to tell a session (an expiry, the copy rule's holder or caller notice):
  * armed before the boot that tells it, answered once, and settled before that session is polled or counted.

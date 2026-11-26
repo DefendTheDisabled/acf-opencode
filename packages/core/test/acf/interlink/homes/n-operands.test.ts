@@ -11,7 +11,7 @@ import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { links } from "../peer/h/verdicts"
 import { canonicalDatabase, registerSecondName, releaseSecondName } from "./manifest"
 import {
-  alreadyPrivate, copyMismatch, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
+  alreadyPrivate, bindingCause, bindingMismatch, copyBesideCause, copyMismatch, databaseAway, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
   nativeFolderRefusal, noMatch, nSchedule, outsideRoot, receiptProblems, parseBusy, raceOutcome, readDisabled, refusedWith, registryGrants,
   registrationRefusal, renamedCause, repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, unverifiedMetadata,
   wrongDisabled,
@@ -109,6 +109,27 @@ test("the second-name problem is the product's own database check; one name is a
   })
 })
 
+test("a beside copy's database, checked against its original's home, is the product's away detail; its own home's is not", async () => {
+  await scratch(async (root) => {
+    const original = path.join(root, "FixtureA")
+    const copy = path.join(root, "FixtureCopy")
+    for (const home of [original, copy]) {
+      await mkdir(path.join(home, "data", "opencode"), { recursive: true })
+      await writeFile(path.join(home, "data", "opencode", "Fixture.db"), "")
+    }
+    const copied = path.join(copy, "data", "opencode", "Fixture.db")
+    // The start's home is the reference's (the original's) at 9c6a47fff8: the copy's database is away from it.
+    expect(await InterlinkNetworkStore.checkDatabase(original, copied)).toBe(databaseAway)
+    // Before N1 the start's home was the copy's own: the same database is accepted there.
+    expect(await InterlinkNetworkStore.checkDatabase(copy, copied)).toBeUndefined()
+    // Nested inside the original, the copy's database is inside the original's home: accepted, so the binding decides.
+    const nested = path.join(original, "FixtureNested", "data", "opencode")
+    await mkdir(nested, { recursive: true })
+    await writeFile(path.join(nested, "Fixture.db"), "")
+    expect(await InterlinkNetworkStore.checkDatabase(original, path.join(nested, "Fixture.db"))).toBeUndefined()
+  })
+})
+
 test("the harness binding accepts only the one registered second name of a fixture database", async () => {
   await scratch(async (root) => {
     const database = path.join(root, "Fixture.db")
@@ -152,11 +173,35 @@ test("the rename cause: home-mismatch before the lease on every OS, with N's own
   expect(await source("core/src/acf/interlink/network/store.ts")).toContain("realSpelling(paths.home) === reference.homeRoot &&")
 })
 
+test("N1's two new pre-lease causes are the product's own details, in prepare's order, before the lease", async () => {
+  const bootstrap = await source("core/src/acf/interlink/network/bootstrap.ts")
+  const store = await source("core/src/acf/interlink/network/store.ts")
+  const peer = await source("server/src/interlink-peer.ts")
+  // The start's home is the reference's own (N1), never Global.home.
+  expect(peer).toContain("const paths: FolderPaths = { home: reference.homeRoot, data: roots.data, state: roots.state }")
+  // The beside copy: matches passes on the reference's home; the database check names the copy's database away.
+  expect(store).toContain(`const away = "${databaseAway}"`)
+  expect(copyBesideCause).toBe(`${text.off["home-mismatch"]} Observed: ${databaseAway}`)
+  const database = bootstrap.indexOf('const problem = vault.databaseProblem(paths.home, database)')
+  // The nested copy and a renamed data or state folder: the binding check, after the database check, before the lease.
+  const binding = bootstrap.indexOf(`new Store.StoreError("home-mismatch", "${bindingMismatch}")`)
+  expect(bindingCause).toBe(`${text.off["home-mismatch"]} Observed: ${bindingMismatch}`)
+  const compared = bootstrap.indexOf(`throw new Store.StoreError("home-mismatch", "${copyMismatch}")`)
+  expect(compared).toBeGreaterThan(0)
+  expect(database).toBeGreaterThan(compared)
+  expect(binding).toBeGreaterThan(database)
+  expect(binding).toBeLessThan(bootstrap.indexOf("export function lease("))
+  // Each is a store error whose own message `unavailable` shows; the four details are distinct.
+  expect(bootstrap).toContain("observation: text.failure(known ? error.cause : cause, known && !error.wrapped ? error.message : undefined)")
+  expect(new Set([copyMismatch, databaseAway, bindingMismatch, hardLinkProblem]).size).toBe(4)
+})
+
 test("K's own links line carries each expected N cause back exactly, and tells it from another", () => {
   const since = Date.UTC(2026, 10, 23, 12, 0)
-  // The rename cause beside its confusables: bef854d101's Windows attach reading and detail-free home-mismatch.
-  const causes = [renamedCause, text.failure("attach", "The actual home, data or state folder does not match its binding"),
-    text.failure("home-mismatch"), text.failure("home-mismatch", hardLinkProblem)]
+  // The rename cause beside its confusables: bef854d101's Windows attach reading and detail-free home-mismatch; N1's
+  // two pre-lease causes; and the busy setup wait's cause.
+  const causes = [renamedCause, text.failure("attach", bindingMismatch), text.failure("home-mismatch"),
+    text.failure("home-mismatch", hardLinkProblem), copyBesideCause, bindingCause, text.failure("store-busy")]
   for (const cause of causes) {
     const read = links(`Other line\n${InterlinkText.peer.status.links({ type: "links-off", since, cause })}`)
     expect(read).toEqual({ type: "links-off", cause })

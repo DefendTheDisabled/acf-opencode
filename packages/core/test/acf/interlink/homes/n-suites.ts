@@ -372,7 +372,7 @@ async function leaseHang(kit: NKit) {
  * untouched. Refusals before any mutation: a root outside B, a data or state root that is not native's `opencode`
  * folder (`:136-147`), a running B or any channel's registration file in B's state folder
  * (`interlink-peer-startup.ts:178-197`), and B's database with a second name, which a real start then reports as links
- * off for the same reason (`network/store.ts`, `network/bootstrap.ts:85-96`). No wrong-channel row: a stopped home
+ * off for the same reason (`network/store.ts:849-872`, `network/bootstrap.ts:101-102`). No wrong-channel row: a stopped home
  * started under another channel has no named failure (it runs with links off for its true reason).
  */
 async function helperTarget(kit: NKit) {
@@ -542,7 +542,7 @@ async function helperTarget(kit: NKit) {
       const started = await observedStart(homes, b)
       const own = await ownLinks(b, "b", model, "FixtureTargetDatabase")
       // Windows: `observedStart` required the carrier's acknowledgement, so its stream is live. Linux: no stream; the
-      // database check precedes the lease in source (`network/bootstrap.ts:85-96` before `:103-115`).
+      // database check precedes the binding check and the lease in source (`network/bootstrap.ts:96-106` before `:107-141`, `:148`).
       const leaseCut = started.events
         ? leased(started.events) ? "observed" : "absent on the acknowledged carrier stream"
         : "no cut stream (ordinary Linux start); no lease taken is source-backed ordering, not a recorded negative"
@@ -567,7 +567,7 @@ async function helperTarget(kit: NKit) {
 
 /**
  * H-ROOTS C-4: the helper records the enrolled home's real path, and a start compares its own real spelling with it
- * before any lease (`network/store.ts:910-923`). The same enrolled A links first; after a rename (Windows: by case only,
+ * before any lease (`network/store.ts:984-997`). The same enrolled A links first; after a rename (Windows: by case only,
  * the same folder) a real start runs native with links off for `renamedCause`, before the lease, on every OS. Restored
  * to its name and started through a junction or directory symlink, every root reaches that real path, and it links.
  */
@@ -586,7 +586,7 @@ async function rootsCase(kit: NKit) {
     const own = await ownLinks(renamed, "a", model, "FixtureRootsRenamed")
     await liveIncarnation(homes, started.child)
     // Windows: `observedStart` required the carrier's acknowledgement, so its stream is live. Linux: no stream; the
-    // comparison precedes the lease in source (`network/bootstrap.ts:85-96` before `:103-115`).
+    // comparison precedes the binding check and the lease in source (`network/bootstrap.ts:96-106` before `:107-141`, `:148`).
     const leaseCut = started.events
       ? leased(started.events) ? "observed" : "absent on the acknowledged carrier stream"
       : "no cut stream (ordinary Linux start); before the lease is source-backed ordering, not a recorded negative"
