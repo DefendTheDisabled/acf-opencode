@@ -252,9 +252,15 @@ export type TimingStart = {
   failure?: string
 }
 
+/** What the record's `verdict.rowDisposition` is, written beside it. */
+export const ROW_DISPOSITION_MEANING =
+  "The timing row's expected disposition from this verdict alone, written before the run ends. Not the run's final " +
+  "result: a later interrupt, source drift or teardown failure can still invalidate the run (cases.ts, report.ts)."
+
 /**
- * The C20 record's counts and verdict, which is the official row's own: judged over completed starts only, and a
- * schedule that did not complete is failed whatever its samples. `official` is the row's result for that verdict.
+ * The C20 record's counts and verdict: judged over completed starts only, and a schedule that did not complete is
+ * failed whatever its samples. `rowDisposition` is the row-local disposition that verdict gives the timing row
+ * (`ROW_DISPOSITION_MEANING`), not the run's final result.
  */
 export function c20Record(starts: readonly TimingStart[], failure: string | undefined) {
   const completed = starts.filter((start) => start.completed)
@@ -264,8 +270,51 @@ export function c20Record(starts: readonly TimingStart[], failure: string | unde
   return {
     attempted: starts.length,
     completed: completed.length,
-    verdict: { ...verdict, official: verdict.result === "inconclusive" ? ("invalidated" as const) : verdict.result },
+    rowDispositionMeaning: ROW_DISPOSITION_MEANING,
+    verdict: { ...verdict, rowDisposition: verdict.result === "inconclusive" ? ("invalidated" as const) : verdict.result },
   }
+}
+
+const sameSample = (left: TimingSample, right: TimingSample) => JSON.stringify(left) === JSON.stringify(right)
+
+/**
+ * The C20 record's own validity, checked before it is written: each start has an integer ordinal equal to its place
+ * (1, 2, ...), so unique, and a Boolean `completed`; a bound sample's span and hold are non-negative integers with the
+ * hold inside the span, and recompute exactly from that start's own cuts; a completed start has its PID, cuts and
+ * sample; the counts match the starts; and no two completed starts repeat one witnessed incarnation (PID and birth).
+ * A start without a witnessed birth is left to the capture's own incarnation check.
+ */
+export function c20RecordProblems(record: { readonly attempted: number; readonly completed: number; readonly starts: readonly TimingStart[] }) {
+  const problems: string[] = []
+  const seen = new Map<string, number>()
+  record.starts.forEach((start, index) => {
+    const label = `start ${index + 1}`
+    if (!Number.isInteger(start.start) || start.start !== index + 1) problems.push(`${label}: ordinal ${JSON.stringify(start.start)} is not ${index + 1}`)
+    if (typeof start.completed !== "boolean") problems.push(`${label}: completed ${JSON.stringify(start.completed)} is not a Boolean`)
+    const sample = start.sample
+    if (sample?.type === "sample") {
+      for (const [name, value] of [["spanMs", sample.spanMs], ["holdMs", sample.holdMs]] as const)
+        if (!Number.isInteger(value) || value < 0) problems.push(`${label}: ${name} ${JSON.stringify(value)} is not a non-negative integer`)
+      if (sample.holdMs > sample.spanMs) problems.push(`${label}: hold ${sample.holdMs} ms exceeds span ${sample.spanMs} ms`)
+    }
+    if (sample && start.cuts && !sameSample(sample, timingSample(start.cuts)))
+      problems.push(`${label}: its sample does not recompute from its own cuts`)
+    if (start.completed === true) {
+      if (!Number.isInteger(start.pid) || start.pid! <= 0) problems.push(`${label}: completed without a PID`)
+      if (!start.cuts) problems.push(`${label}: completed without its cuts`)
+      if (!sample) problems.push(`${label}: completed without a sample`)
+      if (start.birth !== undefined && start.birth !== null) {
+        const key = JSON.stringify([start.pid, start.birth])
+        const earlier = seen.get(key)
+        if (earlier !== undefined) problems.push(`${label}: repeats start ${earlier}'s incarnation`)
+        else seen.set(key, index + 1)
+      }
+    }
+  })
+  if (record.attempted !== record.starts.length) problems.push(`attempted ${record.attempted}, but ${record.starts.length} starts`)
+  const completed = record.starts.filter((start) => start.completed === true).length
+  if (record.completed !== completed) problems.push(`completed ${record.completed}, but ${completed} completed starts`)
+  return problems
 }
 
 /**

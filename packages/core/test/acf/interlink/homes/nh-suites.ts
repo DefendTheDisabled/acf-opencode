@@ -16,7 +16,7 @@ import { bindingCause, copyBesideCause } from "./n-operands"
 import { heldLockReading, leaseRecords, ownLinks, requireUnchanged, thenCleanup, vaultFiles } from "./n-suites"
 import {
   activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, busyFreeLockProblems, busyHeldProblems, busyWait, C20,
-  C20_RECORD, c20Record, controlCaught, type Cut, environmentProblems, fencedCuts, HELPER_KIND_HOLDER, helperExitProblems, LEASE_WINDOW_MS,
+  C20_RECORD, c20Record, c20RecordProblems, controlCaught, type Cut, environmentProblems, fencedCuts, HELPER_KIND_HOLDER, helperExitProblems, LEASE_WINDOW_MS,
   leaseLockProblems, neverPresent, nthRows, REAL_HELPER_LANE, REGISTRATION_WATCH, storeBusyCause, TIMING_STARTS, type TimingSample,
   type TimingStart, timingSample,
 } from "./nh-operands"
@@ -366,8 +366,9 @@ async function timedStart(kit: NthKit, a: Home, starts: TimingStart[]) {
 /**
  * C20 alone, under an exclusive timing claim: enrolled A started launcher-shaped `TIMING_STARTS` times, each an active
  * start that keeps its lease and reads links on, stopped between; each start's one binding-check window is a sample.
- * The private record `C20_RECORD` keeps every attempted start and the verdict the official row reports; on a pass its
- * SHA-256 is the row's `recordSha256` fact.
+ * The private record `C20_RECORD` keeps every attempted start (its ordinal, completion, PID and birth witness, and its
+ * raw fenced cuts: name, sequence, child-clock mono, action) and the verdict with the row-local `rowDisposition`; on a
+ * pass its SHA-256 is the row's `recordSha256` fact. A record failing `c20RecordProblems` is not written under that name.
  */
 async function noTestHomeTiming(kit: NthKit) {
   const { homes, attempt } = kit
@@ -378,6 +379,7 @@ async function noTestHomeTiming(kit: NthKit) {
   await attempt(rows.timing, async () => {
     let failure: string | undefined
     let judged: ReturnType<typeof c20Record> | undefined
+    let malformed: string[] = []
     try {
       for (let index = 0; index < TIMING_STARTS; index++) await timedStart(kit, a, starts)
     } catch (error) {
@@ -385,15 +387,22 @@ async function noTestHomeTiming(kit: NthKit) {
       throw error
     } finally {
       judged = c20Record(starts, failure)
-      const written = record(homes, C20_RECORD, {
+      const content = {
         suite: "h-no-test-home-timing", row: rows.timing.id, run: homes.run.id,
         bound: { spanMaxMs: C20.spanMaxMs, spanNoneMs: C20.spanNoneMs, minSamples: C20.minSamples, holdBounded: false },
         clock: "child monotonic, integer ms; span = binding-checked minus binding-check, hold = binding-checked minus guard-acquired",
         planned: TIMING_STARTS, ...judged, starts,
-      })
-      // The record of a failed schedule is best effort; the case's own failure is what stands.
-      await (failure === undefined ? written : written.catch(() => undefined))
+      }
+      // A record that breaks its own validity is never written under the C20 name: it is kept beside it, refused.
+      malformed = c20RecordProblems(content)
+      const written = malformed.length
+        ? record(homes, `${C20_RECORD}-refused`, { ...content, refused: malformed })
+        : record(homes, C20_RECORD, content)
+      // The record of a failed schedule, or a refused one, is best effort; the case's own failure is what stands.
+      await (failure === undefined && !malformed.length ? written : written.catch(() => undefined))
     }
+    if (malformed.length)
+      throw new CaseInconclusive(`C20: the timing record is malformed and was not written as ${C20_RECORD}.json: ${malformed.join("; ")}`)
     const recordSha256 = digest(await readFile(file))
     const verdict = judged!.verdict
     if (verdict.result === "inconclusive") throw new CaseInconclusive(`C20: ${verdict.reason} (record ${C20_RECORD}.json sha256 ${recordSha256})`)

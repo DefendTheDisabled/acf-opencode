@@ -6,8 +6,9 @@ import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/netw
 import { homeEnv, homeRoots, launcherEnv, launcherShapeProblems, profileFolder } from "./manifest"
 import {
   activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, busyFreeLockProblems, busyHeldProblems, busyWait, C20,
-  c20Record, c20Verdict, controlCaught, type Cut, environmentProblems, fencedCuts, helperExitProblems, leaseLockProblems, neverPresent, nthSchedule,
-  REGISTRATION_WATCH, storeBusyCause, TIMING_STARTS, timingSample, type TimingSample,
+  c20Record, c20RecordProblems, c20Verdict, controlCaught, type Cut, environmentProblems, fencedCuts, helperExitProblems, leaseLockProblems,
+  neverPresent, nthSchedule, REGISTRATION_WATCH, ROW_DISPOSITION_MEANING, storeBusyCause, TIMING_STARTS, timingSample, type TimingSample,
+  type TimingStart,
 } from "./nh-operands"
 
 const windows = process.platform === "win32"
@@ -224,18 +225,53 @@ test("C20's record: the official row's verdict, over completed starts only; a sc
   const sample = (spanMs: number): TimingSample => ({ type: "sample", spanMs, holdMs: 1, check: 1, checked: 3, guard: 2 })
   const done = (start: number, spanMs = 5) => ({ start, completed: true, sample: sample(spanMs) })
   const six = [1, 2, 3, 4, 5, 6].map((start) => done(start))
-  expect(c20Record(six, undefined)).toMatchObject({ attempted: 6, completed: 6, verdict: { result: "passed", official: "passed" } })
+  expect(c20Record(six, undefined)).toMatchObject({ attempted: 6, completed: 6, rowDispositionMeaning: ROW_DISPOSITION_MEANING,
+    verdict: { result: "passed", rowDisposition: "passed" } })
+  expect(c20Record(six, undefined).verdict).not.toHaveProperty("official")
   // Six good samples, but the sixth start's links read failed after its sample: the record is failed, like the row.
   const broken = [...six.slice(0, 5), { start: 6, completed: false, sample: sample(5), failure: "links line read failed" }]
   expect(c20Record(broken, "links line read failed")).toMatchObject({ attempted: 6, completed: 5,
-    verdict: { result: "failed", official: "failed", reason: "the schedule did not complete: links line read failed" } })
+    verdict: { result: "failed", rowDisposition: "failed", reason: "the schedule did not complete: links line read failed" } })
   // An incomplete start is never a sample even when the run ended: four completed starts are too few.
   expect(c20Record([...six.slice(0, 4), { start: 5, completed: false, sample: sample(5) }], undefined).verdict)
-    .toMatchObject({ result: "inconclusive", official: "invalidated" })
+    .toMatchObject({ result: "inconclusive", rowDisposition: "invalidated" })
   expect(c20Record(six.map((start, index) => (index === 2 ? done(3, 251) : start)), undefined).verdict)
-    .toMatchObject({ result: "failed", official: "failed" })
+    .toMatchObject({ result: "failed", rowDisposition: "failed" })
   // A completed start with no sample recorded is an unbound window: no verdict.
   expect(c20Record([...six.slice(0, 5), { start: 6, completed: true }], undefined).verdict.result).toBe("inconclusive")
+})
+
+test("C20's record validity before it is written: each malformed start beside the valid record it differs from", () => {
+  // A real-shaped window per start, its sample recomputed from its own cuts, each start its own incarnation.
+  const windowCuts = (spanMs: number) => stream(["n.store.binding-check", 100], ["n.store.guard-acquired", 101],
+    ["n.store.binding-checked", 100 + spanMs], ["n.store.lock-acquired", 101 + spanMs], ["n.lease.acquired", 102 + spanMs])
+  const started = (start: number, spanMs = 5, pid = 4_000 + start, born = `birth-${start}`): TimingStart => {
+    const cuts = windowCuts(spanMs)
+    return { start, completed: true, pid, birth: { pid, born }, readyMs: 900, cuts, sample: timingSample(cuts) }
+  }
+  const of = (starts: TimingStart[]) => ({ attempted: starts.length, completed: starts.filter((start) => start.completed).length, starts })
+  const six = [1, 2, 3, 4, 5, 6].map((start) => started(start))
+  expect(c20RecordProblems(of(six))).toEqual([])
+  // Valid but different: a reused PID with a different birth, and an incomplete last start with nothing recorded.
+  expect(c20RecordProblems(of([...six.slice(0, 5), started(6, 5, 4_001, "birth-6")]))).toEqual([])
+  expect(c20RecordProblems(of([...six.slice(0, 5), { start: 6, completed: false, failure: "spawn failed" }]))).toEqual([])
+  // A repeated ordinal, a non-integer one, a string `completed`.
+  expect(c20RecordProblems(of([...six.slice(0, 5), { ...started(6), start: 5 }]))).toEqual(["start 6: ordinal 5 is not 6"])
+  expect(c20RecordProblems(of([...six.slice(0, 5), { ...started(6), start: 6.5 }]))).toEqual(["start 6: ordinal 6.5 is not 6"])
+  const typed = { ...started(6), completed: "False" } as unknown as TimingStart
+  expect(c20RecordProblems({ attempted: 6, completed: 5, starts: [...six.slice(0, 5), typed] }))
+    .toEqual(['start 6: completed "False" is not a Boolean'])
+  // A negative span or hold, a hold beyond its span, and a sample that does not recompute from its own cuts.
+  const negative = { ...started(6), cuts: undefined, sample: { type: "sample" as const, spanMs: -3, holdMs: 0, check: 1, checked: 3, guard: 2 } }
+  expect(c20RecordProblems(of([...six.slice(0, 5), negative]))).toEqual(["start 6: spanMs -3 is not a non-negative integer",
+    "start 6: hold 0 ms exceeds span -3 ms", "start 6: completed without its cuts"])
+  const tampered = { ...started(6), sample: { type: "sample" as const, spanMs: 4, holdMs: 3, check: 1, checked: 3, guard: 2 } }
+  expect(c20RecordProblems(of([...six.slice(0, 5), tampered]))).toEqual(["start 6: its sample does not recompute from its own cuts"])
+  // The same witnessed incarnation twice (the reviewer's repeated synthetic PID and birth).
+  expect(c20RecordProblems(of([...six.slice(0, 5), started(6, 5, 4_001, "birth-1")]))).toEqual(["start 6: repeats start 1's incarnation"])
+  // A completed start without its PID, and counts that disagree with the starts.
+  expect(c20RecordProblems(of([...six.slice(0, 5), { ...started(6), pid: undefined }]))).toEqual(["start 6: completed without a PID"])
+  expect(c20RecordProblems({ attempted: 7, completed: 6, starts: six })).toEqual(["attempted 7, but 6 starts"])
 })
 
 test("the child's environment report: exactly one, test home and config folder absent, home folder the run's profile", () => {
