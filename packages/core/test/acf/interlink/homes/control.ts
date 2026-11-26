@@ -120,6 +120,8 @@ export function controlled(homes: Homes, plan: ControlPlan, options?: { readonly
           subprocess.send({ type: "received-fixture-address" })
         if (event.type === "profile-end-result" && plan.type === "profile-end")
           subprocess.send({ type: "received-profile-end" })
+        if (event.type === "boot-returned" && plan.type === "boot" && plan.returnFence === true)
+          subprocess.send({ type: "received-boot-returned" })
       }
     },
     async begin(child, admit) {
@@ -185,6 +187,21 @@ export function controlled(homes: Homes, plan: ControlPlan, options?: { readonly
         const cutSequence = sequenceNumber(event.cutSequence)
         return { ...sample, cursor: index, cutSequence, ...(typeof event.zone === "string" ? { zone: event.zone } : {}) }
       }, "owned fixture child clock beacon")
+    },
+    /**
+     * A boot planned with `returnFence`: the run's terminal fence once delivered (its child-clock stamp, the cut count it
+     * had emitted, how the run ended and the exit code set by then), or undefined if it never arrived. Read after exit.
+     */
+    returned() {
+      if (plan.type !== "boot" || plan.returnFence !== true) throw new Error("This boot planned no return fence")
+      const fences = events.flatMap((event, index) => (event.type === "boot-returned" ? [index] : []))
+      if (fences.length > 1) throw new Error("More than one return fence")
+      if (!fences.length) return undefined
+      const event = events[fences[0]!]!
+      if (event.outcome !== "returned" && event.outcome !== "threw") throw new Error("Malformed return fence outcome")
+      if (event.exitCode !== null && !Number.isSafeInteger(event.exitCode)) throw new Error("Malformed return fence exit code")
+      return { ...readClock(event), cursor: fences[0]!, cutSequence: sequenceNumber(event.cutSequence),
+        outcome: event.outcome, exitCode: event.exitCode as number | null }
     },
     /** H2c: close and read the child's one lag window (see `lagSampler`). Only a boot planned with `lagWindow`. */
     async lagWindow(): Promise<LagWindow & ClockStamp> {

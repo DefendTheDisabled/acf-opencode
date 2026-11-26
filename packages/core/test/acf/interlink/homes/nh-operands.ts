@@ -226,18 +226,97 @@ export function environmentProblems(events: readonly Event[], profile: string) {
   ]
 }
 
+/** The product's registry setup wait (`network/settings.ts:21`), one monotonic budget from the first try (`setup.ts:32`). */
+export const SETUP_WAIT_MS = 2_000
+
 /**
- * Guard busy (b): the start ended in the lease deadline's exit 75 after at least the product's window, with exactly one
- * tagged busy line naming `home` and a helper holder that repeats the lease's own diagnostic record, read just before,
- * and is the owned holder child (`pid`).
+ * Guard busy (b)'s wait in the child's own clock, from its complete cut stream up to the run's terminal fence
+ * (`returnedMono`). The setup wait's budget starts just before the first binding check (`network/setup.ts:32-39`) and
+ * runs out before the start goes on; the lease window opens at the first contention, which follows the last setup
+ * attempt, and runs `LEASE_WINDOW_MS` before the busy return (`cli/src/server-process.ts:92`,
+ * `server/src/interlink-peer.ts:86-129`). So the first check to the return is at least both, and the last check to the
+ * return at least the window. Both endpoints are integer milliseconds of one clock, so each bound is less one. The
+ * 2 s / 15 s split itself is source-attributed: no cut marks the first contention.
+ */
+export function busyWait(cuts: readonly Cut[], returnedMono: number) {
+  const checks = cuts.filter((cut) => cut.name === "n.store.binding-check")
+  if (!checks.length) return { type: "inconclusive" as const, reason: "no binding check cut: the wait has no start" }
+  const first = checks[0]!.mono
+  const last = checks.at(-1)!.mono
+  const totalMs = returnedMono - first
+  const afterLastCheckMs = returnedMono - last
+  const problems = [
+    ...(totalMs >= SETUP_WAIT_MS + LEASE_WINDOW_MS - 1 ? []
+      : [`first binding check to the return ${totalMs} ms, under the ${SETUP_WAIT_MS} ms setup wait and ${LEASE_WINDOW_MS} ms window`]),
+    ...(afterLastCheckMs >= LEASE_WINDOW_MS - 1 ? []
+      : [`last setup attempt to the return ${afterLastCheckMs} ms, under the ${LEASE_WINDOW_MS} ms window`]),
+  ]
+  return { type: "measured" as const, totalMs, afterLastCheckMs, firstToLastCheckMs: last - first, attempts: checks.length, problems }
+}
+
+/**
+ * Guard busy (b)'s complete stream up to the run's return, with the helper holding both the lease and the guard: setup
+ * attempts begun, none completed, no lease kept and no lock taken (every guard and lease attempt was busy, which cuts
+ * nothing on either platform).
+ */
+export function busyHeldProblems(cuts: readonly Cut[]) {
+  const trace = bootTrace(cuts)
+  const locks = cuts.filter((cut) => cut.name === "n.store.lock-acquired").length
+  return [
+    ...(trace.checks ? [] : ["no binding check was begun"]),
+    ...(trace.checked ? [`${trace.checked} binding check(s) completed while the guard was held`] : []),
+    ...(trace.leased ? ["the lease was kept"] : []),
+    ...(locks ? [`${locks} lock(s) taken while the helper held the lease and the guard`] : []),
+  ]
+}
+
+/**
+ * Guard busy (a), with only the guard held: no lock during the busy setup attempts (a busy guard cuts nothing), then
+ * exactly one after the last of them, the free lease taken to fence and let go (`server/src/interlink-peer.ts:93-98`).
+ */
+export function busyFreeLockProblems(cuts: readonly Cut[]) {
+  const names = cuts.map((cut) => cut.name)
+  const last = names.lastIndexOf("n.store.binding-check")
+  const locks = names.flatMap((name, index) => (name === "n.store.lock-acquired" ? [index] : []))
+  const before = locks.filter((index) => index < last).length
+  const after = locks.filter((index) => index > last).length
+  return [
+    ...(last >= 0 ? [] : ["no binding check was begun"]),
+    ...(before ? [`${before} lock(s) during the busy setup attempts`] : []),
+    ...(after === 1 ? [] : [`${after} lock(s) after the last setup attempt; the fenced free lease is exactly one`]),
+  ]
+}
+
+/** Guard busy (b)'s registration watch: one `lstat` about every 25 ms; a gap above 500 ms is a lost observation. */
+export const REGISTRATION_WATCH = { intervalMs: 25, resolutionMs: 500 } as const
+
+/**
+ * A watched "never present" negative: every observation absent, and none lost (no gap above `resolutionMs`). A present
+ * or unreadable observation is a failure whatever the gaps; a lost observation alone is no negative and no failure.
+ */
+export function neverPresent(
+  watch: { readonly maxGapMs: number; readonly notAbsentCount: number; readonly notAbsent: readonly { atMs: number; result: string }[] },
+  resolutionMs: number,
+) {
+  return {
+    problems: watch.notAbsentCount
+      ? [`${watch.notAbsentCount} observation(s) not absent, the first ${JSON.stringify(watch.notAbsent[0])}`] : [],
+    lost: watch.maxGapMs > resolutionMs
+      ? `the largest gap between observations was ${watch.maxGapMs} ms, above the ${resolutionMs} ms resolution` : undefined,
+  }
+}
+
+/**
+ * Guard busy (b): the start ended in the lease deadline's exit 75, with exactly one tagged busy line naming `home` and a
+ * helper holder that repeats the lease's own diagnostic record, read just before, and is the owned holder child
+ * (`pid`). How long it waited is `busyWait`'s, in the child's clock.
  */
 export function helperExitProblems(
-  result: { readonly code: number; readonly stderr: string; readonly endToEndMs: number },
+  result: { readonly code: number; readonly stderr: string },
   expected: { readonly home: string; readonly pid: number; readonly diagnostic: Readonly<Record<string, unknown>> },
 ) {
   const problems = [
     ...(result.code === 75 ? [] : [`exit ${result.code}, not the lease deadline's 75`]),
-    ...(result.endToEndMs >= LEASE_WINDOW_MS ? [] : [`ended after ${Math.round(result.endToEndMs)} ms, inside the ${LEASE_WINDOW_MS} ms window`]),
   ]
   let busy: ReturnType<typeof parseBusy>
   try {

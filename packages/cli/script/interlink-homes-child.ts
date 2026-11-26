@@ -364,6 +364,24 @@ export async function driveFixtureChild() {
   }
   const removePrompt = plan.slowPromptMs === undefined ? undefined
     : (await import("./interlink-homes-first-prompt")).installS74Prompt(plan.slowPromptMs, (event) => process.send?.(event))
+  // The run's terminal fence (`returnFence`): every cut this child emitted has a sequence at most `cutSequence`. Waits
+  // at most five seconds for the controller's acknowledgement, so the message is delivered before the child exits.
+  const returned = (outcome: "returned" | "threw") =>
+    new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        process.off("message", acknowledged)
+        resolve()
+      }
+      const acknowledged = (answer: { readonly type?: string }) => {
+        if (answer?.type === "received-boot-returned") done()
+      }
+      const timer = setTimeout(done, 5_000)
+      process.on("message", acknowledged)
+      process.send?.({ type: "boot-returned", outcome, exitCode: typeof process.exitCode === "number" ? process.exitCode : null,
+        cutSequence: cuts.sequence, ...fixtureClock() })
+    })
+  let outcome: "returned" | "threw" = "threw"
   try {
     const { ServerProcess } = await import("../src/server-process")
     // H2c: the window opens after the module graph loaded and before the native service runs, so a slow import on
@@ -380,9 +398,11 @@ export async function driveFixtureChild() {
       process.on("message", report)
     }
     await Effect.runPromise(ServerProcess.run({ mode: "service" }, carrier))
+    outcome = "returned"
   } finally {
     removePrompt?.()
     process.off("message", release)
+    if (plan.returnFence === true) await returned(outcome)
   }
 }
 

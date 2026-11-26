@@ -3,22 +3,23 @@
 // run), so N's peer home comes from the enrollment reference alone. Every child is owned through `Homes`; every scored
 // value is an exact observation (cut streams fenced by a clock beacon, native status, lease probes by owned children,
 // stored files, exit codes and stderr). Pure operands are in `nh-operands.ts`.
-import { readFile } from "node:fs/promises"
+import { readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import type { NthSuite } from "../../../../../cli/script/interlink-homes-suites"
 import { requireFact } from "./assert"
 import type { Attempt, Pass } from "./cases"
 import { controlled, enrolledReference, holdLease, holdRegistryStopped, liveIncarnation, probeLease } from "./control"
 import { type Home, type Homes, type Owned } from "./home"
-import { entry, profileFolder, writeNew } from "./manifest"
+import { canonical, entry, profileFolder, writeNew } from "./manifest"
 import type { scriptedModel, Side } from "./model"
 import { bindingCause, copyBesideCause } from "./n-operands"
 import { heldLockReading, leaseRecords, ownLinks, requireUnchanged, thenCleanup, vaultFiles } from "./n-suites"
 import {
-  activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, C20, c20Verdict, type Cut, environmentProblems, fencedCuts,
-  HELPER_KIND_HOLDER, helperExitProblems, LEASE_WINDOW_MS, leaseLockProblems, nthRows, REAL_HELPER_LANE, storeBusyCause, TIMING_STARTS,
-  type TimingSample, timingSample,
+  activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, busyFreeLockProblems, busyHeldProblems, busyWait, C20,
+  c20Verdict, type Cut, environmentProblems, fencedCuts, HELPER_KIND_HOLDER, helperExitProblems, LEASE_WINDOW_MS, leaseLockProblems,
+  neverPresent, nthRows, REAL_HELPER_LANE, REGISTRATION_WATCH, storeBusyCause, TIMING_STARTS, type TimingSample, timingSample,
 } from "./nh-operands"
+import { watchPresence } from "./presence"
 import { CaseInconclusive, digest } from "./report"
 import { unprovedBoot } from "./tranche-operands"
 
@@ -369,76 +370,124 @@ async function noTestHomeBusy(kit: NthKit) {
   await attempt(rows.busyFree, async () => {
     const guard = await holdRegistryStopped(homes, anchor, windows, 60_000)
     const result = await thenCleanup(() => guard.release(), async () => {
-      const started = await shapedStart(homes, a)
+      // `offStart` reads links off for store-busy, timed from one controller start timestamp.
+      const started = await offStart(kit, a, "a", "FixtureNTHBusyFree", storeBusyCause)
       return thenCleanup(() => homes.stop(started.child), async () => {
-        const own = await ownLinks(a, "a", kit.model, "FixtureNTHBusyFree")
         const probe = await probeLease(homes, started.child, a, windows)
-        return { started, own, probe }
+        return { started, probe }
       })
     })
     const released = await guard.release()
-    const { started, own, probe } = result
+    const { started, probe } = result
     const unproved = unprovedBoot(cutEvents(started.cuts))
+    const locks = busyFreeLockProblems(started.cuts)
     const names = started.cuts.map((cut) => cut.name)
     const first = started.cuts.find((cut) => cut.name === "n.store.binding-check")
     const last = names.lastIndexOf("n.store.binding-check")
     const taken = started.cuts.slice(last + 1).find((cut) => cut.name === "n.store.lock-acquired")
     await record(homes, "nth-busy-free", {
-      guard: released, start: runningRecord(started), own, probe, unproved,
-      childClock: { firstCheckMono: first?.mono ?? null, leaseTakenMono: taken?.mono ?? null },
+      guard: released, start: runningRecord(started), own: started.own, startToLinksOffMs: started.startToLinksOffMs, probe, unproved,
+      locks, childClock: { firstCheckMono: first?.mono ?? null, leaseTakenMono: taken?.mono ?? null },
     })
     problemsFact(unproved.problems, "The start under the held guard was not N1's unproved, lease-fenced start")
-    requireFact(own.links.type === "links-off" && own.links.cause === storeBusyCause,
-      `The start's links line read ${JSON.stringify(own.links)}, not links off for store-busy`)
+    problemsFact(locks, "The start did not take exactly the fenced free lease, after its busy setup attempts")
     requireFact(probe.result === "free", "A's lease was not free after the unproved start let it go")
     return proved(undefined,
       "With the vault's registry guard held past the 2 s setup wait and no lease holder, A started natively with links off, store-busy",
-      `Its cut stream shows ${unproved.checks} busy binding checks, none completed, a lock taken after the last (the lease ` +
-        "fence) and no kept lease; an owned probe then found A's lease free while A ran",
-      { readyMs: started.readyMs, checks: unproved.checks,
+      `Its cut stream shows ${unproved.checks} busy binding checks, none completed, no lock during them, exactly one lock ` +
+        "after the last (the free lease taken to fence) and no kept lease; an owned probe then found A's lease free while A ran. " +
+        "startToLinksOffMs is the controller's start call to the links read that saw links off; checkToLeaseMs is informational, " +
+        "in the child's clock",
+      { readyMs: started.readyMs, startToLinksOffMs: started.startToLinksOffMs, checks: unproved.checks,
         checkToLeaseMs: first && taken ? taken.mono - first.mono : -1 })
   })
 
   await attempt(rows.busyHelper, async () => {
     const hold = await holdLease(homes, anchor, a, windows, true, 90_000)
+    const control = path.join(homes.run.privateDir, "nth-registration-control.tmp")
     const exited = await thenCleanup(() => hold.release(), async () => {
       const records = await leaseRecords(homes)
       const diagnostic = records.find((item) => item.record.pid === hold.pid)?.record
       requireFact(records.length === 1 && diagnostic && diagnostic.kind === "helper",
         "A's one lease diagnostic does not name the owned helper-kind holder")
-      const carrier = controlled(homes, { type: "boot", fixtureAncestry: windows }, { shape: "launcher" })
-      const result = await homes.startToExit(a, carrier, 60_000)
-      const registered = await entry(a.registration)
+      // A's registration name watched from before the start is spawned (so before its plan is admitted) until after its
+      // exit, its folder a plain one before and after (the watch's `lstat` follows no link at the name itself). Beside
+      // it, the same watch on a control name the controller makes and removes once, about 200 ms, during the wait: the
+      // watch must catch that, or its negative is not calibrated under this load.
+      const folder = path.dirname(a.registration)
+      requireFact((await canonical(folder, "folder")) === folder, "A's state folder is not its plain fixture folder")
+      const watched = watchPresence(a.registration, REGISTRATION_WATCH.intervalMs)
+      const controlWatch = watchPresence(control, REGISTRATION_WATCH.intervalMs)
+      const transient = (async () => {
+        await Bun.sleep(3_000)
+        await writeFile(control, "{}", { flag: "wx" })
+        await Bun.sleep(200)
+        await unlink(control)
+        return "made and removed" as const
+      })().catch((error: Error) => `failed: ${error.message}`)
+      const carrier = controlled(homes, { type: "boot", fixtureAncestry: windows, returnFence: true }, { shape: "launcher" })
+      const outcome = await homes.startToExit(a, carrier, 60_000).then((value) => ({ value }), (error: unknown) => ({ error }))
+      const registration = await watched.stop()
+      const controlTransient = await transient
+      const controlSeen = await controlWatch.stop()
+      if ("error" in outcome) throw outcome.error
+      requireFact((await canonical(folder, "folder")) === folder, "A's state folder is no longer its plain fixture folder")
       const still = await liveIncarnation(homes, hold.child)
-      return { records, diagnostic, carrier, result, registered: registered !== undefined, still }
+      return { records, diagnostic, carrier, result: outcome.value, registration, controlSeen, controlTransient, still }
     })
     const released = await hold.release()
     const { result, carrier } = exited
-    // The child has exited: its stream is what it delivered (no fence is possible after exit).
-    const names = carrier.events.filter((event) => event.type === "cut").map((event) => event.name)
+    // The run's terminal fence: the child's clock when the native run returned, and how many cuts it had emitted, so the
+    // stream up to it is complete and its absent cuts are a complete negative.
+    const returned = carrier.returned()
+    const cuts = returned ? fencedCuts(carrier.events, returned) : undefined
+    const wait = cuts && returned ? busyWait(cuts, returned.mono) : undefined
+    const registration = neverPresent(exited.registration, REGISTRATION_WATCH.resolutionMs)
+    const controlCheck = neverPresent(exited.controlSeen, REGISTRATION_WATCH.resolutionMs)
     await record(homes, "nth-busy-helper", {
       holderKind: HELPER_KIND_HOLDER, realHelper: REAL_HELPER_LANE,
       hold: { pid: hold.pid, born: hold.born, holder: hold.holder, released }, diagnostic: exited.diagnostic,
       start: { pid: result.child.process.pid, birth: result.child.birth, witness: result.witness, code: result.code,
         stdout: result.stdout, stderr: result.stderr, endToEndMs: result.endToEndMs, events: carrier.events },
-      registered: exited.registered,
+      returned: returned ?? null, wait: wait ?? null,
+      registrationWatch: { ...exited.registration, ...REGISTRATION_WATCH, judged: registration },
+      controlWatch: { ...exited.controlSeen, transient: exited.controlTransient, judged: controlCheck },
     })
+    requireFact(!windows || carrier.events.some((event) => event.type === "fixture-ancestry"),
+      "The Windows start did not acknowledge the fixture-ancestry wrapper")
     problemsFact(environmentProblems(carrier.events, profileFolder(homes.run)), "The child did not see the launcher's environment")
     problemsFact(helperExitProblems(result, { home: a.roots.home, pid: hold.pid, diagnostic: exited.diagnostic! }),
       "The start did not end in the lease deadline naming the helper")
-    requireFact(!exited.registered, "A native registration appeared while the helper held A's lease")
-    requireFact(names.includes("n.store.binding-check") && !names.includes("n.store.binding-checked") &&
-        !names.includes("n.lease.acquired"), "The start's cuts do not show busy binding checks and no kept lease")
+    problemsFact(registration.problems, "A's registration name was not absent while the helper held A's lease")
     requireFact(exited.still.pid === hold.pid, "The holder did not stay live through the start's window")
+    if (!returned) throw new CaseInconclusive("The start's run sent no terminal fence: its cut stream is not known complete")
+    requireFact(returned.outcome === "returned" && returned.exitCode === 75, "The run's own return was not the busy return with exit 75")
+    if (!cuts) throw new CaseInconclusive("The start's cut stream up to its run's return is incomplete or out of order")
+    problemsFact(busyHeldProblems(cuts), "The start's complete stream is not busy attempts with no lock, completion or kept lease")
+    if (!wait || wait.type === "inconclusive") throw new CaseInconclusive(`The wait has no start: ${wait?.reason ?? "no stream"}`)
+    problemsFact(wait.problems, "The start's wait in its own clock was not the 2 s setup wait and the 15 s window")
+    if (exited.controlTransient !== "made and removed" || !controlCheck.problems.length || controlCheck.lost)
+      throw new CaseInconclusive(`The registration watch did not catch its own control transient (${exited.controlTransient}; ` +
+        `${controlCheck.lost ?? `${exited.controlSeen.notAbsentCount} observations not absent`})`)
+    if (registration.lost) throw new CaseInconclusive(`A's registration watch lost observations: ${registration.lost}`)
     const retried = await activeStart(kit, a, "a", "FixtureNTHBusyRetry", [])
     const retriedExit = await stopped(homes, retried.child)
     await record(homes, "nth-busy-helper-retry", { ...runningRecord(retried), own: retried.own, exit: retriedExit })
     return proved(undefined,
       `With ${HELPER_KIND_HOLDER} holding A's lease and the registry guard, A's start registered nothing and ended in ` +
-        "exit 75 after its 15 s window, naming that helper",
-      "The busy line repeats the lease's own diagnostic read just before and names the holder child's PID; released, the " +
-        `next launcher-shaped start kept its lease and read links on. Not covered here: ${REAL_HELPER_LANE}`,
-      { exit: result.code, endToEndMs: Math.round(result.endToEndMs), holder: HELPER_KIND_HOLDER, realHelper: REAL_HELPER_LANE })
+        "exit 75 after the 2 s setup wait and its 15 s window, naming that helper",
+      `A's registration name was absent at all ${exited.registration.observations} observations, at most ` +
+        `${exited.registration.maxGapMs} ms apart, from before the start was spawned until after it exited (a ` +
+        `${REGISTRATION_WATCH.intervalMs} ms poll; the same watch caught a ~200 ms control made beside it). Its complete cut ` +
+        `stream up to its run's return shows ${wait.attempts} busy setup attempts, no lock, none completed and no kept lease; ` +
+        `in its own clock the first attempt to the return took ${wait.totalMs} ms (at least 2 s + 15 s) and the last ` +
+        `attempt to the return ${wait.afterLastCheckMs} ms (at least the 15 s window; the 2 s / 15 s split is the source's, ` +
+        "no cut marks the first contention). The busy line repeats the lease's own diagnostic read just before and names " +
+        `the holder child's PID; released, the next launcher-shaped start kept its lease and read links on. Not covered ` +
+        `here: ${REAL_HELPER_LANE}`,
+      { exit: result.code, endToEndMs: Math.round(result.endToEndMs), waitMs: wait.totalMs, afterLastCheckMs: wait.afterLastCheckMs,
+        firstToLastCheckMs: wait.firstToLastCheckMs, registrationObservations: exited.registration.observations,
+        registrationMaxGapMs: exited.registration.maxGapMs, holder: HELPER_KIND_HOLDER, realHelper: REAL_HELPER_LANE })
   })
 }
 

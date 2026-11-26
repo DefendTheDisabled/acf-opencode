@@ -5,8 +5,9 @@ import { copyPortSuites, isNSuite, isNthSuite, isSuite, nthSuites } from "../../
 import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/network/text"
 import { homeEnv, homeRoots, launcherEnv, launcherShapeProblems, profileFolder } from "./manifest"
 import {
-  activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, C20, c20Verdict, type Cut, environmentProblems, fencedCuts,
-  helperExitProblems, leaseLockProblems, nthSchedule, storeBusyCause, TIMING_STARTS, timingSample, type TimingSample,
+  activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, busyFreeLockProblems, busyHeldProblems, busyWait, C20,
+  c20Verdict, type Cut, environmentProblems, fencedCuts, helperExitProblems, leaseLockProblems, neverPresent, nthSchedule,
+  REGISTRATION_WATCH, storeBusyCause, TIMING_STARTS, timingSample, type TimingSample,
 } from "./nh-operands"
 
 const windows = process.platform === "win32"
@@ -190,12 +191,11 @@ test("guard busy (b): exit 75 after the window, naming the owned helper as the l
   const line = (kind: "an enrollment helper" | "another start", pid = 4242) =>
     text.busy(roots.home, `${kind}, PID ${pid}, started ${diagnostic.birth}, executable ${JSON.stringify(executable)}`)
   const expected = { home: roots.home, pid: 4242, diagnostic }
-  const ended = { code: 75, stderr: `noise\n${line("an enrollment helper")}\n`, endToEndMs: 17_200 }
+  const ended = { code: 75, stderr: `noise\n${line("an enrollment helper")}\n` }
   expect(helperExitProblems(ended, expected)).toEqual([])
-  expect(helperExitProblems({ ...ended, endToEndMs: 14_999 }, expected)).toEqual(["ended after 14999 ms, inside the 15000 ms window"])
   expect(helperExitProblems({ ...ended, code: 1 }, expected)).toEqual(["exit 1, not the lease deadline's 75"])
   // The ordinary unverified failure (row 141) has no tag: never this exit.
-  expect(helperExitProblems({ code: 1, stderr: text.unverified(roots.home, "a fault", true), endToEndMs: 17_000 }, expected)[1])
+  expect(helperExitProblems({ code: 1, stderr: text.unverified(roots.home, "a fault", true) }, expected)[1])
     .toContain("no single busy line")
   expect(helperExitProblems({ ...ended, stderr: line("another start") }, expected))
     .toEqual(["the holder is start, not a helper", "the line's kind differs from the lease record"])
@@ -203,6 +203,55 @@ test("guard busy (b): exit 75 after the window, naming the owned helper as the l
     .toEqual(["the holder is not the owned holder child", "the line's pid differs from the lease record"])
   expect(helperExitProblems(ended, { ...expected, diagnostic: { ...diagnostic, birth: "other" } }))
     .toEqual(["the line's birth differs from the lease record"])
+})
+
+/** Busy setup attempts from `first` to `last` ms, every `step`, then the run's return at `returned`. */
+const busyAttempts = (first: number, last: number, step = 190) => {
+  const checks: [string, number][] = []
+  for (let at = first; at < last; at += step) checks.push(["n.store.binding-check", at])
+  checks.push(["n.store.binding-check", last])
+  return stream(...checks)
+}
+
+test("guard busy (b)'s wait in the child's clock: 2 s setup and a 15 s window pass; a shortened window or setup fails", () => {
+  // The source's shape: attempts over the 2 s setup, the 15 s window from the first contention after the last attempt.
+  const valid = busyWait(busyAttempts(100, 2_050), 100 + 2_000 + 15_000 + 40)
+  expect(valid).toMatchObject({ type: "measured", totalMs: 17_040, afterLastCheckMs: 15_090, problems: [] })
+  // The review's confusables: 2 s + 13 s + 0.25 s, and 1 s + 15 s + 0.25 s (each also "launch-to-exit over 15 s").
+  const shortWindow = busyWait(busyAttempts(100, 2_050), 100 + 2_000 + 13_000 + 250)
+  expect(shortWindow.type === "measured" && shortWindow.problems.length).toBe(2)
+  const shortSetup = busyWait(busyAttempts(100, 1_050), 100 + 1_000 + 15_000 + 250)
+  expect(shortSetup.type === "measured" && shortSetup.problems).toEqual(["first binding check to the return 16250 ms, under the 2000 ms setup wait and 15000 ms window"])
+  // The exact edges, integer milliseconds less one: 16,999 and 14,999 pass, 16,998 and 14,998 do not.
+  const edge = (last: number, returned: number) => busyWait(stream(["n.store.binding-check", 0], ["n.store.binding-check", last]), returned)
+  expect(edge(2_000, 16_999)).toMatchObject({ totalMs: 16_999, afterLastCheckMs: 14_999, problems: [] })
+  expect(edge(2_000, 16_998)).toMatchObject({ totalMs: 16_998, afterLastCheckMs: 14_998, problems: [expect.any(String), expect.any(String)] })
+  expect(busyWait(stream(["k.open.before-cut", 1]), 20_000)).toMatchObject({ type: "inconclusive" })
+})
+
+test("guard busy streams: (b) took no lock and completed no check; (a) took exactly the fenced lease after its attempts", () => {
+  const held = busyAttempts(100, 2_050)
+  expect(busyHeldProblems(held)).toEqual([])
+  expect(busyHeldProblems([...held, cut("n.store.lock-acquired", held.length + 1, 2_100)]))
+    .toEqual(["1 lock(s) taken while the helper held the lease and the guard"])
+  expect(busyHeldProblems([...held, cut("n.store.binding-checked", held.length + 1, 2_100)]))
+    .toEqual(["1 binding check(s) completed while the guard was held"])
+  expect(busyHeldProblems(stream(["k.open.before-cut", 1]))).toEqual(["no binding check was begun"])
+  const fenced = [...held, cut("n.store.lock-acquired", held.length + 1, 2_100)]
+  expect(busyFreeLockProblems(fenced)).toEqual([])
+  expect(busyFreeLockProblems(held)).toEqual(["0 lock(s) after the last setup attempt; the fenced free lease is exactly one"])
+  const early = stream(["n.store.binding-check", 1], ["n.store.lock-acquired", 2], ["n.store.binding-check", 3], ["n.store.lock-acquired", 4])
+  expect(busyFreeLockProblems(early)).toEqual(["1 lock(s) during the busy setup attempts"])
+})
+
+test("a watched never-present negative: any present or unreadable observation fails; a gap above the resolution is lost", () => {
+  const watch = (maxGapMs: number, notAbsent: { atMs: number; result: string }[] = []) =>
+    ({ maxGapMs, notAbsentCount: notAbsent.length, notAbsent })
+  expect(neverPresent(watch(30), REGISTRATION_WATCH.resolutionMs)).toEqual({ problems: [], lost: undefined })
+  expect(neverPresent(watch(30, [{ atMs: 900, result: "present" }]), 500).problems).toHaveLength(1)
+  expect(neverPresent(watch(30, [{ atMs: 900, result: "unreadable" }]), 500).problems).toHaveLength(1)
+  expect(neverPresent(watch(501), 500)).toMatchObject({ problems: [], lost: expect.stringContaining("501 ms") })
+  expect(neverPresent(watch(500), 500).lost).toBeUndefined()
 })
 
 test("N1's store-busy cause is the product's own: the busy setup wait, no detail, before the lease", async () => {
