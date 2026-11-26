@@ -101,22 +101,35 @@ export function fencedCuts(events: readonly Event[], fence: { readonly cursor: n
  * (`store.ts:1069`) and the binding check's own guard (`store.ts:1005,1123`). On Windows only a lock created
  * exclusively cuts (`store.win32.ts:184,460`): the lease's, never the existing-only guard's. On Linux every successful
  * lock cuts (`store.posix.ts:332`), the guard's included. A failed attempt on a held lock cuts nothing on either.
+ *
+ * The check's guard (`store.ts:1121-1127`) cuts `guard-acquired` once its lock is taken, on both platforms; on Linux the
+ * backend's `lock-acquired` (`store.posix.ts:332`) is the last thing its synchronous `lock` does before returning to
+ * that cut, so the guard's own lock cut is the one immediately before its `guard-acquired`.
  */
 export function bootTrace(cuts: readonly Cut[]) {
   const names = cuts.map((cut) => cut.name)
   const check = names.indexOf("n.store.binding-check")
+  const firstChecked = names.indexOf("n.store.binding-checked")
   const end = check < 0 ? -1 : names.indexOf("n.store.binding-checked", check + 1)
   const lastChecked = names.lastIndexOf("n.store.binding-checked")
   const leasedAt = names.indexOf("n.lease.acquired")
   const locks = names.flatMap((name, index) => (name === "n.store.lock-acquired" ? [index] : []))
+  const inWindow = (index: number) => end >= 0 && index > check && index < end
+  const windowLocks = locks.filter(inWindow)
   return {
     checks: names.filter((name) => name === "n.store.binding-check").length,
     checked: names.filter((name) => name === "n.store.binding-checked").length,
+    /** The first completion comes after the first check began (false when either is missing). */
+    ordered: check >= 0 && firstChecked > check,
     leased: leasedAt >= 0,
     /** Locks before the first binding check began; every lock, when none began. */
     locksBeforeCheck: locks.filter((index) => check < 0 || index < check).length,
+    /** `guard-acquired` cuts inside the first check's window (none when it never completed). */
+    guardsInWindow: names.filter((name, index) => name === "n.store.guard-acquired" && inWindow(index)).length,
+    /** Locks inside the window that are not immediately followed by a `guard-acquired` cut: no guard's own lock. */
+    strayLocksInWindow: windowLocks.filter((index) => names[index + 1] !== "n.store.guard-acquired").length,
     /** Locks inside the first check's window, up to the completion that ends it (none when it never completed). */
-    locksInWindow: end < 0 ? 0 : locks.filter((index) => index > check && index < end).length,
+    locksInWindow: windowLocks.length,
     /** Locks after the last completed check. */
     locksAfterCheck: lastChecked < 0 ? 0 : locks.filter((index) => index > lastChecked).length,
     /** A lock between the last completed check and the kept lease's cut: the lease's own lock, seen as a cut. */
@@ -140,19 +153,29 @@ export const activeProblems = (trace: BootTrace) => [
 export const leaseLockProblems = (trace: BootTrace) =>
   trace.leaseLock ? [] : ["no lock cut between the completed binding check and the kept lease: the lease's lock was not seen"]
 /**
- * A start refused at N1's binding check (a nested copy, a renamed data or state folder): its one check completed, no
- * lease kept, and no lock outside the check's window, before or after it; inside it, exactly the guard's own lock
- * cuts for `platform`. With the start's lease free, a lease taken before or after the check would show as such a lock;
- * with it held by another, an attempt cuts nothing, so the lock negatives then say only that no lock was taken.
+ * A start refused at N1's binding check (a nested copy, a renamed data or state folder): its one check began and then
+ * completed, in that order; inside its window exactly one `guard-acquired` (the check's own guard, `store.ts:1005,1126`)
+ * and exactly the guard's own lock cuts for `platform`, each immediately before that guard's marker; no lease kept,
+ * and no lock outside the window, before or after it. With the start's lease free, a lease taken before or after the
+ * check would show as such a lock; with it held by another, an attempt cuts nothing, so the lock negatives then say
+ * only that no lock was taken.
  */
-export const bindingRefusedProblems = (trace: BootTrace, platform: NodeJS.Platform) => [
-  ...(trace.checks === 1 && trace.checked === 1 ? [] : [`binding checks begun ${trace.checks}, completed ${trace.checked}; expected one each`]),
-  ...(trace.leased ? ["the lease was kept"] : []),
-  ...(trace.locksBeforeCheck ? [`${trace.locksBeforeCheck} lock(s) taken before the binding check`] : []),
-  ...(trace.locksAfterCheck ? [`${trace.locksAfterCheck} lock(s) taken after the binding check`] : []),
-  ...(trace.locksInWindow === guardLockCuts(platform) ? []
-    : [`${trace.locksInWindow} lock(s) inside the binding check's window; its own guard makes ${guardLockCuts(platform)} here`]),
-]
+export const bindingRefusedProblems = (trace: BootTrace, platform: NodeJS.Platform) => {
+  const one = trace.checks === 1 && trace.checked === 1
+  return [
+    ...(one ? [] : [`binding checks begun ${trace.checks}, completed ${trace.checked}; expected one each`]),
+    ...(!one || trace.ordered ? [] : ["the binding check's completion precedes its start"]),
+    ...(!one || !trace.ordered || trace.guardsInWindow === 1 ? []
+      : [`${trace.guardsInWindow} guard-acquired cut(s) inside the binding check's window; its own guard is exactly one`]),
+    ...(trace.leased ? ["the lease was kept"] : []),
+    ...(trace.locksBeforeCheck ? [`${trace.locksBeforeCheck} lock(s) taken before the binding check`] : []),
+    ...(trace.locksAfterCheck ? [`${trace.locksAfterCheck} lock(s) taken after the binding check`] : []),
+    ...(trace.locksInWindow === guardLockCuts(platform) ? []
+      : [`${trace.locksInWindow} lock(s) inside the binding check's window; its own guard makes ${guardLockCuts(platform)} here`]),
+    ...(trace.strayLocksInWindow
+      ? [`${trace.strayLocksInWindow} lock(s) inside the binding check's window not immediately before its guard's marker`] : []),
+  ]
+}
 /**
  * A start refused before N1's binding check (a beside copy at its database check): no check begun, no lease kept and
  * no lock taken at all. With the original's lease held, an attempt on it would cut nothing: that no attempt was made

@@ -132,6 +132,51 @@ test("an active start, a binding refusal and a refusal before the check: each sh
   }
 })
 
+test("the binding window: ordered endpoints and its own guard marker, the Linux lock immediately before it; malformed windows fail", () => {
+  // Windows: the normal window passes; the same cuts with the completion before the start (the reviewer's stream) fail.
+  const windowsNormal = stream(["n.store.binding-check", 10], ["n.store.guard-acquired", 11], ["n.store.binding-checked", 13])
+  expect(bindingRefusedProblems(bootTrace(windowsNormal), "win32")).toEqual([])
+  const reversed = stream(["n.store.binding-checked", 10], ["n.store.binding-check", 11], ["n.store.guard-acquired", 12])
+  expect(bindingRefusedProblems(bootTrace(reversed), "win32")).toEqual(["the binding check's completion precedes its start"])
+  // Windows with no guard marker, or two, inside the window.
+  expect(bindingRefusedProblems(bootTrace(stream(["n.store.binding-check", 10], ["n.store.binding-checked", 13])), "win32"))
+    .toEqual(["0 guard-acquired cut(s) inside the binding check's window; its own guard is exactly one"])
+  expect(bindingRefusedProblems(bootTrace(stream(["n.store.binding-check", 10], ["n.store.guard-acquired", 11],
+    ["n.store.guard-acquired", 12], ["n.store.binding-checked", 13])), "win32"))
+    .toEqual(["2 guard-acquired cut(s) inside the binding check's window; its own guard is exactly one"])
+  // ELF: the normal window, its one lock immediately before the guard's marker, passes; exactly one generic lock with no
+  // marker (the reviewer's stream) fails, as does a lock after the marker in place of the guard's own.
+  const elfNormal = stream(["n.store.binding-check", 10], ["n.store.lock-acquired", 11], ["n.store.guard-acquired", 11],
+    ["n.store.guard-tracked", 11], ["n.store.binding-checked", 13])
+  expect(bindingRefusedProblems(bootTrace(elfNormal), "linux")).toEqual([])
+  const unmarked = stream(["n.store.binding-check", 10], ["n.store.lock-acquired", 11], ["n.store.binding-checked", 13])
+  expect(bindingRefusedProblems(bootTrace(unmarked), "linux")).toEqual([
+    "0 guard-acquired cut(s) inside the binding check's window; its own guard is exactly one",
+    "1 lock(s) inside the binding check's window not immediately before its guard's marker",
+  ])
+  const late = stream(["n.store.binding-check", 10], ["n.store.guard-acquired", 11], ["n.store.lock-acquired", 12],
+    ["n.store.binding-checked", 13])
+  expect(bindingRefusedProblems(bootTrace(late), "linux"))
+    .toEqual(["1 lock(s) inside the binding check's window not immediately before its guard's marker"])
+  // The before-window and after-window prohibitions still hold beside a well-formed window.
+  expect(bindingRefusedProblems(bootTrace([cut("n.store.lock-acquired", 1, 5), ...elfNormal.map((item) => ({ ...item, sequence: item.sequence + 1 }))]), "linux"))
+    .toEqual(["1 lock(s) taken before the binding check"])
+})
+
+test("the guard's lock is the last cut before its marker: the POSIX lock cuts, then returns to the guard's cut", async () => {
+  const store = await source("core/src/acf/interlink/network/store.ts")
+  const guard = store.slice(store.indexOf("private guard(existingOnly = false)"))
+  expect(guard.indexOf('const native = this.backend.lock(join(this.path, "registry.lock"), !existingOnly)'))
+    .toBeLessThan(guard.indexOf('this.controls.cut?.("guard-acquired")'))
+  expect(guard.slice(0, guard.indexOf('this.controls.cut?.("guard-acquired")'))).not.toContain("cut?.(")
+  const posix = await source("core/src/acf/interlink/network/store.posix.ts")
+  const lock = posix.slice(posix.indexOf("lock(path, createLock = true)"))
+  const lockCut = 'controls.cut?.("lock-acquired")'
+  expect(lock.indexOf(lockCut)).toBeGreaterThan(0)
+  const afterCut = lock.slice(lock.indexOf(lockCut) + lockCut.length)
+  expect(afterCut.slice(0, afterCut.indexOf("return () =>"))).not.toContain("cut?.(")
+})
+
 test("the lock cuts the boot negatives read: two lock sites, the check's guard existing-only, Windows cutting only a created lock", async () => {
   const store = await source("core/src/acf/interlink/network/store.ts")
   expect(store.match(/this\.backend\.lock\(/g)?.length).toBe(2)
