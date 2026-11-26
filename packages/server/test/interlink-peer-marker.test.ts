@@ -42,7 +42,7 @@ async function startupCase(metadata?: (home: string) => unknown) {
     const value = metadata(real)
     await writeFile(path.join(state, startup.lookupName), typeof value === "string" ? value : JSON.stringify(value))
   }
-  const observed = await startup.observe({ home, state, channel: CHANNEL })
+  const observed = await startup.observe({ state, channel: CHANNEL })
   await rm(root, { recursive: true, force: true })
   if (observed.type === "reference") throw new Error("Fixture metadata unexpectedly decoded as a reference")
   const handle = InterlinkPeerHandle.fromObservation(observed)

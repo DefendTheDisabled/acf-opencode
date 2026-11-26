@@ -230,6 +230,27 @@ test.if(!windows)(
   90_000,
 )
 
+test.if(!windows)(
+  "Linux N1: started as the ACF launcher starts it, OPENCODE_TEST_HOME cleared and HOME the account's own, the enrolled home holds its lease",
+  async () => {
+    const h = await home()
+    const profile = path.join(h.base, "Fixture-profile")
+    await mkdir(profile)
+    // The launcher's layout: XDG folders inside the home, OPENCODE_TEST_HOME unset; the account's HOME is elsewhere.
+    const owner = child({ ...h.env, OPENCODE_TEST_HOME: undefined, HOME: profile })
+    try {
+      await waitForRegistration(h.registration)
+      expect(await holdHomeLease(h.vault, h.home)).toBe("busy")
+      await stop(h.registration)
+      expect(await owner.exited(30_000)).toBeDefined()
+    } finally {
+      await owner.end()
+      await rm(h.base, { recursive: true, force: true })
+    }
+  },
+  90_000,
+)
+
 test.if(windows)(
   "Windows: the start's real vault walk refuses before the lease: native start, links off, the lease untouched",
   async () => {

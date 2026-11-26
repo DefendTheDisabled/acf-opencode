@@ -104,6 +104,7 @@ describe("verified service-label resolution", () => {
         checkAncestors: 0,
         repairFile: 0,
         holdParent: 0,
+        ownedByUser: 0,
       }
       const backend: InterlinkNetworkStore.Backend = {
         canonical: (path) => {
@@ -138,6 +139,10 @@ describe("verified service-label resolution", () => {
           counts.holdParent++
           return raw.holdParent(path)
         },
+        ownedByUser: (path) => {
+          counts.ownedByUser++
+          return raw.ownedByUser(path)
+        },
         stageAddress: (path) => raw.stageAddress(path),
         close: () => raw.close(),
       }
@@ -159,6 +164,7 @@ describe("verified service-label resolution", () => {
           checkAncestors: 0,
           repairFile: 0,
           holdParent: 0,
+          ownedByUser: 0,
         })
         const before = { ...counts }
         expect(provider.resolve("Fixture device:Fixture B")).toEqual([f.b.serviceID])

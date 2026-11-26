@@ -1,9 +1,11 @@
 // ACF: CP-ocp-113 slice 3. The native seams at B (C23, C16, C10; K 2.4a, 2.8.3, 2.8.5): the admission guard at both
 // sites, `ownInput` at `withdrawIn`'s pending branch, `finishCancel` and `settleFirst`, the finisher guard, the shared
 // cancel entry, and the withdrawal finisher's report. D cases, on native's real parts; each peer case has a native or
-// own-input control. K-FI-NH4 (o), (r4), (q4), (s4), (z), (y3b), (y3f), (y3g), (y5); K-FI-C16a-c; K-FI-7M1; K-T-C10.
+// own-input control. K-FI-NH4 (o), (r4), (q4), (s4), (z), (y3b), (y3f), (y3g), (y5); K-FI-C16a-c; K-FI-7M1; K-T-C10;
+// the co-owner's check 10 (NH4's matching entry from the real cut, for a task and a message).
 import { describe, expect } from "bun:test"
-import { Effect } from "effect"
+import { and, eq } from "drizzle-orm"
+import { Effect, Exit } from "effect"
 import type { InterlinkBase } from "@opencode/core/acf/interlink/base"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Location } from "@opencode/core/location"
@@ -30,6 +32,7 @@ import {
   valid,
   validityDouble,
   InterlinkPeerScope,
+  InterlinkPeerTables,
   InterlinkSql,
 } from "./harness"
 
@@ -176,6 +179,82 @@ describe("the admission guard in admitInGate (site 1)", () => {
       expect(seen).toEqual(["pending:entry"])
     }),
   )
+})
+
+// The co-owner's check 10 (C23, C24): NH4's matching entry made by the real enqueue, cut at `il.admit.after-enqueue`,
+// never a hand-inserted inbox row; a peer task and a peer message. The second admission runs on an ended scope, where
+// a fresh admission is refused (a message withdrawn, a task left for the sweep: (s4) above), so only the row's own
+// entry can settle it. The confusable stores a native input of the same session and type under the ID instead.
+describe("check 10: an admission cut after its real enqueue settles from its own entry", () => {
+  const ended = (base: InterlinkBase.Part) =>
+    base.db
+      .update(InterlinkPeerTables.ScopeTable)
+      .set({ state: "ended", end_cause: "other" })
+      .where(
+        and(eq(InterlinkPeerTables.ScopeTable.peer_service, PEER), eq(InterlinkPeerTables.ScopeTable.context, CONTEXT)),
+      )
+      .run()
+      .pipe(Effect.orDie)
+
+  const crashed = (kind: "task" | "message", name: string) =>
+    Effect.gen(function* () {
+      let armed = true
+      const { base, rowPart } = yield* parts("classified", {
+        cut: (cut) =>
+          cut === "il.admit.after-enqueue" && armed
+            ? Effect.sync(() => void (armed = false)).pipe(
+                Effect.andThen(Effect.die(new Error("fixture crash after the enqueue"))),
+              )
+            : Effect.void,
+      })
+      const holder = yield* session
+      yield* scope(base)
+      yield* sampled(base)
+      yield* peerRow(base, { id: name, kind, recipient: holder })
+      const first = yield* Effect.exit(rowPart.admitUnder(holder, id(name)))
+      // The real enqueue committed the row's own entry; the crash came before Interlink's settle.
+      expect(Exit.isFailure(first)).toBe(true)
+      expect(armed).toBe(false)
+      expect((yield* rowOf(base, name))?.admitted).toBe("pending")
+      const entry = yield* inboxEntry(name)
+      expect((entry?.payload as { metadata?: unknown }).metadata).toEqual(
+        peerMetadata(kind, kind === "task" ? name : undefined),
+      )
+      yield* ended(base)
+      const after = yield* rowPart.admitUnder(holder, id(name))
+      const entries = yield* SessionInbox.list(base.db, holder)
+      return { after, entry, again: yield* inboxEntry(name), entries }
+    })
+
+  for (const kind of ["task", "message"] as const)
+    routes.live(`a peer ${kind}: settled from the entry its own enqueue made, no second entry`, () =>
+      Effect.gen(function* () {
+        const name = `msg_fixture_check10_${kind}`
+        const { after, entry, again, entries } = yield* crashed(kind, name)
+        expect(after?.admitted).toBe("admitted")
+        expect(after?.enqueued_seq).not.toBeNull()
+        expect(again).toEqual(entry)
+        expect(entries.map((item) => item.id)).toEqual([id(name)])
+      }),
+    )
+
+  for (const kind of ["task", "message"] as const)
+    routes.live(`confusable, a peer ${kind}: a native input of the same type under its ID is a conflict`, () =>
+      Effect.gen(function* () {
+        const { base, rowPart } = yield* parts("classified")
+        const holder = yield* session
+        const name = `msg_fixture_check10_native_${kind}`
+        yield* scope(base, { state: "ended", end_cause: "other" })
+        yield* peerRow(base, { id: name, kind, recipient: holder })
+        yield* nativeInput(holder, name, "synthetic")
+        const after = yield* rowPart.admitUnder(holder, id(name))
+        expect(after?.admitted).toBe("undeliverable")
+        expect(after?.admitted_reason).toBe("conflicting input")
+        expect(((yield* inboxEntry(name))?.payload as { metadata?: unknown }).metadata).toEqual({
+          source: "native-fixture",
+        })
+      }),
+    )
 })
 
 describe("the undo site in reconcileIn (site 2)", () => {

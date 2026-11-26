@@ -98,13 +98,23 @@ export function busy(home: string, holder: string): string {
   return head + place + middle + fit(holder, room - size(place)) + tail
 }
 
-// Provisional wording; not in the §2.10 table. An ordinary failure, not exit 75: no holder is asserted.
-export const leaseUnverified =
-  "The enrolled start found this home's identity held, then could not check its lease again before the 15-second window ended, so native OpenCode did not start. Inspect this home with the commissioned helper before retrying."
+// Provisional wordings, listed as such in the §2.10 table. Ordinary failures, not exit 75: no holder is asserted.
+// Each wording names the way back as well as the check: the escape parks this home's enrollment reference, so OpenCode
+// starts without its links meanwhile.
+const unverifiedRemedy =
+  "Inspect this home with the commissioned helper before retrying. To start OpenCode without its links meanwhile, run the helper's disable-startup once this home is stopped and no restart is in progress; after fixing the fault, its enable-startup restores the saved enrollment reference."
+/** A definitive Busy was seen, then only faults. */
+export const leaseUnverified = `The enrolled start found this home's identity held, then could not check its lease again before the 15-second window ended, so native OpenCode did not start. ${unverifiedRemedy}`
+/** The binding was left unproved before the lease, which then only faulted: nothing was seen held, no cause is claimed. */
+export const bindingUnverified = `The enrolled start could not prove this home's binding before taking its lease, then could not read its lease before the 15-second window ended, so native OpenCode did not start. ${unverifiedRemedy}`
 
-/** After a definitive Busy, the lease's later observations were faults: what was last observed, never a holder. */
-export function unverified(home: string, observed: string): string {
-  return within(`${leaseUnverified} Home `, `${JSON.stringify(home)}; last observed: ${observed}`, ".")
+/** The lease's last observations were faults: what was last observed, never a holder. */
+export function unverified(home: string, observed: string, held: boolean): string {
+  return within(
+    `${held ? leaseUnverified : bindingUnverified} Home `,
+    `${JSON.stringify(home)}; last observed: ${observed}`,
+    ".",
+  )
 }
 
 /** Local date and time with the numeric UTC offset, as `2026-01-02 03:04 -06:00`. */

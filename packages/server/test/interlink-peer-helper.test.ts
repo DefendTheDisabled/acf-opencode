@@ -25,6 +25,7 @@ import {
   realpath,
   rename,
   rm,
+  stat,
   symlink,
   unlink,
   writeFile,
@@ -38,6 +39,9 @@ import type { Reference } from "@opencode/core/acf/interlink/network/store"
 import { Effect } from "effect"
 
 const windows = process.platform === "win32"
+/** The refusal of a vault inside the home names 1a's isolated-home requirement and both ways to meet it. */
+const insideHome =
+  "The vault must be outside the commissioned home and its copy roots. If this home contains the account's vault folder, as an account's profile folder does, networking in 1a needs an isolated home instead: the ACF launcher's home, or OpenCode's XDG config, data and state folders set inside one folder."
 /** Windows case twins need an empty folder made case-sensitive (fsutil), a capability reported as a skip when absent. */
 const caseSensitiveFolders =
   !windows ||
@@ -63,8 +67,13 @@ const fsCuts: {
   lstatFault?: string
   beforeOpen?: (file: string) => void
   beforeRealpath?: (file: string) => void
+  /** One EACCES from realpath of this exact path. */
+  realpathFault?: string
   /** Hold the nth listing of one folder until the gate opens: a helper paused at an awaited step. */
   pause?: { folder: string; nth: number; reached: () => void; gate: Promise<void> }
+  /** Another creator's move just before the helper makes, or first looks at, this name. */
+  beforeMkdir?: (folder: string) => void
+  beforeLstat?: (file: string) => void
 } = {}
 const fault = (code: string) => Promise.reject(Object.assign(new Error("Fixture"), { code }))
 mock.module("node:fs/promises", () => ({
@@ -94,6 +103,10 @@ mock.module("node:fs/promises", () => ({
   },
   realpath: (file: string, ...rest: unknown[]) => {
     fsCuts.beforeRealpath?.(file)
+    if (file === fsCuts.realpathFault) {
+      fsCuts.realpathFault = undefined
+      return fault("EACCES")
+    }
     return (fsReal.realpath as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
   },
   readdir: async (folder: string, ...rest: unknown[]) => {
@@ -105,7 +118,12 @@ mock.module("node:fs/promises", () => ({
     }
     return (fsReal.readdir as (...args: unknown[]) => Promise<unknown>)(folder, ...rest)
   },
+  mkdir: (folder: string, ...rest: unknown[]) => {
+    fsCuts.beforeMkdir?.(folder)
+    return (fsReal.mkdir as (...args: unknown[]) => Promise<unknown>)(folder, ...rest)
+  },
   lstat: (file: string, ...rest: unknown[]) => {
+    fsCuts.beforeLstat?.(file)
     if (file !== fsCuts.lstatFault) return (fsReal.lstat as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
     fsCuts.lstatFault = undefined
     return fault("EACCES")
@@ -155,7 +173,7 @@ function check(name: string, perform: (root: string) => Promise<void>, skip = fa
       peerStore.cut = undefined
       peerStore.stubWalk = false
       fsCuts.barrier = fsCuts.afterLink = fsCuts.openFault = fsCuts.lstatFault = fsCuts.beforeOpen = undefined
-      fsCuts.beforeRealpath = fsCuts.pause = undefined
+      fsCuts.beforeRealpath = fsCuts.pause = fsCuts.realpathFault = fsCuts.beforeMkdir = fsCuts.beforeLstat = undefined
       if (!windows) await chmod(root, 0o700)
       await rm(root, { recursive: true, force: true })
     }
@@ -200,6 +218,8 @@ check("N-T-HELPER: exact results; receipts claim persistence only, never K compl
     reference,
     generation: "1",
     reused: false,
+    // The vault's first enrollment creates the account's identity; the operator sees which.
+    accountIdentity: "created",
     // The folders bound and the file written, resolved, so an operator can check them against the target's launch roots.
     bound: { dataRoot: a.data, stateRoot: a.state },
     lookup: a.lookup,
@@ -518,9 +538,7 @@ check("N-T-HELPER: the vault's location, opened store and locator are one resolv
   await mkdir(inside)
   const alias = path.join(root, "Fixture-vault-alias")
   link(inside, alias)
-  expect(await refusal(run("enroll", { ...a, vault: alias }))).toBe(
-    "The vault must be outside the commissioned home and its copy roots",
-  )
+  expect(await refusal(run("enroll", { ...a, vault: alias }))).toBe(insideHome)
   expect([await readdir(inside), await exists(a.lookup)]).toEqual([[], false])
   // An alias retargeted after resolution: the grant and its locator stay with the folder actually opened.
   const first = path.join(root, "Fixture-vault-1"),
@@ -573,6 +591,494 @@ check("N-T-HELPER: the vault's location, opened store and locator are one resolv
     authority: { type: "unavailable", observation: expect.stringContaining("Do not retire the grant as unreferenced") },
   })
 })
+
+check(
+  "N-T-HELPER: a vault parent named in another case is that folder for every action and the start; another parent is not",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const paths = { home: a.home, data: a.data, state: a.state }
+    // The shared ACF layout: another program made the folder `ACF\Interlink`; the operator names `ACF\interlink\vault`.
+    const shared = path.join(root, "ACF", "Interlink")
+    await mkdir(shared, { recursive: true })
+    const declared = { ...a, vault: path.join(root, "ACF", "interlink", "vault") }
+    // A truly different folder beside it.
+    const different = path.join(root, "ACF", "Interlinked")
+    await mkdir(different)
+    const elsewhere = { ...a, vault: path.join(different, "vault") }
+    if (!windows) {
+      // Where the namespace keeps case, the declared parent is another folder, and absent: refused with the true
+      // reason (`ACF` is not the Linux convention `acf`, so enrollment makes nothing), nothing made.
+      expect(await refusal(run("enroll", declared))).toStartWith(
+        `The folder ${JSON.stringify(path.join(root, "ACF", "interlink"))} does not exist.`,
+      )
+      expect([await readdir(shared), existsSync(a.lookup)]).toEqual([[], false])
+      return
+    }
+    const enrolled = (await run("enroll", declared)) as { reference: Reference }
+    // The locator is the folder's own spelling on disk, which every later spelling of it resolves to.
+    expect(enrolled.reference.vault).toBe(await realpath(path.join(shared, "vault")))
+    expect(enrolled.reference.vault.includes(`${path.sep}Interlink${path.sep}`)).toBe(true)
+    const started = async () => {
+      const prepared = await Bootstrap.prepare(enrolled.reference, paths, a.database)
+      if ("vault" in prepared) Bootstrap.abandon(prepared)
+      return "vault" in prepared ? "prepared" : (prepared as Bootstrap.Fixed).fact
+    }
+    expect(await started()).toBe("prepared")
+    expect(await run("renew", declared)).toMatchObject({ type: "renewed" })
+    expect(await run("inspect", declared)).toMatchObject({
+      reference: "present",
+      homeGrantID: enrolled.reference.homeGrantID,
+    })
+    // Opposite: a truly different parent extends nothing and creates nothing.
+    for (const action of ["enroll", "renew"] as const)
+      expect([action, await refusal(run(action, elsewhere))]).toEqual([
+        action,
+        "The exact home's existing reference names a different vault, or one not proved to be this one; no alternate lease or identity was accepted",
+      ])
+    expect(await refusal(run("retire", elsewhere, enrolled.reference.homeGrantID))).toBe(
+      "The private store folder could not be resolved",
+    )
+    expect(await readdir(different)).toEqual([])
+    // The startup escape, given the vault as the CLI's recovery target resolves it, disables and restores exactly.
+    const startup = await import("../src/interlink-peer-startup")
+    const escape = async (action: "disable-startup" | "enable-startup") =>
+      startup.recover(
+        action,
+        {
+          home: a.home,
+          state: a.state,
+          vault: await realpath(declared.vault).catch(() => declared.vault),
+          channel: "local",
+          registrations: a.registrations,
+        },
+        true,
+      )
+    const original = await readFile(a.lookup)
+    expect(await escape("disable-startup")).toMatchObject({ kind: "disabled-startup" })
+    await escape("enable-startup")
+    expect((await readFile(a.lookup)).equals(original)).toBe(true)
+    // After enrollment, the shared folder renamed in case only is still this vault to the start and the helper.
+    const upper = path.join(root, "ACF", "INTERLINK")
+    await rename(shared, `${shared}-step`)
+    await rename(`${shared}-step`, upper)
+    expect(await started()).toBe("prepared")
+    expect(await run("renew", declared)).toMatchObject({ type: "renewed" })
+    const current = await readFile(a.lookup)
+    expect(await escape("disable-startup")).toMatchObject({ kind: "disabled-startup" })
+    await escape("enable-startup")
+    expect((await readFile(a.lookup)).equals(current)).toBe(true)
+    // Opposite: renamed away, the recorded vault is gone and the start's links are off, the vault fact named.
+    const moved = path.join(root, "ACF", "Interlink-moved")
+    await rename(upper, moved)
+    expect(await refusal(escape("disable-startup"))).toBe(
+      "No matching disabled marker or enrollment reference for this action",
+    )
+    expect((await readFile(a.lookup)).equals(current)).toBe(true)
+    expect(await started()).toMatchObject({
+      type: "unavailable",
+      failure: {
+        cause: "vault",
+        observation: text.failure("vault", "The private store folder could not be resolved"),
+      },
+    })
+    await rename(moved, shared)
+    expect(await run("retire", declared, enrolled.reference.homeGrantID)).toMatchObject({ type: "retired" })
+  },
+)
+
+check(
+  "N-T-HELPER: a reuse proves the home key loads and names the account identity; a lost or unreadable key is not reused",
+  async (root) => {
+    const a = await home(root, "Fixture-A"),
+      b = await home(root, "Fixture-B")
+    expect(await run("enroll", a)).toMatchObject({ reused: false, accountIdentity: "created" })
+    const keys = path.join(await realpath(a.vault), "keys")
+    const before = new Set(await readdir(keys))
+    const second = (await run("enroll", b)) as { reference: Reference }
+    // The second home's grant is new; the account's identity, the vault's enroll signer, is the one already made.
+    expect(second).toMatchObject({ reused: false, accountIdentity: "reused" })
+    const added = (await readdir(keys)).filter((name) => !before.has(name))
+    expect(added.length).toBe(1)
+    const keyB = path.join(keys, added[0])
+    // Valid: a lost public reference whose key is present is recovered by reuse, byte for byte.
+    const original = await readFile(a.lookup)
+    await rm(a.lookup)
+    expect(await run("enroll", a)).toMatchObject({ reused: true, accountIdentity: "reused" })
+    expect((await readFile(a.lookup)).equals(original)).toBe(true)
+    const id = second.reference.homeGrantID
+    const lookupB = await readFile(b.lookup)
+    const notProved = (observed: string) => {
+      expect(observed).toStartWith(`This home's existing grant ${id} could not be proved reusable (`)
+      expect(observed).toEndWith(
+        `so it was not reused; no grant or public reference was changed. Check the vault (repair-permissions restores damaged permissions), then enroll again. This refusal alone is no reason to retire the grant; retire it with retire --grant ${id}, then enroll again, only when its home key is known to be lost, damaged beyond repair or exposed.`,
+      )
+    }
+    // Not found, but not the key: the registry gone between the snapshot and the reuse's own reread is no lost key, so
+    // retirement is not advised; restored, the same grant is reused with its key intact.
+    const registry = path.join(await realpath(a.vault), "registry.json")
+    let moved = false
+    peerStore.cut = (name) => {
+      if (name !== "guard-acquired" || moved || !(new Error().stack ?? "").includes("snapshotKey")) return
+      moved = true
+      renameSync(registry, `${registry}.away`)
+    }
+    notProved(await refusal(run("enroll", b)))
+    peerStore.cut = undefined
+    expect(moved).toBe(true)
+    renameSync(`${registry}.away`, registry)
+    expect(await run("enroll", b)).toMatchObject({ reused: true, accountIdentity: "reused" })
+    // Invalid, repairable: a key the start could not load is named, with repair before retirement.
+    await widen(keyB)
+    notProved(await refusal(run("enroll", b)))
+    // Invalid, lost: no reuse claim, no reference change; retirement then a fresh grant is the way back.
+    await rm(keyB, { force: true })
+    expect(await refusal(run("enroll", b))).toBe(
+      `This home's existing grant ${id} has lost its home key, so it was not reused. Retire it with retire --grant ${id}, then enroll again.`,
+    )
+    expect((await readFile(b.lookup)).equals(lookupB)).toBe(true)
+    expect(await run("retire", b, id)).toMatchObject({ type: "retired" })
+    const fresh = (await run("enroll", b)) as { reference: Reference }
+    expect(fresh).toMatchObject({ reused: false, accountIdentity: "reused" })
+    expect(fresh.reference.homeGrantID).not.toBe(id)
+  },
+)
+
+check("N-T-ESCAPE: a recorded vault that cannot be read refuses, naming it; a readable one proceeds", async (root) => {
+  const a = await home(root, "Fixture-A")
+  const enrolled = (await run("enroll", a)) as { reference: Reference }
+  const startup = await import("../src/interlink-peer-startup")
+  const target = {
+    home: a.home,
+    state: a.state,
+    vault: enrolled.reference.vault,
+    channel: "local",
+    registrations: a.registrations,
+  }
+  const original = await readFile(a.lookup)
+  fsCuts.realpathFault = enrolled.reference.vault
+  expect(await refusal(startup.recover("disable-startup", target, true))).toBe(
+    `The recorded vault ${JSON.stringify(enrolled.reference.vault)} could not be read to compare with --vault`,
+  )
+  expect(fsCuts.realpathFault).toBeUndefined()
+  expect((await readFile(a.lookup)).equals(original)).toBe(true)
+  expect(await startup.recover("disable-startup", target, true)).toMatchObject({ kind: "disabled-startup" })
+  await startup.recover("enable-startup", target, true)
+  expect((await readFile(a.lookup)).equals(original)).toBe(true)
+})
+
+check(
+  "N-T-HELPER: enrollment makes a fresh account's missing ACF/interlink tail only, under a safe folder of its own, after every read-only check",
+  async (root) => {
+    const a = await home(root, "Fixture-A"),
+      b = await home(root, "Fixture-B"),
+      c = await home(root, "Fixture-C")
+    const base = path.join(root, "Fixture-base")
+    await mkdir(base)
+    const [acf, interlink] = windows ? ["ACF", "interlink"] : ["acf", "interlink"]
+    const tail = path.join(base, acf)
+    const at = (target: Target, vault: string) => ({ ...target, vault })
+    // Read-only refusals come first: a live registration refuses and nothing is made.
+    await writeFile(path.join(a.state, "service-local.json"), "{}")
+    expect(await refusal(run("enroll", at(a, path.join(tail, interlink, "vault"))))).toContain("registration")
+    expect(await readdir(base)).toEqual([])
+    await rm(path.join(a.state, "service-local.json"))
+    // Not the convention: the true reason, the nearest missing folder named, nothing made.
+    for (const [vault, absent] of [
+      [path.join(base, "Other", interlink, "vault"), path.join(base, "Other")],
+      [path.join(base, acf, "other", "vault"), path.join(base, acf)],
+      [path.join(root, "Fixture-missing", acf, interlink, "vault"), path.join(root, "Fixture-missing")],
+    ])
+      expect(await refusal(run("enroll", at(a, vault)))).toStartWith(
+        `The folder ${JSON.stringify(absent)} does not exist.`,
+      )
+    expect(await readdir(base)).toEqual([])
+    // Unsafe nearest folder: refused before anything is made (Linux: group-writable; Windows: the real scratch walk).
+    if (windows) peerStore.stubWalk = false
+    else await chmod(base, 0o775)
+    expect(await refusal(run("enroll", at(a, path.join(tail, interlink, "vault"))))).toContain(
+      windows ? "other accounts can write to the ancestor" : "if that group is yours alone, run chmod g-w",
+    )
+    expect(await readdir(base)).toEqual([])
+    if (windows) peerStore.stubWalk = true
+    else await chmod(base, 0o755)
+    // Valid: the missing tail is made, then the vault, and the grant enrolled there. An ordinary umask, so 0700 is
+    // the helper's own choice rather than a restrictive mask's.
+    const mask = windows ? undefined : process.umask(0o022)
+    const enrolled = (await run("enroll", at(a, path.join(tail, interlink, "vault"))).finally(() => {
+      if (mask !== undefined) process.umask(mask)
+    })) as { reference: Reference }
+    expect(enrolled.reference.vault).toBe(await realpath(path.join(tail, interlink, "vault")))
+    if (!windows)
+      for (const folder of [tail, path.join(tail, interlink)])
+        expect([folder, (await stat(folder)).mode & 0o777]).toEqual([folder, 0o700])
+    // Valid, partial: an existing first level (Windows: in another case) is kept as it is; only the rest is made.
+    const other = path.join(root, "Fixture-other-base")
+    const existing = path.join(other, windows ? "acf" : acf)
+    await mkdir(existing, { recursive: true })
+    if (!windows) await chmod(existing, 0o755)
+    const declared = path.join(other, acf, interlink, "vault")
+    const second = (await run("enroll", at(b, declared))) as { reference: Reference }
+    expect(second.reference.vault).toBe(path.join(await realpath(existing), interlink, "vault"))
+    if (!windows) expect((await stat(existing)).mode & 0o777).toBe(0o755)
+    // Linux keeps case: an existing `ACF` is another folder, and `acf` under it is not the convention.
+    if (!windows) {
+      await mkdir(path.join(root, "Fixture-upper", "ACF"), { recursive: true })
+      expect(
+        await refusal(run("enroll", at(c, path.join(root, "Fixture-upper", "ACF", interlink, "vault")))),
+      ).toStartWith(`The folder ${JSON.stringify(path.join(root, "Fixture-upper", "ACF", interlink))} does not exist.`)
+    }
+  },
+)
+
+check(
+  "N-T-HELPER: a tail level another creator made first is used only once proved this account's own folder, never through a link; read-only refusals make nothing",
+  async (root) => {
+    const [acf, interlink] = windows ? ["ACF", "interlink"] : ["acf", "interlink"]
+    const base = path.join(root, "Fixture-base")
+    await mkdir(base)
+    if (!windows) await chmod(base, 0o755)
+    const at = (target: Target, vault: string) => ({ ...target, vault })
+    const planned = path.join(base, acf, interlink)
+    const vault = path.join(planned, "vault")
+    // When the helper is about to make `interlink`, another creator's object is already there.
+    const race = (winner: () => void) => {
+      fsCuts.beforeMkdir = (folder) => {
+        if (path.basename(folder) !== interlink) return
+        fsCuts.beforeMkdir = undefined
+        winner()
+      }
+    }
+    const reset = async () => {
+      await rm(path.join(base, acf), { recursive: true, force: true })
+      expect(await readdir(base)).toEqual([])
+    }
+    // Invalid: a link to a folder of this account's own. Nothing is made through it; the decoy stays empty.
+    const decoy = path.join(root, "Fixture-decoy")
+    await mkdir(decoy)
+    const a = await home(root, "Fixture-A")
+    race(() => symlinkSync(decoy, path.join(base, acf, interlink), windows ? "junction" : "dir"))
+    const linked = await refusal(run("enroll", at(a, vault)))
+    expect(linked).toContain(
+      `The vault's folder chain is not safe at ${JSON.stringify(path.join(base, acf, interlink))}`,
+    )
+    expect(linked).toEndWith(`Already made here: ${JSON.stringify(path.join(base, acf))}; nothing else.`)
+    expect(await readdir(decoy)).toEqual([])
+    expect(existsSync(a.lookup)).toBe(false)
+    if (windows) rmdirSync(path.join(base, acf, interlink))
+    else unlinkSync(path.join(base, acf, interlink))
+    await reset()
+    // Invalid: a link to a folder inside the very folder just proved, so its parentage alone would pass. The name itself
+    // is a link, so nothing is made through it.
+    const sibling = path.join(base, acf, "Fixture-sibling")
+    race(() => {
+      mkdirSync(sibling)
+      symlinkSync(sibling, path.join(base, acf, interlink), windows ? "junction" : "dir")
+    })
+    expect(await refusal(run("enroll", at(a, vault)))).toContain(
+      `The vault's folder chain is not safe at ${JSON.stringify(path.join(base, acf, interlink))}`,
+    )
+    expect(await readdir(sibling)).toEqual([])
+    if (windows) rmdirSync(path.join(base, acf, interlink))
+    else unlinkSync(path.join(base, acf, interlink))
+    await reset()
+    // Invalid (root lane): another account's folder won the race. Nothing is made inside it.
+    if (process.platform === "linux" && process.geteuid?.() === 0) {
+      race(() => {
+        mkdirSync(path.join(base, acf, interlink), { mode: 0o755 })
+        Bun.spawnSync(["chown", "65534:65534", path.join(base, acf, interlink)])
+      })
+      expect(await refusal(run("enroll", at(a, vault)))).toContain("the folder is not this account's own")
+      expect(await readdir(path.join(base, acf, interlink))).toEqual([])
+      await reset()
+    }
+    // Valid but different: an ordinary folder of this account's own won the race (Windows: in another case). It is
+    // used as it is, unchanged, and the vault's locator carries its real spelling.
+    const winner = path.join(base, acf, windows ? "INTERLINK" : interlink)
+    race(() => (mkdirSync(winner), windows || chmodSync(winner, 0o755)))
+    const enrolled = (await run("enroll", at(a, vault))) as { reference: Reference }
+    expect(enrolled.reference.vault).toBe(path.join(await realpath(winner), "vault"))
+    if (windows) expect(path.basename(path.dirname(enrolled.reference.vault))).toBe("INTERLINK")
+    else expect((await stat(winner)).mode & 0o777).toBe(0o755)
+    // A proved level swapped for a link before the next is made inside it. Windows: the held level cannot move, so the
+    // swap fails and enrollment proceeds in the proved folder. POSIX (no hold; only a trusted mover can do this in a safe
+    // chain): the next level, made through the link, is not the proved folder's child, so it is refused before any vault.
+    const base4 = path.join(root, "Fixture-base-4")
+    await mkdir(base4)
+    if (!windows) await chmod(base4, 0o755)
+    const decoy4 = path.join(root, "Fixture-decoy-4")
+    await mkdir(decoy4)
+    if (!windows) await chmod(decoy4, 0o755)
+    const g = await home(root, "Fixture-G")
+    let swapped: boolean | undefined
+    fsCuts.beforeMkdir = (folder) => {
+      if (path.basename(folder) !== interlink) return
+      fsCuts.beforeMkdir = undefined
+      try {
+        renameSync(path.join(base4, acf), path.join(base4, `${acf}-moved`))
+        symlinkSync(decoy4, path.join(base4, acf), windows ? "junction" : "dir")
+        swapped = true
+      } catch {
+        swapped = false
+      }
+    }
+    const vault4 = path.join(base4, acf, interlink, "vault")
+    if (windows) {
+      const kept = (await run("enroll", at(g, vault4))) as { reference: Reference }
+      expect(swapped).toBe(false)
+      expect(kept.reference.vault).toBe(path.join(await realpath(path.join(base4, acf)), interlink, "vault"))
+    } else {
+      expect(await refusal(run("enroll", at(g, vault4)))).toContain("the folder changed")
+      expect(swapped).toBe(true)
+      // The level made through the link stays empty: no vault, no lease, no key.
+      expect(await readdir(decoy4)).toEqual([interlink])
+      expect(await readdir(path.join(decoy4, interlink))).toEqual([])
+    }
+    expect(existsSync(g.lookup)).toBe(windows)
+    // S1 and every read-only refusal at a missing tail make nothing: a disabled marker, a reference naming another
+    // vault, a contradicting saved database and a database path the start refuses.
+    const tail2 = path.join(root, "Fixture-base-2")
+    await mkdir(tail2)
+    if (!windows) await chmod(tail2, 0o755)
+    const vault2 = path.join(tail2, acf, interlink, "vault")
+    const startup = await import("../src/interlink-peer-startup")
+    const b = await home(root, "Fixture-B")
+    const marked = (await run("enroll", at(b, vault2))) as { reference: Reference }
+    await startup.recover(
+      "disable-startup",
+      { home: b.home, state: b.state, vault: marked.reference.vault, channel: "local", registrations: b.registrations },
+      true,
+    )
+    await rm(path.join(tail2, acf), { recursive: true, force: true })
+    expect(await refusal(run("enroll", at(b, vault2)))).toBe(
+      "Enable the preserved startup reference before enrolling this home",
+    )
+    expect(await readdir(tail2)).toEqual([])
+    const c = await home(root, "Fixture-C")
+    await run("enroll", c) // Its reference names the fixture's default vault, which exists.
+    expect(await refusal(run("enroll", at(c, vault2)))).toContain("names a different vault")
+    const d = await home(root, "Fixture-D")
+    await writeFile(
+      path.join(d.config, "service-local.json"),
+      JSON.stringify({ env: { OPENCODE_DB: path.join(d.data, "Other.db") } }),
+    )
+    expect(await refusal(run("enroll", at(d, vault2)))).toContain("database")
+    const e = await home(root, "Fixture-E")
+    const folderDb = path.join(e.data, "Fixture-folder.db")
+    await mkdir(folderDb)
+    await writeFile(path.join(e.config, "service-local.json"), JSON.stringify({ env: { OPENCODE_DB: folderDb } }))
+    expect(await refusal(run("enroll", { ...at(e, vault2), database: folderDb }))).toContain(
+      "names a folder or special file, not a database file",
+    )
+    expect(await readdir(tail2)).toEqual([])
+    // Valid: an ordinary reference whose vault went with its missing tail is enrolled afresh there.
+    const f = await home(root, "Fixture-F")
+    const vault3 = path.join(root, "Fixture-base-3", acf, interlink, "vault")
+    await mkdir(path.join(root, "Fixture-base-3"))
+    if (!windows) await chmod(path.join(root, "Fixture-base-3"), 0o755)
+    const first = (await run("enroll", at(f, vault3))) as { reference: Reference }
+    await rm(path.join(root, "Fixture-base-3", acf), { recursive: true, force: true })
+    const again = (await run("enroll", at(f, vault3))) as { reference: Reference; reused: boolean }
+    expect(again.reused).toBe(false)
+    expect(again.reference.homeGrantID).not.toBe(first.reference.homeGrantID)
+  },
+)
+
+check(
+  "N-T-HELPER: the vault's parent is named plainly when it is not a usable folder; one that appears meanwhile is used as an ordinary parent",
+  async (root) => {
+    const a = await home(root, "Fixture-A"),
+      b = await home(root, "Fixture-B")
+    // Invalid: the parent is a link that leads nowhere. Said as such, not a raw resolution failure.
+    const dangling = path.join(root, "Fixture-dangling")
+    symlinkSync(path.join(root, "Fixture-nowhere"), dangling, windows ? "junction" : "dir")
+    expect(await refusal(run("enroll", { ...a, vault: path.join(dangling, "vault") }))).toBe(
+      `${JSON.stringify(dangling)} is a link that leads nowhere, so no vault can be placed beneath it.`,
+    )
+    const [acf, interlink] = windows ? ["ACF", "interlink"] : ["acf", "interlink"]
+    // Invalid, and not the same: an ordinary folder removed between its two reads is not called a link.
+    const gone = path.join(root, "Fixture-gone")
+    await mkdir(gone)
+    fsCuts.beforeRealpath = (file) => {
+      if (file !== gone) return
+      fsCuts.beforeRealpath = undefined
+      rmdirSync(gone)
+    }
+    expect(await refusal(run("enroll", { ...a, vault: path.join(gone, acf, interlink, "vault") }))).toBe(
+      `${JSON.stringify(gone)} no longer resolves; it was moved or removed while this was checked. Check it, then retry.`,
+    )
+    expect(fsCuts.beforeRealpath).toBeUndefined()
+    expect(existsSync(gone)).toBe(false)
+    // Invalid, and not the same: a real folder that could not be read is named with its error, not as a dangling link.
+    const unreadable = path.join(root, "Fixture-unreadable")
+    await mkdir(unreadable)
+    fsCuts.realpathFault = unreadable
+    expect(await refusal(run("enroll", { ...a, vault: path.join(unreadable, acf, interlink, "vault") }))).toBe(
+      `The folder ${JSON.stringify(unreadable)} could not be read (EACCES), so no vault can be placed beneath it yet.`,
+    )
+    expect(fsCuts.realpathFault).toBeUndefined()
+    expect(await readdir(unreadable)).toEqual([])
+    // Windows: a file where the nearest folder should be is named as one (Linux refuses its path earlier).
+    if (windows) {
+      const file = path.join(root, "Fixture-file")
+      await writeFile(file, "Fixture")
+      expect(await refusal(run("enroll", { ...a, vault: path.join(file, acf, interlink, "vault") }))).toBe(
+        `${JSON.stringify(file)} is not a folder, so no vault can be placed beneath it.`,
+      )
+    }
+    // Valid but different: the same name as a link to a real folder is an ordinary parent, reached through it.
+    const real = path.join(root, "Fixture-real")
+    await mkdir(real)
+    if (!windows) await chmod(real, 0o755)
+    const alias = path.join(root, "Fixture-alias")
+    symlinkSync(real, alias, windows ? "junction" : "dir")
+    const enrolled = (await run("enroll", { ...a, vault: path.join(alias, "vault") })) as { reference: Reference }
+    expect(enrolled.reference.vault).toBe(path.join(await realpath(real), "vault"))
+    // Valid: a parent missing at the first look appears before the next (not the ACF convention): the ordinary case.
+    const late = path.join(root, "Fixture-late")
+    fsCuts.beforeLstat = (file) => {
+      if (file !== late) return
+      fsCuts.beforeLstat = undefined
+      mkdirSync(late)
+      if (!windows) chmodSync(late, 0o755)
+    }
+    const appeared = (await run("enroll", { ...b, vault: path.join(late, "vault") })) as { reference: Reference }
+    expect(fsCuts.beforeLstat).toBeUndefined()
+    expect(appeared.reference.vault).toBe(path.join(await realpath(late), "vault"))
+  },
+)
+
+check(
+  "N-T-HELPER: a creation mask that keeps the owner's bits makes 0700 folders; one that removes them is refused before anything is made",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const base = path.join(root, "Fixture-base")
+    await mkdir(base)
+    await chmod(base, 0o755)
+    const vault = path.join(base, "acf", "interlink", "vault")
+    const under = <T>(mask: number, perform: () => Promise<T>) => {
+      const previous = process.umask(mask)
+      return perform().finally(() => process.umask(previous))
+    }
+    const refused = (mask: string) =>
+      `This process's file-creation mask (umask ${mask}) removes owner access that the vault's owner-only folders and files need, so they cannot be made as they are verified. Run the helper with a mask that keeps the owner's bits, such as 0077, then retry.`
+    // Invalid: the owner's own write bit removed, or (where folders must be made) only its search bit. Named; nothing made.
+    for (const [mask, octal] of [
+      [0o277, "0277"],
+      [0o177, "0177"],
+    ] as const) {
+      expect(await under(mask, () => refusal(run("enroll", { ...a, vault })))).toBe(refused(octal))
+      expect(await readdir(base)).toEqual([])
+    }
+    // Valid but different: a stricter mask than usual that keeps the owner's bits.
+    const enrolled = (await under(0o077, () => run("enroll", { ...a, vault }))) as { reference: Reference }
+    expect(enrolled.reference.vault).toBe(path.join(await realpath(base), "acf", "interlink", "vault"))
+    for (const folder of [path.join(base, "acf"), path.join(base, "acf", "interlink")])
+      expect([folder, (await stat(folder)).mode & 0o777]).toEqual([folder, 0o700])
+    // Valid but different: 0177 where every folder exists; reuse makes only files, which need no search bit.
+    expect(await under(0o177, () => run("enroll", { ...a, vault }))).toMatchObject({ reused: true })
+  },
+  windows,
+)
 
 check("N-T-HELPER: the store applies the approved existence and location to the folder it resolves", async (root) => {
   const a = await home(root, "Fixture-A"),
@@ -822,7 +1328,7 @@ check(
         Effect.scoped(
           InterlinkPeer.enrolled(
             first.reference,
-            { home: a.home, data: a.data, state: a.state },
+            { data: a.data, state: a.state },
             {
               database: a.database,
               incumbent: Effect.succeed(false),
@@ -1074,9 +1580,7 @@ check(
     }
     const a = await home(folder, "Fixture-twin")
     const inside = { ...a, vault: path.join(a.home, "Fixture-vault") }
-    expect(await refusal(run("enroll", inside))).toBe(
-      "The vault must be outside the commissioned home and its copy roots",
-    )
+    expect(await refusal(run("enroll", inside))).toBe(insideHome)
     // Opposite: the twin's tree is another folder, so a vault there is outside this home.
     await mkdir(path.join(folder, "fixture-twin"))
     const twin = { ...a, vault: path.join(folder, "fixture-twin", "Fixture-vault") }

@@ -51,6 +51,20 @@ const caseSensitiveFolders =
     }
   })()
 
+/** A tail's held proof of these folders in turn: "proved", or the refusal's path and problem. Released either way. */
+async function tailProof(start: string, folders: string[], options: { ancestors?: boolean } = {}) {
+  const hold = await Store.holdTail(start, options)
+  try {
+    for (const folder of folders) hold.prove(folder)
+    return "proved" as const
+  } catch (error) {
+    if (error instanceof Store.CustodyRefused) return { path: error.path, problem: error.problem }
+    throw error
+  } finally {
+    hold.release()
+  }
+}
+
 function refused(run: () => unknown): Store.RepairRefused {
   try {
     run()
@@ -223,9 +237,17 @@ describe("ancestor custody (read-only walk)", () => {
       for (const dir of [root.path, outer, inner]) await chmod(dir, 0o755)
       const vault = join(inner, "vault")
       io.checkAncestors(vault)
-      for (const mode of [0o757, 0o775]) {
+      // Other-write and group-write are both refused, each with its own true reason; group write names its remedy.
+      for (const [mode, problem] of [
+        [0o757, "other accounts can write to the ancestor"],
+        [
+          0o775,
+          `the folder's group can write to it; if that group is yours alone, run chmod g-w -- '${outer}', otherwise move the vault`,
+        ],
+      ] as const) {
         await chmod(outer, mode)
-        expect(refused(() => io.checkAncestors(vault)).path).toBe(outer)
+        const refusal = refused(() => io.checkAncestors(vault))
+        expect([refusal.path, refusal.problem]).toEqual([outer, problem])
         await chmod(outer, 0o755)
       }
       io.checkAncestors(vault)
@@ -233,6 +255,32 @@ describe("ancestor custody (read-only walk)", () => {
       io.close()
     }
   })
+
+  test.skipIf(windows)(
+    "the group-write remedy is a command a POSIX shell runs as shown, for an ordinary name and a shell-sensitive one",
+    async () => {
+      await using root = await tmpdir("peer-ancestor-quote-")
+      const io = await backend()
+      try {
+        // A decoy that an unquoted or double-quoted `$HOME` would reach instead of the named folder.
+        for (const name of ["Fixture-plain", "Fixture $HOME 'q' `x`"]) {
+          const outer = join(root.path, name)
+          await mkdir(join(outer, "inner"), { recursive: true })
+          for (const dir of [root.path, outer, join(outer, "inner")]) await chmod(dir, 0o755)
+          await chmod(outer, 0o775)
+          const problem = refused(() => io.checkAncestors(join(outer, "inner", "vault"))).problem
+          const command = /run (chmod g-w -- '(?:[^']|'\\'')*')/.exec(problem)?.[1]
+          expect([name, command]).toEqual([name, `chmod g-w -- '${outer.replaceAll("'", "'\\''")}'`])
+          const shell = Bun.spawnSync(["sh", "-c", command!], { stdout: "pipe", stderr: "pipe" })
+          expect([name, shell.exitCode]).toEqual([name, 0])
+          // The named folder, and only it, lost group write: the walk now passes.
+          io.checkAncestors(join(outer, "inner", "vault"))
+        }
+      } finally {
+        io.close()
+      }
+    },
+  )
 
   test.skipIf(!root0)(
     "root lane: a foreign-owned ancestor is refused; the root-owned control is accepted",
@@ -253,6 +301,53 @@ describe("ancestor custody (read-only walk)", () => {
       }
     },
   )
+
+  test("ownership of a folder enrollment would create in: this account's own folder is; a link to it is refused", async () => {
+    await using root = await tmpdir("peer-own-folder-")
+    const io = await backend()
+    try {
+      const own = join(root.path, "own")
+      await mkdir(own)
+      expect(io.ownedByUser(own)).toBe(true)
+      const alias = join(root.path, "alias")
+      await symlink(own, alias, windows ? "junction" : "dir")
+      expect(refused(() => io.ownedByUser(alias)).path).toBe(alias)
+      // Not a folder: a file of this account's own is refused, never taken as a folder to make a vault parent in.
+      const file = join(root.path, "file")
+      await Bun.write(file, "Fixture")
+      expect(refused(() => io.ownedByUser(file)).path).toBe(file)
+      // The tail's held proof reads the name itself: the link is refused where the folder it leads to is proved. A
+      // folder not the child of the one proved before it is refused too.
+      const walk = windows ? { ancestors: false } : {} // TEST-ONLY: Windows' scratch chain is unsafe (see above).
+      if (!windows) for (const dir of [root.path, own]) await chmod(dir, 0o755)
+      expect(await tailProof(root.path, [root.path, own], walk)).toBe("proved")
+      expect(await tailProof(alias, [alias], walk)).toMatchObject({ path: alias })
+      const elsewhere = join(root.path, "elsewhere")
+      await mkdir(elsewhere)
+      if (!windows) await chmod(elsewhere, 0o755)
+      expect(await tailProof(own, [own, elsewhere], walk)).toEqual({ path: elsewhere, problem: "the folder changed" })
+      if (root0) {
+        // Root lane: another account's folder is not this account's own; the root-owned control is.
+        await chown(own, 65534, 65534)
+        expect(io.ownedByUser(own)).toBe(false)
+        await chown(own, 0, 0)
+        expect(io.ownedByUser(own)).toBe(true)
+      }
+    } finally {
+      io.close()
+    }
+  })
+
+  test.skipIf(!root0)("root lane: enrollment's nearest folder owned by another account is unsafe", async () => {
+    await using root = await tmpdir("peer-own-custody-")
+    const own = join(root.path, "base")
+    await mkdir(own)
+    await chmod(root.path, 0o755)
+    await chmod(own, 0o755)
+    expect(await tailProof(own, [own])).toBe("proved")
+    await chown(own, 65534, 65534)
+    expect(await tailProof(own, [own])).toEqual({ path: own, problem: "the folder is not this account's own" })
+  })
 
   test.skipIf(!windows)(
     "Windows: protected ancestors pass, create-only and denied or inherit-only grants pass, change rights refuse",
