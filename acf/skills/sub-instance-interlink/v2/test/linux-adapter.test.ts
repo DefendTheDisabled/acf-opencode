@@ -341,7 +341,10 @@ describe.skipIf(process.platform !== "linux")("live Linux", () => {
   })
   test("private root: a missing folder is reported plainly", async () => {
     const outer = mkdtempSync("/var/tmp/acf-linux-adapter-test-")
-    try { await expect(requirePrivateLinuxRoot(`${outer}/missing`)).rejects.toThrow(`scratch root does not exist: ${outer}/missing`) }
+    try {
+      const missing = await requirePrivateLinuxRoot(`${outer}/missing`).catch((error: unknown) => error)
+      expect(missing).toMatchObject({ code: "ENOENT", message: `scratch root does not exist: ${outer}/missing` }) // callers still see ENOENT
+    }
     finally { rmSync(outer, { recursive: true, force: true }) }
   })
   test("folders above the base: own 0755 folders under root-owned /var/tmp pass; group-writable without the sticky bit refuses at each of three levels; symlink and missing refuse; nothing is changed", async () => {
@@ -363,7 +366,7 @@ describe.skipIf(process.platform !== "linux")("live Linux", () => {
       expect(statSync(wrapper).mode & 0o7777).toBe(0o700)
       symlinkSync(c, `${b}/link`)
       await expect(requireLinuxFoldersAbove(`${b}/link/interlink`)).rejects.toThrow(`${b}/link, above the scratch base, is a symlink`)
-      await expect(requireLinuxFoldersAbove(`${b}/missing/interlink`)).rejects.toThrow(`${b}/missing, above the scratch base, does not exist`)
+      await expect(requireLinuxFoldersAbove(`${b}/missing/interlink`)).rejects.toMatchObject({ code: "ENOENT", message: `${b}/missing, above the scratch base, does not exist.` })
     } finally { rmSync(wrapper, { recursive: true, force: true }) }
   })
 })

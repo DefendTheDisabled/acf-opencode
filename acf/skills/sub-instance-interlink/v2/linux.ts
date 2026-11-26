@@ -276,7 +276,11 @@ export async function requirePrivateLinuxRoot(path: string): Promise<void> {
   requireLinux()
   const uid = unprivileged(process.getuid!(), process.geteuid!())
   demand(posix.isAbsolute(path), "scratch root must be an absolute canonical path: no symlink, no relative part")
-  const missing = (error: unknown): never => { throw errno(error) === "ENOENT" ? new Error(`scratch root does not exist: ${path}`) : error }
+  // The same error object, so callers that tell disappearance by its ENOENT code still can.
+  const missing = (error: unknown): never => {
+    if (errno(error) === "ENOENT" && error instanceof Error) error.message = `scratch root does not exist: ${path}`
+    throw error
+  }
   const info = await lstat(path).catch(missing)
   const [real, filesystem, mounts] = await Promise.all([realpath(path).catch(missing), statfs(path).catch(missing), readFile("/proc/self/mountinfo", "utf8")])
   assertPrivateLinuxRoot(path, { real, directory: info.isDirectory(), uid: info.uid, mode: info.mode,
@@ -306,7 +310,9 @@ export async function requireLinuxFoldersAbove(base: string): Promise<void> {
   const uid = unprivileged(process.getuid!(), process.geteuid!())
   for (const folder of linuxFoldersAbove(base)) {
     const info = await lstat(folder).catch((error: unknown) => {
-      throw new Error(errno(error) === "ENOENT" ? `${folder}, above the scratch base, does not exist.` : `cannot inspect ${folder}, above the scratch base.`)
+      if (error instanceof Error) error.message = errno(error) === "ENOENT" ? `${folder}, above the scratch base, does not exist.` :
+        `cannot inspect ${folder}, above the scratch base: ${error.message}`
+      throw error
     })
     assertLinuxFolderAbove(folder, { directory: info.isDirectory(), uid: info.uid, mode: info.mode }, uid)
   }
