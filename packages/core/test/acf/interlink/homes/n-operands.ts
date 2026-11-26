@@ -186,8 +186,26 @@ export const hardLinkProblem =
 /** `server/src/interlink-peer-helper.ts:97-102`: the start's own database check, refused before enroll or renew. */
 export const shapeRefusal = (problem: string, action: "enroll" | "renew") =>
   `${problem}. An enrolled start would turn this home's links off, so nothing was ${action === "enroll" ? "enrolled" : "renewed"}.`
-/** `server/src/interlink-peer-helper.ts:132`. */
+/** `server/src/interlink-peer-helper.ts:178`. */
 export const leaseBusy = "The exact home lease is busy; no mutation was attempted"
+
+/** Whether the vault's `registry.json` existed when a controller read it just before an enroll. */
+export type RegistryPresence = "absent" | "present"
+/**
+ * CP-ocp-114 N5 (9c6a47fff8): an enroll receipt says whether it created the account's identity, the vault's enroll
+ * signer. The helper reads the registry under the lease, and only a missing `registry.json` is no previous registry
+ * (`network/store.ts:1188-1216`), so a fresh vault's first enrolment is "created" and every later one, a reuse of a
+ * grant included, "reused" (`network/local.ts:78,97,210`). Undefined when the receipt says exactly what the
+ * registry's presence before it makes it; otherwise the problem. A receipt without the field (pre-N5) is a problem.
+ */
+export function accountIdentityProblem(result: unknown, registry: RegistryPresence) {
+  const value = typeof result === "object" && result !== null ? (result as Record<string, unknown>) : {}
+  const expected = registry === "absent" ? "created" : "reused"
+  return value.accountIdentity === expected
+    ? undefined
+    : `The enroll receipt's accountIdentity is ${JSON.stringify(value.accountIdentity) ?? "missing"}, but the vault's ` +
+      `registry was ${registry} just before it, so it must be ${JSON.stringify(expected)}`
+}
 
 /** `network/local.ts:292`: a retirement receipt claims only the signed registry record. */
 export const retiredObservation = "Signed retirement in the local registry only; no K completion or process state is proved."

@@ -14,7 +14,7 @@ import { type FixtureEntry, type Home, type Homes, type Owned, until } from "./h
 import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel } from "./model"
 import {
-  alreadyPrivate, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
+  accountIdentityProblem, alreadyPrivate, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
   nativeFolderRefusal, noMatch, nRows, receiptProblems,
   outsideRoot, parseBusy, raceOutcome, readDisabled, refusedWith, registrationRefusal, renamedCause, repairRefused, restored,
   retiredObservation, shapeRefusal, unverifiedMetadata, wrongDisabled,
@@ -404,7 +404,8 @@ async function helperTarget(kit: NKit) {
       "The A-environment helper changed A's state folder or database")
     return proved(value, "A helper in A's environment enrolled and then inspected B through B's explicit operands",
       "B's stored reference and inspect name B's roots, saved database and grant; A's state folder, database and missing " +
-        "reference are unchanged", { service: digest(value.service) })
+        "reference are unchanged; the fresh vault's first enrolment created the account's identity",
+      { service: digest(value.service), accountIdentity: String(object(enrolled.result).accountIdentity) })
   })
   await attempt(rows.outside, async () => {
     const before = await authority(homes, [a, b])
@@ -657,6 +658,13 @@ async function offlineActs(kit: NKit) {
       "The race did not add exactly one home key")
     requireFact(fresh.length === 1 && fresh[0]!.grantID === value.grant && fresh[0]!.serviceID === value.service,
       "The stopped registry does not hold exactly one new home grant, the winner's")
+    // B's enrolment made the registry (read above), so every receipt of A's, the winner's and a reusing loser's, reuses
+    // the account's identity (N5).
+    for (const side of results)
+      if (side.result !== undefined) {
+        const problem = accountIdentityProblem(side.result, "present")
+        requireFact(!problem, `A race side's receipt: ${problem}`)
+      }
     return proved(value, "Two first enrolments of A over its one lease left exactly one fresh grant and reference",
       (outcome.loser === "busy" ? "The other refused at the held lease before any write" :
         "The other ran after it and reused that same grant: no contention was observed this run") +

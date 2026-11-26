@@ -10,7 +10,7 @@ import {
   type RootFlag, rootOf, until, type VariantFlag,
 } from "./home"
 import { absolute, allocate, canonical, entry, object, parseInput, type Run } from "./manifest"
-import type { HelperRefusal } from "./n-operands"
+import { accountIdentityProblem, type HelperRefusal, type RegistryPresence } from "./n-operands"
 import { type OwnedCredential, type Receipt } from "./report"
 
 export function workerObservations(events: readonly Record<string, unknown>[]) {
@@ -423,11 +423,29 @@ function ordinaryLaunch(run: Run, operands: Operands) {
   }
 }
 
-/** The test cannot call the stopped-home helper until the matching (caller's) home is stopped. */
+/** Whether the run's vault holds `registry.json` now: absent (none, the vault folder included) or a regular file. */
+export async function registryPresence(run: Run): Promise<RegistryPresence> {
+  const found = await entry(path.join(run.vault, "registry.json"))
+  if (found === undefined) return "absent"
+  if (!found.isFile()) throw new Error("The vault's registry name is not a regular file")
+  return "present"
+}
+
+/**
+ * The test cannot call the stopped-home helper until the matching (caller's) home is stopped. An enroll that succeeds
+ * must say whether it created the account's identity exactly as the registry's presence just before it makes it (N5,
+ * `accountIdentityProblem`); helpers run one at a time here, so nothing else enrolls between the read and the helper.
+ */
 export async function peerHelper(homes: Homes, home: Home, action: HelperAction, options?: HelperOptions) {
   const { launch, answer } = helperLaunch(homes, home, action, options)
+  const registry = action === "enroll" ? await registryPresence(homes.run) : undefined
   const child = await homes.helper(home, launch)
-  return { ...child, result: await answer(child) }
+  const result = await answer(child)
+  if (registry !== undefined && child.code === 0) {
+    const problem = accountIdentityProblem(result, registry)
+    if (problem) throw new Error(problem)
+  }
+  return { ...child, result, ...(registry === undefined ? {} : { registry }) }
 }
 
 type EscapeOptions = {

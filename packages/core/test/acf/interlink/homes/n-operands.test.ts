@@ -9,9 +9,10 @@ import { InterlinkNetworkStore } from "../../../../src/acf/interlink/network/sto
 import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/network/text"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { links } from "../peer/h/verdicts"
-import { canonicalDatabase, registerSecondName, releaseSecondName } from "./manifest"
+import { registryPresence } from "./control"
+import { canonicalDatabase, registerSecondName, releaseSecondName, type Run } from "./manifest"
 import {
-  alreadyPrivate, bindingCause, bindingMismatch, copyBesideCause, copyMismatch, databaseAway, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
+  accountIdentityProblem, alreadyPrivate, bindingCause, bindingMismatch, copyBesideCause, copyMismatch, databaseAway, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
   nativeFolderRefusal, noMatch, nSchedule, outsideRoot, receiptProblems, parseBusy, raceOutcome, readDisabled, refusedWith, registryGrants,
   registrationRefusal, renamedCause, repairRefused, restored, retiredObservation, shapeRefusal, unsafeAncestor, unverifiedMetadata,
   wrongDisabled,
@@ -149,6 +150,45 @@ test("the harness binding accepts only the one registered second name of a fixtu
       releaseSecondName(database)
     }
     await expect(canonicalDatabase(database)).rejects.toThrow("one link")
+  })
+})
+
+test("N5's accountIdentity: created only into a vault with no registry before it, reused otherwise; missing or swapped fails", async () => {
+  const receipt = (accountIdentity?: string) => ({ type: "enrolled", reused: false, ...(accountIdentity ? { accountIdentity } : {}) })
+  expect(accountIdentityProblem(receipt("created"), "absent")).toBeUndefined()
+  expect(accountIdentityProblem(receipt("reused"), "present")).toBeUndefined()
+  // A grant's reuse is "reused" too (`local.ts:97`): the field, not `reused`, is judged.
+  expect(accountIdentityProblem({ ...receipt("reused"), reused: true }, "present")).toBeUndefined()
+  // Swapped, missing (a pre-N5 receipt) or misspelt: each fails, with the expected value named.
+  expect(accountIdentityProblem(receipt("reused"), "absent")).toContain('must be "created"')
+  expect(accountIdentityProblem(receipt("created"), "present")).toContain('must be "reused"')
+  expect(accountIdentityProblem(receipt(), "absent")).toContain("accountIdentity is missing")
+  expect(accountIdentityProblem(receipt("Created"), "absent")).toContain('must be "created"')
+  expect(accountIdentityProblem(undefined, "present")).toContain("missing")
+  // The rule is the product's: no registry file under the lease is the only "no previous", and it alone creates.
+  const local = await source("core/src/acf/interlink/network/local.ts")
+  expect(local).toContain("const previous = notBusy(vault.helperSnapshot(lease, true))")
+  expect(local).toContain('accountIdentity: "reused" as const,')
+  expect(local).toContain('accountIdentity: previous ? ("reused" as const) : ("created" as const),')
+  const store = await source("core/src/acf/interlink/network/store.ts")
+  expect(store).toContain("if (firstEnrollment && lease && error instanceof BackendError && error.code === 2) return null")
+  expect(store).toContain('const registryName = "registry.json"')
+  // The helper's receipt carries the enroll result's fields as they are.
+  expect(await source("server/src/interlink-peer-helper.ts"))
+    .toContain('return { type: "enrolled" as const, ...result, bound, lookup: path.join(target.state, startup.lookupName) }')
+})
+
+test("the registry's presence before an enroll: none, the vault folder included, is absent; a file is present; a folder fails", async () => {
+  await scratch(async (root) => {
+    const run = { vault: path.join(root, "Vault") } as unknown as Run
+    expect(await registryPresence(run)).toBe("absent")
+    await mkdir(run.vault)
+    expect(await registryPresence(run)).toBe("absent")
+    await writeFile(path.join(run.vault, "registry.json"), "{}")
+    expect(await registryPresence(run)).toBe("present")
+    await rm(path.join(run.vault, "registry.json"))
+    await mkdir(path.join(run.vault, "registry.json"))
+    await expect(registryPresence(run)).rejects.toThrow("not a regular file")
   })
 })
 
