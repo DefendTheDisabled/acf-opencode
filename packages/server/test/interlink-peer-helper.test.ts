@@ -867,6 +867,20 @@ check(
     if (windows) rmdirSync(path.join(base, acf, interlink))
     else unlinkSync(path.join(base, acf, interlink))
     await reset()
+    // Invalid: a link to a folder inside the very folder just proved, so its parentage alone would pass. The name itself
+    // is a link, so nothing is made through it.
+    const sibling = path.join(base, acf, "Fixture-sibling")
+    race(() => {
+      mkdirSync(sibling)
+      symlinkSync(sibling, path.join(base, acf, interlink), windows ? "junction" : "dir")
+    })
+    expect(await refusal(run("enroll", at(a, vault)))).toContain(
+      `The vault's folder chain is not safe at ${JSON.stringify(path.join(base, acf, interlink))}`,
+    )
+    expect(await readdir(sibling)).toEqual([])
+    if (windows) rmdirSync(path.join(base, acf, interlink))
+    else unlinkSync(path.join(base, acf, interlink))
+    await reset()
     // Invalid (root lane): another account's folder won the race. Nothing is made inside it.
     if (process.platform === "linux" && process.geteuid?.() === 0) {
       race(() => {
