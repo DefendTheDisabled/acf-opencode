@@ -7,6 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { Homes } from "./home"
 import { canonical, canonicalDatabase, entry, registerSecondName, releaseSecondName, type Run } from "./manifest"
+import { modelConfig } from "./model"
 import { nativeRootEntries, thenCleanup } from "./n-suites"
 
 const windows = process.platform === "win32"
@@ -243,6 +244,101 @@ test("a changed service config is held too: the rename's undo writes only over e
     expect(await names(run.root)).toEqual(["FixtureB", "FixtureMoved"])
     expect(await readFile(renamed.serviceConfig, "utf8")).toBe("{}\n")
   })
+})
+
+test("a data or state folder rename: the same object at <base>-renamed, the start's view moved with it, and exactly undone", async () => {
+  await using(async ({ homes, a, journal }) => {
+    const original = await readFile(a.serviceConfig, "utf8")
+    for (const base of ["data", "state"] as const) {
+      const folder = path.join(a.roots.home, base)
+      const { ino } = await lstat(folder, { bigint: true })
+      const renamed = await homes.renameRoot(a, base)
+      expect((await lstat(`${folder}-renamed`, { bigint: true })).ino).toBe(ino)
+      expect(await entry(folder)).toBeUndefined()
+      expect(renamed.roots[base]).toBe(path.join(`${folder}-renamed`, "opencode"))
+      expect(renamed.env[base === "data" ? "XDG_DATA_HOME" : "XDG_STATE_HOME"]).toBe(`${folder}-renamed`)
+      if (base === "data") {
+        expect(renamed.roots.database).toBe(path.join(`${folder}-renamed`, "opencode", "Fixture.db"))
+        expect(JSON.parse(await readFile(renamed.serviceConfig, "utf8")).env.OPENCODE_DB).toBe(renamed.roots.database)
+      } else {
+        expect(renamed.reference).toBe(path.join(`${folder}-renamed`, "opencode", "interlink-peer.json"))
+        expect(await readFile(renamed.serviceConfig, "utf8")).toBe(original)
+      }
+      // One open folder rename per home: the other folder waits for the restore.
+      await expect(homes.renameRoot(renamed, base === "data" ? "state" : "data")).rejects.toThrow("no alias or open rename")
+      expect(await homes.restoreRoot(renamed)).toBe(a)
+      expect((await lstat(folder, { bigint: true })).ino).toBe(ino)
+      expect(await entry(`${folder}-renamed`)).toBeUndefined()
+      expect(await readFile(a.serviceConfig, "utf8")).toBe(original)
+    }
+    expect((await journal()).map((line) => `${line.kind}:${line.phase}`)).toEqual([
+      "root-rename:planned", "root-rename:made", "root-rename:undone", "root-rename:planned", "root-rename:made", "root-rename:undone",
+    ])
+    // A taken new name is refused before any effect.
+    await mkdir(path.join(a.roots.home, "data-renamed"))
+    await expect(homes.renameRoot(a, "data")).rejects.toThrow("not free")
+    expect((await journal()).length).toBe(6)
+  })
+})
+
+test("close() moves an open folder rename back, and holds one whose names now hold another object or a changed config", async () => {
+  await using(async ({ homes, a, b }) => {
+    await homes.renameRoot(a, "data")
+    const held = await homes.renameRoot(b, "state")
+    // B's renamed name replaced by a distinct folder (the renamed one moved aside): held, nothing moved over it.
+    await rename(path.join(b.roots.home, "state-renamed"), path.join(b.roots.home, "state-aside"))
+    await mkdir(path.join(b.roots.home, "state-renamed"))
+    const unresolved = (await homes.close()).map((item) => item.reason)
+    expect(await entry(path.join(a.roots.home, "data-renamed"))).toBeUndefined()
+    expect(await entry(a.roots.data)).toBeDefined()
+    expect(unresolved.length).toBe(1)
+    expect(await entry(path.join(b.roots.home, "state-aside"))).toBeDefined()
+    expect(await entry(b.roots.state)).toBeUndefined()
+    expect(held.roots.state).toBe(path.join(b.roots.home, "state-renamed", "opencode"))
+  })
+  await using(async ({ homes, a }) => {
+    const renamed = await homes.renameRoot(a, "data")
+    await writeFile(renamed.serviceConfig, "{}\n")
+    const unresolved = (await homes.close()).map((item) => item.reason)
+    expect(unresolved.length).toBe(1)
+    expect(unresolved[0]).toContain("not what the folder rename wrote")
+    expect(await entry(path.join(a.roots.home, "data-renamed"))).toBeDefined()
+  })
+})
+
+test("a copy nested inside its source: made in the source's own folder on the b port, never copying itself; elsewhere refused", async () => {
+  const parent = await canonical(await mkdtemp(path.join(os.tmpdir(), "cp115-nested-")), "folder")
+  try {
+    const root = path.join(parent, "FixtureRun")
+    await mkdir(path.join(root, "private"), { recursive: true })
+    const run = {
+      root, build: path.join(parent, "FixtureBuild"), bun: process.execPath, privateDir: path.join(root, "private"),
+      vault: path.join(root, "Vault"), channel: "local", id: "FixtureRunID", path: [path.dirname(process.execPath)],
+      systemRoot: windows ? process.env.SystemRoot : undefined, ports: { a: 17231, b: 17232, model: 17233 },
+    } as unknown as Run
+    const origin = "http://127.0.0.1:17233"
+    const homes = new Homes(run)
+    const a = await homes.create("FixtureA", 17231, modelConfig(origin, "a", "FixtureKey", true))
+    await writeFile(a.roots.database, "FixtureDatabase")
+    const rewrite = () => modelConfig(origin, "b", "FixtureKey", true)
+    // No copy port in this run, and no other home: beside is refused, nested on b is made.
+    await expect(homes.copy(a, "FixtureBeside", rewrite)).rejects.toThrow("copy port")
+    const other = await homes.create("FixtureB", 17232, {})
+    await expect(homes.copy(a, "FixtureNested", rewrite, [], { within: other, port: "b" })).rejects.toThrow("own real source")
+    await expect(homes.copy(a, "FixtureNested", rewrite, [], { within: a, port: "b" })).rejects.toThrow("copy port")
+    const bare = new Homes(run)
+    const source = await bare.create("FixtureC", 17231, modelConfig(origin, "a", "FixtureKey", true))
+    await writeFile(source.roots.database, "FixtureDatabase")
+    const { home: nested, record } = await bare.copy(source, "FixtureNested", rewrite, [], { within: source, port: "b" })
+    expect(nested.roots.home).toBe(path.join(source.roots.home, "FixtureNested"))
+    expect(nested.port).toBe(17232)
+    expect(await readFile(nested.roots.database, "utf8")).toBe("FixtureDatabase")
+    expect(await entry(path.join(nested.roots.home, "FixtureNested"))).toBeUndefined()
+    expect(record.files.some((file) => file.path.startsWith("FixtureNested"))).toBe(false)
+    expect(JSON.parse(await readFile(nested.serviceConfig, "utf8")).env.OPENCODE_DB).toBe(nested.roots.database)
+  } finally {
+    await rm(parent, { recursive: true, force: true })
+  }
 })
 
 test("a case's cleanup never hides the case's own failure, and does fail a case that passed", async () => {

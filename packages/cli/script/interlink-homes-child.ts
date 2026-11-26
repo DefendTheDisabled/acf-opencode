@@ -2,6 +2,7 @@
 import type { InterlinkTestComposition } from "@opencode/server/interlink-test"
 import { Effect } from "effect"
 import { lstat, readFile, realpath } from "node:fs/promises"
+import os from "node:os"
 import path from "node:path"
 import { type ControlPlan, fixtureClock, fixtureCuts, issuedLoopbackPort, lagSampler, listenerLoss } from "./interlink-homes-controls"
 import { createdFixtureHome } from "./interlink-homes-fixture-home"
@@ -12,10 +13,19 @@ async function serviceConfigName() {
   return ServiceConfig.filename(channel)
 }
 
+/** The launcher shape's other data and state base folders a case may point it at (CP-ocp-114 §14.21's renamed rows). */
+const renamedBases = { data: ["data", "data-renamed"], state: ["state", "state-renamed"] } as const
+
 async function ownedFixture() {
-  const home = process.env.OPENCODE_TEST_HOME
+  const testHome = process.env.OPENCODE_TEST_HOME
+  const shaped = process.env.OPENCODE_FIXTURE_HOME
   const token = process.env.OPENCODE_FIXTURE_RUN
-  if (!home || !path.isAbsolute(home) || !token || !process.send) throw new Error("Child lacks an owned fixture binding")
+  // The fixture shape names the home as native's test home. The ACF launcher's shape (CP-ocp-114 §14.21 H-NO-TEST-HOME)
+  // leaves that variable unset and names the home only for this carrier, through a variable no product code reads.
+  const launcher = testHome === undefined && shaped !== undefined
+  const home = launcher ? shaped : testHome
+  if (!home || !path.isAbsolute(home) || !token || !process.send || (testHome !== undefined && shaped !== undefined))
+    throw new Error("Child lacks an owned fixture binding")
   // The home itself, or (N's C-4 alias start) a link beside it in the same marked run naming a home that run's
   // controller created.
   const named = await lstat(home)
@@ -26,23 +36,36 @@ async function ownedFixture() {
       : !named.isDirectory() || path.relative(home, real) !== ""
   )
     throw new Error("Child lacks an owned fixture binding")
-  const parent = path.dirname(home)
+  // The marked run root: the home's parent, or (launcher shape only, a copy nested in its original) the parent of the
+  // created fixture home that holds it.
+  let parent = path.dirname(home)
+  if (launcher && !(await lstat(path.join(parent, "owner.json")).catch(() => undefined))) {
+    if (!(await createdFixtureHome(path.dirname(parent), parent, await serviceConfigName())))
+      throw new Error("Child lacks an owned fixture binding")
+    parent = path.dirname(parent)
+  }
   const marker = path.join(parent, "owner.json")
-  const state = path.join(home, "state")
   const config = path.join(home, "config")
   const work = path.join(home, "work")
   const tmp = path.join(home, "tmp")
   const mark = await lstat(marker)
   if (!mark.isFile() || mark.nlink !== 1) throw new Error("Child requires an unlinked owner marker")
   const root = JSON.parse(await readFile(marker, "utf8"))
+  const bases = (names: readonly string[]) => names.map((name) => path.join(home, name))
+  const data = launcher ? bases(renamedBases.data) : bases(["data"])
+  const state = launcher ? bases(renamedBases.state) : bases(["state"])
+  const profile = path.join(parent, "Profile")
   if (
     root.run !== token ||
     root.credentials !== true ||
-    process.env.OPENCODE_DB !== path.join(home, "data", "opencode", "Fixture.db") ||
-    process.env.XDG_DATA_HOME !== path.join(home, "data") ||
+    !data.includes(process.env.XDG_DATA_HOME ?? "") ||
+    process.env.OPENCODE_DB !== path.join(process.env.XDG_DATA_HOME ?? "", "opencode", "Fixture.db") ||
     process.env.XDG_CONFIG_HOME !== config ||
-    process.env.OPENCODE_CONFIG_DIR !== path.join(config, "opencode") ||
-    process.env.XDG_STATE_HOME !== state ||
+    (launcher
+      ? "OPENCODE_CONFIG_DIR" in process.env || process.env.HOME !== profile ||
+        (process.platform === "win32" && process.env.USERPROFILE !== profile)
+      : process.env.OPENCODE_CONFIG_DIR !== path.join(config, "opencode")) ||
+    !state.includes(process.env.XDG_STATE_HOME ?? "") ||
     process.env.OPENCODE_SYSTEM_TMPDIR !== tmp ||
     process.env.OPENCODE_TEST_TMPDIR !== tmp ||
     !(await lstat(work)).isDirectory() ||
@@ -51,7 +74,7 @@ async function ownedFixture() {
     throw new Error("Child fixture root tuple does not match its controller")
   // The generic test preload clears a potentially live work folder. Restore only this checked fixture path.
   process.env.OPENCODE_WORK_DIR = work
-  return home
+  return { home, launcher }
 }
 
 function receive() {
@@ -119,6 +142,42 @@ async function registryRole(home: string, plan: Extract<ControlPlan, { type: "re
   await exchange({ type: "registry-released", at: Date.now(), heldAt }, "received-registry-result", 5_000)
 }
 
+/**
+ * CP-ocp-114 §14.21 H-NO-TEST-HOME's lease reads and holds: this child's own fixture home or a sibling the run's
+ * controller created, in the run's established vault. A probe reports held or free; a hold reports its holder record
+ * and keeps the lease (and the guard, if asked) until the controller releases it or the bound ends.
+ */
+async function homeLeaseRole(home: string, plan: Extract<ControlPlan, { type: "home-lease" }>) {
+  if (plan.fixtureAncestry !== (process.platform === "win32") || !(plan.mode === "probe" || plan.mode === "hold"))
+    throw new Error("Invalid fixture lease plan")
+  if (plan.mode === "hold" && (typeof plan.guard !== "boolean" || !Number.isSafeInteger(plan.maxHoldMs) ||
+      plan.maxHoldMs < 1 || plan.maxHoldMs > 120_000))
+    throw new Error("Lease hold must have an explicit finite bound")
+  const runRoot = path.dirname(home)
+  const target = path.join(runRoot, plan.target)
+  if (!/^Fixture[A-Za-z0-9-]+$/.test(plan.target) ||
+      (target !== home && !(await createdFixtureHome(runRoot, target, await serviceConfigName()))))
+    throw new Error("Lease target is not a fixture home this run's controller created")
+  const vault = path.join(runRoot, "Vault")
+  if (!(await lstat(vault)).isDirectory() || path.relative(vault, await realpath(vault)) !== "")
+    throw new Error("Lease role needs the exact established fixture vault")
+  const { holdFixtureHomeLease, probeFixtureHomeLease } = await import("../../server/test/fixture/interlink-homes-lease")
+  if (plan.mode === "probe") {
+    const result = await probeFixtureHomeLease(vault, target, plan.fixtureAncestry)
+    await exchange({ type: "home-lease-probe", result, at: Date.now() }, "received-home-lease-result", 5_000)
+    return
+  }
+  const held = await holdFixtureHomeLease(vault, target, plan.fixtureAncestry, plan.guard)
+  if (held === "busy") throw new Error("The fixture home's lease or the registry guard was already busy")
+  const heldAt = Date.now()
+  try {
+    await exchange({ type: "home-lease-held", at: heldAt, holder: held.holder, guard: held.guard }, "release-home-lease", plan.maxHoldMs)
+  } finally {
+    held.release()
+  }
+  await exchange({ type: "home-lease-released", at: Date.now(), heldAt }, "received-home-lease-result", 5_000)
+}
+
 async function addressRole(home: string, plan: Extract<ControlPlan, { type: "fixture-address" }>) {
   if (plan.fixtureAncestry !== (process.platform === "win32")) throw new Error("Wrong fixture address ancestry lane")
   const { OPENCODE_CHANNEL: channel } = await import("../src/version")
@@ -154,11 +213,22 @@ async function profileEndRole(home: string, plan: Extract<ControlPlan, { type: "
 }
 
 export async function driveFixtureChild() {
-  const home = await ownedFixture()
+  const { home, launcher } = await ownedFixture()
   const plan = await receive()
   if (!(plan?.type === "boot" || plan?.type === "helper" || plan?.type === "registry-guard" || plan?.type === "fixture-address" ||
-      plan?.type === "profile-end"))
+      plan?.type === "profile-end" || plan?.type === "home-lease"))
     throw new Error("Invalid fixture child plan")
+  if (launcher) {
+    // The launcher's shape is a service start's alone. What native will see, as this process sees it: the test home
+    // variable and config folder variable absent, and the user's home folder native then uses (`util/src/global.ts:19`).
+    if (plan.type !== "boot") throw new Error("Only a boot runs in the launcher's environment shape")
+    process.send?.({
+      type: "fixture-environment",
+      testHome: "OPENCODE_TEST_HOME" in process.env ? "present" : "absent",
+      configDir: "OPENCODE_CONFIG_DIR" in process.env ? "present" : "absent",
+      homedir: os.homedir(),
+    })
+  }
   if (plan.fixtureAncestry) {
     if (process.platform !== "win32") throw new Error("Fixture ancestry wrapper is Windows only")
     const { peerStore } = await import("../../server/test/fixture/interlink-peer-store")
@@ -218,6 +288,7 @@ export async function driveFixtureChild() {
   if (plan.type === "registry-guard") return registryRole(home, plan)
   if (plan.type === "fixture-address") return addressRole(home, plan)
   if (plan.type === "profile-end") return profileEndRole(home, plan)
+  if (plan.type === "home-lease") return homeLeaseRole(home, plan)
 
   if (plan.slowPromptMs !== undefined && path.basename(home) !== "FixtureA")
     throw new Error("S74 delay is limited to the commissioned FixtureA child")
