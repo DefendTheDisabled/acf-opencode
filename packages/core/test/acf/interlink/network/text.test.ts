@@ -78,7 +78,7 @@ describe("N's text", () => {
       `The enrolled start found this home's identity held, then could not check its lease again before the 15-second window ended, so native OpenCode did not start. ${remedy} Home "C:\\\\Fixture-home"; last observed: Fixture fault.`,
     )
     expect(text.unverified("C:\\Fixture-home", "Fixture fault", false)).toBe(
-      `The enrolled start could not prove this home's binding while the host registry was busy, then could not read its lease before the 15-second window ended, so native OpenCode did not start. ${remedy} Home "C:\\\\Fixture-home"; last observed: Fixture fault.`,
+      `The enrolled start could not prove this home's binding before taking its lease, then could not read its lease before the 15-second window ended, so native OpenCode did not start. ${remedy} Home "C:\\\\Fixture-home"; last observed: Fixture fault.`,
     )
     // The unproved wording asserts nothing it did not observe.
     expect(text.bindingUnverified).not.toContain("held")
