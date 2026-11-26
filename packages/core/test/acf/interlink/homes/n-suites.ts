@@ -12,7 +12,7 @@ import type { Attempt, Pass } from "./cases"
 import { controlled, enrolledReference, escapeHelper, helperLaunch, liveIncarnation, peerHelper } from "./control"
 import { type FixtureEntry, type Home, type Homes, type Owned, until } from "./home"
 import { canonical, entry, hashFile, object, writeNew } from "./manifest"
-import type { scriptedModel } from "./model"
+import type { scriptedModel, Side } from "./model"
 import {
   accountIdentityProblem, alreadyPrivate, foreignState, freshGrants, hardLinkProblem, holderMismatches, leaseBusy, markerProblems, matchedObservation,
   nativeFolderRefusal, noMatch, nRows, receiptProblems,
@@ -117,7 +117,7 @@ function enrollRow(kit: NKit, home: Home) {
  * The vault's lease diagnostics (`<lease>.json` beside each lease lock, `network/store.ts` `writeDiagnostic`): what the
  * last holder of each home lease recorded. Diagnostic only; never ownership (`store.ts:921-923`).
  */
-async function leaseRecords(homes: Homes) {
+export async function leaseRecords(homes: Homes) {
   const leases = await canonical(path.join(homes.run.vault, "leases"), "folder")
   const names = (await readdir(leases)).filter((name) => name.endsWith(".json")).sort()
   return Promise.all(names.map(async (name) =>
@@ -176,7 +176,7 @@ export function unchanged(before: unknown, after: unknown) {
 }
 
 /** Require `unchanged`'s claim; returns the lease-lock bytes left unproved, as a fact ("none" when all were read). */
-function requireUnchanged(before: unknown, after: unknown, message: string) {
+export function requireUnchanged(before: unknown, after: unknown, message: string) {
   const compared = unchanged(before, after)
   requireFact(compared.unread.length === 0, `Not proved unchanged: these could not be read: ${compared.unread.join(", ")}`)
   requireFact(compared.equal, message)
@@ -232,7 +232,7 @@ const leased = (events: readonly Record<string, unknown>[] | undefined) =>
  * `peers` mode exists only on a home whose enrolment fact is present (`core/plugin.ts:58-87,1176-1185`); a home whose
  * fact is absent (a disable marker, or never enrolled) is read through `ownView`.
  */
-export async function ownLinks(home: Home, side: "a" | "b", model: Model, prefix: string) {
+export async function ownLinks(home: Home, side: Side, model: Model, prefix: string) {
   const caller = await session(home, `${prefix} Fixture`)
   let call = 0
   return until(async () => {

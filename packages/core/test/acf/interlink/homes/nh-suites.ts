@@ -1,0 +1,389 @@
+// CP-ocp-115 §9.1: CP-ocp-114 §14.21's H-NO-TEST-HOME rows on real homes. Every enrolled start runs the real managed
+// service in the ACF launcher's environment shape (no OPENCODE_TEST_HOME; the user profile a separate folder of the
+// run), so N's peer home comes from the enrollment reference alone. Every child is owned through `Homes`; every scored
+// value is an exact observation (cut streams fenced by a clock beacon, native status, lease probes by owned children,
+// stored files, exit codes and stderr). Pure operands are in `nh-operands.ts`.
+import { readFile } from "node:fs/promises"
+import path from "node:path"
+import type { NthSuite } from "../../../../../cli/script/interlink-homes-suites"
+import { requireFact } from "./assert"
+import type { Attempt, Pass } from "./cases"
+import { controlled, enrolledReference, holdLease, holdRegistryStopped, liveIncarnation, probeLease } from "./control"
+import { type Home, type Homes, type Owned } from "./home"
+import { entry, profileFolder, writeNew } from "./manifest"
+import type { scriptedModel, Side } from "./model"
+import { bindingCause, copyBesideCause } from "./n-operands"
+import { leaseRecords, ownLinks, requireUnchanged, thenCleanup, vaultFiles } from "./n-suites"
+import {
+  activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, c20Verdict, type Cut, environmentProblems, EXTRA_ACTIVE_STARTS,
+  fencedCuts, helperExitProblems, LEASE_WINDOW_MS, nthRows, storeBusyCause, type TimingSample, timingSample,
+} from "./nh-operands"
+import { CaseInconclusive, digest } from "./report"
+import { unprovedBoot } from "./tranche-operands"
+
+type Model = ReturnType<typeof scriptedModel>
+const windows = process.platform === "win32"
+const rows = nthRows(windows)
+
+/** What the CP-ocp-115 controller lends an H-NO-TEST-HOME suite. */
+export type NthKit = {
+  readonly homes: Homes
+  readonly model: Model
+  readonly attempt: Attempt
+  /** The stopped helper's enrolment, Windows through the fixture-ancestry child (N5's accountIdentity checked there). */
+  readonly enroll: (home: Home) => Promise<{ readonly result: unknown }>
+}
+
+const proved = <A>(value: A, observation: string, control: string, facts?: Pass["facts"]) =>
+  ({ value, proof: { observation, control, ...(facts ? { facts } : {}) } })
+const record = (homes: Homes, name: string, value: unknown) => writeNew(path.join(homes.run.privateDir, `${name}.json`), value)
+const problemsFact = (problems: readonly string[], what: string) => requireFact(!problems.length, `${what}: ${problems.join("; ")}`)
+
+/**
+ * One launcher-shaped start on the owned carrier: Windows with the fixture ancestry wrapper, Linux on the real ancestor
+ * walk. Returns at authenticated ready with the controller's spawn-to-ready span and the child's whole cut stream up
+ * to a clock beacon taken just after ready, so every cut it emitted by then is read; also the child's report of the
+ * environment native sees.
+ */
+async function shapedStart(homes: Homes, home: Home) {
+  const carrier = controlled(homes, { type: "boot", fixtureAncestry: windows }, { shape: "launcher" })
+  const from = performance.now()
+  const child = await homes.start(home, carrier)
+  const readyMs = performance.now() - from
+  requireFact(!windows || carrier.events.some((event) => event.type === "fixture-ancestry"),
+    "The Windows start did not acknowledge the fixture-ancestry wrapper")
+  const fence = await carrier.clockBeacon()
+  const cuts = fencedCuts(carrier.events, fence)
+  requireFact(cuts, "The start's cut stream before its fence is incomplete or out of order")
+  problemsFact(environmentProblems(carrier.events, profileFolder(homes.run)), "The child did not see the launcher's environment")
+  return { child, carrier, cuts, trace: bootTrace(cuts), readyMs: Math.round(readyMs), fence }
+}
+type Started = Awaited<ReturnType<typeof shapedStart>>
+
+/** The started child's cut stream as the carrier delivered it, for `unprovedBoot` and the records. */
+const cutEvents = (cuts: readonly Cut[]) => cuts.map((cut) => ({ type: "cut", ...cut }))
+
+/** The plain fixture provision: A (and B for the busy suite) created; A started and stopped unenrolled, writing its database. */
+async function provision(kit: NthKit, withB: boolean) {
+  const { homes, attempt, model } = kit
+  return attempt(rows.provision, async () => {
+    const a = await homes.create("FixtureA", homes.run.ports.a, model.config("a"))
+    const b = withB ? await homes.create("FixtureB", homes.run.ports.b, model.config("b")) : undefined
+    const first = await homes.start(a)
+    await homes.stop(first)
+    requireFact(!(await entry(a.reference)) && !(await entry(homes.run.vault)), "Plain provision must leave no enrollment")
+    return proved({ a, b }, "A's native CLI booted unenrolled in the fixture shape and stopped",
+      `No reference or vault before enrollment${withB ? "; B created only as the stopped anchor of the guard and lease holders" : ""}`)
+  })
+}
+
+async function enrolled(kit: NthKit, a: Home) {
+  return kit.attempt(rows.enrolled, async () => {
+    const { result } = await kit.enroll(a)
+    const value = await enrolledReference(kit.homes, a, result)
+    return proved(value, "The stopped helper enrolled A into the fresh vault, creating the account's identity (N5)",
+      "Its answer matched the stored reference; no enrolled start had run", { service: digest(value.service) })
+  })
+}
+
+/** Everything of A's in the vault a start could touch: the registry's bytes and every lease file, raw. */
+async function vaultState(homes: Homes) {
+  return {
+    registry: await vaultFiles(homes.run.vault),
+    leases: await vaultFiles(path.join(homes.run.vault, "leases")),
+    records: await leaseRecords(homes),
+  }
+}
+
+/**
+ * An active start of the enrolled home: its lease kept, the binding check's one window bound for C20, and its own
+ * links line on. Returns the start, running.
+ */
+async function activeStart(kit: NthKit, home: Home, side: Side, prefix: string, samples: TimingSample[], links = true) {
+  const started = await shapedStart(kit.homes, home)
+  problemsFact(activeProblems(started.trace), "The start was not an active, leased start")
+  const sample = timingSample(started.cuts)
+  samples.push(sample)
+  const own = links ? await ownLinks(home, side, kit.model, prefix) : undefined
+  requireFact(!own || own.links.type === "on", `The active start's links line read ${JSON.stringify(own?.links)}, not on`)
+  return { ...started, sample, own }
+}
+
+/** A launcher-shaped start that must come up natively with links off for `cause` well inside the lease window. */
+async function offStart(kit: NthKit, home: Home, side: Side, prefix: string, cause: string) {
+  const started = await shapedStart(kit.homes, home)
+  const from = performance.now()
+  const own = await ownLinks(home, side, kit.model, prefix)
+  const linksReadMs = started.readyMs + Math.round(performance.now() - from)
+  requireFact(own.links.type === "links-off" && own.links.cause === cause,
+    `The start's links line read ${JSON.stringify(own.links)}, not links off for ${JSON.stringify(cause)}`)
+  requireFact(started.readyMs < LEASE_WINDOW_MS, `Ready after ${started.readyMs} ms: not at once, inside the ${LEASE_WINDOW_MS} ms lease window`)
+  return { ...started, own, linksReadMs }
+}
+
+/** Stop a start through `Homes`; a graceful stop is exit 0 (`Homes.stop` refuses any other). */
+async function stopped(homes: Homes, child: Owned) {
+  await homes.stop(child)
+  return { exit: child.process.exitCode, signal: child.process.signalCode }
+}
+
+const runningRecord = (started: Started) => ({
+  pid: started.child.process.pid, birth: started.child.birth, readyMs: started.readyMs, trace: started.trace,
+  cuts: started.cuts, fence: started.fence,
+})
+
+async function noTestHome(kit: NthKit) {
+  const { homes, attempt, model } = kit
+  const { a } = await provision(kit, false)
+  await enrolled(kit, a)
+  const samples: TimingSample[] = []
+  const timed: { readonly row: string; readonly sample: TimingSample }[] = []
+  const sampled = (row: string, sample: TimingSample) => timed.push({ row, sample })
+
+  await attempt(rows.active, async () => {
+    const started = await activeStart(kit, a, "a", "FixtureNTHActive", samples)
+    sampled(rows.active.id, started.sample)
+    // A failure here leaves the start to `Homes.close`, which stops every child before anything else.
+    const live = { probe: await probeLease(homes, started.child, a, windows), records: await leaseRecords(homes) }
+    const exit = await stopped(homes, started.child)
+    const after = await probeLease(homes, a, a, windows)
+    await record(homes, "nth-active", { start: runningRecord(started), own: started.own, live, exit, after })
+    requireFact(live.probe.result === "held", "A's lease was not held while the active start ran")
+    requireFact(live.records.length === 1 && live.records[0]!.record.kind === "service" &&
+        live.records[0]!.record.pid === started.child.process.pid,
+      "A's lease diagnostic does not name the running start")
+    requireFact(after.result === "free", "A's lease was not free after the stop")
+    return proved(undefined,
+      "With no OPENCODE_TEST_HOME and the profile a separate folder, enrolled A started, kept its lease and read links on",
+      "An owned probe found the lease held while A ran (its diagnostic naming that start) and free after its graceful stop; " +
+        "the child itself reported the test home variable absent and its home folder the run's profile",
+      { readyMs: started.readyMs, probeWhileRunning: live.probe.result, probeAfterStop: after.result })
+  })
+
+  if (!windows)
+    await attempt(rows.activeOrdinary, async () => {
+      const child = await homes.start(a, homes.launcherStart())
+      const result = await thenCleanup(() => homes.stop(child), async () => {
+        // The started process's own environment, as the kernel holds it.
+        const environ = (await readFile(`/proc/${child.process.pid}/environ`, "utf8")).split("\0")
+        const value = (name: string) => environ.find((item) => item.startsWith(`${name}=`))?.slice(name.length + 1)
+        const own = await ownLinks(a, "a", model, "FixtureNTHOrdinary")
+        const probe = await probeLease(homes, child, a, windows)
+        return { testHome: environ.some((item) => item.startsWith("OPENCODE_TEST_HOME=")), home: value("HOME"), own, probe }
+      })
+      await record(homes, "nth-active-ordinary", { pid: child.process.pid, birth: child.birth, ...result })
+      requireFact(!result.testHome && result.home === profileFolder(homes.run), "The ordinary start's environment is not the launcher's shape")
+      requireFact(result.own.links.type === "on", `The ordinary start's links line read ${JSON.stringify(result.own.links)}`)
+      requireFact(result.probe.result === "held", "A's lease was not held while the ordinary start ran")
+      return proved(undefined, "The plain managed CLI start of enrolled A, launcher-shaped, kept its lease and read links on",
+        "Its own /proc environment had no OPENCODE_TEST_HOME and HOME the run's profile; an owned probe found the lease held",
+        { probeWhileRunning: result.probe.result })
+    })
+
+  await attempt(rows.copyBeside, async () => {
+    const { home: copy } = await homes.copy(a, "FixtureBeside", (config) => model.copyConfig(config, "a"))
+    // Linked first: after A's links line its address publication is done, so the registry has no other writer here.
+    const original = await activeStart(kit, a, "a", "FixtureNTHBesideOriginal", samples)
+    sampled(`${rows.copyBeside.id} (original)`, original.sample)
+    const result = await thenCleanup(() => homes.stop(original.child), async () => {
+      const before = await vaultState(homes)
+      const heldBefore = await probeLease(homes, original.child, a, windows)
+      const off = await offStart(kit, copy, "copy", "FixtureNTHBeside", copyBesideCause)
+      const exit = await stopped(homes, off.child)
+      const after = await vaultState(homes)
+      const heldAfter = await probeLease(homes, original.child, a, windows)
+      const still = await liveIncarnation(homes, original.child)
+      return { before, after, heldBefore, heldAfter, still, off, exit }
+    })
+    await record(homes, "nth-copy-beside", {
+      original: runningRecord(original), copy: runningRecord(result.off), own: result.off.own, linksReadMs: result.off.linksReadMs,
+      exit: result.exit, heldBefore: result.heldBefore, heldAfter: result.heldAfter, before: result.before, after: result.after,
+    })
+    problemsFact(beforeBindingProblems(result.off.trace), "The beside copy was not refused before the binding check")
+    requireFact(result.exit.exit === 0 && result.exit.signal === null, "The beside copy did not stop with exit 0")
+    requireFact(result.heldBefore.result === "held" && result.heldAfter.result === "held" &&
+        result.still.pid === original.child.process.pid, "The original was not the one live holder of its lease throughout")
+    const unproved = requireUnchanged(result.before, result.after, "The beside copy changed the vault's registry or a lease file")
+    return proved(undefined,
+      "A copy of A's folders beside it, on A's reference, started launcher-shaped while A ran: native on, links off at once " +
+        "with N's database detail, exit 0",
+      "Its cut stream shows no binding check and no lease; A stayed live holding its lease (owned probes before and after), " +
+        `and the registry and every lease file were unchanged (unproved held-lock bytes: ${unproved})`,
+      { readyMs: result.off.readyMs, linksReadMs: result.off.linksReadMs, exit: result.exit.exit ?? -1 })
+  })
+
+  await attempt(rows.copyNested, async () => {
+    const { home: nested } = await homes.copy(a, "FixtureNested", (config) => model.copyConfig(config, "a", "b"), [],
+      { within: a, port: "b" })
+    // The original stopped, its lease free: any lease attempt of the copy would show as a lock after its check.
+    const freeControl = await offStart(kit, nested, "b", "FixtureNTHNestedFree", bindingCause)
+    const freeExit = await stopped(homes, freeControl.child)
+    const original = await activeStart(kit, a, "a", "FixtureNTHNestedOriginal", samples)
+    sampled(`${rows.copyNested.id} (original)`, original.sample)
+    const result = await thenCleanup(() => homes.stop(original.child), async () => {
+      const before = await vaultState(homes)
+      const heldBefore = await probeLease(homes, original.child, a, windows)
+      const off = await offStart(kit, nested, "b", "FixtureNTHNested", bindingCause)
+      const exit = await stopped(homes, off.child)
+      const after = await vaultState(homes)
+      const heldAfter = await probeLease(homes, original.child, a, windows)
+      const still = await liveIncarnation(homes, original.child)
+      return { before, after, heldBefore, heldAfter, still, off, exit }
+    })
+    await record(homes, "nth-copy-nested", {
+      freeControl: { ...runningRecord(freeControl), own: freeControl.own, exit: freeExit },
+      original: runningRecord(original), copy: runningRecord(result.off), own: result.off.own, linksReadMs: result.off.linksReadMs,
+      exit: result.exit, heldBefore: result.heldBefore, heldAfter: result.heldAfter, before: result.before, after: result.after,
+      disabledResidual: "not set up: the original is not disabled",
+    })
+    problemsFact(bindingRefusedProblems(freeControl.trace, true), "With A's lease free, the nested copy was not refused at its binding check alone")
+    problemsFact(bindingRefusedProblems(result.off.trace, false), "While A ran, the nested copy was not refused at its binding check")
+    requireFact(freeExit.exit === 0 && result.exit.exit === 0 && result.exit.signal === null, "The nested copy did not stop with exit 0")
+    requireFact(result.heldBefore.result === "held" && result.heldAfter.result === "held" &&
+        result.still.pid === original.child.process.pid, "The original was not the one live holder of its lease throughout")
+    const unproved = requireUnchanged(result.before, result.after, "The nested copy changed the vault's registry or a lease file")
+    return proved(undefined,
+      "A copy nested inside A's home folder, on A's reference, started launcher-shaped while A ran: native on, links off at " +
+        "once at N1's binding check, exit 0",
+      "Its cut stream shows its one binding check completed and no lease kept; started with A stopped (A's lease free), no " +
+        "lock followed the check, so no lease was attempted; while A ran, A kept its lease (owned probes), and the " +
+        `registry and lease files were unchanged (unproved held-lock bytes: ${unproved}). The disabled-startup residual ` +
+        "is not set up (A is not disabled)",
+      { readyMs: result.off.readyMs, linksReadMs: result.off.linksReadMs, freeControlReadyMs: freeControl.readyMs })
+  })
+
+  let home = a
+  for (const [row, base] of [[rows.renamedData, "data"], [rows.renamedState, "state"]] as const) {
+    await attempt(row, async () => {
+      const renamed = await homes.renameRoot(home, base)
+      home = renamed
+      // A failure leaves the start to `Homes.close`, which stops every child and then moves the folder back.
+      const off = await offStart(kit, renamed, "a", `FixtureNTHRenamed${base}`, bindingCause)
+      const offExit = await stopped(homes, off.child)
+      home = await homes.restoreRoot(renamed)
+      const restored = await activeStart(kit, home, "a", `FixtureNTHRestored${base}`, samples)
+      sampled(`${row.id} (restored)`, restored.sample)
+      const restoredExit = await stopped(homes, restored.child)
+      await record(homes, `nth-renamed-${base}`, {
+        renamed: { folder: path.join(a.roots.home, `${base}-renamed`), ...runningRecord(off), own: off.own, exit: offExit },
+        restored: { ...runningRecord(restored), own: restored.own, exit: restoredExit },
+      })
+      problemsFact(bindingRefusedProblems(off.trace, true), `With its ${base} folder renamed, A was not refused at its binding check alone`)
+      return proved(undefined,
+        `A's ${base} folder renamed, the launcher pointed at the new name: native on, links off with N1's binding text, ` +
+          "before any lease",
+        `Its one binding check completed with A's lease free and no lock after it, so no lease was attempted; the text was ` +
+          `${JSON.stringify(off.own.links.type === "links-off" ? off.own.links.cause : "")}. Restored, A started active and linked`,
+        { readyMs: off.readyMs })
+    })
+  }
+
+  await attempt(rows.timing, async () => {
+    for (let index = 0; index < EXTRA_ACTIVE_STARTS; index++) {
+      const started = await activeStart(kit, home, "a", `FixtureNTHTiming${index}`, samples, false)
+      sampled(`${rows.timing.id} (extra ${index + 1})`, started.sample)
+      await stopped(homes, started.child)
+    }
+    const verdict = c20Verdict(samples)
+    await record(homes, "nth-c20-timing", {
+      bound: { spanMaxMs: 250, spanNoneMs: 1_000, holdBounded: false }, clock: "child monotonic, integer ms",
+      starts: timed, verdict,
+    })
+    if (verdict.result === "inconclusive") throw new CaseInconclusive(`C20: ${verdict.reason}`)
+    requireFact(verdict.result === "passed", `C20: ${verdict.reason}`)
+    return proved(undefined, `C20 on ${verdict.samples} active launcher-shaped starts: ${verdict.reason}`,
+      "Each window is one binding check, its completion and the one guard cut between them, in the child's own clock; " +
+        "the hold is reported, not bounded",
+      { samples: verdict.samples, spanMaxMs: verdict.spanMaxMs ?? -1, holdMaxMs: verdict.holdMaxMs ?? -1 })
+  })
+}
+
+async function noTestHomeBusy(kit: NthKit) {
+  const { homes, attempt } = kit
+  const { a, b } = await provision(kit, true)
+  await enrolled(kit, a)
+  const anchor = b!
+
+  await attempt(rows.busyFree, async () => {
+    const guard = await holdRegistryStopped(homes, anchor, windows, 60_000)
+    const result = await thenCleanup(() => guard.release(), async () => {
+      const started = await shapedStart(homes, a)
+      return thenCleanup(() => homes.stop(started.child), async () => {
+        const own = await ownLinks(a, "a", kit.model, "FixtureNTHBusyFree")
+        const probe = await probeLease(homes, started.child, a, windows)
+        return { started, own, probe }
+      })
+    })
+    const released = await guard.release()
+    const { started, own, probe } = result
+    const unproved = unprovedBoot(cutEvents(started.cuts))
+    const names = started.cuts.map((cut) => cut.name)
+    const first = started.cuts.find((cut) => cut.name === "n.store.binding-check")
+    const last = names.lastIndexOf("n.store.binding-check")
+    const taken = started.cuts.slice(last + 1).find((cut) => cut.name === "n.store.lock-acquired")
+    await record(homes, "nth-busy-free", {
+      guard: released, start: runningRecord(started), own, probe, unproved,
+      childClock: { firstCheckMono: first?.mono ?? null, leaseTakenMono: taken?.mono ?? null },
+    })
+    problemsFact(unproved.problems, "The start under the held guard was not N1's unproved, lease-fenced start")
+    requireFact(own.links.type === "links-off" && own.links.cause === storeBusyCause,
+      `The start's links line read ${JSON.stringify(own.links)}, not links off for store-busy`)
+    requireFact(probe.result === "free", "A's lease was not free after the unproved start let it go")
+    return proved(undefined,
+      "With the vault's registry guard held past the 2 s setup wait and no lease holder, A started natively with links off, store-busy",
+      `Its cut stream shows ${unproved.checks} busy binding checks, none completed, a lock taken after the last (the lease ` +
+        "fence) and no kept lease; an owned probe then found A's lease free while A ran",
+      { readyMs: started.readyMs, checks: unproved.checks,
+        checkToLeaseMs: first && taken ? taken.mono - first.mono : -1 })
+  })
+
+  await attempt(rows.busyHelper, async () => {
+    const hold = await holdLease(homes, anchor, a, windows, true, 90_000)
+    const exited = await thenCleanup(() => hold.release(), async () => {
+      const records = await leaseRecords(homes)
+      const diagnostic = records.find((item) => item.record.pid === hold.pid)?.record
+      requireFact(records.length === 1 && diagnostic && diagnostic.kind === "helper",
+        "A's one lease diagnostic does not name the owned helper-kind holder")
+      const carrier = controlled(homes, { type: "boot", fixtureAncestry: windows }, { shape: "launcher" })
+      const result = await homes.startToExit(a, carrier, 60_000)
+      const registered = await entry(a.registration)
+      const still = await liveIncarnation(homes, hold.child)
+      return { records, diagnostic, carrier, result, registered: registered !== undefined, still }
+    })
+    const released = await hold.release()
+    const { result, carrier } = exited
+    // The child has exited: its stream is what it delivered (no fence is possible after exit).
+    const names = carrier.events.filter((event) => event.type === "cut").map((event) => event.name)
+    await record(homes, "nth-busy-helper", {
+      hold: { pid: hold.pid, born: hold.born, holder: hold.holder, released }, diagnostic: exited.diagnostic,
+      start: { pid: result.child.process.pid, birth: result.child.birth, witness: result.witness, code: result.code,
+        stdout: result.stdout, stderr: result.stderr, endToEndMs: result.endToEndMs, events: carrier.events },
+      registered: exited.registered,
+    })
+    problemsFact(environmentProblems(carrier.events, profileFolder(homes.run)), "The child did not see the launcher's environment")
+    problemsFact(helperExitProblems(result, { home: a.roots.home, pid: hold.pid, diagnostic: exited.diagnostic! }),
+      "The start did not end in the lease deadline naming the helper")
+    requireFact(!exited.registered, "A native registration appeared while the helper held A's lease")
+    requireFact(names.includes("n.store.binding-check") && !names.includes("n.store.binding-checked") &&
+        !names.includes("n.lease.acquired"), "The start's cuts do not show busy binding checks and no kept lease")
+    requireFact(exited.still.pid === hold.pid, "The holder did not stay live through the start's window")
+    const retried = await activeStart(kit, a, "a", "FixtureNTHBusyRetry", [])
+    const retriedExit = await stopped(homes, retried.child)
+    await record(homes, "nth-busy-helper-retry", { ...runningRecord(retried), own: retried.own, exit: retriedExit })
+    return proved(undefined,
+      "With a helper-kind owned child holding A's lease and the registry guard, A's start registered nothing and ended in " +
+        "exit 75 after its 15 s window, naming that helper",
+      "The busy line repeats the lease's own diagnostic read just before and names the holder child's PID; released, the " +
+        "next launcher-shaped start kept its lease and read links on",
+      { exit: result.code, endToEndMs: Math.round(result.endToEndMs) })
+  })
+}
+
+export async function nthRun(suite: NthSuite, kit: NthKit) {
+  switch (suite) {
+    case "h-no-test-home":
+      return noTestHome(kit)
+    case "h-no-test-home-busy":
+      return noTestHomeBusy(kit)
+  }
+}
