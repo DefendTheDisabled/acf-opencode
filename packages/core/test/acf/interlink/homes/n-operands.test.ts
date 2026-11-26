@@ -77,8 +77,9 @@ test("the busy line: a missing or repeated tag, the ordinary unverified failure,
   const valid = text.busy(home, `another start, PID 1, started b, executable ${JSON.stringify(executable)}`)
   expect(() => parseBusy("The enrolled start failed")).toThrow("exactly one")
   expect(() => parseBusy(`${valid}\n${valid}`)).toThrow("exactly one")
-  // CP-ocp-114 row 141's ordinary failure carries no tag: never read as the 75 line.
-  expect(() => parseBusy(text.unverified(home, "a lease fault"))).toThrow("exactly one")
+  // CP-ocp-114 row 141's ordinary failures carry no tag: never read as the 75 line, after a held lease was seen or not.
+  expect(() => parseBusy(text.unverified(home, "a lease fault", true))).toThrow("exactly one")
+  expect(() => parseBusy(text.unverified(home, "a lease fault", false))).toThrow("exactly one")
   expect(() => parseBusy(valid.replace("Registration controls", "Registry controls"))).toThrow("template")
   expect(() => parseBusy(valid.replace("another start, PID", "a stranger, PID"))).toThrow("holder record")
   expect(() => parseBusy(valid.replace("PID 1", "PID 01"))).toThrow("holder record")
