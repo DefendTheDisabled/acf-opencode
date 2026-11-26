@@ -390,6 +390,14 @@ test("an unread reading is never equal bytes: only a lease lock's bytes may be l
     .toEqual(["/leases/home.json"])
   expect(unchanged(lease({ unread: "EBUSY" }), lease("bb")).equal).toBe(false)
   expect(unreadIn({ a: { unread: "X", other: 1 } })).toEqual([])
+  // A lock whose entry itself was unread (no size read) is not exempt: only a lock's bytes are.
+  const whole = { leases: { "home.lock": { unread: "EBUSY" } } }
+  expect(unchanged(whole, whole)).toEqual({ equal: true, unproved: [], unread: ["/leases/home.lock"] })
+  // Named held locks: the named one's bytes are exempt, another lock's unread bytes are not.
+  const two = (bytes: unknown) => ({ leases: { "home.lock": { size: 0, bytes }, "other.lock": { size: 0, bytes } } })
+  expect(unchanged(two({ unread: "EBUSY" }), two({ unread: "EBUSY" }), ["/leases/home.lock/bytes"]))
+    .toEqual({ equal: true, unproved: ["/leases/home.lock/bytes"], unread: ["/leases/other.lock/bytes"] })
+  expect(unchanged(lease({ unread: "EBUSY" }), lease({ unread: "EBUSY" }), ["/leases/home.lock/bytes"]).unread).toEqual([])
 })
 
 test.skipIf(process.platform !== "win32")("the controller reads a drive's own volume GUID, and refuses a path with no drive", () => {

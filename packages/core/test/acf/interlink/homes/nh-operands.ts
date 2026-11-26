@@ -97,21 +97,36 @@ export function fencedCuts(events: readonly Event[], fence: { readonly cursor: n
 /**
  * What a fenced boot's N path did, from its cut stream: binding checks begun (`binding-check`) and completed
  * (`binding-checked`, `network/store.ts:1003-1015`), whether it kept its lease (`n.lease.acquired`,
- * `server/src/interlink-peer.ts:110`), and the locks it took after its last completed check: on Windows only a lock
- * created exclusively fires (`store.win32.ts:184`), on Linux every successful lock (`store.posix.ts:332`); after the
- * check that is a lease (an attempt on a held lease fires nothing).
+ * `server/src/interlink-peer.ts:110`), and where every lock it took lies. The boot path has two lock sites, the lease
+ * (`store.ts:1069`) and the binding check's own guard (`store.ts:1005,1123`). On Windows only a lock created
+ * exclusively cuts (`store.win32.ts:184,460`): the lease's, never the existing-only guard's. On Linux every successful
+ * lock cuts (`store.posix.ts:332`), the guard's included. A failed attempt on a held lock cuts nothing on either.
  */
 export function bootTrace(cuts: readonly Cut[]) {
   const names = cuts.map((cut) => cut.name)
+  const check = names.indexOf("n.store.binding-check")
+  const end = check < 0 ? -1 : names.indexOf("n.store.binding-checked", check + 1)
   const lastChecked = names.lastIndexOf("n.store.binding-checked")
+  const leasedAt = names.indexOf("n.lease.acquired")
+  const locks = names.flatMap((name, index) => (name === "n.store.lock-acquired" ? [index] : []))
   return {
     checks: names.filter((name) => name === "n.store.binding-check").length,
     checked: names.filter((name) => name === "n.store.binding-checked").length,
-    leased: names.includes("n.lease.acquired"),
-    locksAfterCheck: lastChecked < 0 ? 0 : names.slice(lastChecked + 1).filter((name) => name === "n.store.lock-acquired").length,
+    leased: leasedAt >= 0,
+    /** Locks before the first binding check began; every lock, when none began. */
+    locksBeforeCheck: locks.filter((index) => check < 0 || index < check).length,
+    /** Locks inside the first check's window, up to the completion that ends it (none when it never completed). */
+    locksInWindow: end < 0 ? 0 : locks.filter((index) => index > check && index < end).length,
+    /** Locks after the last completed check. */
+    locksAfterCheck: lastChecked < 0 ? 0 : locks.filter((index) => index > lastChecked).length,
+    /** A lock between the last completed check and the kept lease's cut: the lease's own lock, seen as a cut. */
+    leaseLock: leasedAt >= 0 && locks.some((index) => index > lastChecked && index < leasedAt),
   }
 }
 export type BootTrace = ReturnType<typeof bootTrace>
+
+/** The lock cuts the binding check's own guard makes: one on Linux, none on Windows (see `bootTrace`). */
+export const guardLockCuts = (platform: NodeJS.Platform) => (platform === "win32" ? 0 : 1)
 
 /** An active start: one binding check, completed, and the lease kept. */
 export const activeProblems = (trace: BootTrace) => [
@@ -119,18 +134,34 @@ export const activeProblems = (trace: BootTrace) => [
   ...(trace.leased ? [] : ["the lease was not kept (no n.lease.acquired)"]),
 ]
 /**
- * A start refused at N1's binding check (a nested copy, a renamed data or state folder): its one check completed and
- * no lease was kept or, where `leaseFree`, even taken after it.
+ * The lock cut a lease taken on a free lease leaves, on this platform: an active start's lease lock seen between its
+ * completed check and its kept lease. The positive control for the refusals' "no lock" negatives.
  */
-export const bindingRefusedProblems = (trace: BootTrace, leaseFree: boolean) => [
+export const leaseLockProblems = (trace: BootTrace) =>
+  trace.leaseLock ? [] : ["no lock cut between the completed binding check and the kept lease: the lease's lock was not seen"]
+/**
+ * A start refused at N1's binding check (a nested copy, a renamed data or state folder): its one check completed, no
+ * lease kept, and no lock outside the check's window, before or after it; inside it, exactly the guard's own lock
+ * cuts for `platform`. With the start's lease free, a lease taken before or after the check would show as such a lock;
+ * with it held by another, an attempt cuts nothing, so the lock negatives then say only that no lock was taken.
+ */
+export const bindingRefusedProblems = (trace: BootTrace, platform: NodeJS.Platform) => [
   ...(trace.checks === 1 && trace.checked === 1 ? [] : [`binding checks begun ${trace.checks}, completed ${trace.checked}; expected one each`]),
   ...(trace.leased ? ["the lease was kept"] : []),
-  ...(leaseFree && trace.locksAfterCheck ? [`${trace.locksAfterCheck} lock(s) taken after the binding check: a lease attempt`] : []),
+  ...(trace.locksBeforeCheck ? [`${trace.locksBeforeCheck} lock(s) taken before the binding check`] : []),
+  ...(trace.locksAfterCheck ? [`${trace.locksAfterCheck} lock(s) taken after the binding check`] : []),
+  ...(trace.locksInWindow === guardLockCuts(platform) ? []
+    : [`${trace.locksInWindow} lock(s) inside the binding check's window; its own guard makes ${guardLockCuts(platform)} here`]),
 ]
-/** A start refused before N1's binding check (a beside copy at its database check): no check begun, no lease kept. */
+/**
+ * A start refused before N1's binding check (a beside copy at its database check): no check begun, no lease kept and
+ * no lock taken at all. With the original's lease held, an attempt on it would cut nothing: that no attempt was made
+ * follows from the source order (the database check precedes the lease), not from this stream.
+ */
 export const beforeBindingProblems = (trace: BootTrace) => [
   ...(trace.checks || trace.checked ? [`binding checks begun ${trace.checks}, completed ${trace.checked}; expected none`] : []),
   ...(trace.leased ? ["the lease was kept"] : []),
+  ...(trace.locksBeforeCheck ? [`${trace.locksBeforeCheck} lock(s) taken`] : []),
 ]
 
 /** One active start's C20 sample, or why its window is not one. */

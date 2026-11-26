@@ -166,18 +166,31 @@ export function unreadIn(value: unknown, at = ""): string[] {
 
 /**
  * Two snapshots compared for a refusal or read-only claim: equal, with every reading present on both sides. A failed
- * reading is never equal bytes. A lease lock's bytes may be unread while a live holder has it open: those are returned
- * as `unproved` (their names and sizes still compared); any other unread reading leaves the claim unproved.
+ * reading is never equal bytes. A lock's bytes may be unread while a live holder has it open exclusively (Windows,
+ * `store.win32.ts:455-480`): only its bytes, so its name and size were read and are compared, and those bytes are
+ * returned as `unproved`, never credited as equal. A lock whose entry itself is unread is not exempt. With `held` (the
+ * exact readings, `/leases/<name>.lock/bytes`, of locks a known live owned holder has open), only those are exempt.
+ * Any other unread reading leaves the claim unproved.
  */
-export function unchanged(before: unknown, after: unknown) {
+export function unchanged(before: unknown, after: unknown, held?: readonly string[]) {
   const unread = [...new Set([...unreadIn(before), ...unreadIn(after)])].sort()
-  const lock = (at: string) => /\.lock(?:\/bytes)?$/.test(at)
+  const lock = (at: string) => (held ? held.includes(at) : /\.lock\/bytes$/.test(at))
   return { equal: same(before, after), unproved: unread.filter(lock), unread: unread.filter((at) => !lock(at)) }
 }
 
+/**
+ * The exact reading of the lease lock the lease diagnostic names as held by the owned child `pid`: what `unchanged`
+ * may exempt for that holder. Refuses when not exactly one diagnostic names it.
+ */
+export async function heldLockReading(homes: Homes, pid: number) {
+  const named = (await leaseRecords(homes)).filter((item) => item.record.pid === pid)
+  requireFact(named.length === 1, `${named.length} lease diagnostics name the holder ${pid}; expected exactly one`)
+  return `/leases/${named[0]!.name.replace(/\.json$/, ".lock")}/bytes`
+}
+
 /** Require `unchanged`'s claim; returns the lease-lock bytes left unproved, as a fact ("none" when all were read). */
-export function requireUnchanged(before: unknown, after: unknown, message: string) {
-  const compared = unchanged(before, after)
+export function requireUnchanged(before: unknown, after: unknown, message: string, held?: readonly string[]) {
+  const compared = unchanged(before, after, held)
   requireFact(compared.unread.length === 0, `Not proved unchanged: these could not be read: ${compared.unread.join(", ")}`)
   requireFact(compared.equal, message)
   return compared.unproved.length ? compared.unproved.join(", ") : "none"

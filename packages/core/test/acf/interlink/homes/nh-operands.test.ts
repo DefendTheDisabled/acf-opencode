@@ -6,7 +6,7 @@ import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/netw
 import { homeEnv, homeRoots, launcherEnv, launcherShapeProblems, profileFolder } from "./manifest"
 import {
   activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, C20, c20Verdict, type Cut, environmentProblems, fencedCuts,
-  helperExitProblems, nthSchedule, storeBusyCause, TIMING_STARTS, timingSample, type TimingSample,
+  helperExitProblems, leaseLockProblems, nthSchedule, storeBusyCause, TIMING_STARTS, timingSample, type TimingSample,
 } from "./nh-operands"
 
 const windows = process.platform === "win32"
@@ -71,11 +71,19 @@ test("the launcher's shape: test home and config folder removed, profile separat
 const cut = (name: string, sequence: number, mono: number, action = "observe"): Cut => ({ name, sequence, mono, action })
 /** A stream from names and child-clock times, numbered from 1. */
 const stream = (...items: [string, number][]) => items.map(([name, mono], index) => cut(name, index + 1, mono))
-/** An active start on each platform: Linux's guard also cuts a lock (`store.posix.ts:332`), Windows' does not. */
+/**
+ * An active start on each platform: Linux's guards also cut a lock (`store.posix.ts:332`), Windows' do not; the lease's
+ * lock cuts on both (`store.win32.ts:184,460`). Later registry work takes a guard after the lease.
+ */
+const linuxOnly = (linux: boolean, item: [string, number]) => (linux ? [item] : [])
 const active = (linux: boolean) => stream(
-  ["n.store.lock-acquired", 1], ["n.store.binding-check", 10], ...(linux ? [["n.store.lock-acquired", 11] as [string, number]] : []),
+  ["n.store.binding-check", 10], ...linuxOnly(linux, ["n.store.lock-acquired", 11]),
   ["n.store.guard-acquired", 12], ["n.store.guard-tracked", 12], ["n.store.binding-checked", 15], ["n.store.lock-acquired", 16],
-  ["n.lease.acquired", 17], ["n.store.guard-acquired", 40], ["n.bootstrap.before-registry", 41])
+  ["n.lease.acquired", 17], ...linuxOnly(linux, ["n.store.lock-acquired", 39]), ["n.store.guard-acquired", 40], ["n.bootstrap.before-registry", 41])
+/** A start refused at its binding check, with `before` and `after` cuts around the check. */
+const refusedAt = (linux: boolean, before: [string, number][] = [], after: [string, number][] = []) => bootTrace(stream(
+  ...before, ["n.store.binding-check", 10], ...linuxOnly(linux, ["n.store.lock-acquired", 11]), ["n.store.guard-acquired", 11],
+  ["n.store.binding-checked", 13], ...after, ["k.open.before-cut", 20]))
 
 test("a boot's cut stream is read only when complete up to its fence", () => {
   const events = [{ type: "ready" }, ...active(true).map((item) => ({ type: "cut", ...item })), { type: "clock-beacon" }]
@@ -91,30 +99,57 @@ test("a boot's cut stream is read only when complete up to its fence", () => {
 
 test("an active start, a binding refusal and a refusal before the check: each shape, and each other's confusables", () => {
   for (const linux of [true, false]) {
+    const platform = linux ? "linux" : "win32"
     const trace = bootTrace(active(linux))
     expect(activeProblems(trace)).toEqual([])
-    expect(bindingRefusedProblems(trace, true).length).toBeGreaterThan(0)
+    expect(leaseLockProblems(trace)).toEqual([])
+    expect(bindingRefusedProblems(trace, platform).length).toBeGreaterThan(0)
     expect(beforeBindingProblems(trace).length).toBeGreaterThan(0)
+    // The lock instrument's positive: an active stream whose lease lock is not seen fails it, lease still kept.
+    const unseen = bootTrace(active(linux).filter((item) => !(item.name === "n.store.lock-acquired" && item.mono === 16)))
+    expect([activeProblems(unseen), leaseLockProblems(unseen).length]).toEqual([[], 1])
+    // Refused at the binding check: one check completed, nothing kept, only the guard's own lock (Linux) in the window.
+    const refused = refusedAt(linux)
+    expect(bindingRefusedProblems(refused, platform)).toEqual([])
+    expect(activeProblems(refused)).toEqual(["the lease was not kept (no n.lease.acquired)"])
+    // The review's confusable: the same refusal with a lock taken and let go before the check now fails, as does one after.
+    expect(bindingRefusedProblems(refusedAt(linux, [["n.store.lock-acquired", 5]]), platform))
+      .toEqual(["1 lock(s) taken before the binding check"])
+    expect(bindingRefusedProblems(refusedAt(linux, [], [["n.store.lock-acquired", 14]]), platform))
+      .toEqual(["1 lock(s) taken after the binding check"])
+    expect(bindingRefusedProblems(refusedAt(linux, [], [["n.store.lock-acquired", 14], ["n.lease.acquired", 15]]), platform))
+      .toEqual(["the lease was kept", "1 lock(s) taken after the binding check"])
+    // The other platform's window: a guard lock where none cuts, or none where one does.
+    expect(bindingRefusedProblems(refusedAt(!linux), platform))
+      .toEqual([`${linux ? 0 : 1} lock(s) inside the binding check's window; its own guard makes ${linux ? 1 : 0} here`])
+    // Refused before the check (a beside copy at its database check): no check, no lock at all.
+    const before = bootTrace(stream(["k.open.before-cut", 2]))
+    expect(beforeBindingProblems(before)).toEqual([])
+    expect(beforeBindingProblems(bootTrace(stream(["n.store.lock-acquired", 1], ["k.open.before-cut", 2])))).toEqual(["1 lock(s) taken"])
+    expect(bindingRefusedProblems(before, platform)).toContain("binding checks begun 0, completed 0; expected one each")
+    expect(beforeBindingProblems(refused)).toEqual(["binding checks begun 1, completed 1; expected none"])
   }
-  // Refused at the binding check, A's lease free: no lock after the check. Linux's guard lock inside the window is not one.
-  const refused = bootTrace(stream(["n.store.binding-check", 1], ["n.store.lock-acquired", 2], ["n.store.guard-acquired", 2],
-    ["n.store.binding-checked", 3], ["k.open.before-cut", 9]))
-  expect(bindingRefusedProblems(refused, true)).toEqual([])
-  expect(activeProblems(refused)).toEqual(["the lease was not kept (no n.lease.acquired)"])
-  // The same refusal followed by a lock: a lease attempt, refused only where the lease was free to show it.
-  const attempted = bootTrace([...stream(["n.store.binding-check", 1], ["n.store.binding-checked", 3]), cut("n.store.lock-acquired", 3, 4)])
-  expect(bindingRefusedProblems(attempted, true)).toEqual(["1 lock(s) taken after the binding check: a lease attempt"])
-  expect(bindingRefusedProblems(attempted, false)).toEqual([])
-  // Refused before the check (a beside copy at its database check): no check at all.
-  const before = bootTrace(stream(["n.store.lock-acquired", 1], ["k.open.before-cut", 2]))
-  expect(beforeBindingProblems(before)).toEqual([])
-  expect(bindingRefusedProblems(before, true)).toEqual(["binding checks begun 0, completed 0; expected one each"])
-  expect(beforeBindingProblems(refused)).toEqual(["binding checks begun 1, completed 1; expected none"])
+})
+
+test("the lock cuts the boot negatives read: two lock sites, the check's guard existing-only, Windows cutting only a created lock", async () => {
+  const store = await source("core/src/acf/interlink/network/store.ts")
+  expect(store.match(/this\.backend\.lock\(/g)?.length).toBe(2)
+  expect(store).toContain("releaseHandle = this.backend.lock(leasePath, !existingOnly)")
+  expect(store).toContain('const native = this.backend.lock(join(this.path, "registry.lock"), !existingOnly)')
+  const check = store.slice(store.indexOf("bindsBeforeLease(reference"), store.indexOf('this.controls.cut?.("binding-checked")'))
+  expect(check).toContain("this.guard(true)")
+  const win32 = await source("core/src/acf/interlink/network/store.win32.ts")
+  expect(win32).toContain('if (share === 0 && creation === 4) controls.cut?.("lock-acquired")')
+  expect(win32).toContain("return open(path, readAccess | writeAccess, 0, createLock ? 4 : 3, noReparse, sd)")
+  expect(win32.match(/open\([^)]*,\s*0,\s*4\s*,/g)).toBeNull()
+  const posix = await source("core/src/acf/interlink/network/store.posix.ts")
+  const lock = posix.slice(posix.indexOf("lock(path, createLock = true)"))
+  expect(lock.indexOf('controls.cut?.("lock-acquired")')).toBeGreaterThan(lock.indexOf("native.flock(fd, 2 | 4)"))
 })
 
 test("C20's binder: one check, its completion and its own guard between; later guards ignored; any ambiguity is no sample", () => {
   for (const linux of [true, false])
-    expect(timingSample(active(linux))).toEqual({ type: "sample", spanMs: 5, holdMs: 3, check: 2, checked: linux ? 6 : 5, guard: linux ? 4 : 3 })
+    expect(timingSample(active(linux))).toEqual({ type: "sample", spanMs: 5, holdMs: 3, check: 1, checked: linux ? 5 : 4, guard: linux ? 3 : 2 })
   const reasonOf = (sample: TimingSample) => (sample.type === "inconclusive" ? sample.reason : "a sample")
   // A busy retry (two checks), a missing completion, a guard only outside the window, two guards inside it.
   expect(reasonOf(timingSample(stream(["n.store.binding-check", 1], ["n.store.binding-check", 2], ["n.store.guard-acquired", 3],
