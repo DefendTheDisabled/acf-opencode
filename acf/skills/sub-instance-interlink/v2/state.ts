@@ -665,11 +665,8 @@ async function requireScratchPrivacy(parent: string, home: string): Promise<void
   } else if (process.platform === "win32") {
     // Every CLI/runner samples these boundaries independently; native HTTP callbacks can recheck the same paths many times.
     // Cache only this short-lived process's positive ACL sample. This is not a fence against ACL changes after a sample.
-    const unchecked = [
-      ...(folders.ancestor ? [{ folder: folders.ancestor, ancestor: true as const, key: `ancestor:${folders.ancestor}` }] : []),
-      ...[folders.base, folders.parent, folders.home].map((folder, index) => ({ folder, protectedRoot: index !== 2,
-        key: `${index === 2 ? "child" : "protected"}:${folder}` })),
-    ].filter(({ key }) => !provedPrivateWindows.has(key))
+    const unchecked = [folders.base, folders.parent, folders.home].map((folder, index) => ({ folder, protectedRoot: index !== 2,
+      key: `${index === 2 ? "child" : "protected"}:${folder}` })).filter(({ key }) => !provedPrivateWindows.has(key))
     if (unchecked.length) {
       await requirePrivateWindowsDirectories(unchecked)
       for (const { key } of unchecked) provedPrivateWindows.add(key)
