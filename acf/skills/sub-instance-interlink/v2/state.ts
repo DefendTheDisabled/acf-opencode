@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url"
 import { demand, record, sid, stable } from "./wire.ts"
 import { validateWatchWindow } from "../watch-window.ts"
 import { PowerShellPolicyError, requirePrivateWindowsDirectories, windowsProof } from "./windows.ts"
-import { type LinuxHost, assertLinuxHost, linuxEpoch, linuxProcess, linuxRecordVerdict, requireLinuxBaseAncestor, requireLocalLinuxPaths,
+import { type LinuxHost, assertLinuxHost, linuxEpoch, linuxProcess, linuxRecordVerdict, requireLinuxFoldersAbove, requireLocalLinuxPaths,
   requirePrivateLinuxRoot, validLinuxBootId, writerEpochVerdict } from "./linux.ts"
 
 export const DRIVER = fileURLToPath(new URL("../oc-interlink-v2.ts", import.meta.url))
@@ -647,31 +647,30 @@ export function validateHomeState(value: unknown): HomeState {
   demand(Object.keys(item).every((key) => ["schemaVersion", "home", "database", "revision", "current", "generations", "clients", "holds"].includes(key)), "unexpected home field")
   return item as HomeState
 }
-/** The folders a scratch home's privacy rests on, outermost first. The base and scratch parent are private; the folder
- * above the base is not (it can be a shared ACF folder), but whoever controls it can rename or replace the base, so it
- * is checked for that control. A base directly under a filesystem root has no such folder. */
-export function scratchBoundaries(parent: string, home: string): { ancestor?: string; base: string; parent: string; home: string } {
-  const base = dirname(parent)
-  demand(base !== parse(parent).root, `put ${SCRATCH_ROOT_ENV} inside a private base folder, not directly under the drive/filesystem root`)
-  const above = dirname(base)
-  return { ...(above === parse(base).root ? {} : { ancestor: above }), base, parent, home }
-}
 const provedPrivateWindows = new Set<string>()
 async function requireScratchPrivacy(parent: string, home: string): Promise<void> {
-  const folders = scratchBoundaries(parent, home)
+  const base = dirname(parent)
+  demand(base !== parse(parent).root, `put ${SCRATCH_ROOT_ENV} inside a private base folder, not directly under the drive/filesystem root`)
   if (process.platform === "linux") {
-    if (folders.ancestor) await requireLinuxBaseAncestor(folders.ancestor)
-    for (const folder of [folders.base, folders.parent, folders.home]) await requirePrivateLinuxRoot(folder)
+    // The base's own verdicts come first: on a Windows drive such as /mnt/c the filesystem is the reason to report, not
+    // the permissions of the folders above it.
+    for (const folder of [base, parent, home]) await requirePrivateLinuxRoot(folder)
+    await requireLinuxFoldersAbove(base)
   } else if (process.platform === "win32") {
     // Every CLI/runner samples these boundaries independently; native HTTP callbacks can recheck the same paths many times.
     // Cache only this short-lived process's positive ACL sample. This is not a fence against ACL changes after a sample.
-    const unchecked = [folders.base, folders.parent, folders.home].map((folder, index) => ({ folder, protectedRoot: index !== 2,
+    const unchecked = [base, parent, home].map((folder, index) => ({ folder, protectedRoot: index !== 2,
       key: `${index === 2 ? "child" : "protected"}:${folder}` })).filter(({ key }) => !provedPrivateWindows.has(key))
     if (unchecked.length) {
       await requirePrivateWindowsDirectories(unchecked)
       for (const { key } of unchecked) provedPrivateWindows.add(key)
     }
   }
+}
+// A privacy refusal says how to set the folders up, not only what is wrong.
+const scratchSetupRefusal = (error: unknown): never => {
+  if (error instanceof PowerShellPolicyError || !(error instanceof Error)) throw error
+  throw new Error(`${error.message} Set up the scratch folders as "Owned scratch homes" in the sub-instance-interlink skill's references/instance-lifecycle-v2.md shows, or set ${SCRATCH_ROOT_ENV} to a scratch parent inside a private base of your own.`)
 }
 export async function scratchHome(home: string, database?: string): Promise<{ home: string; database: string }> {
   demand(isLocalAbsolute(home), `explicit labeled direct child of ${SCRATCH_ROOT_ENV} required; owned home cannot become external`)
@@ -680,7 +679,7 @@ export async function scratchHome(home: string, database?: string): Promise<{ ho
   home = await authorityPath(home)
   demand(exactPath(dirname(home), parent),
     `explicit labeled direct child of ${SCRATCH_ROOT_ENV} required; owned home cannot become external`)
-  if (process.env[TEST_MODE_ENV] !== "1") await requireScratchPrivacy(parent, home)
+  if (process.env[TEST_MODE_ENV] !== "1") await requireScratchPrivacy(parent, home).catch(scratchSetupRefusal)
   const markerPath = join(home, "test-root-owner.json")
   await noRedirect(markerPath)
   if (process.platform === "linux") await requireLocalLinuxPaths([markerPath])
