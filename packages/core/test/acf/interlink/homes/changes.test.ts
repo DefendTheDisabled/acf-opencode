@@ -5,7 +5,7 @@ import { expect, test } from "bun:test"
 import { link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { Homes } from "./home"
+import { type Home, Homes } from "./home"
 import { canonical, canonicalDatabase, entry, registerSecondName, releaseSecondName, type Run } from "./manifest"
 import { modelConfig } from "./model"
 import { nativeRootEntries, thenCleanup } from "./n-suites"
@@ -243,6 +243,101 @@ test("a changed service config is held too: the rename's undo writes only over e
     // Held where it is: nothing moved and the changed file is untouched.
     expect(await names(run.root)).toEqual(["FixtureB", "FixtureMoved"])
     expect(await readFile(renamed.serviceConfig, "utf8")).toBe("{}\n")
+  })
+})
+
+/** One open rename of A's whole home or of its data folder, with what its undo touches. */
+async function renamedFor(homes: Homes, a: Home, kind: "home" | "data") {
+  if (kind === "home") {
+    const renamed = await homes.renameHome(a, "FixtureMoved")
+    return { config: renamed.serviceConfig, moved: renamed.roots.home, first: a.roots.home, restore: () => homes.renameHome(renamed, "FixtureA") }
+  }
+  const renamed = await homes.renameRoot(a, "data")
+  const first = path.join(a.roots.home, "data")
+  return { config: renamed.serviceConfig, moved: `${first}-renamed`, first, restore: () => homes.restoreRoot(renamed) }
+}
+
+for (const kind of ["home", "data"] as const)
+  test(`a ${kind} rename's undo re-proves its saved config's object before any move or write; a same-byte confusable is held with no effect`, async () => {
+    await using(async ({ parent, homes, a }) => {
+      const original = await readFile(a.serviceConfig, "utf8")
+      const undo = await renamedFor(homes, a, kind)
+      const written = await readFile(undo.config, "utf8")
+      expect(written).not.toBe(original)
+      const aside = `${undo.config}.aside`
+      const outside = path.join(parent, "Fixture-elsewhere")
+      await mkdir(outside)
+      const sentinel = path.join(outside, path.basename(undo.config))
+      /** Held: the undo refused, the folder is still at its new name, and neither the owned file nor the sentinel changed. */
+      const held = async (owned: string) => {
+        expect(await undo.restore().then(() => "restored", (error: Error) => error.message)).not.toBe("restored")
+        expect([await entry(undo.moved) !== undefined, await entry(undo.first) !== undefined]).toEqual([true, false])
+        expect([await readFile(owned, "utf8"), await readFile(sentinel, "utf8")]).toEqual([written, written])
+      }
+      // A same-byte file outside the home given the config's name as its second name (the review's case).
+      await rename(undo.config, aside)
+      await writeFile(sentinel, written)
+      await link(sentinel, undo.config)
+      await held(aside)
+      await unlink(undo.config)
+      // A distinct plain one-link file with the same bytes at the config's name: only the object identity tells it apart.
+      await writeFile(undo.config, written)
+      await held(aside)
+      await unlink(undo.config)
+      await rename(aside, undo.config)
+      // The owned config itself, given a second name outside the home: the right object, but no longer one link.
+      const second = path.join(parent, "Fixture-second-name.json")
+      await link(undo.config, second)
+      expect(await undo.restore().then(() => "restored", (error: Error) => error.message)).toContain("one link")
+      expect([await entry(undo.moved) !== undefined, await readFile(second, "utf8")]).toEqual([true, written])
+      await unlink(second)
+      // The config's folder replaced by a link to an outside folder holding a same-byte file of the config's name.
+      const folder = path.dirname(undo.config)
+      await rename(folder, `${folder}-aside`)
+      await symlink(outside, folder, windows ? "junction" : "dir")
+      expect(await undo.restore().then(() => "restored", (error: Error) => error.message)).toContain("Linked path")
+      expect([await entry(undo.moved) !== undefined, await readFile(sentinel, "utf8")]).toEqual([true, written])
+      await (windows ? rmdir(folder) : unlink(folder))
+      await rename(`${folder}-aside`, folder)
+      // The valid case: the owned, unchanged one-link file. Restored, and the sentinel never written.
+      expect(await undo.restore()).toBe(a)
+      expect([await readFile(a.serviceConfig, "utf8"), await entry(undo.moved), await readFile(sentinel, "utf8")])
+        .toEqual([original, undefined, written])
+    })
+  })
+
+for (const kind of ["home", "data"] as const)
+  test(`a ${kind} rename's undo interrupted after the move back: a retry restores only the config, through its object`, async () => {
+    await using(async ({ homes, a, journal }) => {
+      const original = await readFile(a.serviceConfig, "utf8")
+      const undo = await renamedFor(homes, a, kind)
+      const written = await readFile(undo.config, "utf8")
+      // The folder moved back, as the undo does first; the write that follows it never happened.
+      await rename(undo.moved, undo.first)
+      expect(await readFile(a.serviceConfig, "utf8")).toBe(written)
+      expect(await undo.restore()).toBe(a)
+      expect(await readFile(a.serviceConfig, "utf8")).toBe(original)
+      expect((await journal()).at(-1)?.phase).toBe("undone")
+    })
+  })
+
+test("a folder rename's undo re-proves the home it was made in: the moved folder inside another folder at that name is held", async () => {
+  await using(async ({ homes, a }) => {
+    const renamed = await homes.renameRoot(a, "state")
+    const home = a.roots.home
+    const aside = `${home}-aside`
+    // A's home moved aside and a new folder made at its name, holding the very renamed folder object.
+    await rename(home, aside)
+    await mkdir(home)
+    await rename(path.join(aside, "state-renamed"), path.join(home, "state-renamed"))
+    expect(await homes.restoreRoot(renamed).then(() => "restored", (error: Error) => error.message)).toContain("no longer the folder")
+    expect([await entry(path.join(home, "state-renamed")) !== undefined, await entry(path.join(home, "state"))]).toEqual([true, undefined])
+    // As it was: the undo goes through.
+    await rename(path.join(home, "state-renamed"), path.join(aside, "state-renamed"))
+    await rmdir(home)
+    await rename(aside, home)
+    expect(await homes.restoreRoot(renamed)).toBe(a)
+    expect(await entry(path.join(home, "state-renamed"))).toBeUndefined()
   })
 })
 

@@ -1,6 +1,7 @@
 // Controller-side only. The ordinary lane invokes the prepared native CLI, not a server import.
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { appendFile, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
+import { constants } from "node:fs"
+import { appendFile, type FileHandle, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rmdir, symlink, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -444,6 +445,17 @@ export class ForcedFixtureStop extends Error {}
 
 type Identity = { readonly dev: bigint; readonly ino: bigint }
 
+async function identityOf(file: string): Promise<Identity> {
+  const { dev, ino } = await lstat(file, { bigint: true })
+  return { dev, ino }
+}
+
+/**
+ * A rename's saved service config: its bytes before and after the rename, and the one file object holding them (a
+ * rewrite keeps the object), which every later read or write through the saved path must prove it reached.
+ */
+type SavedConfig = { readonly original: string; readonly written: string; readonly object: Identity }
+
 /**
  * A journaled fixture filesystem change of N's suites, open until exactly undone. `made`: its link exists (a rename
  * finds its folder by object identity instead, at whichever journaled name holds it).
@@ -456,7 +468,9 @@ type Change = { readonly seq: number; made: boolean } & (
       readonly through: string | undefined
       /** The undo's own temporary name (a case-only restore), recorded before the folder moves there. */
       restoring?: string
-      readonly config: { readonly original: string; readonly written: string }
+      readonly config: SavedConfig
+      /** The run root folder object every journaled name is in. */
+      readonly parent: Identity
     }
   | { readonly kind: "alias"; readonly alias: Home; readonly target: Home }
   /**
@@ -469,7 +483,9 @@ type Change = { readonly seq: number; made: boolean } & (
       readonly to: Home
       readonly base: "data" | "state"
       readonly object: Identity
-      readonly config?: { readonly original: string; readonly written: string }
+      /** The home folder object the base folder was renamed in. */
+      readonly parent: Identity
+      readonly config?: SavedConfig
     }
   | { readonly kind: "second-name"; readonly home: Home; readonly database: string; readonly second: string }
   /**
@@ -1232,6 +1248,13 @@ export class Homes {
     await this.#journal(change, "undone")
   }
 
+  /** A rename's saved config, recorded before its effect: the canonical one-link file, its object and its bytes. */
+  async #saved(home: Home, written: string): Promise<SavedConfig> {
+    await canonical(home.serviceConfig, "file")
+    const object = await identityOf(home.serviceConfig)
+    return { original: await this.#ownedConfig(home.serviceConfig, object, async (_, bytes) => bytes), written, object }
+  }
+
   /** Whether `place` holds the home's own folder object under exactly that on-disk name. */
   async #holds(place: string | undefined, known: Identity) {
     if (place === undefined || !(await entry(place))) return false
@@ -1252,20 +1275,61 @@ export class Homes {
     return true
   }
 
+  /**
+   * A rename's saved service config, reached only as the very file object the rename recorded: its path canonical (no
+   * linked component, a plain file with one link), then opened, and the open file proved that object with one link
+   * before its bytes are read, so `use` reads and writes exactly it. A second name, a link or a same-byte file reached
+   * through another name is refused here, before any read through it or any write.
+   */
+  async #ownedConfig<T>(file: string, known: Identity, use: (handle: FileHandle, bytes: string) => Promise<T>) {
+    await canonical(file, "file")
+    const handle = await open(file, process.platform === "win32" ? "r+" : constants.O_RDWR | constants.O_NOFOLLOW)
+    try {
+      const info = await handle.stat({ bigint: true })
+      if (!info.isFile() || info.nlink !== 1n || info.dev !== known.dev || info.ino !== known.ino)
+        throw new Error("The saved service config is no longer the rename's own one-link file")
+      return await use(handle, await handle.readFile("utf8"))
+    } finally {
+      await handle.close()
+    }
+  }
+
+  /**
+   * Rewrite a rename's saved service config from `from` to `to` through its proved object (`#ownedConfig`). Already `to`
+   * is done (a retry after an interruption); any other bytes are held with no write.
+   */
+  async #rewriteConfig(file: string, config: SavedConfig, from: string, to: string) {
+    await this.#ownedConfig(file, config.object, async (handle, bytes) => {
+      if (bytes === to) return
+      if (bytes !== from) throw new Error("The saved service config is not what the rename wrote")
+      const written = Buffer.from(to, "utf8")
+      await handle.truncate(0)
+      await handle.write(written, 0, written.length, 0)
+      await handle.sync()
+    })
+  }
+
+  /** The saved config's bytes, through its proved object, when they are the rename's own (written or original). */
+  async #savedConfig(file: string, config: SavedConfig, held: string) {
+    const bytes = await this.#ownedConfig(file, config.object, async (_, read) => read)
+    if (bytes !== config.written && bytes !== config.original) throw new Error(held)
+    return bytes
+  }
+
   async #unrename(change: Extract<Change, { kind: "rename" }>) {
     const known = this.#identities.get(change.to) ?? this.#identities.get(change.from)
     if (!known) throw new Error("No recorded folder object for the renamed home")
     const first = change.from.roots.home
+    // Before any effect, every object the undo will touch is re-proved: the run root the names are in, the moved folder
+    // at one journaled name, and the saved config at that folder's current name. Anything unexpected is held as it is.
+    if (!(await this.#holds(this.run.root, change.parent))) throw new Error("The run root is no longer the folder the home was renamed in")
     const at = await (async () => {
       for (const place of [change.to.roots.home, change.through, change.restoring, first])
         if (await this.#holds(place, known)) return place
     })()
     if (!at) throw new Error("The renamed folder is not at any name its journal gives")
-    // The saved service config, checked where it is before anything moves: exactly what the rename wrote, or the
-    // original. Anything else is held with the folder where it is.
-    const config = await readFile(path.join(at, path.relative(first, change.from.serviceConfig)), "utf8")
-    if (config !== change.config.written && config !== change.config.original)
-      throw new Error("The renamed home's service config is not what the rename wrote")
+    await this.#savedConfig(path.join(at, path.relative(first, change.from.serviceConfig)), change.config,
+      "The renamed home's service config is not what the rename wrote")
     if (at !== first) {
       const through = (await this.#slot(at, first, known)) ? path.join(this.run.root, `${change.from.name}-restore-${randomUUID()}`) : undefined
       // A retry (or `close`'s report) must find the folder at this name if the second hop fails.
@@ -1276,8 +1340,9 @@ export class Homes {
         await rename(through, first)
       } else await rename(at, first)
     }
-    // Its original bytes again, only over exactly what the rename wrote.
-    if (config === change.config.written) await writeFile(change.from.serviceConfig, change.config.original, { flag: "w", mode: 0o600 })
+    // Its original bytes again, only over exactly what the rename wrote, through the proved object again at the first
+    // name: a retry after an interruption between the move back and this write starts here.
+    await this.#rewriteConfig(change.from.serviceConfig, change.config, change.config.written, change.config.original)
     this.#homes.delete(change.to)
     this.#homes.add(change.from)
     this.#identities.delete(change.to)
@@ -1323,28 +1388,30 @@ export class Homes {
     if (!this.#homes.has(home) || this.#aliases.has(home) || [...this.#aliases.values()].includes(home) || home.s74Project)
       throw new Error("Only a home created here, with no alias, can be renamed")
     await this.assertStopped(home)
-    await verifyHome(this.run, home)
     const roots = homeRoots(this.run.root, name)
     const back = this.#open.find((item): item is Extract<Change, { kind: "rename" }> =>
       item.kind === "rename" && item.to === home && item.from.roots.home === roots.home)
+    // The undo re-proves everything it touches itself, wherever an interrupted earlier undo left the folder.
     if (back) {
       await this.#settle(back)
       return back.from
     }
+    await verifyHome(this.run, home)
     const known = this.#identities.get(home)
     if (!known || roots.home === home.roots.home) throw new Error("The new home name is not free")
     const through = (await this.#slot(home.roots.home, roots.home, known))
       ? path.join(this.run.root, `${home.name}-rename-${randomUUID()}`) : undefined
     const renamed = this.#named(home, name, roots)
     const service = { hostname: "127.0.0.1", port: home.port, password: home.password, env: { OPENCODE_DB: roots.database } }
-    const config = { original: await readFile(home.serviceConfig, "utf8"), written: `${JSON.stringify(service, null, 2)}\n` }
-    const change = await this.#plan<Extract<Change, { kind: "rename" }>>({ kind: "rename", from: home, to: renamed, through, config })
+    const config = await this.#saved(home, `${JSON.stringify(service, null, 2)}\n`)
+    const parent = await identityOf(this.run.root)
+    const change = await this.#plan<Extract<Change, { kind: "rename" }>>({ kind: "rename", from: home, to: renamed, through, config, parent })
     change.made = true
     if (through) {
       await rename(home.roots.home, through)
       await rename(through, roots.home)
     } else await rename(home.roots.home, roots.home)
-    await writeFile(renamed.serviceConfig, config.written, { flag: "w", mode: 0o600 })
+    await this.#rewriteConfig(renamed.serviceConfig, config, config.original, config.written)
     this.#homes.delete(home)
     this.#homes.add(renamed)
     // The same folder object under its new name: what binds the home's helpers from here on.
@@ -1401,15 +1468,14 @@ export class Homes {
       : { ...home.roots, state: root })
     const renamed = this.#named(home, home.name, roots)
     const service = { hostname: "127.0.0.1", port: home.port, password: home.password, env: { OPENCODE_DB: roots.database } }
-    const config = base === "data"
-      ? { original: await readFile(home.serviceConfig, "utf8"), written: `${JSON.stringify(service, null, 2)}\n` }
-      : undefined
+    const config = base === "data" ? await this.#saved(home, `${JSON.stringify(service, null, 2)}\n`) : undefined
+    const parent = await identityOf(home.roots.home)
     const change = await this.#plan<Extract<Change, { kind: "root-rename" }>>({
-      kind: "root-rename", from: home, to: renamed, base, object: { dev, ino }, ...(config ? { config } : {}),
+      kind: "root-rename", from: home, to: renamed, base, object: { dev, ino }, parent, ...(config ? { config } : {}),
     })
     await rename(from, to)
     change.made = true
-    if (config) await writeFile(renamed.serviceConfig, config.written, { flag: "w", mode: 0o600 })
+    if (config) await this.#rewriteConfig(renamed.serviceConfig, config, config.original, config.written)
     this.#homes.delete(home)
     this.#homes.add(renamed)
     // The home folder itself did not move: the same object binds its helpers.
@@ -1430,31 +1496,26 @@ export class Homes {
   }
 
   /**
-   * The renamed folder back to its first name: still the very object at the new name, the first name free, and the
-   * saved service config exactly what the rename wrote (or still the original). Anything else is held where it is.
+   * The renamed folder back to its first name. Before any effect: the home it was renamed in is still that plain folder
+   * object at its name, the moved folder is the recorded object at one of its two names (plain, at exactly that name),
+   * the first name is free, and the saved service config is the rename's own file holding what the rename wrote (or
+   * still the original). Anything else is held where it is. A retry after the move back restores only the config.
    */
   async #unrenameRoot(change: Extract<Change, { kind: "root-rename" }>) {
     const from = path.join(change.from.roots.home, change.base)
     const to = `${from}-renamed`
     if (change.made) {
-      if (await entry(to)) {
-        const now = await lstat(to, { bigint: true })
-        if (now.isSymbolicLink() || !now.isDirectory() || now.dev !== change.object.dev || now.ino !== change.object.ino ||
-            (await realpath(to)) !== to)
-          throw new Error("The renamed folder's name now holds another object")
+      if (!(await this.#holds(change.from.roots.home, change.parent)))
+        throw new Error("The renamed folder's home is no longer the folder it was renamed in")
+      const at = (await this.#holds(to, change.object)) ? to : (await this.#holds(from, change.object)) ? from : undefined
+      if (!at) throw new Error("The renamed folder is at neither name")
+      if (change.config)
+        await this.#savedConfig(change.from.serviceConfig, change.config, "The saved service config is not what the folder rename wrote")
+      if (at === to) {
         if (await entry(from)) throw new Error("The folder's first name is taken")
-        if (change.config) {
-          const saved = await readFile(change.from.serviceConfig, "utf8")
-          if (saved !== change.config.written && saved !== change.config.original)
-            throw new Error("The saved service config is not what the folder rename wrote")
-        }
         await rename(to, from)
-      } else {
-        const now = await lstat(from, { bigint: true })
-        if (now.dev !== change.object.dev || now.ino !== change.object.ino) throw new Error("The renamed folder is at neither name")
       }
-      if (change.config && (await readFile(change.from.serviceConfig, "utf8")) === change.config.written)
-        await writeFile(change.from.serviceConfig, change.config.original, { flag: "w", mode: 0o600 })
+      if (change.config) await this.#rewriteConfig(change.from.serviceConfig, change.config, change.config.written, change.config.original)
     }
     this.#homes.delete(change.to)
     this.#homes.add(change.from)
