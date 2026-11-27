@@ -94,7 +94,7 @@ import {
   type PendingAsk,
   type PendingItem,
 } from "./pending-asks"
-import { UserTaskReplyLine, UserTasksLink, UserTasksList } from "./user-tasks"
+import { UserTaskReplyLine, UserTasksLink, UserTasksList, useUserTaskFormCopy } from "./user-tasks"
 import {
   DialogUserTasks,
   useGoToUserTask,
@@ -347,6 +347,8 @@ export function Session(props: {
       .flatMap((sessionID) => data.session.form.list(sessionID) ?? [])
       .concat(data.session.form.list("global", location()) ?? []),
   )
+  // ACF CP-ocp-123 4.12h: the form shown in the composer's place, with a User Task's explanation sized to the layout.
+  const formCopy = useUserTaskFormCopy(() => forms()[0])
   const pendingUsers = createMemo(() =>
     data.session.pending.list(route.sessionID).flatMap((item) => (item.type === "user" ? [item] : [])),
   )
@@ -2034,7 +2036,15 @@ export function Session(props: {
             <Show when={session()?.parentID}>
               <SubagentHeader sessionID={route.sessionID} width={contentWidth()} />
             </Show>
-            <box flexGrow={1} minHeight={0} position="relative">
+            <box
+              flexGrow={1}
+              minHeight={0}
+              position="relative"
+              // ACF CP-ocp-123 4.12h: the transcript's height is the space a User Task form's explanation may use.
+              onSizeChange={function (this: BoxRenderable) {
+                formCopy.transcript(this.height)
+              }}
+            >
               <scrollbox
                 ref={(r) => {
                   scroll = r
@@ -2168,7 +2178,20 @@ export function Session(props: {
                       const form = forms()[0]
                       return form ? (
                         <InteractivityProvider enabled={!sessionWindow.isOpen()}>
-                          <FormPrompt form={form} />
+                          {/* ACF CP-ocp-123 4.12h: a User Task's form shows as much of its explanation as fits;
+                              still keyed by the form's ID, so only its description changes. */}
+                          <box
+                            onSizeChange={function (this: BoxRenderable) {
+                              formCopy.box(form.id, this.width)
+                            }}
+                          >
+                            <FormPrompt
+                              form={(() => {
+                                const copy = formCopy.form()
+                                return copy?.id === form.id ? copy : form
+                              })()}
+                            />
+                          </box>
                         </InteractivityProvider>
                       ) : null
                     }}

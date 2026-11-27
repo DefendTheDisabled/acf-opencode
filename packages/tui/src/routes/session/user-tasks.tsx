@@ -1,10 +1,12 @@
 // ACF CP-ocp-121 C19, C22: above the composer, the strip (open User Tasks of other sessions) and the bubble (this
 // session's), informational rather than a warning; and the sent row's link to the list. A row is "go to message";
-// "+N more", or either line when the terminal is short, opens the list. CP-ocp-123 4.12b: the reply line.
-import { createSignal, For, Show } from "solid-js"
+// "+N more", or either line when the terminal is short, opens the list. CP-ocp-123 4.12b: the reply line; 4.12h: the
+// form's explanation, sized to the layout.
+import { createMemo, createSignal, For, Show } from "solid-js"
 import { useRenderer } from "@opentui/solid"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
-import { useData } from "../../context/data"
+import { useData, type FormWithLocation } from "../../context/data"
+import { USER_TASK_FORM_RESERVE, USER_TASK_TRANSCRIPT_FLOOR, userTaskFormCopy } from "../../util/user-task-form"
 import { useSessionTabs } from "../../context/session-tabs"
 import { useTheme } from "../../context/theme"
 import { SplitBorder } from "../../ui/border"
@@ -151,6 +153,60 @@ export function UserTaskReplyLine(props: { subject: string; onLeave: () => void 
 }
 
 /** The verified User Task sent row's recipient: it opens the list, since the user has no session to open (C22). */
+/**
+ * CP-ocp-123 4.12h: the root view's form, with a User Task's explanation sized to the space the layout leaves. The
+ * view reports the transcript box's height and the form box's width as they lay out. One measurement is taken with
+ * the copy then shown, so the transcript's height plus the rows that copy adds is what the region holds whatever the
+ * copy: it moves only when a sibling, the terminal or the form changes, and the next copy settles in one step. Reports
+ * are applied after the layout pass that made them, never during it. The width counts only once this form's own box
+ * has been measured, so a form's first frame adds no rows. Only the field's description changes: the view keeps
+ * keying the form by its ID, so its answers and draft stay.
+ */
+export function useUserTaskFormCopy(form: () => FormWithLocation | undefined) {
+  const shown = { added: 0, pending: false, height: undefined as number | undefined }
+  const measured = { width: undefined as { id: string; width: number } | undefined }
+  const [space, setSpace] = createSignal<number>()
+  const [width, setWidth] = createSignal<{ id: string; width: number }>()
+  const flush = () => {
+    shown.pending = false
+    // The box reports one row when the layout gives it none, and a region overflowing below it reports nothing more,
+    // so at that floor the copy adds none for the frame; the next measurement, taken without it, is exact. The reserve
+    // keeps the transcript above the floor whenever a copy is shown, so an overflow always changes the reading.
+    if (shown.height !== undefined)
+      setSpace(
+        shown.height > USER_TASK_TRANSCRIPT_FLOOR
+          ? shown.height + shown.added - USER_TASK_FORM_RESERVE
+          : -USER_TASK_FORM_RESERVE,
+      )
+    if (measured.width !== undefined) setWidth(measured.width)
+  }
+  const schedule = () => {
+    if (shown.pending) return
+    shown.pending = true
+    queueMicrotask(flush)
+  }
+  const copy = createMemo(() => {
+    const value = form()
+    const box = width()
+    const result = value
+      ? userTaskFormCopy(value, { space: space(), width: box?.id === value.id ? box.width : undefined })
+      : undefined
+    shown.added = result?.added ?? 0
+    return result?.form
+  })
+  return {
+    form: copy,
+    transcript(height: number) {
+      shown.height = height
+      schedule()
+    },
+    box(id: string, value: number) {
+      measured.width = { id, width: value }
+      schedule()
+    },
+  }
+}
+
 export function UserTasksLink(props: { label: string; onOpen: () => void }) {
   const theme = useTheme()
   const renderer = useRenderer()
