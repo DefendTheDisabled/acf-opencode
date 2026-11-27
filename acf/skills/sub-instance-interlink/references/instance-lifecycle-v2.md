@@ -105,7 +105,7 @@ bun "--config=$ILCFG" --no-env-file --no-install $IL2 status --session $SID --js
 
 ## Viewers
 
-`task`: synchronous ⇒ viewer when available, `--async` ⇒ headless; explicit `--watch`/`--headless`, then `OPENCODE_INTERLINK_HEADLESS`, override. A plain synchronous task continues headless with one note when Windows Terminal is missing or on Linux. An explicit viewer request (`--watch`, `--terminal` for a task's selected viewer, or `watch`) refuses if its terminal is unavailable. Contradictory flags and invalid source, path, terminal or policy still refuse before any service, session or window effect; they do not become headless. Managed viewers, `watch`, `focus` and `repair-dependency` are Windows-only. A viewer uses `packages/cli` from the source tree containing this driver.
+`task`: synchronous ⇒ viewer when available, `--async` ⇒ headless; explicit `--watch`/`--headless`, then `OPENCODE_INTERLINK_HEADLESS`, override. A plain synchronous task continues headless with one note on Linux, when Windows Terminal is missing, or when no [scratch parent](#owned-scratch-homes) can be selected for an implicit viewer of an existing service. A scratch launch (`--home`) still needs a parent. An explicit viewer request (`--watch`, `--terminal` for a task's selected viewer, or `watch`) refuses if its viewer is unavailable. Other preflight failures (such as conflicting flags, an invalid source or a blocked policy) still refuse before any service, session or window effect. Managed viewers, `watch`, `focus` and `repair-dependency` are Windows-only. A viewer uses `packages/cli` from the source tree containing this driver.
 
 If Windows refuses to launch the Windows Terminal executable in its package folder, try its App Execution Alias: search Windows Settings for **App execution aliases**, make sure the alias is on, and put its directory ahead of the package folder on your shell's `PATH`.
 
@@ -164,7 +164,15 @@ bun "--config=$ILCFG" --no-env-file --no-install $IL2 read --session $SID --sinc
 
 ## Owned scratch homes
 
-A scratch home is Interlink's isolated test home for testing changed builds. On Windows its parent defaults to `%SystemDrive%\ACF\interlink\scratch`, outside your profile; its base is `ACF\interlink`. `ACF` is an ordinary folder shared with other ACF components, which rely on it keeping the permissions it inherits: this first-setup recipe creates it if it is missing and never changes its permissions. It then creates the base and scratch parent on a local fixed drive with a protected ACL, owner and SYSTEM only. A plain `mkdir` at the drive root can inherit other users' access. Use a new base and scratch parent, not existing shared directories, and do not change another folder's permissions.
+A scratch home is Interlink's isolated test home for changed builds. Before making a home, run `scratch-parent`. It prints `scratchParent` and `source`: `work-folder` selects `<OPENCODE_WORK_DIR>/interlink/scratch`, while `override` selects `OPENCODE_INTERLINK_V2_SCRATCH_ROOT` and takes precedence. Core supplies the work folder in agent shells when `work_dir` is configured and usable. There is no fallback if neither is set; outside an agent shell, set a private override or supply `OPENCODE_WORK_DIR` yourself.
+
+For the work-folder default, `scratch-parent` resolves an existing work folder, including a link to a local folder, and prints the parent under its real path. Use that printed path. It creates just the missing `interlink` base and its `scratch` child, private from the start on Windows (owner and SYSTEM only, inheritance disabled) and mode `0700` on Linux. Links at or below the base are refused. It verifies existing folders without changing their permissions. For an override, it checks the base and scratch parent you prepared, without creating them. The parent must be inside a private base, not directly under a drive or filesystem root. An existing generation stays under its recorded parent; set the override to that exact path to use it from a different work folder.
+
+On Windows, for either selection, Interlink checks for links and junctions but does not check who owns or can rename the folders above the private base. Someone with that access can replace part of the path while it is not held open. The privacy check refuses a replacement owned by someone else but does not prevent replacement during a command. On a shared machine, select a path other users cannot rename.
+
+### Preparing an explicit override
+
+On Windows, choose a new base under an existing suitable folder on a local fixed NTFS/ReFS volume. The following creates the two override directories, not their enclosing folder. Set `$PrivateWorkspace` to that existing folder first:
 
 ```powershell
 function New-PrivateInterlinkDirectory([string]$Path) {
@@ -184,43 +192,36 @@ function New-PrivateInterlinkDirectory([string]$Path) {
     if ($PSVersionTable.PSEdition -eq 'Desktop') { [void][IO.Directory]::CreateDirectory($Path, $acl) }
     else { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Path), $acl) }
 }
-$acf = Join-Path $env:SystemDrive 'ACF' # or 'D:\ACF' on a suitable local drive
-if (-not (Test-Path -LiteralPath $acf)) { New-Item -ItemType Directory -Path $acf -ErrorAction Stop | Out-Null } # ordinary folder: inherited permissions
-$item = Get-Item -LiteralPath $acf -Force -ErrorAction Stop
-if ($item -isnot [IO.DirectoryInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$acf must be a real folder, not a link or junction" }
-$base = Join-Path $acf 'interlink'
+$base = Join-Path $PrivateWorkspace 'interlink'
 $root = Join-Path $base 'scratch'
 New-PrivateInterlinkDirectory $base
 New-PrivateInterlinkDirectory $root
 $env:OPENCODE_INTERLINK_V2_SCRATCH_ROOT = $root
 ```
 
-If neither path is permitted, use an assigned private local workspace outside your profile as the protected base; create a new private scratch parent there. The scratch parent must be **inside** a protected base, not directly under the drive root. For a previously prepared private base/parent set the variable without recreating it. The exact built-in Administrators SID is also permitted; no other allowed SID, wrong owner, shared or redirected folder is accepted. On Windows, Interlink checks that no folder on the path is a link or junction, but not who owns the folders above the base or what their permissions allow. If `ACF` keeps the permissions a new folder at the drive root inherits by default, any other local user can rename it while no Interlink file under it is open, and put a new `ACF\interlink` in its place: those permissions give Authenticated Users Modify, which includes deleting `ACF` itself, and the drive root lets them create folders. In a test on NTFS, Windows refused to rename a folder while a file below it was open, so a scratch service holding its database open is expected to block this; the moments before a command opens its files are not covered. A fresh privacy check refuses a replacement base owned by another account, so a swap makes Interlink refuse until `ACF` is restored or a new home is set up under another scratch root. On a machine with other local users, set `OPENCODE_INTERLINK_V2_SCRATCH_ROOT` to a scratch parent inside a private base directly under a drive root, such as `C:\ACF-interlink\scratch`, made with `New-PrivateInterlinkDirectory` above: if the drive root keeps Windows' default permissions, other users cannot rename that base. All these folder checks are a preflight for cooperating users, not protection against replacement while Interlink runs: a command trusts a folder it has already checked for the rest of its run. Prepare a new private directory rather than changing another folder's permissions. Do not elevate or move a live scratch home to pass preflight. Keep the Windows control root in its private profile default, or select a private directory you own; a Windows override's ACL is not verified by the control-root marker.
+Keep a previously prepared private base and parent as they are. The ACL check also accepts the exact built-in Administrators SID; it refuses a different owner or any other allowed SID. Prepare a new private directory rather than changing an existing one; do not elevate or relocate a live home to pass preflight. Keep the Windows control root in its private profile default or select a private directory you own; the control-root marker does not verify an override's ACL.
 
-On Linux, use an unprivileged account. Scratch and control state and their records need a local POSIX filesystem with enforced private modes and exclusive file creation and rename. The type and filesystem probe must agree. Ext2/3/4, XFS, Btrfs, F2FS and tmpfs are accepted; the test platform was Ubuntu 24.04 on WSL2 with ext4. Windows/host shares, network and clustered filesystems, overlay, FUSE and ambiguous mount evidence do not prove that an earlier writer is gone. Use persistent local storage if you need records after reboot: tmpfs does not retain them. The default scratch parent is `/var/tmp/acf-<numeric uid>/interlink/scratch`; its base is `interlink`. First setup only, create the folder above the base if it is missing, then the base and scratch parent as new (stop if either already exists or creation fails):
+On Linux, use an unprivileged account. Scratch and control state need a local POSIX filesystem with private modes and exclusive file creation and rename. The type and filesystem probe must agree. Ext2/3/4, XFS, Btrfs, F2FS and tmpfs are accepted; the test platform was Ubuntu 24.04 on WSL2 with ext4. Windows/host shares, network and clustered filesystems, overlay, FUSE and ambiguous mounts do not establish that an earlier writer is gone. Use persistent local storage if records must survive reboot; tmpfs does not retain them.
 
-```bash
-level="/var/tmp/acf-$(id -u)"; base="$level/interlink"
-{ [ -e "$level" ] || [ -L "$level" ] || mkdir -m 755 -- "$level"; } &&
-  [ -d "$level" ] && [ ! -L "$level" ] && [ "$(stat -c %u -- "$level")" = "$(id -u)" ] &&
-  mkdir -m 700 -- "$base" && mkdir -m 700 -- "$base/scratch" || printf '%s\n' 'Scratch setup refused or failed; stop.' >&2
-```
-
-Before use, check `stat -c '%n %u %a' "$level" "$base" "$base/scratch"` and `findmnt -n -o FSTYPE --target "$base/scratch"`. The base and scratch parent must be owned by your `id -u`, mode `700`, nonredirected and on eligible local storage. Interlink also checks every folder above the base, up to `/`, without changing any: whoever owns one, or can write it without the sticky bit, could rename or replace the base, and on Linux open files do not prevent a rename that permissions allow. Each must be owned by you or root, and sticky if group or others can write it, as `/var/tmp` is. The write check uses mode bits, not group membership: a non-sticky folder its group can write is refused even if you are the group's only member. If that folder is yours, its group can write it but others cannot, and no one else needs to write to it, `chmod g-w '<folder>'` fixes it, and the refusal gives that command; otherwise choose another scratch parent. If another user creates `/var/tmp/acf-<numeric uid>` first, the check refuses it. If this location is unavailable or might be cleaned before retirement, use an assigned workspace outside your profile. For example, when `/srv/acf/<your numeric uid>` is already assigned to you:
+Each existing base and scratch parent must be yours, mode `0700`, nonredirected and on eligible local storage. Every folder above the base through `/` must be a real directory owned by you or root, and sticky if group or others can write it. A `0755` work folder and root-owned `0755` ancestors are fine. The check uses mode bits, not group membership. For a folder you own that only its group can write besides you, the refusal suggests `chmod g-w` if others do not need that access; otherwise choose another scratch parent. For a new override under an assigned existing workspace, set `private_workspace` to that path and run:
 
 ```bash
-base="/srv/acf/$(id -u)/interlink"
-mkdir -m 700 -- "$base" "$base/scratch" && export OPENCODE_INTERLINK_V2_SCRATCH_ROOT="$base/scratch"
+base="$private_workspace/interlink"
+mkdir -m 700 -- "$base" && mkdir -m 700 -- "$base/scratch" && export OPENCODE_INTERLINK_V2_SCRATCH_ROOT="$base/scratch"
 ```
 
-Verify the base and scratch directory's ownership, `700` permissions, canonical paths and local filesystem, and that every folder above the base is yours or root's and, if group or others can write it, sticky, before use. For a previously verified private override set the variable without recreating it. Do not use root, adopt or `chmod` a shared directory, or relocate a live generation. Separately, on either OS, a refusal for outside configuration names the offending config or `.claude/skills` or `.agents/skills` path on the way to the scratch parent or project. Use a different private scratch parent or project whose ancestors do not load that outside source; other files under `.claude` or `.agents` are not themselves a conflict.
+For a previously prepared override, set the variable without recreating the directories. On either OS, `scratch-parent` refuses outside settings or skills on the way to the scratch parent, and `serve` also checks the project. The refusal names the source. Choose a scratch parent or project whose ancestors do not load it; unrelated files under `.claude` or `.agents` are not a conflict.
 
-In that parent, create a fresh labeled child. Create its `test-root-owner.json` with `owner` or `owner_session`, `purpose`, `retention`, `credential_free: true` and its absolute, contained `database`. Before first `serve`, the home may contain that marker, its contained `config/opencode` setup and an empty, nonredirected `project/` directory. A populated or redirected project, existing data directories or a database refuse rather than being adopted. Put any disposable project files there after `serve`. Its native registration is `<home>/state/opencode/service-local.json`.
+### Creating a home in the selected parent
 
-For example on Windows, after preparing the parent and before creating the fixture config:
+Run `scratch-parent`, then create a fresh labeled child and its `test-root-owner.json` with `owner` or `owner_session`, `purpose`, `retention`, `credential_free: true` and its absolute, contained `database`. Before first `serve`, the home may contain that marker, its contained `config/opencode` setup and an empty, nonredirected `project/` directory. A populated or redirected project, existing data directories or a database refuse rather than being adopted. Put any disposable project files there after `serve`. Its native registration is `<home>/state/opencode/service-local.json`.
+
+On Windows:
 
 ```powershell
-$Parent = if ($env:OPENCODE_INTERLINK_V2_SCRATCH_ROOT) { $env:OPENCODE_INTERLINK_V2_SCRATCH_ROOT } else { Join-Path $env:SystemDrive 'ACF\interlink\scratch' }
+$scratch = bun "--config=$ILCFG" --no-env-file --no-install $IL2 scratch-parent
+if ($LASTEXITCODE -ne 0) { throw 'Scratch parent is not ready.' }
+$Parent = ($scratch | ConvertFrom-Json).scratchParent
 $HOME_ = Join-Path $Parent ('test-' + [guid]::NewGuid().ToString('N'))
 $DB = Join-Path $HOME_ 'data\opencode.db'
 New-Item -ItemType Directory -Path $HOME_ -ErrorAction Stop | Out-Null
@@ -233,11 +234,13 @@ try {
 New-Item -ItemType Directory -Path (Join-Path $HOME_ 'config\opencode') -Force | Out-Null
 ```
 
-On Linux, use the verified default parent or your explicitly set override. The fresh directory and marker must both be new:
+On Linux:
 
 ```bash
-parent="${OPENCODE_INTERLINK_V2_SCRATCH_ROOT:-/var/tmp/acf-$(id -u)/interlink/scratch}"
 prepare_scratch() {
+  local scratch parent
+  scratch=$(bun "--config=$ILCFG" --no-env-file --no-install "$IL2" scratch-parent) || return 1
+  parent=$(printf '%s\n' "$scratch" | bun --no-env-file --no-install -e 'console.log(JSON.parse(await Bun.stdin.text()).scratchParent)') || return 1
   HOME_="$(mktemp -d "$parent/test-XXXXXXXX")" || return 1
   DB="$HOME_/data/opencode.db"
   export HOME_ DB
@@ -248,6 +251,8 @@ prepare_scratch || { unset HOME_ DB; printf '%s\n' 'Scratch preparation failed; 
 ```
 
 A scratch home is credential-free and its service listens only on loopback. For a model turn without an account, use the included fixture or configure a compatible local model endpoint on loopback. The setup is not a network or code sandbox: trusted plugins, code and a local proxy can still make outbound requests. For account sign-in, use a [separate signed-in first-run home](#separate-signed-in-first-run-home) instead.
+
+On Linux a scratch home still reads administrator-managed settings in `/etc/opencode`, if present; it is not isolated from those settings.
 
 ### Local fixture model
 

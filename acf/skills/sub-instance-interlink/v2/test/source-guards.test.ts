@@ -553,7 +553,7 @@ test("an ancestor can keep Claude settings and agent notes, not outside skill so
     await mkdir(contained, { recursive: true })
     await expect(assertOwnedLocation(home, home)).resolves.toBeUndefined()
     await mkdir(outside)
-    await expect(assertOwnedLocation(home, project)).rejects.toThrow(`Cannot isolate project configuration at ${outside}. Choose a project`)
+    await expect(assertOwnedLocation(home, project)).rejects.toThrow(`Cannot isolate the test home: OpenCode would read outside configuration or skills at ${outside}. Choose a project`)
     await rm(outside, { recursive: true })
   }
 })

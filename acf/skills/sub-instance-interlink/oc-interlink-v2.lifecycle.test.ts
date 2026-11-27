@@ -6,9 +6,10 @@ import { existsSync } from "node:fs"
 import { chmod, mkdir, readFile, readdir, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
-import { basename, dirname, join, parse } from "node:path"
+import { basename, delimiter, dirname, join, parse } from "node:path"
+import { pathToFileURL } from "node:url"
 import { type HomeState, type Identity, type ServerLease, DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, VIEWER_STATE_HOME_ENV,
-  LockConflict, acquireLock, assertFreshHome, canonicalJson, currentServer, ensureStateRoot, homeDirectory, nativeFile, readHome, releaseLock, saveHome,
+  LockConflict, acquireLock, assertCreatingDriver, assertFreshHome, canonicalJson, currentServer, ensureStateRoot, homeDirectory, nativeFile, readHome, releaseLock, saveHome,
   scratchHome, scratchRoot, scratchSetupProblem, stateRoot, validateHomeState, withLock } from "./v2/state.ts"
 import { type Runtime, type ProcessRow, LifecycleError, accepts, childMatches, commandMatches, connectScratch, handoffScratch, killOwnedTree, ownedTree,
   lifecycleReceipt, predecessorsDead, recoverScratch, retireScratch, retirementAuthority, runnerCommand, scratchEnvironment,
@@ -17,10 +18,10 @@ import { Target, bootInfo } from "./v2/target.ts"
 import { ContractError, record } from "./v2/wire.ts"
 import { bunArgv, nativeArgv } from "./v2/source.ts"
 import { LinuxScratchRefusal, assertLinuxFolderAbove, linuxProcess, requireLinuxFoldersAbove } from "./v2/linux.ts"
-import { PowerShellPolicyError, WindowsPrivacyRefusal } from "./v2/windows.ts"
+import { PowerShellPolicyError, WindowsPrivacyRefusal, systemPowerShell } from "./v2/windows.ts"
 import { describeService } from "./v2/query.ts"
 import { collectHome, main, parseArgs, sendHome } from "./oc-interlink-v2.ts"
-import { ROOT, TEST_ROOT, assistant, fixtureBuild, fixtureLaunch, fixtureScope, idle, memoryTransport, user } from "./v2/test/fixtures.ts"
+import { ROOT, TEST_ROOT, assistant, fixtureBuild, fixtureLaunch, fixtureScope, idle, inboxItem, memoryTransport, sessionInfo, user } from "./v2/test/fixtures.ts"
 import type { WatchEffects } from "./v2/watch.ts"
 
 const scope = fixtureScope("lifecycle")
@@ -335,6 +336,320 @@ linuxTest("only a local exact prior-boot lock intent can replace a lock without 
   }
 })
 
+describe("scratch parent selection and setup", () => {
+  const COMMAND = ["scratch-parent"]
+  const workFolder = (work: string) => ({ OPENCODE_WORK_DIR: work })
+  const setup = "Run scratch-parent to prepare the work-folder default or verify an override. It does not change permissions on an existing folder. If that folder is not private, choose a different work folder or set OPENCODE_INTERLINK_V2_SCRATCH_ROOT to a prepared private scratch parent. See \"Owned scratch homes\" in references/instance-lifecycle-v2.md. An existing home keeps its recorded scratch parent."
+  const choices = "Set OPENCODE_INTERLINK_V2_SCRATCH_ROOT to a private scratch parent, or configure work_dir so the agent shell gets OPENCODE_WORK_DIR, then run scratch-parent."
+  const unset = `No scratch parent is configured. ${choices} OpenCode looks in every folder above a test home for settings and skills, including Claude skills. A test home below those sources would read outside configuration.`
+  const invalid = (work: string) => `OPENCODE_WORK_DIR ${JSON.stringify(work)} must be an absolute local folder, not a drive/filesystem root. ${choices}`
+  async function venue() {
+    const root = join(scope.root, `setup-${randomUUID()}`), level = join(root, "space-é"), work = join(level, "work")
+    const temp = join(root, "tmp"), profile = join(root, "profile")
+    await mkdir(root, { mode: 0o700 }); await mkdir(level, { mode: 0o755 }); await mkdir(work, { mode: 0o755 })
+    await mkdir(temp, { mode: 0o700 }); await mkdir(profile, { mode: 0o700 })
+    if (process.platform === "linux") { await chmod(level, 0o755); await chmod(work, 0o755) }
+    const base = join(work, "interlink"), parent = join(base, "scratch")
+    // Production filesystem checks in a separate process, with only this fixture's paths, no harness or home credentials.
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(SystemRoot|SystemDrive|WINDIR|COMSPEC|PATHEXT)$/i.test(key))), PATH: process.env.PATH,
+      HOME: profile, USERPROFILE: profile, LOCALAPPDATA: profile, XDG_CONFIG_HOME: profile, XDG_STATE_HOME: profile,
+      XDG_DATA_HOME: profile, XDG_CACHE_HOME: profile, TEMP: temp, TMP: temp, TMPDIR: temp, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+      [STATE_ROOT_ENV]: scope.control }
+    async function invoke(settings: NodeJS.ProcessEnv, args = COMMAND, mask?: number) {
+      const argv = args[0] === "-e" ? args : [DRIVER, ...args]
+      const original = mask === undefined ? undefined : process.umask(mask)
+      let child
+      try { child = Bun.spawn([process.execPath, `--config=${join(dirname(DRIVER), "bunfig.toml")}`, "--no-env-file", "--no-install", ...argv],
+        { cwd: root, env: { ...env, ...settings }, stdout: "pipe", stderr: "pipe", windowsHide: true, timeout: 25_000 }) }
+      finally { if (original !== undefined) process.umask(original) }
+      const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+      return { code, out: out.trim(), err: err.trim() }
+    }
+    return { root, level, work, base, parent, env, invoke }
+  }
+  const selected = (r: Awaited<ReturnType<Awaited<ReturnType<typeof venue>>["invoke"]>>, path: string, source: string) => {
+    expect(r.code, r.err).toBe(0)
+    expect(r.err).toBe("")
+    expect(JSON.parse(r.out)).toEqual({ scratchParent: path, source })
+  }
+  async function controlRead(v: Awaited<ReturnType<typeof venue>>, settings: NodeJS.ProcessEnv) {
+    const targetKey = "a".repeat(64), registrationFile = join(v.root, "not-a-registration.json")
+    const directory = join(scope.control, "targets", targetKey)
+    const script = `const { readLedger } = await import(${JSON.stringify(pathToFileURL(DRIVER).href)});\n` +
+      `console.log(JSON.stringify(await readLedger(${JSON.stringify(directory)}, ${JSON.stringify({ targetKey, registrationFile })})));`
+    const accessed = await v.invoke(settings, ["-e", script])
+    expect(accessed.code, accessed.err).toBe(0)
+    expect(JSON.parse(accessed.out)).toEqual({ schemaVersion: 2, targetKey, registrationFile, revision: 0, work: [] })
+  }
+  async function localService(v: Awaited<ReturnType<typeof venue>>) {
+    const reg = join(v.root, "fixture-registration.json"), posts: ReturnType<typeof inboxItem>[] = []
+    const info = { version: "2.2.5", pid: process.pid, urls: [], paths: { tmp: v.root } }
+    const path = `/api/session/${ROOT}`
+    const service = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      const name = new URL(request.url).pathname
+      if (name === "/api/info") return Response.json(info)
+      if (name === "/api/session/active") return Response.json({ data: {} })
+      if (name === path) return Response.json({ data: sessionInfo(ROOT, { directory: v.work }) })
+      if (name === `${path}/inbox`) return Response.json({ data: posts })
+      if (name === `${path}/prompt` && request.method === "POST") {
+        const body = record(await request.json())
+        if (typeof body?.id !== "string" || typeof body.text !== "string" || !["steer", "queue"].includes(String(body.delivery)))
+          return new Response(null, { status: 400 })
+        const posted = { ...inboxItem(body.id, { text: body.text }), delivery: body.delivery as "steer" | "queue" }
+        posts.push(posted)
+        return Response.json({ data: posted })
+      }
+      return new Response(null, { status: 404 })
+    } })
+    try {
+      await writeFile(reg, JSON.stringify({ id: "fixture-link", pid: info.pid, version: info.version, url: `http://127.0.0.1:${service.port}` }), { flag: "wx" })
+    } catch (error) { await service.stop(true); throw error }
+    return { posts, service, info, args: ["--session", ROOT, "--service-file", reg] }
+  }
+  test("only work or override selects a parent, while the independent control default remains available", async () => {
+    const { work, parent } = await venue(), override = join(scope.root, "elsewhere", "scratch")
+    await expect(scratchRoot({ ...workFolder(work), SystemDrive: "C:" })).resolves.toBe(parent)
+    await expect(scratchRoot({ ...workFolder("relative"), [SCRATCH_ROOT_ENV]: override })).resolves.toBe(override)
+    await expect(scratchRoot({ SystemDrive: "C:" })).rejects.toThrow(unset)
+    await expect(scratchRoot({})).rejects.toThrow(unset)
+    const local = join(scope.root, "private-profile")
+    expect(stateRoot({ LOCALAPPDATA: local })).toBe(process.platform === "win32" ?
+      join(local, "ACF", "Interlink", "v2", "control") : join(homedir(), ".local", "state", "acf", "interlink", "v2", "control"))
+    expect(() => stateRoot({ [STATE_ROOT_ENV]: join(parent, "control"), ...workFolder(work) })).toThrow("control and scratch roots must not overlap")
+  })
+  test("with no scratch settings a control-ledger read and HTTP still work, but scratch launch refuses", async () => {
+    const v = await venue(), before = await readdir(scope.control)
+    for (const settings of [{}, workFolder(parse(v.work).root), workFolder("")]) await controlRead(v, settings)
+    const info = { version: "2.2.5", pid: process.pid, urls: [], paths: { tmp: v.root } }
+    const service = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      const path = new URL(request.url).pathname
+      if (path === "/api/info") return Response.json(info)
+      if (path === "/api/session/active") return Response.json({ data: {} })
+      return new Response(null, { status: 404 })
+    } })
+    try {
+      const status = await v.invoke({}, ["status", "--port", String(service.port)])
+      expect(status.code, status.err).toBe(0)
+      expect(JSON.parse(status.out)).toEqual({ info, active: {}, generationVerified: false })
+    } finally { await service.stop(true) }
+    const refused = await v.invoke({}, ["serve", "--home", join(v.root, "unprepared"), "--db", join(v.root, "unprepared", "db")])
+    expect(refused).toEqual({ code: 1, out: "", err: `Error: ${unset}` })
+    expect(await v.invoke({})).toEqual({ code: 1, out: "", err: `Error: ${unset}` })
+    expect(await v.invoke(workFolder(v.work), ["scratch-parent", "--home", v.work])).toEqual({ code: 1, out: "", err: "Error: scratch-parent takes no arguments" })
+    expect(await readdir(scope.control)).toEqual(before)
+    expect(await readdir(v.work)).toEqual([])
+  })
+  test("an invalid work setting does not stop a plain send to an external service", async () => {
+    const v = await venue(), { service, args, posts } = await localService(v)
+    try {
+      const sent = await v.invoke(workFolder(parse(v.work).root), ["send", ...args, "fixture message"])
+      expect(sent.code, sent.err).toBe(0)
+      expect(JSON.parse(sent.out)).toMatchObject({ admission: "accepted", delivery: "steer", posts: 1 })
+      expect(posts).toHaveLength(1)
+      expect(sent.err).not.toContain("scratch parent")
+    } finally { await service.stop(true) }
+  })
+  windowsTest("a default sync task warns and sends headless, while an explicitly requested viewer refuses", async () => {
+    const v = await venue(), bin = join(v.root, "terminal-fixture"), stub = join(bin, "wt.exe")
+    await mkdir(bin); await writeFile(stub, "Path selection only; must never execute.", { flag: "wx" })
+    const settings = { PATH: `${bin}${delimiter}${v.env.PATH ?? ""}` }
+    const terminal = await v.invoke(settings, ["-e", 'console.log(Bun.which("wt.exe"))'])
+    expect(terminal).toEqual({ code: 0, out: stub, err: "" }) // Not the separate no-terminal fallback.
+    const { service, args, posts } = await localService(v)
+    try {
+      for (const command of [["task", "--watch", ...args, "fixture task"], ["watch", ...args]])
+        expect(await v.invoke(settings, command)).toEqual({ code: 1, out: "", err: `Error: ${unset}` })
+      const home = join(v.work, "unprepared")
+      expect(await v.invoke(settings, ["task", "--home", home, "--db", join(home, "db"), "--directory", v.work, "fixture task"]))
+        .toEqual({ code: 1, out: "", err: `Error: ${unset}` })
+      expect(posts).toHaveLength(0)
+      const bad = parse(v.work).root
+      for (const [input, cause] of [[settings, unset], [{ ...settings, ...workFolder(bad) }, invalid(bad)]] as const) {
+        const sent = await v.invoke(input, ["task", ...args, "--wait", "0", "fixture task"])
+        expect(sent.code, sent.err).toBe(0)
+        expect(sent.err.split(/\r?\n/).filter((line) => line.startsWith("Interlink:"))).toEqual([`Interlink: this task will continue headless. ${cause}`])
+        const receipt = JSON.parse(sent.out)
+        expect(receipt).toMatchObject({ admission: "accepted", delivery: "queue", posts: 1 })
+        expect(receipt.watch).toBeUndefined()
+      }
+      expect(posts).toHaveLength(2)
+    } finally { await service.stop(true) }
+  })
+  windowsTest("a different preflight refusal neither falls back headless nor posts a task", async () => {
+    const v = await venue(), { service, args, posts } = await localService(v)
+    try {
+      const answer = await v.invoke({ OPENCODE_INTERLINK_TERMINAL: "unsupported" }, ["task", ...args, "--wait", "0", "fixture task"])
+      expect(answer).toEqual({ code: 1, out: "", err: "Error: unsupported declared terminal; continue headless or request another terminal; no alternate opened" })
+      expect(posts).toHaveLength(0)
+    } finally { await service.stop(true) }
+  })
+  test("relative, root and missing work folders refuse naming the input without creating anything", async () => {
+    const v = await venue(), missing = join(v.work, "not-created")
+    for (const work of ["relative", parse(v.work).root, ""]) {
+      const reason = invalid(work)
+      await expect(scratchRoot(workFolder(work))).rejects.toThrow(reason)
+      expect(await v.invoke(workFolder(work))).toEqual({ code: 1, out: "", err: `Error: ${reason}` })
+    }
+    expect(await v.invoke(workFolder(missing))).toEqual({ code: 1, out: "", err: `Error: OPENCODE_WORK_DIR ${JSON.stringify(missing)} must name an existing local folder. ${choices}` })
+    const file = join(v.level, "not-a-folder")
+    await writeFile(file, "fixture")
+    expect(await v.invoke(workFolder(file))).toEqual({ code: 1, out: "", err: `Error: OPENCODE_WORK_DIR ${JSON.stringify(file)} must name an existing local folder. ${choices}` })
+    expect(await readdir(v.work)).toEqual([])
+  })
+  test("default creates just two private leaves and concurrent callers accept the same parent", async () => {
+    const v = await venue()
+    const settings = workFolder(v.work), mask = process.platform === "linux" ? 0o022 : undefined
+    for (const r of await Promise.all([v.invoke(settings, COMMAND, mask), v.invoke(settings, COMMAND, mask)])) selected(r, v.parent, "work-folder")
+    expect(await readdir(v.work)).toEqual(["interlink"])
+    expect(await readdir(v.base)).toEqual(["scratch"])
+    expect(await readdir(v.parent)).toEqual([])
+    if (process.platform === "win32") {
+      const script = `$ErrorActionPreference='Stop'; [Console]::InputEncoding=[Text.Encoding]::UTF8; $f=[Console]::In.ReadToEnd()|ConvertFrom-Json; ` +
+        `$caller=[Security.Principal.WindowsIdentity]::GetCurrent().User; foreach($path in $f) { $acl=Get-Acl -LiteralPath $path; ` +
+        `$rules=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]); ` +
+        `if(!$acl.AreAccessRulesProtected -or !$acl.GetOwner([Security.Principal.SecurityIdentifier]).Equals($caller) -or $rules.Count -ne 2) { exit 4 }; ` +
+        `$ids=@($rules|ForEach-Object { if($_.IsInherited -or $_.AccessControlType -ne 'Allow' -or $_.FileSystemRights -ne 'FullControl' -or [int]$_.InheritanceFlags -ne 3 -or $_.PropagationFlags -ne 'None') { exit 5 }; $_.IdentityReference.Value }); ` +
+        `if($ids -notcontains $caller.Value -or $ids -notcontains 'S-1-5-18') { exit 6 } }; [Console]::Write('private')`
+      const probe = Bun.spawnSync([systemPowerShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        { cwd: v.root, env: v.env, stdin: Buffer.from(JSON.stringify([v.base, v.parent])), stdout: "pipe", stderr: "pipe", windowsHide: true, timeout: 20_000 })
+      expect(probe.exitCode, probe.stderr.toString()).toBe(0)
+      expect(probe.stdout.toString()).toBe("private")
+    } else for (const path of [v.base, v.parent]) {
+      const info = await stat(path)
+      expect(info.mode & 0o7777).toBe(0o700)
+      expect(info.uid).toBe(process.getuid!())
+    }
+  })
+  linuxTest("both leaves are 0700 even under umask 0777", async () => {
+    const v = await venue()
+    for (const r of await Promise.all([v.invoke(workFolder(v.work), COMMAND, 0o777), v.invoke(workFolder(v.work), COMMAND, 0o777)]))
+      selected(r, v.parent, "work-folder")
+    for (const path of [v.base, v.parent]) expect((await stat(path)).mode & 0o7777).toBe(0o700)
+  })
+  linuxTest("a setgid work folder does not pass its special mode bit to the private leaves", async () => {
+    const v = await venue()
+    await chmod(v.work, 0o2755)
+    expect((await stat(v.work)).mode & 0o7777).toBe(0o2755)
+    selected(await v.invoke(workFolder(v.work)), v.parent, "work-folder")
+    for (const path of [v.base, v.parent]) expect((await stat(path)).mode & 0o7777).toBe(0o700)
+  })
+  test("override beats even an invalid work setting and verifies without creating missing folders", async () => {
+    const v = await venue()
+    const settings = { ...workFolder("invalid"), [SCRATCH_ROOT_ENV]: v.parent }
+    const missing = await v.invoke(settings)
+    expect(missing.code).toBe(1)
+    expect(missing.err).toContain(setup)
+    expect(existsSync(v.base)).toBe(false)
+    selected(await v.invoke(workFolder(v.work)), v.parent, "work-folder")
+    const before = await stat(v.parent)
+    selected(await v.invoke(settings), v.parent, "override")
+    expect((await stat(v.parent)).ctimeMs).toBe(before.ctimeMs)
+    expect(await readdir(v.parent)).toEqual([])
+  })
+  test("an existing non-private base refuses with setup, remains unchanged, and gets no child", async () => {
+    const v = await venue()
+    await mkdir(v.base, { mode: 0o755 })
+    if (process.platform === "linux") await chmod(v.base, 0o755)
+    const before = await stat(v.base), answer = await v.invoke(workFolder(v.work))
+    const reason = process.platform === "win32" ? `cannot prove a private Windows directory: ${v.base}; require a local fixed NTFS/ReFS folder owned by you, with only your SID, SYSTEM and optionally built-in Administrators allowed and inheritance disabled` :
+      "scratch root must be mode 0700: your own directory, closed to group and others"
+    expect(answer).toEqual({ code: 1, out: "", err: `Error: ${reason} ${setup}` })
+    const after = await stat(v.base)
+    expect([after.mode, after.ctimeMs]).toEqual([before.mode, before.ctimeMs])
+    expect(await readdir(v.base)).toEqual([])
+  })
+  test("a private base does not make an existing non-private scratch parent acceptable", async () => {
+    const v = await venue()
+    selected(await v.invoke(workFolder(v.work)), v.parent, "work-folder")
+    await rmdir(v.parent)
+    await mkdir(v.parent, { mode: 0o755 })
+    if (process.platform === "linux") await chmod(v.parent, 0o755)
+    const before = await stat(v.parent), refusal = await v.invoke(workFolder(v.work))
+    expect(refusal.code).toBe(1)
+    expect(refusal.err).toContain(setup)
+    expect((await stat(v.parent)).ctimeMs).toBe(before.ctimeMs)
+  })
+  test("a link to the work folder selects its real parent and accepts an ordinary private base below it", async () => {
+    const v = await venue(), alias = join(v.root, "work-link")
+    await symlink(v.work, alias, process.platform === "win32" ? "junction" : "dir")
+    const settings = workFolder(alias)
+    await expect(scratchRoot(settings)).resolves.toBe(v.parent)
+    selected(await v.invoke(settings), v.parent, "work-folder")
+    await controlRead(v, settings)
+    // Use the exact printed parent; neither the workspace alias nor a mutable spelling becomes a home authority.
+    const home = join(v.parent, "fresh"), database = join(home, "share", "fixture.db")
+    await mkdir(home, { mode: 0o700 })
+    await writeFile(join(home, "test-root-owner.json"), JSON.stringify({ owner: "fixture", purpose: "path check", retention: "test", credential_free: true, database }))
+    const source = pathToFileURL(join(dirname(DRIVER), "v2", "state.ts")).href
+    const script = `const { scratchHome } = await import(${JSON.stringify(source)});\n` +
+      `console.log(JSON.stringify(await scratchHome(${JSON.stringify(home)}, ${JSON.stringify(database)})));`
+    const accepted = await v.invoke(settings, ["-e", script])
+    expect(accepted.code, accepted.err).toBe(0)
+    expect(JSON.parse(accepted.out)).toEqual({ home, database })
+    expect(await readdir(home)).toEqual(["test-root-owner.json"])
+  })
+  test("a linked base refuses scratch setup but does not block an unrelated control read", async () => {
+    const v = await venue()
+    const decoy = join(v.root, "decoy"); await mkdir(decoy)
+    await symlink(decoy, v.base, process.platform === "win32" ? "junction" : "dir")
+    const refusal = await v.invoke(workFolder(v.work))
+    expect(refusal.code).toBe(1)
+    expect(refusal.err).toContain("redirect")
+    await controlRead(v, workFolder(v.work))
+    expect(await readdir(decoy)).toEqual([])
+  })
+  linuxTest("an ordinary 0755 chain accepts, but writable non-sticky ancestors refuse before creation", async () => {
+    const v = await venue()
+    try {
+      await chmod(v.work, 0o775)
+      const group = await v.invoke(workFolder(v.work))
+      expect(group.code).toBe(1)
+      expect(group.err).toContain(`chmod g-w '${v.work}'`)
+      expect(group.err).toContain(setup)
+      await chmod(v.work, 0o777)
+      const other = await v.invoke(workFolder(v.work))
+      expect(other.code).toBe(1)
+      expect(other.err).toContain("writable by group or others and not sticky")
+      expect(other.err).not.toContain("chmod g-w")
+      expect(await readdir(v.work)).toEqual([])
+      await chmod(v.work, 0o1777)
+      selected(await v.invoke(workFolder(v.work)), v.parent, "work-folder")
+    } finally { await chmod(v.work, 0o755) }
+  })
+  test("an outside .opencode prevents both parent setup and a subsequent launch", async () => {
+    const v = await venue()
+    const fixture = join(v.level, ".opencode")
+    await mkdir(fixture)
+    const reason = `Cannot isolate the test home: OpenCode would read outside configuration or skills at ${fixture}. Choose a work folder whose parent folders do not contain those settings or skills, or set OPENCODE_INTERLINK_V2_SCRATCH_ROOT to a prepared private scratch parent with that property. Then run scratch-parent.`
+    expect(await v.invoke(workFolder(v.work))).toEqual({ code: 1, out: "", err: `Error: ${reason}` })
+    expect(await readdir(v.work)).toEqual([])
+    await rmdir(fixture)
+    selected(await v.invoke(workFolder(v.work)), v.parent, "work-folder")
+    const home = join(v.parent, "isolation-case"), db = join(home, "data", "opencode.db")
+    await mkdir(home, { mode: 0o700 })
+    await writeFile(join(home, "test-root-owner.json"), JSON.stringify({ owner: "fixture", purpose: "isolation test", retention: "until test review", credential_free: true, database: db }), { flag: "wx", mode: 0o600 })
+    await mkdir(fixture)
+    expect(await v.invoke(workFolder(v.work), ["serve", "--home", home, "--db", db])).toEqual({ code: 1, out: "", err: `Error: ${reason}` })
+    expect(await readdir(home)).toEqual(["test-root-owner.json"])
+  })
+  test("a recorded older parent is not rebound; its explicit override still matches", async () => {
+    const v = await venue(), old = scope.scratch, launch = fixtureLaunch(old)
+    const before = [SCRATCH_ROOT_ENV, "OPENCODE_WORK_DIR"].map((key) => [key, process.env[key]] as const)
+    try {
+      delete process.env[SCRATCH_ROOT_ENV]
+      process.env.OPENCODE_WORK_DIR = v.work
+      await expect(assertCreatingDriver(launch)).rejects.toThrow(`record's scratch parent differs: set ${SCRATCH_ROOT_ENV} to ${old}`)
+      process.env[SCRATCH_ROOT_ENV] = old
+      await expect(assertCreatingDriver(launch)).resolves.toBeUndefined()
+    } finally { for (const [key, value] of before) value === undefined ? delete process.env[key] : process.env[key] = value }
+    const home = join(old, "recorded")
+    const mismatch = await v.invoke(workFolder(v.work), ["serve", "--home", home, "--db", join(home, "db")])
+    expect(mismatch.code).toBe(1)
+    expect(mismatch.err).toContain(`If this home was recorded under ${old}, set ${SCRATCH_ROOT_ENV} to ${old}.`)
+    expect(existsSync(home)).toBe(false)
+  })
+})
+
 describe("C3 confinement, source command grammar and secret boundary", () => {
   test("owned native attach hints require the same positively verified current generation", async () => {
     const f = await fixture(), target = await f.target()
@@ -359,11 +674,6 @@ describe("C3 confinement, source command grammar and secret boundary", () => {
     expect(f.control.spawns).toEqual([])
     expect((await readHome(f.home))?.clients).toEqual([])
   })
-  test("the defaults put scratch homes under ACF\\interlink and the Linux control root under acf/interlink", () => {
-    expect(scratchRoot({ SystemDrive: "C:" })).toBe(process.platform === "win32" ? "C:\\ACF\\interlink\\scratch" : `/var/tmp/acf-${process.getuid!()}/interlink/scratch`)
-    expect(stateRoot({ SystemDrive: "C:", LOCALAPPDATA: "C:\\Users\\fixture\\AppData\\Local" })).toBe(process.platform === "win32" ?
-      "C:\\Users\\fixture\\AppData\\Local\\ACF\\Interlink\\v2\\control" : join(homedir(), ".local", "state", "acf", "interlink", "v2", "control"))
-  })
   test("a production privacy refusal keeps its class and says how to set up a new home; nothing is created", async () => {
     // A scratch parent directly under the filesystem root is refused before any folder is read for privacy.
     const parent = join(parse(scope.root).root, `interlink-scratch-${randomUUID()}`), home = join(parent, "home")
@@ -374,7 +684,7 @@ describe("C3 confinement, source command grammar and secret boundary", () => {
       const refusal = await scratchHome(home).catch((error: unknown) => error)
       expect(refusal).toBeInstanceOf(ContractError)
       expect((refusal as Error).message).toContain("not directly under the drive/filesystem root")
-      expect((refusal as Error).message).toContain(`For a new scratch home, set up the folders as "Owned scratch homes"`)
+      expect((refusal as Error).message).toContain("Run scratch-parent to prepare the work-folder default or verify an override.")
       expect((refusal as Error).message).toContain(SCRATCH_ROOT_ENV)
     } finally { for (const [key, value] of prior) value === undefined ? delete process.env[key] : process.env[key] = value }
     expect(existsSync(parent)).toBe(false)
