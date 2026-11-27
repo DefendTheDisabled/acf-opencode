@@ -980,7 +980,8 @@ function deepFamily(
     cycle?: boolean
     // ACF CP-ocp-123 T40: a top-level session with a permission request (a △ row), and an open User Task (a ◇ row).
     ask?: boolean
-    task?: boolean
+    // "own": the task is the viewer's own, in its bubble, so choosing it keeps the view open.
+    task?: boolean | "own"
   } = {},
 ) {
   const failing = { left: input.failOnce ? 1 : 0 }
@@ -1005,7 +1006,7 @@ function deepFamily(
     ...(input.other === "held"
       ? [session("ses_othermid", "Other middle", "ses_otherroot"), session(otherAsker, "Other asking", "ses_othermid")]
       : []),
-    ...(input.ask || input.task ? [session(ASKING, "Asking root")] : []),
+    ...(input.ask || input.task === true ? [session(ASKING, "Asking root")] : []),
   ]
   const forms = (input.headers ?? ["Decide the filing date"]).map((header, index) => ({
     id: `frm_deep_${index}`,
@@ -1033,14 +1034,14 @@ function deepFamily(
       })
     if (route === "/api/experimental/interlink/user-tasks")
       return json({
-        enabled: input.task === true,
+        enabled: input.task !== undefined && input.task !== false,
         tasks: input.task
           ? [
               {
                 id: "msg_t40_task",
-                sessionID: ASKING,
+                sessionID: input.task === "own" ? DEEP.viewer : ASKING,
                 projectID: "proj_test",
-                title: "Asking root",
+                title: input.task === "own" ? "Viewer work" : "Asking root",
                 messageID: "msg_t40_call",
                 subject: "Review the exhibit list",
                 created: Date.now(),
@@ -1573,6 +1574,44 @@ for (const banner of ["permission", "task"] as const)
       fake.release.resolve()
     }
   })
+
+// A task in another session leaves the view, which ends its opener's turn by itself; this session's own task, in its
+// bubble, keeps the view open, so only the opener's invalidation stops the held question's navigation.
+test("T40: a question chosen in Needs you while its family loads, then this session's own task: the task wins", async () => {
+  const fake = deepFamily({ held: true, headers: ["Decide the filing date", "Approve backup scope"], task: "own" })
+  await using app = await createAppFixture({
+    width: 125,
+    height: 35,
+    args: { sessionID: DEEP.viewer },
+    config: needsConfig,
+    fetch: fake.fetch,
+  })
+  try {
+    await app.ready
+    await fake.holding.promise
+    await app.waitForFrame(
+      (value) =>
+        deepRows(value).some((line) => line.includes(DEEP.middle)) &&
+        value.split("\n").some((line) => line.includes("◇ ") && line.includes("Review the exhibit list")),
+      { maxPasses: 180 },
+    )
+    app.mockInput.pressKey("F8")
+    await app.waitForFrame((value) => value.includes("Needs you"), { maxPasses: 120 })
+    await app.mockInput.typeText("Decide")
+    await app.waitForFrame((value) => value.includes("? Questions: Decide"), { maxPasses: 120 })
+    app.mockInput.pressEnter()
+    await app.waitForFrame((value) => !value.includes("Needs you"), { maxPasses: 120 })
+    await clickShown(app, shownAt(["◇ ", "Review the exhibit list"], "◇ "))
+    await Bun.sleep(200)
+    fake.release.resolve()
+    await app.waitFor(() => fake.requests.includes(`/api/session/${DEEP.root}`), { maxPasses: 120 })
+    await Bun.sleep(300)
+    expect(fake.requests).not.toContain(`/api/session/${DEEP.root}/message`)
+    expect(app.captureCharFrame()).not.toContain(DEEP_QUESTION)
+  } finally {
+    fake.release.resolve()
+  }
+})
 
 test("T40: in the family's root view, its own question is left out of Needs you; a subagent view lists it and opens the root", async () => {
   const fake = deepFamily()

@@ -367,6 +367,10 @@ function server(options: Options = {}) {
     prompts: [] as string[],
     /** Each request's Location: the client names it in the location[directory] query parameter. */
     directories: [] as { path: string; directory?: string }[],
+    // CP-ocp-123 T39: the listed tasks and the far session's waiting form, which a test may change; and the forms cancelled.
+    tasks: [...(options.tasks ?? [])] as AcfUserTasks.Task[],
+    farForm: options.farForm,
+    cancels: [] as string[],
   }
   const located = (where: string) =>
     where === FAR
@@ -436,7 +440,7 @@ function server(options: Options = {}) {
     if (url.pathname === "/api/config")
       return json([{ type: "document", info: { interlink: { enabled: options.interlink ?? true } } }])
     if (url.pathname === "/api/experimental/interlink/user-tasks")
-      return json({ enabled: options.enabled ?? true, tasks: options.tasks ?? [] })
+      return json({ enabled: options.enabled ?? true, tasks: state.tasks })
     if (url.pathname === "/api/project" && options.projectFails)
       return json({ message: "unavailable" }, { status: 500 })
     if (url.pathname === "/api/project")
@@ -457,6 +461,10 @@ function server(options: Options = {}) {
       state.answers.push({ taskID: answer[1]!, body: (await request.json()) as Answer })
       return options.answer ? options.answer(answer[1]!) : json({ answered: true })
     }
+    if (request.method === "DELETE" && /^\/api\/session\/[^/]+\/form\/[^/]+$/.test(url.pathname)) {
+      state.cancels.push(url.pathname)
+      return new Response(null, { status: 204 })
+    }
     if (url.pathname === "/api/command") return json({ location, data: [{ name: "review" }] })
     if (
       request.method === "POST" &&
@@ -469,7 +477,7 @@ function server(options: Options = {}) {
       return json({ location, data: [{ id: "model", providerID: "provider", name: "Remote Model", variants: [] }] })
     if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
     if (url.pathname === "/api/session/active")
-      return json({ data: options.asks || options.farForm ? { ses_far: { type: "running" } } : {} })
+      return json({ data: options.asks || state.farForm ? { ses_far: { type: "running" } } : {} })
     if (request.method === "POST" && /^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
       state.prompts.push(url.pathname)
       return json({ data: {} })
@@ -493,13 +501,13 @@ function server(options: Options = {}) {
         data:
           session.id === "ses_view" && options.own === "form"
             ? [ownForm]
-            : session.id === "ses_far" && options.farForm
+            : session.id === "ses_far" && state.farForm
               ? [
                   {
                     id: "frm_utask",
                     sessionID: "ses_far",
                     title: "Pick date",
-                    metadata: { kind: "question", user_task: options.farForm },
+                    metadata: { kind: "question", user_task: state.farForm },
                     fields: [
                       { key: "answer", type: "string", title: "Pick date", description: "Which date?", required: true },
                     ],
@@ -1069,6 +1077,59 @@ test("T38: a waiting task reads waiting, has no ? row once listed, and opens its
   // Its own view shows the waiting form in the composer's place, and no reply line.
   const view = await app.waitForFrame((value) => value.includes("Which date?"), { maxPasses: 300 })
   expect(view).not.toContain("Replying to User Task")
+})
+
+// CP-ocp-123 T39: Esc on the waiting form ends the wait and leaves the task open; choosing it then enters reply mode,
+// and it is answered, with a file, through the answer route.
+test("T39: Esc on a waiting form ends the wait; choosing the task then enters reply mode, and it is answered with a file", async () => {
+  await using files = await tmpdir()
+  const image = path.join(files.path, "scan.png")
+  writeFileSync(image, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  const open = task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })
+  const setup = await replyApp({ tasks: [{ ...open, waiting: true }], farForm: "msg_utask0001" })
+  await using app = setup.app
+  const state = setup.fake.state
+  await openList(app)
+  app.mockInput.pressEnter()
+  const form = await app.waitForFrame((value) => value.includes("Which date?"), { maxPasses: 300 })
+  expect(form).not.toContain(REPLY)
+  app.mockInput.pressEscape()
+  await app.waitFor(() => state.cancels.length === 1, { maxPasses: 300 })
+  expect(state.cancels).toEqual(["/api/session/ses_far/form/frm_utask"])
+  // The service ends the wait: the form goes and the task, still open, no longer waits.
+  state.farForm = undefined
+  state.tasks = [open]
+  app.events.emit({
+    id: "evt_t39_cancelled",
+    created: 1,
+    type: "form.cancelled",
+    location: { directory },
+    data: { sessionID: "ses_far", id: "frm_utask" },
+  } as never)
+  app.events.emit({
+    id: "evt_t39_changed",
+    created: 2,
+    type: "interlink.user_tasks.changed",
+    location: { directory },
+    data: { sessionID: "ses_far" },
+  } as never)
+  await app.waitForFrame(
+    (value) =>
+      !value.includes("Which date?") &&
+      !value.includes("· waiting") &&
+      app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+    { maxPasses: 300 },
+  )
+  await enterReply(app)
+  await app.mockInput.pasteBracketedText(image)
+  await app.waitForFrame((value) => value.includes("[Image 1]"), { maxPasses: 200 })
+  await app.mockInput.typeText(" The 12th")
+  app.mockInput.pressEnter()
+  await app.waitFor(() => state.answers.length === 1, { maxPasses: 300 })
+  expect(state.answers[0]!.taskID).toBe("msg_utask0001")
+  expect(state.answers[0]!.body.text).toContain("The 12th")
+  expect(state.answers[0]!.body.files).toHaveLength(1)
+  expect(state.prompts).toEqual([])
 })
 
 test("24: a missing message and one hidden by a staged undo say so; a newer choice supersedes an older one", async () => {

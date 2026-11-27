@@ -306,6 +306,40 @@ describe("CP-ocp-123 U3: retries, IDs and interruption (T18)", () => {
     ),
   )
 
+  // T41's named tradeoff (2.5; re-check M2a, S6): two windows answer the same task. A is held in preparation after
+  // its checks; B submits and commits; A is released. Both are admitted, each linked to the task, B before A: the
+  // earlier draft arrives after the later one. Withdrawing one leaves the task answered by the other, and a third,
+  // serial answer is refused `answered`. This pins the disclosed behaviour; it is not a guarantee of one answer.
+  enabled.live("T41: two answers in flight are both admitted, B before A; one withdrawn leaves it answered", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const hold = yield* holdPreparation("HOLD-WINDOW-A")
+        const p = yield* party(yield* location(dir, config()), "principal")
+        const sessions = yield* Session.Service
+        const id = yield* sent(p)
+        const a = SessionMessage.ID.create()
+        const b = SessionMessage.ID.create()
+        const first = yield* answer(id, "HOLD-WINDOW-A the first draft", { messageID: a }).pipe(Effect.forkScoped)
+        yield* Deferred.await(hold.entered)
+        expect(yield* answer(id, "the second draft", { messageID: b })).toEqual({ answered: true })
+        yield* Deferred.succeed(hold.release, undefined)
+        expect(yield* Fiber.join(first)).toEqual({ answered: true })
+        const queued = yield* inbox(p)
+        expect(queued.map((item) => item.id)).toEqual([b, a])
+        for (const item of queued)
+          expect(
+            AcfOrigin.read((item as { payload?: { metadata?: Readonly<Record<string, unknown>> } }).payload?.metadata)
+              ?.answers?.task,
+          ).toBe(id)
+        yield* sessions.cancelInbox({ sessionID: p.session.id, inboxID: b })
+        expect((yield* get(id))?.status).toBe("answered")
+        expect(yield* listed(id)).toBeUndefined()
+        expect(yield* answer(id, "a third, later")).toEqual({ answered: false, reason: "answered" })
+        expect((yield* inbox(p)).map((item) => item.id)).toEqual([a])
+      }),
+    ),
+  )
+
   enabled.live("an interrupt during preparation commits, publishes and wakes nothing", () =>
     withDir((dir) =>
       Effect.gen(function* () {

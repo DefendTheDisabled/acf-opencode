@@ -12,6 +12,7 @@ import { createTestRenderer } from "@opentui/core/testing"
 import { testRender } from "@opentui/solid"
 import { createSignal } from "solid-js"
 import type { FormInfo } from "@opencode/client/promise"
+import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { Keymap } from "../../src/context/keymap"
 import type { ClipboardContent, ClipboardService } from "../../src/context/clipboard"
 import {
@@ -693,6 +694,51 @@ test("direct footer preserves a partial multi-field form draft across permission
     await app.renderOnce()
     expect(app.captureCharFrame()).toContain("1/2")
     expect(app.renderer.currentFocusedEditor?.plainText).toBe("")
+  } finally {
+    app.cleanup()
+  }
+})
+
+// ACF CP-ocp-123 T43: a User Task's waiting form is an ordinary question form here (4.12g): Mini shows it with the
+// agent's explanation in its first field's description, and answers it.
+test("mini shows a User Task's waiting form with its explanation and answers it", async () => {
+  const replies: unknown[] = []
+  const request = {
+    id: "frm_user_task",
+    sessionID: "ses_child",
+    title: "Pick the court",
+    metadata: { kind: "question", user_task: "msg_user_task", user_task_question: "Which court?" },
+    fields: [
+      ...AcfUserTasks.fields({
+        subject: "Pick the court",
+        prompt: "Two courts could hear the motion.",
+        questions: [
+          {
+            question: "Which court?",
+            options: [
+              { label: "District", description: "Faster" },
+              { label: "Appeals", description: "Final" },
+            ],
+          },
+        ],
+      }),
+    ],
+  } as FormInfo
+  const app = await renderFooter({
+    height: 20,
+    view: { type: "form", request },
+    onFormReply: (value) => replies.push(value),
+  })
+
+  try {
+    await app.renderOnce()
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Two courts could hear the motion.")
+    expect(frame).toContain("Which court?")
+    expect(frame).toContain("District")
+    app.mockInput.pressEnter()
+    await app.renderOnce()
+    expect(replies).toMatchObject([{ formID: "frm_user_task", answer: { q0: "District" } }])
   } finally {
     app.cleanup()
   }
