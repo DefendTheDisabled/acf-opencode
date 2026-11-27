@@ -1,6 +1,6 @@
 // ACF CP-ocp-121 C19, C22: above the composer, the strip (open User Tasks of other sessions) and the bubble (this
 // session's), informational rather than a warning; and the sent row's link to the list. A row is "go to message";
-// "+N more", or either line when the terminal is short, opens the list.
+// "+N more", or either line when the terminal is short, opens the list. CP-ocp-123 4.12b: the reply line.
 import { createSignal, For, Show } from "solid-js"
 import { useRenderer } from "@opentui/solid"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
@@ -9,7 +9,13 @@ import { useSessionTabs } from "../../context/session-tabs"
 import { useTheme } from "../../context/theme"
 import { SplitBorder } from "../../ui/border"
 import { projectName } from "../../util/project"
-import { userTaskCountLine, userTaskLine, userTaskOwnLine, VISIBLE_USER_TASKS } from "../../util/user-tasks"
+import {
+  userTaskCountLine,
+  userTaskLine,
+  userTaskOwnLine,
+  userTaskReplyLine,
+  VISIBLE_USER_TASKS,
+} from "../../util/user-tasks"
 
 export function UserTasksList(props: {
   sessionID: string
@@ -121,6 +127,26 @@ function Group(props: {
         </box>
       </box>
     </Show>
+  )
+}
+
+/** CP-ocp-123 4.12b: the line above the composer while it answers a User Task. A click leaves, as Esc does. */
+export function UserTaskReplyLine(props: { subject: string; onLeave: () => void }) {
+  const theme = useTheme()
+  const [over, setOver] = createSignal(false)
+  return (
+    <box
+      id="session.user_tasks.reply"
+      flexShrink={0}
+      paddingLeft={2}
+      onMouseOver={() => setOver(true)}
+      onMouseOut={() => setOver(false)}
+      onMouseUp={props.onLeave}
+    >
+      <text fg={over() ? theme.text.base : theme.text.feedback.info.base} wrapMode="none" truncate minWidth={0}>
+        {userTaskReplyLine(props.subject)}
+      </text>
+    </box>
   )
 }
 

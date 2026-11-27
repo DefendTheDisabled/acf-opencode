@@ -40,6 +40,8 @@ export function userTaskLine(
     oneLine(task.subject),
     userTaskAge(task.created, now),
     where.tab ? "tab here" : undefined,
+    // CP-ocp-123 4.12e: its call is waiting for the answer on a form.
+    task.waiting ? "waiting" : undefined,
   ]
     .filter((item) => item !== undefined)
     .join(" · ")
@@ -50,7 +52,7 @@ export function userTaskLine(
  * own agent, which the footer already shows.
  */
 export function userTaskOwnLine(task: AcfUserTasks.Task, now: number) {
-  return [oneLine(task.subject), userTaskAge(task.created, now)].join(" · ")
+  return [oneLine(task.subject), userTaskAge(task.created, now), ...(task.waiting ? ["waiting"] : [])].join(" · ")
 }
 
 /** The one-line form of the strip (other sessions) or the bubble (this session), below the compact height. */
@@ -88,6 +90,27 @@ export function userTaskGroups(
       return [task.sessionID, label]
     }),
   )
+}
+
+/** CP-ocp-123 4.12b: the line above the composer while a reply answers a User Task. */
+export function userTaskReplyLine(subject: string) {
+  return `↳ Replying to User Task: ${oneLine(subject)} · Esc to leave`
+}
+
+/** CP-ocp-123 4.12b: why an answer was not sent, for its toast. The draft is kept either way. */
+export function userTaskAnswerRefusal(reason: AcfUserTasks.AnswerReason | undefined) {
+  const why = {
+    waiting: "it is waiting for your answer on its form",
+    closed: "it is already closed",
+    answered: "it is already answered",
+    archived: "its session is archived",
+    gone: "it no longer exists",
+    undone: "the staged undo would remove its call",
+    empty: "the answer is empty",
+    conflict: "this message ID belongs to another message",
+    disabled: "User Tasks are off on this service",
+  }[reason ?? "gone"]
+  return `Answer not sent: ${why}. Your text is kept.`
 }
 
 export type UserTaskLanding =

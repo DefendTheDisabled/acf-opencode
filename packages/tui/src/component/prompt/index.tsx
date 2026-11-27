@@ -63,6 +63,8 @@ import { type AutocompleteOption, type AutocompleteRef, Autocomplete } from "./a
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
+import { UserTaskAnswerRefused } from "@opencode/client/solid"
+import { userTaskAnswerRefusal } from "../../util/user-tasks"
 import { interruptStep, needsInterruptConfirmation } from "../../util/session-interrupt"
 import { createColors, createFrames } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
@@ -108,6 +110,15 @@ export type PromptProps = {
     normal?: string[]
     shell?: string[]
   }
+  /**
+   * ACF CP-ocp-123 4.12b: reply mode. An ordinary send answers this User Task through its answer route; shell and
+   * commands ignore it. `token` names this reply mode, so a late outcome cannot end a newer one.
+   */
+  answer?: { taskID: string; token: number }
+  /** The answer settled, admitted or refused: reply mode ends if `token` still holds it. */
+  onAnswered?: (token: number) => void
+  /** Esc in reply mode, below modals, forms and a visible autocomplete. */
+  onLeaveReply?: () => void
 }
 
 /**
@@ -1137,6 +1148,22 @@ export function Prompt(props: PromptProps) {
     }
   })
 
+  // ACF CP-ocp-123 4.12b: Esc leaves reply mode first, as it leaves shell mode; the interrupt keys then apply as usual.
+  // The layer is the focused composer's, so a modal, a form or a visible autocomplete takes Esc before it.
+  Keymap.createLayer(() => {
+    return {
+      priority: 1,
+      target: inputTarget,
+      enabled:
+        inputTarget() !== undefined &&
+        !disabled() &&
+        store.mode === "normal" &&
+        !auto()?.visible &&
+        props.answer !== undefined,
+      commands: [{ bind: "escape", title: "Leave reply mode", group: "Prompt", run: () => props.onLeaveReply?.() }],
+    }
+  })
+
   Keymap.createLayer(() => {
     return {
       target: inputTarget,
@@ -1247,6 +1274,8 @@ export function Prompt(props: PromptProps) {
   async function submitInner(delivery: SessionInbox.Delivery, origin?: PromptOrigin) {
     // ACF CP-ocp-104 2.1: a start-up message's request names its route instead of the client's terminal route.
     const headers = origin === undefined ? undefined : { [AcfOrigin.headers.client]: origin }
+    // ACF CP-ocp-123 4.12b: the task this submission answers, read before any await, as the draft is below.
+    const answer = props.sessionID === undefined || origin !== undefined ? undefined : props.answer
     // IME: double-defer may fire before onContentChange flushes the last
     // composed character (e.g. Korean hangul) to the store, so read
     // plainText directly and sync before any downstream reads.
@@ -1487,7 +1516,10 @@ export function Prompt(props: PromptProps) {
       // Revert must settle before optimistic admission: its committed echo
       // splices every local row at or after the boundary, which would include
       // a freshly admitted prompt.
+      // ACF CP-ocp-123 4.12b: an answer commits no revert here; the answer route decides, so a refusal is not
+      // destructive.
       if (
+        !answer &&
         session?.revert &&
         !(await attempt("Failed to commit revert", () => client.api.session.revert.commit({ sessionID: target })))
       )
@@ -1535,9 +1567,26 @@ export function Prompt(props: PromptProps) {
           // compaction setup. Cached state may still precede their SSE echoes;
           // the server makes an unchanged selection a no-op.
           prepare: commitModel,
+          ...(answer ? { answer: answer.taskID } : {}),
+        })
+        .then(() => {
+          if (answer) props.onAnswered?.(answer.token)
         })
         .catch((error) => {
           if (intent && selected) local.model.intent.restore(intent)
+          if (answer) {
+            // ACF CP-ocp-123 4.12b: the draft returns to the composer only while this reply mode still holds it and
+            // the composer is empty; otherwise it stays in the prompt history alone, so it cannot answer another task.
+            toast.show({
+              message:
+                error instanceof UserTaskAnswerRefused ? userTaskAnswerRefusal(error.reason) : errorMessage(error),
+              variant: error instanceof UserTaskAnswerRefused ? "warning" : "error",
+              duration: 6000,
+            })
+            if (props.answer?.token === answer.token) restoreEntry()
+            props.onAnswered?.(answer.token)
+            return
+          }
           return newSession ? newSession.recover(error) : fail("Failed to send prompt", error)
         })
       if (pendingEditorSelection) editor.markSelectionSent()

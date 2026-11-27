@@ -94,7 +94,7 @@ import {
   usePendingForms,
   type PendingItem,
 } from "./pending-asks"
-import { UserTasksLink, UserTasksList } from "./user-tasks"
+import { UserTaskReplyLine, UserTasksLink, UserTasksList } from "./user-tasks"
 import {
   DialogUserTasks,
   useGoToUserTask,
@@ -313,10 +313,15 @@ export function Session(props: {
   // Gone once the question is answered anywhere, or once it becomes this view's own.
   const answeringAsk = createMemo(() => foreignAsks().find((ask) => ask.request.id === answering()))
   // ACF CP-ocp-121 C19: the service's open User Tasks, kept in step by the application (app.tsx); "go to message"
-  // follows one and opens its session at its message.
+  // opens a task's session at its message.
   const userTasks = useOpenUserTasks()
   const userTaskListed = useListedUserTaskCall()
   const goToUserTask = useGoToUserTask()
+  // ACF CP-ocp-123 4.12b: reply mode, entered when "go to message" lands on a task that is not waiting. Each entry gets
+  // a new token, so a late outcome of an earlier answer cannot end a newer reply.
+  const [replying, setReplying] = createSignal<{ taskID: string; subject: string; token: number }>()
+  let replyToken = 0
+  const leaveReply = () => setReplying(undefined)
   // ACF: as permissions above, then the location's global forms.
   const forms = createMemo(() =>
     formMembers()
@@ -344,6 +349,14 @@ export function Session(props: {
   const disabled = createMemo(
     () => promptedPermissions().length > 0 || forms().length > 0 || answeringAsk() !== undefined,
   )
+  // ACF CP-ocp-123 4.12b: reply mode applies only while the composer's own Prompt is the one shown.
+  const activeReply = createMemo(() => {
+    const value = replying()
+    const current = session()
+    if (!value || disabled() || !current || current.parentID) return undefined
+    if (currentLocation.error?.location.directory === current.location.directory) return undefined
+    return value
+  })
 
   const renderer = useRenderer()
   const dimensions = useTerminalDimensions()
@@ -1225,6 +1238,11 @@ export function Session(props: {
       const token = ++messageRoute
       const routed = route.sessionID
       const partID = route.partID
+      // ACF CP-ocp-123 4.12b: read with the message and cleared by the same replacement, so neither clears the other.
+      // A message route without a listed task to answer ends any reply mode.
+      const reply = route.reply
+      const task = reply === undefined ? undefined : userTasks().find((item) => item.id === reply && !item.waiting)
+      setReplying(task ? { taskID: task.id, subject: task.subject, token: ++replyToken } : undefined)
       // The initial position is this message's, not the session's saved place.
       restored = true
       navigate({ type: "session", sessionID: routed, ...(route.prompt ? { prompt: route.prompt } : {}) })
@@ -2105,6 +2123,10 @@ export function Session(props: {
               <Show when={!disabled() && queuedPrompts().length > 0}>
                 <QueuedPromptDock prompts={queuedPrompts()} onOpen={openQueuedPrompts} />
               </Show>
+              {/* ACF CP-ocp-123 4.12b: the task the composer answers. */}
+              <Show when={activeReply()}>
+                {(reply) => <UserTaskReplyLine subject={reply().subject} onLeave={leaveReply} />}
+              </Show>
               <Slot path="session.composer.top" input={{ sessionID: route.sessionID }} />
               <Switch>
                 {/* ACF CP-ocp-104 §2.4: a question chosen from the asks list, answered for the session that asked. */}
@@ -2167,6 +2189,14 @@ export function Session(props: {
                       return mutatePending("steer", next.id)
                     }}
                     sessionID={route.sessionID}
+                    answer={(() => {
+                      const reply = activeReply()
+                      return reply ? { taskID: reply.taskID, token: reply.token } : undefined
+                    })()}
+                    onAnswered={(token) => {
+                      if (replying()?.token === token) setReplying(undefined)
+                    }}
+                    onLeaveReply={leaveReply}
                   />
                 </Match>
               </Switch>

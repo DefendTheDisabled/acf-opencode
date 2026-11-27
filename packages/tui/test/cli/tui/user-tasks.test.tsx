@@ -293,6 +293,8 @@ const TARGET = id("far", 300)
 /** The far project's directory, with the `apart` option. */
 const FAR = "/tmp/far-project"
 
+type Answer = { id?: string; text: string; files?: { uri: string; filename?: string }[] }
+
 type Options = {
   tasks?: readonly AcfUserTasks.Task[]
   enabled?: boolean
@@ -303,6 +305,8 @@ type Options = {
   step?: unknown
   revert?: string
   older?: Promise<void>
+  /** CP-ocp-123: the answer route's response. */
+  answer?: (taskID: string) => Response | Promise<Response>
   view?: unknown[]
   asks?: boolean | number
   own?: "permission" | "form"
@@ -317,6 +321,7 @@ function server(options: Options = {}) {
     requests: [] as string[],
     /** POSTs to one User Task's routes. */
     posts: [] as string[],
+    answers: [] as { taskID: string; body: Answer }[],
     prompts: [] as string[],
     /** Each request's Location: the client names it in the location[directory] query parameter. */
     directories: [] as { path: string; directory?: string }[],
@@ -404,8 +409,18 @@ function server(options: Options = {}) {
     if (view) return json(view[2] ? { root: view[1], contacts: [] } : { root: view[1], counts: {}, tasks: [] })
     if (request.method === "POST" && url.pathname.startsWith("/api/experimental/interlink/user-tasks/")) {
       state.posts.push(url.pathname)
-      return json({ answered: true })
+      // CP-ocp-123 4.11: an answer, with its body.
+      const answer = /^\/api\/experimental\/interlink\/user-tasks\/([^/]+)\/answer$/.exec(url.pathname)
+      if (!answer) return json({ message: "unknown" }, { status: 404 })
+      state.answers.push({ taskID: answer[1]!, body: (await request.json()) as Answer })
+      return options.answer ? options.answer(answer[1]!) : json({ answered: true })
     }
+    if (url.pathname === "/api/command") return json({ location, data: [{ name: "review" }] })
+    if (
+      request.method === "POST" &&
+      /^\/api\/session\/[^/]+\/(shell|command|interrupt|revert\/commit)$/.test(url.pathname)
+    )
+      return new Response(null, { status: 204 })
     if (url.pathname === "/api/agent")
       return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
     if (url.pathname === "/api/model")
@@ -705,7 +720,7 @@ test("§14.11 M4: a peer cancel stays in its group with or without the keys Core
   expect(pending).not.toContain("User Task")
 })
 
-test("22: with paging held, a reply typed at once is sent at once", async () => {
+test("22: with paging held, a reply typed at once answers the task at once", async () => {
   const page = Promise.withResolvers<void>()
   const paged = server({
     older: page.promise,
@@ -728,8 +743,171 @@ test("22: with paging held, a reply typed at once is sent at once", async () => 
   })
   await second.mockInput.typeText("Answer while it loads")
   second.mockInput.pressEnter()
-  await second.waitFor(() => paged.state.prompts.length === 1, { maxPasses: 300 })
+  // CP-ocp-123 4.12b: reply mode begins as the view lands, before the older page arrives.
+  await second.waitFor(() => paged.state.answers.length === 1, { maxPasses: 300 })
+  expect(paged.state.answers[0]).toMatchObject({ taskID: "msg_utask0001", body: { text: "Answer while it loads" } })
+  expect(paged.state.prompts).toEqual([])
   page.resolve()
+})
+
+// CP-ocp-123 4.12b (T33-T37): reply mode.
+const REPLY = "Replying to User Task: Pick a filing deadline"
+
+async function replyApp(options: Options = {}) {
+  const fake = server({
+    tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
+    ...options,
+  })
+  const app = await createAppFixture({
+    width: 100,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes(options.tasks?.[0]?.subject ?? "Pick a filing deadline"), {
+    maxPasses: 200,
+  })
+  return { fake, app }
+}
+
+async function enterReply(app: App, line = REPLY, down = 0) {
+  await openList(app)
+  for (let step = 0; step < down; step++) app.mockInput.pressArrow("down")
+  app.mockInput.pressEnter()
+  await app.waitForFrame(
+    (value) => value.includes(line) && app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+    { maxPasses: 300 },
+  )
+}
+
+test("T33: go to message on an async task enters reply mode; text with a file goes to the answer route, with no revert commit", async () => {
+  await using state = await tmpdir()
+  const image = path.join(state.path, "scan.png")
+  writeFileSync(image, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  // A staged undo after the call: an ordinary prompt would commit it first; an answer leaves it to the route.
+  const setup = await replyApp({ revert: id("far", 523) })
+  await using app = setup.app
+  await enterReply(app)
+  const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), { maxPasses: 300 })
+  expect(frame).toContain(`↳ ${REPLY} · Esc to leave`)
+  await app.mockInput.pasteBracketedText(image)
+  await app.waitForFrame((value) => value.includes("[Image 1]"), { maxPasses: 200 })
+  await app.mockInput.typeText(" See the scan")
+  app.mockInput.pressEnter()
+  await app.waitFor(() => setup.fake.state.answers.length === 1, { maxPasses: 300 })
+  const sent = setup.fake.state.answers[0]!
+  expect(sent.taskID).toBe("msg_utask0001")
+  expect(sent.body.text).toContain("See the scan")
+  expect(sent.body.files).toHaveLength(1)
+  expect(sent.body.id).toStartWith("msg_")
+  expect(setup.fake.state.prompts).toEqual([])
+  expect(setup.fake.state.requests.some((request) => request.includes("/revert/commit"))).toBe(false)
+  // Success ends reply mode.
+  await app.waitForFrame((value) => !value.includes(REPLY), { maxPasses: 300 })
+})
+
+test("T34: Esc leaves reply mode first, then arms and interrupts; a modal over reply mode takes Esc first", async () => {
+  const setup = await replyApp()
+  await using app = setup.app
+  await enterReply(app)
+  const interrupts = () =>
+    setup.fake.state.requests.filter((request) => request.startsWith("POST") && request.includes("interrupt"))
+  // The list over reply mode closes on Esc, and reply mode stays.
+  await openList(app)
+  app.mockInput.pressEscape()
+  await app.waitForFrame(
+    (value) =>
+      !value.includes("Search User Tasks") &&
+      value.includes(REPLY) &&
+      app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+    { maxPasses: 300 },
+  )
+  app.mockInput.pressEscape()
+  await app.waitForFrame((value) => !value.includes(REPLY), { maxPasses: 300 })
+  expect(interrupts()).toEqual([])
+  app.mockInput.pressEscape()
+  await Bun.sleep(100)
+  expect(interrupts()).toEqual([])
+  app.mockInput.pressEscape()
+  await app.waitFor(() => interrupts().length === 1, { maxPasses: 300 })
+})
+
+test("T35: a refused answer names the reason, keeps its text in the composer and ends reply mode", async () => {
+  const setup = await replyApp({ answer: () => json({ answered: false, reason: "answered" }) })
+  await using app = setup.app
+  await enterReply(app)
+  await app.mockInput.typeText("My late answer")
+  app.mockInput.pressEnter()
+  // The toast wraps, so it is matched by words that cannot break across lines.
+  const toast = await app.waitForFrame((value) => value.includes("already") && value.includes("answered"), {
+    maxPasses: 300,
+  })
+  expect(toast).toContain("kept")
+  await app.waitForFrame((value) => value.includes("My late answer") && !value.includes(REPLY), { maxPasses: 300 })
+  expect(setup.fake.state.prompts).toEqual([])
+})
+
+for (const outcome of ["admitted", "refused"] as const)
+  test(`T36: answer A held, then task B chosen; A ${outcome} late leaves B's reply mode and empty composer`, async () => {
+    const hold = Promise.withResolvers<Response>()
+    const setup = await replyApp({
+      tasks: [
+        task("msg_utask0002", "ses_far", id("far", 523), "Second choice", { title: "Far work", minutes: 1 }),
+        task("msg_utask0001", "ses_far", TARGET, "First choice", { title: "Far work", minutes: 10 }),
+      ],
+      answer: (taskID) => (taskID === "msg_utask0001" ? hold.promise : json({ answered: true })),
+    })
+    await using app = setup.app
+    // The list is newest first: "Second choice", then "First choice".
+    await enterReply(app, "Replying to User Task: First choice", 1)
+    await app.mockInput.typeText("Answer A")
+    app.mockInput.pressEnter()
+    await app.waitFor(() => setup.fake.state.answers.length === 1, { maxPasses: 300 })
+    await enterReply(app, "Replying to User Task: Second choice")
+    hold.resolve(outcome === "admitted" ? json({ answered: true }) : json({ answered: false, reason: "closed" }))
+    if (outcome === "refused")
+      await app.waitForFrame((value) => value.includes("already") && value.includes("closed"), { maxPasses: 300 })
+    await Bun.sleep(200)
+    const frame = await app.waitForFrame((value) => value.includes("Replying to User Task: Second choice"), {
+      maxPasses: 100,
+    })
+    if (outcome === "refused") expect(frame).not.toContain("Answer A")
+    await app.mockInput.typeText("Answer B")
+    app.mockInput.pressEnter()
+    await app.waitFor(() => setup.fake.state.answers.length === 2, { maxPasses: 300 })
+    expect(setup.fake.state.answers[1]).toMatchObject({ taskID: "msg_utask0002", body: { text: "Answer B" } })
+    if (outcome === "admitted") return
+    // A's draft is kept in the prompt history, behind B's.
+    await app.waitForFrame((value) => !value.includes("Replying to User Task"), { maxPasses: 300 })
+    app.mockInput.pressArrow("up")
+    await app.waitForFrame((value) => value.includes("Answer B"), { maxPasses: 200 })
+    app.mockInput.pressArrow("up")
+    await app.waitForFrame((value) => value.includes("Answer A"), { maxPasses: 200 })
+  })
+
+test("T37: shell and a command in reply mode run as usual and leave reply mode and the task", async () => {
+  const setup = await replyApp()
+  await using app = setup.app
+  await enterReply(app)
+  await app.mockInput.typeText("!")
+  await app.mockInput.typeText("echo hi")
+  app.mockInput.pressEnter()
+  await app.waitFor(
+    () => setup.fake.state.requests.some((request) => request.startsWith("POST /api/session/ses_far/shell")),
+    {
+      maxPasses: 300,
+    },
+  )
+  await app.mockInput.typeText("/review now")
+  app.mockInput.pressEnter()
+  await app.waitFor(
+    () => setup.fake.state.requests.some((request) => request.startsWith("POST /api/session/ses_far/command")),
+    { maxPasses: 300 },
+  )
+  expect(setup.fake.state.answers).toEqual([])
+  await app.waitForFrame((value) => value.includes(REPLY), { maxPasses: 100 })
 })
 
 test("24: a missing message and one hidden by a staged undo say so; a newer choice supersedes an older one", async () => {

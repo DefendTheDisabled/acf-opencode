@@ -34,16 +34,18 @@ export function useListedUserTaskCall() {
 
 /**
  * "Go to message" (C18; CP-ocp-123 4.12a, no follow): open the session at the call that sent the task (§14.11), or at
- * its message when the service does not name the call.
+ * its message when the service does not name the call. A task whose call is not waiting is answered from the composer
+ * there (reply mode); a waiting one is answered on its form.
  */
 export function useGoToUserTask() {
   const route = useRoute()
-  return (task: Pick<AcfUserTasks.Task, "id" | "sessionID" | "messageID" | "callID">) => {
+  return (task: Pick<AcfUserTasks.Task, "id" | "sessionID" | "messageID" | "callID" | "waiting">) => {
     route.navigate({
       type: "session",
       sessionID: task.sessionID,
       messageID: task.messageID,
       ...(task.callID ? { partID: task.callID } : {}),
+      ...(task.waiting ? {} : { reply: task.id }),
     })
   }
 }
