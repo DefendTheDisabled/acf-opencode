@@ -13,11 +13,30 @@ export class CopyError extends Schema.TaggedError<CopyError>()("SessionRefusal.C
   message: Schema.String,
 }) {}
 type Key = string | symbol
-type Counts = Record<
+export type Counts = Record<
   "added" | "changed" | "removed" | "moved" | "duplicated" | "requestOnly" | "undetachable" | "tail",
   number
 >
 const warned = new Set<string>()
+
+/** What OpenCode undid, by kind, in the words of the plugin warning: an edit or removal is restored, not removed. */
+export function undone(counts: Counts) {
+  const n = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
+  return [
+    counts.removed ? `restored ${n(counts.removed, "removed message")}` : undefined,
+    counts.changed ? `restored ${n(counts.changed, "changed message")}` : undefined,
+    counts.moved ? `put ${n(counts.moved, "moved message")} back in order` : undefined,
+    counts.duplicated ? `dropped ${n(counts.duplicated, "duplicated message")}` : undefined,
+    counts.added ? `dropped ${n(counts.added, "added message")}` : undefined,
+    counts.requestOnly ? `dropped ${n(counts.requestOnly, "request-only message")}` : undefined,
+    counts.tail ? `dropped ${n(counts.tail, "request-tail message")}` : undefined,
+    counts.undetachable
+      ? `kept ${n(counts.undetachable, "message")} as it was, as the change could not be copied safely`
+      : undefined,
+  ]
+    .filter((part) => part !== undefined)
+    .join(", ")
+}
 
 /** Defined copy domain, not Schema.make (which retains Message instances) or structuredClone (which loses them). */
 export function copy<T>(value: T, active = new Set<object>()): T {
@@ -84,8 +103,8 @@ export const guard = (
     warned.add(key)
     yield* bus
       .publish(TuiEvent.ToastShow, {
-        title: "Request-only content",
-        message: `${plugin} added content this model receives only once; OpenCode removed it because ${event.model.id} refuses request-only content. Details are in the log.`,
+        title: "Plugin change undone",
+        message: `OpenCode undid ${plugin}'s changes to this request: ${undone(counts)}. ${event.model.id} is set to refuse request-only content, and under that setting a plugin keeps a change to the conversation only by declaring it. Details are in the log.`,
         variant: "warning",
         duration: 5000,
       })

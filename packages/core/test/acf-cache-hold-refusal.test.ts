@@ -172,7 +172,12 @@ describe("refuse-policy delegation cache holds (CP-ocp-082 M1)", () => {
       expect(capture).toBeDefined()
       if (capture) expect(new TextDecoder().decode(capture.body)).not.toContain("undeclared request-only addition")
       yield* TestClock.adjust(0)
-      expect(toasts).toContainEqual(expect.objectContaining({ title: "Request-only content" }))
+      expect(toasts).toContainEqual(
+        expect.objectContaining({
+          title: "Plugin change undone",
+          message: expect.stringContaining("dropped 1 request-tail message"),
+        }),
+      )
       expect(JSON.stringify(yield* TestConsole.logLines)).toContain("request-only changes undone")
     }),
   )

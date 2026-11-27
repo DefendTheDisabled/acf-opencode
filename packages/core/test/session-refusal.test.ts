@@ -72,6 +72,46 @@ describe("SessionRefusal declaration barrier", () => {
     }),
   )
 
+  it.effect("T-9 the warning says what was undone: a removal or edit is restored, an addition dropped", () =>
+    Effect.gen(function* () {
+      const removed = yield* fixture([row("r"), row("s"), row("t")])
+      yield* removed.run((draft) => {
+        draft.messages = [draft.messages[0]!, row("t", "edited")]
+      })
+      expect(removed.event.messages.map(text)).toEqual(["r", "s", "t"])
+      expect(removed.toasts).toEqual([
+        expect.objectContaining({
+          title: "Plugin change undone",
+          message: expect.stringContaining(
+            "fixture's changes to this request: restored 1 removed message, restored 1 changed message.",
+          ),
+        }),
+      ])
+      expect(JSON.stringify(removed.toasts)).not.toContain("added")
+      const added = yield* fixture([row("r")])
+      yield* added.run((draft) => {
+        draft.messages.push(Message.user("one"), Message.user("two"))
+      })
+      expect(added.toasts).toEqual([
+        expect.objectContaining({
+          message: expect.stringContaining("fixture's changes to this request: dropped 2 added messages."),
+        }),
+      ])
+      expect(
+        SessionRefusal.undone({
+          added: 0,
+          changed: 0,
+          removed: 0,
+          moved: 1,
+          duplicated: 0,
+          requestOnly: 1,
+          undetachable: 0,
+          tail: 2,
+        }),
+      ).toBe("put 1 moved message back in order, dropped 1 request-only message, dropped 2 request-tail messages")
+    }),
+  )
+
   it.effect("T-9 declaration of R never licenses an adjacent anonymous or fresh-ID addition", () =>
     Effect.gen(function* () {
       const f = yield* fixture([row("r"), row("last")])
