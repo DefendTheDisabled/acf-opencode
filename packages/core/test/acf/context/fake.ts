@@ -45,6 +45,7 @@ import { select } from "./population.js"
 import { fork, type ForkInput } from "./fork.js"
 import type { WaitingEntry } from "./suite.js"
 import { materialize, handovers, type HandoverInput, type HandoverResult } from "./handover.js"
+import { noticeInbox, type NoticeInboxSnapshot } from "./fake-inbox.js"
 
 export interface Snapshot {
   rows: readonly StoredRow[]
@@ -54,6 +55,8 @@ export interface Snapshot {
   enrolledSeq?: number
   handoverID?: SessionMessage.ID
   template: LabelTemplate | null
+  /** Only projected waiting synthetics and their writer records; there is no cancellation or delivery history. */
+  noticeInbox?: NoticeInboxSnapshot
   state?: OwnerState
   fork?: View["fork"]
   entries: readonly RecordEntry[]
@@ -112,6 +115,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
   const next = () => ++state.clock
   const now = options.now ?? (() => performance.now())
   const parent = options.parentID
+  const inbox = noticeInbox(state, options.sessionID)
   const active = () => (state.owner ? registry.get(state.owner)?.input : undefined)
   const checkSession = (session: Session.ID) => {
     if (session !== options.sessionID) throw new Error("unknown fake session")
@@ -396,6 +400,11 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
   })
   const domain = domainFor(options.caller ?? "icm")
   const drive = {
+    pendingSynthetics: inbox.pending,
+    deliverStepBoundary: inbox.stepBoundary,
+    deliverBetweenAttempts: inbox.betweenAttempts,
+    stageRevert: inbox.stageRevert,
+    clearRevert: inbox.clearRevert,
     async enroll(facts: PreRenderFacts): Promise<boolean> {
       for (const registration of registry.values()) {
         const owner = registration.input
@@ -578,7 +587,8 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const assistants = state.rows
         .filter((row) => deleted.has(row.message.id) && row.message.type === "assistant")
         .map((row) => row.message.id)
-      const dropped = waiting
+      // Legacy explicit waiting fixtures are additional inputs, not a replay of the modeled inbox.
+      const dropped = [...waiting, ...inbox.revert(boundary)]
         .filter((entry) => entry.type === "synthetic" && entry.enqueuedSeq >= boundary)
         .toSorted((a, b) => a.enqueuedSeq - b.enqueuedSeq)
         .map((entry) => entry.id)
@@ -606,7 +616,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         sessionID: options.sessionID,
         boundary,
         deletedAssistantIDs: assistants,
-        droppedSyntheticIDs: dropped,
+        droppedSyntheticIDs: [...new Set(dropped)],
       })
     },
     fork(input: ForkInput) {
@@ -730,8 +740,10 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       return [...runtime.warnings]
     },
     snapshot(): Snapshot {
+      const saved = inbox.snapshot()
       return {
         ...state,
+        ...(saved === undefined ? {} : { noticeInbox: saved }),
         rows: [...state.rows],
         entries: [...state.entries],
         commits: [...state.commits],
@@ -740,7 +752,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       }
     },
   }
-  return { domain, asOwner: (owner: string) => domainFor(owner), drive }
+  return { domain, asOwner: (owner: string) => domainFor(owner), asPlugin: inbox.byPlugin, drive }
 }
 
 function targets(record: RecordEntry["record"], rows: readonly StoredRow[]) {

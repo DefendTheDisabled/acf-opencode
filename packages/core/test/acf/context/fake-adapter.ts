@@ -6,16 +6,17 @@ import type { ForkInput } from "./fork.js"
 import { createFake } from "./fake.js"
 import { scripted } from "./fake-owner.js"
 import { facts, SESSION, template, type ContractAdapter, type Harness } from "./suite.js"
+import type { NoticeContractAdapter, NoticeHarness } from "./notice-fixtures.js"
 
-export function fakeAdapter(): ContractAdapter {
-  const hosts = new WeakMap<Harness, ReturnType<typeof createFake>>()
+export function fakeAdapter(): ContractAdapter & NoticeContractAdapter {
+  const hosts = new WeakMap<Pick<Harness, "sessionID">, ReturnType<typeof createFake>>()
   const create = async (
     rows: readonly StoredRow[],
     enroll: boolean,
     snapshot?: ReturnType<typeof createFake>["drive"] extends { snapshot(): infer T } ? T : never,
     sessionID: Session.ID = SESSION,
     fail = false,
-  ): Promise<Harness> => {
+  ): Promise<Harness & NoticeHarness> => {
     const observed = { invalidations: 0 }
     const time = { now: 0 }
     const host = createFake(rows, {
@@ -34,7 +35,7 @@ export function fakeAdapter(): ContractAdapter {
       hooks: { ...owner.registration.hooks, floor: async () => script.floor },
     })
     if (enroll) await host.drive.enroll(facts(0, sessionID))
-    const harness: Harness = {
+    const harness: Harness & NoticeHarness = {
       ...host,
       sessionID,
       notices: () => owner.notices,
@@ -80,7 +81,7 @@ export function fakeAdapter(): ContractAdapter {
   }
   return {
     create,
-    restart: async (host) => {
+    restart: async (host: Pick<Harness, "sessionID">) => {
       const original = hosts.get(host)
       if (!original) throw new Error("not this adapter's host")
       return create([], false, original.drive.snapshot(), host.sessionID)
