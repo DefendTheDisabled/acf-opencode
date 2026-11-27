@@ -1372,11 +1372,21 @@ export function Prompt(props: PromptProps) {
       toast.show({ title, message: errorMessage(error), variant: "error" })
       restoreEntry()
     }
-    const attempt = async (title: string, run: () => Promise<unknown>) => {
+    // ACF CP-ocp-123 4.12b: an answer's draft returns to the composer, on any failure from preparation through
+    // admission, only while this reply mode still holds it; otherwise it stays in the prompt history alone, so it
+    // cannot answer another task.
+    const restoreAnswer = () => {
+      if (!answer || props.answer?.token === answer.token) restoreEntry()
+    }
+    const failAnswer = (title: string, error: unknown) => {
+      toast.show({ title, message: errorMessage(error), variant: "error" })
+      restoreAnswer()
+    }
+    const attempt = async (title: string, run: () => Promise<unknown>, recover = fail) => {
       return run().then(
         () => true,
         (error: unknown) => {
-          fail(title, error)
+          recover(title, error)
           return false
         },
       )
@@ -1512,7 +1522,7 @@ export function Prompt(props: PromptProps) {
       )
     } else {
       move.startSubmit()
-      if (!(await attempt("Failed to prepare session", prepareAgent))) return true
+      if (!(await attempt("Failed to prepare session", prepareAgent, failAnswer))) return true
       // Revert must settle before optimistic admission: its committed echo
       // splices every local row at or after the boundary, which would include
       // a freshly admitted prompt.
@@ -1535,7 +1545,7 @@ export function Prompt(props: PromptProps) {
         // Fold into the setup gate so the context still admits before the
         // user prompt once the session exists.
         if (newSession) newSession.gate = newSession.gate.then(send)
-        else if (!(await attempt("Failed to send editor context", send))) return false
+        else if (!(await attempt("Failed to send editor context", send, failAnswer))) return false
       }
       // CP-ocp-053 C-10: a deliberate same-model selection rides the next ordinary prompt of the same session, agent
       // and model. That prompt claims it now, so a second submission during the admission cannot copy it; a failed
@@ -1575,15 +1585,14 @@ export function Prompt(props: PromptProps) {
         .catch((error) => {
           if (intent && selected) local.model.intent.restore(intent)
           if (answer) {
-            // ACF CP-ocp-123 4.12b: the draft returns to the composer only while this reply mode still holds it and
-            // the composer is empty; otherwise it stays in the prompt history alone, so it cannot answer another task.
+            // ACF CP-ocp-123 4.12b: the draft returns as restoreAnswer says.
             toast.show({
               message:
                 error instanceof UserTaskAnswerRefused ? userTaskAnswerRefusal(error.reason) : errorMessage(error),
               variant: error instanceof UserTaskAnswerRefused ? "warning" : "error",
               duration: 6000,
             })
-            if (props.answer?.token === answer.token) restoreEntry()
+            restoreAnswer()
             props.onAnswered?.(answer.token)
             return
           }

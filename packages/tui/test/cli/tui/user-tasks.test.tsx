@@ -356,6 +356,9 @@ type Options = {
   apart?: boolean
   /** The project list read fails (§14.11 S2). */
   projectFails?: boolean
+  /** CP-ocp-123 audit MUST-2: a second primary agent, and the agent switch's response. */
+  agents?: boolean
+  switchAgent?: () => Response | Promise<Response>
 }
 
 function server(options: Options = {}) {
@@ -471,8 +474,16 @@ function server(options: Options = {}) {
       /^\/api\/session\/[^/]+\/(shell|command|interrupt|revert\/commit)$/.test(url.pathname)
     )
       return new Response(null, { status: 204 })
+    if (request.method === "POST" && /^\/api\/session\/[^/]+\/agent$/.test(url.pathname))
+      return options.switchAgent ? options.switchAgent() : new Response(null, { status: 204 })
     if (url.pathname === "/api/agent")
-      return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+      return json({
+        location,
+        data: [
+          { id: "build", mode: "primary", hidden: false, permissions: [] },
+          ...(options.agents ? [{ id: "plan", mode: "primary", hidden: false, permissions: [] }] : []),
+        ],
+      })
     if (url.pathname === "/api/model")
       return json({ location, data: [{ id: "model", providerID: "provider", name: "Remote Model", variants: [] }] })
     if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
@@ -821,7 +832,7 @@ test("22: with paging held, a reply typed at once answers the task at once", asy
 // CP-ocp-123 4.12b (T33-T37): reply mode.
 const REPLY = "Replying to User Task: Pick a filing deadline"
 
-async function replyApp(options: Options = {}) {
+async function replyApp(options: Options = {}, keys: Record<string, string> = {}) {
   const fake = server({
     tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
     ...options,
@@ -829,7 +840,7 @@ async function replyApp(options: Options = {}) {
   const app = await createAppFixture({
     width: 100,
     height: 30,
-    config: keyed({ tabs: { mode: "off" } }),
+    config: { ...keyed({ tabs: { mode: "off" } }), keybinds: { "session.user_tasks": "f7", ...keys } },
     args: { sessionID: "ses_view" },
     fetch: fake.handler,
   })
@@ -954,6 +965,56 @@ for (const outcome of ["admitted", "refused"] as const)
     app.mockInput.pressArrow("up")
     await app.waitForFrame((value) => value.includes("Answer A"), { maxPasses: 200 })
   })
+
+// CP-ocp-123 audit MUST-2: the same rule holds for a failure before the answer request. Answer A waits on its
+// preparation (the agent switch); task B is chosen; the preparation fails. B's composer stays empty, A's draft is in
+// the history, and B's next submission carries only what is typed for B.
+test("T36: answer A held in preparation, then task B chosen; A's preparation fails and B's composer stays empty", async () => {
+  const hold = Promise.withResolvers<Response>()
+  const setup = await replyApp(
+    {
+      tasks: [
+        task("msg_utask0002", "ses_far", id("far", 523), "Second choice", { title: "Far work", minutes: 1 }),
+        task("msg_utask0001", "ses_far", TARGET, "First choice", { title: "Far work", minutes: 10 }),
+      ],
+      agents: true,
+      switchAgent: () => hold.promise,
+    },
+    { "agent.cycle": "f9" },
+  )
+  await using app = setup.app
+  const switches = () =>
+    setup.fake.state.requests.filter((request) => request.startsWith("POST /api/session/ses_far/agent"))
+  await enterReply(app, "Replying to User Task: First choice", 1)
+  // Another agent, so the submission first switches the session's agent.
+  app.mockInput.pressKey("F9")
+  await app.waitForFrame((value) => value.includes("Plan"), { maxPasses: 200 })
+  await app.mockInput.typeText("Answer A")
+  app.mockInput.pressEnter()
+  await app.waitFor(() => switches().length === 1, { maxPasses: 300 })
+  await enterReply(app, "Replying to User Task: Second choice")
+  hold.resolve(json({ name: "UnknownError", data: { message: "agent setup failed" } }, { status: 500 }))
+  await app.waitForFrame((value) => value.includes("Failed to prepare session"), { maxPasses: 300 })
+  await Bun.sleep(200)
+  const frame = await app.waitForFrame((value) => value.includes("Replying to User Task: Second choice"), {
+    maxPasses: 100,
+  })
+  expect(frame).not.toContain("Answer A")
+  expect(setup.fake.state.answers).toEqual([])
+  // Back to the session's own agent, so B's submission needs no switch.
+  app.mockInput.pressKey("F9")
+  await app.waitForFrame((value) => !value.includes("Plan"), { maxPasses: 200 })
+  await app.mockInput.typeText("Answer B")
+  app.mockInput.pressEnter()
+  await app.waitFor(() => setup.fake.state.answers.length === 1, { maxPasses: 300 })
+  expect(setup.fake.state.answers[0]).toMatchObject({ taskID: "msg_utask0002", body: { text: "Answer B" } })
+  // A's draft is kept in the prompt history, behind B's.
+  await app.waitForFrame((value) => !value.includes("Replying to User Task"), { maxPasses: 300 })
+  app.mockInput.pressArrow("up")
+  await app.waitForFrame((value) => value.includes("Answer B"), { maxPasses: 200 })
+  app.mockInput.pressArrow("up")
+  await app.waitForFrame((value) => value.includes("Answer A"), { maxPasses: 200 })
+})
 
 test("T37: shell and a command in reply mode run as usual and leave reply mode and the task", async () => {
   const setup = await replyApp()
