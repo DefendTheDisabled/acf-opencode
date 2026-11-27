@@ -1,5 +1,6 @@
 export * as AcfInterlinkPlugin from "./plugin.js"
 
+import { Message as LLMMessage } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Tool as ToolSchema } from "@opencode/schema/tool"
@@ -32,7 +33,6 @@ import { InterlinkReads } from "./reads.js"
 import { AcfInterlink } from "./service.js"
 import { InterlinkStatus } from "./status.js"
 import { InterlinkText } from "./text.js"
-import { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
 import { InterlinkUserTaskWait } from "./user-tasks/wait.js"
 
 // CP-ocp-103 §2.1–§2.2: Interlink's Location hooks. When the service is disabled (any entrypoint but the managed
@@ -184,26 +184,6 @@ export const Plugin = {
         if (origin === undefined) return
         const entries = yield* config.entries()
         const local = InterlinkConfig.read(entries)
-        // CP-ocp-121 C10: a terminal message prepared while the user follows one of this session's User Tasks is bound
-        // to that task here, once, by the stored notice the agent sees before it; the subscriber closes exactly the
-        // task named in its key. Ahead of the marker's return, so the binding does not depend on the marker.
-        if (
-          local.userTasks &&
-          origin.kind === "user" &&
-          origin.channel === AcfOrigin.channels.tui &&
-          service.userTasks.ready()
-        ) {
-          const bound = yield* service.userTasks.bound(event.sessionID)
-          if (bound !== undefined)
-            event.notices.push({
-              text: InterlinkText.notice.userTask(bound.id, bound.subject),
-              stored_notice: {
-                producer: InterlinkMarker.PRODUCER,
-                key: InterlinkUserTasks.key(event.messageID, bound.id),
-                kind: "event",
-              },
-            })
-        }
         if (!local.on || !local.marker) return
         const text = InterlinkMarker.label(origin, InterlinkMarker.userName(Config.latest(entries, "username")))
         if (text === undefined) return
@@ -1138,7 +1118,20 @@ export const Plugin = {
     // the agent's; otherwise the native rules).
     const hook = (event: SessionHooks["context"]) =>
       Effect.gen(function* () {
-        // Off, the hook does nothing at all, whatever tools the request carries (LC-M01; T-17's byte equality).
+        // CP-ocp-123 4.5: an answer to a User Task reads, in every request, with a tag naming the task ahead of the
+        // user's own content, rendered from the link stored on that row. First, whatever the Location's switches now
+        // say, so an answer kept from before a switch-off keeps its tag. An in-place edit of the converted message, so
+        // it keeps the source row request preparation maps it to; a replacement object would lose it.
+        for (const message of event.messages) {
+          if (message.role !== "user") continue
+          const answers = AcfOrigin.read(message.metadata)?.answers
+          if (answers === undefined) continue
+          const tag = InterlinkText.answerTag(answers.task, answers.subject)
+          const first = message.content[0]
+          if (first?.type === "text" && first.text === tag) continue
+          ;(message as { content: typeof message.content }).content = [LLMMessage.text(tag), ...message.content]
+        }
+        // Off, the hook does nothing else at all, whatever tools the request carries (LC-M01; T-17's byte equality).
         if (!state.on) return
         // CP-ocp-111 §2.1: kept only in a subagent session whose merged rules leave `interlink_parent` open. One
         // session read through the host, only when the request carries the tool. The rules are this request's model's,

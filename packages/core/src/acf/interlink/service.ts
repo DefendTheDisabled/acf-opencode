@@ -138,32 +138,22 @@ const make = (settings: Settings) =>
     // ---- The committed-stream subscriber ----------------------------------------------------------------------
 
     /**
-     * CP-ocp-121 C9: a terminal reply closes exactly the User Task it was bound to at preparation (C10), read from the
-     * admitted item itself; a withdrawn reply reopens what it answered. Inert until the User Task table exists, and
-     * isolated: a failure here is logged and the native steps after it still run.
+     * CP-ocp-123 4.9: User Task status is read, not written (4.6), so this step only publishes the changed event, for a
+     * committed answer (whatever became of the route's fiber, 4.4 step 4), and for a withdrawal or an undo that can
+     * reopen a task with nothing written. Inert until the User Task table exists, and isolated: a failure here is logged
+     * and the native steps after it still run.
      */
     const userTaskStep = (event: Bus.SubscribePayload<typeof watched>) =>
       Effect.gen(function* () {
         if (!userTasks.ready()) return
         if (event.type === SessionEvent.InboxEnqueued.type) {
           const item = event.data.item
-          if (item.type !== "user") return
-          const origin = AcfOrigin.read(item.payload.metadata)
-          if (origin?.kind !== "user" || origin.channel !== AcfOrigin.channels.tui) return
-          const admitted = settings.userTaskHooks?.admitted
-          if (admitted) yield* admitted({ inboxID: event.data.inboxID })
-          const taskID = InterlinkUserTasks.boundTo(item.payload.metadata, event.data.inboxID)
-          if (taskID === undefined) return
-          yield* userTasks.answer({
-            sessionID: event.data.sessionID,
-            inboxID: event.data.inboxID,
-            taskID,
-            at: yield* now,
-          })
+          if (item.type === "user" && AcfOrigin.read(item.payload.metadata)?.answers !== undefined)
+            yield* userTasks.announce(event.data.sessionID)
           return
         }
-        if (event.type === SessionEvent.InboxCancelled.type)
-          yield* userTasks.reopen(event.data.sessionID, event.data.inboxID)
+        if (event.type === SessionEvent.InboxCancelled.type || event.type === SessionEvent.RevertEvent.Committed.type)
+          yield* userTasks.touched(event.data.sessionID)
       }).pipe(
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)

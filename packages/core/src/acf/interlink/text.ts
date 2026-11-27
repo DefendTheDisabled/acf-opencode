@@ -293,13 +293,14 @@ export const notice = {
           ? [`Your message ${input.messages[0]} reached that turn or is waiting for it.`]
           : [`Your messages ${input.messages.join(", ")} reached that turn or are waiting for it.`]),
     ].join(" "),
-  /**
-   * CP-ocp-121 §4.6: the stored line before the user's terminal message that follows a User Task he went to. It says
-   * the message follows the task, not that the task closed: the agent's own close can win.
-   */
-  userTask: (id: string, subject: string) =>
-    `[User Task ${id} ${quoted(subject)}: the user's message below follows it]`,
 }
+
+/**
+ * CP-ocp-123 4.13: the harness's tag in front of a user message that answers a User Task, rendered in each request from
+ * the link stored on that message (4.5), in the bracketed form of Interlink's own deliveries. It names the task and its
+ * subject only: what the answer says is the user's.
+ */
+export const answerTag = (task: string, subject: string) => `[Answer to User Task · ${task} · ${quoted(subject)}]`
 
 /** A stored provider error as shown to a model: its status and message on one line, cut to 300 characters. */
 export const providerError = (error: { readonly message: string; readonly status?: number }) => {

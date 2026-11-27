@@ -3,13 +3,10 @@
 // waiting phase as one state. The answer route's `waiting` refusal (T14, T15) is U3's.
 import path from "path"
 import { beforeEach, describe, expect } from "bun:test"
-import { sql } from "drizzle-orm"
-import { Deferred, Effect, Fiber, Stream } from "effect"
+import { Deferred, Effect, Fiber } from "effect"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
-import { Bus } from "@opencode/core/bus"
-import { Database } from "@opencode/core/database/database"
 import { it } from "../../lib/effect"
 import {
   call,
@@ -26,13 +23,15 @@ import {
 } from "./harness"
 import {
   cancelForm,
+  changes,
   config,
+  listed,
   pendingForm,
   pendingForms,
   replyForm,
   rows,
+  stored,
   userTask,
-  userTaskList,
 } from "./user-tasks-harness"
 
 beforeEach(() => {
@@ -62,30 +61,6 @@ const questions = [
     multiple: true,
   },
 ]
-
-/** Every changed event, by session, from now on. */
-const changes = Effect.gen(function* () {
-  const seen: string[] = []
-  yield* (yield* Bus.Service).subscribe(AcfUserTasks.Changed).pipe(
-    Stream.runForEach((event) => Effect.sync(() => seen.push(event.data.sessionID))),
-    Effect.forkScoped({ startImmediately: true }),
-  )
-  return seen
-})
-
-const stored = (id: string) =>
-  Effect.gen(function* () {
-    const db = (yield* Database.Service).db
-    const [row] = yield* db
-      .all<{
-        state: string
-        answered_by: string | null
-      }>(sql`SELECT state, answered_by FROM _acf_user_task WHERE id = ${id}`)
-      .pipe(Effect.orDie)
-    return row
-  })
-
-const listed = (id: string) => userTaskList.pipe(Effect.map((list) => list.tasks.find((task) => task.id === id)))
 
 describe("CP-ocp-123 U2: the sync wait", () => {
   // T6, the reversed default: an omitted `async` returns v0.8's receipt at once, with no form and no waiting flag.

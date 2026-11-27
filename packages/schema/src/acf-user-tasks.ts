@@ -128,6 +128,31 @@ export const List = Schema.Struct({
 }).annotate({ identifier: "AcfUserTasks.List" })
 export interface List extends Schema.Schema.Type<typeof List> {}
 
+/**
+ * CP-ocp-123 4.4: why an answer was not admitted. `waiting`: the call waits on the task's form, the one place to answer
+ * it then; `undone`: a staged undo would remove the task's call; `conflict`: the submission's ID already belongs to
+ * another message.
+ */
+export const AnswerReason = Schema.Literals([
+  "disabled",
+  "gone",
+  "archived",
+  "closed",
+  "answered",
+  "waiting",
+  "undone",
+  "empty",
+  "conflict",
+])
+export type AnswerReason = typeof AnswerReason.Type
+
+/** An answer's outcome; `reason` is present exactly when `answered` is false. */
+export const Answered = Schema.Struct({
+  answered: Schema.Boolean,
+  reason: AnswerReason.pipe(optional),
+}).annotate({ identifier: "AcfUserTasks.Answered" })
+export interface Answered extends Schema.Schema.Type<typeof Answered> {}
+
 /** Why a follow did not take: Interlink is disabled, or the task is not open, is archived or is gone. */
 export const FollowReason = Schema.Literals(["disabled", "not-open", "archived", "gone"])
 export type FollowReason = typeof FollowReason.Type

@@ -79,6 +79,11 @@ export const Info = Schema.Struct({
   relation: Relation.pipe(optional),
   /** The slash command a user input came through. */
   via: Schema.String.pipe(optional),
+  /**
+   * CP-ocp-123 4.4: the User Task this user message answers, with its subject, for the request's tag. Stamped only by
+   * the answer route; a client's is stripped with the rest of its origin.
+   */
+  answers: Schema.Struct({ task: SessionMessage.ID, subject: Schema.String }).pipe(optional),
 }).annotate({ identifier: "AcfOrigin.Info" })
 export interface Info extends Schema.Schema.Type<typeof Info> {}
 

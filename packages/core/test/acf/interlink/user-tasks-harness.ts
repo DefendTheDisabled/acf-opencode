@@ -1,12 +1,15 @@
 // CP-ocp-121: helpers the User Task tests share, over the Interlink harness's real graph.
 import { sql } from "drizzle-orm"
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
+import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { Info } from "@opencode/schema/config"
+import { Bus } from "@opencode/core/bus"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { Config } from "@opencode/core/config"
 import { ConfigIntegration } from "@opencode/core/config/integration"
 import { Database } from "@opencode/core/database/database"
 import { Form } from "@opencode/core/form"
+import type { SessionMessage } from "@opencode/core/session/message"
 import { Integration } from "@opencode/core/integration"
 import { call, configuration, type Party } from "./harness"
 
@@ -83,6 +86,36 @@ export const cancelForm = (scoped: Party["scoped"], id: Form.ID, message?: strin
 
 /** The user's list across the service, as the list route serves it. */
 export const userTaskList = AcfInterlink.Service.use((service) => service.userTasks.list())
+
+/** A task as the list shows it, or undefined when it is not listed (not open, hidden or gone). */
+export const listed = (id: string) => userTaskList.pipe(Effect.map((list) => list.tasks.find((task) => task.id === id)))
+
+/** Every changed event, by session, from now on. */
+export const changes = Effect.gen(function* () {
+  const seen: string[] = []
+  yield* (yield* Bus.Service).subscribe(AcfUserTasks.Changed).pipe(
+    Stream.runForEach((event) => Effect.sync(() => seen.push(event.data.sessionID))),
+    Effect.forkScoped({ startImmediately: true }),
+  )
+  return seen
+})
+
+/** The task's stored state and what answered it. */
+export const stored = (id: string) =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const [row] = yield* db
+      .all<{
+        state: string
+        answered_by: string | null
+      }>(sql`SELECT state, answered_by FROM _acf_user_task WHERE id = ${id}`)
+      .pipe(Effect.orDie)
+    return row
+  })
+
+/** The task's ID from a User Task call's result. */
+export const idOf = (result: { readonly metadata?: Record<string, unknown> }) =>
+  (result.metadata as { user_task: { id: SessionMessage.ID } }).user_task.id
 
 /** Forces the Location to reload its configuration files, as a file watch would. */
 export const reload = (scoped: Party["scoped"]) =>
