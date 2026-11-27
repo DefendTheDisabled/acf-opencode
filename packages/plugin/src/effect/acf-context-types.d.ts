@@ -57,6 +57,27 @@ export interface ContextRowMetadata {
    * for human display. Notes require note-aware Core on replay. */
   readonly userOnly?: true
 }
+
+/* Intended session-domain API (CP-ocp-124), not a ctx.context feature:
+ * ctx.session.withdrawNotice({ sessionID, noticeID, key }) -> { status: "withdrawn" | "delivered" | "absent" | "not-owner" }.
+ * Feature-detect the optional function; its Promise adapter may expose an undefined property.
+ * withdrawn: this call durably removed the waiting item before returning; it cannot be stored later, even on restart.
+ * delivered: a stored synthetic with a valid notice marker matches this session, receipt ID and key. Its row stays
+ * unchanged. This is not proof of promotion or of a model read.
+ * absent: no matching waiting or stored notice (including wrong key, repeated withdrawal, undo, duplicate
+ * cancellation or concurrent session deletion). not-owner: a matching waiting notice is not provably yours,
+ * including one with no writer record. It never overrides delivered or absent. Neither result changes anything.
+ * Only a valid stored_notice still waiting from the recognized plugin's own synthetic is withdrawable; plain input,
+ * prompt attachments, native/HTTP admissions, unrecognized sources and request-only notices are not. Ownership is
+ * the plugin's bound ID and source, not marker.producer. Use the actual returned receipt and its key: the guarantee
+ * is for that admission. Let Core mint the ID; a new write with the same key may admit again. Replaying a withdrawn
+ * write is not idempotent, and reusing a caller-chosen ID is outside the exact-receipt guarantee.
+ * Supported in tool execution, request hooks outside the inbox lock, event subscribers and stream consumers. Not
+ * in setup/teardown, manual-compaction ownership/selection, or code holding or awaited by a lock holder (including
+ * cross-session lock cycles). An initially missing session gives the normal not-found error. A returned error means
+ * nothing changed; an interrupted/detached caller with no result cannot infer whether the withdrawal committed.
+ */
+
 /** Shared mechanism: presentation-only products are not stored SessionMessage rows (whose IDs start with msg_). */
 export type CarrierMessage = Omit<SessionMessage.Synthetic, "id"> & { readonly id: `ctx_${string}` }
 export type PresentedMessage = SessionMessage.Info | CarrierMessage
