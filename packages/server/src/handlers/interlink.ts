@@ -26,7 +26,7 @@ export const InterlinkHandler = HttpApiBuilder.group(Api, "server.interlink", (h
       handlers
         .handle("interlink.view", ({ params }) => provide(InterlinkWindow.read(params.sessionID)))
         .handle("interlink.contacts", ({ params }) => provide(InterlinkWindow.contacts(params.sessionID)))
-        // CP-ocp-121 C15: the disabled service answers an empty, disabled list and `disabled` follows.
+        // CP-ocp-121 C15: the disabled service answers an empty, disabled list.
         .handle("interlink.userTasks", () => interlink.userTasks.list())
         // CP-ocp-123 4.4: the server stamps the answer itself; Core admits it only if its checks pass. The disabled
         // service answers `disabled` and admits nothing. The error mapping is the prompt handler's.

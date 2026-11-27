@@ -1074,7 +1074,8 @@ export const Plugin = {
       // waits, so upstream's `question` leaves this Location's catalog, for every agent and session. Its plugin is
       // registered before this one (`plugin/internal.ts`), and each reload re-runs its `add` before this `remove`.
       if (state.userTasks) editor.remove(QuestionTool.name)
-      // CP-ocp-121 C26: `UserInput` only where User Tasks are on; elsewhere the definition is today's, byte for byte.
+      // CP-ocp-121 C26: `UserInput` only where User Tasks are on; elsewhere the input is the peer-only one (the
+      // description, shared by both, scopes a session task: CP-ocp-123 4.13).
       if (state.userTasks)
         editor.add({
           name: InterlinkText.name,
