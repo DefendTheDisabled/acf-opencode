@@ -145,10 +145,10 @@ it.live("CP124 an SDK-tagged activation and Core base callers admit but do not o
     expect(typeof base.session.withdrawNotice).toBe("undefined")
     const sent = input(f.session.id, "core")
     const injected = { ...sent, writer: { pluginID: "physical", source: f.pathA } }
-    // Extra request fields and a runtime second argument are both ignored by the base host surface.
-    const core = yield* Reflect.apply(base.session.synthetic, undefined, [injected, injected.writer]) as ReturnType<
-      SessionDomain["synthetic"]
-    >
+    // A JavaScript caller can pass extra request fields and an extra positional argument.
+    const invoke: (entry: typeof injected, extra: typeof injected.writer) => ReturnType<SessionDomain["synthetic"]> =
+      base.session.synthetic
+    const core = yield* invoke(injected, injected.writer)
     expect(yield* table(f.db)).toBeUndefined()
     const sdk = yield* f.activate("sdk-fixture", { type: "sdk" })
     const sdkNotice = yield* sdk.synthetic(input(f.session.id, "sdk")).pipe(Effect.orDie)
