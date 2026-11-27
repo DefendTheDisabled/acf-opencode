@@ -313,8 +313,8 @@ export function Session(props: {
       own,
     )
   })
-  // ACF: the questions (forms) waiting outside the sessions whose forms this view shows; the notice banner and the
-  // pending-asks command both read this.
+  // ACF: the questions (forms) waiting outside the sessions whose forms this view shows, as the notice banner lists
+  // them; the pending-asks command shares their eligibility and also counts a listed User Task's form (below).
   const foreignForms = usePendingForms(formMembers)
   // ACF CP-ocp-123 4.12d: the command counts a listed User Task's waiting form, which the banner shows as its ◇ row.
   const waitingForms = usePendingForms(formMembers, { shown: false })

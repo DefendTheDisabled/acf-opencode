@@ -161,7 +161,8 @@ export function pendingFormLine(form: PendingForm) {
 
 /**
  * With `session.pending_asks` on, the forms waiting outside `own`; none while `own` is not given. The notice banner
- * and the `session.pending_asks` command read the same list, so they never disagree about what is waiting.
+ * and the `session.pending_asks` command share this eligibility, so they never disagree about what is waiting; only
+ * the banner's list (`shown`) leaves out a listed User Task's form.
  */
 export function usePendingForms(own: () => readonly string[] | undefined, options: { shown?: boolean } = {}) {
   const data = useData()
