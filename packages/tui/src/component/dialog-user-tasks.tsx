@@ -1,5 +1,5 @@
 // ACF CP-ocp-121 C18, C20, C21: the User Tasks list, "go to message" and the home count. The list is the service's
-// open User Tasks, grouped by the session that sent each; choosing one follows it and opens its session at its message.
+// open User Tasks, grouped by the session that sent each; choosing one opens its session at its message.
 import { createMemo, createSignal, Show } from "solid-js"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { useData } from "../context/data"
@@ -8,16 +8,8 @@ import { useRoute } from "../context/route"
 import { useTheme } from "../context/theme"
 import { DialogSelect } from "../ui/dialog-select"
 import { useDialog } from "../ui/dialog"
-import { useToast } from "../ui/toast"
 import { projectName } from "../util/project"
-import {
-  oneLine,
-  USER_TASK_FOLLOW_UNKNOWN,
-  userTaskAge,
-  userTaskFollowNotice,
-  userTaskGroups,
-  userTaskHomeLine,
-} from "../util/user-tasks"
+import { oneLine, userTaskAge, userTaskGroups, userTaskHomeLine } from "../util/user-tasks"
 
 /** The open User Tasks the store holds, or none while the service offers none. */
 export function useOpenUserTasks() {
@@ -41,23 +33,12 @@ export function useListedUserTaskCall() {
 }
 
 /**
- * "Go to message" (C18): record the follow first, on the session's admission chain, so a reply typed at once is
- * prepared after it; then open the session at the call that sent the task (§14.11), or at its message when the service
- * does not name the call. The service decides whether the follow takes, so nothing here waits for the message to load.
- * A follow that did not take says what that means for the next reply.
+ * "Go to message" (C18; CP-ocp-123 4.12a, no follow): open the session at the call that sent the task (§14.11), or at
+ * its message when the service does not name the call.
  */
 export function useGoToUserTask() {
-  const data = useData()
   const route = useRoute()
-  const toast = useToast()
   return (task: Pick<AcfUserTasks.Task, "id" | "sessionID" | "messageID" | "callID">) => {
-    void data.session.userTasks.follow(task.sessionID, task.id).then(
-      (result) => {
-        const notice = userTaskFollowNotice(result)
-        if (notice) toast.show({ message: notice, variant: "warning", duration: 6000 })
-      },
-      () => toast.show({ message: USER_TASK_FOLLOW_UNKNOWN, variant: "warning", duration: 6000 }),
-    )
     route.navigate({
       type: "session",
       sessionID: task.sessionID,

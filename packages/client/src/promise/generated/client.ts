@@ -184,8 +184,8 @@ import type {
   ExperimentalInterlinkContactsInput,
   ExperimentalInterlinkContactsOutput,
   ExperimentalInterlinkUserTasksOutput,
-  ExperimentalInterlinkUserTaskFollowInput,
-  ExperimentalInterlinkUserTaskFollowOutput,
+  ExperimentalInterlinkUserTaskAnswerInput,
+  ExperimentalInterlinkUserTaskAnswerOutput,
   FormListInput,
   FormListOutput,
   PermissionRequestListInput,
@@ -1409,13 +1409,22 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
-        userTaskFollow: (input: ExperimentalInterlinkUserTaskFollowInput, requestOptions?: RequestOptions) =>
-          request<ExperimentalInterlinkUserTaskFollowOutput>(
+        userTaskAnswer: (input: ExperimentalInterlinkUserTaskAnswerInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalInterlinkUserTaskAnswerOutput>(
             {
               method: "POST",
-              path: `/api/experimental/interlink/user-tasks/${encodeURIComponent(input.id)}/follow`,
+              path: `/api/experimental/interlink/user-tasks/${encodeURIComponent(input.taskID)}/answer`,
+              body: {
+                id: input["id"],
+                text: input["text"],
+                files: input["files"],
+                agents: input["agents"],
+                skills: input["skills"],
+                metadata: input["metadata"],
+                delivery: input["delivery"],
+              },
               successStatus: 200,
-              declaredStatuses: [400, 401],
+              declaredStatuses: [400, 401, 404, 409, 500],
               empty: false,
             },
             requestOptions,

@@ -9388,13 +9388,13 @@
         "summary": "List open User Tasks"
       }
     },
-    "/api/experimental/interlink/user-tasks/{id}/follow": {
+    "/api/experimental/interlink/user-tasks/{taskID}/answer": {
       "post": {
         "tags": ["server.interlink"],
-        "operationId": "experimental.interlink.userTaskFollow",
+        "operationId": "experimental.interlink.userTaskAnswer",
         "parameters": [
           {
-            "name": "id",
+            "name": "taskID",
             "in": "path",
             "schema": {
               "$ref": "#/components/schemas/Session.Message.ID"
@@ -9405,11 +9405,11 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "AcfUserTasks.Follow",
+            "description": "AcfUserTasks.Answered",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AcfUserTasks.Follow"
+                  "$ref": "#/components/schemas/AcfUserTasks.Answered"
                 }
               }
             }
@@ -9433,10 +9433,105 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "ConflictError | SnapshotRefusalError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ConflictErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SnapshotRefusalErrorEncoded"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "UnknownError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnknownErrorEncoded"
+                }
+              }
+            }
           }
         },
-        "description": "Experimental: may change without compatibility guarantees. Record that the user followed this open User Task, so the user's next terminal message in its session closes it. Any authorized client may call it; it is not proof of a human click. When Interlink is disabled, or the task is not open, is archived or is gone, it returns followed false with that reason. Except when disabled, the attempt has still cleared the session's previous follow, so the user's next terminal message there closes nothing.",
-        "summary": "Follow a User Task"
+        "description": "Experimental: may change without compatibility guarantees. Admit the user's answer to one open User Task as a user message in the task's session, under the submission's own ID, linked to the task, and wake that session. A retry of the same submission is accepted again without a second message. When Interlink is disabled, or the task is gone, archived, closed, already answered or waiting for the answer on its form, the answer is empty, a staged undo would remove the task's call, or the ID already belongs to another message, it returns answered false with that reason and admits nothing. The server records the request's route, as for a prompt; it certifies a client's route, not a person.",
+        "summary": "Answer a User Task",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Session.Message.ID"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "files": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/PromptInput.FileAttachment"
+                    }
+                  },
+                  "agents": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/Prompt.AgentAttachment"
+                    }
+                  },
+                  "skills": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/PromptInput.SkillAttachment"
+                    }
+                  },
+                  "metadata": {
+                    "type": "object"
+                  },
+                  "delivery": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Session.Inbox.Delivery"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        }
       }
     },
     "/api/form": {
@@ -18650,18 +18745,18 @@
         "required": ["id", "state", "admitted", "holder", "created", "age"],
         "additionalProperties": false
       },
-      "AcfUserTasks.Follow": {
+      "AcfUserTasks.Answered": {
         "type": "object",
         "properties": {
-          "followed": {
+          "answered": {
             "type": "boolean"
           },
           "reason": {
             "type": "string",
-            "enum": ["disabled", "not-open", "archived", "gone"]
+            "enum": ["disabled", "gone", "archived", "closed", "answered", "waiting", "undone", "empty", "conflict"]
           }
         },
-        "required": ["followed"],
+        "required": ["answered"],
         "additionalProperties": false
       },
       "AcfUserTasks.List": {
@@ -18712,10 +18807,9 @@
             "minimum": 0,
             "maximum": 9007199254740991
           },
-          "followed": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
+          "waiting": {
+            "type": "boolean",
+            "enum": [true]
           }
         },
         "required": ["id", "sessionID", "projectID", "messageID", "subject", "created"],

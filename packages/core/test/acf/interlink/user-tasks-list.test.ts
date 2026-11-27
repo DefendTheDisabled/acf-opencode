@@ -51,10 +51,8 @@ describe("CP-ocp-121 U4: the list (C13, test 13)", () => {
           })
           expect(first?.sender?.sessionID).toBe(p.session.id)
           expect(first?.sender?.agentID as string | undefined).toBe("principal")
-          expect(first?.followed).toBeUndefined()
-
-          yield* AcfInterlink.Service.use((service) => service.userTasks.follow(a))
-          expect((yield* list).tasks.find((item) => item.id === a)?.followed).toBeNumber()
+          // CP-ocp-123 4.9: list items no longer carry a follow time.
+          expect(first !== undefined && "followed" in first).toBe(false)
         }),
       ),
     ),

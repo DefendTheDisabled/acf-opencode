@@ -47,7 +47,7 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { Schema } from "effect"
-import { interlinkSessions, userTaskRefresh } from "./interlink"
+import { interlinkSessions, UserTaskAnswerRefused, userTaskRefresh } from "./interlink"
 import {
   isFormAlreadySettledError,
   isFormNotFoundError,
@@ -2021,14 +2021,17 @@ export function createData(config: CreateDataInput) {
       // idempotent per ID, so retrying with the identical payload cannot
       // double-admit.
       // ACF CP-ocp-104 2.1: `headers` applies to this request only, so a start-up message can name another route.
+      // ACF CP-ocp-123 4.11: with `answer`, a User Task's ID, the prompt goes to that task's answer route under the
+      // same fresh ID; a refusal throws, so the rollback below retracts the row.
       prompt(
         input: SessionPromptInput & {
           gate?: Promise<unknown>
           prepare?: () => Promise<unknown>
           headers?: RequestInit["headers"]
+          answer?: string
         },
       ) {
-        const { gate, prepare, headers, ...request } = input
+        const { gate, prepare, headers, answer, ...request } = input
         const id = request.id ?? SessionMessage.ID.create()
         // A retry may reuse an ID that is already rendered — and possibly
         // already durable. Admit optimistically only for new IDs so a failed
@@ -2062,7 +2065,25 @@ export function createData(config: CreateDataInput) {
           request.sessionID,
           async () => {
             await prepare?.()
-            return api().session.prompt({ ...request, id }, headers === undefined ? undefined : { headers })
+            const options = headers === undefined ? undefined : { headers }
+            if (answer === undefined) return api().session.prompt({ ...request, id }, options)
+            const result = Schema.decodeUnknownSync(AcfUserTasks.Answered)(
+              await api().experimental.interlink.userTaskAnswer(
+                {
+                  taskID: answer,
+                  id,
+                  text: request.text,
+                  files: request.files,
+                  agents: request.agents,
+                  skills: request.skills,
+                  metadata: request.metadata,
+                  delivery: request.delivery,
+                },
+                options,
+              ),
+            )
+            if (!result.answered) throw new UserTaskAnswerRefused(result.reason)
+            return result
           },
           gate,
         ).catch((error) => {
@@ -2169,12 +2190,6 @@ export function createData(config: CreateDataInput) {
         invalidate() {
           userTaskRevision++
           sync.invalidate("user-tasks")
-        },
-        // On the session's admission chain, so a reply typed after the click is prepared after the follow settles.
-        follow(sessionID: string, id: string) {
-          return sendAdmission(sessionID, async () =>
-            Schema.decodeUnknownSync(AcfUserTasks.Follow)(await api().experimental.interlink.userTaskFollow({ id })),
-          )
         },
       },
       message: {

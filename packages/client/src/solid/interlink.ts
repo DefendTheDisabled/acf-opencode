@@ -1,5 +1,16 @@
 import type { OpenCodeEvent } from "../promise/index.js"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
+import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
+
+/** CP-ocp-123 4.11: the server admitted nothing for this answer, for `reason`. */
+export class UserTaskAnswerRefused extends Error {
+  readonly reason: AcfUserTasks.AnswerReason | undefined
+  constructor(reason: AcfUserTasks.AnswerReason | undefined) {
+    super(`User Task answer not admitted: ${reason ?? "unknown"}`)
+    this.name = "UserTaskAnswerRefused"
+    this.reason = reason
+  }
+}
 
 /**
  * CP-ocp-121 C16: whether an event should refresh the User Task list. A change to a User Task, a reconnect, and any

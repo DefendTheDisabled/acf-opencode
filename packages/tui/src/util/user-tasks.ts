@@ -1,4 +1,4 @@
-// ACF CP-ocp-121 C18-C21: User Task rows, list groups, follow outcomes and where "go to message" lands. Pure, for the
+// ACF CP-ocp-121 C18-C21: User Task rows, list groups and where "go to message" lands. Pure, for the
 // strip and bubble above the composer, the list, the home count and the session view.
 import type { SessionMessageInfo } from "@opencode/client"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
@@ -89,22 +89,6 @@ export function userTaskGroups(
     }),
   )
 }
-
-/** What a follow that did not take means for the user's next message there, or nothing when it took. */
-export function userTaskFollowNotice(result: AcfUserTasks.Follow) {
-  if (result.followed) return
-  const reason = {
-    "not-open": "This User Task is already closed",
-    archived: "This User Task's session is archived",
-    gone: "This User Task's message no longer exists",
-    disabled: "User Tasks are off on this service",
-  }[result.reason ?? "gone"]
-  return `${reason}; your next message there won't close a task.`
-}
-
-/** A follow whose request failed: the service may or may not have recorded it. */
-export const USER_TASK_FOLLOW_UNKNOWN =
-  "Couldn't confirm which User Task you're following; whether your next message there closes one is unknown."
 
 export type UserTaskLanding =
   | { readonly type: "message"; readonly messageID: string }

@@ -318,7 +318,10 @@ export type AcfAgentIdentityProfile =
   | { state: "known"; alias: string }
   | { state: "unknown"; reason: "catalog-unavailable" | "selection-unavailable" | "unlisted" | "ambiguous" }
 
-export type AcfUserTasksFollow = { followed: boolean; reason?: "disabled" | "not-open" | "archived" | "gone" }
+export type AcfUserTasksAnswered = {
+  answered: boolean
+  reason?: "disabled" | "gone" | "archived" | "closed" | "answered" | "waiting" | "undone" | "empty" | "conflict"
+}
 
 export type PermissionID = string
 
@@ -2765,7 +2768,7 @@ export type AcfUserTasksTask = {
   callID?: string
   subject: string
   created: number
-  followed?: number
+  waiting?: true
 }
 
 export type AgentInfo = {
@@ -4810,9 +4813,36 @@ export type ExperimentalInterlinkContactsOutput = AcfInterlinkContacts
 
 export type ExperimentalInterlinkUserTasksOutput = AcfUserTasksList
 
-export type ExperimentalInterlinkUserTaskFollowInput = { readonly id: string }
+export type ExperimentalInterlinkUserTaskAnswerInput = {
+  readonly taskID: string
+  readonly id?: string | null | undefined
+  readonly text: string
+  readonly files?:
+    | ReadonlyArray<{
+        readonly uri: string
+        readonly source?: { readonly type: "inline" } | { readonly type: "uri"; readonly uri: string }
+        readonly name?: string
+        readonly description?: string
+        readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+      }>
+    | undefined
+  readonly agents?:
+    | ReadonlyArray<{
+        readonly name: string
+        readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+      }>
+    | undefined
+  readonly skills?:
+    | ReadonlyArray<{
+        readonly id: string
+        readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+      }>
+    | undefined
+  readonly metadata?: { readonly [x: string]: JsonValue } | undefined
+  readonly delivery?: ("steer" | "queue") | null | undefined
+}
 
-export type ExperimentalInterlinkUserTaskFollowOutput = AcfUserTasksFollow
+export type ExperimentalInterlinkUserTaskAnswerOutput = AcfUserTasksAnswered
 
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

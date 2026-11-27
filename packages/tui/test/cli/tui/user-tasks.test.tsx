@@ -1,6 +1,6 @@
 // ACF CP-ocp-121 U5 (tests 22-28): User Tasks in the TUI. The helpers are pure; the rest runs the whole application
-// against a fake server: "go to message" follows first and pages older history to land on the message, the strip and
-// the bubble above the composer, the list and its command, the home count and the sent row.
+// against a fake server: "go to message" pages older history to land on the message, the strip and the bubble above
+// the composer, the list and its command, the home count and the sent row. CP-ocp-123 4.12a: go-to follows nothing.
 import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { describe, expect, spyOn, test } from "bun:test"
@@ -10,9 +10,7 @@ import { InputRenderable, TextareaRenderable } from "@opentui/core"
 import { planReveal, platform } from "../../../src/ui/reveal"
 import { interlinkSent, userTaskCall } from "../../../src/util/interlink-sent"
 import {
-  USER_TASK_FOLLOW_UNKNOWN,
   userTaskCountLine,
-  userTaskFollowNotice,
   userTaskGroups,
   userTaskLanding,
   userTaskLine,
@@ -214,16 +212,9 @@ describe("User Task helpers", () => {
     )
   })
 
-  test("counts and follow outcomes", () => {
+  test("counts", () => {
     expect(userTaskCountLine(1, "other")).toBe("1 User Task in another session")
     expect(userTaskCountLine(4, "here")).toBe("4 User Tasks here")
-    expect(userTaskFollowNotice({ followed: true })).toBeUndefined()
-    expect(userTaskFollowNotice({ followed: false, reason: "not-open" })).toBe(
-      "This User Task is already closed; your next message there won't close a task.",
-    )
-    expect(userTaskFollowNotice({ followed: false, reason: "archived" })).toContain("archived")
-    expect(userTaskFollowNotice({ followed: false, reason: "gone" })).toContain("no longer exists")
-    expect(USER_TASK_FOLLOW_UNKNOWN).toContain("unknown")
   })
 
   test("sent row: a sent User Task names the user; closed is ordinary; a pending call is unverified", () => {
@@ -312,7 +303,6 @@ type Options = {
   step?: unknown
   revert?: string
   older?: Promise<void>
-  follow?: (taskID: string) => Response | Promise<Response>
   view?: unknown[]
   asks?: boolean | number
   own?: "permission" | "form"
@@ -325,7 +315,8 @@ type Options = {
 function server(options: Options = {}) {
   const state = {
     requests: [] as string[],
-    follows: [] as string[],
+    /** POSTs to one User Task's routes. */
+    posts: [] as string[],
     prompts: [] as string[],
     /** Each request's Location: the client names it in the location[directory] query parameter. */
     directories: [] as { path: string; directory?: string }[],
@@ -411,10 +402,9 @@ function server(options: Options = {}) {
     // B5's window reads, with Interlink on: no peer tasks or contacts here.
     const view = /^\/api\/experimental\/interlink\/session\/([^/]+)(\/contacts)?$/.exec(url.pathname)
     if (view) return json(view[2] ? { root: view[1], contacts: [] } : { root: view[1], counts: {}, tasks: [] })
-    const follow = /^\/api\/experimental\/interlink\/user-tasks\/([^/]+)\/follow$/.exec(url.pathname)
-    if (follow && request.method === "POST") {
-      state.follows.push(follow[1]!)
-      return options.follow ? options.follow(follow[1]!) : json({ followed: true })
+    if (request.method === "POST" && url.pathname.startsWith("/api/experimental/interlink/user-tasks/")) {
+      state.posts.push(url.pathname)
+      return json({ answered: true })
     }
     if (url.pathname === "/api/agent")
       return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
@@ -465,13 +455,11 @@ async function openList(app: App) {
 }
 
 const index = (requests: string[], match: (request: string) => boolean) => requests.findIndex(match)
-const followed = (taskID: string) => (request: string) =>
-  request.startsWith(`POST /api/experimental/interlink/user-tasks/${taskID}/follow`)
 const olderPage = (request: string) =>
   request.includes("/api/session/ses_far/message") && request.includes("cursor=older")
 
 for (const tabs of [false, true])
-  test(`22: go to message (tabs ${tabs ? "on" : "off"}) follows first, pages older and lands on the call's row`, async () => {
+  test(`22: go to message (tabs ${tabs ? "on" : "off"}) pages older and lands on the call's row`, async () => {
     const fake = server({
       apart: true,
       tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
@@ -505,12 +493,8 @@ for (const tabs of [false, true])
     expect(frame).not.toContain("Filler answer 12")
     // The pointer is a tool-only step: landing does not look back to the text before it in the turn (v0.7 did).
     expect(frame).not.toContain("Earlier text in the turn")
-    expect(fake.state.follows).toEqual(["msg_utask0001"])
-    const follow = index(fake.state.requests, followed("msg_utask0001"))
-    expect(follow).toBeGreaterThan(-1)
-    // Review M5: the follow goes at the click, gated on nothing the view loads: before paging. (The session's own first
-    // read starts as the view opens, concurrently: the follow waits a few ticks on the session's admission chain.)
-    expect(index(fake.state.requests, olderPage)).toBeGreaterThan(follow)
+    // CP-ocp-123 4.12a: going to a task posts nothing.
+    expect(fake.state.posts).toEqual([])
   })
 
 test("23: at Low detail the call's row and body stay below its collapsed group, and go to message lands on them", async () => {
@@ -721,67 +705,7 @@ test("§14.11 M4: a peer cancel stays in its group with or without the keys Core
   expect(pending).not.toContain("User Task")
 })
 
-test("22: a refused follow says the next reply closes nothing; a failed one says the outcome is unknown", async () => {
-  for (const [answer, notice] of [
-    [() => json({ followed: false, reason: "not-open" }), "This User Task is already closed"],
-    [() => json({ message: "unavailable" }, { status: 500 }), "Couldn't confirm which User Task"],
-  ] as const) {
-    const fake = server({
-      follow: answer,
-      tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
-    })
-    await using app = await createAppFixture({
-      width: 140,
-      height: 30,
-      config: keyed({ tabs: { mode: "off" } }),
-      args: { sessionID: "ses_view" },
-      fetch: fake.handler,
-    })
-    await app.ready
-    await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
-    await openList(app)
-    app.mockInput.pressEnter()
-    await app.waitForFrame((frame) => frame.includes(notice), { maxPasses: 300 })
-  }
-})
-
-test("22: with the follow held, a reply typed at once is sent only after it settles; with paging held, at once", async () => {
-  const hold = Promise.withResolvers<void>()
-  const fake = server({
-    follow: async () => {
-      await hold.promise
-      return json({ followed: true })
-    },
-    tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
-  })
-  await using app = await createAppFixture({
-    width: 100,
-    height: 30,
-    config: keyed({ tabs: { mode: "off" } }),
-    args: { sessionID: "ses_view" },
-    fetch: fake.handler,
-  })
-  await app.ready
-  await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
-  await openList(app)
-  app.mockInput.pressEnter()
-  await waitForHighlightedFrame(
-    app,
-    (value) =>
-      value.includes("EXPLANATION START") && app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
-    { maxPasses: 300 },
-  )
-  await app.mockInput.typeText("Here is my answer")
-  app.mockInput.pressEnter()
-  await Bun.sleep(300)
-  expect(fake.state.prompts).toEqual([])
-  hold.resolve()
-  await app.waitFor(() => fake.state.prompts.length === 1, { maxPasses: 300 })
-  expect(index(fake.state.requests, (request) => request.includes("/prompt"))).toBeGreaterThan(
-    index(fake.state.requests, followed("msg_utask0001")),
-  )
-
-  // Paging held: the follow has settled, so a reply goes at once, while the older page is still loading.
+test("22: with paging held, a reply typed at once is sent at once", async () => {
   const page = Promise.withResolvers<void>()
   const paged = server({
     older: page.promise,
@@ -837,8 +761,8 @@ test("24: a missing message and one hidden by a staged undo say so; a newer choi
     })
   }
 
-  // Rapid reselection: A pages older (held); B is chosen before the page arrives. Both follows go, A's first, and only
-  // B aligns: B is the newest message of the first page, A the explanation one page older.
+  // Rapid reselection: A pages older (held); B is chosen before the page arrives, and only B aligns: B is the newest
+  // message of the first page, A the explanation one page older.
   const page = Promise.withResolvers<void>()
   const fake = server({
     older: page.promise,
@@ -864,15 +788,14 @@ test("24: a missing message and one hidden by a staged undo say so; a newer choi
   app.mockInput.pressArrow("down")
   app.mockInput.pressEnter()
   await app.waitFor(() => index(fake.state.requests, olderPage) !== -1, { maxPasses: 300 })
-  expect(fake.state.follows).toEqual(["msg_utask0001"])
   await openList(app)
   app.mockInput.pressEnter()
-  await app.waitFor(() => fake.state.follows.length === 2, { maxPasses: 300 })
+  await app.waitForFrame((value) => !value.includes("Search User Tasks"), { maxPasses: 300 })
   page.resolve()
   const frame = await waitForHighlightedFrame(app, (value) => value.includes("Filler answer 12"), { maxPasses: 300 })
   await Bun.sleep(300)
   const settled = await waitForHighlightedFrame(app, (value) => value.includes("Filler answer 12"), { maxPasses: 50 })
-  expect(fake.state.follows).toEqual(["msg_utask0001", "msg_utask0002"])
+  expect(fake.state.posts).toEqual([])
   expect(frame).not.toContain("EXPLANATION START")
   expect(settled).not.toContain("EXPLANATION START")
 })

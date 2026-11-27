@@ -112,11 +112,6 @@ export interface Interface {
   readonly list: () => Effect.Effect<AcfUserTasks.List>
   readonly close: (id: ID, sessionID: SessionID) => Effect.Effect<Closed>
   /**
-   * The user followed this task (C2). Clears the follow on every row of its session, then sets this one's only if it is
-   * open with a live, unarchived source: a refused follow leaves no follow in that session.
-   */
-  readonly follow: (id: string) => Effect.Effect<AcfUserTasks.Follow>
-  /**
    * CP-ocp-123 4.4: the user's answer to one async task, admitted as the user's message in the task's session under
    * the submission's own ID, with the task's link in its stamped origin. A retry of the same submission is accepted
    * with nothing admitted; any refusal admits and wakes nothing.
@@ -145,8 +140,6 @@ const closedList: AcfUserTasks.List = { enabled: false, tasks: [] }
 
 /** The pointed message, in its session: what the insert and every close require. */
 const pointed = sql`EXISTS (SELECT 1 FROM session_message m WHERE m.id = ${Table.sender_message} AND m.session_id = ${Table.sender_session})`
-/** Its session exists and is not archived. */
-const unarchived = sql`EXISTS (SELECT 1 FROM ${SessionTable} WHERE ${SessionTable.id} = ${Table.sender_session} AND ${SessionTable.time_archived} IS NULL)`
 
 /**
  * CP-ocp-123 4.6: answered by a message, read and not written. A `user` message in the task's session after its call,
@@ -411,42 +404,6 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
         return { type: "not-open", state: found.status } as Closed
       })
 
-    /**
-     * One transaction: every row of the task's session gets the target's follow time or none, by one statement whose
-     * eligibility check is inside it, then a by-ID read gives the result. Only rows whose value differs are written, so
-     * the changed event follows a real change, and the mark is the body's last step (review S1). An unknown ID matches
-     * no session and changes nothing.
-     */
-    const follow: Interface["follow"] = (id) =>
-      Effect.gen(function* () {
-        if (!state.userReady) return { followed: false, reason: "gone" }
-        const at = yield* now
-        return yield* write((mark) =>
-          Effect.gen(function* () {
-            const target = sql`CASE WHEN ${Table.id} = ${id} AND ${Table.state} = 'open' AND ${unarchived} AND ${pointed} THEN ${at} ELSE NULL END`
-            const changed = yield* db
-              .all<{ session: SessionID }>(
-                sql`UPDATE _acf_user_task SET followed_at = ${target}
-                    WHERE sender_session = (SELECT sender_session FROM _acf_user_task WHERE id = ${id})
-                      AND followed_at IS NOT ${target}
-                    RETURNING sender_session AS session`,
-              )
-              .pipe(Effect.orDie)
-            const found = yield* get(id)
-            const result: AcfUserTasks.Follow =
-              found === undefined || found.source === "gone"
-                ? { followed: false, reason: "gone" }
-                : found.row.state !== "open"
-                  ? { followed: false, reason: "not-open" }
-                  : found.source === "archived"
-                    ? { followed: false, reason: "archived" }
-                    : { followed: true }
-            if (changed.length > 0) mark(changed[0]!.session)
-            return result
-          }),
-        )
-      })
-
     /** CP-ocp-123 4.3: each waiting task, with the session that sent it, for the release's changed event. */
     const waits = new Map<ID, SessionID>()
     const waiting: Interface["waiting"] = {
@@ -613,7 +570,6 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
                   callID: found.row.sender_call,
                   subject: found.row.subject,
                   created: found.row.time_created,
-                  followed: found.row.followed_at ?? undefined,
                   ...(waits.has(found.row.id) ? { waiting: true as const } : {}),
                 })),
               })),
@@ -630,7 +586,6 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
       own,
       list,
       close,
-      follow,
       answer,
       touched,
       announce: publish,
@@ -651,7 +606,6 @@ export const disabled: Interface = {
   own: () => Effect.succeed(none),
   list: () => Effect.succeed(closedList),
   close: () => Effect.succeed({ type: "not-open", state: "ended" }),
-  follow: () => Effect.succeed({ followed: false, reason: "disabled" }),
   answer: () => Effect.succeed({ answered: false, reason: "disabled" }),
   touched: () => Effect.void,
   announce: () => Effect.void,

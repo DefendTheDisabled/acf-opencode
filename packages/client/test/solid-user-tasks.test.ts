@@ -1,12 +1,11 @@
 import { expect, test } from "bun:test"
 import { createRoot } from "solid-js"
-import { createData, type CreateDataInput } from "../src/solid"
+import { createData, type CreateDataInput, UserTaskAnswerRefused } from "../src/solid"
 import { OpenCode, type OpenCodeEvent } from "../src/promise"
 import { userTaskRefresh } from "../src/solid/interlink"
 
 // CP-ocp-121 C16 and test 16's client cases: the User Task list is read only while watched, refreshes on the events
-// that can change it, never paints a read an event has made stale, and posts a follow on the session's admission
-// chain so a reply typed after the click is prepared after the follow settles.
+// that can change it and never paints a read an event has made stale. CP-ocp-123 T32: an answer's request and rollback.
 
 const sessionA = "ses_ut_a"
 const sessionB = "ses_ut_b"
@@ -33,9 +32,10 @@ const admission = (sessionID: string) => ({
   },
 })
 
-function fixture(input: { list: () => Promise<Response>; follow?: () => Promise<Response> }) {
+function fixture(input: { list: () => Promise<Response>; answer?: () => Promise<Response> }) {
   const listeners = new Set<Parameters<CreateDataInput["event"]["listen"]>[0]>()
   const requests: string[] = []
+  const bodies: string[] = []
   const api = OpenCode.make({
     baseUrl: "http://opencode.local",
     fetch: async (url, init) => {
@@ -43,8 +43,10 @@ function fixture(input: { list: () => Promise<Response>; follow?: () => Promise<
       const path = new URL(request.url).pathname
       requests.push(request.method + " " + path)
       if (path === "/api/experimental/interlink/user-tasks") return input.list()
-      if (path.startsWith("/api/experimental/interlink/user-tasks/"))
-        return input.follow ? input.follow() : Response.json({ followed: true })
+      if (path.startsWith("/api/experimental/interlink/user-tasks/")) {
+        bodies.push(await request.text())
+        return input.answer ? input.answer() : Response.json({ answered: true })
+      }
       if (path.endsWith("/prompt")) return Response.json(admission(sessionA))
       if (path === "/api/session/active") return Response.json({ data: {} })
       if (path === "/api/location") return Response.json({ directory: "/project" })
@@ -68,6 +70,7 @@ function fixture(input: { list: () => Promise<Response>; follow?: () => Promise<
     emit: (value: OpenCodeEvent) => listeners.forEach((listener) => listener({ name: value.type, details: value })),
     reads: () => requests.filter((line) => line === "GET /api/experimental/interlink/user-tasks"),
     requests,
+    bodies,
   }))
 }
 
@@ -168,47 +171,42 @@ test("a read that resolved before the task was written is corrected by the chang
   }
 })
 
-test("a follow is posted on the session's admission chain: a reply sent at once is requested only after it settles", async () => {
+// CP-ocp-123 T32: an answer is a prompt sent to its task's answer route under the same fresh ID and optimistic row.
+test("T32: an answer goes to its task's answer route under a fresh ID, with an optimistic row", async () => {
   const held = Promise.withResolvers<Response>()
-  const setup = fixture({ list: async () => Response.json(list()), follow: () => held.promise })
+  const setup = fixture({ list: async () => Response.json(list()), answer: () => held.promise })
   try {
-    const following = setup.data.session.userTasks.follow(sessionA, "msg_ut_1")
-    const replying = setup.data.session.prompt({ sessionID: sessionA, text: "yes" })
+    const answering = setup.data.session.prompt({ sessionID: sessionA, text: "yes", answer: "msg_ut_1" })
     await settle()
     await settle()
-    expect(setup.requests).toContain("POST /api/experimental/interlink/user-tasks/msg_ut_1/follow")
-    expect(setup.requests.some((line) => line.endsWith("/prompt"))).toBe(false)
-    held.resolve(Response.json({ followed: false, reason: "not-open" }))
-    expect(await following).toEqual({ followed: false, reason: "not-open" })
-    await replying.catch(() => undefined)
-    const order = setup.requests.filter((line) => line.includes("/follow") || line.endsWith("/prompt"))
-    expect(order).toEqual([
-      "POST /api/experimental/interlink/user-tasks/msg_ut_1/follow",
-      "POST /api/session/ses_ut_a/prompt",
-    ])
+    expect(setup.requests).toEqual(["POST /api/experimental/interlink/user-tasks/msg_ut_1/answer"])
+    const body = JSON.parse(setup.bodies[0]!) as Record<string, unknown>
+    expect(body).toMatchObject({ text: "yes" })
+    expect(String(body.id)).toStartWith("msg_")
+    expect("resume" in body || "sessionID" in body || "taskID" in body).toBe(false)
+    expect(setup.data.session.input.has(sessionA, String(body.id))).toBe(true)
+    held.resolve(Response.json({ answered: true }))
+    expect(await answering).toEqual({ answered: true })
   } finally {
     setup.dispose()
   }
 })
 
-test("a failed follow request rejects, and the session's next reply is not blocked by it", async () => {
+test("T32: a refused answer rejects with its reason, and its optimistic row is rolled back", async () => {
   const setup = fixture({
     list: async () => Response.json(list()),
-    follow: async () => {
-      throw new TypeError("connection reset")
-    },
+    answer: async () => Response.json({ answered: false, reason: "answered" }),
   })
   try {
-    const following = setup.data.session.userTasks.follow(sessionA, "msg_ut_1")
-    const replying = setup.data.session.prompt({ sessionID: sessionA, text: "yes" })
-    expect(
-      await following.then(
-        () => "settled",
-        () => "rejected",
-      ),
-    ).toBe("rejected")
-    await replying.catch(() => undefined)
-    expect(setup.requests.some((line) => line.endsWith("/prompt"))).toBe(true)
+    const failed = await setup.data.session.prompt({ sessionID: sessionA, text: "yes", answer: "msg_ut_1" }).then(
+      () => undefined,
+      (error: unknown) => error,
+    )
+    expect(failed).toBeInstanceOf(UserTaskAnswerRefused)
+    expect((failed as UserTaskAnswerRefused).reason).toBe("answered")
+    const body = JSON.parse(setup.bodies[0]!) as { id: string }
+    expect(setup.data.session.input.has(sessionA, body.id)).toBe(false)
+    expect(setup.requests.some((line) => line.endsWith("/prompt"))).toBe(false)
   } finally {
     setup.dispose()
   }

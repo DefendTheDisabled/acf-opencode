@@ -34,7 +34,7 @@ export const UserTaskTable = sqliteTable(
     sender_identity: text({ mode: "json" }).$type<AcfAgentIdentity.Info>(),
     subject: text().notNull(),
     state: text().$type<State>().notNull(),
-    /** When the user last followed it. At most one row per session carries it; active only while that row is open. */
+    /** v0.8's follow time. CP-ocp-123 4.6: no longer read or written, and left in place (schema_version 1). */
     followed_at: integer(),
     /**
      * What answered it: the inbox ID of the user's reply (CP-ocp-121 v0.8), or the `frm_` ID of the form a waiting call

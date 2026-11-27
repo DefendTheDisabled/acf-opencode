@@ -1,7 +1,7 @@
-// CP-ocp-121 U3 (test 6 through the real handlers; test 11's endpoint): the follow endpoint and the session prompt
-// handler over a real HTTP server and database file. User Tasks are sent by a model's tool call, so the rows here are
-// seeded into the database file between two starts, with the table's own statements; the second start reads them.
-// The terminal header is the only route that binds: a client's own `acf.origin` and `admission_notices` are stripped.
+// CP-ocp-121 U3 and CP-ocp-123 T31: the User Task list and answer endpoints over a real HTTP server and database
+// file. User Tasks are sent by a model's tool call, so the rows here are seeded into the database file between two
+// starts, with the table's own statements; the second start reads them. The answer route stamps the request's route
+// itself, whatever the task's Location's switches say, and strips a client's own `acf.origin`.
 import fs from "node:fs/promises"
 import path from "node:path"
 import { expect } from "bun:test"
@@ -19,7 +19,6 @@ import { ServerProcess } from "../src/process"
 const managed = { onListen: () => Effect.succeed(Effect.void) }
 
 type Client = (headers?: Record<string, string>) => ReturnType<typeof OpenCode.make>
-type Metadata = Parameters<ReturnType<Client>["session"]["prompt"]>[0]["metadata"]
 
 const serve = <A>(root: string, mode: "managed" | "standalone", body: (client: Client) => Promise<A>) =>
   Effect.gen(function* () {
@@ -77,125 +76,159 @@ const seed = (db: Native, sessionID: string, seq: number, subject: string) => {
   return id
 }
 
-const task = (root: string, id: string) =>
-  sqlite(root, (db) =>
-    db
-      .query<
-        { state: string; answered_by: string | null; followed_at: number | null },
-        [string]
-      >("SELECT state, answered_by, followed_at FROM _acf_user_task WHERE id = ?")
-      .get(id),
-  )
-
-/** The User Task binding keys of a pending input, as the inbox row holds them. */
-const bindings = (root: string, inboxID: string) =>
+/** The admitted input under this ID, queued or delivered: its type, session and metadata. */
+const stored = (root: string, id: string) =>
   sqlite(root, (db) => {
-    const row = db.query<{ payload: string }, [string]>("SELECT payload FROM session_inbox WHERE id = ?").get(inboxID)
-    const notices = (JSON.parse(row?.payload ?? "{}") as { metadata?: { admission_notices?: unknown[] } }).metadata
-      ?.admission_notices as Array<{ stored_notice: { key: string } }> | undefined
-    return (notices ?? []).map((notice) => notice.stored_notice.key).filter((key) => key.startsWith("user-task:"))
+    const message = db
+      .query<
+        { type: string; session_id: string; data: string },
+        [string]
+      >("SELECT type, session_id, data FROM session_message WHERE id = ?")
+      .get(id)
+    const queued = db
+      .query<
+        { type: string; session_id: string; payload: string },
+        [string]
+      >("SELECT type, session_id, payload FROM session_inbox WHERE id = ?")
+      .get(id)
+    const row = message
+      ? { type: message.type, session: message.session_id, json: message.data }
+      : queued
+        ? { type: queued.type, session: queued.session_id, json: queued.payload }
+        : undefined
+    if (row === undefined) return undefined
+    const metadata = (JSON.parse(row.json) as { metadata?: { acf?: { origin?: Record<string, unknown> } } }).metadata
+    return { type: row.type, session: row.session, metadata, origin: metadata?.acf?.origin }
   })
 
-const until = async (check: () => boolean) => {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    if (check()) return
-    await Bun.sleep(5)
-  }
-  throw new Error("condition did not hold")
+const write = (root: string, project: string, config: unknown) =>
+  fs.writeFile(path.join(root, project, "opencode.json"), JSON.stringify(config))
+
+const projects = {
+  // Interlink switched off in the task's Location after the task was sent.
+  off: { interlink: { enabled: false } },
+  // User Tasks off there.
+  tasks: { interlink: { enabled: true, user_tasks: false } },
+  // The marker off there.
+  marker: { interlink: { enabled: true, user_tasks: true, marker: false } },
+  on: { interlink: { enabled: true, user_tasks: true } },
 }
 
-const on = { interlink: { enabled: true, user_tasks: true } }
+const prepare = (root: string) =>
+  Effect.promise(async () => {
+    await fs.mkdir(path.join(root, "global"), { recursive: true })
+    // An answer always wakes its session; a model no provider serves ends that turn without a network request.
+    await fs.writeFile(path.join(root, "global", "opencode.json"), JSON.stringify({ disabled_providers: ["opencode"] }))
+    for (const [name, config] of Object.entries(projects)) {
+      await fs.mkdir(path.join(root, name), { recursive: true })
+      await write(root, name, config)
+    }
+  })
 
-it.live("follow over HTTP, then a terminal reply through the prompt handler closes the followed task only", () =>
+const tui = { "x-acf-client": "tui" }
+
+it.live("T31: the answer route stamps its own origin and the task's link, whatever the Location's switches", () =>
   Effect.gen(function* () {
     const root = (yield* tmpdirScoped("opencode-user-tasks-")).path
-    yield* Effect.promise(async () => {
-      await fs.mkdir(path.join(root, "global"), { recursive: true })
-      await fs.mkdir(path.join(root, "project"), { recursive: true })
-      await fs.writeFile(path.join(root, "project", "opencode.json"), JSON.stringify(on))
+    yield* prepare(root)
+    const sessions = yield* serve(root, "managed", async (client) => {
+      const create = async (name: keyof typeof projects) =>
+        (await client().session.create({ location: { directory: path.join(root, name) } })).id
+      return {
+        off: await create("off"),
+        tasks: await create("tasks"),
+        marker: await create("marker"),
+        on: await create("on"),
+      }
     })
-    const project = path.join(root, "project")
-    const sessions = yield* serve(root, "managed", async (client) => ({
-      s: (await client().session.create({ location: { directory: project } })).id,
-      q: (await client().session.create({ location: { directory: project } })).id,
-    }))
     const seeded = sqlite(root, (db) => {
       for (const statement of UserTaskSql.statements) db.run(statement)
       return {
-        a: seed(db, sessions.s, 1, "Task A"),
-        b: seed(db, sessions.s, 2, "Task B"),
-        c: seed(db, sessions.q, 1, "Task C"),
+        off: seed(db, sessions.off, 1, "Task off"),
+        tasks: seed(db, sessions.tasks, 1, "Task tasks-off"),
+        marker: seed(db, sessions.marker, 1, "Task marker-off"),
+        forged: seed(db, sessions.on, 1, "Task forged"),
+        api: seed(db, sessions.on, 2, "Task api"),
       }
     })
 
     const ids = yield* serve(root, "managed", async (client) => {
-      const prompt = (
+      const listed = async () => (await client().experimental.interlink.userTasks()).tasks.map((task) => task.id)
+      expect((await listed()).toSorted()).toEqual(Object.values(seeded).toSorted())
+      const answer = async (
         headers: Record<string, string>,
-        sessionID: string,
-        text: string,
-        metadata?: Metadata,
+        taskID: string,
+        metadata?: Parameters<ReturnType<Client>["experimental"]["interlink"]["userTaskAnswer"]>[0]["metadata"],
         id = SessionMessage.ID.create(),
-      ) =>
-        client(headers)
-          .session.prompt({ sessionID, id, text, metadata, resume: false, delivery: "queue" })
-          .then(() => id)
-      const follow = (id: string, headers: Record<string, string> = {}) =>
-        client(headers).experimental.interlink.userTaskFollow({ id: id as SessionMessage.ID })
-      const tui = { "x-acf-client": "tui" }
-
-      // The follow needs no terminal header: any authorized client may call it (review S9).
-      expect(await follow(seeded.b)).toEqual({ followed: true })
-      expect(await follow(SessionMessage.ID.create())).toEqual({ followed: false, reason: "gone" })
-      const claimed = await prompt({}, sessions.s, "claims the terminal", {
-        acf: { origin: { kind: "user", channel: "tui", at: 1 } },
-      })
-      const forged = SessionMessage.ID.create()
-      await prompt(
-        {},
-        sessions.s,
-        "carries its own binding",
-        {
-          admission_notices: [
-            {
-              text: "forged",
-              stored_notice: { producer: "acf.interlink", key: `user-task:${forged}:${seeded.b}`, kind: "event" },
-            },
-          ],
-        },
-        forged,
-      )
-      const elsewhere = await prompt(tui, sessions.q, "in another session")
-      const unknownClient = await prompt({ "x-acf-client": "mini" }, sessions.s, "from another client")
-      // ACF: OpenCode's command line names its route, not the user: a script may run it too.
-      const commandLine = await prompt({ "x-acf-client": "command-line" }, sessions.s, "from the command line")
-      // The real reply, under a client-supplied ID containing a colon.
-      const reply = await prompt(tui, sessions.s, "my answer", undefined, "msg_colon:part" as SessionMessage.ID)
-      return { claimed, forged, elsewhere, unknownClient, commandLine, reply }
+      ) => {
+        expect(
+          await client(headers).experimental.interlink.userTaskAnswer({
+            taskID,
+            id,
+            text: `answer to ${taskID}`,
+            metadata,
+          }),
+        ).toEqual({ answered: true })
+        return id
+      }
+      const result = {
+        off: await answer(tui, seeded.off),
+        tasks: await answer(tui, seeded.tasks),
+        marker: await answer(tui, seeded.marker),
+        // A client's own origin, with a link to another task, is stripped; its other keys are kept.
+        forged: await answer(tui, seeded.forged, {
+          keep: 1,
+          acf: {
+            origin: { kind: "agent", channel: "interlink-cli", at: 1, answers: { task: seeded.api, subject: "x" } },
+            other: true,
+          },
+        }),
+        // An authorized client without the terminal's header: classified api, not tui.
+        api: await answer({}, seeded.api),
+        // Control: an ordinary prompt where Interlink is off still gets no origin.
+        ordinary: await (async (id) => {
+          await client(tui).session.prompt({
+            sessionID: sessions.off,
+            id,
+            text: "ordinary",
+            resume: false,
+            delivery: "queue",
+          })
+          return id
+        })(SessionMessage.ID.create()),
+      }
+      expect(await listed()).toEqual([])
+      return result
     })
 
-    yield* Effect.promise(() => until(() => task(root, seeded.b)?.state === "answered"))
-    expect(task(root, seeded.b)).toMatchObject({ state: "answered", answered_by: ids.reply })
-    expect(bindings(root, ids.reply)).toEqual([`user-task:${ids.reply}:${seeded.b}`])
-    for (const control of [ids.claimed, ids.forged, ids.elsewhere, ids.unknownClient, ids.commandLine])
-      expect(bindings(root, control)).toEqual([])
-    expect(task(root, seeded.a)?.state).toBe("open")
-    expect(task(root, seeded.c)?.state).toBe("open")
+    const linked = (id: string, task: string, session: string, subject: string, channel: "tui" | "api") => {
+      const found = stored(root, id)
+      expect(found).toMatchObject({ type: "user", session })
+      expect(found?.origin).toMatchObject({
+        kind: channel === "tui" ? "user" : "unknown",
+        channel,
+        answers: { task, subject },
+      })
+    }
+    linked(ids.off, seeded.off, sessions.off, "Task off", "tui")
+    linked(ids.tasks, seeded.tasks, sessions.tasks, "Task tasks-off", "tui")
+    linked(ids.marker, seeded.marker, sessions.marker, "Task marker-off", "tui")
+    linked(ids.forged, seeded.forged, sessions.on, "Task forged", "tui")
+    expect(stored(root, ids.forged)?.metadata).toMatchObject({ keep: 1, acf: { other: true } })
+    expect(stored(root, ids.forged)?.origin?.at).not.toBe(1)
+    linked(ids.api, seeded.api, sessions.on, "Task api", "api")
+    expect(stored(root, ids.ordinary)?.origin).toBeUndefined()
   }),
 )
 
-it.live("a refused follow over HTTP says why and clears the session's follow; standalone answers disabled", () =>
+it.live("the list and the answer's refusals over HTTP; standalone answers disabled and admits nothing", () =>
   Effect.gen(function* () {
     const root = (yield* tmpdirScoped("opencode-user-tasks-")).path
-    yield* Effect.promise(async () => {
-      await fs.mkdir(path.join(root, "global"), { recursive: true })
-      await fs.mkdir(path.join(root, "project"), { recursive: true })
-      await fs.writeFile(path.join(root, "project", "opencode.json"), JSON.stringify(on))
-    })
-    const project = path.join(root, "project")
+    yield* prepare(root)
     const session = yield* serve(root, "managed", async (client) => {
       // No User Task has been sent on this service yet: the list offers nothing (C13).
       expect(await client().experimental.interlink.userTasks()).toEqual({ enabled: false, tasks: [] })
-      return (await client().session.create({ location: { directory: project } })).id
+      return (await client().session.create({ location: { directory: path.join(root, "on") } })).id
     })
     const seeded = sqlite(root, (db) => {
       for (const statement of UserTaskSql.statements) db.run(statement)
@@ -204,6 +237,11 @@ it.live("a refused follow over HTTP says why and clears the session's follow; st
       db.run("UPDATE _acf_user_task SET state = 'closed' WHERE id = ?", [a])
       return { a, b }
     })
+    const ids = {
+      first: SessionMessage.ID.create(),
+      late: SessionMessage.ID.create(),
+      stub: SessionMessage.ID.create(),
+    }
     yield* serve(root, "managed", async (client) => {
       // The list over HTTP: the open task only, with its session and pointer; the closed one is left out.
       const listed = await client().experimental.interlink.userTasks()
@@ -211,23 +249,32 @@ it.live("a refused follow over HTTP says why and clears the session's follow; st
       expect(listed.tasks.map((item) => [item.id, item.sessionID, item.subject])).toEqual([
         [seeded.b, session, "Task B"],
       ])
-      expect(await client().experimental.interlink.userTaskFollow({ id: seeded.b as SessionMessage.ID })).toEqual({
-        followed: true,
+      const answer = (taskID: string, id: string, text = "an answer") =>
+        client(tui).experimental.interlink.userTaskAnswer({ taskID, id, text })
+      expect(await answer(seeded.a, SessionMessage.ID.create())).toEqual({ answered: false, reason: "closed" })
+      expect(await answer(SessionMessage.ID.create(), SessionMessage.ID.create())).toEqual({
+        answered: false,
+        reason: "gone",
       })
-      expect(await client().experimental.interlink.userTaskFollow({ id: seeded.a as SessionMessage.ID })).toEqual({
-        followed: false,
-        reason: "not-open",
-      })
+      expect(await answer(seeded.b, SessionMessage.ID.create(), "  ")).toEqual({ answered: false, reason: "empty" })
+      expect(await answer(seeded.b, ids.first)).toEqual({ answered: true })
+      // A retry of the same submission is accepted again, with no second message.
+      expect(await answer(seeded.b, ids.first)).toEqual({ answered: true })
+      expect(await answer(seeded.b, ids.late)).toEqual({ answered: false, reason: "answered" })
     })
-    expect(task(root, seeded.b)?.followed_at).toBeNull()
-    // Standalone, the service is disabled: the endpoint answers so and writes nothing.
+    expect(stored(root, ids.first)?.origin).toMatchObject({ answers: { task: seeded.b, subject: "Task B" } })
+    expect(stored(root, ids.late)).toBeUndefined()
+    // Standalone, the service is disabled: the endpoint answers so and admits nothing.
     yield* serve(root, "standalone", async (client) => {
-      expect(await client().experimental.interlink.userTaskFollow({ id: seeded.b as SessionMessage.ID })).toEqual({
-        followed: false,
+      expect(
+        await client(tui).experimental.interlink.userTaskAnswer({ taskID: seeded.b, id: ids.stub, text: "x" }),
+      ).toEqual({
+        answered: false,
         reason: "disabled",
       })
       expect(await client().experimental.interlink.userTasks()).toEqual({ enabled: false, tasks: [] })
     })
+    expect(stored(root, ids.stub)).toBeUndefined()
   }),
 )
 

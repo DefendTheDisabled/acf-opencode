@@ -2334,17 +2334,26 @@ export type ExperimentalInterlinkUserTasksOperation<E = never> = () => Effect.Ef
   E
 >
 
-export type ExperimentalInterlinkUserTaskFollowInput = { readonly id: SessionMessage.ID }
-export type ExperimentalInterlinkUserTaskFollowOutput = AcfUserTasks.Follow
-export type ExperimentalInterlinkUserTaskFollowOperation<E = never> = (
-  input: ExperimentalInterlinkUserTaskFollowInput,
-) => Effect.Effect<ExperimentalInterlinkUserTaskFollowOutput, E>
+export type ExperimentalInterlinkUserTaskAnswerInput = {
+  readonly taskID: SessionMessage.ID
+  readonly id?: SessionMessage.ID | undefined
+  readonly text: string
+  readonly files?: ReadonlyArray<PromptInput.FileAttachment> | undefined
+  readonly agents?: ReadonlyArray<AgentAttachment> | undefined
+  readonly skills?: ReadonlyArray<PromptInput.SkillAttachment> | undefined
+  readonly metadata?: { readonly [x: string]: unknown } | undefined
+  readonly delivery?: SessionInbox.Delivery | undefined
+}
+export type ExperimentalInterlinkUserTaskAnswerOutput = AcfUserTasks.Answered
+export type ExperimentalInterlinkUserTaskAnswerOperation<E = never> = (
+  input: ExperimentalInterlinkUserTaskAnswerInput,
+) => Effect.Effect<ExperimentalInterlinkUserTaskAnswerOutput, E>
 
 export interface ExperimentalInterlinkApi<E = never> {
   readonly view: ExperimentalInterlinkViewOperation<E>
   readonly contacts: ExperimentalInterlinkContactsOperation<E>
   readonly userTasks: ExperimentalInterlinkUserTasksOperation<E>
-  readonly userTaskFollow: ExperimentalInterlinkUserTaskFollowOperation<E>
+  readonly userTaskAnswer: ExperimentalInterlinkUserTaskAnswerOperation<E>
 }
 
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
