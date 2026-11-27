@@ -185,9 +185,11 @@ export class NativeClient {
     if (this.#password !== undefined) headers.Authorization = `Basic ${Buffer.from(`opencode:${this.#password}`).toString("base64")}`
     if (options.body !== undefined) headers["Content-Type"] = "application/json"
     const timeout = AbortSignal.timeout(Math.max(1, Math.floor(Math.min(options.timeout ?? 30_000, this.remaining?.() ?? Infinity))))
-    const response = await this.fetcher(url.href, { method, headers, redirect: "error",
+    // Service URLs are loopback, even when the caller has configured an HTTP_PROXY.
+    const init: RequestInit & { proxy: false } = { method, headers, redirect: "error", proxy: false,
       signal: this.signal ? AbortSignal.any([this.signal, timeout]) : timeout,
-      ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }) })
+      ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }) }
+    const response = await this.fetcher(url.href, init)
       .catch(() => { throw new HttpError(undefined, path) })
     await this.guard()
     this.signal?.throwIfAborted()
