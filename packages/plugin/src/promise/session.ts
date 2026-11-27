@@ -313,8 +313,8 @@ export type SessionDomain = Pick<
    * A returned error changes nothing; interruption without a result leaves the outcome unknown.
    * Call from a tool, request hook or subscriber outside the inbox lock, never from setup, teardown or
    * code the lock holder awaits (including manual compaction's selection and `owns`). Feature-detect by function.
-   * Called from a context-owner hook, it is bounded by that hook's time budget; if the budget expires while it waits,
-   * nothing has changed and the caller gets no result (unknown, P-8). */
+   * A context-owner hook's budget bounds Core's wait for the hook; a withdrawal started by a Promise hook can still
+   * settle after that wait ends. */
   readonly withdrawNotice?: (
     input: typeof SessionInput.WithdrawNotice.Encoded,
   ) => Promise<typeof SessionInput.WithdrawNoticeResult.Encoded>

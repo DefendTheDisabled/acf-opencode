@@ -29,6 +29,23 @@ export default Plugin.define({
           })
         },
       })
+      editor.add({
+        name: "promise-withdraw-notice",
+        execute: async ({ sessionID, prompt }) => {
+          const denied = await ctx.session.withdrawNotice?.({ sessionID, noticeID: prompt.text, key: "from-http" })
+          const local = await ctx.session.synthetic({
+            sessionID,
+            text: "local plugin owns this notice",
+            metadata: { stored_notice: { producer: "origin-promise", key: "local", kind: "event" } },
+          })
+          const own = await ctx.session.withdrawNotice?.({ sessionID, noticeID: local.id, key: "local" })
+          await ctx.session.synthetic({
+            sessionID,
+            text: `plugin withdrawal: ${denied?.status ?? "unavailable"}; own: ${own?.status ?? "unavailable"}`,
+            resume: false,
+          })
+        },
+      })
     })
   },
 })

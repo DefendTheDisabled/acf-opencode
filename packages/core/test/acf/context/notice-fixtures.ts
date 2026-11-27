@@ -12,7 +12,8 @@ import type {
 import { decodeRow, equal, fixtureRows, type Harness } from "./suite.js"
 
 /** Only the fixture-driving boundaries CP-124 needs. Native adapters supply real activation, delivery, and undo. */
-export interface NoticeHarness extends Pick<Harness, "domain" | "sessionID" | "events"> {
+export interface NoticeHarness extends Pick<Harness, "sessionID" | "events"> {
+  readonly domain: Pick<Harness["domain"], "view" | "bodies">
   readonly asPlugin: (writer?: NoticeWriter) => NoticeSession
   readonly drive: Pick<Harness["drive"], "revert"> & {
     readonly append: (row: StoredRow) => void | Promise<void>
@@ -28,6 +29,8 @@ export interface NoticeHarness extends Pick<Harness, "domain" | "sessionID" | "e
 export interface NoticeContractAdapter {
   readonly create: (rows: readonly StoredRow[], enroll: boolean) => Promise<NoticeHarness>
   readonly restart: (host: NoticeHarness) => Promise<NoticeHarness>
+  /** A native adapter can route an unsuitable fake schedule to a separately proved native counterpart. */
+  readonly select?: (name: string) => boolean
 }
 
 const writer = { pluginID: "fixture-plugin", source: "fixture-install-a" }
@@ -67,6 +70,7 @@ export async function runNoticeContracts(adapter: NoticeContractAdapter) {
     (await host.domain.view(host.sessionID, { presented: false })).revision
   const passed: string[] = []
   const test = async (name: string, run: (name: string) => Promise<void>) => {
+    if (adapter.select?.(name) === false) return
     await run(name)
     passed.push(name)
   }

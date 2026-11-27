@@ -319,8 +319,9 @@ export type SessionDomain = Pick<
      * A returned error changes nothing; interruption without a result leaves the outcome unknown.
      * Call from a tool, request hook or subscriber outside the inbox lock, never from setup, teardown or
      * code the lock holder awaits (including manual compaction's selection and `owns`). Feature-detect by function.
-     * Called from a context-owner hook, it is bounded by that hook's time budget; if the budget expires while it waits,
-     * nothing has changed and the caller gets no result (unknown, P-8). */
+   * Called from an Effect context-owner hook, Core interrupts it when the hook's budget runs out. If it was still
+   * waiting for the session's inbox lock, nothing changed; if it had taken the lock, it finishes before the hook
+   * returns. Either way the hook gets no result and must treat the outcome as unknown. */
     readonly withdrawNotice?: (
       input: typeof SessionInput.WithdrawNotice.Type,
     ) => Effect.Effect<typeof SessionInput.WithdrawNoticeResult.Type, unknown>
