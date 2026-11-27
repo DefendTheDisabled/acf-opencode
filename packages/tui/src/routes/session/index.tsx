@@ -316,6 +316,8 @@ export function Session(props: {
   // ACF: the questions (forms) waiting outside the sessions whose forms this view shows; the notice banner and the
   // pending-asks command both read this.
   const foreignForms = usePendingForms(formMembers)
+  // ACF CP-ocp-123 4.12d: the command counts a listed User Task's waiting form, which the banner shows as its ◇ row.
+  const waitingForms = usePendingForms(formMembers, { shown: false })
   const openForm = useOpenPendingForm()
   const [answering, setAnswering] = createSignal<string>()
   // Gone once the question is answered anywhere, or once it becomes this view's own.
@@ -1038,7 +1040,7 @@ export function Session(props: {
       return { composer: appendToSessionPrompt(sessionID, restored, renderer.widthMethod) }
     })
   const openPendingAsks = () => {
-    const items = pendingItems(foreignAsks(), foreignForms())
+    const items = pendingItems(foreignAsks(), waitingForms())
     if (items.length === 0) {
       toast.show({ message: "No questions waiting", variant: "info", duration: 3000 })
       return

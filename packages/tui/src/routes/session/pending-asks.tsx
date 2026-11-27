@@ -163,14 +163,17 @@ export function pendingFormLine(form: PendingForm) {
  * With `session.pending_asks` on, the forms waiting outside `own`; none while `own` is not given. The notice banner
  * and the `session.pending_asks` command read the same list, so they never disagree about what is waiting.
  */
-export function usePendingForms(own: () => readonly string[] | undefined) {
+export function usePendingForms(own: () => readonly string[] | undefined, options: { shown?: boolean } = {}) {
   const data = useData()
   const config = useConfig().data
+  // ACF CP-ocp-123 4.12d: what is shown leaves out a listed User Task's form, which its ◇ row stands for. With
+  // `shown: false` the list keeps it: it is still a question waiting for an answer, for what counts them.
+  const shown = options.shown ?? true
   return createMemo(() => {
     const owners = own()
     if (owners === undefined || config.session?.pending_asks !== true) return []
     const tasks = data.session.userTasks.get()
-    const listed = new Set(tasks.enabled ? tasks.tasks.map((task) => task.id as string) : [])
+    const listed = new Set(shown && tasks.enabled ? tasks.tasks.map((task) => task.id as string) : [])
     return pendingForms(
       {
         sessions: () => data.session.form.sessions(),

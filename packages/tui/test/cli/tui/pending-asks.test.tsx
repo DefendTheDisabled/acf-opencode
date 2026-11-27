@@ -921,6 +921,8 @@ const deepConfig = {
 const DEEP = { viewer: "ses_viewer", root: "ses_farroot", middle: "ses_middlenode", asker: "ses_askingnode" }
 const DEEP_QUESTION = "Which day should the appeal be filed?"
 const OTHER_QUESTION = "Which other thing?"
+/** CP-ocp-123 audit MUST-1: the question on a waiting User Task's form. */
+const WAIT_QUESTION = "Which exhibits are missing?"
 /** CP-ocp-123 T40: a top-level session that asks a permission or sent a User Task. */
 const ASKING = "ses_askingroot"
 const deepRows = (frame: string) => frame.split("\n").filter((line) => line.includes("? ") && line.includes(" · "))
@@ -982,6 +984,8 @@ function deepFamily(
     ask?: boolean
     // "own": the task is the viewer's own, in its bubble, so choosing it keeps the view open.
     task?: boolean | "own"
+    // CP-ocp-123 audit MUST-1: the asking root's task waits on its form, which the root's form list holds.
+    waitingForm?: boolean
   } = {},
 ) {
   const failing = { left: input.failOnce ? 1 : 0 }
@@ -1006,7 +1010,7 @@ function deepFamily(
     ...(input.other === "held"
       ? [session("ses_othermid", "Other middle", "ses_otherroot"), session(otherAsker, "Other asking", "ses_othermid")]
       : []),
-    ...(input.ask || input.task === true ? [session(ASKING, "Asking root")] : []),
+    ...(input.ask || input.task === true || input.waitingForm ? [session(ASKING, "Asking root")] : []),
   ]
   const forms = (input.headers ?? ["Decide the filing date"]).map((header, index) => ({
     id: `frm_deep_${index}`,
@@ -1022,6 +1026,15 @@ function deepFamily(
       fields: [{ key: "q0", type: "string", title: "Other header", description: OTHER_QUESTION }],
     },
   ]
+  const waiting = {
+    id: "frm_t40_wait",
+    sessionID: ASKING,
+    title: "Review the exhibit list",
+    metadata: { kind: "question", user_task: "msg_t40_task" },
+    fields: [
+      { key: "answer", type: "string", title: "Review the exhibit list", description: WAIT_QUESTION, required: true },
+    ],
+  }
   const fetch = async (url: URL, request: Request) => {
     const route = url.pathname
     if (route === "/api/session/active")
@@ -1029,7 +1042,7 @@ function deepFamily(
         data: {
           [DEEP.asker]: { type: "running" },
           ...(input.other ? { [otherAsker]: { type: "running" } } : {}),
-          ...(input.ask ? { [ASKING]: { type: "running" } } : {}),
+          ...(input.ask || input.waitingForm ? { [ASKING]: { type: "running" } } : {}),
         },
       })
     if (route === "/api/experimental/interlink/user-tasks")
@@ -1045,6 +1058,7 @@ function deepFamily(
                 messageID: "msg_t40_call",
                 subject: "Review the exhibit list",
                 created: Date.now(),
+                ...(input.waitingForm ? { waiting: true } : {}),
               },
             ]
           : [],
@@ -1082,7 +1096,16 @@ function deepFamily(
       })
     if (match[2] === "inbox") return json({ data: [] })
     if (match[2] === "form")
-      return json({ data: found.id === DEEP.asker ? forms : found.id === otherAsker ? other : [] })
+      return json({
+        data:
+          found.id === DEEP.asker
+            ? forms
+            : found.id === otherAsker
+              ? other
+              : found.id === ASKING && input.waitingForm
+                ? [waiting]
+                : [],
+      })
   }
   return { fetch, requests, replies, release, holding, releaseOther, holdingOther }
 }
@@ -1611,6 +1634,65 @@ test("T40: a question chosen in Needs you while its family loads, then this sess
   } finally {
     fake.release.resolve()
   }
+})
+
+// CP-ocp-123 audit MUST-1: a listed waiting User Task's form shows as its task's ◇ row, not as a `?` row, but it is
+// still a question waiting: the command counts it. Alone, it opens it, as it does before the list holds its task.
+for (const listed of [false, true] as const)
+  test(`T40: the command opens the one waiting User Task form, ${listed ? "listed (its ◇ row)" : "not yet listed (a ? row)"}`, async () => {
+    const fake = deepFamily({ headers: [], waitingForm: true, task: listed })
+    await using app = await createAppFixture({
+      width: 125,
+      height: 35,
+      args: { sessionID: DEEP.viewer },
+      config: needsConfig,
+      fetch: fake.fetch,
+    })
+    await app.ready
+    // The banner shows it once: a `?` row while the list doesn't hold its task, its task's ◇ row once it does.
+    await app.waitForFrame(
+      (value) => {
+        const lines = value.split("\n").filter((line) => line.includes("Asking root"))
+        const form = lines.some((line) => line.includes("? "))
+        const task = lines.some((line) => line.includes("◇ ") && line.includes("· waiting"))
+        return listed ? task && !form : form && !task
+      },
+      { maxPasses: 300 },
+    )
+    expect(fake.requests).not.toContain(`/api/session/${ASKING}/message`)
+    app.mockInput.pressKey("F7")
+    // It opens the asking root's view, where the form takes the composer's place, without reply mode.
+    await app.waitFor(() => fake.requests.includes(`/api/session/${ASKING}/message`), { maxPasses: 300 })
+    const opened = await app.waitForFrame(
+      (value) => value.includes(WAIT_QUESTION) && !value.split("\n").some((line) => line.includes("· waiting")),
+      { maxPasses: 300 },
+    )
+    expect(opened).not.toContain("No questions waiting")
+    expect(opened).not.toContain("Replying to User Task")
+  })
+
+test("T40: a listed waiting question and a permission request: the command opens Needs you with both", async () => {
+  const fake = deepFamily({ headers: [], waitingForm: true, task: true, ask: true })
+  await using app = await createAppFixture({
+    width: 125,
+    height: 35,
+    args: { sessionID: DEEP.viewer },
+    config: needsConfig,
+    fetch: fake.fetch,
+  })
+  await app.ready
+  await app.waitForFrame(
+    (value) =>
+      value.split("\n").some((line) => line.includes("◇ ") && line.includes("· waiting")) && value.includes("△ "),
+    { maxPasses: 300 },
+  )
+  app.mockInput.pressKey("F7")
+  const list = await app.waitForFrame(
+    // The task's entry reads `waiting`; the permission is under its category.
+    (value) => value.includes("Needs you") && value.includes("waiting") && value.includes("Permission requests"),
+    { maxPasses: 300 },
+  )
+  expect(list).not.toContain("Permission required")
 })
 
 test("T40: in the family's root view, its own question is left out of Needs you; a subagent view lists it and opens the root", async () => {
