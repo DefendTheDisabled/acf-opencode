@@ -70,7 +70,8 @@ A User Task is sent in one of two ways, and the agent chooses:
   on the form, the agent gets your answer and the task is done. When you leave the form (Esc), or a client that cannot
   show forms (such as `opencode run`) cancels it, the agent is told the wait ended without an answer and goes on; the
   task stays open, and you can answer it later as below. In the full TUI, a form whose explanation is too long for the
-  space left shows its beginning and a line pointing to the full text in the call above it.
+  space left shows its beginning and a line pointing to the call above it when there is room for them, and otherwise
+  the question alone; the call always holds the full text.
 - **It doesn't wait** (the default). The agent goes on working, and the task stays open until you answer it or the agent
   cancels it.
 
@@ -95,9 +96,10 @@ sent then would.
 An answer is refused, and your text is kept, when the task is waiting on its form, already closed or answered, or its
 session archived or gone, when the answer is empty, or when an undo you have staged would remove the task's call. Two
 answers sent at once, for example from two windows, can both be accepted; each is then linked to the task, and the
-later one may reach the agent first. Withdrawing a queued answer, or undoing a delivered one, reopens the task. Only the
-full TUI enters reply mode; Mini and the web app show a waiting task's form but not the other open tasks. The agent
-that assigned a task can also cancel it.
+later one may reach the agent first. Withdrawing a queued answer, or undoing a delivered one, reopens the task unless
+another answer to it remains, its call has been undone, or the agent has closed it; a task whose session is archived
+stays out of the list. Only the full TUI enters reply mode; Mini and the web app show a waiting task's form but not the
+other open tasks. The agent that assigned a task can also cancel it.
 
 Upgrading from the previous version: its TUI's way of answering (choosing a task, then sending any message) does not
 work with this Core, and this TUI's reply mode does not work with the previous Core; update both together. Tasks open
