@@ -313,6 +313,17 @@ export type SessionDomain = Pick<
     readonly note?: (
       input: typeof SessionInput.Note.Type,
     ) => Effect.Effect<typeof SessionInput.NoteResult.Type, unknown>
+    /** ACF: durably withdraw a waiting stored notice admitted by this activation's plugin ID and install source.
+     * Use the host-minted `synthetic` receipt ID and its key. `delivered` means already stored, never removed;
+     * `absent` means no matching notice, and `not-owner` means a waiting notice is not provably yours.
+     * A returned error changes nothing; interruption without a result leaves the outcome unknown.
+     * Call from a tool, request hook or subscriber outside the inbox lock, never from setup, teardown or
+     * code the lock holder awaits (including manual compaction's selection and `owns`). Feature-detect by function.
+     * Called from a context-owner hook, it is bounded by that hook's time budget; if the budget expires while it waits,
+     * nothing has changed and the caller gets no result (unknown, P-8). */
+    readonly withdrawNotice?: (
+      input: typeof SessionInput.WithdrawNotice.Type,
+    ) => Effect.Effect<typeof SessionInput.WithdrawNoticeResult.Type, unknown>
     /** ACF: all stored rows (decoded), with no implicit limit; default order is descending. Absent on stock hosts. */
     readonly messages?: (input: SessionInput.Messages) => Effect.Effect<SessionMessage.Info[], unknown>
     /** ACF S14: atomic whole-history baseline or changed rows in stored seq order. Feature-detect on stock hosts.

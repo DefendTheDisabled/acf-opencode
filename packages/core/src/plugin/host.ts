@@ -9,6 +9,7 @@ import { App } from "../app.js"
 import { CacheHold } from "../acf/cache-hold/service.js"
 import { ContextBinding } from "../acf/context/binding.js"
 import { CacheHoldInvalidation } from "../acf/cache-hold/invalidation.js"
+import type { NoticeWithdraw } from "../acf/notice/withdraw.js"
 import { Effect, Schema, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { Artifact } from "../artifact.js"
@@ -697,7 +698,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
           yield* sessions.setPermissions({ sessionID: input.sessionID, permissions: input.permissions })
       }),
       move: sessions.move,
-      synthetic: sessions.synthetic,
+      synthetic: (input) => sessions.synthetic(input),
       interrupt: (input) =>
         sessions
           .interrupt(input.sessionID, { resume: input.resume })
@@ -797,6 +798,10 @@ export function activation(
     readonly pluginID: string
     readonly contextSource?: string
     readonly builtin?: boolean
+    readonly notice?: {
+      readonly sessions: Pick<Session.Interface, "synthetic" | "withdrawNotice">
+      readonly writer?: NoticeWithdraw.Writer
+    }
     readonly kv: KV.Interface
     readonly integration: Integration.Interface
   },
@@ -804,6 +809,7 @@ export function activation(
 ): Plugin.Context {
   const owned = ownedIntegration(input.integration, {})
   const context = contexts.get(host)?.(input.pluginID, scope, input.contextSource)
+  const notice = input.notice
   const registry = permissionDefaults(host.agent.reload)
   const permissions = new Set<Permission.Ruleset>()
   registry.delete(input.pluginID)
@@ -818,6 +824,12 @@ export function activation(
     storage: storage(input.kv, input.pluginID),
     session: {
       ...host.session,
+      ...(notice
+        ? {
+            synthetic: (params) => notice.sessions.synthetic(params, notice.writer),
+            withdrawNotice: (params) => notice.sessions.withdrawNotice(params, notice.writer),
+          }
+        : {}),
       hook: (name, callback, options) =>
         registrars.get(host)?.("session", name, callback, options, {
           id: input.pluginID,
