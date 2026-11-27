@@ -56,17 +56,49 @@ stopped, its work undone or OpenCode restarted.
 ## User Tasks
 
 User Tasks are off unless `interlink.user_tasks` is `true`, and they need Interlink on; ACF's example configuration
-turns them on. When a primary agent needs the user's attention, it can assign the user a task asynchronously and keep
-working; `interlink` permission rules for `@user` set which agents may (ACF's example configuration allows its
-Principal). The full TUI (OpenCode's full-screen terminal interface; not `opencode mini`, its minimal interactive
-interface, or the web app) shows your pending User Tasks: a count on the home screen, and rows in the notice banner
-above each session's prompt for the open tasks of other sessions and of that session. The User Tasks list opens from the
-command palette's *User Tasks* entry, which appears once a User Task has been sent on the service, or a key you bind to
-the `session.user_tasks` command (none is bound by default), which a plugin can also offer, for example as a side-panel
-link. Choosing a task in the notice banner or in the list opens the session containing it at its **Interlink: User Task
-to the user** entry, with the agent's full explanation directly below it for immediate review. Once the service records
-your choice, the next message it accepts from the full TUI or Mini composer in that same session completes the task,
-whatever the message says, if the task is still open and User Tasks are on in that session's project; so a task chosen
-in the full TUI can be answered from Mini. Without a recorded choice, a message completes no task. Automatically sent
-start-up text, `opencode run` and the full TUI's automatic resend after *Subscribe* in its *Free limit reached* dialog
-never complete one. The agent that assigned a task can also cancel it.
+turns them on. When a primary agent needs a decision or input from you, it sends a User Task; `interlink` permission
+rules for `@user` set which agents may (ACF's example configuration allows its Principal). Subagents cannot send them.
+Where User Tasks are on, agents there do not have OpenCode's own question tool: a User Task does its work, so the agent
+has one way to ask you rather than two.
+
+A User Task is sent in one of two ways, and the agent chooses:
+
+- **It waits** (`async: false`), when its next step needs your answer. The task's form takes the prompt's place in its
+  session, as a question does, and also appears in the other OpenCode clients (`opencode mini`, the web app, and editors
+  connected over ACP) as a question. Its title is the task's subject. Its first field carries the agent's explanation,
+  and, if the agent offered choices, its questions follow, each with a typed answer of your own as well. When you answer
+  on the form, the agent gets your answer and the task is done. When you leave the form (Esc), or a client that cannot
+  show forms (such as `opencode run`) cancels it, the agent is told the wait ended without an answer and goes on; the
+  task stays open, and you can answer it later as below. In the full TUI, a form whose explanation is too long for the
+  space left shows its beginning and a line pointing to the full text in the call above it.
+- **It doesn't wait** (the default). The agent goes on working, and the task stays open until you answer it or the agent
+  cancels it.
+
+The full TUI (OpenCode's full-screen terminal interface; not `opencode mini`, its minimal interactive interface, or the
+web app) shows your open User Tasks: a count on the home screen, and rows in the notice banner above each session's
+prompt for the open tasks of other sessions and of that session, a waiting task marked `waiting`. The *Needs you* list
+lists them all; with `session.pending_asks` on in `cli.json`, it also lists the pending permission requests and
+questions the banner covers. It opens from the command palette's *User Tasks* entry, which appears once a User Task has
+been sent on the service or while `session.pending_asks` is on, or from a key you bind to the `session.user_tasks`
+command (none is bound by default), which a plugin can also offer, for example as a side-panel link; *Answer pending
+questions* opens it too when more than one item is waiting.
+
+Choosing a task in the notice banner or in the list opens the session containing it at its **Interlink: User Task to the
+user** entry, with the agent's full explanation directly below it. A waiting task opens with its form. Any other open
+task puts that session's prompt in reply mode: a line above the prompt reads `↳ Replying to User Task: <subject> · Esc
+to leave`, and the next message you send there, with any files you attach, is your answer. Esc leaves reply mode, and a
+second Esc then works as usual. Shell commands (`!`) and slash commands run as usual in reply mode and do not answer
+the task. Your answer appears in the session marked `◇ Answer to User Task "<subject>"`, and the agent sees it labelled
+as the answer to that task. An answer sent while the agent is busy is accepted and reaches the agent as any message
+sent then would.
+
+An answer is refused, and your text is kept, when the task is waiting on its form, already closed or answered, or its
+session archived or gone, when the answer is empty, or when an undo you have staged would remove the task's call. Two
+answers sent at once, for example from two windows, can both be accepted; each is then linked to the task, and the
+later one may reach the agent first. Withdrawing a queued answer, or undoing a delivered one, reopens the task. Only the
+full TUI enters reply mode; Mini and the web app show a waiting task's form but not the other open tasks. The agent
+that assigned a task can also cancel it.
+
+Upgrading from the previous version: its TUI's way of answering (choosing a task, then sending any message) does not
+work with this Core, and this TUI's reply mode does not work with the previous Core; update both together. Tasks open
+before the update stay open and can be answered in reply mode.
