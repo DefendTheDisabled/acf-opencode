@@ -49,7 +49,8 @@
   // Top-level sessions on the same background service can message and task each other. While Interlink is on, input
   // that reaches a session over HTTP (your terminal, a script, another program) is labelled with where it came from;
   // add "marker": false to turn the label off. "user_tasks" lets the Principal role send you User Tasks, requests to
-  // review one of its messages, which every window lists; it goes with the "@user" rule in the Principal role below.
+  // review one of its messages, which every window lists; it goes with the "@user" rule in the Principal role below,
+  // and while it is on, agents in that project no longer have the question tool.
   "interlink": { "enabled": true, "user_tasks": true },
   // Optional:
   // A separate folder for agents' working files.
