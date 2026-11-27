@@ -20,6 +20,7 @@ import { Permission } from "../../permission.js"
 import { SessionEvent } from "../../session/event.js"
 import type { SessionSchema } from "../../session/schema.js"
 import type { Tool } from "../../tool.js"
+import { QuestionTool } from "../../tool/plugin/question.js"
 import { Wildcard } from "../../util/wildcard.js"
 import { ProfileAgent } from "../profiles/agent.js"
 import { InterlinkConfig } from "./config.js"
@@ -62,6 +63,11 @@ export type Input = typeof Input.Type
 export const UserInput = Schema.Struct({
   ...Input.fields,
   user: Schema.optionalKey(Schema.Boolean).annotate({ description: InterlinkText.field.user }),
+  // CP-ocp-123 4.1: the wait choice and a waiting task's questions, last, so every field before them is unchanged.
+  async: Schema.optionalKey(Schema.Boolean).annotate({ description: InterlinkText.field.async }),
+  questions: Schema.optionalKey(Schema.Array(AcfUserTasks.Question)).annotate({
+    description: InterlinkText.field.questions,
+  }),
 })
 export type UserInput = typeof UserInput.Type
 
@@ -72,6 +78,8 @@ const USER = "@user"
  * `description` is its subject, so it is not among them.
  */
 const sessionOnly = ["sessionID", "target_project", "agent", "model_profile", "model", "task", "delivery"] as const
+/** CP-ocp-123 4.1: the fields that shape a User Task, which a session send refuses (it always returns at once). */
+const userOnly = ["async", "questions"] as const
 
 export const StatusInput = Schema.Struct({
   mode: Schema.optionalKey(Schema.Literals(["session", "active", "task", "report"])).annotate({
@@ -527,6 +535,10 @@ export const Plugin = {
       // so a prompt of only whitespace is refused like an empty one, whatever `description` says.
       if (input.prompt === undefined || input.prompt.trim().length === 0)
         return yield* fail(InterlinkText.refusal.prompt)
+      // CP-ocp-123 4.1 (2.3): only `async: false` waits, and `questions` are answered on the form a waiting call shows;
+      // a task that doesn't wait is answered in the user's own words. An empty `questions` counts as none.
+      if ((input.questions?.length ?? 0) > 0 && input.async !== false)
+        return yield* fail(InterlinkText.refusal.asyncQuestions)
       yield* senderOn(caller)
       if (!(yield* contactable(context, [USER]))) return yield* fail(InterlinkText.refusal.userDenied)
       yield* authorizeOver(context, [USER], { kind: "task", target: "the user" })
@@ -753,6 +765,9 @@ export const Plugin = {
       if (input.user === true) return yield* sendUserTask(input, context, caller, sender)
 
       const kind = input.kind ?? "message"
+      // CP-ocp-123 4.1: a send to a session takes neither User Task field; it is refused before its gates.
+      const shaping = userOnly.filter((field) => input[field] !== undefined)
+      if (shaping.length > 0) return yield* fail(InterlinkText.refusal.userOnly(shaping))
       if (input.prompt === undefined || input.prompt.length === 0) return yield* fail(InterlinkText.refusal.prompt)
       const prompt = input.prompt
       const named = creation.filter((field) => input[field] !== undefined)
@@ -1036,6 +1051,10 @@ export const Plugin = {
 
     yield* ctx.tool.transform((editor) => {
       if (!state.on) return
+      // CP-ocp-123 4.8: where User Tasks are on, a User Task with `async: false` is how an agent asks the user and
+      // waits, so upstream's `question` leaves this Location's catalog, for every agent and session. Its plugin is
+      // registered before this one (`plugin/internal.ts`), and each reload re-runs its `add` before this `remove`.
+      if (state.userTasks) editor.remove(QuestionTool.name)
       // CP-ocp-121 C26: `UserInput` only where User Tasks are on; elsewhere the definition is today's, byte for byte.
       if (state.userTasks)
         editor.add({

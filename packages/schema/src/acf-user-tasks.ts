@@ -3,6 +3,7 @@ export * as AcfUserTasks from "./acf-user-tasks.js"
 import { Schema } from "effect"
 import { AcfAgentIdentity } from "./acf-agent-identity.js"
 import { Event } from "./event.js"
+import { Form } from "./form.js"
 import { Project } from "./project.js"
 import { NonNegativeInt, optional } from "./schema.js"
 import { SessionID } from "./session-id.js"
@@ -26,6 +27,64 @@ export const subject = (input: { readonly prompt?: string; readonly description?
       : ((input.prompt ?? "").split(/\r?\n/).find((line) => line.trim().length > 0) ?? "")
   const points = [...source.replace(/\s+/g, " ").trim()]
   return points.length > subjectLimit ? points.slice(0, subjectLimit - 1).join("") + "…" : points.join("")
+}
+
+const QuestionOption = Schema.Struct({
+  label: Schema.String.annotate({ description: "Display text (1-5 words, concise)" }),
+  description: Schema.String.annotate({ description: "Explanation of choice" }),
+})
+
+/**
+ * CP-ocp-123 4.1: one question of a User Task the call waits on. Upstream's `Question.Prompt` (`question.ts`) with
+ * `header` optional, which upstream's schema requires; its annotations are upstream's word for word, except `header`'s.
+ * The optional keys are annotated on `optionalKey` itself, as `interlink`'s own fields are, so their text reaches the
+ * tool definition: upstream's `optional(...).annotate` emits no description for its `multiple`.
+ */
+export const Question = Schema.Struct({
+  question: Schema.String.annotate({ description: "Complete question" }),
+  header: Schema.optionalKey(Schema.String).annotate({ description: "Optional very short label (max 30 chars)" }),
+  options: Schema.Array(QuestionOption).annotate({ description: "Available choices" }),
+  multiple: Schema.optionalKey(Schema.Boolean).annotate({ description: "Allow selecting multiple choices" }),
+}).annotate({ identifier: "AcfUserTasks.Question" })
+export interface Question extends Schema.Schema.Type<typeof Question> {}
+
+/** CP-ocp-123 4.2: the longest field title taken from a question's text, in code points (upstream's header guidance). */
+export const titleLimit = 30
+
+const title = (question: Question) => {
+  if (question.header !== undefined) return question.header
+  const points = [...question.question.replace(/\s+/g, " ").trim()]
+  return points.length > titleLimit ? points.slice(0, titleLimit - 1).join("") + "…" : points.join("")
+}
+
+/**
+ * CP-ocp-123 4.2: the form of a User Task the call waits on, built alike by Core and the terminal's call row. Each
+ * question takes upstream's field shape (`core/src/tool/plugin/question.ts`, `toField`): key `q<i>`, its question as
+ * the description, its options, and a typed answer of the user's own. `prompt`, the agent's explanation, goes once on
+ * the form, where every client shows it: the first question's description, ahead of its own text, or the one text
+ * field's when there are no questions.
+ */
+export const fields = (input: {
+  readonly questions?: ReadonlyArray<Question>
+  readonly subject: string
+  readonly prompt: string
+}): readonly [Form.Field, ...Form.Field[]] => {
+  const questions = input.questions ?? []
+  if (questions.length === 0)
+    return [{ key: "answer", type: "string", title: input.subject, description: input.prompt, required: true }]
+  const field = (question: Question, index: number): Form.Field => ({
+    key: `q${index}`,
+    title: title(question),
+    description: index === 0 ? `${input.prompt}\n\n${question.question}` : question.question,
+    type: question.multiple === true ? "multiselect" : "string",
+    options: question.options.map((option) => ({
+      value: option.label,
+      label: option.label,
+      description: option.description,
+    })),
+    custom: true,
+  })
+  return [field(questions[0], 0), ...questions.slice(1).map((question, index) => field(question, index + 1))]
 }
 
 /**

@@ -37,8 +37,9 @@ describe("CP-ocp-121 §14: the explanation travels in the call", () => {
   test("the removed strings are gone: no subject refusal, no separate prompt text for User Tasks", () => {
     expect("userSubject" in InterlinkText.refusal).toBe(false)
     expect("userPrompt" in InterlinkText.field).toBe(false)
-    expect(InterlinkText.field.user).toContain("by its `description`, a short subject")
-    expect(InterlinkText.field.user).toContain("with `prompt`, your full explanation, word for word")
+    // CP-ocp-123 4.13's wording of the same two facts.
+    expect(InterlinkText.field.user).toContain("by its subject, `description` or else `prompt`'s first non-blank line")
+    expect(InterlinkText.field.user).toContain("which carries `prompt`, your full explanation, word for word")
   })
 
   enabled.live("description is stored as the subject; without one, the first line of prompt with text", () =>
