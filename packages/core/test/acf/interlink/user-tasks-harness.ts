@@ -2,9 +2,11 @@
 import { sql } from "drizzle-orm"
 import { Effect } from "effect"
 import { Info } from "@opencode/schema/config"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { Config } from "@opencode/core/config"
 import { ConfigIntegration } from "@opencode/core/config/integration"
 import { Database } from "@opencode/core/database/database"
+import { Form } from "@opencode/core/form"
 import { Integration } from "@opencode/core/integration"
 import { call, configuration, type Party } from "./harness"
 
@@ -53,6 +55,34 @@ export const tableExists = (name: string) =>
   })
 
 export const nativeTable = tableExists("_acf_interlink")
+
+/** CP-ocp-123: the party's Location's pending forms, as a client lists them. */
+export const pendingForms = (scoped: Party["scoped"]) =>
+  Form.Service.use((forms) => forms.list()).pipe(Effect.provide(scoped))
+
+/** Waits for the first pending form in the party's Location, as a client would show it. */
+export const pendingForm = (scoped: Party["scoped"]) =>
+  Effect.gen(function* () {
+    for (let attempt = 0; attempt < 400; attempt++) {
+      const [form] = yield* pendingForms(scoped)
+      if (form !== undefined) return form
+      yield* Effect.sleep("5 millis")
+    }
+    return yield* Effect.die(new Error("no form was shown"))
+  })
+
+export const replyForm = (scoped: Party["scoped"], id: Form.ID, answer: Form.Answer) =>
+  Form.Service.use((forms) => forms.reply({ id, answer })).pipe(Effect.provide(scoped), Effect.orDie)
+
+/** Esc on the form (no message), or a client's cancel with one (`opencode run`, ACP). */
+export const cancelForm = (scoped: Party["scoped"], id: Form.ID, message?: string) =>
+  Form.Service.use((forms) => forms.cancel(id, message === undefined ? undefined : { message })).pipe(
+    Effect.provide(scoped),
+    Effect.orDie,
+  )
+
+/** The user's list across the service, as the list route serves it. */
+export const userTaskList = AcfInterlink.Service.use((service) => service.userTasks.list())
 
 /** Forces the Location to reload its configuration files, as a file watch would. */
 export const reload = (scoped: Party["scoped"]) =>

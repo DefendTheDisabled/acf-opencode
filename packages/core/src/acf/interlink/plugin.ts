@@ -13,6 +13,7 @@ import { Bus } from "../../bus.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { FileAccess } from "../../file-access.js"
+import { Form } from "../../form.js"
 import { Location } from "../../location.js"
 import { Model } from "../../model.js"
 import { AbsolutePath } from "../../schema.js"
@@ -32,6 +33,7 @@ import { AcfInterlink } from "./service.js"
 import { InterlinkStatus } from "./status.js"
 import { InterlinkText } from "./text.js"
 import { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
+import { InterlinkUserTaskWait } from "./user-tasks/wait.js"
 
 // CP-ocp-103 §2.1–§2.2: Interlink's Location hooks. When the service is disabled (any entrypoint but the managed
 // venue) this plugin registers nothing at all. In the managed venue its tools and permission defaults exist exactly
@@ -123,6 +125,8 @@ export const Plugin = {
     const agents = yield* Agent.Service
     const permission = yield* Permission.Service
     const files = yield* FileAccess.Service
+    // CP-ocp-123 4.2: a User Task's wait asks on the Location's Forms, as upstream's question does.
+    const forms = yield* Form.Service
     const scope = yield* Scope.Scope
 
     /**
@@ -543,15 +547,50 @@ export const Plugin = {
       if (!(yield* contactable(context, [USER]))) return yield* fail(InterlinkText.refusal.userDenied)
       yield* authorizeOver(context, [USER], { kind: "task", target: "the user" })
       const perTurn = (yield* limitsOf(context)).perTurn ?? service.settings.perTurn
-      const sent = yield* service.userTasks.send({
+      const send = {
         ref: sender,
         identity: sender.identity,
         // §14.3: a long subject is cut, not refused; a refusal costs a retry, and the retry becomes the pointer.
         subject: AcfUserTasks.subject(input),
         perTurn,
-      })
+      }
+      // CP-ocp-123 4.2: `async: false` declares the wait; every other send returns at once, as before.
+      const sent =
+        input.async === false
+          ? yield* InterlinkUserTaskWait.wait({
+              userTasks: service.userTasks,
+              forms,
+              send,
+              prompt: input.prompt,
+              questions: input.questions ?? [],
+              tool: { messageID: context.messageID, id: context.id },
+            })
+          : yield* service.userTasks.send(send)
       if (sent.type === "per-turn") return yield* fail(InterlinkText.refusal.perTurn(sent.limit))
       if (sent.type === "gone") return yield* fail(InterlinkText.refusal.userGone)
+      // The receipt keeps v0.8's `action: "sent"`, which inter-coordination's collector reads; `outcome` is new (M9).
+      if (sent.type === "answered") {
+        const text = InterlinkText.receipt.userTaskAnswered(sent.id, input.questions ?? [], sent.answer)
+        return {
+          output: text,
+          content: text,
+          metadata: {
+            title: "User Task",
+            user_task: { id: sent.id, action: "sent", outcome: "answered" },
+            answer: sent.answer,
+          },
+        }
+      }
+      // An ordinary result, so the turn goes on (`Form.ask` gives a cancel as a value: `tool/AGENTS.md`); the cancel's
+      // own message is not passed on, and the task stays open for a later answer.
+      if (sent.type === "waited") {
+        const text = InterlinkText.receipt.userTaskWaitEnded(sent.id)
+        return {
+          output: text,
+          content: text,
+          metadata: { title: "User Task", user_task: { id: sent.id, action: "sent", outcome: "waited" } },
+        }
+      }
       return userResult(sent.id, "sent", InterlinkText.receipt.userTask(sent.id))
     })
 

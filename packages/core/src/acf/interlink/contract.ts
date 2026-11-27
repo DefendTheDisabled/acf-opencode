@@ -34,12 +34,14 @@ export interface Settings {
    * Seams for CP-ocp-121's witnessed schedules (tests 3, 8, 12, 16 and 18); production never sets them. `counted` runs
    * after a User Task send's per-turn count and before its insert, inside its transaction; `committed` runs after that
    * transaction has committed and before `ready` is published; `admitted` runs when the subscriber's User Task step
-   * takes up an admitted terminal input, before it reads the input's binding.
+   * takes up an admitted terminal input, before it reads the input's binding. CP-ocp-123 T14: `settling` runs in a
+   * waiting task's `settle`, after its form was answered and before the write.
    */
   readonly userTaskHooks?: {
     readonly counted?: (input: { readonly callID: string; readonly count: number }) => Effect.Effect<void>
     readonly committed?: (input: { readonly callID: string }) => Effect.Effect<void>
     readonly admitted?: (input: { readonly inboxID: string }) => Effect.Effect<void>
+    readonly settling?: (input: { readonly id: string }) => Effect.Effect<void>
   }
 }
 

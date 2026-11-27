@@ -113,6 +113,8 @@ export const Task = Schema.Struct({
   subject: Schema.String,
   created: NonNegativeInt,
   followed: NonNegativeInt.pipe(optional),
+  /** CP-ocp-123 4.3: the call that sent it is waiting for the answer on a form. */
+  waiting: Schema.Literal(true).pipe(optional),
 }).annotate({ identifier: "AcfUserTasks.Task" })
 export interface Task extends Schema.Schema.Type<typeof Task> {}
 

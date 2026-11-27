@@ -6,6 +6,7 @@ import { sql } from "drizzle-orm"
 import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core"
 import { Effect } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
+import type { Form } from "@opencode/schema/form"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { Database } from "../../../database/database.js"
@@ -35,8 +36,11 @@ export const UserTaskTable = sqliteTable(
     state: text().$type<State>().notNull(),
     /** When the user last followed it. At most one row per session carries it; active only while that row is open. */
     followed_at: integer(),
-    /** The inbox ID of the user's reply that answered it. */
-    answered_by: text().$type<SessionMessage.ID>(),
+    /**
+     * What answered it: the inbox ID of the user's reply (CP-ocp-121 v0.8), or the `frm_` ID of the form a waiting call
+     * was answered on (CP-ocp-123 4.0). The column is unchanged; only its type here is widened to both.
+     */
+    answered_by: text().$type<SessionMessage.ID | Form.ID>(),
     time_created: integer().notNull(),
     time_closed: integer(),
   },

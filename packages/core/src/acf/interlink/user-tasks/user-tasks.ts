@@ -4,6 +4,7 @@ import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm"
 import { Effect, Exit } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
+import type { Form } from "@opencode/schema/form"
 import { SessionMessage } from "../../../session/message.js"
 import { SessionNotice } from "../../../session/notice.js"
 import type { SessionSchema } from "../../../session/schema.js"
@@ -71,7 +72,24 @@ export interface Interface {
     readonly identity: AcfAgentIdentity.Info
     readonly subject: string
     readonly perTurn: number
+    /** CP-ocp-123 4.2: the task's ID, created by a waiting send before its row exists; otherwise created here. */
+    readonly id?: ID
   }) => Effect.Effect<Sent>
+  /**
+   * CP-ocp-123 4.3: the tasks whose sending call is waiting for the user's answer on a form. In memory, as Forms are,
+   * so it ends with the process. An ID is reserved before its row exists and held through its settlement (4.2).
+   */
+  readonly waiting: {
+    readonly begin: (id: ID, sessionID: SessionID) => Effect.Effect<void>
+    /** Releases the reservation; with `publish`, the changed event follows, so every client re-reads. */
+    readonly end: (id: ID, options: { readonly publish: boolean }) => Effect.Effect<void>
+    readonly has: (id: string) => boolean
+  }
+  /**
+   * CP-ocp-123 4.2: a waiting task answered on its form. One conditional write, `answered` by the form's ID, while the
+   * row is open and its message exists; true when it changed the row.
+   */
+  readonly settle: (id: ID, formID: Form.ID) => Effect.Effect<boolean>
   readonly get: (id: string) => Effect.Effect<Found | undefined>
   readonly own: (sessionID: SessionID, limit: number) => Effect.Effect<Owned>
   /** C13: the user's list across the service. */
@@ -212,7 +230,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
     const send: Interface["send"] = (input) =>
       Effect.gen(function* () {
         const at = yield* now
-        const id = SessionMessage.ID.create()
+        const id = input.id ?? SessionMessage.ID.create()
         const inserted = { done: false }
         const kept = (refusal: Sent) =>
           byCallIn(input.ref).pipe(
@@ -445,6 +463,42 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
           ),
       )
 
+    /** CP-ocp-123 4.3: each waiting task, with the session that sent it, for the release's changed event. */
+    const waits = new Map<ID, SessionID>()
+    const waiting: Interface["waiting"] = {
+      begin: (id, sessionID) =>
+        Effect.sync(() => {
+          waits.set(id, sessionID)
+        }),
+      end: (id, options) =>
+        Effect.suspend(() => {
+          const sessionID = waits.get(id)
+          waits.delete(id)
+          return options.publish && sessionID !== undefined ? publish(sessionID) : Effect.void
+        }),
+      has: (id) => waits.has(id as ID),
+    }
+
+    /** CP-ocp-123 4.2: the form's answer, recorded while the call still waits; the write publishes when it changed. */
+    const settle: Interface["settle"] = (id, formID) =>
+      Effect.gen(function* () {
+        if (hooks?.settling) yield* hooks.settling({ id })
+        const at = yield* now
+        return yield* write((mark) =>
+          db
+            .update(Table)
+            .set({ state: "answered", answered_by: formID, time_closed: at })
+            .where(and(eq(Table.id, id), eq(Table.state, "open"), pointed))
+            .returning({ session: Table.sender_session })
+            .all()
+            .pipe(
+              Effect.orDie,
+              Effect.tap((rows) => Effect.sync(() => rows.length > 0 && mark(rows[0]!.session))),
+              Effect.map((rows) => rows.length > 0),
+            ),
+        )
+      })
+
     /** Archived still counts: a reopened task in an archived session stays hidden until it is unarchived. */
     const reopen: Interface["reopen"] = (sessionID, inboxID) =>
       write((mark) =>
@@ -498,6 +552,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
                   subject: found.row.subject,
                   created: found.row.time_created,
                   followed: found.row.followed_at ?? undefined,
+                  ...(waits.has(found.row.id) ? { waiting: true as const } : {}),
                 })),
               })),
             )
@@ -507,6 +562,8 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
       ready: () => state.userReady,
       byCall,
       send,
+      waiting,
+      settle,
       get,
       own,
       list,
@@ -525,6 +582,9 @@ export const disabled: Interface = {
   ready: () => false,
   byCall: () => Effect.succeed(undefined),
   send: () => Effect.die(new Error("Interlink is disabled")),
+  // CP-ocp-123 4.3: nothing is ever waiting.
+  waiting: { begin: () => Effect.void, end: () => Effect.void, has: () => false },
+  settle: () => Effect.succeed(false),
   get: () => Effect.succeed(undefined),
   own: () => Effect.succeed(none),
   list: () => Effect.succeed(closedList),

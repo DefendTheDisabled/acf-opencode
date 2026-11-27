@@ -329,4 +329,24 @@ export const receipt = {
   // CP-ocp-121 §4.4.
   userTask: (id: string) => `Accepted User Task ${id}. This confirms it was recorded, not that the user has seen it.`,
   userClosed: (id: string) => `User Task ${id} is closed.`,
+  /**
+   * CP-ocp-123 4.13: a waiting task answered on its form. Each question's answer as upstream's question formats it
+   * (`tool/plugin/question.ts`, `toModelContent`); without questions, the one typed answer, quoted.
+   */
+  userTaskAnswered: (
+    id: string,
+    questions: ReadonlyArray<{ readonly question: string }>,
+    answer: ReadonlyArray<ReadonlyArray<string>>,
+  ) =>
+    questions.length === 0
+      ? `The user answered User Task ${id}: ${JSON.stringify(answer[0]?.join(", ") ?? "")}.`
+      : `The user answered User Task ${id}: ${questions
+          .map(
+            (question, index) =>
+              `"${question.question}"="${answer[index]?.length ? answer[index].join(", ") : "Unanswered"}"`,
+          )
+          .join(", ")}.`,
+  /** CP-ocp-123 4.13: the wait ended without an answer (Esc, a client that can't show forms, shutdown). */
+  userTaskWaitEnded: (id: string) =>
+    `The wait for User Task ${id} ended without an answer. Ending the wait doesn't close the task.`,
 }

@@ -3,14 +3,14 @@
 // confusable control.
 import path from "path"
 import { beforeEach, describe, expect } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Fiber } from "effect"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Agent } from "@opencode/core/agent"
 import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
 import { QuestionTool } from "@opencode/core/tool/plugin/question"
 import { call, enabled, eventually, execution, location, party, ref, scope, text, withDir, type Party } from "./harness"
-import { config, reload, rows, userTask } from "./user-tasks-harness"
+import { cancelForm, config, pendingForm, reload, rows, userTask } from "./user-tasks-harness"
 
 beforeEach(() => {
   execution.running.clear()
@@ -136,14 +136,19 @@ describe("CP-ocp-123 U1: the User Task input", () => {
       ),
     )
 
-  enabled.live("T2: questions with async false are accepted", () =>
+  enabled.live("T2: questions with async false are accepted: the task is written and its form shown", () =>
     withDir((dir) =>
       Effect.gen(function* () {
         const where = yield* location(dir, config())
         const principal = yield* party(where, "principal")
-        const sent = yield* userTask(principal, "Choose the merge order", { async: false, questions })
-        expect(text(sent)).not.toBe(InterlinkText.refusal.asyncQuestions)
+        const running = yield* userTask(principal, "Choose the merge order", { async: false, questions }).pipe(
+          Effect.forkScoped,
+        )
+        const form = yield* pendingForm(principal.scoped)
         expect(yield* rows()).toHaveLength(1)
+        yield* cancelForm(principal.scoped, form.id)
+        const sent = yield* Fiber.join(running)
+        expect(text(sent)).not.toBe(InterlinkText.refusal.asyncQuestions)
       }),
     ),
   )
