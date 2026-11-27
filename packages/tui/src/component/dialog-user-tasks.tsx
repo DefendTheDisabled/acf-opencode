@@ -1,7 +1,16 @@
 // ACF CP-ocp-121 C18, C20, C21: the User Tasks list, "go to message" and the home count. The list is the service's
-// open User Tasks, grouped by the session that sent each; choosing one opens its session at its message.
-import { createMemo, createSignal, Show } from "solid-js"
+// open User Tasks, grouped by the session that sent each; choosing one opens its session at its message. CP-ocp-123
+// 4.12c: the same list, "Needs you", also holds the permission requests and other questions waiting on the user.
+import { createMemo, createSignal, onCleanup, Show, type Signal } from "solid-js"
+import { useRenderer } from "@opentui/solid"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
+import {
+  pendingItems,
+  pendingOption,
+  type PendingAsk,
+  type PendingForm,
+  type PendingFormOpener,
+} from "../routes/session/pending-asks"
 import { useData } from "../context/data"
 import { Keymap } from "../context/keymap"
 import { useRoute } from "../context/route"
@@ -50,31 +59,82 @@ export function useGoToUserTask() {
   }
 }
 
+/**
+ * CP-ocp-123 4.12c: what "Needs you" lists besides User Tasks in the view it opens from, and how each is answered
+ * there. In a session view: the banner's own permission and form sets, a permission answered in place, a form opened
+ * through the view's one opener. From home: every one, a permission opening its family's root.
+ */
+export type NeedsYouSource = {
+  readonly asks: () => readonly PendingAsk[]
+  readonly forms: () => readonly PendingForm[]
+  readonly answer: (ask: PendingAsk) => void
+  readonly opener: PendingFormOpener
+}
+
+// The view shown now registers its source, so the application's command opens the list with that view's sets. One
+// per application, keyed by its renderer.
+const sources = new WeakMap<object, Signal<NeedsYouSource | undefined>>()
+function useShownSource() {
+  const renderer = useRenderer()
+  const found = sources.get(renderer)
+  if (found) return found
+  const created = createSignal<NeedsYouSource>()
+  sources.set(renderer, created)
+  return created
+}
+
+/** Registers this view's source for the life of the view. */
+export function useNeedsYouSource(source: NeedsYouSource) {
+  const [, setShown] = useShownSource()
+  setShown(() => source)
+  onCleanup(() => setShown((current) => (current === source ? undefined : current)))
+}
+
+/** The one "Needs you" list (4.12c): open User Tasks, then permission requests and other questions. */
 export function DialogUserTasks() {
   const data = useData()
   const dialog = useDialog()
   const tasks = useOpenUserTasks()
   const go = useGoToUserTask()
+  const [shownSource] = useShownSource()
   const options = createMemo(() => {
     const groups = userTaskGroups(tasks(), (projectID) => projectName(data.project.get(projectID)) || undefined)
     const now = Date.now()
-    return tasks().map((task) => ({
-      value: task.id,
-      title: oneLine(task.subject),
-      footer: userTaskAge(task.created, now),
-      category: groups.get(task.sessionID),
-      onSelect: () => {
-        dialog.clear()
-        go(task)
-      },
-    }))
+    const source = shownSource()
+    const chosen = (run: () => void) => () => {
+      dialog.clear()
+      run()
+    }
+    return [
+      ...tasks().map((task) => ({
+        value: task.id,
+        title: oneLine(task.subject),
+        footer: [userTaskAge(task.created, now), ...(task.waiting ? ["waiting"] : [])].join(" · "),
+        category: groups.get(task.sessionID),
+        onSelect: chosen(() => {
+          source?.opener.invalidate()
+          go(task)
+        }),
+      })),
+      ...(source
+        ? pendingItems(source.asks(), source.forms()).map((item) => ({
+            ...pendingOption(item),
+            category: item.type === "permission" ? "Permission requests" : "Questions",
+            onSelect: chosen(() => {
+              if (item.type === "form") return source.opener(item.form)
+              source.opener.invalidate()
+              source.answer(item.ask)
+            }),
+          }))
+        : []),
+    ]
   })
   return (
     <DialogSelect
-      title="User Tasks"
-      placeholder="Search User Tasks"
+      title="Needs you"
+      placeholder="Search User Tasks and questions"
       options={options()}
-      emptyView={<text>No open User Tasks.</text>}
+      emptyView={<text>Nothing needs you.</text>}
     />
   )
 }

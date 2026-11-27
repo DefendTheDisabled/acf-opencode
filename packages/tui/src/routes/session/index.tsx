@@ -89,9 +89,9 @@ import {
   PendingAsksList,
   pendingAsks,
   pendingItems,
-  pendingOption,
   useOpenPendingForm,
   usePendingForms,
+  type PendingAsk,
   type PendingItem,
 } from "./pending-asks"
 import { UserTaskReplyLine, UserTasksLink, UserTasksList } from "./user-tasks"
@@ -99,6 +99,7 @@ import {
   DialogUserTasks,
   useGoToUserTask,
   useListedUserTaskCall,
+  useNeedsYouSource,
   useOpenUserTasks,
 } from "../../component/dialog-user-tasks"
 import { USER_TASKS_COMPACT_HEIGHT, userTaskLanding, userTaskLandingNotice } from "../../util/user-tasks"
@@ -322,6 +323,17 @@ export function Session(props: {
   const [replying, setReplying] = createSignal<{ taskID: string; subject: string; token: number }>()
   let replyToken = 0
   const leaveReply = () => setReplying(undefined)
+  // ACF CP-ocp-123 4.12c: every explicit choice in the view wins over a question still finding its family's root.
+  const chooseAsk = (ask: PendingAsk) => {
+    openForm.invalidate()
+    setAnswering(ask.request.id)
+  }
+  const chooseUserTask = (task: AcfUserTasks.Task) => {
+    openForm.invalidate()
+    goToUserTask(task)
+  }
+  // "Needs you" opened from this view lists the banner's own sets and answers through this view's opener.
+  useNeedsYouSource({ asks: foreignAsks, forms: foreignForms, answer: chooseAsk, opener: openForm })
   // ACF: as permissions above, then the location's global forms.
   const forms = createMemo(() =>
     formMembers()
@@ -1023,23 +1035,13 @@ export function Session(props: {
       return
     }
     // A permission is answered here; a question opens its family's root view, as its notice banner row does.
-    const open = (item: PendingItem) =>
-      item.type === "permission" ? setAnswering(item.ask.request.id) : openForm(item.form)
+    const open = (item: PendingItem) => (item.type === "permission" ? chooseAsk(item.ask) : openForm(item.form))
     if (items.length === 1) {
       open(items[0]!)
       return
     }
-    dialog.replace(() => (
-      <DialogSelect
-        title="Pending questions"
-        options={items.map(pendingOption)}
-        onSelect={(option) => {
-          const item = items.find((entry) => pendingOption(entry).value === option.value)
-          if (item) open(item)
-          dialog.clear()
-        }}
-      />
-    ))
+    // ACF CP-ocp-123 4.12c: otherwise the one "Needs you" list.
+    dialog.replace(() => <DialogUserTasks />)
   }
   const openQueuedPrompts = () =>
     dialog.replace(() => (
@@ -2102,7 +2104,7 @@ export function Session(props: {
               <PendingAsksList
                 asks={foreignAsks().filter((ask) => ask.request.id !== answering())}
                 forms={foreignForms()}
-                onSelect={(ask) => setAnswering(ask.request.id)}
+                onSelect={chooseAsk}
                 openForm={openForm}
               />
               {/* ACF CP-ocp-121 C19: open User Tasks, of other sessions and of this one. While a permission or form
@@ -2117,7 +2119,7 @@ export function Session(props: {
                   promptedPermissions().length > 0 ||
                   forms().length > 0
                 }
-                onSelect={goToUserTask}
+                onSelect={chooseUserTask}
                 onOpen={() => dialog.replace(() => <DialogUserTasks />)}
               />
               <Show when={!disabled() && queuedPrompts().length > 0}>

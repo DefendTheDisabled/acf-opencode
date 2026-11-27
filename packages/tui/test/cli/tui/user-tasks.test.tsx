@@ -307,6 +307,8 @@ type Options = {
   older?: Promise<void>
   /** CP-ocp-123: the answer route's response. */
   answer?: (taskID: string) => Response | Promise<Response>
+  /** CP-ocp-123 T38: the far session's waiting form for this User Task. */
+  farForm?: string
   view?: unknown[]
   asks?: boolean | number
   own?: "permission" | "form"
@@ -427,7 +429,7 @@ function server(options: Options = {}) {
       return json({ location, data: [{ id: "model", providerID: "provider", name: "Remote Model", variants: [] }] })
     if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
     if (url.pathname === "/api/session/active")
-      return json({ data: options.asks ? { ses_far: { type: "running" } } : {} })
+      return json({ data: options.asks || options.farForm ? { ses_far: { type: "running" } } : {} })
     if (request.method === "POST" && /^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
       state.prompts.push(url.pathname)
       return json({ data: {} })
@@ -446,7 +448,25 @@ function server(options: Options = {}) {
     }
     if (match[2] === "permission")
       return json({ data: session.id === "ses_far" ? asks : options.own === "permission" ? [ownPermission] : [] })
-    if (match[2] === "form") return json({ data: session.id === "ses_view" && options.own === "form" ? [ownForm] : [] })
+    if (match[2] === "form")
+      return json({
+        data:
+          session.id === "ses_view" && options.own === "form"
+            ? [ownForm]
+            : session.id === "ses_far" && options.farForm
+              ? [
+                  {
+                    id: "frm_utask",
+                    sessionID: "ses_far",
+                    title: "Pick date",
+                    metadata: { kind: "question", user_task: options.farForm },
+                    fields: [
+                      { key: "answer", type: "string", title: "Pick date", description: "Which date?", required: true },
+                    ],
+                  },
+                ]
+              : [],
+      })
     if (match[2] === "inbox") return json({ data: [] })
     return undefined
   }
@@ -910,6 +930,50 @@ test("T37: shell and a command in reply mode run as usual and leave reply mode a
   await app.waitForFrame((value) => value.includes(REPLY), { maxPasses: 100 })
 })
 
+// CP-ocp-123 T38 (4.12d, 4.12e): a waiting task, at 60x20.
+test("T38: a waiting task reads waiting, has no ? row once listed, and opens its form without reply mode", async () => {
+  const formRow = (frame: string) => frame.split("\n").some((line) => line.includes("? ") && line.includes("Pick date"))
+  // A form whose task the list does not hold (as before the list is read) keeps its `?` row, so it is never hidden
+  // from every row.
+  const unlisted = server({ tasks: [], farForm: "msg_utask0001" })
+  await using first = await createAppFixture({
+    width: 60,
+    height: 20,
+    config: keyed({ tabs: { mode: "off" }, session: { pending_asks: true } }),
+    args: { sessionID: "ses_view" },
+    fetch: unlisted.handler,
+  })
+  await first.ready
+  await first.waitForFrame(formRow, { maxPasses: 300 })
+
+  const waiting = {
+    ...task("msg_utask0001", "ses_far", TARGET, "Pick date", { title: "Far work" }),
+    waiting: true as const,
+  }
+  const fake = server({ tasks: [waiting], farForm: "msg_utask0001" })
+  await using app = await createAppFixture({
+    width: 60,
+    height: 20,
+    config: keyed({ tabs: { mode: "off" }, session: { pending_asks: true } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  // Listed, it shows as the task's ◇ row, which says it waits, and the `?` row goes.
+  const listed = await app.waitForFrame(
+    (value) =>
+      value.split("\n").some((line) => line.includes("Pick date · ") && line.trimEnd().endsWith("· waiting")) &&
+      !formRow(value),
+    { maxPasses: 300 },
+  )
+  expect(listed).toContain("◇ ")
+  await openList(app)
+  app.mockInput.pressEnter()
+  // Its own view shows the waiting form in the composer's place, and no reply line.
+  const view = await app.waitForFrame((value) => value.includes("Which date?"), { maxPasses: 300 })
+  expect(view).not.toContain("Replying to User Task")
+})
+
 test("24: a missing message and one hidden by a staged undo say so; a newer choice supersedes an older one", async () => {
   // The notice wraps inside the toast, so each is matched by a word that cannot break across lines.
   for (const [options, notice] of [
@@ -1074,7 +1138,10 @@ for (const [height, full] of [
     await app.mockInput.typeText("Answer pending")
     await app.waitForFrame((value) => value.includes("Answer pending questions"), { maxPasses: 200 })
     app.mockInput.pressEnter()
-    await app.waitForFrame((value) => value.includes("Pending questions"), { maxPasses: 200 })
+    await app.waitForFrame((value) => value.includes("Needs you"), { maxPasses: 200 })
+    // CP-ocp-123 4.12c: "Needs you" lists User Tasks first; the search finds the permission requests.
+    await app.mockInput.typeText("Shell command")
+    await app.waitForFrame((value) => value.includes("Permission requests"), { maxPasses: 200 })
     app.mockInput.pressEnter()
     const shown = await app.waitForFrame((value) => value.includes("Permission required") && /reject/i.test(value), {
       maxPasses: 200,
