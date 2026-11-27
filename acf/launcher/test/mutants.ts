@@ -104,6 +104,13 @@ const mutants: Mutant[] = [
   { id: "M92 the worktree record's link is read from the slot, not its own folder", test: "T-SLOT-2", find: "    return same(path.resolve(folder, back), file)\n", replace: "    return same(path.resolve(path.dirname(file), back), file)\n" },
   { id: "M93 a ready resume commits a slot that is not the worktree the install made", test: "T-INSTALL-4", find: "      if (!ownSlot(L, cfg.clone, to.slot, state))\n        refuse(`held: slot", replace: "      if (false)\n        refuse(`held: slot" },
   { id: "M94 the clone check sends an interrupted switch to install", test: "T-INSTALL-4", find: "  const recorded = state && !state.current ? readJson<Config>(L.configFile)?.clone : undefined\n", replace: "  const recorded = state ? readJson<Config>(L.configFile)?.clone : undefined\n" },
+  { id: "M95 install skips the Linux lsof check", test: "T-LSOF-1", posix: true, find: "usage: INSTALL_USAGE })\n  listenerToolCheck()\n", replace: "usage: INSTALL_USAGE })\n" },
+  { id: "M96 a missing lsof is not noticed", test: "T-LSOF-1", posix: true, find: "  if (!Bun.which(\"lsof\", { PATH: baseEnv.PATH ?? \"\" }))\n", replace: "  if (false)\n" },
+  { id: "M97 a switch accepts a saved hostname off this computer", test: "T-HOST-1", find: "  loopbackSettingCheck(L)\n  if (verb !== \"install\") pairNote", replace: "  if (verb !== \"install\") pairNote" },
+  { id: "M98 install checks the saved hostname only after writing", test: "T-HOST-1", find: "  loopbackSettingCheck(L)\n  const settings = readJson", replace: "  const settings = readJson" },
+  { id: "M99 acf upgrade reaches OpenCode's stock updater", test: "T-UPGRADE-1", find: "  if (args.find((arg) => !arg.startsWith(\"-\")) === \"upgrade\")\n", replace: "  if (false)\n" },
+  { id: "M100 a failed test stop's own message is dropped", test: "T-SMOKE-STOP-1", find: "if (stopped.code !== 0) stopSaid =", replace: "if (false) stopSaid =" },
+  { id: "M101 the PATH advice gives only the line for new terminals", test: "T-HOST-1", find: "In this terminal, now:", replace: "For example:" },
 ]
 
 const dirOf = path.resolve(import.meta.dir, "..")

@@ -172,6 +172,11 @@ describe("small rules", () => {
     expect(internal.cmdPath("C:\\café")).toBeUndefined()
     expect(internal.cmdPath(path.join(os.homedir(), "café"))).toBeUndefined()
   })
+
+  test("the home path refusal names a private folder, not a drive root, as the way round", () => {
+    expect(internal.HOME_PATH_REMEDY).toContain("only your account can read and change")
+    expect(internal.HOME_PATH_REMEDY).not.toMatch(/for example [A-Z]:\\/)
+  })
 })
 
 describe("Windows command lines", () => {

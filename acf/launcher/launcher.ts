@@ -483,6 +483,16 @@ function bindingCheck(L: Layout, input: { settingsMayBeAbsent?: boolean; dbMayBe
 }
 
 // What stopping the service needs: the home and its state folder are real folders, so the registration read is this home's.
+// The launcher identifies, probes and stops only a service that listens on this computer (`loopback` below). A saved
+// listening address of another kind would let a switch start a service it then cannot identify or stop, so a switch or
+// install refuses it before anything stops. `acf` itself does not: OpenCode's own commands still manage such a service.
+function loopbackSettingCheck(L: Layout) {
+  const host = readJson<{ hostname?: unknown }>(L.settings)?.hostname
+  if (host === undefined) return
+  if (typeof host === "string" && ["127.0.0.1", "localhost", "::1", "[::1]"].includes(host.trim().toLowerCase())) return
+  refuse(`the service settings ${L.settings} set hostname ${JSON.stringify(host)}; the launcher starts, stops and checks only a service that listens on this computer (127.0.0.1, localhost or ::1). With ACF stopped, remove "hostname" from that file to use the launcher, or keep it and manage that service with OpenCode's own service commands (acf service ...). Nothing was changed.`)
+}
+
 function stateBinding(L: Layout) {
   for (const dir of [L.home, L.state]) {
     let real: string
@@ -1196,6 +1206,7 @@ async function switchTo(L: Layout, cfg: Config, state: State, verb: "apply" | "r
   // prepare printed this note for the build an install starts.
   if (verb !== "install" && target.bun && runs !== target.bun) say(`Note: ${describe(target)} declares Bun ${target.bun}; the launcher runs Bun ${runs}.`)
   bindingCheck(L, { dbMayBeAbsent: state.fresh_db, settingsMayBeAbsent: false })
+  loopbackSettingCheck(L)
   if (verb !== "install") pairNote(state.current, target)
   // Step 3: the database plan, before anything waits or stops.
   const outcome = plan(L, state, set)
@@ -1613,6 +1624,15 @@ function platformCheck() {
     refuse("macOS is not supported: the launcher identifies the service it stops by process discovery. It implements Windows and Linux process discovery and was tested on Windows 10 and Ubuntu 24.04 under WSL 2. It does not implement macOS process discovery.")
 }
 
+// OpenCode's own `service stop`, which every switch, test start and acf-update stop runs, signals the service only once
+// the system shows that process listening on the service's port; on Linux it asks lsof, and without lsof it refuses to
+// stop. Checked before anything is written or started, so no command starts a service it then cannot stop.
+function listenerToolCheck() {
+  if (WIN) return
+  if (!Bun.which("lsof", { PATH: baseEnv.PATH ?? "" }))
+    refuse("lsof was not found on PATH. On Linux, OpenCode's service stop needs lsof to confirm which process listens on the service's port, and refuses to stop the service without it, so the launcher could start a service it then cannot stop. Install lsof (for example: sudo apt install lsof), then run this again. Nothing was changed.")
+}
+
 function resolveRef(clone: string, ref: string) {
   const out = git(["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`], clone)
   if (out.code !== 0 || !/^[0-9a-f]{40,64}$/.test(out.text)) refuse(`${ref} does not resolve to a commit in ${clone} (for a release, run git -C "${clone}" fetch --tags)`)
@@ -1865,13 +1885,17 @@ async function smoke(L: Layout, cfg: Config, slot: Slot, migrations: MigrationSe
   }
   // OpenCode's own stop, only for the identified test service and only while its registration is unchanged; then
   // nothing of the slot, and nothing unreadable, may remain.
+  // What OpenCode's stop said when it failed, for the report if the test service then outlives it.
+  let stopSaid: string | undefined
   if (owned) {
     let now: string | undefined
     try {
       now = fs.readFileSync(registration, "utf8")
     } catch {}
-    if (now === regText) await run(["service", "stop"], timing.stop)
-    else problem ??= "the test registration changed before it could be stopped"
+    if (now === regText) {
+      const stopped = await run(["service", "stop"], timing.stop)
+      if (stopped.code !== 0) stopSaid = stopped.err || `exit code ${stopped.code}`
+    } else problem ??= "the test registration changed before it could be stopped"
   }
   const until = Date.now() + timing.exit
   for (;;) {
@@ -1879,7 +1903,7 @@ async function smoke(L: Layout, cfg: Config, slot: Slot, migrations: MigrationSe
     const left = listing.procs.filter((proc) => role(L, proc)?.slot === slot || uses(L, proc, dir))
     if (left.length === 0 && listing.unknown.length === 0 && !(reg && alive(reg.pid))) break
     if (Date.now() > until) {
-      problem ??= `test processes did not exit (${left.map((proc) => summary(L, proc)).join("; ") || (listing.unknown.length ? `unreadable Bun processes ${listing.unknown.join(", ")}` : `process ${reg?.pid}`)})`
+      problem ??= `test processes did not exit (${left.map((proc) => summary(L, proc)).join("; ") || (listing.unknown.length ? `unreadable Bun processes ${listing.unknown.join(", ")}` : `process ${reg?.pid}`)})${stopSaid ? `; OpenCode's service stop failed: ${stopSaid}` : ""}`
       break
     }
     await sleep(timing.poll)
@@ -1988,7 +2012,10 @@ async function freePort(start: number) {
 }
 
 const INSTALL_USAGE = "usage: launcher.ts install <release> [--home <folder>] [--fresh] [--yes]"
-const HOME_PATH_REMEDY = 'Choose a home folder whose path uses printable ASCII characters other than % ^ & ! and ", with --home, for example C:\\acf-oc-home.'
+// The home holds the database with saved sign-ins and the service's password, and the code ACF runs: a new folder at a
+// drive root inherits access for every account on the computer, so the remedy names a private folder, not a root.
+const HOME_PATH_REMEDY =
+  'Choose a home folder whose path uses printable ASCII characters other than % ^ & ! and ", with --home. Choose one only your account can read and change: the home holds your sign-ins, and other accounts on this computer can read and change a new folder at a drive root such as C:\\ (docs/acf/launcher.md, "Installing", shows how to make a folder private).'
 const BUN_PATH_REMEDY = 'Install Bun in a folder whose path, beyond your profile folder, uses printable ASCII characters other than % ^ & ! and ", and run install with that Bun.'
 // Why a launcher command that switches builds refuses in a shell inside OpenCode (CP-ocp-118 §13 defers narrowing it).
 const SHELL_INSTALL =
@@ -1996,6 +2023,7 @@ const SHELL_INSTALL =
 
 async function install(args: string[]) {
   const parsed = parseArgs(args, { flags: ["--fresh", "--yes"], values: ["--home"], positional: 1, usage: INSTALL_USAGE })
+  listenerToolCheck()
   userContent()
   const ref = parsed.positional[0]
   const fresh = parsed.flags.has("--fresh")
@@ -2147,7 +2175,8 @@ async function install(args: string[]) {
   const slotFree = !slotStat || (slotStat.isDirectory() && !slotStat.isSymbolicLink() && fs.readdirSync(slotA).length === 0)
   if (!resumed && !slotFree && !ownSlot(L, clone, "a", state))
     refuse(`${slotA} is in the way: it exists and is not a slot this launcher made, which install would create there. Nothing was written. Move it out of the home, then run install again.`)
-  // The port, before anything is written, so a home with no free port is left as it was.
+  // The port, before anything is written, so a home with no free port is left as it was; likewise the listening address.
+  loopbackSettingCheck(L)
   const settings = readJson<Record<string, unknown>>(L.settings) ?? {}
   const port = settings.port === undefined ? await freePort(28911) : undefined
   // The release must open the existing database before anything is written.
@@ -2182,12 +2211,12 @@ function finishInstall(L: Layout, admission: net.Server | undefined, change: net
   unlock(admission)
   unlock(change)
   say("")
-  say(`Add ${L.home} to your PATH, then run acf, acf-update and acf-rollback from any terminal. For example:`)
-  say(
-    WIN
-      ? `  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + '${L.home.replace(/'/g, "''")}', 'User')`
-      : `  add this line to ~/.profile:  export PATH=${shellQuote(L.home)}:"$PATH"`,
-  )
+  // A persistent PATH change reaches new terminals only, so the line for this terminal comes first.
+  const quoted = WIN ? `'${L.home.replace(/'/g, "''")}'` : shellQuote(L.home)
+  say(`Add ${L.home} to your PATH, then run acf, acf-update and acf-rollback from any terminal. In this terminal, now:`)
+  say(WIN ? `  $env:Path += ';' + ${quoted}` : `  export PATH=${quoted}:"$PATH"`)
+  say(WIN ? "For new terminals as well (open a new terminal afterwards):" : "For new terminals as well, add that line to ~/.profile (it takes effect at your next login).")
+  if (WIN) say(`  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + ${quoted}, 'User')`)
   say("If your shell profile defines an acf function from the first-run guide, remove it.")
   consoleLines(L, cfg)
   return 0
@@ -2198,6 +2227,7 @@ const PREPARE_USAGE = "usage: acf-update prepare <release, branch or commit> [--
 async function prepare(args: string[]) {
   platformCheck()
   const parsed = parseArgs(args, { flags: ["--yes"], values: ["--note"], positional: 1, usage: PREPARE_USAGE })
+  listenerToolCheck()
   const L = requireHome()
   homeReferences(L.home)
   const change = (await lock(L, "change")) ?? refuse("another launcher command is running in this home; try again when it ends")
@@ -2263,6 +2293,7 @@ async function switchCommand(verb: "apply" | "rollback", args: string[]) {
       : { flags: ["--yes"], positional: 0, usage: "usage: acf-rollback [--yes]" },
   )
   const options = { yes: parsed.flags.has("--yes"), migrate: parsed.flags.has("--migrate") }
+  listenerToolCheck()
   const L = requireHome()
   homeReferences(L.home)
   const change = (await lock(L, "change")) ?? refuse("another launcher command is running in this home; try again when it ends")
@@ -2283,6 +2314,7 @@ async function switchCommand(verb: "apply" | "rollback", args: string[]) {
 // stop ACF then, and waits while a switch runs.
 async function stopCommand(args: string[]) {
   parseArgs(args, { positional: 0, usage: "usage: acf-update stop" })
+  listenerToolCheck()
   const L = requireHome()
   const admission = await lock(L, "admission", "ACF is switching builds; acf-update stop runs when it is done (Ctrl+C to leave).")
   try {
@@ -2346,6 +2378,11 @@ async function stopCommand(args: string[]) {
 // switch runs, and nothing runs while a switch is interrupted.
 async function run(args: string[]) {
   platformCheck()
+  // OpenCode's upgrade command installs or updates upstream OpenCode: a build run from a clone has no install of its own
+  // for it to update, and ACF's compiled-build refusal does not cover source runs. New ACF builds come through
+  // acf-update. The first argument that is not an option names OpenCode's command, as OpenCode reads it.
+  if (args.find((arg) => !arg.startsWith("-")) === "upgrade")
+    refuse("acf upgrade would install or update upstream OpenCode beside ACF, not ACF itself. To update ACF, fetch the release into your clone, then run acf-update prepare <release> and acf-update apply (docs/acf/launcher.md). Nothing was changed.")
   const L = requireHome()
   homeReferences(L.home)
   userContent()
@@ -2510,4 +2547,4 @@ if (import.meta.main) {
   )
 }
 
-export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, cmdRefusal, command, Stop, homeReferences, installAgain, ownSlot }
+export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, cmdRefusal, command, Stop, homeReferences, installAgain, ownSlot, HOME_PATH_REMEDY }
