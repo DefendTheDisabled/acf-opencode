@@ -113,6 +113,62 @@ export function userTaskAnswerRefusal(reason: AcfUserTasks.AnswerReason | undefi
   return `Answer not sent: ${why}. Your text is kept.`
 }
 
+/** CP-ocp-123 4.12i: the line under an answer in the transcript, in the model tag's words. TUI text only. */
+export function userTaskAnswerMark(subject: string) {
+  return `◇ Answer to User Task ${JSON.stringify(oneLine(subject))}`
+}
+
+type Question = { question: string; header?: string; options: { label: string }[]; multiple?: boolean }
+
+function questions(value: unknown): Question[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    if (typeof item !== "object" || item === null) return []
+    const entry = item as Record<string, unknown>
+    if (typeof entry.question !== "string" || !Array.isArray(entry.options)) return []
+    const options = entry.options.flatMap((option) =>
+      typeof option === "object" && option !== null && typeof (option as { label?: unknown }).label === "string"
+        ? [{ label: (option as { label: string }).label }]
+        : [],
+    )
+    return [
+      {
+        question: entry.question,
+        ...(typeof entry.header === "string" ? { header: entry.header } : {}),
+        options,
+        ...(entry.multiple === true ? { multiple: true } : {}),
+      },
+    ]
+  })
+}
+
+/**
+ * CP-ocp-123 4.12f: a User Task call's questions, read only, below its explanation: each question, then its options'
+ * labels, with "(choose any)" where several may be chosen.
+ */
+export function userTaskQuestionLines(value: unknown) {
+  return questions(value).flatMap((item) => [
+    oneLine(item.question),
+    `  ${[item.options.map((option) => oneLine(option.label)).join(" · "), item.multiple ? "(choose any)" : ""]
+      .filter((part) => part !== "")
+      .join("  ")}`,
+  ])
+}
+
+/**
+ * CP-ocp-123 4.12f: once a waiting User Task is answered on its form, its call row shows the answer, from the call's
+ * `answer` metadata (one list of choices per field). An async answer is the user's own message instead.
+ */
+export function userTaskAnswerLine(answer: unknown, value: unknown) {
+  if (!Array.isArray(answer) || !answer.every((field) => Array.isArray(field))) return
+  const fields = answer as unknown[][]
+  const text = (field: unknown[] | undefined) =>
+    field && field.length > 0 ? field.map((item) => oneLine(String(item))).join(", ") : "Unanswered"
+  const asked = questions(value)
+  if (asked.length === 0) return `Answered: ${text(fields[0])}`
+  return `Answered: ${asked.map((item, index) => `${oneLine(item.header ?? item.question)}: ${text(fields[index])}`).join("; ")}`
+}
+
 export type UserTaskLanding =
   | { readonly type: "message"; readonly messageID: string }
   /** Page older history and ask again. */

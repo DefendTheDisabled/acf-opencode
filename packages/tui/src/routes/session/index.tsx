@@ -102,7 +102,14 @@ import {
   useNeedsYouSource,
   useOpenUserTasks,
 } from "../../component/dialog-user-tasks"
-import { USER_TASKS_COMPACT_HEIGHT, userTaskLanding, userTaskLandingNotice } from "../../util/user-tasks"
+import {
+  USER_TASKS_COMPACT_HEIGHT,
+  userTaskAnswerLine,
+  userTaskAnswerMark,
+  userTaskLanding,
+  userTaskLandingNotice,
+  userTaskQuestionLines,
+} from "../../util/user-tasks"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
@@ -3023,6 +3030,7 @@ function UserMessage(props: { message: SessionMessageUser }) {
   const delivery = createMemo(() => ctx.pendingDelivery(props.message.id))
   const dialog = useDialog()
   const renderer = useRenderer()
+  const answers = createMemo(() => AcfOrigin.read(props.message.metadata)?.answers)
 
   const updatePendingSteer = async (action: "queue" | "cancel") => {
     if (await ctx.mutatePending(action, props.message.id)) dialog.clear()
@@ -3120,6 +3128,10 @@ function UserMessage(props: { message: SessionMessageUser }) {
                 }}
               </For>
             </box>
+          </Show>
+          {/* ACF CP-ocp-123 4.12i: an answer to a User Task names it, from its row's stamped link. */}
+          <Show when={answers()}>
+            {(link) => <text fg={theme.text.muted}>{userTaskAnswerMark(link().subject)}</text>}
           </Show>
           {/* ACF CP-ocp-070 (UI-19): when it was sent; a queued or steering prompt is not sent yet. */}
           <Show when={config.data.session.timestamps === "show" && !delivery()}>
@@ -3434,6 +3446,11 @@ function GenericTool(props: ToolProps) {
     return subject === "" ? undefined : subject
   })
   const userBody = createMemo(() => (userTask() ? inputText("prompt")?.trim() || undefined : undefined))
+  // ACF CP-ocp-123 4.12f: its questions, read only, under the explanation; and a waiting task's answer once given.
+  const userQuestions = createMemo(() => (userTask() ? userTaskQuestionLines(props.input.questions) : []))
+  const userAnswer = createMemo(() =>
+    userTask() ? userTaskAnswerLine(props.metadata.answer, props.input.questions) : undefined,
+  )
   // Open unless the reader closed it: a click on the row collapses or reopens this body only, whatever
   // `session.notices` says. The row has no raw-input expansion, which would repeat `prompt`. The flag lives in the
   // session's disclosure store under this call's own key, so it survives the row being drawn again (a rebuild, or
@@ -3484,6 +3501,22 @@ function GenericTool(props: ToolProps) {
             flexShrink={0}
           >
             <AssistantMarkdown content={body()} streaming={loading()} />
+          </box>
+        )}
+      </Show>
+      <Show when={bodyOpen() && userQuestions().length > 0}>
+        <box
+          id={`user-task-questions-${props.messageID}-${props.part.id}`}
+          paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}
+          flexShrink={0}
+        >
+          <For each={userQuestions()}>{(line) => <text fg={theme.text.muted}>{line}</text>}</For>
+        </box>
+      </Show>
+      <Show when={userAnswer()}>
+        {(line) => (
+          <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH} flexShrink={0}>
+            <text fg={theme.text.base}>{line()}</text>
           </box>
         )}
       </Show>

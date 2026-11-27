@@ -10,7 +10,10 @@ import { InputRenderable, TextareaRenderable } from "@opentui/core"
 import { planReveal, platform } from "../../../src/ui/reveal"
 import { interlinkSent, userTaskCall } from "../../../src/util/interlink-sent"
 import {
+  userTaskAnswerLine,
+  userTaskAnswerMark,
   userTaskCountLine,
+  userTaskQuestionLines,
   userTaskGroups,
   userTaskLanding,
   userTaskLine,
@@ -215,6 +218,43 @@ describe("User Task helpers", () => {
   test("counts", () => {
     expect(userTaskCountLine(1, "other")).toBe("1 User Task in another session")
     expect(userTaskCountLine(4, "here")).toBe("4 User Tasks here")
+  })
+
+  // CP-ocp-123 T42: a sync call's receipt keeps action "sent", with an outcome; the row reads it by action.
+  test("T42: a sent User Task with either outcome is a verified row to the user and a User Task call", () => {
+    for (const outcome of ["answered", "waited"]) {
+      const metadata = { title: "User Task", user_task: { id: "msg_s", action: "sent", outcome } }
+      expect(interlinkSent("interlink", { user: true, kind: "task", async: false }, metadata)).toEqual({
+        kind: "User Task",
+        label: "the user",
+        user: true,
+        verified: true,
+      })
+      const part = toolPart("call_x", 1, {
+        input: { kind: "task", user: true, prompt: "Body", async: false },
+        metadata,
+      }) as unknown as Parameters<typeof userTaskCall>[0]
+      expect(userTaskCall(part, () => false)).toBe(true)
+    }
+  })
+
+  test("T42: questions read only, the answer line, and the transcript's answer mark", () => {
+    const asked = [
+      { question: "Which court?", header: "Court", options: [{ label: "District" }, { label: "Appeals" }] },
+      { question: "Which exhibits?", options: [{ label: "A" }, { label: "B" }], multiple: true },
+    ]
+    expect(userTaskQuestionLines(asked)).toEqual([
+      "Which court?",
+      "  District · Appeals",
+      "Which exhibits?",
+      "  A · B  (choose any)",
+    ])
+    expect(userTaskQuestionLines(undefined)).toEqual([])
+    expect(userTaskAnswerLine([["Appeals"], ["A", "B"]], asked)).toBe("Answered: Court: Appeals; Which exhibits?: A, B")
+    expect(userTaskAnswerLine([["Appeals"], []], asked)).toBe("Answered: Court: Appeals; Which exhibits?: Unanswered")
+    expect(userTaskAnswerLine([["Tuesday"]], undefined)).toBe("Answered: Tuesday")
+    expect(userTaskAnswerLine(undefined, asked)).toBeUndefined()
+    expect(userTaskAnswerMark("Pick a\n deadline")).toBe('◇ Answer to User Task "Pick a deadline"')
   })
 
   test("sent row: a sent User Task names the user; closed is ordinary; a pending call is unverified", () => {
@@ -928,6 +968,63 @@ test("T37: shell and a command in reply mode run as usual and leave reply mode a
   )
   expect(setup.fake.state.answers).toEqual([])
   await app.waitForFrame((value) => value.includes(REPLY), { maxPasses: 100 })
+})
+
+// CP-ocp-123 T42 and 4.12i, drawn: the call row's questions and its form's answer; an async answer's mark.
+test("T42: the call row shows its questions and the answer from its form; an async answer names its task", async () => {
+  const asked = [
+    { question: "Which court?", header: "Court", options: [{ label: "District" }, { label: "Appeals" }] },
+    { question: "Which exhibits?", options: [{ label: "A" }, { label: "B" }], multiple: true },
+  ]
+  const fake = server({
+    view: [
+      called("view", 300, {
+        input: {
+          kind: "task",
+          user: true,
+          async: false,
+          prompt: "Choose the court.",
+          description: "Court",
+          questions: asked,
+        },
+        metadata: {
+          title: "User Task",
+          user_task: { id: "msg_vt0001", action: "sent", outcome: "answered" },
+          answer: [["Appeals"], ["A", "B"]],
+        },
+      }),
+      {
+        ...user("view", "My answer text", 310),
+        metadata: {
+          acf: {
+            origin: {
+              kind: "user",
+              channel: "tui",
+              at: 1,
+              answers: { task: "msg_vt0002", subject: "Pick a filing deadline" },
+            },
+          },
+        },
+      },
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 100,
+    height: 40,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  const frame = await app.waitForFrame(
+    (value) =>
+      value.includes("Answered: Court: Appeals; Which exhibits?: A, B") &&
+      value.includes('◇ Answer to User Task "Pick a filing deadline"'),
+    { maxPasses: 300 },
+  )
+  expect(frame).toContain("District · Appeals")
+  expect(frame).toContain("A · B  (choose any)")
+  expect(frame).toContain("My answer text")
 })
 
 // CP-ocp-123 T38 (4.12d, 4.12e): a waiting task, at 60x20.
