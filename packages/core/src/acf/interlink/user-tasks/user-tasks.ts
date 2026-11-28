@@ -132,6 +132,11 @@ export interface Interface {
   readonly touched: (sessionID: SessionID) => Effect.Effect<void>
   /** CP-ocp-123 4.4 step 4: the changed event for a committed answer, published by the service's subscriber. */
   readonly announce: (sessionID: SessionID) => Effect.Effect<void>
+  /**
+   * CP-ocp-125 (audit M1): a committed delivery. When the delivered message is a linked answer, the changed event
+   * follows, since History then reads that task answered at the delivery rather than queued at the admission.
+   */
+  readonly delivered: (sessionID: SessionID, messageID: ID) => Effect.Effect<void>
 }
 
 const none: Owned = { total: 0, oldest: undefined, items: [], archived: false }
@@ -670,6 +675,23 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
       })
 
     /**
+     * CP-ocp-125 (audit M1): one read of the delivered message by its key, for its stored link. Delivery keeps the
+     * inbox item's ID as its message's, and only a linked answer changes what History shows, so any other delivery
+     * publishes nothing. Not filtered by the listed tasks: a delivery can move an answer into History.
+     */
+    const delivered: Interface["delivered"] = (sessionID, messageID) =>
+      Effect.gen(function* () {
+        if (!state.userReady) return
+        const [found] = yield* db
+          .all<{ task: string | null }>(
+            sql`SELECT json_extract(data, '$.metadata.acf.origin.answers.task') AS task FROM session_message
+                  WHERE id = ${messageID} AND session_id = ${sessionID} AND type = 'user'`,
+          )
+          .pipe(Effect.orDie)
+        if (typeof found?.task === "string") yield* publish(sessionID)
+      })
+
+    /**
      * C13: open User Tasks across the service whose session exists unarchived and whose message exists, newest first,
      * with each session's title and project; CP-ocp-125 4.2: with History, the recently ended ones, from the same
      * read. One deferred read transaction over two candidate sets, so both sections see one snapshot and a task is in
@@ -714,6 +736,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
       answer,
       touched,
       announce: publish,
+      delivered,
     } satisfies Interface
   })
 
@@ -734,4 +757,5 @@ export const disabled: Interface = {
   answer: () => Effect.succeed({ answered: false, reason: "disabled" }),
   touched: () => Effect.void,
   announce: () => Effect.void,
+  delivered: () => Effect.void,
 }

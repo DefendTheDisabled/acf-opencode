@@ -141,13 +141,13 @@ line, `… the rest opens in the session (Enter)`, says when there is more. Ente
 the call for a form answer, never in reply mode.
 
 Older entries load at the end. *Read back to <time>. Load older* says how far the read reached: each read examines at
-most 20,000 stored messages and 500 User Task rows, so that the service, which runs every session on one thread, never
-stalls on it, and a page can end short, or even empty. Moving onto that row reads on only when the last read found
-entries; Enter always does. *No older recorded activity* marks the end. While the view shows only its newest page, it
-reads that page again shortly after any message is delivered in any session, after an undo is staged, cleared or
-committed, after a session is renamed, moved, archived, unarchived, deleted or switched to another agent, when a User
-Task changes, and on a reconnect. With older pages loaded, it shows *Newer activity may be listed · Show newest*
-instead, and reads nothing until you choose it.
+most 20,000 stored messages and 500 User Task rows. That limits how much one read scans on the service, which runs
+every session on one thread, and it means a page can end short, or even empty. Moving onto that row reads on only when
+the last read found entries; Enter always does. *No older recorded activity* marks the end. While the view shows only
+its newest page, it reads that page again shortly after any message is delivered in any session, after an undo is
+staged, cleared or committed, after a session is renamed, moved, archived, unarchived, deleted or switched to another
+agent, when a User Task changes, and on a reconnect. With older pages loaded, it shows *Newer activity may be
+listed · Show newest* instead, and reads nothing until you choose it.
 
 Like the list, the view reads the stored records on each request, and nothing is copied into a separate store, so undo,
 delete, fork and archive need no repair: an undone message leaves the log as it leaves the transcript, the copies a fork

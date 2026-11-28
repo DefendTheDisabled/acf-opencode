@@ -25,12 +25,19 @@ export const compare = (a: Key, b: Key) => {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 }
 
-/** The opaque cursor: the boundary's whole key, base64url JSON. */
+/**
+ * The opaque cursor: the boundary's whole key, as UTF-8 JSON in base64url. A message ID is any text after `msg_`
+ * (`SessionMessage.ID`), so the key's JSON is encoded as UTF-8 rather than read as Latin-1 (audit M2).
+ */
 export const encode = (key: Key) => {
   const value =
     key.kind === "message" ? { t: key.time, k: "m", r: key.rowid, i: key.id } : { t: key.time, k: "f", i: key.id }
-  return btoa(JSON.stringify(value)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+  return Buffer.from(JSON.stringify(value), "utf8").toString("base64url")
 }
+
+const base64url = /^[A-Za-z0-9_-]*$/
+/** Malformed UTF-8 is refused rather than replaced. */
+const utf8 = new TextDecoder("utf-8", { fatal: true })
 
 const integer = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value)
 const id = (value: unknown): value is string => typeof value === "string" && value.startsWith("msg_")
@@ -48,7 +55,10 @@ const shaped = (json: unknown): Key | undefined => {
 
 /** The cursor's key, or undefined when it does not decode or its key has the wrong shape (4.3 step 1). */
 export const decode = (cursor: string) =>
-  Effect.try(() => JSON.parse(atob(cursor.replace(/-/g, "+").replace(/_/g, "/"))) as unknown).pipe(
+  Effect.try(() => {
+    if (!base64url.test(cursor)) throw new Error("not base64url")
+    return JSON.parse(utf8.decode(Buffer.from(cursor, "base64url"))) as unknown
+  }).pipe(
     Effect.map(shaped),
     Effect.orElseSucceed(() => undefined),
   )

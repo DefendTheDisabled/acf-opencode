@@ -15,8 +15,8 @@ import { Session } from "@opencode/core/session"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
-import { call, enabled, execution, idle, location, party, step, text, withDir, type Party } from "./harness"
-import { config, idOf, on, pendingForm, replyForm, rows, stored, userTask } from "./user-tasks-harness"
+import { call, enabled, eventually, execution, idle, location, party, step, text, withDir, type Party } from "./harness"
+import { changes, config, idOf, on, pendingForm, replyForm, rows, stored, userTask } from "./user-tasks-harness"
 
 beforeEach(() => {
   execution.running.clear()
@@ -362,6 +362,62 @@ describe("CP-ocp-125 T1: ranked, then cut", () => {
   )
 })
 
+describe("CP-ocp-125 audit M1: a delivered answer refreshes History", () => {
+  /**
+   * A reply held in the queue reads "answer queued" at its admission. Its delivery publishes the changed event, so a
+   * watching client re-reads and sees it answered at the delivery, ranked by that time. A delivery that links no task
+   * publishes nothing, even in a session that sent User Tasks.
+   */
+  enabled.live("a queued answer's delivery publishes the changed event; an unrelated delivery publishes none", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir, config())
+        const sessions = yield* Session.Service
+        const seen = yield* changes
+        const watched = () => Effect.sleep("100 millis").pipe(Effect.map(() => seen.length))
+        const q = yield* party(where, "principal")
+        const held = yield* sent(q, "Answer held in the queue")
+        const reply = yield* answer(held, "held reply")
+        const admitted = (yield* one<{ at: number }>(
+          sql`SELECT time_created AS at FROM session_inbox WHERE id = ${reply}`,
+        ))!.at
+        yield* Effect.sleep("25 millis")
+        // Another task, cancelled after the admission and before the delivery.
+        const c = yield* party(where, "principal")
+        const between = yield* sent(c, "Cancelled between")
+        yield* call(c, "interlink", { cancel: between })
+        yield* Effect.sleep("25 millis")
+
+        // Painted as queued, behind the later cancel.
+        const before = recentOf(yield* list)
+        expect(before.map((item) => item.id)).toEqual([between, held])
+        expect(before[1]).toEqual({ id: held, ended: "answered", by: "message", queued: true, at: admitted })
+
+        // Delivered: the changed event names its session, and the re-read ranks it first, at the delivery.
+        const from = yield* watched()
+        yield* promote(q)
+        yield* eventually(Effect.sync(() => seen.slice(from).includes(q.session.id)))
+        const deliveredAt = (yield* one<{ at: number }>(
+          sql`SELECT time_created AS at FROM session_message WHERE id = ${reply}`,
+        ))!.at
+        expect(deliveredAt).toBeGreaterThan(admitted)
+        const after = recentOf(yield* list)
+        expect(after.map((item) => item.id)).toEqual([held, between])
+        expect(after[0]).toEqual({ id: held, ended: "answered", by: "message", at: deliveredAt })
+
+        // Unrelated deliveries publish nothing: in a session that sent User Tasks, and in one that sent none.
+        const quiet = yield* watched()
+        const other = yield* party(where, "principal")
+        for (const target of [c, other]) {
+          yield* sessions.prompt({ sessionID: target.session.id, text: "unrelated", metadata: tui, resume: false })
+          yield* promote(target)
+        }
+        expect(yield* watched()).toBe(quiet)
+      }),
+    ),
+  )
+})
+
 describe("CP-ocp-125 T13: the index", () => {
   /** The statement's plan, printed for the evidence. */
   const plan = (statement: string | SQL, state: string) =>
@@ -369,7 +425,11 @@ describe("CP-ocp-125 T13: the index", () => {
       const found = yield* (yield* db)
         .all<{
           detail: string
-        }>(typeof statement === "string" ? sql.raw(`EXPLAIN QUERY PLAN ${statement}`) : sql`EXPLAIN QUERY PLAN ${statement}`)
+        }>(
+          typeof statement === "string"
+            ? sql.raw(`EXPLAIN QUERY PLAN ${statement}`)
+            : sql`EXPLAIN QUERY PLAN ${statement}`,
+        )
         .pipe(Effect.orDie)
       console.log(`CP-ocp-125 T13 plan, ${state}:\n  ${found.map((row) => row.detail).join("\n  ")}`)
       return found.map((row) => row.detail)

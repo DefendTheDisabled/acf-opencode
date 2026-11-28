@@ -173,10 +173,13 @@ describe("CP-ocp-125 T4: the predicate", () => {
         const s = yield* party(where, "principal")
         const peer = yield* party(where, "principal")
 
-        // Must appear.
+        // Must appear. These are predicate fixtures: each supplies the stamp ingress would give it, and the read is
+        // tested on what is stored. Which client gets which stamp is CP-ocp-104's ingress, unchanged here; T11's
+        // terminal and headerless requests over HTTP are the ingress pair.
         yield* typed(s.session.id, "typed in the terminal")
-        // Mini sends the terminal's own client header, so its rows are stamped user/tui as well.
+        // A predicate fixture for Mini: Mini sends the terminal's client header, so its rows are stored user/tui too.
         yield* typed(s.session.id, "typed in Mini")
+        // A predicate fixture for a slash command: a stored user/tui stamp with `via`.
         yield* typed(s.session.id, "/review the change", { via: "review" })
         const task = idOf(yield* userTask(s, "Explanation", { description: "Pick a day" }))
         yield* service.use((x) =>
@@ -191,7 +194,8 @@ describe("CP-ocp-125 T4: the predicate", () => {
         const child = yield* sessions.create({ parentID: s.session.id, agent: Agent.ID.make("worker") })
         yield* typed(child.id, "a command's child prompt", { via: "plan" })
 
-        // An answer to a retained task in a Location whose Interlink was switched off since: the route stamps it.
+        // A predicate fixture for an answer to a retained task in a Location whose Interlink was switched off since:
+        // the answer operation stamps it whatever the Location's switch (CP-ocp-123), with the terminal's stamp given here.
         const offDir = path.join(dir, "off")
         const off = yield* party(yield* location(offDir, config()), "principal")
         const retained = idOf(yield* userTask(off, "Explanation", { description: "Retained" }))
@@ -346,7 +350,8 @@ describe("CP-ocp-125 T6: live joins and copies", () => {
         yield* setTime(own, created!.t)
         expect((yield* rowOf(own)).t).toBe(created!.t)
         expect((yield* entries()).map(label)).toEqual(["in the fork", "before the fork 2", "before the fork 1"])
-        // The fork's event stays with the fork: its copies stay excluded once the parent is gone.
+        // The fork's own first record, its first copy, survives the parent's deletion and still names the copies, so
+        // they stay excluded once the parent is gone.
         yield* sessions.remove(s.session.id)
         expect((yield* entries()).map(label)).toEqual(["in the fork"])
       }),
@@ -726,6 +731,11 @@ describe("CP-ocp-125 T7: the merged stream", () => {
         expect(found[0]!.more).toBe(true)
         expect(found[1]!.entries.every((entry) => entry.kind === "form")).toBe(true)
         expect(found[1]!.more).toBe(false)
+        // Asking for 500 is clamped to 50 before any SQL (audit S2): the same cut, cursor and continuation.
+        const asked = yield* pages(500)
+        expect(asked.map((value) => value.entries.length)).toEqual([50, 11])
+        expect(asked[0]!.cursor).toBe(found[0]!.cursor)
+        expect(asked.flatMap((value) => value.entries)).toEqual(found.flatMap((value) => value.entries))
       }),
     ),
   )
@@ -799,8 +809,7 @@ describe("CP-ocp-125 T7: the merged stream", () => {
         expect(yield* read({ cursor: first.cursor })).toEqual({ status: "reload" })
 
         // Shapes that are not a key, and bytes that are not a cursor.
-        const encoded = (value: unknown) =>
-          btoa(JSON.stringify(value)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+        const encoded = (value: unknown) => Buffer.from(JSON.stringify(value), "utf8").toString("base64url")
         for (const cursor of [
           "not a cursor",
           encoded({ t: 1, k: "m", r: -1, i: "msg_a" }),
@@ -808,8 +817,36 @@ describe("CP-ocp-125 T7: the merged stream", () => {
           encoded({ t: 1, k: "x", i: "msg_a" }),
           encoded({ t: 1, k: "f", i: "ses_a" }),
           encoded([1, 2]),
+          // A key whose ID holds a byte that is not UTF-8 (a lenient decoder would read it as a form key), and base64
+          // that is not base64url.
+          Buffer.concat([Buffer.from('{"t":1,"k":"f","i":"msg_'), Buffer.from([0xff]), Buffer.from('"}')]).toString(
+            "base64url",
+          ),
+          Buffer.from(JSON.stringify({ t: 1, k: "f", i: "msg_a?" }), "utf8").toString("base64"),
         ])
           expect(yield* read({ cursor })).toEqual({ status: "reload" })
+      }),
+    ),
+  )
+
+  enabled.live("a non-ASCII message ID at a page's boundary pages on (audit M2)", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir, config())
+        const sessions = yield* Session.Service
+        const s = yield* party(where, "principal")
+        yield* typed(s.session.id, "older")
+        // A message ID is any text after `msg_`; the prompt route admits it as given.
+        const id = SessionMessage.ID.make("msg_返事_ünïcode")
+        yield* sessions.prompt({ sessionID: s.session.id, id, text: "non-ASCII ID", metadata: tui, resume: false })
+        yield* deliver(s.session.id)
+        yield* typed(s.session.id, "newest")
+        // Its cursor carries the ID whole, as UTF-8, and the next page continues below it.
+        const one = page(yield* read({ limit: 2 }))
+        expect(one.entries.map(label)).toEqual(["newest", "non-ASCII ID"])
+        expect(yield* InterlinkUserActivity.decode(one.cursor!)).toMatchObject({ kind: "message", id })
+        expect(page(yield* read({ cursor: one.cursor, limit: 2 })).entries.map(label)).toEqual(["older"])
+        expect((yield* entries(1)).map(label)).toEqual(["newest", "non-ASCII ID", "older"])
       }),
     ),
   )

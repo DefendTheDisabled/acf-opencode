@@ -73,6 +73,8 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/ac
 const watched = [
   SessionEvent.InboxEnqueued,
   SessionEvent.InboxCancelled,
+  // CP-ocp-125 (audit M1): only User Task history reads it.
+  SessionEvent.InboxDelivered,
   SessionEvent.Deleted,
   SessionEvent.RevertEvent.Committed,
   SessionEvent.AgentSelected,
@@ -154,6 +156,9 @@ const make = (settings: Settings) =>
             yield* userTasks.announce(event.data.sessionID)
           return
         }
+        // CP-ocp-125 (audit M1): a delivered answer moves its task from "answer queued" to answered at the delivery.
+        if (event.type === SessionEvent.InboxDelivered.type)
+          return yield* userTasks.delivered(event.data.sessionID, event.data.inboxID)
         if (event.type === SessionEvent.InboxCancelled.type || event.type === SessionEvent.RevertEvent.Committed.type)
           yield* userTasks.touched(event.data.sessionID)
       }).pipe(
@@ -170,6 +175,8 @@ const make = (settings: Settings) =>
     const handle = (event: Bus.SubscribePayload<typeof watched>) =>
       Effect.gen(function* () {
         yield* userTaskStep(event)
+        // A delivery is the User Task step's alone (CP-ocp-125, audit M1).
+        if (event.type === SessionEvent.InboxDelivered.type) return
         // Inert until the table exists, the first send anywhere: no read and no per-event work (2.1).
         if (!state.ready) return
         if (event.type === SessionEvent.InboxEnqueued.type) {

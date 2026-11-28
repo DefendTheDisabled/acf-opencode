@@ -2486,6 +2486,40 @@ test("T9: every trigger rereads; a staged undo drops a shown entry, a rename and
   expect(frame).toMatch(/"Renamed far" .*· plan/)
 })
 
+/** Waits until no read has started for a second, longer than the refresh deadline: none is in flight or armed. */
+async function quiet(app: App, reads: () => number) {
+  let last = reads()
+  let since = Date.now()
+  while (Date.now() - since < 1_000) {
+    await Bun.sleep(50)
+    await app.renderOnce()
+    if (reads() !== last) {
+      last = reads()
+      since = Date.now()
+    }
+  }
+}
+
+test("T9: an agent switch alone rereads and relabels (audit S2)", async () => {
+  const serving = { page: activityPage([typed(220, "Kept")]) }
+  const setup = await activityApp({ activity: () => serving.page })
+  await using app = setup.app
+  const reads = () => setup.fake.state.activity.length
+  // The fixture's server ends an idle event stream after ten seconds; the client then reconnects, and the reconnect's
+  // server.connected rereads the view. Counting the stream's requests shows that no reconnect stood in for the switch.
+  const streams = () => setup.fake.state.requests.filter((request) => request.startsWith("GET /api/event")).length
+  const shown = await app.waitForFrame((value) => /"Far work" .*· build/.test(value), { maxPasses: 300 })
+  expect(shown).not.toMatch(/· plan/)
+  // Nothing in flight or armed, so the one stimulus is the agent switch, and the read it causes is the only one.
+  await quiet(app, reads)
+  const before = { reads: reads(), streams: streams() }
+  serving.page = activityPage([typed(220, "Kept", { session: { ...FAR_SESSION, agent: "plan" } })])
+  emit(app, "session.agent.selected", { sessionID: "ses_quiet", agent: "plan" }, 1)
+  const relabelled = await app.waitForFrame((value) => /"Far work" .*· plan/.test(value), { maxPasses: 1000 })
+  expect(relabelled).not.toMatch(/"Far work" .*· build/)
+  expect({ reads: reads(), streams: streams() }).toEqual({ reads: before.reads + 1, streams: before.streams })
+})
+
 test("T10: User Activity is a command that opens the window on its view, with no default key", async () => {
   expect(TuiKeybind.defaultValue("session.user_activity")).toBe("none")
   const fake = server({ activity: () => activityPage([typed(200, "From the palette")]) })

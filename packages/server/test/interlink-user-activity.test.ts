@@ -77,8 +77,7 @@ const prepare = (root: string) =>
   })
 
 const tui = { "x-acf-client": "tui" }
-const encoded = (value: unknown) =>
-  btoa(JSON.stringify(value)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+const encoded = (value: unknown) => Buffer.from(JSON.stringify(value), "utf8").toString("base64url")
 
 it.live("T11: the User Activity route, off and on, with its cursor checks and clamp", () =>
   Effect.gen(function* () {
@@ -154,6 +153,62 @@ it.live("T11: the User Activity route, off and on, with its cursor checks and cl
       expect((await view()).counts).toEqual({})
       expect((await client().agent.list({ location: { directory } })).data.length).toBeGreaterThan(0)
       expect((await view()).counts[ids.session]?.open).toBe(0)
+    })
+
+    // A non-ASCII message ID at the default page's boundary (audit M2), admitted through the prompt route as given.
+    const unicode = yield* serve(root, "managed", async (client) => {
+      const id = "msg_返事_ünïcode" as SessionMessage.ID
+      await client(tui).session.prompt({ sessionID: ids.session, id, text: "non-ASCII ID" })
+      for (let attempt = 0; attempt < 200; attempt++) {
+        const value = await client().experimental.interlink.userActivity()
+        if (
+          value.status === "page" &&
+          value.entries.some((entry) => entry.kind === "message" && entry.messageID === id)
+        )
+          return id
+        await Bun.sleep(25)
+      }
+      throw new Error("the non-ASCII message was not listed")
+    })
+    // 49 typed records newer than it, so it is the default page's 50th entry, and its boundary.
+    sqlite(root, (db) => {
+      const row = db.query("SELECT time_created AS t FROM session_message WHERE id = ?").get(unicode) as { t: number }
+      for (let n = 1; n <= 49; n++) {
+        const at = row.t + n
+        const data = {
+          text: `seeded ${n}`,
+          files: [],
+          agents: [],
+          skills: [],
+          metadata: { acf: { origin: { kind: "user", channel: "tui", at } } },
+        }
+        db.run(
+          "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, 'user', ?, ?, ?, ?)",
+          [`msg_seeded_${String(n).padStart(2, "0")}`, ids.session, 1_000_000 + n, at, at, JSON.stringify(data)],
+        )
+      }
+    })
+
+    yield* serve(root, "managed", async (client) => {
+      const read = (input?: { cursor?: string; limit?: number }) => client().experimental.interlink.userActivity(input)
+      const first = await read()
+      if (first.status !== "page" || first.cursor === undefined) throw new Error("expected a page cut at 50")
+      expect(first.entries).toHaveLength(50)
+      expect(first.entries[0]).toMatchObject({ kind: "message", text: "seeded 49" })
+      expect(first.entries[49]).toMatchObject({ kind: "message", messageID: unicode, text: "non-ASCII ID" })
+      expect(first.more).toBe(true)
+      // `limit: 500` over more than 50 is clamped to 50 before any SQL (audit S2): the same cut and cursor.
+      expect(await read({ limit: 500 })).toEqual(first)
+      // The continuation, strictly below the non-ASCII boundary: no repeat and no gap.
+      const next = await read({ cursor: first.cursor })
+      expect(next.status === "page" && next.entries.map((entry) => entry.kind === "message" && entry.text)).toEqual([
+        "second typed",
+        "first typed",
+      ])
+      // Controls: a cursor that is not base64url, and a key whose ID holds a byte that is not UTF-8.
+      expect(await read({ cursor: first.cursor + "!" })).toEqual({ status: "reload" })
+      const malformed = Buffer.concat([Buffer.from('{"t":1,"k":"f","i":"msg_'), Buffer.from([0xff]), Buffer.from('"}')])
+      expect(await read({ cursor: malformed.toString("base64url") })).toEqual({ status: "reload" })
     })
   }),
 )

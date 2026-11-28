@@ -259,12 +259,16 @@ describe("CP-ocp-123 U3: retries, IDs and interruption (T18)", () => {
           execution.wakes.length = 0
           for (const reused of [chatID, answerB])
             expect(yield* answer(a, "for A", { messageID: reused })).toEqual({ answered: false, reason: "conflict" })
-          // Delivered, the chat's ID is still not A's.
+          expect(yield* since(seen, from)).toEqual([])
+          // Delivered, the chat's ID is still not A's. B's answer is delivered too, which publishes B's change
+          // (CP-ocp-125, audit M1: History then reads B answered at the delivery); the refusal after it publishes none.
           yield* promote(p)
           yield* promote(p)
+          yield* eventually(since(seen, from).pipe(Effect.map((events) => events.includes(p.session.id))))
+          const delivered = (yield* since(seen, 0)).length
           expect(yield* answer(a, "for A", { messageID: chatID })).toEqual({ answered: false, reason: "conflict" })
           expect(execution.wakes).toEqual([])
-          expect(yield* since(seen, from)).toEqual([])
+          expect(yield* since(seen, delivered)).toEqual([])
           expect((yield* listed(a))?.id).toBe(a)
           expect(
             (yield* context(p.session.id)).filter((message) => message.type === "user").map((message) => message.id),
