@@ -2140,6 +2140,19 @@ describe("state/identity carry and wait cost boundaries", () => {
       expect(await readFile(marker, "utf8")).toBe(bytes)
     } finally { previous === undefined ? delete process.env[STATE_ROOT_ENV] : process.env[STATE_ROOT_ENV] = previous }
   })
+  linuxTest("a foreign control folder at 0755 refuses on mode before reading its marker", async () => {
+    const folder = join(scope.root, `wide-control-${randomUUID()}`)
+    await mkdir(folder, { mode: 0o755 })
+    await chmod(folder, 0o755)
+    const marker = join(folder, "test-root-owner.json"), bytes = JSON.stringify({ owner: "foreign", purpose: "not-public-control" })
+    await writeFile(marker, bytes)
+    const previous = process.env[STATE_ROOT_ENV]
+    process.env[STATE_ROOT_ENV] = folder
+    try {
+      await expect(ensureStateRoot()).rejects.toThrow("scratch root must be mode 0700: your own directory, closed to group and others")
+      expect(await readFile(marker, "utf8")).toBe(bytes)
+    } finally { previous === undefined ? delete process.env[STATE_ROOT_ENV] : process.env[STATE_ROOT_ENV] = previous }
+  })
   test("actual process test root wins over omitted/disabled/forged custom env before any provisioning", async () => {
     const outside = join(TEST_ROOT, "..", `cp073-missing-sibling-${randomUUID()}`, "probe")
     for (const env of [{ [STATE_ROOT_ENV]: outside, [SCRATCH_ROOT_ENV]: scope.scratch },
