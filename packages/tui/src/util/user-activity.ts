@@ -127,7 +127,10 @@ export interface FeedState {
   readonly failed: boolean
   /** A refresh was decided while older pages were loaded: the view offers Show newest instead. */
   readonly stale: boolean
-  /** The reads that last ended found entries: only then may scrolling onto the end row read on. */
+  /**
+   * The last action found entries, counted from its latest restart from the top, or the last refresh that installed
+   * did: only then may scrolling onto the end row read on. A refresh that fails or stops short leaves it as it was.
+   */
   readonly added: boolean
   /** An action's reads are running: opening the view, *Load older* or Show newest. The view says so. */
   readonly reading: boolean
@@ -154,7 +157,7 @@ interface Chain {
   install: boolean
   /** The triggers heard when it began. */
   readonly heard: number
-  /** The triggers heard when its current pass from the top began: what its pages can show. */
+  /** The triggers heard when its latest read from the top was sent: what its pages can show. */
   seen: number
   /** The reads it has sent, `reload` restarts included: all count against one bound. */
   requests: number
@@ -169,7 +172,7 @@ interface Chain {
  *   that supersedes a running one at once, when it is chosen. A superseded chain's answer is dropped whole: it reads no
  *   further and never sets or clears what a later chain shows. One read is in flight at a time.
  * - A refresh is owed until one is installed. Each trigger is counted, and reads from the top that install pay for the
- *   triggers heard before their pass began. The first trigger arms one deadline that later ones don't move; a trigger
+ *   triggers heard before their first request was sent. The first trigger arms one deadline that later ones don't move; a trigger
  *   heard while a chain runs waits for it to end. An action's end arms the deadline for a refresh still owed, and so
  *   does a refresh's that installed; a refresh that failed or stopped short arms it only for a trigger heard while it
  *   ran, so a service that is down isn't reread in a loop. What the deadline does is decided when it fires: with only
@@ -253,7 +256,6 @@ export function createActivityFeed(input: {
       chain.restarts += 1
       chain.top = true
       chain.install = true
-      chain.seen = triggers.heard
       chain.entries = 0
       chain.held = []
       return request(chain)
@@ -289,6 +291,8 @@ export function createActivityFeed(input: {
     if (item.chain !== current) return
     flags.busy = true
     item.chain.requests += 1
+    // A read from the top shows what was heard before it was sent, so that is what it pays for if it installs.
+    if (item.cursor === undefined) item.chain.seen = triggers.heard
     void input.read(item.cursor === undefined ? {} : { cursor: item.cursor }).then(
       (value) => settle(item.chain, value),
       () => settle(item.chain, undefined),

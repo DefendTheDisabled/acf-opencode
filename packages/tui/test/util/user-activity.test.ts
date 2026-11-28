@@ -598,6 +598,25 @@ describe("CP-ocp-125 T9: the feed's four rules", () => {
     expect(feed.state().stale).toBe(true)
   })
 
+  test("a trigger heard before an action's read from the top is sent is paid for by it; one heard after it was sent is still owed (re-check C4)", async () => {
+    for (const sent of [false, true]) {
+      const { time, fake, feed } = setup()
+      feed.start()
+      await fake.calls[0]!.answer(run(100, 20))
+      // Show newest's read from the top waits behind the load it superseded.
+      feed.loadOlder()
+      feed.showNewest()
+      if (!sent) feed.trigger()
+      await fake.calls[1]!.answer(run(80, 20))
+      expect(fake.calls[2]!.cursor).toBeUndefined()
+      if (sent) feed.trigger()
+      await fake.calls[2]!.answer(run(101, 20))
+      expect(time.pending()).toBe(sent ? 1 : 0)
+      await time.advance(750)
+      expect(fake.calls).toHaveLength(sent ? 4 : 3)
+    }
+  })
+
   test("a refresh that fails waits for the next trigger, not a retry; one heard while it ran rereads after it", async () => {
     const { time, fake, feed } = setup()
     feed.start()
@@ -647,6 +666,24 @@ describe("CP-ocp-125 T9: the feed's four rules", () => {
     expect(shown()).toEqual([104])
     expect(feed.state()).toMatchObject({ reading: false, added: true, head: 1 })
     expect(feed.state().pages.at(-1)!.cursor).toBe("c103")
+  })
+
+  test("after a load whose restart fails, scrolling onto the end row waits for Enter; after an ordinary failure it reads on (re-check C5)", async () => {
+    for (const restart of [true, false]) {
+      const { fake, feed, shown } = setup()
+      feed.start()
+      await fake.calls[0]!.answer(run(100, 20))
+      feed.loadOlder()
+      await fake.calls[1]!.answer(run(80, 1))
+      if (restart) {
+        await fake.calls[2]!.answer({ status: "reload" })
+        expect(fake.calls[3]!.cursor).toBeUndefined()
+      }
+      await fake.calls.at(-1)!.fail()
+      // The appended entry stays shown either way; only the latest pass's entries count, and a restart began a new one.
+      expect(shown()).toContain(80)
+      expect(feed.state()).toMatchObject({ failed: true, reading: false, added: !restart })
+    }
   })
 
   test("the control: an early reload restarts from the top and the action ends as usual", async () => {

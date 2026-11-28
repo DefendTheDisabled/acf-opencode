@@ -146,8 +146,9 @@ sessions between requests. (On one large history, a request whose records were n
 second: a sample, not a promise.) So opening the view, *Load older* and *Show newest* each make up to 10 requests in
 turn, stopping after the page that brings the entries found to 20 or more, or at the end of the log; choosing one stops
 the reads of any chosen before it. The last row says *Reading older activity…* meanwhile. *Read back to <time>. Load
-older* then says how far the reads reached. Moving onto that row reads on only when the reads that last ended found
-entries; Enter always does. *No older recorded activity* marks the end.
+older* then says how far the reads reached. Moving onto that row reads on only when the last action found entries,
+counting from its latest restart if a changed record sent it back to the top, or when the last refresh that changed the
+list found some; Enter always does. *No older recorded activity* marks the end.
 
 While the view shows only what it read on opening, it reads that again, with the same limits, shortly after any
 message is delivered in any session, after an undo is staged, cleared or committed, after a session is renamed, moved,
