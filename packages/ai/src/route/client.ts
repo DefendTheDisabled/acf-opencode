@@ -8,6 +8,7 @@ import { HttpTransport } from "./transport/index.js"
 import type { HttpMiddleware, Transport, TransportRuntime, WebSocketChannelExecutor } from "./transport/index.js"
 import type { Protocol } from "./protocol.js"
 import { applyCachePolicy } from "../cache-policy.js"
+import type { CacheAnchorKey } from "../cache-anchor.js"
 import { applyEffortUpdates } from "../effort-updates.js"
 import { normalizeToolHistory } from "../tool-history.js"
 import { sanitizeSurrogates } from "../utils/sanitize.js"
@@ -182,6 +183,8 @@ export interface StreamOptions {
    * sent. It receives the request as compiled, never the authenticated prepared request; a throw is ignored.
    */
   readonly observe?: (compiled: CompiledRequest) => void
+  /** ACF: CP-ocp-126 internal convention. Used only by the stream compiler; never a provider or transport option. */
+  readonly cacheAnchor?: CacheAnchorKey
 }
 
 /** ACF: CP-ocp-116. What `StreamOptions.observe` receives. */
@@ -577,7 +580,7 @@ export function make<Body, Prepared, Frame, Event, State>(
   })
 }
 
-const prepareRequest = (request: LLMRequest) => {
+const prepareRequest = (request: LLMRequest, cacheAnchor?: CacheAnchorKey) => {
   const original = resolveRequestOptions(request)
   const sanitized = LLMRequest.update(original, sanitizeSurrogates({ ...LLMRequest.input(original), model: undefined }))
   // Deduplicate per sibling level; a tool and a namespace may share a name.
@@ -589,11 +592,18 @@ const prepareRequest = (request: LLMRequest) => {
     applyEffortUpdates(
       LLMRequest.update(sanitized, { tools: ToolSchemaProjection.tools(dedupe(sanitized.tools), sanitized.model) }),
     ),
+    cacheAnchor,
   )
   const headers = resolved.model.route.headers?.({ request: resolved })
   return headers === undefined
     ? resolved
     : LLMRequest.update(resolved, { http: mergeHttpOptions(new HttpOptions({ headers }), resolved.http) })
+}
+
+const withoutCacheAnchor = (options?: StreamOptions) => {
+  if (!options || !("cacheAnchor" in options)) return options
+  const { cacheAnchor: _, ...forwarded } = options
+  return forwarded
 }
 
 const compile = Effect.fn("LLM.compile")(function* (request: LLMRequest, options?: StreamOptions) {
@@ -611,11 +621,12 @@ const compile = Effect.fn("LLM.compile")(function* (request: LLMRequest, options
     return yield* ProviderShared.invalidRequest(
       "Local file references must be read with Media.file(path) before sending",
     )
-  const resolved = prepareRequest(request)
+  const resolved = prepareRequest(request, options?.cacheAnchor)
   const route = resolved.model.route
+  const forwarded = withoutCacheAnchor(options)
 
   const body = yield* route.body.from(resolved)
-  const prepared = yield* route.prepareTransport(body, resolved, options)
+  const prepared = yield* route.prepareTransport(body, resolved, forwarded)
   // ACF: CP-ocp-116. Observe the compiled request. Everything done only for the observer, including reading the
   // route's opaque prepared value, runs inside the defect boundary, so it cannot fail or delay the request.
   const observe = options?.observe
@@ -636,6 +647,7 @@ const compile = Effect.fn("LLM.compile")(function* (request: LLMRequest, options
     route,
     body,
     prepared,
+    options: forwarded,
   }
 })
 
@@ -656,7 +668,7 @@ const streamRequestWith = (runtime: TransportRuntime) => (request: LLMRequest, o
   Stream.unwrap(
     Effect.gen(function* () {
       const compiled = yield* compile(request, options)
-      return compiled.route.streamPrepared(compiled.prepared, compiled.request, runtime, options)
+      return compiled.route.streamPrepared(compiled.prepared, compiled.request, runtime, compiled.options)
     }),
   )
 

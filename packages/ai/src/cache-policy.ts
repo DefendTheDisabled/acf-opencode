@@ -19,6 +19,7 @@
 import { CacheHint, type CachePolicy, type CachePolicyObject, type CacheTTL } from "./schema/options.js"
 import { LLMRequest, Message, ToolDefinition, type ContentPart, type ToolEntry } from "./schema/messages.js"
 import { effortUpdate } from "./effort-updates.js"
+import { moveCacheAnchor, type CacheAnchorKey } from "./cache-anchor.js"
 
 const AUTO: CachePolicyObject = {
   tools: true,
@@ -209,16 +210,21 @@ const countHints = (request: LLMRequest) =>
     0,
   )
 
-export const applyCachePolicy = (request: LLMRequest): LLMRequest => {
+export const applyCachePolicy = (request: LLMRequest, anchor?: CacheAnchorKey): LLMRequest => {
   const policy = selectPolicy(request)
   if (!policy.tools && !policy.system && !policy.messages) return request
 
   const hint = makeHint(requestTTL(request))
-  const budget = { remaining: Math.max(0, BREAKPOINT_CAP - countHints(request)) }
+  const manual = countHints(request)
+  const budget = { remaining: Math.max(0, BREAKPOINT_CAP - manual) }
   const tools = policy.tools ? markLastTool(request.tools, hint, budget) : request.tools
   const system = policy.system ? markSystemBoundaries(request.system, hint, budget) : request.system
   const messages = policy.messages ? markMessages(request.messages, policy.messages, hint, budget) : request.messages
 
+  // ACF: CP-ocp-126. Substitute within this one compile; never add to the regular marker budget.
+  const anchored =
+    anchor && manual === 0 && isAuto(request.cache) ? moveCacheAnchor(request, system, messages, anchor) : undefined
+  if (anchored) return LLMRequest.update(request, { tools, ...anchored })
   if (tools === request.tools && system === request.system && messages === request.messages) return request
   return LLMRequest.update(request, { tools, system, messages })
 }
