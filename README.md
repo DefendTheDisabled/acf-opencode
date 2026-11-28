@@ -164,8 +164,9 @@ pending permission requests and questions when `session.pending_asks` is on. Cho
 **Interlink: User Task to the user** entry, with the agent's full explanation directly below it, and puts the prompt in
 reply mode: a line above the prompt names the task, and the next message you send, files included, is your answer. Esc
 leaves reply mode. An answer sent while the agent is busy is accepted, and reaches the agent as any message sent then
-would. The agent that assigned a task can also cancel it. [User Tasks in detail](docs/acf/interlink.md#user-tasks)
-covers the rest.
+would. The agent that assigned a task can also cancel it. *Needs you* ends with your recently ended User Tasks, and the
+Sessions window's *User Activity* view lists what you typed, and your answers on User Task forms, across all sessions,
+newest first. [User Tasks in detail](docs/acf/interlink.md#user-tasks) covers the rest.
 
 _In development: Interlink networking._ Its design is approved, and its first phase is being built: it will link
 separate OpenCode homes on one computer, over loopback with mutual TLS. A home is a set of configuration, data and state

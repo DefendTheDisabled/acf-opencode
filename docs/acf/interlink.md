@@ -104,3 +104,67 @@ other open tasks. The agent that assigned a task can also cancel it.
 Upgrading from the previous version: its TUI's way of answering (choosing a task, then sending any message) does not
 work with this Core, and this TUI's reply mode does not work with the previous Core; update both together. Tasks open
 before the update stay open and can be answered in reply mode.
+
+### Done recently
+
+The *Needs you* list ends with a section, *Done recently*: up to 10 User Tasks that have ended, of sessions that still
+exist and are not archived, newest first. Each row's footer says how the task ended, and when:
+
+- `answered · <age>`: answered by a message, at its delivery;
+- `answer queued · <age>`: the answer still waits in its session's queue, at the time it was queued;
+- `answered on the form · <age>`;
+- `cancelled · <age>`: the agent closed it;
+- `gone`: its call was undone. No record says when, so these rows come after the others.
+
+Choosing a row opens its session at the agent's call, which shows the call and its explanation, and never enters reply
+mode; a gone row cannot be opened. The section reads the same records as the open tasks above it, in the same read, so
+a task is never in both. To find them it reads at most the 500 most recently closed tasks, and ranks those by when each
+really ended (an agent can close a task while your answer to it is being prepared; the task then reads answered, at the
+answer's time). So when many of those 500 belong to archived or deleted sessions, the section shows fewer than 10, and a
+task closed before them and answered later is missed. The list's response (`GET /api/experimental/interlink/user-tasks`)
+carries the section as `recent`.
+
+### User Activity
+
+The Sessions window has a view, *User Activity*, between *Sessions* and *Shell*. The palette's *User Activity*, or a key
+bound to the `session.user_activity` command (none is bound by default), opens the window on it; so does Tab in the
+window. It lists, newest first, the messages you typed in the full TUI or `opencode mini` and your answers on User Task
+forms, across every session on the service.
+
+Each entry's first line is when it was delivered, then its session's title, project and agent as they are now (a
+session renamed, moved or switched to another agent since shows its new ones), then `archived`, `subagent session` or
+`via /<command>` where they apply. Below it: `◇ Answer to User Task "<subject>"` when the message answered one,
+including answers sent under the previous version of User Tasks, which are found by their stored link, or
+`◇ Answered on the form: "<subject>"`; the message's first two lines and `+N more lines`; and its files and skills by
+name. → shows the whole message, up to 4,000 characters, as far as the window has room, and ← folds it again; a last
+line, `… the rest opens in the session (Enter)`, says when there is more. Enter opens the session at the message, or at
+the call for a form answer, never in reply mode.
+
+Older entries load at the end. *Read back to <time>. Load older* says how far the read reached: each read examines at
+most 20,000 stored messages and 500 User Task rows, so that the service, which runs every session on one thread, never
+stalls on it, and a page can end short, or even empty. Moving onto that row reads on only when the last read found
+entries; Enter always does. *No older recorded activity* marks the end. While the view shows only its newest page, it
+reads that page again shortly after any message is delivered in any session, after an undo is staged, cleared or
+committed, after a session is renamed, moved, archived, unarchived, deleted or switched to another agent, when a User
+Task changes, and on a reconnect. With older pages loaded, it shows *Newer activity may be listed · Show newest*
+instead, and reads nothing until you choose it.
+
+Like the list, the view reads the stored records on each request, and nothing is copied into a separate store, so undo,
+delete, fork and archive need no repair: an undone message leaves the log as it leaves the transcript, the copies a fork
+or a context handover makes are not listed twice, and an archived session's entries stay, marked. With the service's
+Interlink off, the view says `User Activity is off on this service.`
+
+A message is listed as yours when its stored origin says the full TUI or Mini sent it (origin kind `user`). That is a
+recorded fact about the message, not proof of who typed it: a local program that sends the terminal's client header is
+recorded the same way. The view misses:
+
+- what you type in a project where Interlink is off, since no origin is recorded there;
+- what you type in the web app or an editor connected over ACP;
+- everything from before origins were recorded, including sessions imported from v1;
+- answers sent under the previous version of User Tasks whose message no longer exists (withdrawn, undone or deleted).
+
+Other clients read the same log from `GET /api/experimental/interlink/user-activity?cursor=&limit=` (`limit` 1 to 50,
+default 50). It answers `{ status: "page", entries, cursor?, through?, more, spent }`; `{ status: "reload" }` for a
+cursor that does not decode or whose boundary no longer matches, meaning read the first page again; or
+`{ status: "disabled" }` while the service's Interlink is off. It activates no project, and `spent` counts the read's
+work against its limits.
