@@ -737,11 +737,11 @@ describe("cache-hold replay (CP-ocp-116)", () => {
     }),
   )
 
-  // Test 15 (acceptance A2): the plugin's hook receives at a hold what 07c901eb81's replay handed it.
+  // Test 15 (acceptance A2): the plugin's hook receives at a hold what 9e2db57f84's replay handed it.
   it.effect("A2: the hook's input at a hold equals the reference replay of the original request", () =>
     Effect.gen(function* () {
       const current = yield* armed()
-      // Reference: 07c901eb81 re-sent the kept pre-hook request minus content-length, with the ping appended to its
+      // Reference: 9e2db57f84 re-sent the kept pre-hook request minus content-length, with the ping appended to its
       // parsed body. The baseline is the original request as the hook received it, not the candidate's path.
       const reference = (input: HookInput) => {
         const parsed = JSON.parse(input.body)

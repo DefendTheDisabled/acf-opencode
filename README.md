@@ -517,10 +517,10 @@ and fail.
 This release was tested on Windows 10 and on Ubuntu 24.04 under WSL 2 (ext4 file system), with Bun 1.4.4, the version
 the repository declares, and Node.js 24.12. The runs covered the test suites of 14 packages, listed in [Platform status
 details](docs/acf/platform-status.md), and the repository's three type checks: `bun run typecheck:tsc`,
-`bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except in eight packages:
-`client` at `1f3e77c015`, `script` at `e874892279`, `schema` at `da921c33e9`, and `core`, `cli`, `server`, `sdk` and
-`tui` at `da921c33e9` on Windows and at `1467bea30c` on Linux, whose packages are the same. Each package's folder is the
-same at the commit its suite ran at as in this release. After `da921c33e9`, this release changes no package's folder:
+`bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `97dae3ee05`, except in eight packages:
+`client` at `a6df360530`, `script` at `38abfe444f`, `schema` at `f60cbfe9e5`, and `core`, `cli`, `server`, `sdk` and
+`tui` at `f60cbfe9e5` on Windows and at `20515cb9ce` on Linux, whose packages are the same. Each package's folder is the
+same at the commit its suite ran at as in this release. After `f60cbfe9e5`, this release changes no package's folder:
 it changes the launcher (`acf/launcher`), which now also refuses `acf update`, and the bundled Interlink client
 (`acf/skills/sub-instance-interlink`), which by default now puts new test homes under the work folder, and adds
 documentation. For
@@ -532,9 +532,9 @@ system temporary folder are checked (`src/file-access.ts`). None of those eight 
 `@opencode/core`, directly or through another package. The tests of two of them, `client` and `gui-plugins`, use Core,
 but none of those tests imports OpenCode 1.x history, exercises the changed Interlink rules, shows that warning or
 exercises Core's changed check of reads under the temporary folder. `bun run typecheck:tsc` and `bun run typecheck` ran
-at `da921c33e9`. `bun run typecheck:acf`, which checks the launcher and the bundled skills, also ran on the code that
-changed after it: the skills check passed with this release's Interlink client at `892c5d3a00` on Windows and Linux,
-and the launcher check with this release's launcher at `6ea3145249` on Windows. The test counts are the pass, fail and
+at `f60cbfe9e5`. `bun run typecheck:acf`, which checks the launcher and the bundled skills, also ran on the code that
+changed after it: the skills check passed with this release's Interlink client at `486c542c9c` on Windows and Linux,
+and the launcher check with this release's launcher at `2482d2413f` on Windows. The test counts are the pass, fail and
 skip totals Bun prints for each package, added up.
 
 | Platform |   Pass | Fail |  Skip |
@@ -542,7 +542,7 @@ skip totals Bun prints for each package, added up.
 | Windows  | 16,439 |   13 | 1,182 |
 | Linux    | 17,224 |    3 |   406 |
 
-Type-check results at `da921c33e9`:
+Type-check results at `f60cbfe9e5`:
 
 | Type check              | Windows                | Linux                  |
 | ----------------------- | ---------------------- | ---------------------- |
@@ -559,7 +559,7 @@ plain text. On Linux, the 3 failures are upstream tests that fail only when run 
 
 [Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including
 tests that fail intermittently in full Windows runs, and the launcher's own tests. The bundled Interlink client's nine
-test files, which are not in these counts, ran again at `892c5d3a00`, the client this release carries: on Windows 501
+test files, which are not in these counts, ran again at `486c542c9c`, the client this release carries: on Windows 501
 tests passed and 33 were skipped, and on Linux 417 passed and 117 were skipped, with none failed on either. See [The
 bundled Interlink client](docs/acf/interlink-client.md#how-it-was-tested) for earlier suite results and its separate
 checks of test homes and viewers.

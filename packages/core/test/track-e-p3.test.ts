@@ -1,6 +1,6 @@
 // Track E, P3 (U-11) and P4 (U-15): process death while a parent blocks on a child; the cold depth-3 family after a restart.
 // Investigation only; see track-e-harness.ts. Author: Assistant-Sonnet 2026-10-22T12:10-05:00. The assertions pin the
-// OBSERVED behaviour at 27ab27c4c3; a later failure means the behaviour changed.
+// OBSERVED behaviour at f471ab6826; a later failure means the behaviour changed.
 //
 // Two runtimes over one file-backed database. Runtime "rt1" runs the family until the crash moment. The crash is made in
 // one of two ways:

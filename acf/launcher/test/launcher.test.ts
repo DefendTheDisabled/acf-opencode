@@ -39,7 +39,7 @@ beforeAll(() => {
   // fixture variables).
   commits.F = c.build("F", BASE, undefined, (root) => fs.writeFileSync(path.join(root, ".fixture-control.json"), JSON.stringify({ F: { serve: "nopid:0" } })))
   git(c.root, "branch", "smokebad", commits.F)
-  // G and H: releases that bundle skills (acf/skills), as builds from aed29f045b on do.
+  // G and H: releases that bundle skills (acf/skills), as builds from e873a4fd88 on do.
   commits.G = c.build("G", BASE, "v1.0.0-acf.3", (root) => {
     fs.mkdirSync(path.join(root, "acf", "skills", "sub-instance-interlink"), { recursive: true })
     fs.writeFileSync(path.join(root, "acf", "skills", "sub-instance-interlink", "SKILL.md"), "---\nname: sub-instance-interlink\ndescription: fixture\n---\n")

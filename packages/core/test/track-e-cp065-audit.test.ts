@@ -1,4 +1,4 @@
-// CP-ocp-065 implementation-audit counterexamples (Associate-GPT, at 6d99b9f394),
+// CP-ocp-065 implementation-audit counterexamples (Associate-GPT, at e516d5bc88),
 // adopted as regression tests for audit findings F1-F11. Each pair runs a contract case and its confusable control.
 import { expect } from "bun:test"
 import { Effect, Fiber, Layer } from "effect"

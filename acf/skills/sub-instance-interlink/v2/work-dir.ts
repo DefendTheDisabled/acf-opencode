@@ -66,7 +66,7 @@ async function confineTestCandidate(value: string): Promise<{ location: string; 
     ancestor = dirname(ancestor)
   }
 }
-/** Mirror final Core work-dir.ts (f79d03cb): cache resolutions/rejections, retry unavailable paths; disjoint OS temp in BOTH directions. */
+/** Mirror final Core work-dir.ts (4b511b9e): cache resolutions/rejections, retry unavailable paths; disjoint OS temp in BOTH directions. */
 async function canonical(value: string, system: string, key: string): Promise<Resolution> {
   if (!isAbsolute(value)) return { retry: false, path: ignored(value, "not an absolute path") }
   if (overlaps(resolve(value), system)) return { retry: false, path: ignored(value, "overlaps the OS temp folder") }

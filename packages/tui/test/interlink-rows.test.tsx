@@ -68,7 +68,7 @@ const rows = [
     },
     time: { created: 4 },
   },
-  // Q-AT's user-only note: an ordinary collapsed note with no badge since the maintainer removed it (2f4861e7c6).
+  // Q-AT's user-only note: an ordinary collapsed note with no badge since the maintainer removed it (7feb78314e).
   {
     id: "note",
     type: "synthetic",
@@ -181,7 +181,7 @@ test("Interlink inputs are collapsed rows named from their origin; notices, note
       expect(frame).not.toContain(hidden)
     expect(frame).not.toContain("later-choice")
     // The harness notice is the ordinary described notice. The user-only note still renders as a collapsed note, and no
-    // badge appears anywhere (maintainer, 2f4861e7c6); Interlink rows pass no status.
+    // badge appears anywhere (maintainer, 7feb78314e); Interlink rows pass no status.
     expect(frame).toContain("◈ + Interlink: cancelled")
     expect(frame).toContain("+ Management receipt")
     expect(frame).not.toContain("User only")

@@ -1,4 +1,4 @@
-// Author: Associate-GPT 2026-10-22T20:04-05:00. Draft for CP-065 slice-3 review at 5c5bef5459.
+// Author: Associate-GPT 2026-10-22T20:04-05:00. Draft for CP-065 slice-3 review at 0a557380d7.
 // Edited by: Partner-Opus 2026-10-22T20:58-05:00 - adopted into the repository as the slice-3 audit's counterexamples and controls (M1-M3, S1, S2).
 import { describe, expect } from "bun:test"
 import { Effect, Fiber, Layer, Stream } from "effect"

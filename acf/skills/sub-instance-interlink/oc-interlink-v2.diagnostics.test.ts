@@ -1,5 +1,5 @@
 // CP-ocp-073 C5 author-only tests-to-run. No listener, filesystem, environment mutation or process spawn.
-// Source shapes: f4570e46c9 schema/session-message.ts:128–175,206–298;
+// Source shapes: fefcc138c1 schema/session-message.ts:128–175,206–298;
 // server/handlers/message.ts:35–61; core/tool/plugin/subagent.ts:174–205,253–277,322.
 import { describe, expect, test } from "bun:test"
 import { type Message, type Session, type Tool, NativeClient, message } from "./v2/wire.ts"
