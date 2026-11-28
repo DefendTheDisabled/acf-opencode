@@ -25,8 +25,8 @@ For a project in a folder on this computer, reading, searching and listing files
 skip the outside-folder (`external_directory`) ask, so that agents can read programs' temporary output without asking
 each time; that is ACF's choice. An explicit `external_directory` Deny for a path there still refuses, as does a
 plugin's permission hook that denies, and each tool's own permission (`read`, `grep`, `glob`) still applies. Whether a
-path is under the temporary folder goes by its real path: outside Windows, a link there that leads elsewhere is checked
-as the outside path it leads to.
+path is under the temporary folder goes by its real path, on every system: a link there (on Windows, also a junction)
+that leads elsewhere is checked as the outside path it leads to.
 
 ## Skills bundled with the fork
 

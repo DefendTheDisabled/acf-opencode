@@ -104,8 +104,8 @@ const layer = Layer.effect(
     const config = yield* Config.Service
     const refused = new Map<string, Set<string>>()
     const canon = (value: string) => FSUtil.normalizePath(value)
-    // Whether a path is under system temp goes by its real path: elsewhere than Windows, a link under temp that leads
-    // out of it is checked as the outside path it reaches. (Windows already compares real paths through canon.)
+    // Whether a path is under system temp goes by its real path on every system: a link under temp (on Windows, also a
+    // junction) that leads out of it is checked as the outside path it reaches. On Windows canon already resolves it.
     const real = (value: string) => (process.platform === "win32" ? canon(value) : FSUtil.resolve(value))
 
     const resolve = Effect.fn("FileAccess.resolve")(function* (input: ResolveInput) {

@@ -273,9 +273,9 @@ describe("CP062 temp policy", () => {
     }).pipe(provide(requests, undefined, [], { seen, deny: (resource) => resource.includes("/secret/") }))
   })
 
-  // Windows already compares real paths, and creating a symbolic link there needs a privilege tests do not have.
-  const linked = process.platform === "win32" ? it.live.skip : it.live
-  linked(
+  // Every system goes by the real path. On Windows the links are junctions, which need no privilege to create.
+  const kind = process.platform === "win32" ? "junction" : "dir"
+  it.live(
     "a link under system temp that leads out of it is checked as the outside path; one that stays inside is not",
     () => {
       const requests: Permission.AssertInput[] = []
@@ -290,8 +290,8 @@ describe("CP062 temp policy", () => {
           for (const folder of [outside, inside]) await fs.mkdir(folder, { recursive: true })
           await Bun.write(path.join(outside, "secret.txt"), "outside")
           await Bun.write(path.join(inside, "kept.txt"), "inside")
-          await fs.symlink(outside, path.join(temp, "out-link"), "dir")
-          await fs.symlink(inside, path.join(temp, "in-link"), "dir")
+          await fs.symlink(outside, path.join(temp, "out-link"), kind)
+          await fs.symlink(inside, path.join(temp, "in-link"), kind)
         })
         yield* access.authorizeRead(path.join(temp, "out-link", "secret.txt"), invocation)
         expect(requests.map((item) => item.action)).toEqual(["external_directory", "read"])
