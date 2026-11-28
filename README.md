@@ -520,7 +520,10 @@ details](docs/acf/platform-status.md), and the repository's three type checks: `
 `bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except in eight packages:
 `client` at `1f3e77c015`, `script` at `e874892279`, `schema` at `da921c33e9`, and `core`, `cli`, `server`, `sdk` and
 `tui` at `da921c33e9` on Windows and at `1467bea30c` on Linux, whose packages are the same. Each package's folder is the
-same at the commit its suite ran at as in this release. After `da921c33e9`, this release adds only documentation. For
+same at the commit its suite ran at as in this release. After `da921c33e9`, this release changes no package's folder:
+it changes the launcher (`acf/launcher`), which now also refuses `acf update`, and the bundled Interlink client
+(`acf/skills/sub-instance-interlink`), which by default now puts new test homes under the work folder, and adds
+documentation. For
 the packages that ran before it, this release also adds four changes in `packages/core` that their runs did not
 include: one function in `src/database/v1-attachment.ts`, used when importing OpenCode 1.x history; how Interlink
 contacts an agent whose selected model is in none of that agent's model profiles (`src/acf/interlink`); the text of the
@@ -528,16 +531,18 @@ warning shown when OpenCode undoes a plugin's change to a request (`src/session/
 system temporary folder are checked (`src/file-access.ts`). None of those eight packages declares a dependency on
 `@opencode/core`, directly or through another package. The tests of two of them, `client` and `gui-plugins`, use Core,
 but none of those tests imports OpenCode 1.x history, exercises the changed Interlink rules, shows that warning or
-exercises Core's changed check of reads under the temporary folder. The type checks ran at `da921c33e9`. The test
-counts are the pass, fail and skip totals Bun prints for each package, added up.
-
-<!-- TODO(release): name what this release adds after da921c33e9 once the bundled Interlink client's branch lands
-(outside the packages; its own results are in docs/acf/interlink-client.md), or rerun the counted suites it affects. -->
+exercises Core's changed check of reads under the temporary folder. `bun run typecheck:tsc` and `bun run typecheck` ran
+at `da921c33e9`. `bun run typecheck:acf`, which checks the launcher and the bundled skills, also ran on the code that
+changed after it: the skills check passed with this release's Interlink client at `892c5d3a00` on Windows and Linux,
+and the launcher check with this release's launcher at `6ea3145249` on Windows. The test counts are the pass, fail and
+skip totals Bun prints for each package, added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
 | Windows  | 16,439 |   13 | 1,182 |
 | Linux    | 17,224 |    3 |   406 |
+
+Type-check results at `da921c33e9`:
 
 | Type check              | Windows                | Linux                  |
 | ----------------------- | ---------------------- | ---------------------- |
@@ -553,8 +558,11 @@ Windows type checks fail in `packages/app` and `packages/desktop` because Git ch
 plain text. On Linux, the 3 failures are upstream tests that fail only when run as root, as they do on upstream v2.2.5.
 
 [Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including
-tests that fail intermittently in full Windows runs. [The bundled Interlink
-client](docs/acf/interlink-client.md#how-it-was-tested) has its own test results.
+tests that fail intermittently in full Windows runs, and the launcher's own tests. The bundled Interlink client's nine
+test files, which are not in these counts, ran again at `892c5d3a00`, the client this release carries: on Windows 501
+tests passed and 33 were skipped, and on Linux 417 passed and 117 were skipped, with none failed on either. See [The
+bundled Interlink client](docs/acf/interlink-client.md#how-it-was-tested) for earlier suite results and its separate
+checks of test homes and viewers.
 
 macOS has not been tested.
 

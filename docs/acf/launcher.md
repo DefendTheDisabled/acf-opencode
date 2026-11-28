@@ -321,11 +321,11 @@ loaded.
    worktree of the clone whose folder is missing, such as one on a drive that is not connected: connect such drives
    first. If you added the home to your `PATH`, remove that entry.
 
-Use the steps above, not OpenCode's own `acf uninstall`, to remove the launcher. Run through the launcher, `acf uninstall`
-finds no OpenCode installation to remove (it says it could not detect the installation method), so it removes no
-package and leaves any other OpenCode on the computer alone. If you go on, it tries to close the persistent terminals
-and stop the services registered in this home, then clears this home's `cache/opencode` folder. It leaves the launcher,
-its builds, the database and the configuration in place.
+Use the steps above, not OpenCode's own `acf uninstall`, to remove the launcher. With the usual Bun setup,
+`acf uninstall` reports that it could not detect an installation method and removes no package, so it leaves any other
+OpenCode on the computer alone. If you continue, it tries to close persistent terminals and stop the services
+registered in this home. If no service stop fails, it tries to clear this home's `cache/opencode` folder. It leaves the
+launcher, its builds, the database and the configuration in place.
 
 ## Tests
 

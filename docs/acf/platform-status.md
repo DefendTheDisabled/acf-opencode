@@ -1,8 +1,8 @@
 # Platform status: details
 
 The README's [Platform status](../../README.md#platform-status) gives the test counts for this release; this page
-explains how the runs were made and each known failure. The bundled Interlink client's own results are in [The bundled
-Interlink client](interlink-client.md#how-it-was-tested).
+explains how the runs were made and each known failure. The README also gives this release's Interlink client suite
+results; [The bundled Interlink client](interlink-client.md#how-it-was-tested) describes earlier runs.
 
 **How the runs were made:** the test command in the `package.json` of each of 14 packages (`ai`, `cli`, `client`,
 `core`, `gui-plugins`, `plugin`, `protocol`, `schema`, `script`, `sdk`, `server`, `session-ui`, `tui` and `util`) ran in
@@ -17,11 +17,13 @@ ran again at `da921c33e9`. The other counted suites keep their earlier runs. Som
 `client` starts a real server, without native Interlink, for its event-stream tests, and its Interlink contact tests use
 stub responses; a `gui-plugins` test imports a Core test helper. None of them imports OpenCode 1.x history (the server's
 start-up check finds no 1.x sessions in a test's new database), exercises the changed contact rules, shows the changed
-warning or exercises Core's changed check of reads under the system temporary folder. The type checks ran at
-`da921c33e9`. The two package checks, `typecheck:tsc` and `typecheck`, ran through Turbo, with `--continue` so that one
-failing package did not stop the others; `typecheck:acf` ran the launcher's and the bundled skills' checks directly with
-Bun. Failures were compared by test name across runs, and the tests that failed in every run were also run on upstream
-OpenCode v2.2.5.
+warning or exercises Core's changed check of reads under the system temporary folder. The two package checks,
+`typecheck:tsc` and `typecheck`, ran at `da921c33e9` through Turbo, with `--continue` so that one failing package did
+not stop the others. `typecheck:acf` runs the launcher's and the bundled skills' checks directly with Bun. The only
+code that changes after `da921c33e9` is outside the packages: the skills check passed with this release's Interlink
+client at `892c5d3a00` on Windows and Linux, and the launcher check with this release's launcher at `6ea3145249` on
+Windows. Failures were compared by test name across runs, and the tests that failed in every run were also run on
+upstream OpenCode v2.2.5.
 
 **Windows:**
 
@@ -98,16 +100,19 @@ In a shallow clone, 2 tests that compare a file with an earlier ACF commit are s
 clone, so these 2 are among its skips.
 
 **Launcher:** the launcher (`acf/launcher`) has its own tests, which run against fixture builds rather than this
-repository's packages. On the launcher code this release carries, run at `da921c33e9` (`acf/launcher` tree
-`db305d51a1`), they pass on Windows 10 (106 passed, 3 skipped, tests for Linux only) and on Ubuntu 24.04 under WSL 2
-(108 passed, 1 skipped, a Windows-only test). These are reruns. An earlier Windows run at that commit, made while the
+repository's packages. On the launcher this release carries, run at `6ea3145249` (`acf/launcher` tree `f02f377abb`),
+they pass on Windows 10 (108 passed, 3 skipped, tests for Linux only), and each of the 93 of 99 deliberately altered
+copies of the launcher that apply on Windows made a test fail there. On Ubuntu 24.04 under WSL 2 they last ran at
+`da921c33e9` (`acf/launcher` tree `db305d51a1`), before the launcher added the refusal of `acf update` and read
+OpenCode's command past options that take a value: 108 passed and 1 was skipped, a Windows-only test, and each of the
+94 of 95 altered copies that applied on Linux then made a test fail (that check ran at `1467bea30c`, whose launcher is
+the same and whose tests differ only in a time limit). An earlier Windows run at `da921c33e9`, made while the
 launcher's tests also ran in WSL on the same computer, recorded 31 failures, mostly of fixture services that exited
-before they were ready; the rerun had WSL idle. On WSL, the run at `1467bea30c` passed every test it ran and then timed
-out in the file's final clean-up hook, which `da921c33e9` gives 120 seconds. Of 95 deliberately altered copies of the
-launcher, each of the 94 that apply on Linux made a test fail on WSL, and each of the 89 that apply on Windows made one
-fail there; the WSL check ran at `1467bea30c`, whose launcher is the same and whose tests differ only in a time limit.
-A separate qualification on a real build at `da921c33e9` repeated every check of the one first made at `ac6673aa50`.
-On each platform it
+before they were ready; the rerun with WSL idle passed. On WSL, the run at `1467bea30c` passed every test it ran and
+then timed out in the file's final clean-up hook; at `da921c33e9`, that hook gets 120 seconds. A separate
+qualification on a real build at `da921c33e9` repeated every check of the one first made at `ac6673aa50`; the launcher's later changes
+only change how `acf` reads its own arguments before it starts anything, and the text of that refusal, and the
+qualification was not repeated for them. On each platform it
 installed the launcher; adopted a home made by the first-run guide's manual steps, keeping its sessions and a saved
 fake API key; prepared, applied and rolled back builds without a migration; after a test migration, put back a saved
 copy of the data folder and returned by preparing and applying the earlier build, not with `acf-rollback`; refused to
