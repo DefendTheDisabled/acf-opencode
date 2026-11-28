@@ -427,6 +427,13 @@ export interface Projection {
    * If this claim is wrong, the provider rejects the request and the late round recovers.
    * Without this field, nothing changes. */
   readonly outputBudget?: "separate"
+  /** The owner states that this request's messages through the last one sourced to `row`, and the request's first
+   * user message, stay unchanged in the requests that follow, and asks Core to keep a cache breakpoint there on this
+   * request. (The Claude add-on hashes the first user message's first text into the wire system[0].)
+   * `row` is a stored or carrier ID from this request's `sources`.
+   * Core may decline; a declined anchor leaves today's layout byte-identical; an emitted anchor moves one existing
+   * marker and adds none. It promises no particular read or billing. */
+  readonly cacheAnchor?: { readonly row: SessionMessage.ID | `ctx_${string}` }
 }
 export type FloorBatch = Omit<CommitInput, "author">
 /** Shared mechanism: last-moment prepare recovery and provider-overflow late recovery. */
