@@ -432,7 +432,8 @@ export function UserActivityView(props: { titleView: JSX.Element }) {
         { title: "expand", label: "→", side: "right" },
       ]}
       onMove={(option) => {
-        // Scrolling onto the end row reads on only when the last action's reads found entries.
+        // Scrolling onto the end row reads on only when the reads that last ended, an action's or a refresh's, found
+        // entries.
         if (option.value === OLDER && state().added) feed.loadOlder()
       }}
       onSelect={(option) => choose(option.value)}

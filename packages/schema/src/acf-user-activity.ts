@@ -12,8 +12,9 @@ import { SessionMessage } from "./session-message.js"
 /** The most entries one page holds, and the default. */
 export const pageLimit = 50
 /**
- * The most `session_message` index entries one read examines (4.3 step 3): about 100 ms when none is in the file cache
- * (T5). A view chains reads for more (4.5d).
+ * The most `session_message` index entries one read examines (4.3 step 3). T5 sampled a read at this limit whose
+ * records were not in the file cache at about 100 ms; that is a measurement, not a bound. A view chains reads for more
+ * (4.5d).
  */
 export const walkLimit = 2_000
 /** The most `_acf_user_task` rows one read examines (4.3 step 2). */

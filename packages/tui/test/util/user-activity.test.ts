@@ -6,8 +6,6 @@ import {
   activityLines,
   activityRoom,
   createActivityFeed,
-  FEED_INITIAL,
-  feedAccepts,
   USER_ACTIVITY_CHAIN,
   USER_ACTIVITY_REST,
   type ActivityPage,
@@ -191,27 +189,32 @@ describe("CP-ocp-125 T9: the feed's reads, one per action", () => {
     await fake.calls[2]!.answer(page([5, 4], "c4"))
     expect(shown()).toEqual([5, 4])
     expect(feed.state().stale).toBe(false)
-    expect(feed.state().generation).toBe(2)
+    // Opening, Load older and Show newest each began a chain.
+    expect(feed.state().generation).toBe(3)
   })
 
-  test("the serialized discriminator: a load queued behind a head refresh is dropped unsent; the next continues below the new page", async () => {
+  test("the serialized discriminator: Load older during a refresh supersedes it; the refresh's answer is dropped, the load reads below the shown page, and Show newest is offered after", async () => {
     const { time, fake, feed, shown } = setup(ONE)
     feed.start()
     await fake.calls[0]!.answer(page([100, 99], "c99"))
     feed.trigger()
     await time.advance(750)
-    // The head refresh is in flight on [100, 99]; Load older is queued behind it.
+    // The head refresh is in flight on [100, 99]; Load older is chosen meanwhile and waits for it.
     expect(fake.calls).toHaveLength(2)
     feed.loadOlder()
     expect(fake.calls).toHaveLength(2)
+    expect(feed.state().reading).toBe(true)
     await fake.calls[1]!.answer(page([101, 100], "c100"))
-    expect(shown()).toEqual([101, 100])
-    // The queued load, for the old page, went unsent.
-    expect(fake.calls).toHaveLength(2)
-    feed.loadOlder()
-    expect(fake.calls[2]!.cursor).toBe("c100")
-    await fake.calls[2]!.answer(page([99, 98], "c98"))
-    expect(shown()).toEqual([101, 100, 99, 98])
+    // The refresh is dropped whole; the load is sent next, below the page shown.
+    expect(shown()).toEqual([100, 99])
+    expect(fake.calls.map((call) => call.cursor)).toEqual([undefined, undefined, "c99"])
+    await fake.calls[2]!.answer(page([98, 97], "c97"))
+    expect(shown()).toEqual([100, 99, 98, 97])
+    // The refresh is still owed, and the view is now browsing: its deadline offers Show newest, with no read.
+    expect(time.pending()).toBe(1)
+    await time.advance(750)
+    expect(fake.calls).toHaveLength(3)
+    expect(feed.state().stale).toBe(true)
   })
 
   test("the other order: the deadline fires while a load is in flight; it waits, then offers Show newest with no read", async () => {
@@ -243,7 +246,7 @@ describe("CP-ocp-125 T9: the feed's reads, one per action", () => {
     expect(feed.state().stale).toBe(true)
   })
 
-  test("Show newest and reload drop queued loads", async () => {
+  test("Show newest drops a queued load; a load answered reload rereads from the top", async () => {
     {
       const { time, fake, feed, shown } = setup(ONE)
       feed.start()
@@ -259,35 +262,17 @@ describe("CP-ocp-125 T9: the feed's reads, one per action", () => {
       expect(shown()).toEqual([6, 5])
     }
     {
-      const { time, fake, feed, shown } = setup(ONE)
+      const { fake, feed, shown } = setup()
       feed.start()
-      await fake.calls[0]!.answer(page([4, 3], "c3"))
-      feed.trigger()
-      await time.advance(750)
+      await fake.calls[0]!.answer(run(100, 20))
       feed.loadOlder()
       await fake.calls[1]!.answer({ status: "reload" })
-      expect(fake.calls.map((call) => call.cursor)).toEqual([undefined, undefined, undefined])
-      await fake.calls[2]!.answer(page([5], undefined))
-      expect(shown()).toEqual([5])
+      expect(fake.calls.map((call) => call.cursor)).toEqual([undefined, "c80", undefined])
+      expect(feed.state().reading).toBe(true)
+      await fake.calls[2]!.answer(run(101, 20))
+      expect(shown()).toEqual(Array.from({ length: 20 }, (_, index) => 101 - index))
+      expect(feed.state()).toMatchObject({ head: 1, reading: false })
     }
-  })
-
-  test("reducer-only controls: a stale generation, an old tail cursor, or a head past browsing is not applied", () => {
-    const two = { ...FEED_INITIAL, generation: 3, head: 1, pages: [page([4, 3], "c3"), page([2, 1], "c1")] }
-    const one = { ...FEED_INITIAL, generation: 3, head: 1, pages: [page([4, 3], "c3")] }
-    // Two pages the opening's reads installed are the head: a refresh applies to them.
-    const head = { ...two, head: 2 }
-    expect(feedAccepts(head, { kind: "head", generation: 3 })).toBe(true)
-    expect(feedAccepts(head, { kind: "head", generation: 3, cursor: "c1" })).toBe(true)
-    expect(feedAccepts(head, { kind: "head", generation: 2, cursor: "c1" })).toBe(false)
-    expect(feedAccepts(two, { kind: "load", generation: 2, index: 1, cursor: "c1" })).toBe(false)
-    expect(feedAccepts(two, { kind: "load", generation: 3, index: 0, cursor: "c3" })).toBe(false)
-    expect(feedAccepts(two, { kind: "load", generation: 3, index: 1, cursor: "c0" })).toBe(false)
-    expect(feedAccepts(two, { kind: "load", generation: 3, index: 1, cursor: "c1" })).toBe(true)
-    expect(feedAccepts(two, { kind: "head", generation: 3 })).toBe(false)
-    expect(feedAccepts(one, { kind: "head", generation: 3 })).toBe(true)
-    expect(feedAccepts(one, { kind: "head", generation: 2 })).toBe(false)
-    expect(feedAccepts(two, { kind: "fresh" })).toBe(true)
   })
 
   test("off, a failed read, and an empty page that adds nothing", async () => {
@@ -405,13 +390,14 @@ describe("CP-ocp-125 T9: an action's chain of bounded reads (the T5 ruling)", ()
       const { fake, feed, shown } = setup()
       feed.start()
       await fake.calls[0]!.answer(run(100, 2))
-      // The second read is in flight when Show newest is chosen.
+      // The second read is in flight when Show newest is chosen, which supersedes its chain at once.
       feed.showNewest()
       await fake.calls[1]!.answer(run(98, 2))
-      // It answers into the old pages; the read it queues below them waits behind the fresh one, which is sent next.
+      // Its answer is dropped whole, page and cursor; the fresh read is sent next.
+      expect(shown()).toEqual(times(run(100, 2)))
       expect(fake.calls.map((call) => call.cursor)).toEqual([undefined, "c98", undefined])
       await fake.calls[2]!.answer(run(200, 30))
-      // The fresh head installed a new generation: the old chain's read below c96 is never sent.
+      // The old chain's read below c96 is never sent.
       expect(fake.calls).toHaveLength(3)
       expect(shown()).toEqual(times(run(200, 30)))
       expect(feed.state()).toMatchObject({ generation: 2, head: 1, reading: false })
@@ -428,12 +414,15 @@ describe("CP-ocp-125 T9: an action's chain of bounded reads (the T5 ruling)", ()
     expect(fake.calls[1]!.cursor).toBeUndefined()
     feed.showNewest()
     await fake.calls[1]!.answer(run(101, 2))
-    // The refresh's next read was queued behind the fresh one, and is dropped once that installs.
+    // The refresh was superseded when Show newest was chosen: its answer is dropped, and the fresh read goes next.
+    expect(shown()).toEqual(times(run(100, 30)))
+    expect(fake.calls[2]!.cursor).toBeUndefined()
     await fake.calls[2]!.answer(run(102, 30))
     await flush()
     expect(fake.calls).toHaveLength(3)
     expect(shown()).toEqual(times(run(102, 30)))
-    expect(feed.state().generation).toBe(2)
+    // Opening, the refresh and Show newest each began a chain.
+    expect(feed.state().generation).toBe(3)
   })
 
   test("a refresh rereads the head under the same bounds, installs it in one step, and doesn't say it is reading", async () => {
@@ -468,7 +457,6 @@ describe("CP-ocp-125 T9: an action's chain of bounded reads (the T5 ruling)", ()
     feed.start()
     await fake.calls[0]!.answer(run(100, 30))
     feed.loadOlder()
-    feed.loadOlder()
     await fake.calls[1]!.answer(run(70, 30))
     expect(fake.calls).toHaveLength(2)
     expect(feed.state()).toMatchObject({ head: 1, reading: false })
@@ -477,6 +465,269 @@ describe("CP-ocp-125 T9: an action's chain of bounded reads (the T5 ruling)", ()
     await time.advance(750)
     expect(fake.calls).toHaveLength(2)
     expect(feed.state().stale).toBe(true)
+  })
+})
+
+// The chained-reads re-check (C1-C3): the feed's four rules, each with the schedule the auditor reproduced against it.
+describe("CP-ocp-125 T9: the feed's four rules", () => {
+  const times = (...pages: ActivityPage[]) => pages.flatMap((item) => item.entries.map((entry) => entry.time))
+  const cursors = (fake: ReturnType<typeof service>) => fake.calls.map((call) => call.cursor)
+
+  test("one runner, the latest action wins: a load superseded by Show newest reads no further, whether the reset fails or succeeds (C1)", async () => {
+    for (const reset of ["fails", "succeeds"] as const) {
+      const { time, fake, feed, shown } = setup()
+      feed.start()
+      await fake.calls[0]!.answer(run(200, 20))
+      feed.loadOlder()
+      await fake.calls[1]!.answer(run(180, 20))
+      feed.trigger()
+      await time.advance(750)
+      expect(feed.state().stale).toBe(true)
+      // Load older again, then Show newest while that load is in flight.
+      feed.loadOlder()
+      feed.showNewest()
+      const before = shown()
+      await fake.calls[2]!.answer(run(160, 2))
+      // Its page and its cursor below go with it; the reset is sent next.
+      expect(shown()).toEqual(before)
+      expect(cursors(fake)).toEqual([undefined, "c180", "c160", undefined])
+      if (reset === "fails") {
+        await fake.calls[3]!.fail()
+        expect(feed.state()).toMatchObject({ failed: true, reading: false })
+        expect(shown()).toEqual(before)
+        // Nothing reads on below the old pages, so nothing clears the error; the refresh still owed offers Show
+        // newest again.
+        await time.advance(750)
+        expect(fake.calls).toHaveLength(4)
+        expect(feed.state()).toMatchObject({ failed: true, stale: true })
+      } else {
+        await fake.calls[3]!.answer(run(300, 20))
+        expect(shown()).toEqual(times(run(300, 20)))
+        expect(feed.state()).toMatchObject({ failed: false, stale: false, head: 1, reading: false })
+        // The reset read from the top after the trigger, so no refresh is owed.
+        await time.advance(750)
+        expect(fake.calls).toHaveLength(4)
+      }
+    }
+  })
+
+  test("a superseded chain's failure is dropped too: it neither sets the error nor ends the later chain", async () => {
+    const { fake, feed, shown } = setup()
+    feed.start()
+    await fake.calls[0]!.answer(run(100, 20))
+    feed.loadOlder()
+    feed.showNewest()
+    await fake.calls[1]!.fail()
+    expect(feed.state()).toMatchObject({ failed: false, reading: true })
+    await fake.calls[2]!.answer(run(101, 20))
+    expect(shown()).toEqual(times(run(101, 20)))
+    expect(feed.state()).toMatchObject({ failed: false, reading: false })
+  })
+
+  test("a superseded refresh never installs, whether its answer ended it or read on (C1, at the feed's seam)", async () => {
+    for (const last of [true, false]) {
+      const { time, fake, feed, shown } = setup()
+      feed.start()
+      await fake.calls[0]!.answer(run(100, 20))
+      feed.trigger()
+      await time.advance(750)
+      await fake.calls[1]!.answer(run(101, 2))
+      expect(fake.calls[2]!.cursor).toBe("c99")
+      feed.showNewest()
+      await fake.calls[2]!.answer(run(99, 1, last))
+      expect(shown()).toEqual(times(run(100, 20)))
+      expect(cursors(fake)).toEqual([undefined, undefined, "c99", undefined])
+      await fake.calls[3]!.answer(run(102, 1, true))
+      expect(shown()).toEqual([102])
+      expect(fake.calls).toHaveLength(4)
+    }
+  })
+
+  test("a refresh stays owed: one superseded by a load that fails runs after it, and a trigger meanwhile owes exactly one more (C2)", async () => {
+    for (const during of [true, false]) {
+      const { time, fake, feed, shown } = setup()
+      feed.start()
+      await fake.calls[0]!.answer(run(100, 20))
+      feed.trigger()
+      await time.advance(750)
+      // The refresh reads from the top; Load older supersedes it, and fails.
+      feed.loadOlder()
+      await fake.calls[1]!.answer(run(101, 2))
+      await fake.calls[2]!.fail()
+      expect(cursors(fake)).toEqual([undefined, undefined, "c80"])
+      expect(feed.state().failed).toBe(true)
+      // The refresh is still owed: the load's end armed it.
+      expect(time.pending()).toBe(1)
+      await time.advance(750)
+      expect(fake.calls).toHaveLength(4)
+      // A delivery while it reads, after the snapshot it reads from.
+      if (during) feed.trigger()
+      expect(time.pending()).toBe(0)
+      await fake.calls[3]!.answer(run(102, 20))
+      expect(shown()).toEqual(times(run(102, 20)))
+      expect(feed.state().failed).toBe(false)
+      if (!during) {
+        // The control: nothing heard meanwhile, so nothing is owed.
+        expect(time.pending()).toBe(0)
+        await time.advance(2000)
+        expect(fake.calls).toHaveLength(4)
+        continue
+      }
+      expect(time.pending()).toBe(1)
+      await time.advance(750)
+      expect(fake.calls).toHaveLength(5)
+      await fake.calls[4]!.answer(run(103, 20))
+      expect(time.pending()).toBe(0)
+      await time.advance(2000)
+      expect(fake.calls).toHaveLength(5)
+    }
+  })
+
+  test("the control: a superseding load that succeeds leaves the view browsing, and the owed refresh offers Show newest", async () => {
+    const { time, fake, feed } = setup()
+    feed.start()
+    await fake.calls[0]!.answer(run(100, 20))
+    feed.trigger()
+    await time.advance(750)
+    feed.loadOlder()
+    await fake.calls[1]!.answer(run(101, 2))
+    await fake.calls[2]!.answer(run(80, 20))
+    expect(time.pending()).toBe(1)
+    await time.advance(750)
+    expect(fake.calls).toHaveLength(3)
+    expect(feed.state().stale).toBe(true)
+  })
+
+  test("a refresh that fails waits for the next trigger, not a retry; one heard while it ran rereads after it", async () => {
+    const { time, fake, feed } = setup()
+    feed.start()
+    await fake.calls[0]!.answer(run(100, 20))
+    feed.trigger()
+    await time.advance(750)
+    await fake.calls[1]!.fail()
+    expect(feed.state()).toMatchObject({ failed: true, reading: false })
+    expect(time.pending()).toBe(0)
+    await time.advance(5000)
+    expect(fake.calls).toHaveLength(2)
+    // A trigger, such as the reconnect, rereads.
+    feed.trigger()
+    await time.advance(750)
+    expect(fake.calls).toHaveLength(3)
+    feed.trigger()
+    await fake.calls[2]!.fail()
+    expect(time.pending()).toBe(1)
+    await time.advance(750)
+    expect(fake.calls).toHaveLength(4)
+    await fake.calls[3]!.answer(run(101, 20))
+    expect(feed.state().failed).toBe(false)
+    expect(time.pending()).toBe(0)
+  })
+
+  test("every read counts against the action's bound, restarts after reload included: stale cursors stop it at ten (C3)", async () => {
+    const { fake, feed, shown } = setup()
+    feed.start()
+    for (let n = 0; n < 5; n++) {
+      await fake.calls[n * 2]!.answer(run(100 + n, 1))
+      await fake.calls[n * 2 + 1]!.answer({ status: "reload" })
+    }
+    // The tenth read answered reload: the action keeps what it shows, with Load older to try again.
+    expect(fake.calls).toHaveLength(10)
+    expect(cursors(fake)).toEqual([
+      undefined,
+      "c99",
+      undefined,
+      "c100",
+      undefined,
+      "c101",
+      undefined,
+      "c102",
+      undefined,
+      "c103",
+    ])
+    expect(shown()).toEqual([104])
+    expect(feed.state()).toMatchObject({ reading: false, added: true, head: 1 })
+    expect(feed.state().pages.at(-1)!.cursor).toBe("c103")
+  })
+
+  test("the control: an early reload restarts from the top and the action ends as usual", async () => {
+    const { fake, feed, shown } = setup()
+    feed.start()
+    await fake.calls[0]!.answer(run(100, 2))
+    await fake.calls[1]!.answer({ status: "reload" })
+    expect(cursors(fake)).toEqual([undefined, "c98", undefined])
+    expect(feed.state().reading).toBe(true)
+    await fake.calls[2]!.answer(run(101, 20))
+    expect(fake.calls).toHaveLength(3)
+    expect(shown()).toEqual(times(run(101, 20)))
+    expect(feed.state()).toMatchObject({ reading: false, head: 1 })
+  })
+
+  test("a refresh's reload restarts out of sight, and the shown list changes only when its reads are complete (C3)", async () => {
+    const { time, fake, feed, shown } = setup()
+    feed.start()
+    await fake.calls[0]!.answer(run(100, 2, true))
+    feed.trigger()
+    await time.advance(750)
+    await fake.calls[1]!.answer(run(101, 2))
+    await fake.calls[2]!.answer({ status: "reload" })
+    expect(feed.state().reading).toBe(false)
+    expect(fake.calls[3]!.cursor).toBeUndefined()
+    await fake.calls[3]!.answer(run(102, 1))
+    expect(shown()).toEqual([100, 99])
+    expect(feed.state().reading).toBe(false)
+    await fake.calls[4]!.answer(run(101, 2, true))
+    expect(shown()).toEqual([102, 101, 100])
+    expect(cursors(fake)).toEqual([undefined, undefined, "c99", undefined, "c101"])
+  })
+
+  test("a refresh whose bound runs out after a restart installs nothing and stays owed; without a restart it installs", async () => {
+    {
+      const { time, fake, feed, shown } = setup()
+      feed.start()
+      await fake.calls[0]!.answer(run(100, 2, true))
+      feed.trigger()
+      await time.advance(750)
+      await fake.calls[1]!.answer(run(101, 1))
+      await fake.calls[2]!.answer({ status: "reload" })
+      // The refresh's reads are calls 1 to 10: the restart's pass gets the eight left.
+      for (let index = 3; index < 11; index++) await fake.calls[index]!.answer(run(110 - index, 1))
+      expect(fake.calls).toHaveLength(11)
+      expect(shown()).toEqual([100, 99])
+      expect(time.pending()).toBe(0)
+      // Still owed: the next trigger rereads.
+      feed.trigger()
+      await time.advance(750)
+      expect(fake.calls).toHaveLength(12)
+      expect(fake.calls[11]!.cursor).toBeUndefined()
+    }
+    {
+      const { time, fake, feed, shown } = setup()
+      feed.start()
+      for (let index = 0; index < 10; index++) await fake.calls[index]!.answer(run(100 - index, 1))
+      feed.trigger()
+      await time.advance(750)
+      for (let index = 10; index < 20; index++) await fake.calls[index]!.answer(run(111 - index, 1))
+      expect(fake.calls).toHaveLength(20)
+      expect(shown()).toEqual([101, 100, 99, 98, 97, 96, 95, 94, 93, 92])
+      expect(feed.state().head).toBe(10)
+    }
+  })
+
+  test("a failure belongs to the chain that met it: the next action clears it when chosen", async () => {
+    const { fake, feed, shown } = setup()
+    feed.start()
+    await fake.calls[0]!.fail()
+    expect(feed.state()).toMatchObject({ failed: true, reading: false, status: "loading" })
+    feed.showNewest()
+    expect(feed.state()).toMatchObject({ failed: false, reading: true })
+    await fake.calls[1]!.answer(run(100, 20))
+    feed.loadOlder()
+    await fake.calls[2]!.fail()
+    expect(feed.state().failed).toBe(true)
+    feed.loadOlder()
+    expect(feed.state().failed).toBe(false)
+    await fake.calls[3]!.answer(run(80, 20))
+    expect(shown()).toEqual(times(run(100, 20), run(80, 20)))
   })
 })
 

@@ -2592,6 +2592,136 @@ test("T9: an agent switch alone rereads and relabels (audit S2)", async () => {
   expect({ reads: reads(), streams: streams() }).toEqual({ reads: before.reads + 1, streams: before.streams })
 })
 
+// The chained-reads re-check's two app-level witnesses (C3, then C1), held to the feed's rules.
+test("T9: a refresh whose cursor goes stale rereads out of sight, and the list changes only once its reads are complete", async () => {
+  const sawStale = Promise.withResolvers<void>()
+  const releaseStale = Promise.withResolvers<void>()
+  const sawRetry = Promise.withResolvers<void>()
+  const releaseRetry = Promise.withResolvers<void>()
+  const sawRest = Promise.withResolvers<void>()
+  const releaseRest = Promise.withResolvers<void>()
+  const heads = { count: 0 }
+  const setup = await activityApp({
+    activity: async (cursor) => {
+      if (cursor === undefined) {
+        heads.count += 1
+        if (heads.count === 1) return activityPage([typed(100, "Previously visible answer")])
+        if (heads.count === 2) return activityPage([typed(101, "Buffered refresh only")], "stale-head")
+        sawRetry.resolve()
+        await releaseRetry.promise
+        return activityPage([typed(102, "Reread from the top")], "rest-of-head")
+      }
+      if (cursor === "stale-head") {
+        sawStale.resolve()
+        await releaseStale.promise
+        return { status: "reload" }
+      }
+      if (cursor === "rest-of-head") {
+        sawRest.resolve()
+        await releaseRest.promise
+        return activityPage([typed(100, "Previously visible answer")])
+      }
+      throw new Error(`Unexpected cursor ${cursor}`)
+    },
+  })
+  await using app = setup.app
+  const unchanged = async () => {
+    for (let pass = 0; pass < 3; pass++) await app.renderOnce()
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Previously visible answer")
+    expect(frame).not.toContain("Buffered refresh only")
+    expect(frame).not.toContain("Reread from the top")
+    expect(frame).not.toContain(USER_ACTIVITY_READING)
+  }
+  try {
+    await app.waitForFrame(
+      (frame) => frame.includes("Previously visible answer") && frame.includes(USER_ACTIVITY_END),
+      { maxPasses: 300 },
+    )
+    emit(app, "session.inbox.delivered", { sessionID: "ses_far", inboxID: "msg_chain_probe" }, 701)
+    await sawStale.promise
+    await unchanged()
+    releaseStale.resolve()
+    // The reload restarts the refresh from the top, still out of sight.
+    await sawRetry.promise
+    await unchanged()
+    releaseRetry.resolve()
+    await sawRest.promise
+    await unchanged()
+    releaseRest.resolve()
+    const done = await app.waitForFrame((frame) => frame.includes("Reread from the top"), { maxPasses: 300 })
+    expect(done).toContain("Previously visible answer")
+    expect(done).not.toContain("Buffered refresh only")
+    expect(done).not.toContain(USER_ACTIVITY_READING)
+    expect(setup.fake.state.activity).toEqual([undefined, undefined, "stale-head", undefined, "rest-of-head"])
+  } finally {
+    releaseStale.resolve()
+    releaseRetry.resolve()
+    releaseRest.resolve()
+  }
+})
+
+test("T9: Show newest supersedes a held Load older when chosen; if Show newest fails, nothing reads on below and the error stays", async () => {
+  const sawHeld = Promise.withResolvers<void>()
+  const releaseHeld = Promise.withResolvers<void>()
+  const many = (top: number, text: string) =>
+    Array.from({ length: 20 }, (_, index) => typed(top - index, index === 0 ? text : ""))
+  const heads = { count: 0 }
+  const setup = await activityApp(
+    {
+      activity: async (cursor) => {
+        if (cursor === undefined) {
+          heads.count += 1
+          if (heads.count === 1) return activityPage(many(400, "First action"), "first-tail")
+          return json({ message: "reset unavailable" }, { status: 500 })
+        }
+        if (cursor === "first-tail") return activityPage(many(380, "Older action"), "held-tail")
+        if (cursor === "held-tail") {
+          sawHeld.resolve()
+          await releaseHeld.promise
+          return activityPage([typed(359, "Superseded load")], "ghost-tail")
+        }
+        if (cursor === "ghost-tail") return activityPage([typed(358, "Superseded continuation")])
+        throw new Error(`Unexpected cursor ${cursor}`)
+      },
+    },
+    { width: 120, height: 106 },
+  )
+  await using app = setup.app
+  const reads = () => setup.fake.state.activity
+  try {
+    await app.waitForFrame((frame) => frame.includes("First action"), { maxPasses: 300 })
+    // Onto Load older: the opening found entries, so it reads on.
+    app.mockInput.pressKey("END")
+    await app.waitFor(() => reads().includes("first-tail"), { maxPasses: 300 })
+    emit(app, "session.inbox.delivered", { sessionID: "ses_far", inboxID: "msg_chain_probe" }, 702)
+    app.mockInput.pressKey("HOME")
+    await app.waitForFrame((frame) => frame.includes("Show newest"), { maxPasses: 300 })
+    // Load older again, held, then Show newest while it is.
+    app.mockInput.pressKey("END")
+    await sawHeld.promise
+    app.mockInput.pressKey("HOME")
+    await app.waitForFrame((frame) => frame.includes("Show newest"), { maxPasses: 300 })
+    app.mockInput.pressEnter()
+    await app.waitForFrame((frame) => !frame.includes("Show newest"), { maxPasses: 300 })
+    expect(reads()).toEqual([undefined, "first-tail", "held-tail"])
+    releaseHeld.resolve()
+    const failed = await app.waitForFrame(
+      (frame) => frame.includes(USER_ACTIVITY_FAILED) && !frame.includes(USER_ACTIVITY_READING),
+      { maxPasses: 300 },
+    )
+    expect(failed).not.toContain("Superseded load")
+    // The held load's answer was dropped with its cursor: nothing reads on, and nothing clears the error.
+    await quiet(app, () => reads().length)
+    expect(reads()).toEqual([undefined, "first-tail", "held-tail", undefined])
+    const after = app.captureCharFrame()
+    expect(after).toContain(USER_ACTIVITY_FAILED)
+    expect(after).not.toContain("Superseded")
+  } finally {
+    releaseHeld.resolve()
+  }
+})
+
 test("T10: User Activity is a command that opens the window on its view, with no default key", async () => {
   expect(TuiKeybind.defaultValue("session.user_activity")).toBe("none")
   const fake = server({ activity: () => activityPage([typed(200, "From the palette")]) })

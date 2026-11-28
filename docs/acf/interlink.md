@@ -140,18 +140,21 @@ name. → shows the whole message, up to 4,000 characters, as far as the window 
 line, `… the rest opens in the session (Enter)`, says when there is more. Enter opens the session at the message, or at
 the call for a form answer, never in reply mode.
 
-Each request to the service examines at most 2,000 stored messages and 500 User Task rows. That limits how long one
-request holds the service, which runs every session on one thread, to about a tenth of a second even when nothing it
-reads is in memory. So opening the view, and *Load older*, each make up to 10 requests in turn, stopping once about 20
-entries are found or the log ends, and the service runs other sessions between them; the last row says *Reading older
-activity…* meanwhile. *Read back to <time>. Load older* then says how far the reads reached. Moving onto that row reads
-on only when the last *Load older* found entries; Enter always does. *No older recorded activity* marks the end.
+Each request to the service examines at most 2,000 stored messages and 500 User Task rows. That bounds how much one
+request reads while it holds the service, which runs every session on one thread, and the service can run other
+sessions between requests. (On one large history, a request whose records were not in memory took about a tenth of a
+second: a sample, not a promise.) So opening the view, *Load older* and *Show newest* each make up to 10 requests in
+turn, stopping after the page that brings the entries found to 20 or more, or at the end of the log; choosing one stops
+the reads of any chosen before it. The last row says *Reading older activity…* meanwhile. *Read back to <time>. Load
+older* then says how far the reads reached. Moving onto that row reads on only when the reads that last ended found
+entries; Enter always does. *No older recorded activity* marks the end.
 
 While the view shows only what it read on opening, it reads that again, with the same limits, shortly after any
 message is delivered in any session, after an undo is staged, cleared or committed, after a session is renamed, moved,
 archived, unarchived, deleted or switched to another agent, when a User Task changes, and on a reconnect; it shows the
-result once that is complete. With older entries loaded by *Load older*, it shows *Newer activity may be
-listed · Show newest* instead, and reads nothing until you choose it.
+result once that is complete. If those reads fail, the view says so; if they stop short, after a changed record sent
+them back to the top, the list stays as it was. Either way the next change reads again. With older entries loaded by
+*Load older*, it shows *Newer activity may be listed · Show newest* instead, and reads nothing until you choose it.
 
 Like the list, the view reads the stored records on each request, and nothing is copied into a separate store, so undo,
 delete, fork and archive need no repair: an undone message leaves the log as it leaves the transcript, the copies a fork
