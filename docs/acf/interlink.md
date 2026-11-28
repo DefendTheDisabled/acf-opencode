@@ -140,13 +140,14 @@ name. → shows the whole message, up to 4,000 characters, as far as the window 
 line, `… the rest opens in the session (Enter)`, says when there is more. Enter opens the session at the message, or at
 the call for a form answer, never in reply mode.
 
-Each request to the service examines at most 2,000 stored messages and 500 User Task rows. That bounds how much one
+Each request to the service examines at most 1,500 stored messages and 500 User Task rows. That bounds how much one
 request reads while it holds the service, which runs every session on one thread, and the service can run other
-sessions between requests. (On one large history, a request whose records were not in memory took about a tenth of a
-second: a sample, not a promise.) So opening the view, *Load older* and *Show newest* each make up to 10 requests in
-turn, stopping after the page that brings the entries found to 20 or more, or at the end of the log; choosing one stops
-the reads of any chosen before it. The last row says *Reading older activity…* meanwhile. *Read back to <time>. Load
-older* then says how far the reads reached. Moving onto that row reads on only when the last action found entries,
+sessions between requests. (On one large history, requests of 2,000 whose records were not in memory took 80-150 ms;
+the limit is set from that cost per record, a fit, not a promise.) So opening the view, *Load older* and *Show newest*
+each make up to 10 requests in turn, reaching back at most 15,000 stored messages, and stop after the page that
+brings the entries found to 20 or more, or at the end of the log; choosing one stops the reads of any chosen before
+it. The last row says *Reading older activity…* meanwhile. *Read back to <time>. Load older* then says how far the
+reads reached. Moving onto that row reads on only when the last action found entries,
 counting from its latest restart if a changed record sent it back to the top, or when the last refresh that changed the
 list found some; Enter always does. *No older recorded activity* marks the end.
 

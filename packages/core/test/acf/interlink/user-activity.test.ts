@@ -549,12 +549,15 @@ describe("CP-ocp-125 T5: plans, visits and paging", () => {
           const where = yield* location(dir, config())
           const s = yield* party(where, "principal")
           const time = Date.now() + 100_000
-          // The walk covers the newest `walkLimit` of these records, n = 38 and up; every 40th is a match, 50 in all.
+          // The walk covers the newest `walkLimit` of these records, n = 38 and up; every `walkLimit / 50`th is a
+          // match, 50 in all.
           const count = AcfUserActivity.walkLimit + 37
           const every = AcfUserActivity.walkLimit / 50
           yield* tie({ session: s.session.id, prefix: "tie", time, count, every })
           const top = Math.floor(count / every) * every
           const expected = Array.from({ length: 50 }, (_, index) => `tie ${top - index * every}`)
+          // Every match, read on to the end: when `every` is under 37, the records below the first walk hold one more.
+          const all = Array.from({ length: Math.floor(count / every) }, (_, index) => `tie ${top - index * every}`)
 
           const one = page(yield* timed("50 entries over the tie", read()))
           expect(one.entries.map(label)).toEqual(expected)
@@ -567,7 +570,7 @@ describe("CP-ocp-125 T5: plans, visits and paging", () => {
           const found = yield* pages(10)
           for (const value of found) expect(value.spent.candidates).toBeLessThanOrEqual(AcfUserActivity.walkLimit)
           expect(found.slice(0, 5).map((value) => value.entries.length)).toEqual([10, 10, 10, 10, 10])
-          expect(found.flatMap((value) => value.entries).map(label)).toEqual(expected)
+          expect(found.flatMap((value) => value.entries).map(label)).toEqual(all)
           expect(found.slice(0, 5).every((value) => value.through === time)).toBe(true)
         }),
       ),
