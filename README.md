@@ -520,7 +520,11 @@ details](docs/acf/platform-status.md), and the repository's three type checks: `
 `bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `97dae3ee05`, except in eight packages:
 `client` at `a6df360530`, `script` at `38abfe444f`, `schema` at `f60cbfe9e5`, and `core`, `cli`, `server`, `sdk` and
 `tui` at `f60cbfe9e5` on Windows and at `20515cb9ce` on Linux, whose packages are the same. Each package's folder is the
-same at the commit its suite ran at as in this release. After `f60cbfe9e5`, this release changes no package's folder:
+same at the commit its suite ran at as in this release, except that, when the history was rewritten for publication,
+the commit IDs named in 15 files of the tests of `core`, `server` and `tui` were changed to the new IDs: in comments,
+one test's name, two test constants and one test fixture. The 14 test files among them ran on the tree before that
+change and at `ee3120f8ef`, and all 180 of their tests passed at both, on Windows and on Linux. Apart from that, after
+`f60cbfe9e5` this release changes no package's folder:
 it changes the launcher (`acf/launcher`), which now also refuses `acf update`, and the bundled Interlink client
 (`acf/skills/sub-instance-interlink`), which by default now puts new test homes under the work folder, and adds
 documentation. For
@@ -531,18 +535,16 @@ warning shown when OpenCode undoes a plugin's change to a request (`src/session/
 system temporary folder are checked (`src/file-access.ts`). None of those eight packages declares a dependency on
 `@opencode/core`, directly or through another package. The tests of two of them, `client` and `gui-plugins`, use Core,
 but none of those tests imports OpenCode 1.x history, exercises the changed Interlink rules, shows that warning or
-exercises Core's changed check of reads under the temporary folder. `bun run typecheck:tsc` and `bun run typecheck` ran
-at `f60cbfe9e5`. `bun run typecheck:acf`, which checks the launcher and the bundled skills, also ran on the code that
-changed after it: the skills check passed with this release's Interlink client at `486c542c9c` on Windows and Linux,
-and the launcher check with this release's launcher at `2482d2413f` on Windows. The test counts are the pass, fail and
-skip totals Bun prints for each package, added up.
+exercises Core's changed check of reads under the temporary folder. The three type checks ran at `ee3120f8ef`, whose
+code this release carries; `bun run typecheck:acf` checks the launcher and the bundled skills. The test counts are the
+pass, fail and skip totals Bun prints for each package, added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
 | Windows  | 16,439 |   13 | 1,182 |
 | Linux    | 17,224 |    3 |   406 |
 
-Type-check results at `f60cbfe9e5`:
+Type-check results at `ee3120f8ef`:
 
 | Type check              | Windows                | Linux                  |
 | ----------------------- | ---------------------- | ---------------------- |
@@ -559,7 +561,7 @@ plain text. On Linux, the 3 failures are upstream tests that fail only when run 
 
 [Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including
 tests that fail intermittently in full Windows runs, and the launcher's own tests. The bundled Interlink client's nine
-test files, which are not in these counts, ran again at `486c542c9c`, the client this release carries: on Windows 501
+test files, which are not in these counts, ran again at `ee3120f8ef`, whose client this release carries: on Windows 501
 tests passed and 33 were skipped, and on Linux 417 passed and 117 were skipped, with none failed on either. See [The
 bundled Interlink client](docs/acf/interlink-client.md#how-it-was-tested) for earlier suite results and its separate
 checks of test homes and viewers.
@@ -576,8 +578,10 @@ Releases are named after the upstream OpenCode release they build on, for exampl
 release on OpenCode v2.2.5. When ACF moves to a newer upstream release, each change is checked again on the new
 base: some are carried forward and retested, and some are retired because upstream now does the same thing.
 
-ACF's commits are published as they were made, on top of OpenCode's history. Their messages cite ACF's internal
-change proposals and coordination records, which are not all public.
+ACF's commits are published on top of OpenCode's history as they were made, except that before the first public push
+one commit message and one test comment were reworded to remove private usage details, which changed the IDs of that
+commit and of the commits built on it. Their messages cite ACF's internal change proposals and coordination records,
+which are not all public.
 
 Report problems with ACF's changes in this repository's
 [issues](https://github.com/DefendTheDisabled/acf-opencode/issues). If a problem also happens in upstream OpenCode,
