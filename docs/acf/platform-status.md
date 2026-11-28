@@ -9,20 +9,22 @@ results; [The bundled Interlink client](interlink-client.md#how-it-was-tested) d
 its package directory, with JUnit reporting, in a fresh clone installed with `bun install --frozen-lockfile`. Each run
 had its own home, temporary, configuration and data folders and its own database, and no model-provider credentials. The
 README counts one run of each of those packages (the counted run below), at the commit the README names for it, and its
-counts are the totals Bun prints for that package. After the last changes to `packages/core` (the text of one warning
-and how reads under the system temporary folder are checked), `core` and the four other counted packages with a
+counts are the totals Bun prints for that package. After the last changes in `packages/core/src` (the text of one
+warning and how reads under the system temporary folder are checked), `core` and the four other counted packages with a
 declared dependency on it, directly or through another package (`cli`, `server`, `sdk` and `tui`), ran again, at
 `f60cbfe9e5` on Windows and at `20515cb9ce` on Linux (the packages are the same at both); `schema`, whose tests changed,
-ran again at `f60cbfe9e5`. The other counted suites keep their earlier runs. Some of those suites' tests still use Core:
+ran again at `f60cbfe9e5`. When the history was rewritten for publication, the commit IDs named in 15 files of the
+tests of `core`, `server` and `tui` changed to the new IDs (see the README); the 14 test files among them ran on the
+tree before that change and at `ee3120f8ef`, and all 180 of their tests passed at both, on Windows and on Linux. The
+other counted suites keep their earlier runs. Some of those suites' tests still use Core:
 `client` starts a real server, without native Interlink, for its event-stream tests, and its Interlink contact tests use
 stub responses; a `gui-plugins` test imports a Core test helper. None of them imports OpenCode 1.x history (the server's
 start-up check finds no 1.x sessions in a test's new database), exercises the changed contact rules, shows the changed
 warning or exercises Core's changed check of reads under the system temporary folder. The two package checks,
-`typecheck:tsc` and `typecheck`, ran at `f60cbfe9e5` through Turbo, with `--continue` so that one failing package did
-not stop the others. `typecheck:acf` runs the launcher's and the bundled skills' checks directly with Bun. The only
-code that changes after `f60cbfe9e5` is outside the packages: the skills check passed with this release's Interlink
-client at `486c542c9c` on Windows and Linux, and the launcher check with this release's launcher at `2482d2413f` on
-Windows. Failures were compared by test name across runs, and the tests that failed in every run were also run on
+`typecheck:tsc` and `typecheck`, ran at `ee3120f8ef` through Turbo, with `--continue` so that one failing package did
+not stop the others, and without Turbo's cache. `typecheck:acf` runs the launcher's and the bundled skills' checks
+directly with Bun; at `ee3120f8ef`, whose launcher and Interlink client this release carries, both passed on Windows
+and Linux. Failures were compared by test name across runs, and the tests that failed in every run were also run on
 upstream OpenCode v2.2.5.
 
 **Windows:**
@@ -96,21 +98,18 @@ two Bun versions at the same commit; the figures in the README use Bun 1.4.4 onl
 [Requirements](../../README.md#requirements) for which commands check the Bun version. Bun 1.4.2 also lacks `bun check`,
 which `bun run typecheck` uses.
 
-In a shallow clone, 2 tests that compare a file with an earlier ACF commit are skipped. The Linux runs used a shallow
-clone, so these 2 are among its skips.
+2 tests that compare a file with an earlier ACF commit are skipped when that commit is missing. The counted Linux runs
+used a shallow clone that lacked it, so these 2 are among its skips.
 
 **Launcher:** the launcher (`acf/launcher`) has its own tests, which run against fixture builds rather than this
-repository's packages. On the launcher this release carries, run at `2482d2413f` (`acf/launcher` tree `f02f377abb`),
-they pass on Windows 10 (108 passed, 3 skipped, tests for Linux only), and each of the 93 of 99 deliberately altered
-copies of the launcher that apply on Windows made a test fail there. On Ubuntu 24.04 under WSL 2 they last ran at
-`f60cbfe9e5` (`acf/launcher` tree `db305d51a1`), before the launcher added the refusal of `acf update` and read
-OpenCode's command past options that take a value: 108 passed and 1 was skipped, a Windows-only test, and each of the
-94 of 95 altered copies that applied on Linux then made a test fail (that check ran at `20515cb9ce`, whose launcher is
-the same and whose tests differ only in a time limit). An earlier Windows run at `f60cbfe9e5`, made while the
-launcher's tests also ran in WSL on the same computer, recorded 31 failures, mostly of fixture services that exited
-before they were ready; the rerun with WSL idle passed. On WSL, the run at `20515cb9ce` passed every test it ran and
-then timed out in the file's final clean-up hook; at `f60cbfe9e5`, that hook gets 120 seconds. A separate
-qualification on a real build at `f60cbfe9e5` repeated every check of the one first made at `97dae3ee05`; the launcher's later changes
+repository's packages. On the launcher this release carries, run at `ee3120f8ef` (`acf/launcher` tree `209e7f76fe`),
+they pass on Windows 10 (108 passed, 3 skipped, tests for Linux only) and on Ubuntu 24.04 under WSL 2 (110 passed, 1
+skipped, a test for Windows only). Each of the 93 of 99 deliberately altered copies of the launcher that apply on
+Windows, and each of the 98 that apply on Linux, made a test fail there. An earlier Windows run at `f60cbfe9e5`, made
+while the launcher's tests also ran in WSL on the same computer, recorded 31 failures, mostly of fixture services that
+exited before they were ready; the rerun with WSL idle passed. On WSL, the run at `20515cb9ce` passed every test it ran
+and then timed out in the file's final clean-up hook; at `f60cbfe9e5`, that hook gets 120 seconds. A separate
+qualification on a real build at `f60cbfe9e5` repeated every check of the one first made at `97dae3ee05`; the launcher's later code changes
 only change how `acf` reads its own arguments before it starts anything, and the text of that refusal, and the
 qualification was not repeated for them. On each platform it
 installed the launcher; adopted a home made by the first-run guide's manual steps, keeping its sessions and a saved
