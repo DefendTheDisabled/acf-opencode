@@ -39,6 +39,7 @@ import { ContextOwnership } from "@opencode/core/acf/context/ownership"
 import { ContextHandover } from "@opencode/core/acf/context/handover"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextFixture } from "./acf/context/fixture"
+import { registerCacheAnchorTests } from "./acf/context/cache-anchor-runner"
 import { registerWithdrawTests } from "./acf/notice/withdraw-runner"
 import { template as contextTemplate } from "./acf/context/suite"
 import { Database } from "@opencode/core/database/database"
@@ -12072,3 +12073,5 @@ registerWithdrawTests({
   providerUnavailable,
   continuationRejected,
 })
+
+registerCacheAnchorTests({ scenario, sessionID })
