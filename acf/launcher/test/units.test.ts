@@ -258,9 +258,10 @@ describe("the command OpenCode reads from acf's arguments", () => {
     const long: string[] = []
     const short: string[] = []
     // Every flag that is not Boolean takes a value. The global settings are declared before Root, which uses them.
+    // `Flag` must stand alone: GlobalFlag.Setting("print-logs") names a setting, not the flag's type.
     for (const text of [source.slice(0, start), root]) {
       let valued = false
-      for (const match of text.matchAll(/Flag\.withAlias\("(\w)"\)|Flag\.([A-Z]\w*)\("([\w-]+)"/g)) {
+      for (const match of text.matchAll(/(?<!\w)Flag\.withAlias\("(\w)"\)|(?<!\w)Flag\.([A-Z]\w*)\("([\w-]+)"/g)) {
         if (match[1] !== undefined) {
           if (valued) short.push(match[1])
           continue
