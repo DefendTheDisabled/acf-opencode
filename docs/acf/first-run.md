@@ -79,8 +79,8 @@ folder.
 
 On Linux, `acf service stop` (and `restart`) need `lsof`: OpenCode uses it to confirm which process listens on the
 service's port, and without it refuses to stop the service. Do not use `acf upgrade` or its other name, `acf update`:
-from a clone it would install or update upstream OpenCode beside ACF, not ACF. To update, check out a newer release in
-your clone and install its packages, with ACF's service stopped.
+from a clone it can install or update a separate copy of upstream OpenCode, but does not update ACF. To update, check
+out a newer release in your clone and install its packages, with ACF's service stopped.
 
 To add ACF's plugins to this home, follow each plugin's README and put its `plugins` entry in this home's
 `opencode.jsonc`, the file the registration step above created in the config folder that `acf debug paths` prints, while

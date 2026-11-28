@@ -29,7 +29,7 @@ guide's steps, its `OPENCODE_DB` line included. Without that line the home's dat
 
 | Command | What it does |
 | --- | --- |
-| `acf [OpenCode arguments]` | Runs the current build in the folder you are in, with your arguments unchanged: OpenCode reads no folder, `.` or a relative path from there, including a folder given before `--session` (the ISC console's form). The arguments include OpenCode's own service commands (`acf service stop`, `restart`, `set`, `pair`, ...): those act on this home's service through OpenCode's own checks, as they would without the launcher. While a switch runs, `acf` waits; while a switch is interrupted, it refuses; it also refuses when the launcher's Bun is outside the range the current build declares (_Installing_). `acf upgrade` and its other name, `acf update`, refuse, also after options such as `--print-logs` or `--server <url>`: OpenCode's upgrade command would install or update upstream OpenCode beside ACF, not ACF. ACF's updater is `acf-update`, with a hyphen: update ACF with `prepare` and `apply`. |
+| `acf [OpenCode arguments]` | Runs the current build in the folder you are in, with your arguments unchanged: OpenCode reads no folder, `.` or a relative path from there, including a folder given before `--session` (the ISC console's form). The arguments include OpenCode's own service commands (`acf service stop`, `restart`, `set`, `pair`, ...): those act on this home's service through OpenCode's own checks, as they would without the launcher. While a switch runs, `acf` waits; while a switch is interrupted, it refuses; it also refuses when the launcher's Bun is outside the range the current build declares (_Installing_). `acf upgrade` and its other name, `acf update`, refuse, also after options such as `--print-logs` or `--server <url>`: OpenCode's upgrade command can install or update a separate copy of upstream OpenCode, but does not update ACF. ACF's updater is `acf-update`, with a hyphen: update ACF with `prepare` and `apply`. |
 | `acf-update stop` | Stops ACF's service the way a switch does (below): only a service it identifies as this home's. It also works while a switch is interrupted. Exit 0: it stopped the service and confirmed it ended, or no service is running and no ACF window or OpenCode command of this home is open. After a stop it also names any such window or command still open, since one can start the service again; that last check is best effort, and a failure of it is reported. Exit 3, not confirmed: it could not issue the stop or confirm its result (for example when the launcher's Bun cannot be started), or no service is running but such a window or command is open, or a service appeared while it checked; it names what it found. Exit 1: it refused before issuing any stop, for example because it cannot identify the running service as this home's or a step of an interrupted switch is still running. |
 | `acf-update install <release>` | Sets up the launcher home. Run it from your clone: `bun --no-env-file --no-install acf/launcher/launcher.ts install <release> [--home <folder>] [--fresh]`. |
 | `acf-update prepare <ref> [--note <text>] [--yes]` | Checks a release tag, or any branch or commit of your clone, out into the slot not in use, installs its packages and starts it once in a throwaway folder. You can keep working meanwhile. |
@@ -320,6 +320,12 @@ loaded.
 5. Delete the home and, in your clone, run `git worktree prune` so Git forgets the slots. `prune` also forgets any other
    worktree of the clone whose folder is missing, such as one on a drive that is not connected: connect such drives
    first. If you added the home to your `PATH`, remove that entry.
+
+Use the steps above, not OpenCode's own `acf uninstall`, to remove the launcher. Run through the launcher, `acf uninstall`
+finds no OpenCode installation to remove (it says it could not detect the installation method), so it removes no
+package and leaves any other OpenCode on the computer alone. If you go on, it tries to close the persistent terminals
+and stop the services registered in this home, then clears this home's `cache/opencode` folder. It leaves the launcher,
+its builds, the database and the configuration in place.
 
 ## Tests
 

@@ -2399,12 +2399,12 @@ function openCodeCommand(args: string[]) {
 // switch runs, and nothing runs while a switch is interrupted.
 async function run(args: string[]) {
   platformCheck()
-  // OpenCode's upgrade command, also named update, installs or updates upstream OpenCode: a build run from a clone has
-  // no install of its own for it to update, and ACF's compiled-build refusal does not cover source runs. New ACF builds
-  // come through acf-update.
+  // OpenCode's upgrade command, also named update, can install or update upstream OpenCode (with --method it does not
+  // need to detect an install): a build run from a clone has no install of its own for it to update, and ACF's
+  // compiled-build refusal does not cover source runs. New ACF builds come through acf-update.
   const named = openCodeCommand(args)
   if (named === "upgrade" || named === "update")
-    refuse(`acf ${named} is OpenCode's own upgrade command: it would install or update upstream OpenCode beside ACF, not ACF itself. ACF's updater is acf-update, with a hyphen: fetch the release into your clone, then run acf-update prepare <release> and acf-update apply (docs/acf/launcher.md). Nothing was changed.`)
+    refuse(`acf ${named} is OpenCode's own upgrade command: it can install or update a separate copy of upstream OpenCode, but it does not update ACF. ACF's updater is acf-update, with a hyphen: fetch the release into your clone, then run acf-update prepare <release> and acf-update apply (docs/acf/launcher.md). Nothing was changed.`)
   const L = requireHome()
   homeReferences(L.home)
   userContent()
