@@ -43,8 +43,10 @@ const expectNoMarkers = (text: string) => {
   expect(text).not.toContain("prompt_cache_breakpoint")
   expect(text).not.toContain("cache_control")
   const body = ProviderShared.decodeJson(text)
-  if (!ProviderShared.isRecord(body) || body.prompt_cache_options === undefined) return
-  expect(body.prompt_cache_options).toEqual({ ttl: "30m" })
+  if (!ProviderShared.isRecord(body)) throw new Error("Expected a Responses request object")
+  expect(body).not.toHaveProperty("cacheAnchor")
+  expect(body).not.toHaveProperty("prompt_cache_options.mode")
+  if (body.prompt_cache_options !== undefined) expect(body.prompt_cache_options).toEqual({ ttl: "30m" })
 }
 
 const responsesReply = sseEvents(

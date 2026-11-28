@@ -384,7 +384,7 @@ export const registerCacheAnchorTests = ({ scenario, sessionID }: { scenario: Ru
     yield* moved(run.attempts[0]!, run.calls[0]!, { message: image.id }, (part) => part.type === "image")
   })
 
-  scenario("CP126 #3 a row with assistant text and a client result selects its last sourced message", function* (s) {
+  scenario("CP126 R11 Source.row selects the last split-row tool message even though it has no id", function* (s) {
     const run = yield* connect(s)
     const row = assistant("split", [{ type: "text", text: "Assistant before client result" }, tool("call_split")])
     yield* seed(a, row)
@@ -396,11 +396,12 @@ export const registerCacheAnchorTests = ({ scenario, sessionID }: { scenario: Ru
       projectMessages(projected, row.id).map((message) => [
         message.role,
         message.id,
+        projected.sources.get(message)?.row,
         projected.sources.get(message)?.item,
       ]),
     ).toEqual([
-      ["assistant", row.id, undefined],
-      ["tool", undefined, 1],
+      ["assistant", row.id, row.id, undefined],
+      ["tool", undefined, row.id, 1],
     ])
     yield* moved(run.attempts[0]!, run.calls[0]!, { toolResult: "call_split" }, result("call_split"))
   })

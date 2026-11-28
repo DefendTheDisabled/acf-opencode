@@ -375,6 +375,32 @@ describe("CP-ocp-126 cache anchor: configured body overrides (M1, native compile
     }),
   )
 
+  for (const origin of ["route", "model"] as const)
+    it.effect(`R11: a system override from ${origin} defaults alone declines byte-identically`, () =>
+      Effect.gen(function* () {
+        const control = yield* pair(history(native), ANCHOR)
+        const overlay = (control.plain.body.system ?? []).map((block) => ({ ...block, text: `Default: ${block.text}` }))
+        expect(overlay).toHaveLength(2)
+        const http = { body: { system: overlay } }
+        const model =
+          origin === "route"
+            ? LanguageModel.update(native, { route: native.route.with({ http }) })
+            : LanguageModel.update(native, { defaults: { http } })
+        const request = history(model)
+        expect(request.http?.body).toBeUndefined()
+        expect(model.route.defaults.http?.body).toEqual(origin === "route" ? http.body : undefined)
+        expect(model.defaults?.http?.body).toEqual(origin === "model" ? http.body : undefined)
+
+        const seen: CompiledRequest[] = []
+        const trial = yield* pair(request, ANCHOR, { observe: (compiled) => void seen.push(compiled) })
+        expect(seen.map((entry) => entry.request.http?.body)).toEqual([http.body, http.body])
+        expect(trial.plain.body.system).toEqual(overlay)
+        expectAutoLayout(trial.plain)
+        expectDeclined(trial.plain, trial.anchored)
+        expectMoved(control.plain, control.anchored, ENDPOINT)
+      }),
+    )
+
   // Section 3.4: only a nonempty body declines, so an empty overlay keeps the anchor.
   it.effect("still moves under an empty overlay, whose wire is the no-overlay wire", () =>
     Effect.gen(function* () {
@@ -752,6 +778,20 @@ describe("CP-ocp-126 cache anchor: donor, tail and endpoint guards", () => {
       ])
       expect(Object.keys(markers(result.plain.body))).toHaveLength(3)
       expectDeclined(result.plain, result.anchored)
+    }),
+  )
+
+  it.effect("R11: declines if the last system marker does not survive lowering", () =>
+    Effect.gen(function* () {
+      const emptyLast = [system[0]!, { ...system[1]!, text: "" }]
+      const trial = yield* pair(history(native, { system: emptyLast }), ANCHOR)
+      expect(trial.plain.body.system).toEqual([{ ...system[0], cache_control: { type: "ephemeral" } }])
+      expect(Object.keys(markers(trial.plain.body))).toEqual(["tools.0", "system.0", "messages.2.content.0"])
+      expectDeclined(trial.plain, trial.anchored)
+
+      const control = yield* pair(history(native, { system }), ANCHOR)
+      expectAutoLayout(control.plain)
+      expectMoved(control.plain, control.anchored, ENDPOINT)
     }),
   )
 
