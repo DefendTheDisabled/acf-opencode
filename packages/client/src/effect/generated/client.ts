@@ -190,6 +190,8 @@ import type {
   ExperimentalInterlinkContactsInput,
   ExperimentalInterlinkContactsOutput,
   ExperimentalInterlinkUserTasksOutput,
+  ExperimentalInterlinkUserActivityInput,
+  ExperimentalInterlinkUserActivityOutput,
   ExperimentalInterlinkUserTaskAnswerInput,
   ExperimentalInterlinkUserTaskAnswerOutput,
   FormListInput,
@@ -1332,6 +1334,14 @@ const EndpointExperimentalInterlinkUserTasks = (raw: RawClient["server.interlink
     raw["interlink.userTasks"]({}).pipe(Effect.mapError(mapClientError)),
   )
 
+const EndpointExperimentalInterlinkUserActivity =
+  (raw: RawClient["server.interlink"]) => (input?: ExperimentalInterlinkUserActivityInput) =>
+    preserveEffect<ExperimentalInterlinkUserActivityOutput>()(
+      raw["interlink.userActivity"]({ query: { cursor: input?.["cursor"], limit: input?.["limit"] } }).pipe(
+        Effect.mapError(mapClientError),
+      ),
+    )
+
 const EndpointExperimentalInterlinkUserTaskAnswer =
   (raw: RawClient["server.interlink"]) => (input: ExperimentalInterlinkUserTaskAnswerInput) =>
     preserveEffect<ExperimentalInterlinkUserTaskAnswerOutput>()(
@@ -1353,6 +1363,7 @@ const adaptGroupExperimentalInterlink = (raw: RawClient["server.interlink"]) => 
   view: EndpointExperimentalInterlinkView(raw),
   contacts: EndpointExperimentalInterlinkContacts(raw),
   userTasks: EndpointExperimentalInterlinkUserTasks(raw),
+  userActivity: EndpointExperimentalInterlinkUserActivity(raw),
   userTaskAnswer: EndpointExperimentalInterlinkUserTaskAnswer(raw),
 })
 

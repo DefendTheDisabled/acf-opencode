@@ -27,6 +27,7 @@ import { InterlinkReads } from "./reads.js"
 import { InterlinkSend } from "./send.js"
 import { InterlinkGates } from "./gates.js"
 import { InterlinkLifecycle } from "./lifecycle.js"
+import { InterlinkUserActivity } from "./user-activity.js"
 import { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
 
 // Native multi-caller Interlink, the home-global service (CP-ocp-103 §2.1). It owns the `_acf_interlink` rows, their
@@ -89,6 +90,7 @@ const make = (settings: Settings) =>
     const lifePart = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart)
     // CP-ocp-121 C4: after the gates, whose per-turn count a User Task send shares.
     const userTasks = yield* InterlinkUserTasks.make(base, gatePart)
+    const userActivity = InterlinkUserActivity.make(base, settings.userActivityHooks)
     const bus = base.bus
     const store = base.store
     const projectService = base.projectService
@@ -273,6 +275,7 @@ const make = (settings: Settings) =>
       boot,
       afterRecovery,
       userTasks,
+      userActivity,
     })
   })
 
@@ -325,6 +328,7 @@ const disabled = Effect.gen(function* () {
     boot: none({ complete: true, wakes: new Set() }),
     afterRecovery: () => Effect.void,
     userTasks: InterlinkUserTasks.disabled,
+    userActivity: InterlinkUserActivity.disabled,
   })
 })
 

@@ -34,6 +34,7 @@ import type { PtyTicket } from "@opencode/schema/pty-ticket"
 import type { Credential } from "@opencode/schema/credential"
 import type { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
+import type { AcfUserActivity } from "@opencode/schema/acf-user-activity"
 import type { PermissionSaved } from "@opencode/schema/permission-saved"
 import type { FileSystem } from "@opencode/schema/filesystem"
 import type { Command } from "@opencode/schema/command"
@@ -2334,6 +2335,15 @@ export type ExperimentalInterlinkUserTasksOperation<E = never> = () => Effect.Ef
   E
 >
 
+export type ExperimentalInterlinkUserActivityInput = {
+  readonly cursor?: string | undefined
+  readonly limit?: number | undefined
+}
+export type ExperimentalInterlinkUserActivityOutput = AcfUserActivity.Read
+export type ExperimentalInterlinkUserActivityOperation<E = never> = (
+  input?: ExperimentalInterlinkUserActivityInput,
+) => Effect.Effect<ExperimentalInterlinkUserActivityOutput, E>
+
 export type ExperimentalInterlinkUserTaskAnswerInput = {
   readonly taskID: SessionMessage.ID
   readonly id?: SessionMessage.ID | undefined
@@ -2353,6 +2363,7 @@ export interface ExperimentalInterlinkApi<E = never> {
   readonly view: ExperimentalInterlinkViewOperation<E>
   readonly contacts: ExperimentalInterlinkContactsOperation<E>
   readonly userTasks: ExperimentalInterlinkUserTasksOperation<E>
+  readonly userActivity: ExperimentalInterlinkUserActivityOperation<E>
   readonly userTaskAnswer: ExperimentalInterlinkUserTaskAnswerOperation<E>
 }
 

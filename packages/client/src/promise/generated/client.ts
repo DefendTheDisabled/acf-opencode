@@ -184,6 +184,8 @@ import type {
   ExperimentalInterlinkContactsInput,
   ExperimentalInterlinkContactsOutput,
   ExperimentalInterlinkUserTasksOutput,
+  ExperimentalInterlinkUserActivityInput,
+  ExperimentalInterlinkUserActivityOutput,
   ExperimentalInterlinkUserTaskAnswerInput,
   ExperimentalInterlinkUserTaskAnswerOutput,
   FormListInput,
@@ -1403,6 +1405,18 @@ export function make(options: ClientOptions) {
             {
               method: "GET",
               path: `/api/experimental/interlink/user-tasks`,
+              successStatus: 200,
+              declaredStatuses: [400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        userActivity: (input?: ExperimentalInterlinkUserActivityInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalInterlinkUserActivityOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/interlink/user-activity`,
+              query: { cursor: input?.["cursor"], limit: input?.["limit"] },
               successStatus: 200,
               declaredStatuses: [400, 401],
               empty: false,

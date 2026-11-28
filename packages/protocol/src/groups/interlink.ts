@@ -1,4 +1,5 @@
 import { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
+import { AcfUserActivity } from "@opencode/schema/acf-user-activity"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { PromptInput } from "@opencode/schema/prompt-input"
 import { SessionID } from "@opencode/schema/session-id"
@@ -52,7 +53,24 @@ export const InterlinkGroup = HttpApiGroup.make("server.interlink")
         identifier: "experimental.interlink.userTasks",
         summary: "List open User Tasks",
         description:
-          "Experimental: may change without compatibility guarantees. Open User Tasks across this service's sessions, newest first. A task whose session is archived, or whose session or message is gone, is left out. This read never activates a project.",
+          "Experimental: may change without compatibility guarantees. Open User Tasks across this service's sessions, newest first. A task whose session is archived, or whose session or message is gone, is left out. `recent` holds up to ten recently ended ones from the same read, newest ended first, then those whose call is gone. This read never activates a project.",
+      }),
+    ),
+  )
+  .add(
+    // ACF CP-ocp-125 4.4: the User Activity log, one page per request.
+    HttpApiEndpoint.get("interlink.userActivity", "/api/experimental/interlink/user-activity", {
+      query: Schema.Struct({
+        cursor: Schema.String.pipe(Schema.optional),
+        limit: Schema.NumberFromString.pipe(Schema.optional),
+      }),
+      success: AcfUserActivity.Read,
+    }).annotateMerge(
+      OpenApi.annotations({
+        identifier: "experimental.interlink.userActivity",
+        summary: "Read the user's recent activity",
+        description:
+          "Experimental: may change without compatibility guarantees. One page of the user messages recorded as typed in the terminal, and the User Task answers given on their forms, across this service's sessions, newest first, with each session's current title, project and agent. `limit` is clamped to 1-50. Pass a page's `cursor` to read on below it; a cursor that no longer names the same record answers `reload`. Each read examines a bounded number of records, so a page may hold fewer entries, or none, and still move on. Answers `disabled` when Interlink is off. This read never activates a project.",
       }),
     ),
   )

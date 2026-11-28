@@ -76,6 +76,8 @@ const unshipped = new Set([
   // ACF CP-ocp-121: the User Task list is new as well; CP-ocp-123: so is the answer.
   "interlink.userTasks",
   "interlink.userTaskAnswer",
+  // ACF CP-ocp-125: and the User Activity log.
+  "interlink.userActivity",
   // ACF CP-ocp-122: the session-only interrupt is new too.
   "session.interruptOwn",
 ])

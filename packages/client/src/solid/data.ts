@@ -45,6 +45,7 @@ import { Worktree } from "@opencode/schema/worktree"
 import { SessionID } from "@opencode/schema/session-id"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
+import { AcfUserActivity } from "@opencode/schema/acf-user-activity"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { Schema } from "effect"
 import { interlinkSessions, UserTaskAnswerRefused, userTaskListed, userTaskRefresh } from "./interlink"
@@ -2207,6 +2208,17 @@ export function createData(config: CreateDataInput) {
         invalidate() {
           userTaskRevision++
           sync.invalidate("user-tasks")
+        },
+      },
+      // ACF CP-ocp-125 4.4: one page of User Activity. Not stored here: the view that reads it holds its own pages.
+      userActivity: {
+        async read(input: { cursor?: string; limit?: number } = {}) {
+          return Schema.decodeUnknownSync(AcfUserActivity.Read)(
+            await api().experimental.interlink.userActivity({
+              ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+              ...(input.limit === undefined ? {} : { limit: input.limit }),
+            }),
+          )
         },
       },
       message: {

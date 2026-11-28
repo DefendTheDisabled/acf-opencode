@@ -318,6 +318,18 @@ export type AcfAgentIdentityProfile =
   | { state: "known"; alias: string }
   | { state: "unknown"; reason: "catalog-unavailable" | "selection-unavailable" | "unlisted" | "ambiguous" }
 
+export type AcfUserActivitySpent = {
+  candidates: number
+  revisits: number
+  bodies: number
+  tasks: number
+  sessions: number
+  forks: number
+  boundaries: number
+  calls: number
+  links: number
+}
+
 export type AcfUserTasksAnswered = {
   answered: boolean
   reason?: "disabled" | "gone" | "archived" | "closed" | "answered" | "waiting" | "undone" | "empty" | "conflict"
@@ -486,6 +498,14 @@ export type ConfigModelVariantSettings = {
 export type PermissionRule = { action: string; resource: string; effect: PermissionEffect }
 
 export type PluginInfo = { id?: PluginID; source: PluginSource; features: PluginFeatures; state: PluginState }
+
+export type AcfUserActivitySession = {
+  title?: string
+  projectID: ProjectID
+  agent?: string
+  parentID?: SessionID
+  archived: boolean
+}
 
 export type SessionForkBoundary =
   | { type: "before"; messageID: SessionMessageID }
@@ -1292,6 +1312,31 @@ export type ModelVariant = {
 }
 
 export type PermissionRuleset = Array<PermissionRule>
+
+export type AcfUserActivityMessage = {
+  kind: "message"
+  messageID: SessionMessageID
+  sessionID: SessionID
+  time: number
+  text: string
+  cut?: true
+  files: Array<string>
+  skills: Array<string>
+  via?: string
+  answers?: { task: SessionMessageID; subject: string }
+  session: AcfUserActivitySession
+}
+
+export type AcfUserActivityForm = {
+  kind: "form"
+  taskID: SessionMessageID
+  sessionID: SessionID
+  messageID: SessionMessageID
+  callID: string
+  time: number
+  subject: string
+  session: AcfUserActivitySession
+}
 
 export type UsageLimitsBudget = {
   id: string
@@ -2661,6 +2706,8 @@ export type SessionPermissions = {
   data: { sessionID: SessionID; permissions: PermissionRuleset }
 }
 
+export type AcfUserActivityEntry = AcfUserActivityMessage | AcfUserActivityForm
+
 export type UsageLimitsInfo = {
   workspace: { id: string; name?: string; usageURL: string }
   go?: UsageLimitsGo
@@ -2820,6 +2867,18 @@ export type SessionsResponse = {
   data: Array<SessionInfo>
   cursor: { previous?: SessionsCursor | null; next?: SessionsCursor | null }
 }
+
+export type AcfUserActivityRead =
+  | { status: "disabled" }
+  | { status: "reload" }
+  | {
+      status: "page"
+      entries: Array<AcfUserActivityEntry>
+      cursor?: string
+      through?: number
+      more: boolean
+      spent: AcfUserActivitySpent
+    }
 
 export type SessionInboxInfo = SessionInboxUser | SessionInboxSynthetic | SessionInboxCompaction | SessionInboxMove
 
@@ -4820,6 +4879,13 @@ export type ExperimentalInterlinkContactsInput = { readonly sessionID: string }
 export type ExperimentalInterlinkContactsOutput = AcfInterlinkContacts
 
 export type ExperimentalInterlinkUserTasksOutput = AcfUserTasksList
+
+export type ExperimentalInterlinkUserActivityInput = {
+  readonly cursor?: string | undefined
+  readonly limit?: number | undefined
+}
+
+export type ExperimentalInterlinkUserActivityOutput = AcfUserActivityRead
 
 export type ExperimentalInterlinkUserTaskAnswerInput = {
   readonly taskID: string

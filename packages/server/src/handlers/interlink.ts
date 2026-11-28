@@ -28,6 +28,10 @@ export const InterlinkHandler = HttpApiBuilder.group(Api, "server.interlink", (h
         .handle("interlink.contacts", ({ params }) => provide(InterlinkWindow.contacts(params.sessionID)))
         // CP-ocp-121 C15: the disabled service answers an empty, disabled list.
         .handle("interlink.userTasks", () => interlink.userTasks.list())
+        // CP-ocp-125 4.4: the disabled service answers `disabled`; a bad cursor answers `reload`, not an error.
+        .handle("interlink.userActivity", ({ query }) =>
+          interlink.userActivity.read({ cursor: query.cursor, limit: query.limit }),
+        )
         // CP-ocp-123 4.4: the server stamps the answer itself; Core admits it only if its checks pass. The disabled
         // service answers `disabled` and admits nothing. The error mapping is the prompt handler's.
         .handle(

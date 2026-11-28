@@ -3,10 +3,11 @@
 // filtered by owner and call row by row, classified, ranked by when each task ended and only then cut; the new index
 // arrives with the first committed send and the reads are right before it does.
 import { beforeEach, describe, expect } from "bun:test"
-import { sql } from "drizzle-orm"
+import { sql, type SQL } from "drizzle-orm"
 import { Effect, Fiber } from "effect"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
+import { InterlinkUserActivity } from "@opencode/core/acf/interlink/user-activity"
 import { InterlinkUserTasks } from "@opencode/core/acf/interlink/user-tasks/user-tasks"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
@@ -363,14 +364,25 @@ describe("CP-ocp-125 T1: ranked, then cut", () => {
 
 describe("CP-ocp-125 T13: the index", () => {
   /** The statement's plan, printed for the evidence. */
-  const plan = (statement: string, state: string) =>
+  const plan = (statement: string | SQL, state: string) =>
     Effect.gen(function* () {
       const found = yield* (yield* db)
-        .all<{ detail: string }>(sql.raw(`EXPLAIN QUERY PLAN ${statement}`))
+        .all<{
+          detail: string
+        }>(typeof statement === "string" ? sql.raw(`EXPLAIN QUERY PLAN ${statement}`) : sql`EXPLAIN QUERY PLAN ${statement}`)
         .pipe(Effect.orDie)
       console.log(`CP-ocp-125 T13 plan, ${state}:\n  ${found.map((row) => row.detail).join("\n  ")}`)
       return found.map((row) => row.detail)
     })
+  // The log's form read (CP-ocp-125 4.3 step 2), from the top.
+  const formRead = () => InterlinkUserActivity.formSeeks(undefined)[0]!(500)
+  const forms = service
+    .use((s) => s.userActivity.read({}))
+    .pipe(
+      Effect.map((value) =>
+        value.status === "page" ? value.entries.flatMap((entry) => (entry.kind === "form" ? [entry.taskID] : [])) : [],
+      ),
+    )
   const indexed = one<{ name: string }>(
     sql`SELECT name FROM sqlite_master WHERE type = 'index' AND name = '_acf_user_task_closed_idx'`,
   ).pipe(Effect.map((row) => row !== undefined))
@@ -388,13 +400,19 @@ describe("CP-ocp-125 T13: the index", () => {
         yield* call(p, "interlink", { cancel: first })
         expect(yield* indexed).toBe(true)
 
-        // A database from before this change: the table without the index. History reads correctly by a scan.
+        // A database from before this change: the table without the index. History and the log's form read are
+        // right by a scan. (The first task is made a form answer here, so the log has one to list.)
         yield* dropIndex
         expect(yield* indexed).toBe(false)
+        yield* run(sql`UPDATE _acf_user_task SET state = 'answered', answered_by = 'frm_t13' WHERE id = ${first}`)
         const scanned = pool(yield* plan(InterlinkUserTasks.HistorySql.ended, "no index"))
         expect(scanned).toContain("SCAN")
         expect(scanned).not.toContain("_acf_user_task_closed_idx")
+        const formScan = pool(yield* plan(formRead(), "the log's form read, no index"))
+        expect(formScan).toContain("SCAN")
+        expect(formScan).not.toContain("_acf_user_task_closed_idx")
         expect((yield* list).recent.map((item) => item.task.id as string)).toEqual([first])
+        expect(yield* forms).toEqual([first])
 
         // A send that inserts nothing (refused at the turn's cap, after its `ensure`) rolls the index back with it.
         expect(text(yield* userTask(p, "never stored"))).toBe(InterlinkText.refusal.perTurn(1))
@@ -403,6 +421,10 @@ describe("CP-ocp-125 T13: the index", () => {
         expect(
           pool(yield* plan(InterlinkUserTasks.HistorySql.ended, "after a send that inserted nothing")),
         ).not.toContain("_acf_user_task_closed_idx")
+        expect(pool(yield* plan(formRead(), "the log's form read, after a send that inserted nothing"))).not.toContain(
+          "_acf_user_task_closed_idx",
+        )
+        expect(yield* forms).toEqual([first])
 
         // The next committed send, in a new turn, creates it, and the read uses it.
         yield* idle(p.session.id)
@@ -411,6 +433,10 @@ describe("CP-ocp-125 T13: the index", () => {
         expect(pool(yield* plan(InterlinkUserTasks.HistorySql.ended, "after a committed send"))).toContain(
           "_acf_user_task_closed_idx",
         )
+        expect(pool(yield* plan(formRead(), "the log's form read, after a committed send"))).toContain(
+          "_acf_user_task_closed_idx",
+        )
+        expect(yield* forms).toEqual([first])
         yield* plan(InterlinkUserTasks.HistorySql.open, "the open set")
         const value = yield* list
         expect(value.recent.map((item) => item.task.id as string)).toEqual([first])
