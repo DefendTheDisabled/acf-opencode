@@ -350,7 +350,7 @@ test("a refused action shows its message and returns to the screen", async () =>
   }
 })
 
-// The v2 real-account check saw a MaxListenersExceededWarning (budget 15) painted over the TUI after a failed
+// The v2 real-provider check saw a MaxListenersExceededWarning (budget 15) painted over the TUI after a failed
 // action. Each mounted dialog part holds one renderer resize listener; a failed action must add only its toast,
 // and the account screen's rename/remove footer only its own one, however often the action fails.
 test("a failed action leaves the account screen holding only its own resize listeners, each time", async () => {

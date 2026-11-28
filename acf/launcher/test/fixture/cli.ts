@@ -219,6 +219,11 @@ async function main() {
         process.exit(1)
       }
     }
+    // stop: "refuse" stands for OpenCode's stop when it cannot confirm the listening process (Linux without lsof).
+    if (args[1] === "stop" && control().stop === "refuse") {
+      console.error("fixture: could not confirm which process listens on the service's port; the service was not stopped")
+      process.exit(1)
+    }
     if (args[1] === "stop") return stop().then(() => process.exit(0))
     // As OpenCode's settings commands do for a port or password: stop whatever is registered, without identifying it.
     if (args[1] === "set" || args[1] === "unset") return stop().then(() => process.exit(0))

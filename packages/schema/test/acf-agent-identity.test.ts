@@ -136,11 +136,9 @@ describe("AcfAgentIdentity.format", () => {
     const value = {
       ...identity,
       agentLabel: Agent.Name.make("Partner"),
-      selectedModel: ref("google/antigravity-gemini-4-argon-high#high"),
+      selectedModel: ref("example/vendor-model-4-high#high"),
     }
-    expect(AcfAgentIdentity.format(value, "selection", { compact: true })).toBe(
-      "Partner:antigravity-gemini-4-argon-high",
-    )
+    expect(AcfAgentIdentity.format(value, "selection", { compact: true })).toBe("Partner:vendor-model-4-high")
     expect(AcfAgentIdentity.resource(Agent.ID.make("partner"), "sol")).toBe("partner#sol")
   })
 })

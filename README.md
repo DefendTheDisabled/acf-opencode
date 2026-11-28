@@ -431,6 +431,8 @@ existing OpenCode database.
   - the bundled Interlink client, on commands that can start a test home or open a viewer, before it starts anything or
     sends a task; with a later Bun it notes that the Bun is newer than the tested 1.4.4 and carries on. Its commands
     that only contact a running service do not check.
+- On Linux, `lsof` on `PATH`: OpenCode's `service stop` uses it to confirm which process it stops, and the launcher
+  refuses to install, update, roll back or stop ACF without it ([details](docs/acf/launcher.md#installing)).
 - [Node.js](https://nodejs.org) on `PATH` if you run the test suites; a few tests start it (tested with 24.12).
 - For the [bundled Interlink client](docs/acf/interlink-client.md), for the test homes it manages and for tracked
   viewers: `ss` on Linux (in the `iproute2` package); on Windows, permission to run its PowerShell scripts, and Windows
@@ -455,7 +457,8 @@ OpenCode installation keeps its settings, plugins and sign-ins there. Source che
 the default database for source runs open the same `opencode-local.db` file. The
 [launcher](#update-and-rollback-launcher) gives ACF folders, a database and a service port of its own. Install it from
 your clone, giving the release to start with. The install ends by printing how to add its folder to your `PATH` (the
-folders your shell searches for commands); do that before the `acf` commands:
+folders your shell searches for commands), with a line that does it at once in PowerShell on Windows or in a POSIX
+shell such as bash on Linux; do that before the `acf` commands:
 
 ```bash
 bun --no-env-file --no-install acf/launcher/launcher.ts install <release>   # creates ~/acf-oc-home, starts ACF's service
@@ -473,8 +476,9 @@ launcher there. Then turn on ACF's features as _Configure_ describes.
 ## Configure
 
 Start from [acf/config/opencode.example.jsonc](acf/config/opencode.example.jsonc). Copy it, fill in the values in angle
-brackets, and save it as `opencode.jsonc` in the config folder of the ACF home the launcher made, while ACF's service is
-stopped (`acf-update stop`), so the service reads it when it starts; `acf-update status` prints the folder. One provider
+brackets, and save it as `opencode.jsonc` (merging it into one already there) in the config folder of the ACF home the
+launcher made, while ACF's service is stopped (`acf-update stop`), so the service reads it when it starts;
+`acf-update status` prints the folder. One provider
 and one model profile per agent are enough to begin. The agents' prompts come from the ACF hub: put its prompts folder
 next to your copy of the template, or delete the template's `system` lines to use OpenCode's default prompt.
 [Configuring ACF](docs/acf/configuration.md) covers the manual route, the skills the launcher adds, the settings that
@@ -513,25 +517,32 @@ and fail.
 This release was tested on Windows 10 and on Ubuntu 24.04 under WSL 2 (ext4 file system), with Bun 1.4.4, the version
 the repository declares, and Node.js 24.12. The runs covered the test suites of 14 packages, listed in [Platform status
 details](docs/acf/platform-status.md), and the repository's three type checks: `bun run typecheck:tsc`,
-`bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except in seven packages:
-`client` at `1f3e77c015`, `script` at `e874892279`, and `core`, `cli`, `server`, `sdk` and `tui` at `c214be83e9`. Each
-package's folder is the same at the commit its suite ran at as in this release. After that commit, this release adds
-only documentation, contributor and security files, tests elsewhere in the repository, a comment in the example config,
-and, outside the packages, the bundled Interlink client's new default folders and its check of the folders above a
-scratch base (its own results are in [The bundled Interlink client](docs/acf/interlink-client.md#how-it-was-tested));
-for the packages that ran
-before `c214be83e9`, it also adds two changes in `packages/core` that their runs did not include: one function in
-`src/database/v1-attachment.ts`, used when importing OpenCode 1.x history, and how Interlink contacts an agent whose
-selected model is in none of that agent's model profiles (`src/acf/interlink`). None of those nine declares a dependency
-on `@opencode/core`, directly or through another package. The tests of two of them, `client` and `gui-plugins`, use
-Core, but none of those tests imports OpenCode 1.x history or exercises the changed Interlink rules. The type checks ran
-at `c214be83e9`; `bun run typecheck:acf` and `bun run typecheck` also ran at `f3022006a7`, the client's last change,
-with the same results. The test counts are the pass, fail and skip totals Bun prints for each package, added up.
+`bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except in eight packages:
+`client` at `1f3e77c015`, `script` at `e874892279`, `schema` at `da921c33e9`, and `core`, `cli`, `server`, `sdk` and
+`tui` at `da921c33e9` on Windows and at `1467bea30c` on Linux, whose packages are the same. Each package's folder is the
+same at the commit its suite ran at as in this release. After `da921c33e9`, this release changes no package's folder:
+it changes the launcher (`acf/launcher`), which now also refuses `acf update`, and the bundled Interlink client
+(`acf/skills/sub-instance-interlink`), which by default now puts new test homes under the work folder, and adds
+documentation. For
+the packages that ran before it, this release also adds four changes in `packages/core` that their runs did not
+include: one function in `src/database/v1-attachment.ts`, used when importing OpenCode 1.x history; how Interlink
+contacts an agent whose selected model is in none of that agent's model profiles (`src/acf/interlink`); the text of the
+warning shown when OpenCode undoes a plugin's change to a request (`src/session/refusal.ts`); and how reads under the
+system temporary folder are checked (`src/file-access.ts`). None of those eight packages declares a dependency on
+`@opencode/core`, directly or through another package. The tests of two of them, `client` and `gui-plugins`, use Core,
+but none of those tests imports OpenCode 1.x history, exercises the changed Interlink rules, shows that warning or
+exercises Core's changed check of reads under the temporary folder. `bun run typecheck:tsc` and `bun run typecheck` ran
+at `da921c33e9`. `bun run typecheck:acf`, which checks the launcher and the bundled skills, also ran on the code that
+changed after it: the skills check passed with this release's Interlink client at `892c5d3a00` on Windows and Linux,
+and the launcher check with this release's launcher at `6ea3145249` on Windows. The test counts are the pass, fail and
+skip totals Bun prints for each package, added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
-| Windows  | 16,434 |   12 | 1,182 |
-| Linux    | 17,218 |    3 |   406 |
+| Windows  | 16,439 |   13 | 1,182 |
+| Linux    | 17,224 |    3 |   406 |
+
+Type-check results at `da921c33e9`:
 
 | Type check              | Windows                | Linux                  |
 | ----------------------- | ---------------------- | ---------------------- |
@@ -539,15 +550,19 @@ with the same results. The test counts are the pass, fail and skip totals Bun pr
 | `bun run typecheck`     | 33 of 35 packages pass | 35 of 35 packages pass |
 | `bun run typecheck:acf` | passes                 | passes                 |
 
-On Windows, 11 of the 12 failures are upstream tests that need permission to create symbolic links; they fail the same
-way on upstream OpenCode v2.2.5. The other is an ACF test that fails intermittently in full Windows runs of the
-`packages/tui` suite; it failed in the run counted here and passed in 3 runs alone. The Windows type checks fail in
-`packages/app` and `packages/desktop` because Git checked out a symbolic link there as plain text. On Linux, the 3
-failures are upstream tests that fail only when run as root, as they do on upstream v2.2.5.
+On Windows, 11 of the 13 failures are upstream tests that need permission to create symbolic links; they fail the same
+way on upstream OpenCode v2.2.5. The other two are `packages/tui` tests that failed in the run counted here and passed
+in 3 reruns of their two files: an upstream test, in a file whose shared fixture ACF has changed, that has failed the
+same way once before, and an ACF test that took about six times as long in the counted run as in the reruns. The
+Windows type checks fail in `packages/app` and `packages/desktop` because Git checked out a symbolic link there as
+plain text. On Linux, the 3 failures are upstream tests that fail only when run as root, as they do on upstream v2.2.5.
 
-[Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including an
-ACF test that fails intermittently in full Windows runs. [The bundled Interlink
-client](docs/acf/interlink-client.md#how-it-was-tested) has its own test results.
+[Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including
+tests that fail intermittently in full Windows runs, and the launcher's own tests. The bundled Interlink client's nine
+test files, which are not in these counts, ran again at `892c5d3a00`, the client this release carries: on Windows 501
+tests passed and 33 were skipped, and on Linux 417 passed and 117 were skipped, with none failed on either. See [The
+bundled Interlink client](docs/acf/interlink-client.md#how-it-was-tested) for earlier suite results and its separate
+checks of test homes and viewers.
 
 macOS has not been tested.
 

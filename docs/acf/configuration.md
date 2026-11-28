@@ -7,7 +7,9 @@ The README's _Configure_ section gets you started with ACF's configuration templ
 
 Start from [acf/config/opencode.example.jsonc](../../acf/config/opencode.example.jsonc). Copy it, fill in the values in
 angle brackets, and save it as `opencode.jsonc` in OpenCode's config folder: `acf-update status` prints it, or, after
-the manual first run, `acf debug paths` does. With the manual route you can instead keep the file elsewhere and set
+the manual first run, `acf debug paths` does. If an `opencode.jsonc` is already there (the manual route's registration
+step creates one with a `skills` list), merge the template's settings into it instead of replacing it, keeping its
+`skills`, `plugins` and anything else you set. With the manual route you can instead keep the file elsewhere and set
 `OPENCODE_CONFIG` to its path in the shell that starts the background service; OpenCode still reads any configuration
 files in its config folder, and the file you name takes precedence over them. The launcher clears that variable and uses
 its own folder. Save a first configuration while ACF's service is stopped (`acf-update stop`, or `acf service stop` on
@@ -18,6 +20,13 @@ put that folder next to your copy of the template, so that each agent's `system`
 or delete the template's `system` lines to use OpenCode's default prompt. OpenCode logs a warning if a referenced prompt
 file is missing or unreadable; an agent whose `system` resolves to empty uses OpenCode's default system prompt. The
 template's `<OpenCode temp folder>` is the path `acf debug paths` prints as tmp.
+
+For a project in a folder on this computer, reading, searching and listing files under the system temporary folder
+skip the outside-folder (`external_directory`) ask, so that agents can read programs' temporary output without asking
+each time; that is ACF's choice. An explicit `external_directory` Deny for a path there still refuses, as does a
+plugin's permission hook that denies, and each tool's own permission (`read`, `grep`, `glob`) still applies. Whether a
+path is under the temporary folder goes by its real path, on every system: a link there (on Windows, also a junction)
+that leads elsewhere is checked as the outside path it leads to.
 
 ## Skills bundled with the fork
 
