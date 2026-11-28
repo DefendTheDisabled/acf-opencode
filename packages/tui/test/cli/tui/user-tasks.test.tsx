@@ -2005,6 +2005,27 @@ test("T2: choosing a done row opens its call with no reply mode; a gone row says
     expect(setup.fake.state.posts).toEqual([])
   }
   {
+    // The done row's route names no reply. CP-123 enters reply mode only for a task listed open, which would hide a
+    // reply on the route; so here the same task is also listed open, and only the route's own reply could enter it.
+    const reopened = task(DONE[0]!.task.id, "ses_far", TARGET, "Reopened since", { title: "Far work" })
+    const setup = await historyApp({ tasks: [reopened], recent: [DONE[0]!] })
+    await using app = setup.app
+    await openList(app)
+    await app.waitForFrame((value) => value.includes("Reopened since") && value.includes("answered · 5m"), {
+      maxPasses: 300,
+    })
+    // Down to the done row. Had Enter chosen the open row instead, reply mode would follow and fail this case too.
+    app.mockInput.pressArrow("down")
+    await app.renderOnce()
+    app.mockInput.pressEnter()
+    await app.waitFor(() => setup.fake.state.requests.some(olderPage), { maxPasses: 300 })
+    const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
+      maxPasses: 300,
+    })
+    expect(frame).not.toContain("Replying to User Task")
+    expect(setup.fake.state.posts).toEqual([])
+  }
+  {
     const setup = await historyApp({ recent: [DONE[4]!] })
     await using app = setup.app
     await openList(app)
