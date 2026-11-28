@@ -2,7 +2,7 @@
 // No listener/OpenCode service/model/watch is launched: HTTP is an injected fetch function.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises"
+import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import { join, resolve } from "node:path"
 import { type Bag, type Fetcher, type Inbox, type Message, type Session, type Tool, type Transport,
@@ -2129,7 +2129,8 @@ describe("state/identity carry and wait cost boundaries", () => {
   })
   test("a foreign control marker is not adopted or rewritten", async () => {
     const folder = join(scope.root, `foreign-control-${randomUUID()}`)
-    await mkdir(folder, { recursive: true })
+    await mkdir(folder, { mode: 0o700 })
+    if (process.platform === "linux") await chmod(folder, 0o700) // Exercise marker refusal, not the earlier mode check.
     const marker = join(folder, "test-root-owner.json"), bytes = JSON.stringify({ owner: "foreign", purpose: "not-public-control" })
     await writeFile(marker, bytes)
     const previous = process.env[STATE_ROOT_ENV]
