@@ -313,6 +313,18 @@ describe.skipIf(process.platform === "linux")("off Linux", () => {
 // Live checks against the real /proc and ss. They need iproute2's ss on PATH and an unprivileged user.
 describe.skipIf(process.platform !== "linux")("live Linux", () => {
   const ss = Bun.which("ss") ?? ""
+  // Spawn can return before /proc reflects exec. Sample every 10 ms for up to 1 s; lack of proof still fails.
+  async function waitForExec(pid: number, executable: string, budgetMs = 1_000) {
+    const deadline = performance.now() + budgetMs
+    while (performance.now() < deadline) {
+      const sample = await linuxProcess(pid)
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) break
+      if (sample.present && sample.identity?.executable === executable) return { identity: sample.identity, stamp: sample.stamp }
+      await Bun.sleep(Math.min(10, remaining))
+    }
+    throw new Error(`child did not exec ${executable} within ${budgetMs} ms`)
+  }
   test("host and epoch agree, and another boot is refused", () => {
     const host = linuxHost(ss)
     expect(() => assertLinuxHost(host)).not.toThrow()
@@ -327,13 +339,26 @@ describe.skipIf(process.platform !== "linux")("live Linux", () => {
     const child = Bun.spawn(["/bin/sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" })
     let stamp = -1
     try {
-      const alive = await linuxProcess(child.pid)
-      expect(alive.present && alive.identity).toEqual({ pid: child.pid, parentPid: process.pid, processStartedAtMs: (alive as { stamp: number }).stamp,
-        executable: realpathSync("/bin/sleep"), commandLine: JSON.stringify(["/bin/sleep", "30"]) })
-      stamp = (alive as { stamp: number }).stamp
+      const executable = realpathSync("/bin/sleep")
+      const alive = await waitForExec(child.pid, executable)
+      expect(alive.identity).toEqual({ pid: child.pid, parentPid: process.pid, processStartedAtMs: alive.stamp,
+        executable, commandLine: JSON.stringify(["/bin/sleep", "30"]) })
+      stamp = alive.stamp
     } finally { child.kill(); await child.exited } // this test's own fixture child, through its own handle
     const gone = await linuxProcess(child.pid)
     expect(!gone.present || gone.stamp !== stamp).toBe(true)
+  })
+  test("a child that never execs the expected image still fails the bounded wait", async () => {
+    const executable = realpathSync("/bin/bash"), expected = realpathSync("/bin/sleep")
+    const child = Bun.spawn(["/bin/bash", "-c", "read -r line"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" })
+    try {
+      const ready = await waitForExec(child.pid, executable)
+      const start = performance.now()
+      await expect(waitForExec(child.pid, expected, 50)).rejects.toThrow(`child did not exec ${expected} within 50 ms`)
+      // Allow scheduler jitter in this check, not an unbounded wait or a successful timeout.
+      expect(performance.now() - start).toBeLessThan(1_000)
+      expect(await linuxProcess(child.pid)).toEqual({ present: true, stamp: ready.stamp, identity: ready.identity })
+    } finally { child.kill(); await child.exited }
   })
   test("another user's process is present without identity", async () => {
     expect(await linuxProcess(1)).toEqual({ present: true, stamp: expect.any(Number) })

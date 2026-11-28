@@ -104,8 +104,10 @@ export class ProbeUnavailable extends Error {}
 export async function bootInfo(registration: Registration, directory: string, fetcher: Fetcher = fetch): Promise<{ pid: number; version: string; ready: boolean }> {
   const headers: Record<string, string> = { Accept: "application/json", "x-opencode-directory": encodeURIComponent(directory) }
   if (registration.password !== undefined) headers.Authorization = `Basic ${Buffer.from(`opencode:${registration.password}`).toString("base64")}`
-  const response = await fetcher(new URL("/api/info", registration.url).href, { method: "GET", headers,
-    redirect: "error", signal: AbortSignal.timeout(5_000) }).catch(() => { throw new ProbeUnavailable("authenticated boot info unavailable") })
+  // A registered loopback service must not send its credentials through the caller's environment proxy.
+  const init: RequestInit & { proxy: false } = { method: "GET", headers, redirect: "error", proxy: false, signal: AbortSignal.timeout(5_000) }
+  const response = await fetcher(new URL("/api/info", registration.url).href, init)
+    .catch(() => { throw new ProbeUnavailable("authenticated boot info unavailable") })
   demand([200, 500, 503].includes(response.status) && response.headers.get("content-type")?.includes("application/json"), "authenticated boot info contract refused")
   const value = infoShape(await response.json().catch(() => undefined), "not native boot info/PID; no binding")
   demand(value.pid === registration.pid, "not native boot info/PID; no binding")

@@ -1,15 +1,15 @@
 // CP-ocp-073. Portable lock election / atomic publication carried from v1 blob 2be2d17c (236–839).
 // Intent-election/atomicity mechanisms retained; target-keyed namespace/schema/adapters adapted.
 // No v1 lease, build, combined-instance or launch path is imported.
-import { realpathSync } from "node:fs"
-import { lstat, mkdir, open, readFile, readdir, realpath, rename, unlink } from "node:fs/promises"
+import { mkdirSync, realpathSync } from "node:fs"
+import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, unlink } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
-import { demand, record, sid, stable } from "./wire.ts"
+import { ContractError, demand, record, sid, stable } from "./wire.ts"
 import { validateWatchWindow } from "../watch-window.ts"
-import { PowerShellPolicyError, WindowsPrivacyRefusal, requirePrivateWindowsDirectories, windowsProof } from "./windows.ts"
+import { PowerShellPolicyError, WindowsPrivacyRefusal, createPrivateWindowsDirectory, requirePrivateWindowsDirectories, windowsProof } from "./windows.ts"
 import { type LinuxHost, LinuxScratchRefusal, assertLinuxHost, linuxEpoch, linuxProcess, linuxRecordVerdict, missingScratchFolder,
   requireLinuxFoldersAbove, requireLocalLinuxPaths, requirePrivateLinuxRoot, validLinuxBootId, writerEpochVerdict } from "./linux.ts"
 
@@ -55,27 +55,58 @@ export function isLocalAbsolute(path: string): boolean {
     (/^[a-z]:[\\/]/i.test(path) && !/[:*?<>|\"]/.test(path.slice(2)) &&
       !path.slice(2).split(/[\\/]/).some((part) => /[ .]$/.test(part) && part !== "." && part !== "..")))
 }
+const isFolderPath = (path: string | undefined): path is string => !!path && isLocalAbsolute(path) && !samePath(path, parse(path).root)
+const folderRequirement = "must be an absolute local folder, not a drive/filesystem root"
 function fullRoot(path: string | undefined, name: string): string {
-  demand(path && isLocalAbsolute(path) && !samePath(path, parse(path).root), `${name} must be an absolute local folder, not a drive/filesystem root`)
+  demand(isFolderPath(path), `${name} ${folderRequirement}`)
   return resolve(path)
 }
-export function scratchRoot(env: NodeJS.ProcessEnv = process.env): string {
-  if (env[SCRATCH_ROOT_ENV] !== undefined) return fullRoot(env[SCRATCH_ROOT_ENV], SCRATCH_ROOT_ENV)
-  if (process.platform === "win32") {
-    demand(env.SystemDrive && /^[a-z]:$/i.test(env.SystemDrive), `set ${SCRATCH_ROOT_ENV} to an absolute local scratch parent (SystemDrive is unavailable)`)
-    return join(`${env.SystemDrive}\\`, "ACF", "interlink", "scratch")
+const SCRATCH_SETTINGS = `Set ${SCRATCH_ROOT_ENV} to a private scratch parent, or configure work_dir so the agent shell gets OPENCODE_WORK_DIR, then run scratch-parent.`
+const NO_SCRATCH = `No scratch parent is configured. ${SCRATCH_SETTINGS} OpenCode looks in every folder above a test home for settings and skills, including Claude skills. A test home below those sources would read outside configuration.`
+const workName = (work: string) => `OPENCODE_WORK_DIR ${JSON.stringify(work)}`
+/** Only a failed scratch selection can make an implicit viewer unavailable without weakening other launch checks. */
+export class ScratchParentUnavailable extends ContractError {}
+type ScratchSelection = { parent: string; work?: string }
+function scratchSelection(env: NodeJS.ProcessEnv, ignoreInvalidWork = false): ScratchSelection | undefined {
+  if (env[SCRATCH_ROOT_ENV] !== undefined) return { parent: fullRoot(env[SCRATCH_ROOT_ENV], SCRATCH_ROOT_ENV) }
+  const value = env.OPENCODE_WORK_DIR
+  if (value === undefined) return undefined
+  if (!isFolderPath(value)) {
+    if (ignoreInvalidWork) return undefined // No selectable parent can overlap the control root.
+    throw new ScratchParentUnavailable(`${workName(value)} ${folderRequirement}. ${SCRATCH_SETTINGS}`)
   }
-  return `/var/tmp/acf-${process.getuid?.()}/interlink/scratch`
+  const work = resolve(value)
+  return { parent: join(work, "interlink", "scratch"), work }
+}
+function selectedScratch(env: NodeJS.ProcessEnv): ScratchSelection {
+  const selected = scratchSelection(env)
+  if (!selected) throw new ScratchParentUnavailable(NO_SCRATCH)
+  return selected
+}
+async function resolvedScratch(selected: ScratchSelection): Promise<ScratchSelection> {
+  const work = selected.work
+  if (work === undefined) return selected // Explicit overrides have always had strict no-redirect rules.
+  const missing = () => new ScratchParentUnavailable(`${workName(work)} must name an existing local folder. ${SCRATCH_SETTINGS}`)
+  // Only the work folder may be an alias. Bind its real directory before appending the private path components.
+  const actual = await realpath(work).catch(() => { throw missing() })
+  if (!isFolderPath(actual))
+    throw new ScratchParentUnavailable(`${workName(work)} resolves to ${JSON.stringify(actual)}; it ${folderRequirement}. ${SCRATCH_SETTINGS}`)
+  if (!(await lstat(actual).catch(() => undefined))?.isDirectory()) throw missing()
+  return { parent: join(actual, "interlink", "scratch"), work: actual }
+}
+export async function scratchRoot(env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  return (await resolvedScratch(selectedScratch(env))).parent
 }
 export function stateRoot(env: NodeJS.ProcessEnv = process.env): string {
   const base = process.platform === "win32" ? env.LOCALAPPDATA : join(homedir(), ".local", "state")
   const folder = process.platform === "win32" ? ["ACF", "Interlink", "v2", "control"] : ["acf", "interlink", "v2", "control"]
   const root = fullRoot(env[STATE_ROOT_ENV] ?? (base && isLocalAbsolute(base) ? join(base, ...folder) : undefined), STATE_ROOT_ENV)
-  const parent = scratchRoot(env)
-  demand(!exactWithin(parent, root) && !exactWithin(root, parent), "Interlink control and scratch roots must not overlap")
+  const parent = scratchSelection(env, true)?.parent
+  demand(parent === undefined || (!exactWithin(parent, root) && !exactWithin(root, parent)), "Interlink control and scratch roots must not overlap")
   if (env[TEST_MODE_ENV] === "1") {
     const allowed = env[TEST_ROOT_ENV]
-    demand(allowed && isLocalAbsolute(allowed) && env[STATE_ROOT_ENV] && env[SCRATCH_ROOT_ENV], "TEST SAFETY: explicit test/control/scratch roots required")
+    demand(allowed && isLocalAbsolute(allowed) && env[STATE_ROOT_ENV] && env[SCRATCH_ROOT_ENV] && parent !== undefined,
+      "TEST SAFETY: explicit test/control/scratch roots required")
     demand([root, parent].every((value) => pathWithin(allowed, value) && !samePath(allowed, value)),
       "TEST SAFETY: control and scratch roots must be inside the marked test root, never deployed")
   }
@@ -120,9 +151,16 @@ export async function sameAuthorityPath(left: string, right: string): Promise<bo
   const actual = await authorityPath(left)
   return exactPath(left, right) || exactPath(actual, await authorityPath(right))
 }
-async function authorityRoots(env: NodeJS.ProcessEnv = process.env): Promise<{ control: string; scratch: string }> {
-  const [control, scratch] = await Promise.all([authorityPath(stateRoot(env)), authorityPath(scratchRoot(env))])
-  demand(!exactWithin(scratch, control) && !exactWithin(control, scratch), "Interlink control and scratch roots must not overlap")
+async function authorityRoots(env: NodeJS.ProcessEnv = process.env, required?: ScratchSelection): Promise<{ control: string; scratch?: string }> {
+  const optional = required ? undefined : scratchSelection(env, true)
+  const root = stateRoot(env)
+  // A default that cannot name a real work folder and a nonredirected scratch parent cannot overlap control. It must
+  // not block a control-only operation. Actual scratch use and all explicitly overridden parents still fail closed.
+  const physical = required ? authorityPath(required.parent) : optional?.work !== undefined
+    ? resolvedScratch(optional).then(({ parent }) => authorityPath(parent)).catch(() => undefined)
+    : optional ? authorityPath(optional.parent) : undefined
+  const [control, scratch] = await Promise.all([authorityPath(root), physical])
+  demand(scratch === undefined || (!exactWithin(scratch, control) && !exactWithin(control, scratch)), "Interlink control and scratch roots must not overlap")
   return { control, scratch }
 }
 const OWNER = { schemaVersion: 1, owner: "oc-interlink-v2", purpose: "acf-source-interlink-control",
@@ -138,6 +176,7 @@ export async function assertTestPaths(values: string[], env: NodeJS.ProcessEnv =
   // ALL operands are checked lexically before even inspecting the marker; unsafe negatives do no filesystem I/O.
   const actual = await authorityPath(root)
   const roots = await authorityRoots(checked)
+  demand(roots.scratch, "TEST SAFETY: explicit scratch root required")
   for (const value of [roots.control, roots.scratch, ...await Promise.all(values.map(authorityPath))]) demand(exactWithin(actual, value) && !exactPath(actual, value),
     "TEST SAFETY: physical mutation/lock path must stay below the explicit marked test root")
   const markerPath = join(actual, "test-root-owner.json")
@@ -511,7 +550,9 @@ export const EARLIER_LINUX_SERVICE = "This owned service ran before the Linux ke
 export async function assertCreatingDriver(launch: LaunchDescription, history = false): Promise<void> {
   validateLaunch(launch)
   demand(exactPath(realpathSync.native(DRIVER), await authorityPath(launch.driver)), `record belongs to its creating driver: ${launch.driver}; use that exact checkout`)
-  demand(await sameAuthorityPath(scratchRoot(), launch.scratchRoot), `record's scratch parent differs: set ${SCRATCH_ROOT_ENV} to ${launch.scratchRoot}`)
+  const selection = scratchSelection(process.env)
+  const selected = selection && (await resolvedScratch(selection)).parent
+  demand(selected !== undefined && await sameAuthorityPath(selected, launch.scratchRoot), `record's scratch parent differs: set ${SCRATCH_ROOT_ENV} to ${launch.scratchRoot}`)
   if (launch.linux && !(history && earlierLinuxLaunch(launch))) assertLinuxHost(launch.linux)
 }
 const driverIn = (root: string) => join(root, "acf", "skills", "sub-instance-interlink", "oc-interlink-v2.ts")
@@ -648,19 +689,23 @@ export function validateHomeState(value: unknown): HomeState {
   return item as HomeState
 }
 const provedPrivateWindows = new Set<string>()
-const SCRATCH_SETUP = `For a new scratch home, set up the folders as "Owned scratch homes" in the sub-instance-interlink skill's references/instance-lifecycle-v2.md shows, or set ${SCRATCH_ROOT_ENV} to a scratch parent inside a private base of your own; an existing home keeps the scratch root it was recorded under.`
-async function requireScratchPrivacy(parent: string, home: string): Promise<void> {
+const SCRATCH_SETUP = `Run scratch-parent to prepare the work-folder default or verify an override. It does not change permissions on an existing folder. If that folder is not private, choose a different work folder or set ${SCRATCH_ROOT_ENV} to a prepared private scratch parent. See "Owned scratch homes" in references/instance-lifecycle-v2.md. An existing home keeps its recorded scratch parent.`
+function scratchBase(parent: string): string {
   const base = dirname(parent)
   demand(base !== parse(parent).root, `put ${SCRATCH_ROOT_ENV} inside a private base folder, not directly under the drive/filesystem root. ${SCRATCH_SETUP}`)
+  return base
+}
+async function requireScratchPrivacy(parent: string, home?: string): Promise<void> {
+  const base = scratchBase(parent), paths = home === undefined ? [base, parent] : [base, parent, home]
   if (process.platform === "linux") {
     // The base's own verdicts come first: on a Windows drive such as /mnt/c the filesystem is the reason to report, not
     // the permissions of the folders above it.
-    for (const folder of [base, parent, home]) await requirePrivateLinuxRoot(folder)
+    for (const folder of paths) await requirePrivateLinuxRoot(folder)
     await requireLinuxFoldersAbove(base)
   } else if (process.platform === "win32") {
     // Every CLI/runner samples these boundaries independently; native HTTP callbacks can recheck the same paths many times.
     // Cache only this short-lived process's positive ACL sample. This is not a fence against ACL changes after a sample.
-    const unchecked = [base, parent, home].map((folder, index) => ({ folder, protectedRoot: index !== 2,
+    const unchecked = paths.map((folder, index) => ({ folder, protectedRoot: index !== 2,
       key: `${index === 2 ? "child" : "protected"}:${folder}` })).filter(({ key }) => !provedPrivateWindows.has(key))
     if (unchecked.length) {
       await requirePrivateWindowsDirectories(unchecked)
@@ -679,13 +724,62 @@ const scratchSetupRefusal = (error: unknown): never => {
   if (error instanceof Error && scratchSetupProblem(error)) error.message = `${error.message} ${SCRATCH_SETUP}`
   throw error
 }
+async function createDefaultScratchDirectory(folder: string): Promise<void> {
+  await noRedirect(folder)
+  if (process.platform === "win32") {
+    const present = await lstat(folder).catch((error: unknown) => {
+      if (record(error)?.code !== "ENOENT") throw error
+    })
+    if (!present) await createPrivateWindowsDirectory(folder)
+    await noRedirect(folder)
+    await requirePrivateWindowsDirectories([{ folder, protectedRoot: true }])
+  } else {
+    let created = false
+    // One synchronous mkdir with a private mask: even a caller with umask 0777 never publishes an unusable leaf.
+    // Restore the process mask before yielding or handling any other I/O.
+    const mask = process.umask(0o077)
+    try { mkdirSync(folder, { mode: 0o700 }); created = true }
+    catch (error) { if (record(error)?.code !== "EEXIST") throw error }
+    finally { process.umask(mask) }
+    await noRedirect(folder)
+    // A setgid parent can still pass down that bit. Never chmod a leaf created by someone else.
+    if (created && ((await lstat(folder)).mode & 0o7000) !== 0) await chmod(folder, 0o700)
+    await requirePrivateLinuxRoot(folder)
+  }
+}
+/** The setup entry prepares only the two parent directories; it does not create a home or any records. */
+export async function prepareScratchParent(): Promise<{ scratchParent: string; source: "override" | "work-folder" }> {
+  const env = { ...process.env }, chosen = selectedScratch(env)
+  await assertTestPaths([chosen.parent], env)
+  const selected = await resolvedScratch(chosen), work = selected.work
+  const { scratch: parent } = await authorityRoots(env, selected)
+  demand(parent, NO_SCRATCH)
+  const base = scratchBase(parent)
+  await (async () => {
+    if (work === undefined) await requireScratchPrivacy(parent)
+    else {
+      if (process.platform === "win32") await requireFixedDrive(work)
+      else { await requireLocalLinuxPaths([work]); await requireLinuxFoldersAbove(base) }
+      const seen = new Set<string>()
+      await assertConfigAncestors(work, seen)
+      await createDefaultScratchDirectory(base)
+      await assertConfigAncestors(base, seen)
+      await createDefaultScratchDirectory(parent)
+    }
+  })().catch(scratchSetupRefusal)
+  await assertConfigAncestors(parent, new Set())
+  return { scratchParent: parent, source: work === undefined ? "override" : "work-folder" }
+}
 export async function scratchHome(home: string, database?: string): Promise<{ home: string; database: string }> {
   demand(isLocalAbsolute(home), `explicit labeled direct child of ${SCRATCH_ROOT_ENV} required; owned home cannot become external`)
   await assertTestPaths([home])
-  const { scratch: parent } = await authorityRoots()
+  const selected = await resolvedScratch(selectedScratch(process.env)), supplied = dirname(resolve(home))
+  const mismatch = `explicit labeled direct child of the selected scratch parent required; owned home cannot become external. If this home was recorded under ${supplied}, set ${SCRATCH_ROOT_ENV} to ${supplied}.`
+  demand(samePath(supplied, selected.parent), mismatch)
+  const { scratch: parent } = await authorityRoots(process.env, selected)
+  demand(parent, NO_SCRATCH)
   home = await authorityPath(home)
-  demand(exactPath(dirname(home), parent),
-    `explicit labeled direct child of ${SCRATCH_ROOT_ENV} required; owned home cannot become external`)
+  demand(exactPath(dirname(home), parent), mismatch)
   if (process.env[TEST_MODE_ENV] !== "1") await requireScratchPrivacy(parent, home).catch(scratchSetupRefusal)
   const markerPath = join(home, "test-root-owner.json")
   await noRedirect(markerPath)
@@ -704,45 +798,44 @@ export async function scratchHome(home: string, database?: string): Promise<{ ho
   }
   return { home, database: actualDatabase }
 }
-const setupRootHint = () => process.platform === "win32" ?
-  "Use the documented private-directory setup outside your profile, then point OPENCODE_INTERLINK_V2_SCRATCH_ROOT at the new scratch parent." :
-  "In a workspace assigned to you, such as /srv/acf/$(id -u): mkdir -m 700 \"/srv/acf/$(id -u)/interlink\" \"/srv/acf/$(id -u)/interlink/scratch\" && export OPENCODE_INTERLINK_V2_SCRATCH_ROOT=\"/srv/acf/$(id -u)/interlink/scratch\""
+const setupRootHint = `Choose a work folder whose parent folders do not contain those settings or skills, or set ${SCRATCH_ROOT_ENV} to a prepared private scratch parent with that property. Then run scratch-parent.`
+async function assertConfigAncestors(start: string, seen: Set<string>, home?: string): Promise<void> {
+  const names = [".opencode", ".claude", ".agents", "opencode.json", "opencode.jsonc"]
+  const remedy = home === undefined ? setupRootHint : "Choose a project whose parent folders do not contain those settings or skills."
+  const unproved = (candidate: string): never => { throw new Error(`Cannot inspect ${candidate} for outside configuration or skills. ${remedy}`) }
+  // The spelling handed to Core can have a different parent chain than its real path (junctions, subst, symlinks).
+  const final = await realpath(start).catch(() => unproved(start))
+  for (const first of [resolve(start), final]) for (let at = first; ; at = dirname(at)) {
+    const parent = await realpath(at).catch(() => unproved(at))
+    if (!seen.has(parent)) {
+      seen.add(parent)
+      for (const name of names) {
+        const compatibility = name === ".claude" || name === ".agents"
+        const candidate = compatibility ? join(parent, name, "skills") : join(parent, name)
+        const item = await lstat(candidate).catch((error: unknown) => {
+          const code = record(error)?.code
+          if (code === "ENOENT" || (compatibility && code === "ENOTDIR")) return undefined
+          return unproved(candidate)
+        })
+        if (!item) continue
+        if (compatibility) {
+          // Core's compatibility plugin scans only the skills directory, not the rest of either tree.
+          if (!item.isDirectory() && !item.isSymbolicLink()) continue
+          if (home !== undefined && exactPath(parent, home) && item.isDirectory() && !item.isSymbolicLink() &&
+            exactWithin(home, await authorityPath(candidate).catch(() => unproved(candidate)))) continue
+        }
+        throw new Error(`Cannot isolate the test home: OpenCode would read outside configuration or skills at ${candidate}. ${remedy}`)
+      }
+    }
+    if (dirname(at) === at) break
+  }
+}
 export async function assertOwnedLocation(home: string, location: string): Promise<void> {
   demand(isLocalAbsolute(location), "owned project must be an absolute local directory")
   home = await authorityPath(home)
-  const names = [".opencode", ".claude", ".agents", "opencode.json", "opencode.jsonc"]
   const seen = new Set<string>()
-  // The spelling handed to Core can have a different parent chain than its real path (junctions, subst, symlinks).
-  for (const [start, project] of [[dirname(home), false], [location, true]] as const) {
-    const refuse = (candidate: string): never => { throw new Error(`Cannot isolate project configuration at ${candidate}. ${project ?
-      "Choose a project whose parent path does not load that outside configuration or skills." :
-      `Choose a scratch parent whose parent path does not load that outside configuration or skills. ${setupRootHint()}`}`) }
-    const final = await realpath(start).catch(() => refuse(start))
-    for (const first of [resolve(start), final]) for (let at = first; ; at = dirname(at)) {
-      const parent = await realpath(at).catch(() => refuse(at))
-      if (!seen.has(parent)) {
-        seen.add(parent)
-        for (const name of names) {
-          const compatibility = name === ".claude" || name === ".agents"
-          const candidate = compatibility ? join(parent, name, "skills") : join(parent, name)
-          const item = await lstat(candidate).catch((error: unknown) => {
-            const code = record(error)?.code
-            if (code === "ENOENT" || (compatibility && code === "ENOTDIR")) return undefined
-            return refuse(candidate)
-          })
-          if (!item) continue
-          if (compatibility) {
-            // Core's compatibility plugin scans only the skills directory, not the rest of either tree.
-            if (!item.isDirectory() && !item.isSymbolicLink()) continue
-            if (exactPath(parent, home) && item.isDirectory() && !item.isSymbolicLink() &&
-              exactWithin(home, await authorityPath(candidate).catch(() => refuse(candidate)))) continue
-          }
-          refuse(candidate) // Never read an outside config or skills file.
-        }
-      }
-      if (dirname(at) === at) break
-    }
-  }
+  await assertConfigAncestors(dirname(home), seen)
+  await assertConfigAncestors(location, seen, home)
 }
 export async function assertFreshHome(home: string, lock?: Lock, database?: string): Promise<void> {
   const allowed = new Set(["test-root-owner.json", "config", "project", ...(lock ? ["interlink-v2"] : [])])

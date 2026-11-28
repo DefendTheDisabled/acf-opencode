@@ -167,13 +167,13 @@ test.skipIf(process.platform !== "win32")("Q4a production scratch privacy gates 
     writeFileSync(join(exposed, "test-root-owner.json"), "not JSON")
     writeFileSync(join(homeDirectory(exposed), "servers.json"), "also not JSON")
     await expect(scratchHome(exposed)).rejects.toThrow("its ACL allows S-1-1-0")
-    await expect(scratchHome(exposed)).rejects.toThrow(`For a new scratch home, set up the folders as "Owned scratch homes"`) // a refusal gets the pointer
+    await expect(scratchHome(exposed)).rejects.toThrow("Run scratch-parent to prepare the work-folder default or verify an override.") // a refusal gets the pointer
     await expect(readHome(exposed)).rejects.toThrow("its ACL allows S-1-1-0")
     const inheritedBase = join(base, "unprotected base"), another = join(inheritedBase, "scratch")
     mkdirSync(inheritedBase); setupAcl({ action: "create", path: another }); mkdirSync(join(another, "home"))
     process.env[SCRATCH_ROOT_ENV] = another
     await expect(scratchHome(join(another, "home"))).rejects.toThrow("inheritance disabled")
-    await expect(scratchHome(join(another, "home"))).rejects.toThrow(`For a new scratch home, set up the folders as "Owned scratch homes"`)
+    await expect(scratchHome(join(another, "home"))).rejects.toThrow("Run scratch-parent to prepare the work-folder default or verify an override.")
     const exposedParent = join(base, "exposed parent"), protectedHome = join(exposedParent, "protected home")
     setupAcl({ action: "create", path: exposedParent })
     setupAcl({ action: "create", path: protectedHome })

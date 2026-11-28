@@ -9,7 +9,7 @@ import { type Model, type Session, type Transport, ContractError, HttpError, Nat
   model, record, sid, mid, undo } from "./v2/wire.ts"
 import { type Collection, type Snapshot, type Facts, collectInterval, terminal, text,
   readSnapshot, refreshTail, loadFacts, refreshProof } from "./v2/collector.ts"
-import { type ClientMark, TEST_MODE_ENV, assertOwnedLocation, assertTestPaths, authorityPath, requireStateRoot, sameAuthorityPath, sameNativePath, samePath, stateRoot, validateClientMark } from "./v2/state.ts"
+import { type ClientMark, ScratchParentUnavailable, TEST_MODE_ENV, assertOwnedLocation, assertTestPaths, authorityPath, prepareScratchParent, requireStateRoot, sameAuthorityPath, sameNativePath, samePath, stateRoot, validateClientMark } from "./v2/state.ts"
 import { type Address, Target, endpoint, ownTarget } from "./v2/target.ts"
 import { describeService, querySession, senderIdentity, senderMessage, sessionRoot, sessionReadFields, subtreeBusy } from "./v2/query.ts"
 import { type Runtime, LifecycleError, connectScratch, handoffScratch, recoverScratch, retireScratch, serveScratch, serverRunner } from "./v2/lifecycle.ts"
@@ -303,9 +303,9 @@ const HELP = "oc-interlink-v2: a client of one v2 home's service. By default it 
   "collect --session S --message M [--wait N]; busy --session S [--message M]; where --session S; status [--session S]; info/read/inspect --session S; watch --session S (opens S's root); focus --session S (existing root watch only, no watch fallback). " +
   "interrupt --session S [--service-file F] [--json] serves the user's console only; agents do not run it. OpenCode's stable interrupt route stops the turn and its running subagents in one step, never a server/window. Its receipt route is always null on v2. Unknown means inspect, not automatic retry. " +
   "--steer/--queue override delivery. --message-id M resends the SAME text under the same ID. --directory on a session command only checks it. IDs go to stderr before any effect. " +
-  "A synchronous task uses a viewer when available, otherwise continues headless. A requested viewer needs Windows Terminal (--terminal wt). On Linux, status --session S prints a native attach command for your isolated terminal, not a managed window. " +
+  "A synchronous task uses a viewer when available, otherwise continues headless. A requested viewer needs Windows Terminal (--terminal wt) and a scratch parent selection (see scratch-parent). On Linux, status --session S prints a native attach command for your isolated terminal, not a managed window. " +
   "read: --last 1..200 | --cursor C | --since N, --text-only, --wait S. inspect: --scan-messages 1..200. " +
-  "--fast applies only where a session is created. Owned scratch homes (Windows and Linux): serve/task --home H --db absoluteDB --port auto|28920..28959; --package-dir, if passed, must name this driver's containing source tree. Existing commands take exact --instance/--generation. Linux retirement is graceful only. " +
+  "--fast applies only where a session is created. Owned scratch homes (Windows and Linux): scratch-parent prints the selected parent and prepares the work-folder default (an override is checked only). Then serve/task --home H --db absoluteDB --port auto|28920..28959; --package-dir, if passed, must name this driver's containing source tree. Existing commands take exact --instance/--generation. Linux retirement is graceful only. " +
   "repair-dependency --ledger L --dependency D cleans a viewer after its runner and client exit. retire-instance/recover-instance/handoff require --home. Interlink never starts, restarts or stops an unowned home's service; lifecycle is confined to marked owned scratch homes."
 async function runMain(args: string[], injected?: Runtime, watchEffects?: WatchEffects): Promise<number | void> {
   demand((!injected && !watchEffects) || process.env[TEST_MODE_ENV] === "1", "injected CLI lifecycle/watch effects are test-only")
@@ -314,6 +314,12 @@ async function runMain(args: string[], injected?: Runtime, watchEffects?: WatchE
   const watching = wantsWatch(parsed.command, flags)
   const implicitViewer = parsed.command === "task" && flags.watch === undefined && flags.terminal === undefined
   if (["help", "-h", "--help"].includes(parsed.command)) { console.log(HELP); return }
+  if (parsed.command === "scratch-parent") {
+    demand(!parsed.positional.length && !Object.keys(flags).length && !Object.values(parsed.lists).some((values) => values.length),
+      "scratch-parent takes no arguments")
+    requireManagedHost()
+    console.log(JSON.stringify(await prepareScratchParent(), null, 2)); return
+  }
   const composed = parsed.command === "launch-instance" || (parsed.command === "serve" && watching)
   const lifecycle = !composed && ["serve", "server-runner", "stop", "retire-instance", "recover-instance", "handoff"].includes(parsed.command)
   demand(lifecycle || composed || ["instance-address", "status", "agents", "sessions", "info", "read", "inspect", "where", "busy", "create", "send", "task", "collect", "watch", "focus", "repair-dependency", "interrupt"].includes(parsed.command), "unknown v2 command; no legacy fallback")
@@ -380,8 +386,10 @@ async function runMain(args: string[], injected?: Runtime, watchEffects?: WatchE
   // Window flags, build and declared terminal are all checked BEFORE any service, session, ledger or window effect.
   const terminal = flags.terminal ?? (process.env.OPENCODE_INTERLINK_TERMINAL || "wt")
   const plan = watching ? await watchPreflight({ packageDir: flags["package-dir"], terminal, effects: watchEffects }).catch((error: unknown) => {
-    if (!implicitViewer || !(error instanceof ViewerUnavailable)) throw error
-    console.warn("Interlink: no managed viewer is available; this task will continue headless.")
+    if (!implicitViewer || !(error instanceof ViewerUnavailable || (!flags.home && error instanceof ScratchParentUnavailable))) throw error
+    console.warn(error instanceof ScratchParentUnavailable ?
+      `Interlink: this task will continue headless. ${error.message}` :
+      "Interlink: no managed viewer is available; this task will continue headless.")
     return undefined
   }) : undefined
   if (plan) assertWatchArguments({ ...(implicitViewer ? watchArguments : {}), "resolved directory": directory })
