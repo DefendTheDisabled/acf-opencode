@@ -75,9 +75,11 @@ beforeAll(() => {
   // Many builds of Git work: past the default 5-second hook limit on a loaded machine.
 }, 120_000)
 
+// One `service stop` per slot of every home the file made, one at a time: past the default 5-second hook limit on a
+// loaded machine.
 afterAll(async () => {
   for (const h of homes) await h.stopAll()
-})
+}, 120_000)
 
 function track(h: Home) {
   homes.push(h)
