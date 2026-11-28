@@ -77,7 +77,8 @@ and `data/acf.db-shm` (under their old names, changes a `-wal` file holds would 
 ACF shows your sessions; or use `--fresh` to leave it where it is. It also
 refuses, writing nothing, when a folder of yours is where it creates slot `a`. It creates
 the home, gives the service a port of its own, prepares the release in slot `a` and starts it. Then add the home to your
-`PATH` as it prints: one line for the terminal you are in, and one that takes effect only in terminals opened
+`PATH` as it prints: one line that does it at once (for PowerShell on Windows, a POSIX shell such as bash on Linux),
+and one that takes effect only in terminals opened
 afterwards (on Linux, after your next login). If your shell profile defines an `acf` function from the first-run
 guide, remove it. If `install`
 stops before it finishes, its commands may already be in the home but not on your `PATH`: run them by their full path,
@@ -295,9 +296,10 @@ loaded.
 - `acf` starts OpenCode without `--cwd`, so a service an `acf` window starts gets the launcher's Bun settings from
   OpenCode itself, which passes them on from v2.2.5-acf.1. `prepare` refuses an older build, since its test start fails.
   Installing this launcher over a home whose builds are older does not check them; set that home up fresh instead.
-- Moving or deleting your clone breaks the slots, which are its worktrees. After a move, `git -C <clone> worktree repair`
-  mends Git's links and `acf` runs again, but `prepare` still looks for the clone where it was: move the clone back, or,
-  with ACF stopped, also set `clone` in `launcher/launcher.json` in the home to the clone's new path.
+- Moving or deleting your clone breaks the slots, which are its worktrees. After a move,
+  `git -C <clone> worktree repair` mends Git's links and `acf` runs again, but `prepare` still looks for the clone where
+  it was: move the clone back, or, with ACF stopped, also set `clone` in `launcher/launcher.json` in the home to the
+  clone's new path.
 - `acf-update stop` runs OpenCode's own stop for the service it identifies, which needs the home's folders to be
   usable. If one is not (for example, a folder replaced by a file), repair the folder. End a process yourself only
   when `acf-update status` identifies it as this home's service ("Service: process N, slot a, ..."); a process number

@@ -431,8 +431,8 @@ existing OpenCode database.
   - the bundled Interlink client, on commands that can start a test home or open a viewer, before it starts anything or
     sends a task; with a later Bun it notes that the Bun is newer than the tested 1.4.4 and carries on. Its commands
     that only contact a running service do not check.
-- On Linux, `lsof`: OpenCode's `service stop` uses it to confirm which process it stops, and the launcher refuses to
-  install, update or stop ACF without it ([details](docs/acf/launcher.md#installing)).
+- On Linux, `lsof` on `PATH`: OpenCode's `service stop` uses it to confirm which process it stops, and the launcher
+  refuses to install, update, roll back or stop ACF without it ([details](docs/acf/launcher.md#installing)).
 - [Node.js](https://nodejs.org) on `PATH` if you run the test suites; a few tests start it (tested with 24.12).
 - For the [bundled Interlink client](docs/acf/interlink-client.md), for the test homes it manages and for tracked
   viewers: `ss` on Linux (in the `iproute2` package); on Windows, permission to run its PowerShell scripts, and Windows
@@ -457,7 +457,8 @@ OpenCode installation keeps its settings, plugins and sign-ins there. Source che
 the default database for source runs open the same `opencode-local.db` file. The
 [launcher](#update-and-rollback-launcher) gives ACF folders, a database and a service port of its own. Install it from
 your clone, giving the release to start with. The install ends by printing how to add its folder to your `PATH` (the
-folders your shell searches for commands), with a line for the terminal you are in; do that before the `acf` commands:
+folders your shell searches for commands), with a line that does it at once in PowerShell on Windows or in a POSIX
+shell such as bash on Linux; do that before the `acf` commands:
 
 ```bash
 bun --no-env-file --no-install acf/launcher/launcher.ts install <release>   # creates ~/acf-oc-home, starts ACF's service
@@ -526,9 +527,9 @@ contacts an agent whose selected model is in none of that agent's model profiles
 warning shown when OpenCode undoes a plugin's change to a request (`src/session/refusal.ts`); and how reads under the
 system temporary folder are checked (`src/file-access.ts`). None of those eight packages declares a dependency on
 `@opencode/core`, directly or through another package. The tests of two of them, `client` and `gui-plugins`, use Core,
-but none of those tests imports OpenCode 1.x history, exercises the changed Interlink rules, shows that warning or reads
-under the temporary folder. The type checks ran at `da921c33e9`. The test counts are the pass, fail and skip totals Bun
-prints for each package, added up.
+but none of those tests imports OpenCode 1.x history, exercises the changed Interlink rules, shows that warning or
+exercises Core's changed check of reads under the temporary folder. The type checks ran at `da921c33e9`. The test
+counts are the pass, fail and skip totals Bun prints for each package, added up.
 
 <!-- TODO(release): name what this release adds after da921c33e9 once the bundled Interlink client's branch lands
 (outside the packages; its own results are in docs/acf/interlink-client.md), or rerun the counted suites it affects. -->
@@ -546,13 +547,13 @@ prints for each package, added up.
 
 On Windows, 11 of the 13 failures are upstream tests that need permission to create symbolic links; they fail the same
 way on upstream OpenCode v2.2.5. The other two are `packages/tui` tests that failed in the run counted here and passed
-in 3 runs alone each: an upstream test that ACF has changed, which has failed the same way once before, and an ACF test
-that took about six times as long in the counted run as alone. The Windows type checks fail in
-`packages/app` and `packages/desktop` because Git checked out a symbolic link there as plain text. On Linux, the 3
-failures are upstream tests that fail only when run as root, as they do on upstream v2.2.5.
+in 3 reruns of their two files: an upstream test, in a file whose shared fixture ACF has changed, that has failed the
+same way once before, and an ACF test that took about six times as long in the counted run as in the reruns. The
+Windows type checks fail in `packages/app` and `packages/desktop` because Git checked out a symbolic link there as
+plain text. On Linux, the 3 failures are upstream tests that fail only when run as root, as they do on upstream v2.2.5.
 
-[Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including an
-ACF test that fails intermittently in full Windows runs. [The bundled Interlink
+[Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including
+tests that fail intermittently in full Windows runs. [The bundled Interlink
 client](docs/acf/interlink-client.md#how-it-was-tested) has its own test results.
 
 macOS has not been tested.
