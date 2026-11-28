@@ -9,13 +9,15 @@ Interlink client](interlink-client.md#how-it-was-tested).
 its package directory, with JUnit reporting, in a fresh clone installed with `bun install --frozen-lockfile`. Each run
 had its own home, temporary, configuration and data folders and its own database, and no model-provider credentials. The
 README counts one run of each of those packages (the counted run below), at the commit the README names for it, and its
-counts are the totals Bun prints for that package. After the Interlink change in `c214be83e9`, `core` and the four other
-counted packages with a declared dependency on it, directly or through another package (`cli`, `server`, `sdk` and
-`tui`), ran again; the other counted suites keep their earlier runs. Some of those suites' tests still use Core:
+counts are the totals Bun prints for that package. After the last changes to `packages/core` (the text of one warning
+and how reads under the system temporary folder are checked), `core` and the four other counted packages with a
+declared dependency on it, directly or through another package (`cli`, `server`, `sdk` and `tui`), ran again, at
+`da921c33e9` on Windows and at `1467bea30c` on Linux (the packages are the same at both); `schema`, whose tests changed,
+ran again at `da921c33e9`. The other counted suites keep their earlier runs. Some of those suites' tests still use Core:
 `client` starts a real server, without native Interlink, for its event-stream tests, and its Interlink contact tests use
 stub responses; a `gui-plugins` test imports a Core test helper. None of them imports OpenCode 1.x history (the server's
-start-up check finds no 1.x sessions in a test's new database) or exercises the changed contact rules. The type checks
-ran at `c214be83e9`. The two package checks, `typecheck:tsc` and `typecheck`, ran through Turbo, with `--continue` so
+start-up check finds no 1.x sessions in a test's new database), exercises the changed contact rules, shows the changed
+warning or reads under the system temporary folder. The type checks ran at `da921c33e9`. The two package checks, `typecheck:tsc` and `typecheck`, ran through Turbo, with `--continue` so
 that one failing package did not stop the others; `typecheck:acf` ran the launcher's and the bundled skills' checks
 directly with Bun. Failures were compared by test name across runs, and the tests that failed in every run were also run
 on upstream OpenCode v2.2.5.
@@ -33,20 +35,35 @@ on upstream OpenCode v2.2.5.
   `typecheck:acf` does not check these two packages, and passes.
 - `stdin EOF exits cleanly`, an upstream test in `packages/cli/test/acp/lifecycle.subprocess.test.ts`, failed once, in a
   run of the `packages/cli` suite at `ac6673aa50`, when Windows reported its temporary folder busy (EBUSY) as the test
-  removed it. It passed in 3 runs alone, in the `packages/cli` run at `ec5df33a6e` and in the counted run at
-  `c214be83e9`.
+  removed it. It passed in 3 runs alone and in every later Windows run of the `packages/cli` suite, from `ec5df33a6e`
+  to the counted run at `da921c33e9`.
 - `finds and opens an exact session ID outside the recent list`, an upstream test in
-  `packages/tui/test/cli/tui/dialog-open.test.tsx` that ACF has changed, failed once, in a run of the `packages/tui`
-  suite at `68441a2a4b`: it timed out waiting for the expected screen while the dialog showed
-  `No recent sessions or projects`. It passed in the other seven Windows runs of that suite with Bun 1.4.4, including
-  the counted run at `c214be83e9`, and in 3 runs alone. The cause is not established.
+  `packages/tui/test/cli/tui/dialog-open.test.tsx` that ACF has changed, failed in 2 of 11 Windows runs of the
+  `packages/tui` suite with Bun 1.4.4, at `68441a2a4b` and in the counted run at `da921c33e9`: each time it timed out
+  waiting for the expected screen while the dialog showed `No recent sessions or projects`. It passed in the other nine,
+  including the counted run at `c214be83e9` and a second run at `da921c33e9`, in 3 runs alone and in 3 more alone at
+  `da921c33e9`. The cause is not established.
+- `22: with the follow held, a reply typed at once is sent only after it settles; with paging held, at once`, an ACF
+  test in `packages/tui/test/cli/tui/user-tasks.test.tsx`, failed in the counted Windows run at `da921c33e9`, where it
+  took 7.0 seconds; alone it takes about 1.2 seconds. Another program's background work at idle priority shared the
+  machine during that run. The test passed in 3 runs alone at that commit, in a second run of the suite there and in
+  the runs at `1467bea30c` and `c214be83e9`.
 - `the first client and the managed reconnect client both send x-acf-client: tui`, an ACF test in
   `packages/tui/test/acf-client-header.test.tsx`, fails intermittently when the whole `packages/tui` suite runs on
   Windows, with `NativeSession graceful close timed out; output cancelled without restoration`. With Bun 1.4.4 it failed
-  in 6 of the 8 recorded runs of that suite, including the counted run at `c214be83e9`: in 3 of the 4 from `ac6673aa50`
-  on (at `ac6673aa50`, `1f3e77c015` and `c214be83e9`; it passed at `68441a2a4b`) and in 3 of the 4 at earlier commits.
-  It passed in single-file Windows reruns, including 3 at `c214be83e9`, and on Linux, but one single-file Windows run
-  also failed. The cause is not established.
+  in 7 of the 11 recorded runs of that suite: in 4 of the 7 from `ac6673aa50` on (at `ac6673aa50`, `1f3e77c015`,
+  `c214be83e9` and `1467bea30c`; it passed at `68441a2a4b` and in both runs at `da921c33e9`, the counted one included)
+  and in 3 of the 4 at earlier commits. It passed in single-file Windows reruns, including 3 at `c214be83e9`, and on
+  Linux, but one single-file Windows run also failed. The cause is not established.
+- Two other Windows runs of the five rerun packages, at `1467bea30c` and `da921c33e9`, failed tests that passed alone
+  and in the counted run. In both, 6 upstream tests in `packages/core/test/persistent-pty-daemon.test.ts` could not
+  listen on their Unix-domain socket: the run's folder made the socket's path 108 characters long, and Bun 1.4.4 on
+  Windows listens on such a path of up to 107 characters (in the counted run it was 107). In the run at `1467bea30c`,
+  made while other heavy test runs shared the machine, the upstream test `bundles the Promise and Effect clients with
+  the in-memory host` in `packages/sdk/test/import-boundaries.test.ts` reached its 5-second limit (it usually takes
+  about 1 second), and three ACF tests in `packages/tui` failed, in `subagent-card`, `subagent-tree-mode` and
+  `user-tasks` (test 28). In the second run at `da921c33e9`, an ACF test in
+  `packages/tui/test/session-tab-retention.test.tsx` timed out after 25 seconds; alone it takes about 8.
 - `package operational Git launch sites use constructed environments`, an ACF test in
   `packages/script/test/git-environment.test.ts`, reads the non-test JavaScript and TypeScript source under `packages/`
   and parses the files that mention Git. It reached Bun's 5-second limit in all three recorded Windows runs of the 14
@@ -78,22 +95,17 @@ In a shallow clone, 2 tests that compare a file with an earlier ACF commit are s
 clone, so these 2 are among its skips.
 
 **Launcher:** the launcher (`acf/launcher`) has its own tests, which run against fixture builds rather than this
-repository's packages. On the launcher code this release carries, run at `ec5df33a6e` (`acf/launcher` tree
-`be221b2b94`), they pass on Windows 10 (102 passed, 2 skipped) and on Ubuntu 24.04 under WSL 2 (103 passed, 1 skipped, a
-Windows-only test). On WSL, each of 87 deliberately altered copies of the launcher made a test fail. A separate
-qualification on a real build at `ac6673aa50`, before the two later changes in `packages/core` that the README
-describes, used the same launcher code. On each platform it installed the launcher; adopted a home made by the first-run
-guide's manual steps, keeping its sessions and a saved fake API key; prepared, applied and rolled back builds without a
-migration; after a test migration, put back a saved copy of the data folder and returned by preparing and applying the
-earlier build, not with `acf-rollback`; refused to install into a guide home, without changing it, if its service was
-running, the chosen release would migrate its database, or a newer build had already migrated it; stopped ACF and let
-`acf` start it again; loaded the build's bundled skills beside the user's and the project's; and ran `acf` in the
-caller's folder. Windows passed 200 checks and WSL 212, with none failed. Not covered: a window held back during a
-switch, `acf-rollback.cmd` started from Explorer, a fresh Windows user profile, a real model request, macOS and Linux
-outside WSL.
-
-<!-- TODO(release): the launcher changed after ec5df33a6e: it refuses before acting on Linux without lsof, with a
-saved hostname off this computer and for acf upgrade; its home-path refusal names a private folder; install prints a
-PATH line for the terminal in use; a failed test stop's own message is reported. Four process tests, one unit test and
-mutants M95-M101 were added. Rerun the launcher suites on Windows and WSL, the mutants and the real-build checks at the
-final cut, then replace the counts, commit and tree above and say which real-build checks were repeated. -->
+repository's packages. On the launcher code this release carries, run at `da921c33e9` (`acf/launcher` tree
+`db305d51a1`), they pass on Windows 10 (106 passed, 3 skipped, tests for Linux only) and on Ubuntu 24.04 under WSL 2 (108
+passed, 1 skipped, a Windows-only test). Of 95 deliberately altered copies of the launcher, each of the 94 that apply on
+Linux made a test fail on WSL, and each of the 89 that apply on Windows made one fail there; the WSL check ran at
+`1467bea30c`, whose launcher is the same and whose tests differ only in a time limit. A separate qualification on a real
+build at `da921c33e9` repeated every check of the one first made at `ac6673aa50`. On each platform it installed the
+launcher; adopted a home made by the first-run guide's manual steps, keeping its sessions and a saved fake API key;
+prepared, applied and rolled back builds without a migration; after a test migration, put back a saved copy of the data
+folder and returned by preparing and applying the earlier build, not with `acf-rollback`; refused to install into a
+guide home, without changing it, if its service was running, the chosen release would migrate its database, or a newer
+build had already migrated it; stopped ACF and let `acf` start it again; loaded the build's bundled skills beside the
+user's and the project's; and ran `acf` in the caller's folder. Windows passed 200 checks and WSL 212, with none failed.
+Not covered: a window held back during a switch, `acf-rollback.cmd` started from Explorer, a fresh Windows user profile,
+a real model request, macOS and Linux outside WSL.

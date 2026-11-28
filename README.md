@@ -516,30 +516,27 @@ and fail.
 This release was tested on Windows 10 and on Ubuntu 24.04 under WSL 2 (ext4 file system), with Bun 1.4.4, the version
 the repository declares, and Node.js 24.12. The runs covered the test suites of 14 packages, listed in [Platform status
 details](docs/acf/platform-status.md), and the repository's three type checks: `bun run typecheck:tsc`,
-`bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except in seven packages:
-`client` at `1f3e77c015`, `script` at `e874892279`, and `core`, `cli`, `server`, `sdk` and `tui` at `c214be83e9`. Each
-package's folder is the same at the commit its suite ran at as in this release. After that commit, this release adds
-only documentation, contributor and security files, tests elsewhere in the repository, a comment in the example config,
-and, outside the packages, the bundled Interlink client's new default folders and its check of the folders above a
-scratch base (its own results are in [The bundled Interlink client](docs/acf/interlink-client.md#how-it-was-tested));
-for the packages that ran
-before `c214be83e9`, it also adds two changes in `packages/core` that their runs did not include: one function in
-`src/database/v1-attachment.ts`, used when importing OpenCode 1.x history, and how Interlink contacts an agent whose
-selected model is in none of that agent's model profiles (`src/acf/interlink`). None of those nine declares a dependency
-on `@opencode/core`, directly or through another package. The tests of two of them, `client` and `gui-plugins`, use
-Core, but none of those tests imports OpenCode 1.x history or exercises the changed Interlink rules. The type checks ran
-at `c214be83e9`; `bun run typecheck:acf` and `bun run typecheck` also ran at `f3022006a7`, the client's last change,
-with the same results. The test counts are the pass, fail and skip totals Bun prints for each package, added up.
+`bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `ac6673aa50`, except in eight packages:
+`client` at `1f3e77c015`, `script` at `e874892279`, `schema` at `da921c33e9`, and `core`, `cli`, `server`, `sdk` and
+`tui` at `da921c33e9` on Windows and at `1467bea30c` on Linux, whose packages are the same. Each package's folder is the
+same at the commit its suite ran at as in this release. After `da921c33e9`, this release adds only documentation. For
+the packages that ran before it, this release also adds four changes in `packages/core` that their runs did not
+include: one function in `src/database/v1-attachment.ts`, used when importing OpenCode 1.x history; how Interlink
+contacts an agent whose selected model is in none of that agent's model profiles (`src/acf/interlink`); the text of the
+warning shown when OpenCode undoes a plugin's change to a request (`src/session/refusal.ts`); and how reads under the
+system temporary folder are checked (`src/file-access.ts`). None of those eight packages declares a dependency on
+`@opencode/core`, directly or through another package. The tests of two of them, `client` and `gui-plugins`, use Core,
+but none of those tests imports OpenCode 1.x history, exercises the changed Interlink rules, shows that warning or reads
+under the temporary folder. The type checks ran at `da921c33e9`. The test counts are the pass, fail and skip totals Bun
+prints for each package, added up.
 
-<!-- TODO(release): after c214be83e9 this cut also changes packages/core/src/session/refusal.ts (the text of one
-warning) with its tests, and the launcher (acf/launcher). Either rerun core and the packages that depend on it (cli,
-server, sdk, tui) at the final cut and replace the totals and commits above, or name the Core change above as one the
-counted runs did not include. The final wording also depends on the bundled Interlink client's branch. -->
+<!-- TODO(release): name what this release adds after da921c33e9 once the bundled Interlink client's branch lands
+(outside the packages; its own results are in docs/acf/interlink-client.md), or rerun the counted suites it affects. -->
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
-| Windows  | 16,434 |   12 | 1,182 |
-| Linux    | 17,218 |    3 |   406 |
+| Windows  | 16,439 |   13 | 1,182 |
+| Linux    | 17,224 |    3 |   406 |
 
 | Type check              | Windows                | Linux                  |
 | ----------------------- | ---------------------- | ---------------------- |
@@ -547,9 +544,10 @@ counted runs did not include. The final wording also depends on the bundled Inte
 | `bun run typecheck`     | 33 of 35 packages pass | 35 of 35 packages pass |
 | `bun run typecheck:acf` | passes                 | passes                 |
 
-On Windows, 11 of the 12 failures are upstream tests that need permission to create symbolic links; they fail the same
-way on upstream OpenCode v2.2.5. The other is an ACF test that fails intermittently in full Windows runs of the
-`packages/tui` suite; it failed in the run counted here and passed in 3 runs alone. The Windows type checks fail in
+On Windows, 11 of the 13 failures are upstream tests that need permission to create symbolic links; they fail the same
+way on upstream OpenCode v2.2.5. The other two are `packages/tui` tests that failed in the run counted here and passed
+in 3 runs alone each: an upstream test that ACF has changed, which has failed the same way once before, and an ACF test
+that took about six times as long in the counted run as alone. The Windows type checks fail in
 `packages/app` and `packages/desktop` because Git checked out a symbolic link there as plain text. On Linux, the 3
 failures are upstream tests that fail only when run as root, as they do on upstream v2.2.5.
 
