@@ -327,9 +327,16 @@ describe.skipIf(process.platform !== "linux")("live Linux", () => {
     const child = Bun.spawn(["/bin/sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" })
     let stamp = -1
     try {
-      const alive = await linuxProcess(child.pid)
+      const executable = realpathSync("/bin/sleep")
+      // Spawn can return before /proc reflects exec. Sample every 10 ms for up to 1 s; still require exact identity.
+      const deadline = performance.now() + 1_000
+      let alive = await linuxProcess(child.pid)
+      while ((!alive.present || alive.identity?.executable !== executable) && performance.now() < deadline) {
+        await Bun.sleep(10)
+        alive = await linuxProcess(child.pid)
+      }
       expect(alive.present && alive.identity).toEqual({ pid: child.pid, parentPid: process.pid, processStartedAtMs: (alive as { stamp: number }).stamp,
-        executable: realpathSync("/bin/sleep"), commandLine: JSON.stringify(["/bin/sleep", "30"]) })
+        executable, commandLine: JSON.stringify(["/bin/sleep", "30"]) })
       stamp = (alive as { stamp: number }).stamp
     } finally { child.kill(); await child.exited } // this test's own fixture child, through its own handle
     const gone = await linuxProcess(child.pid)
