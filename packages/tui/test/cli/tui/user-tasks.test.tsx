@@ -6,7 +6,14 @@ import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { describe, expect, spyOn, test } from "bun:test"
 import { mkdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
-import { InputRenderable, TextareaRenderable } from "@opentui/core"
+import {
+  InputRenderable,
+  ScrollBoxRenderable,
+  TextareaRenderable,
+  TextRenderable,
+  type Renderable,
+} from "@opentui/core"
+import { TuiKeybind } from "../../../src/config/keybind"
 import { planReveal, platform } from "../../../src/ui/reveal"
 import { interlinkSent, userTaskCall } from "../../../src/util/interlink-sent"
 import {
@@ -22,6 +29,14 @@ import {
   userTaskOwnLine,
   userTaskReadFailure,
 } from "../../../src/util/user-tasks"
+import {
+  USER_ACTIVITY_DELETED,
+  USER_ACTIVITY_END,
+  USER_ACTIVITY_FAILED,
+  USER_ACTIVITY_NEWER,
+  USER_ACTIVITY_OFF,
+  USER_ACTIVITY_REST,
+} from "../../../src/util/user-activity"
 import { createAppFixture } from "../../fixture/app"
 import { tmpdir } from "../../fixture/fixture"
 import { waitForHighlightedFrame } from "../../fixture/frame"
@@ -364,6 +379,8 @@ type Options = {
   switchAgent?: () => Response | Promise<Response>
   /** CP-ocp-125: the list's recently ended tasks; left out of the response when not given, as an older server does. */
   recent?: readonly AcfUserTasks.Ended[]
+  /** CP-ocp-125: the User Activity route's answer to a read at a cursor; off when not given. */
+  activity?: (cursor: string | undefined) => unknown
 }
 
 function server(options: Options = {}) {
@@ -379,8 +396,9 @@ function server(options: Options = {}) {
     tasks: [...(options.tasks ?? [])] as AcfUserTasks.Task[],
     farForm: options.farForm,
     cancels: [] as string[],
-    // CP-ocp-125: whether the list read fails, which a test may change.
+    // CP-ocp-125: whether the list read fails, which a test may change; and each User Activity read's cursor.
     listFails: false,
+    activity: [] as (string | undefined)[],
   }
   const located = (where: string) =>
     where === FAR
@@ -457,6 +475,12 @@ function server(options: Options = {}) {
             tasks: state.tasks,
             ...(options.recent === undefined ? {} : { recent: options.recent }),
           })
+    if (url.pathname === "/api/experimental/interlink/user-activity") {
+      const cursor = url.searchParams.get("cursor") ?? undefined
+      state.activity.push(cursor)
+      const answer = options.activity ? await options.activity(cursor) : { status: "disabled" }
+      return answer instanceof Response ? answer : json(answer)
+    }
     if (url.pathname === "/api/project" && options.projectFails)
       return json({ message: "unavailable" }, { status: 500 })
     if (url.pathname === "/api/project")
@@ -2098,4 +2122,389 @@ test("T2: a failed read says so, with or without a list read before", async () =
       rows.findIndex((row) => row.includes("Pick a filing deadline")),
     )
   }
+})
+
+// CP-ocp-125 T8-T10: the Session Tree window's User Activity view, against the fake server's log route.
+const SPENT = {
+  candidates: 0,
+  revisits: 0,
+  bodies: 0,
+  tasks: 0,
+  sessions: 0,
+  forks: 0,
+  boundaries: 0,
+  calls: 0,
+  links: 0,
+}
+const FAR_SESSION = { title: "Far work", projectID: "proj_far", agent: "build", archived: false }
+/** A typed message in ses_far at the fixture's message `at`, delivered `at` seconds into the last hour. */
+const typed = (at: number, text: string, extra: Record<string, unknown> = {}) => ({
+  kind: "message",
+  messageID: id("far", at),
+  sessionID: "ses_far",
+  time: Date.now() - 3_600_000 + at * 1000,
+  text,
+  files: [],
+  skills: [],
+  session: FAR_SESSION,
+  ...extra,
+})
+/** The User Task fixture's form answer, on its call at 300. */
+const FORM_ANSWER = {
+  kind: "form",
+  taskID: "msg_utask0001",
+  sessionID: "ses_far",
+  messageID: TARGET,
+  callID: "call_far_300",
+  time: Date.now() - 60_000,
+  subject: "Pick a filing deadline",
+  session: FAR_SESSION,
+}
+const activityPage = (entries: unknown[], cursor?: string) => ({
+  status: "page",
+  entries,
+  ...(cursor === undefined ? {} : { cursor, through: Date.now() - 7_200_000 }),
+  more: cursor !== undefined,
+  spent: SPENT,
+})
+const activityKeys = {
+  animations: false,
+  tabs: { mode: "off" as const },
+  keybinds: { "session.user_activity": "f8" },
+}
+
+async function activityApp(options: Options, size: { width: number; height: number } = { width: 120, height: 44 }) {
+  const fake = server(options)
+  const app = await createAppFixture({
+    ...size,
+    config: activityKeys,
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((value) => value.includes("ctrl+p commands"), { maxPasses: 300 })
+  app.mockInput.pressKey("F8")
+  await app.waitFor(() => fake.state.activity.length > 0, { maxPasses: 300 })
+  return { fake, app }
+}
+const emit = (app: App, type: string, data: Record<string, unknown>, serial: number) =>
+  app.events.emit({ id: `evt_activity${serial}`, created: serial, type, location: { directory }, data } as never)
+async function clickRow(app: App, text: string) {
+  const rows = app.captureCharFrame().split("\n")
+  const y = rows.findIndex((row) => row.includes(text))
+  if (y < 0) throw new Error(`"${text}" is not on screen`)
+  await app.mockMouse.click(rows[y]!.indexOf(text) + 1, y)
+}
+
+test("T8: → expands and ← collapses; Enter on a form answer opens its call, never in reply mode", async () => {
+  const text = Array.from({ length: 5 }, (_, i) => `Typed line ${i + 1}`).join("\n")
+  const setup = await activityApp({ activity: () => activityPage([FORM_ANSWER, typed(200, text)]) })
+  await using app = setup.app
+  const collapsed = await app.waitForFrame(
+    (value) => value.includes("+3 more lines") && value.includes('◇ Answered on the form: "Pick a filing deadline"'),
+    { maxPasses: 300 },
+  )
+  expect(collapsed).toContain("Typed line 2")
+  expect(collapsed).not.toContain("Typed line 3")
+  expect(collapsed).toContain("Titles, projects and agents are as they are now.")
+  expect(collapsed).toMatch(/"Far work" · far-project · build/)
+  expect(collapsed).toContain("expand →")
+  expect(collapsed).toContain("open enter")
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressArrow("right")
+  const expanded = await app.waitForFrame((value) => value.includes("Typed line 5"), { maxPasses: 300 })
+  expect(expanded).not.toContain("+3 more lines")
+  app.mockInput.pressArrow("left")
+  await app.waitForFrame((value) => value.includes("+3 more lines") && !value.includes("Typed line 5"), {
+    maxPasses: 300,
+  })
+  app.mockInput.pressArrow("up")
+  app.mockInput.pressEnter()
+  await app.waitFor(() => setup.fake.state.requests.some(olderPage), { maxPasses: 300 })
+  const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), { maxPasses: 300 })
+  expect(frame).toContain("Interlink: User Task to the user")
+  expect(frame).not.toContain("Replying to User Task")
+  expect(frame).not.toContain("Titles, projects and agents")
+  expect(setup.fake.state.posts).toEqual([])
+})
+
+test("T8: Enter on a message opens its session at the message", async () => {
+  const setup = await activityApp({ activity: () => activityPage([typed(200, "Original request")]) })
+  await using app = setup.app
+  await app.waitForFrame((value) => value.includes("Original request") && value.includes(USER_ACTIVITY_END), {
+    maxPasses: 300,
+  })
+  app.mockInput.pressEnter()
+  await app.waitFor(() => setup.fake.state.requests.some(olderPage), { maxPasses: 300 })
+  const frame = await app.waitForFrame(
+    (value) => value.includes("Original request") && !value.includes("Titles, projects and agents"),
+    { maxPasses: 300 },
+  )
+  // The view moved to the message: the newest turns are below it.
+  expect(frame).not.toContain("Filler answer 12")
+  expect(frame).not.toContain("Replying to User Task")
+})
+
+test("T8: Load older reads the next page; after an empty page it waits for Enter; then the end row", async () => {
+  const pages: Record<string, unknown> = {
+    first: activityPage([typed(9, "Entry nine"), typed(8, "Entry eight")], "c8"),
+    c8: activityPage([], "c7"),
+    c7: activityPage([typed(6, "Entry six")]),
+  }
+  const setup = await activityApp({ activity: (cursor) => pages[cursor ?? "first"] })
+  await using app = setup.app
+  await app.waitForFrame((value) => value.includes("Entry eight") && value.includes("Load older"), { maxPasses: 300 })
+  expect(app.captureCharFrame()).toContain("Read back to ")
+  // Onto the end row: the last read added entries, so it reads on.
+  app.mockInput.pressArrow("up")
+  await app.waitFor(() => setup.fake.state.activity.length === 2, { maxPasses: 300 })
+  expect(setup.fake.state.activity).toEqual([undefined, "c8"])
+  await app.renderOnce()
+  // That page was empty: leaving the row and coming back reads nothing.
+  app.mockInput.pressArrow("down")
+  await app.renderOnce()
+  app.mockInput.pressArrow("up")
+  await app.renderOnce()
+  await Bun.sleep(150)
+  expect(setup.fake.state.activity).toEqual([undefined, "c8"])
+  expect(app.captureCharFrame()).toContain("Load older")
+  app.mockInput.pressEnter()
+  const end = await app.waitForFrame((value) => value.includes("Entry six") && value.includes(USER_ACTIVITY_END), {
+    maxPasses: 300,
+  })
+  expect(end).not.toContain("Load older")
+  expect(setup.fake.state.activity).toEqual([undefined, "c8", "c7"])
+})
+
+test("T8: off, a failed read and reload each say so or reread", async () => {
+  {
+    const setup = await activityApp({})
+    await using app = setup.app
+    await app.waitForFrame((value) => value.includes(USER_ACTIVITY_OFF), { maxPasses: 300 })
+  }
+  {
+    const setup = await activityApp({ activity: () => json({ message: "unavailable" }, { status: 500 }) })
+    await using app = setup.app
+    await app.waitForFrame((value) => value.includes(USER_ACTIVITY_FAILED), { maxPasses: 300 })
+  }
+  {
+    const answers = [{ status: "reload" }, activityPage([typed(200, "After the reload")])]
+    const setup = await activityApp({ activity: () => answers.shift() })
+    await using app = setup.app
+    await app.waitForFrame((value) => value.includes("After the reload"), { maxPasses: 300 })
+    expect(setup.fake.state.activity).toEqual([undefined, undefined])
+  }
+})
+
+test("T8: a deleted session's entries stop opening at once", async () => {
+  const setup = await activityApp({ activity: () => activityPage([typed(200, "Original request")]) })
+  await using app = setup.app
+  await app.waitForFrame((value) => value.includes("Original request"), { maxPasses: 300 })
+  emit(app, "session.deleted", { sessionID: "ses_far" }, 1)
+  // The event is heard once it rereads; the fake server still lists the entry.
+  await app.waitFor(() => setup.fake.state.activity.length === 2, { maxPasses: 1000 })
+  await app.renderOnce()
+  app.mockInput.pressEnter()
+  const frame = await app.waitForFrame((value) => value.includes(USER_ACTIVITY_DELETED), { maxPasses: 300 })
+  expect(frame).toContain("Titles, projects and agents")
+  expect(setup.fake.state.requests.some((request) => request.includes("/api/session/ses_far/message"))).toBe(false)
+})
+
+test("T8: at 60×20 an entry taller than the window shows what fits, at the top and in the middle", async () => {
+  const tall = Array.from({ length: 12 }, (_, i) => `Tall line ${i + 1}`).join("\n")
+  // At the top: the header, the lines that fit, and the line that points to the session.
+  {
+    const setup = await activityApp(
+      { activity: () => activityPage([typed(200, tall), typed(199, "Below it")]) },
+      { width: 60, height: 20 },
+    )
+    await using app = setup.app
+    await app.waitForFrame((value) => value.includes("Tall line 2"), { maxPasses: 300 })
+    app.mockInput.pressArrow("right")
+    const frame = await app.waitForFrame((value) => value.includes(USER_ACTIVITY_REST), { maxPasses: 300 })
+    expect(frame).toContain("Tall line 1")
+    expect(frame).toContain("the rest enter")
+    expect(frame).not.toContain("Tall line 12")
+    // The arrows move to the next entry, not into the text.
+    app.mockInput.pressArrow("down")
+    await app.waitForFrame((value) => value.includes("open enter"), { maxPasses: 300 })
+    app.mockInput.pressArrow("up")
+    await app.waitForFrame((value) => value.includes("the rest enter"), { maxPasses: 300 })
+    app.mockInput.pressEnter()
+    await app.waitFor(() => setup.fake.state.requests.some(olderPage), { maxPasses: 300 })
+  }
+  // In the middle, reached by the arrows, with a User Task mark and an attachments line: what is shown is on screen.
+  {
+    const marked = typed(200, tall, {
+      answers: { task: "msg_utask0001", subject: "Pick a filing deadline" },
+      files: ["notes.txt"],
+    })
+    const setup = await activityApp(
+      {
+        activity: () =>
+          activityPage([
+            typed(205, "Newest"),
+            marked,
+            typed(198, "Next one"),
+            typed(197, "Last one"),
+            typed(196, "End"),
+          ]),
+      },
+      { width: 60, height: 20 },
+    )
+    await using app = setup.app
+    await app.waitForFrame((value) => value.includes("Newest"), { maxPasses: 300 })
+    app.mockInput.pressArrow("down")
+    await app.renderOnce()
+    app.mockInput.pressArrow("right")
+    const frame = await app.waitForFrame((value) => value.includes("the rest enter"), { maxPasses: 300 })
+    const rows = frame.split("\n")
+    const mark = rows.findIndex((row) => row.includes('◇ Answer to User Task "Pick a filing deadline"'))
+    expect(mark).toBeGreaterThan(0)
+    // Its header is the row above the mark, and both are inside the list: below the note under the view names,
+    // above the footer's hints.
+    expect(rows[mark - 1]).toContain('"Far work"')
+    expect(mark - 1).toBeGreaterThan(rows.findIndex((row) => row.includes("Titles, projects and agents")))
+    expect(mark).toBeLessThan(rows.findIndex((row) => row.includes("view tab")))
+    expect(frame).not.toContain("Tall line 12")
+    // Every line the entry shows lies inside the list's viewport, none laid out below it.
+    const nodes = (node: Renderable): Renderable[] => [node, ...node.getChildren().flatMap(nodes)]
+    const lines = ['◇ Answer to User Task "Pick a filing deadline"', "files: notes.txt", USER_ACTIVITY_REST]
+    const texts = (node: Renderable) =>
+      nodes(node).filter(
+        (item): item is TextRenderable => item instanceof TextRenderable && lines.includes(item.plainText),
+      )
+    const scroll = nodes(app.renderer.root).find(
+      (node): node is ScrollBoxRenderable => node instanceof ScrollBoxRenderable && texts(node).length > 0,
+    )!
+    const shown = texts(scroll)
+    expect(shown.length).toBeGreaterThan(0)
+    for (const node of shown) {
+      expect(node.y).toBeGreaterThanOrEqual(scroll.viewport.y)
+      expect(node.y).toBeLessThan(scroll.viewport.y + scroll.viewport.height)
+    }
+  }
+})
+
+test("T9: a delivery anywhere rereads the first page; one that isn't Sean's keeps the entries and the selection", async () => {
+  const first = typed(210, ["First", "first line 2", "first line 3", "first line 4"].join("\n"))
+  const serving = { page: activityPage([typed(220, "Second"), first]) }
+  const setup = await activityApp({ activity: () => serving.page })
+  await using app = setup.app
+  await app.waitForFrame((value) => value.includes("+2 more lines"), { maxPasses: 300 })
+  app.mockInput.pressArrow("down")
+  await app.renderOnce()
+  // Delivered into a session the client never loaded: the read decides whether anything changed.
+  emit(app, "session.inbox.delivered", { sessionID: "ses_unloaded", inboxID: "msg_elsewhere" }, 1)
+  await app.waitFor(() => setup.fake.state.activity.length === 2, { maxPasses: 1000 })
+  await app.renderOnce()
+  app.mockInput.pressArrow("right")
+  await app.waitForFrame((value) => value.includes("first line 4"), { maxPasses: 300 })
+  serving.page = activityPage([typed(230, "Third"), typed(220, "Second"), first])
+  emit(app, "session.inbox.delivered", { sessionID: "ses_unloaded", inboxID: "msg_elsewhere2" }, 2)
+  await app.waitForFrame((value) => value.includes("Third") && value.includes("first line 4"), { maxPasses: 1000 })
+})
+
+test("T9: with an older page loaded a delivery offers Show newest and reads nothing; a reconnect too", async () => {
+  const pages: Record<string, unknown> = {
+    first: activityPage([typed(9, "Entry nine"), typed(8, "Entry eight")], "c8"),
+    c8: activityPage([typed(6, "Entry six")]),
+  }
+  const setup = await activityApp({ activity: (cursor) => pages[cursor ?? "first"] })
+  await using app = setup.app
+  const reads = () => setup.fake.state.activity
+  await app.waitForFrame((value) => value.includes("Load older"), { maxPasses: 300 })
+  app.mockInput.pressArrow("up")
+  await app.waitForFrame((value) => value.includes("Entry six"), { maxPasses: 300 })
+  emit(app, "session.inbox.delivered", { sessionID: "ses_unloaded", inboxID: "msg_a" }, 1)
+  await app.waitForFrame((value) => value.includes(USER_ACTIVITY_NEWER), { maxPasses: 1000 })
+  await Bun.sleep(100)
+  expect(reads()).toEqual([undefined, "c8"])
+  await clickRow(app, "Show newest")
+  await app.waitForFrame((value) => !value.includes("Entry six") && !value.includes(USER_ACTIVITY_NEWER), {
+    maxPasses: 300,
+  })
+  expect(reads()).toEqual([undefined, "c8", undefined])
+  // With only the first page, a reconnect rereads it.
+  emit(app, "server.connected", {}, 2)
+  await app.waitFor(() => reads().length === 4, { maxPasses: 1000 })
+  // With an older page, it offers Show newest instead.
+  app.mockInput.pressArrow("up")
+  await app.waitForFrame((value) => value.includes("Entry six"), { maxPasses: 300 })
+  emit(app, "server.connected", {}, 3)
+  await app.waitForFrame((value) => value.includes(USER_ACTIVITY_NEWER), { maxPasses: 1000 })
+  expect(reads()).toEqual([undefined, "c8", undefined, undefined, "c8"])
+})
+
+test("T9: every trigger rereads; a staged undo drops a shown entry, a rename and an agent switch relabel", async () => {
+  const serving = { page: activityPage([typed(220, "Kept"), typed(210, "Undone later")]) }
+  const setup = await activityApp({ activity: () => serving.page })
+  await using app = setup.app
+  const reads = () => setup.fake.state.activity.length
+  await app.waitForFrame((value) => value.includes("Undone later"), { maxPasses: 300 })
+  const triggers: [string, Record<string, unknown>, (() => void)?][] = [
+    [
+      "session.revert.staged",
+      { sessionID: "ses_quiet", revert: { messageID: "msg_quiet" } },
+      () => (serving.page = activityPage([typed(220, "Kept")])),
+    ],
+    ["session.revert.cleared", { sessionID: "ses_quiet" }],
+    ["session.revert.committed", { sessionID: "ses_quiet", to: "msg_quiet" }],
+    ["session.archived", { sessionID: "ses_quiet" }],
+    ["session.unarchived", { sessionID: "ses_quiet" }],
+    [
+      "session.renamed",
+      { sessionID: "ses_quiet", title: "Renamed" },
+      () => (serving.page = activityPage([typed(220, "Kept", { session: { ...FAR_SESSION, title: "Renamed far" } })])),
+    ],
+    ["session.moved", { sessionID: "ses_quiet", location: { directory }, projectID: "proj_test" }],
+    [
+      "session.agent.selected",
+      { sessionID: "ses_quiet", agent: "plan" },
+      () =>
+        (serving.page = activityPage([
+          typed(220, "Kept", { session: { ...FAR_SESSION, title: "Renamed far", agent: "plan" } }),
+        ])),
+    ],
+    ["session.deleted", { sessionID: "ses_quiet" }],
+    ["interlink.user_tasks.changed", { sessionID: "ses_quiet" }],
+    ["session.inbox.delivered", { sessionID: "ses_quiet", inboxID: "msg_quiet2" }],
+  ]
+  for (const [index, [type, data, change]] of triggers.entries()) {
+    const before = reads()
+    change?.()
+    emit(app, type, data, index + 1)
+    await app.waitFor(() => reads() === before + 1, { maxPasses: 1000 })
+  }
+  const frame = await app.waitForFrame(
+    (value) => value.includes('"Renamed far" · far') || value.includes('"Renamed far"'),
+    {
+      maxPasses: 300,
+    },
+  )
+  expect(frame).not.toContain("Undone later")
+  expect(frame).toMatch(/"Renamed far" .*· plan/)
+})
+
+test("T10: User Activity is a command that opens the window on its view, with no default key", async () => {
+  expect(TuiKeybind.defaultValue("session.user_activity")).toBe("none")
+  const fake = server({ activity: () => activityPage([typed(200, "From the palette")]) })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 40,
+    config: { animations: false, tabs: { mode: "off" } },
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((value) => value.includes("ctrl+p commands"), { maxPasses: 300 })
+  app.mockInput.pressKey("p", { ctrl: true })
+  await app.waitForFrame((value) => value.includes("Commands"), { maxPasses: 200 })
+  await app.mockInput.typeText("User Activity")
+  await app.waitForFrame((value) => value.split("\n").filter((row) => row.includes("User Activity")).length === 2, {
+    maxPasses: 300,
+  })
+  app.mockInput.pressEnter()
+  const frame = await app.waitForFrame((value) => value.includes("From the palette"), { maxPasses: 300 })
+  expect(frame).toMatch(/Sessions {3}User Activity {3}Shell/)
 })

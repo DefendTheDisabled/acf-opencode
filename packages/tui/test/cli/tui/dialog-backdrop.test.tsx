@@ -99,13 +99,15 @@ test("footer-opened Sessions dismisses on its first outside click; key-open stay
   await app.ready
   await app.waitForFrame((frame) => frame.includes("1 session") && frame.includes("Earlier input"))
   await click(app, "1 session")
-  await app.waitForFrame((frame) => frame.includes("Sessions   Shell") && frame.includes("Backdrop child"))
+  await app.waitForFrame(
+    (frame) => frame.includes("Sessions   User Activity   Shell") && frame.includes("Backdrop child"),
+  )
   expect(app.renderer.getSelection()).toBeDefined()
   expect(app.renderer.getSelection()!.getSelectedText()).toBe("")
   await outside(app)
   expect(backdrop(app)).toBeUndefined()
   app.mockInput.pressKey("F6")
-  await app.waitForFrame((frame) => frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => frame.includes("Sessions   User Activity   Shell"))
   await outside(app)
   expect(backdrop(app)).toBeUndefined()
   expect(fixture.stages).toEqual([])
@@ -116,8 +118,8 @@ test("a real drag selection keeps Sessions open for one outside click, then clos
   await app.ready
   await app.waitForFrame((frame) => frame.includes("1 session"))
   app.mockInput.pressKey("F6")
-  const rows = (await app.waitForFrame((frame) => frame.includes("Sessions   Shell"))).split("\n")
-  const y = rows.findIndex((value) => value.includes("Sessions   Shell"))
+  const rows = (await app.waitForFrame((frame) => frame.includes("Sessions   User Activity   Shell"))).split("\n")
+  const y = rows.findIndex((value) => value.includes("Sessions   User Activity   Shell"))
   const x = rows[y]!.indexOf("Sessions")
   await app.mockMouse.drag(x, y, x + 9, y)
   expect(app.renderer.getSelection()?.getSelectedText()).toContain("Sessions")
