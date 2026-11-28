@@ -21,12 +21,12 @@ or delete the template's `system` lines to use OpenCode's default prompt. OpenCo
 file is missing or unreadable; an agent whose `system` resolves to empty uses OpenCode's default system prompt. The
 template's `<OpenCode temp folder>` is the path `acf debug paths` prints as tmp.
 
-Outside-folder rules (`external_directory`) do not apply to reading files under the system temporary folder: for a
-project in a folder on this computer, reading, searching and listing there skip that check, and only the tool's own
-permission applies. That is ACF's choice, so that agents can read programs' temporary output without asking each time,
-and it applies to an `external_directory` Deny as well as an Ask. `read` rules for paths there still apply to the read
-tool. The `grep` and `glob` permissions match the search pattern, not the folder, so the only way to keep those tools
-out of the temporary folder is to set them to `ask` or `deny` altogether.
+For a project in a folder on this computer, reading, searching and listing files under the system temporary folder
+skip the outside-folder (`external_directory`) ask, so that agents can read programs' temporary output without asking
+each time; that is ACF's choice. An explicit `external_directory` Deny for a path there still refuses, as does a
+plugin's permission hook that denies, and each tool's own permission (`read`, `grep`, `glob`) still applies. Whether a
+path is under the temporary folder goes by its real path: outside Windows, a link there that leads elsewhere is checked
+as the outside path it leads to.
 
 ## Skills bundled with the fork
 

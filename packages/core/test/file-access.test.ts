@@ -29,7 +29,15 @@ const invocation = {
 }
 const slash = (file: string) => file.replaceAll("\\", "/")
 
-function provide(requests: Permission.AssertInput[], denied?: string, entries: Document[] = []) {
+// A denial check without asking: what it was given, the Unattended value it ran under, and an optional explicit Deny.
+type Check = { input: Permission.AssertInput; unattended: Permission.Ruleset | undefined }
+
+function provide(
+  requests: Permission.AssertInput[],
+  denied?: string,
+  entries: Document[] = [],
+  checks: { seen?: Check[]; deny?: (resource: string) => boolean } = {},
+) {
   return Effect.provide(
     AppNodeBuilder.build(LayerNode.group([FileAccess.node, Location.node, Global.node]), [
       Location.node.replace(tempLocationLayer),
@@ -41,6 +49,16 @@ function provide(requests: Permission.AssertInput[], denied?: string, entries: D
             Effect.gen(function* () {
               requests.push(input)
               if (input.action === denied)
+                yield* new Permission.BlockedError({
+                  rules: [],
+                  permission: input.action,
+                  resources: input.resources,
+                })
+            }),
+          assertNotDenied: (input) =>
+            Effect.gen(function* () {
+              checks.seen?.push({ input, unattended: yield* Permission.Unattended })
+              if (input.resources.some((resource) => checks.deny?.(resource)))
                 yield* new Permission.BlockedError({
                   rules: [],
                   permission: input.action,
@@ -188,6 +206,7 @@ describe("FileAccess.authorizeRead", () => {
 describe("CP062 temp policy", () => {
   it.live("exempts system-temp reads before guidance but preserves the read permission", () => {
     const requests: Permission.AssertInput[] = []
+    const seen: Check[] = []
     return Effect.gen(function* () {
       const global = yield* Global.Service
       const access = yield* FileAccess.Service
@@ -195,8 +214,96 @@ describe("CP062 temp policy", () => {
       const error = yield* access.authorizeRead(file, invocation).pipe(Effect.flip)
       expect(error).toBeInstanceOf(Permission.BlockedError)
       expect(requests.map((item) => item.action)).toEqual(["read"])
-    }).pipe(provide(requests, "read"))
+      // The ask is skipped; the explicit-Deny check still ran, for the file's folder.
+      expect(seen.map((item) => [item.input.action, item.input.resources])).toEqual([
+        ["external_directory", [slash(path.join(global.systemTmp!, "other-app", "*"))]],
+      ])
+    }).pipe(provide(requests, "read", [], { seen }))
   })
+
+  it.live("an explicit Deny refuses a system-temp read before its read permission", () => {
+    const requests: Permission.AssertInput[] = []
+    const seen: Check[] = []
+    return Effect.gen(function* () {
+      const global = yield* Global.Service
+      const access = yield* FileAccess.Service
+      const error = yield* access
+        .authorizeRead(path.join(global.systemTmp!, "secret", "notes.txt"), invocation)
+        .pipe(Effect.flip)
+      expect(error).toBeInstanceOf(Permission.BlockedError)
+      expect(requests).toEqual([])
+      expect(seen).toHaveLength(1)
+    }).pipe(provide(requests, undefined, [], { seen, deny: (resource) => resource.includes("/secret/") }))
+  })
+
+  it.live("an unattended run still skips the ask: the Deny check runs without Unattended", () => {
+    const requests: Permission.AssertInput[] = []
+    const seen: Check[] = []
+    return Effect.gen(function* () {
+      const global = yield* Global.Service
+      const access = yield* FileAccess.Service
+      yield* access
+        .authorizeRead(path.join(global.systemTmp!, "other-app", "out.txt"), invocation)
+        .pipe(Effect.provideService(Permission.Unattended, [{ action: "read", resource: "*", effect: "allow" }]))
+      // toEqual would treat [] as [undefined]: check the count and the value separately.
+      expect(seen).toHaveLength(1)
+      expect(seen[0]!.unattended).toBeUndefined()
+      expect(requests.map((item) => item.action)).toEqual(["read"])
+    }).pipe(provide(requests, undefined, [], { seen }))
+  })
+
+  it.live("grep and glob go through the same check: a folder target with the default intent", () => {
+    // grep.ts and glob.ts call authorizeExternal([target], context) with no options, the read intent.
+    const requests: Permission.AssertInput[] = []
+    const seen: Check[] = []
+    return Effect.gen(function* () {
+      const global = yield* Global.Service
+      const access = yield* FileAccess.Service
+      const open = yield* access.resolve({ path: path.join(global.systemTmp!, "other-app"), kind: "directory" })
+      yield* access.authorizeExternal([open], invocation)
+      expect(requests).toEqual([])
+      const secret = yield* access.resolve({ path: path.join(global.systemTmp!, "secret"), kind: "directory" })
+      const error = yield* access.authorizeExternal([secret], invocation).pipe(Effect.flip)
+      expect(error).toBeInstanceOf(Permission.BlockedError)
+      expect(requests).toEqual([])
+      expect(seen.map((item) => item.input.resources[0])).toEqual([
+        slash(path.join(global.systemTmp!, "other-app", "*")),
+        slash(path.join(global.systemTmp!, "secret", "*")),
+      ])
+    }).pipe(provide(requests, undefined, [], { seen, deny: (resource) => resource.includes("/secret/") }))
+  })
+
+  // Windows already compares real paths, and creating a symbolic link there needs a privilege tests do not have.
+  const linked = process.platform === "win32" ? it.live.skip : it.live
+  linked(
+    "a link under system temp that leads out of it is checked as the outside path; one that stays inside is not",
+    () => {
+      const requests: Permission.AssertInput[] = []
+      const seen: Check[] = []
+      return Effect.gen(function* () {
+        const global = yield* Global.Service
+        const access = yield* FileAccess.Service
+        const temp = global.systemTmp!
+        const outside = path.join(path.dirname(temp), "outside")
+        const inside = path.join(temp, "real-dir")
+        yield* Effect.promise(async () => {
+          for (const folder of [outside, inside]) await fs.mkdir(folder, { recursive: true })
+          await Bun.write(path.join(outside, "secret.txt"), "outside")
+          await Bun.write(path.join(inside, "kept.txt"), "inside")
+          await fs.symlink(outside, path.join(temp, "out-link"), "dir")
+          await fs.symlink(inside, path.join(temp, "in-link"), "dir")
+        })
+        yield* access.authorizeRead(path.join(temp, "out-link", "secret.txt"), invocation)
+        expect(requests.map((item) => item.action)).toEqual(["external_directory", "read"])
+        expect(seen).toEqual([])
+        requests.length = 0
+        // Confusable control: a real temp file reached through a link that stays inside temp keeps the exemption.
+        yield* access.authorizeRead(path.join(temp, "in-link", "kept.txt"), invocation)
+        expect(requests.map((item) => item.action)).toEqual(["read"])
+        expect(seen).toHaveLength(1)
+      }).pipe(provide(requests, undefined, [], { seen }))
+    },
+  )
 
   it.live("refuses known writes irrespective of existence, then reviews only the same session/path", () => {
     const requests: Permission.AssertInput[] = []
