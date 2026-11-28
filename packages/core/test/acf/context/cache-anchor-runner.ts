@@ -635,6 +635,45 @@ export const registerCacheAnchorTests = ({ scenario, sessionID }: { scenario: Ru
       else yield* moved(run.attempts[0]!, run.calls[0]!, { message: a.id }, text(a.text))
     })
 
+  scenario("CP126 #2 a real model.request hook changing only the base URL declines the move", function* (s) {
+    const run = yield* connect(s, 1)
+    const retries = yield* retryImmediately()
+    yield* seed(a, b)
+    const owner = yield* manage(() => declaration(a.id))
+    const alternate = "https://alternate.invalid/v1"
+    const hookBases: Array<string | undefined> = []
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "model.request", (event) =>
+      Effect.sync(() => {
+        hookBases.push(event.baseURL)
+        if (hookBases.length === 2) event.baseURL = alternate
+      }),
+    )
+
+    yield* s.runPrompt(tail)
+    expect(retries).toHaveLength(1)
+    expectRequests(run, 2)
+    expect(hookBases).toEqual([AnthropicMessages.DEFAULT_BASE_URL, AnthropicMessages.DEFAULT_BASE_URL])
+    expect(owner.projects.map((input) => input.request.model.route.endpoint.baseURL)).toEqual([
+      AnthropicMessages.DEFAULT_BASE_URL,
+      alternate,
+    ])
+    expect(process.env[overrideKey]).toBeUndefined()
+    const key = { message: a.id }
+    const first = run.attempts[0]!
+    const second = run.attempts[1]!
+    expect(second.request.model.provider).toBe(first.request.model.provider)
+    expect(second.request.model.route.id).toBe(first.request.model.route.id)
+    expect(second.request.model.route.protocol).toBe(first.request.model.route.protocol)
+    expect(first.request.model.route.endpoint.baseURL).toBe(AnthropicMessages.DEFAULT_BASE_URL)
+    expect(second.request.model.route.endpoint.baseURL).toBe(alternate)
+    const url = new URL(run.calls[1]!.url)
+    expect(`${url.origin}${url.pathname}`).toBe(`${alternate}/messages`)
+    expect(url.search).toBe(new URL(run.calls[0]!.url).search)
+    yield* moved(first, run.calls[0]!, key, text(a.text))
+    yield* unchanged(second, run.calls[1]!, key)
+  })
+
   scenario("CP126 #7 a committed floor re-render A to B dispatches only B", function* (s) {
     const run = yield* connect(s)
     const changed = user("floor", "Before floor edit")
