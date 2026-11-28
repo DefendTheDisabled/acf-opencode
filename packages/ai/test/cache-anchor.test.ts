@@ -483,6 +483,26 @@ describe("CP-ocp-126 cache anchor: normalization shifts the endpoint (3.9 item 4
       expectMoved(control.plain, control.anchored, textPath(control.plain.body, "Again"))
     }),
   )
+
+  it.effect("declines a message key that matches both a user and an assistant message", () =>
+    Effect.gen(function* () {
+      const raw = [
+        row("msg_duplicate", "user", "First occurrence"),
+        row("msg_duplicate", "assistant", "Second occurrence"),
+        row("msg_unique", "user", "Unique candidate"),
+        row("msg_tail", "assistant", "Latest answer"),
+      ]
+      const request = history(native, { messages: raw })
+      const ambiguous = yield* pair(request, { message: "msg_duplicate" })
+      expect(textPath(ambiguous.plain.body, "First occurrence")).not.toBe(
+        textPath(ambiguous.plain.body, "Second occurrence"),
+      )
+      expectDeclined(ambiguous.plain, ambiguous.anchored)
+
+      const control = yield* pair(request, { message: "msg_unique" })
+      expectMoved(control.plain, control.anchored, textPath(control.plain.body, "Unique candidate"))
+    }),
+  )
 })
 
 describe("CP-ocp-126 cache anchor: the carrier stays compile-only (3.9 item 10)", () => {
@@ -558,9 +578,11 @@ describe("CP-ocp-126 cache anchor: the carrier stays compile-only (3.9 item 10)"
     Effect.gen(function* () {
       const middleware: HttpMiddleware = (request, next) => next(request)
       const withOptions = spied(native)
-      yield* send(history(withOptions.model), { http: middleware })
-      for (const handed of [withOptions.seen.prepare[0], withOptions.seen.execute[0]])
-        expect(Object.keys(handed ?? {}).sort()).toEqual(["http"])
+      const options = Object.freeze({ http: middleware })
+      yield* send(history(withOptions.model), options)
+      expect(withOptions.seen.prepare).toHaveLength(1)
+      expect(withOptions.seen.execute).toHaveLength(1)
+      for (const handed of [withOptions.seen.prepare[0], withOptions.seen.execute[0]]) expect(handed).toBe(options)
 
       const without = spied(native)
       yield* send(history(without.model))
@@ -678,6 +700,34 @@ describe("CP-ocp-126 cache anchor: the carrier stays compile-only (3.9 item 10)"
 // These overlap section 3.9 items 3 and 10's emits and distinct-system mutants at the policy level. Each decline has
 // a witness that the confusable shape is real on the wire.
 describe("CP-ocp-126 cache anchor: donor, tail and endpoint guards", () => {
+  it.effect("the shared predicate matches native wire emission at the whitespace boundary", () =>
+    Effect.gen(function* () {
+      const cache = new CacheHint({ type: "ephemeral" })
+      const empty = { type: "text", text: "", cache } as const
+      const space = { ...empty, text: "  " }
+      const answer = { ...empty, text: "Visible answer" }
+      const sent = yield* send(
+        history(native, {
+          cache: "none",
+          tools: [],
+          system: [empty, space],
+          messages: [conversation[0]!, Message.assistant([space, answer])],
+        }),
+      )
+      const marker = { type: "ephemeral" }
+      expect(sent.body.system).toEqual([{ type: "text", text: space.text, cache_control: marker }])
+      expect(sent.body.messages[1]?.content).toEqual([{ type: "text", text: answer.text, cache_control: marker }])
+      // The ordinary wire witnesses must hold even on the old compiler before it exposes the predicate.
+      expect(typeof AnthropicMessages.emits).toBe("function")
+      expect([
+        AnthropicMessages.emits(empty, "system-prompt"),
+        AnthropicMessages.emits(space, "system-prompt"),
+        AnthropicMessages.emits(space, "assistant"),
+        AnthropicMessages.emits(answer, "assistant"),
+      ]).toEqual([false, true, false, true])
+    }),
+  )
+
   it.effect("declines with a single system part, whose one marker is both first and last", () =>
     Effect.gen(function* () {
       const result = yield* pair(history(native, { system: "Only system" }), ANCHOR)
