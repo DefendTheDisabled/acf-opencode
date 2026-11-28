@@ -578,8 +578,10 @@ Releases are named after the upstream OpenCode release they build on, for exampl
 release on OpenCode v2.2.5. When ACF moves to a newer upstream release, each change is checked again on the new
 base: some are carried forward and retested, and some are retired because upstream now does the same thing.
 
-ACF's commits are published as they were made, on top of OpenCode's history. Their messages cite ACF's internal
-change proposals and coordination records, which are not all public.
+ACF's commits are published on top of OpenCode's history as they were made, except that before the first public push
+one commit message and one test comment were reworded to remove private usage details, which changed the IDs of that
+commit and of the commits built on it. Their messages cite ACF's internal change proposals and coordination records,
+which are not all public.
 
 Report problems with ACF's changes in this repository's
 [issues](https://github.com/DefendTheDisabled/acf-opencode/issues). If a problem also happens in upstream OpenCode,
