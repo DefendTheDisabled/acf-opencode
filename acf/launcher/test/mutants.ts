@@ -108,7 +108,11 @@ const mutants: Mutant[] = [
   { id: "M96 a missing lsof is not noticed", test: "T-LSOF-1", posix: true, find: "  if (!Bun.which(\"lsof\", { PATH: baseEnv.PATH ?? \"\" }))\n", replace: "  if (false)\n" },
   { id: "M97 a switch accepts a saved hostname off this computer", test: "T-HOST-1", find: "  loopbackSettingCheck(L)\n  if (verb !== \"install\") pairNote", replace: "  if (verb !== \"install\") pairNote" },
   { id: "M98 install checks the saved hostname only after writing", test: "T-HOST-1", find: "  loopbackSettingCheck(L)\n  const settings = readJson", replace: "  const settings = readJson" },
-  { id: "M99 acf upgrade reaches OpenCode's stock updater", test: "T-UPGRADE-1", find: "  if (args.find((arg) => !arg.startsWith(\"-\")) === \"upgrade\")\n", replace: "  if (false)\n" },
+  { id: "M99 acf upgrade reaches OpenCode's stock updater", test: "T-UPGRADE-1", find: "  if (named === \"upgrade\" || named === \"update\")\n", replace: "  if (false)\n" },
+  { id: "M102 acf update, the upgrade command's other name, reaches OpenCode's stock updater", test: "T-UPGRADE-1", find: "named === \"upgrade\" || named === \"update\"", replace: "named === \"upgrade\"" },
+  { id: "M103 an option's value is read as the command", test: "T-UPGRADE-1", find: "    if (valued) index++\n", replace: "    if (false) index++\n" },
+  { id: "M104 the first argument not starting with a dash is the command, whatever option it belongs to", test: "T-UPGRADE-1", find: "  const named = openCodeCommand(args)\n", replace: "  const named = args.find((arg) => !arg.startsWith(\"-\"))\n" },
+  { id: "M105 the short -s option's value is read as the command", test: "T-UPGRADE-1", find: "const VALUED_SHORT = [\"s\"]", replace: "const VALUED_SHORT: string[] = []" },
   { id: "M100 a failed test stop's own message is dropped", test: "T-SMOKE-STOP-1", find: "if (stopped.code !== 0) stopSaid =", replace: "if (false) stopSaid =" },
   { id: "M101 the PATH advice gives only the line for new terminals", test: "T-HOST-1", find: "In this terminal, now:", replace: "For example:" },
 ]

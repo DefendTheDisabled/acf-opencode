@@ -2523,16 +2523,27 @@ describe("settings and tools the launcher cannot manage", () => {
   )
 
   test(
-    "T-UPGRADE-1 acf upgrade refuses before OpenCode runs; other commands still run",
+    "T-UPGRADE-1 acf upgrade and acf update refuse before OpenCode runs, also after an option's value; an option value that only looks like the command, and other commands, still run",
     async () => {
       const h = await installed("upgrade")
       const before = h.records_().length
-      for (const args of [["upgrade"], ["upgrade", "1.2.3"], ["--print-logs", "upgrade"]]) {
+      for (const args of [
+        ["upgrade"],
+        ["upgrade", "1.2.3"],
+        ["--print-logs", "upgrade"],
+        ["update"],
+        ["--server", "http://127.0.0.1:1", "upgrade"],
+        ["-s", "ses_fixture", "update"],
+      ]) {
         const refused = await h.run(["run", ...args])
         expect(refused.code, refused.out).toBe(1)
         expect(refused.out).toContain("acf-update prepare")
+        expect(refused.out).toContain(`acf ${args.at(-1) === "1.2.3" ? "upgrade" : args.at(-1)} is OpenCode's own upgrade command`)
       }
       expect(h.records_().length).toBe(before)
+      // --prompt takes the next argument as its value, so this is no upgrade: it reaches OpenCode unchanged.
+      ok(await h.run(["run", "--prompt", "upgrade"]))
+      expect(h.records_("client").at(-1)?.args).toEqual(["--prompt", "upgrade"])
       ok(await h.run(["run", "--help"]))
     },
     T,

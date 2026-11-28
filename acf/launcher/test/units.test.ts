@@ -224,6 +224,57 @@ describe("command output", () => {
   })
 })
 
+describe("the command OpenCode reads from acf's arguments", () => {
+  test("the first positional argument, after options and the values of OpenCode's root options that take one", () => {
+    const cases: [string[], string | undefined][] = [
+      [["upgrade"], "upgrade"],
+      [["update", "1.2.3"], "update"],
+      [["--print-logs", "--continue", "upgrade"], "upgrade"],
+      [["--server", "http://127.0.0.1:1", "upgrade"], "upgrade"],
+      [["--server=http://127.0.0.1:1", "update"], "update"],
+      [["--session", "ses_x", "upgrade"], "upgrade"],
+      [["-s", "ses_x", "update"], "update"],
+      [["-cs", "ses_x", "upgrade"], "upgrade"],
+      [["-s=ses_x", "upgrade"], "upgrade"],
+      [["--log-level", "debug", "upgrade"], "upgrade"],
+      [["--prompt", "upgrade"], undefined],
+      [["--prompt", "upgrade", "models"], "models"],
+      [["--", "upgrade"], undefined],
+      [["-", "upgrade"], "-"],
+      [["-3", "upgrade"], "-3"],
+      [["models"], "models"],
+      [[], undefined],
+    ]
+    for (const [args, named] of cases) expect(internal.openCodeCommand(args), args.join(" ")).toBe(named)
+  })
+
+  // The list in the launcher is OpenCode's: if an upstream merge gives the root command another option that takes a
+  // value, an `acf --that-option <value> upgrade` would otherwise get past the refusal.
+  test("the root options that take a value are the ones OpenCode's command definitions give the root command", () => {
+    const source = fs.readFileSync(path.join(import.meta.dir, "..", "..", "..", "packages", "cli", "src", "commands", "commands.ts"), "utf8")
+    const start = source.indexOf("const Root = Spec.make(")
+    const root = source.slice(start, source.indexOf("commands: [", start))
+    expect(start, "commands.ts defines Root").toBeGreaterThan(-1)
+    const long: string[] = []
+    const short: string[] = []
+    // Every flag that is not Boolean takes a value. The global settings are declared before Root, which uses them.
+    for (const text of [source.slice(0, start), root]) {
+      let valued = false
+      for (const match of text.matchAll(/Flag\.withAlias\("(\w)"\)|Flag\.([A-Z]\w*)\("([\w-]+)"/g)) {
+        if (match[1] !== undefined) {
+          if (valued) short.push(match[1])
+          continue
+        }
+        valued = match[2] !== "Boolean"
+        if (valued) long.push(match[3])
+      }
+    }
+    const builtIn = ["log-level", "completions"]
+    expect([...new Set(long)].sort()).toEqual(internal.VALUED_LONG.filter((name) => !builtIn.includes(name)).sort())
+    expect([...new Set(short)].sort()).toEqual([...internal.VALUED_SHORT].sort())
+  })
+})
+
 test("a home path with the start of an {env:...} or {file:...} reference is refused, closed or not", () => {
   for (const home of ["/h/x{env:y}", "/h/x{env:y", "/h/x{file:y"]) expect(() => internal.homeReferences(home), home).toThrow(internal.Stop)
   for (const home of ["/h/x{y}", "/h/x{envy}", "/h/{dir}"]) expect(() => internal.homeReferences(home), home).not.toThrow()

@@ -2372,17 +2372,39 @@ async function stopCommand(args: string[]) {
   }
 }
 
+// OpenCode's root options that take a value in the next argument, which is then not a command: Root's string flags and
+// the Server global flag in packages/cli/src/commands/commands.ts, and effect/cli's built-in --log-level and
+// --completions. A --name=value or -s=value form carries its value inline.
+const VALUED_LONG = ["server", "session", "prompt", "log-level", "completions"]
+const VALUED_SHORT = ["s"]
+
+// The command OpenCode's parser (effect/cli) selects: the first positional argument before any "--" (what follows "--"
+// is never a command), skipping options and the values of the options above. A lone "-" and a negative number are
+// positional, and in a cluster such as -cs only the last letter can take the next argument.
+function openCodeCommand(args: string[]) {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]
+    if (arg === "--") return undefined
+    if (arg === "-" || !arg.startsWith("-") || /^-(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(arg)) return arg
+    if (arg.includes("=")) continue
+    const valued = arg.startsWith("--") ? VALUED_LONG.includes(arg.slice(2)) : VALUED_SHORT.includes(arg.slice(-1))
+    if (valued) index++
+  }
+  return undefined
+}
+
 // `acf`: OpenCode's own commands on the current build, unchanged. They include OpenCode's service commands (`acf service
 // stop`, `restart`, `set`, ...), which act on this home's registered service through OpenCode's own checks, as they
 // would without the launcher; the launcher's identification is for its own stops. A window waits at the door while a
 // switch runs, and nothing runs while a switch is interrupted.
 async function run(args: string[]) {
   platformCheck()
-  // OpenCode's upgrade command installs or updates upstream OpenCode: a build run from a clone has no install of its own
-  // for it to update, and ACF's compiled-build refusal does not cover source runs. New ACF builds come through
-  // acf-update. The first argument that is not an option names OpenCode's command, as OpenCode reads it.
-  if (args.find((arg) => !arg.startsWith("-")) === "upgrade")
-    refuse("acf upgrade would install or update upstream OpenCode beside ACF, not ACF itself. To update ACF, fetch the release into your clone, then run acf-update prepare <release> and acf-update apply (docs/acf/launcher.md). Nothing was changed.")
+  // OpenCode's upgrade command, also named update, installs or updates upstream OpenCode: a build run from a clone has
+  // no install of its own for it to update, and ACF's compiled-build refusal does not cover source runs. New ACF builds
+  // come through acf-update.
+  const named = openCodeCommand(args)
+  if (named === "upgrade" || named === "update")
+    refuse(`acf ${named} is OpenCode's own upgrade command: it would install or update upstream OpenCode beside ACF, not ACF itself. ACF's updater is acf-update, with a hyphen: fetch the release into your clone, then run acf-update prepare <release> and acf-update apply (docs/acf/launcher.md). Nothing was changed.`)
   const L = requireHome()
   homeReferences(L.home)
   userContent()
@@ -2547,4 +2569,4 @@ if (import.meta.main) {
   )
 }
 
-export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, cmdRefusal, command, Stop, homeReferences, installAgain, ownSlot, HOME_PATH_REMEDY }
+export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, cmdRefusal, command, Stop, homeReferences, installAgain, ownSlot, HOME_PATH_REMEDY, openCodeCommand, VALUED_LONG, VALUED_SHORT }
