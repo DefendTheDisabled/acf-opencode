@@ -39,8 +39,8 @@ testEffect(
     }
     // Responses trigger makes its own concrete route. Wrap only its two handoffs, forwarding to the native transport.
     const make = Route.make
-    const observer = spyOn(Route, "make").mockImplementation(((arg: unknown) => {
-      const route = Reflect.apply(make, Route, [arg]) as typeof input.model.route
+    const observer = spyOn(Route, "make").mockImplementation(((arg: Parameters<typeof make>[0]) => {
+      const route = make(arg)
       return {
         ...route,
         prepareTransport: (...args: Parameters<typeof route.prepareTransport>) => {
