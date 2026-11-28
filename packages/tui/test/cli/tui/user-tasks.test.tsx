@@ -35,6 +35,7 @@ import {
   USER_ACTIVITY_FAILED,
   USER_ACTIVITY_NEWER,
   USER_ACTIVITY_OFF,
+  USER_ACTIVITY_READING,
   USER_ACTIVITY_REST,
 } from "../../../src/util/user-activity"
 import { createAppFixture } from "../../fixture/app"
@@ -2266,35 +2267,75 @@ test("T8: Enter on a message opens its session at the message", async () => {
   expect(frame).not.toContain("Replying to User Task")
 })
 
-test("T8: Load older reads the next page; after an empty page it waits for Enter; then the end row", async () => {
-  const pages: Record<string, unknown> = {
-    first: activityPage([typed(9, "Entry nine"), typed(8, "Entry eight")], "c8"),
-    c8: activityPage([], "c7"),
-    c7: activityPage([typed(6, "Entry six")]),
-  }
-  const setup = await activityApp({ activity: (cursor) => pages[cursor ?? "first"] })
+test("T8: opening the view reads on until about 20 entries are found, and says it is reading meanwhile", async () => {
+  const held = Promise.withResolvers<void>()
+  const eight = (from: number, label: string) =>
+    Array.from({ length: 8 }, (_, index) => typed(from - index, `${label} ${index + 1}`))
+  const setup = await activityApp({
+    activity: async (cursor) => {
+      if (cursor === undefined) return activityPage([typed(250, "Newest typed"), typed(249, "Next typed")], "c1")
+      if (cursor === "c1") {
+        await held.promise
+        return activityPage(eight(240, "Middle"), "c2")
+      }
+      if (cursor === "c2") return activityPage(eight(230, "Lower"), "c3")
+      return activityPage(eight(220, "Lowest"), "c4")
+    },
+  })
   await using app = setup.app
+  const reads = () => setup.fake.state.activity
+  // The first page shows while the next read is held, with the line that says more is being read.
+  const frame = await app.waitForFrame(
+    (value) => value.includes("Next typed") && value.includes(USER_ACTIVITY_READING),
+    { maxPasses: 300 },
+  )
+  expect(frame).not.toContain("Load older")
+  held.resolve()
+  // 2, 10, 18 and then 26 entries: the fourth read is the last.
+  await app.waitFor(() => reads().length === 4, { maxPasses: 1000 })
+  await quiet(app, () => reads().length)
+  expect(reads()).toEqual([undefined, "c1", "c2", "c3"])
+  expect(app.captureCharFrame()).not.toContain(USER_ACTIVITY_READING)
+})
+
+test("T8: an action's reads stop at 10; Load older reads on; after reads that find nothing it waits for Enter", async () => {
+  // The first page holds two entries; then empty pages, until c20 holds the last.
+  const setup = await activityApp({
+    activity: (cursor) => {
+      const n = cursor === undefined ? 0 : Number(cursor.slice(1))
+      if (n === 0) return activityPage([typed(9, "Entry nine"), typed(8, "Entry eight")], "c1")
+      if (n < 20) return activityPage([], `c${n + 1}`)
+      return activityPage([typed(6, "Entry six")])
+    },
+  })
+  await using app = setup.app
+  const reads = () => setup.fake.state.activity
+  const cursors = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => `c${from + index}`)
+  await app.waitFor(() => reads().length === 10, { maxPasses: 1000 })
   await app.waitForFrame((value) => value.includes("Entry eight") && value.includes("Load older"), { maxPasses: 300 })
   expect(app.captureCharFrame()).toContain("Read back to ")
-  // Onto the end row: the last read added entries, so it reads on.
+  expect(reads()).toEqual([undefined, ...cursors(1, 9)])
+  // Onto the end row: the opening's reads found entries, so it reads on, ten more.
   app.mockInput.pressArrow("up")
-  await app.waitFor(() => setup.fake.state.activity.length === 2, { maxPasses: 300 })
-  expect(setup.fake.state.activity).toEqual([undefined, "c8"])
-  await app.renderOnce()
-  // That page was empty: leaving the row and coming back reads nothing.
+  await app.waitFor(() => reads().length === 20, { maxPasses: 1000 })
+  await app.waitForFrame((value) => value.includes("Load older") && !value.includes(USER_ACTIVITY_READING), {
+    maxPasses: 300,
+  })
+  expect(reads()).toEqual([undefined, ...cursors(1, 19)])
+  // Those found nothing: leaving the row and coming back reads nothing.
   app.mockInput.pressArrow("down")
   await app.renderOnce()
   app.mockInput.pressArrow("up")
   await app.renderOnce()
   await Bun.sleep(150)
-  expect(setup.fake.state.activity).toEqual([undefined, "c8"])
+  expect(reads()).toHaveLength(20)
   expect(app.captureCharFrame()).toContain("Load older")
   app.mockInput.pressEnter()
   const end = await app.waitForFrame((value) => value.includes("Entry six") && value.includes(USER_ACTIVITY_END), {
     maxPasses: 300,
   })
   expect(end).not.toContain("Load older")
-  expect(setup.fake.state.activity).toEqual([undefined, "c8", "c7"])
+  expect(reads()).toEqual([undefined, ...cursors(1, 20)])
 })
 
 test("T8: off, a failed read and reload each say so or reread", async () => {
@@ -2427,34 +2468,44 @@ test("T9: a delivery anywhere rereads the first page; one that isn't Sean's keep
 })
 
 test("T9: with an older page loaded a delivery offers Show newest and reads nothing; a reconnect too", async () => {
-  const pages: Record<string, unknown> = {
-    first: activityPage([typed(9, "Entry nine"), typed(8, "Entry eight")], "c8"),
-    c8: activityPage([typed(6, "Entry six")]),
-  }
-  const setup = await activityApp({ activity: (cursor) => pages[cursor ?? "first"] })
+  // Opening reads the first page and nine empty ones: ten reads, the head. Load older then reads c10.
+  const setup = await activityApp({
+    activity: (cursor) => {
+      const n = cursor === undefined ? 0 : Number(cursor.slice(1))
+      if (n === 0) return activityPage([typed(9, "Entry nine"), typed(8, "Entry eight")], "c1")
+      if (n < 10) return activityPage([], `c${n + 1}`)
+      return activityPage([typed(6, "Entry six")])
+    },
+  })
   await using app = setup.app
   const reads = () => setup.fake.state.activity
+  const head = [undefined, ...Array.from({ length: 9 }, (_, index) => `c${index + 1}`)]
+  await app.waitFor(() => reads().length === 10, { maxPasses: 1000 })
   await app.waitForFrame((value) => value.includes("Load older"), { maxPasses: 300 })
   app.mockInput.pressArrow("up")
   await app.waitForFrame((value) => value.includes("Entry six"), { maxPasses: 300 })
   emit(app, "session.inbox.delivered", { sessionID: "ses_unloaded", inboxID: "msg_a" }, 1)
   await app.waitForFrame((value) => value.includes(USER_ACTIVITY_NEWER), { maxPasses: 1000 })
   await Bun.sleep(100)
-  expect(reads()).toEqual([undefined, "c8"])
+  expect(reads()).toEqual([...head, "c10"])
   await clickRow(app, "Show newest")
   await app.waitForFrame((value) => !value.includes("Entry six") && !value.includes(USER_ACTIVITY_NEWER), {
     maxPasses: 300,
   })
-  expect(reads()).toEqual([undefined, "c8", undefined])
-  // With only the first page, a reconnect rereads it.
+  await app.waitFor(() => reads().length === 21, { maxPasses: 1000 })
+  expect(reads()).toEqual([...head, "c10", ...head])
+  // With only the head, a reconnect rereads it, as far as opening read.
   emit(app, "server.connected", {}, 2)
-  await app.waitFor(() => reads().length === 4, { maxPasses: 1000 })
+  await app.waitFor(() => reads().length === 31, { maxPasses: 1000 })
+  await app.waitForFrame((value) => value.includes("Load older") && !value.includes(USER_ACTIVITY_READING), {
+    maxPasses: 300,
+  })
   // With an older page, it offers Show newest instead.
   app.mockInput.pressArrow("up")
   await app.waitForFrame((value) => value.includes("Entry six"), { maxPasses: 300 })
   emit(app, "server.connected", {}, 3)
   await app.waitForFrame((value) => value.includes(USER_ACTIVITY_NEWER), { maxPasses: 1000 })
-  expect(reads()).toEqual([undefined, "c8", undefined, undefined, "c8"])
+  expect(reads()).toEqual([...head, "c10", ...head, ...head, "c10"])
 })
 
 test("T9: every trigger rereads; a staged undo drops a shown entry, a rename and an agent switch relabel", async () => {

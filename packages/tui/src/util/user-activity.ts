@@ -11,10 +11,17 @@ export const USER_ACTIVITY_REST = "… the rest opens in the session (Enter)"
 export const USER_ACTIVITY_NEWER = "Newer activity may be listed · Show newest"
 export const USER_ACTIVITY_END = "No older recorded activity"
 export const USER_ACTIVITY_DELETED = "Its session was deleted"
+export const USER_ACTIVITY_READING = "Reading older activity…"
+export const USER_ACTIVITY_LOADING = "Reading User Activity…"
 /** Lines a collapsed entry shows of its text. */
 export const USER_ACTIVITY_COLLAPSED = 2
 /** How long after the first refresh trigger the view decides whether to reread (4.5d). */
 export const USER_ACTIVITY_REFRESH_MS = 750
+/**
+ * How far one action reads (4.5d): one bounded request after another, until about this many entries are found, this
+ * many requests are made, or the log ends. Between requests the service runs other sessions.
+ */
+export const USER_ACTIVITY_CHAIN = { entries: 20, requests: 10 } as const
 
 export type ActivityPage = Extract<AcfUserActivity.Read, { status: "page" }>
 
@@ -106,151 +113,243 @@ export function activityLines(
 export type FeedStatus = "loading" | "ready" | "disabled"
 
 export interface FeedState {
-  /** The installed chain's number: a fresh first page starts a new one, an appended page keeps it. */
+  /** The installed pages' number: a read from the top starts a new one, an appended page keeps it. */
   readonly generation: number
   readonly pages: readonly ActivityPage[]
+  /**
+   * How many of `pages` the newest read from the top installed. Pages past them were added by *Load older*: only then
+   * is the view browsing, and a refresh offers Show newest instead of reading.
+   */
+  readonly head: number
   readonly status: FeedStatus
   /** The latest read failed. */
   readonly failed: boolean
   /** A refresh was decided while older pages were loaded: the view offers Show newest instead. */
   readonly stale: boolean
-  /** The last page read added entries: only then may scrolling onto the end row read another. */
+  /** The last action's reads found entries: only then may scrolling onto the end row read on. */
   readonly added: boolean
+  /** An action's reads are running: opening the view, *Load older*, Show newest or a `reload`. The view says so. */
+  readonly reading: boolean
 }
 
 export const FEED_INITIAL: FeedState = {
   generation: 0,
   pages: [],
+  head: 0,
   status: "loading",
   failed: false,
   stale: false,
   added: false,
+  reading: false,
 }
 
-/** A read the feed has queued: a fresh first page, a refresh of a one-page view, or the page below its last. */
+/**
+ * A read the feed has queued: the first page from the top, a refresh's next page from the top (`cursor` below its
+ * last), or the page below the view's last.
+ */
 export type FeedRequest =
   | { readonly kind: "fresh" }
-  | { readonly kind: "head"; readonly generation: number }
+  | { readonly kind: "head"; readonly generation: number; readonly cursor?: string }
   | { readonly kind: "load"; readonly generation: number; readonly index: number; readonly cursor: string }
 
 /**
  * Whether a read still applies to the view (R3), checked before it is sent and when it answers: a fresh page always; a
- * refresh only to the generation it was issued for while that holds no more than its first page; a load only while the
- * page it extends is still the last of its generation.
+ * refresh only to the generation it was issued for while that holds no page past its head; a load only while the page
+ * it extends is still the last of its generation.
  */
 export function feedAccepts(state: FeedState, request: FeedRequest) {
   if (request.kind === "fresh") return true
   if (request.generation !== state.generation) return false
-  if (request.kind === "head") return state.pages.length <= 1
+  if (request.kind === "head") return state.pages.length <= state.head
   return state.pages.length - 1 === request.index && state.pages.at(-1)?.cursor === request.cursor
 }
 
+/** One action's or one refresh's reads: what they have made and found, and the pages a refresh holds back. */
+interface Chain {
+  /** It reads from the top: its pages are the head. */
+  readonly top: boolean
+  /** An action's: the view says it is reading. A refresh's is not shown. */
+  readonly shown: boolean
+  /** A refresh's pages, installed together when it ends. */
+  readonly held?: ActivityPage[]
+  requests: number
+  entries: number
+}
+
+interface Queued {
+  readonly request: FeedRequest
+  readonly chain: Chain
+}
+
 /**
- * The view's pages and its reads (4.5d). One read runs at a time, in the order queued. Each is bound to the pages it
- * was issued for and dropped, before it is sent and when it answers, unless they still hold: a refresh only while the
- * view holds its generation and no more than its first page; a load only while the page it extends is still the last
- * of that generation. The first trigger arms one deadline that later ones do not move; what it does is decided when it
- * fires: with only the first page installed it rereads it, with older pages it offers Show newest and reads nothing.
+ * The view's pages and its reads (4.5d). One read runs at a time, in the order queued. Opening the view, *Load older*,
+ * Show newest and a `reload` each make a chain of reads, one after another, until about `entries` entries are found,
+ * `requests` reads are made, or the log ends; a refresh rereads the head the same way and installs it in one step when
+ * it ends. Each read is bound to the pages it was issued for and dropped, before it is sent and when it answers, unless
+ * they still hold, so a chain stops when the view's generation changes. The first trigger arms one deadline that later
+ * ones do not move, and a trigger heard while a chain runs waits for it to end. What the deadline does is decided when
+ * it fires: with only the head installed it rereads it, with older pages it offers Show newest and reads nothing.
  */
 export function createActivityFeed(input: {
   readonly read: (request: { readonly cursor?: string }) => Promise<AcfUserActivity.Read>
   readonly timer: (run: () => void, ms: number) => () => void
   readonly changed?: (state: FeedState) => void
   readonly delay?: number
+  readonly chain?: { readonly entries: number; readonly requests: number }
 }) {
+  const bounds = input.chain ?? USER_ACTIVITY_CHAIN
   let state = FEED_INITIAL
-  const queue: FeedRequest[] = []
+  const queue: Queued[] = []
   const flags = { busy: false, marked: false, disposed: false }
   let cancel: (() => void) | undefined
+  let current: Chain | undefined
   const set = (patch: Partial<FeedState>) => {
     state = { ...state, ...patch }
     input.changed?.(state)
   }
-  const valid = (request: FeedRequest) => feedAccepts(state, request)
-  // A refresh of this generation dropped because older pages were appended meanwhile: offer Show newest.
-  const dropped = (request: FeedRequest) => {
-    if (request.kind === "head" && request.generation === state.generation) set({ stale: true })
+  const valid = (item: Queued) => feedAccepts(state, item.request)
+  const begin = (chain: Omit<Chain, "requests" | "entries">): Chain => {
+    const value = { ...chain, requests: 0, entries: 0 }
+    current = value
+    set({ reading: chain.shown })
+    return value
   }
-  const install = (page: ActivityPage) =>
-    set({
-      generation: state.generation + 1,
-      pages: [page],
-      status: "ready",
-      failed: false,
-      stale: false,
-      added: page.entries.length > 0,
-    })
-  const apply = (request: FeedRequest, value: AcfUserActivity.Read | undefined) => {
-    if (value === undefined) return set({ failed: true })
-    if (value.status === "disabled") return set({ status: "disabled", pages: [], failed: false, stale: false })
-    if (value.status === "reload") return fresh()
-    if (request.kind === "load")
-      return set({ pages: [...state.pages, value], failed: false, added: value.entries.length > 0 })
-    install(value)
-  }
-  const pump = () => {
-    if (flags.busy || flags.disposed) return
-    for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-      const request = next
-      if (!valid(request)) {
-        dropped(request)
-        continue
-      }
-      flags.busy = true
-      void input.read(request.kind === "load" ? { cursor: request.cursor } : {}).then(
-        (value) => settle(request, value),
-        () => settle(request, undefined),
-      )
-      return
-    }
-  }
-  const settle = (request: FeedRequest, value: AcfUserActivity.Read | undefined) => {
-    flags.busy = false
-    if (flags.disposed) return
-    if (valid(request)) apply(request, value)
-    else dropped(request)
-    // A trigger heard during the read arms the deadline once it has settled.
+  // The chain is over: a trigger heard meanwhile arms the deadline now.
+  const end = (chain: Chain) => {
+    if (current !== chain) return
+    current = undefined
+    if (state.reading) set({ reading: false })
     if (flags.marked && cancel === undefined) {
       flags.marked = false
       arm()
     }
+  }
+  // A refresh of this generation dropped because older pages were appended meanwhile: offer Show newest.
+  const dropped = (item: Queued) => {
+    if (item.request.kind === "head" && item.request.generation === state.generation) set({ stale: true })
+    end(item.chain)
+  }
+  const install = (pages: ActivityPage[]) =>
+    set({
+      generation: state.generation + 1,
+      pages,
+      head: pages.length,
+      status: "ready",
+      failed: false,
+      stale: false,
+    })
+  const apply = (item: Queued, value: AcfUserActivity.Read | undefined) => {
+    const chain = item.chain
+    chain.requests += 1
+    if (value === undefined) {
+      set({ failed: true })
+      return end(chain)
+    }
+    if (value.status === "disabled") {
+      set({ status: "disabled", pages: [], head: 0, failed: false, stale: false })
+      return end(chain)
+    }
+    if (value.status === "reload") {
+      end(chain)
+      return fresh()
+    }
+    chain.entries += value.entries.length
+    const on =
+      value.more && value.cursor !== undefined && chain.entries < bounds.entries && chain.requests < bounds.requests
+    const request = item.request
+    if (request.kind === "head") {
+      chain.held!.push(value)
+      if (on) {
+        queue.push({ request: { kind: "head", generation: request.generation, cursor: value.cursor }, chain })
+        return
+      }
+      install(chain.held!)
+      set({ added: chain.entries > 0 })
+      return end(chain)
+    }
+    if (request.kind === "fresh") install([value])
+    else
+      set({
+        pages: [...state.pages, value],
+        failed: false,
+        ...(chain.top ? { head: state.pages.length + 1 } : {}),
+      })
+    if (on) {
+      queue.push({
+        request: { kind: "load", generation: state.generation, index: state.pages.length - 1, cursor: value.cursor! },
+        chain,
+      })
+      return
+    }
+    set({ added: chain.entries > 0 })
+    end(chain)
+  }
+  const pump = () => {
+    if (flags.busy || flags.disposed) return
+    for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+      const item = next
+      if (!valid(item)) {
+        dropped(item)
+        continue
+      }
+      flags.busy = true
+      const cursor = item.request.kind === "fresh" ? undefined : item.request.cursor
+      void input.read(cursor === undefined ? {} : { cursor }).then(
+        (value) => settle(item, value),
+        () => settle(item, undefined),
+      )
+      return
+    }
+  }
+  const settle = (item: Queued, value: AcfUserActivity.Read | undefined) => {
+    flags.busy = false
+    if (flags.disposed) return
+    if (valid(item)) apply(item, value)
+    else dropped(item)
     pump()
   }
   const fire = () => {
     cancel = undefined
     if (flags.disposed) return
-    if (state.pages.length > 1) return set({ stale: true })
-    queue.push({ kind: "head", generation: state.generation })
+    // Browsing began, or an action's reads started, since the deadline was armed.
+    if (current !== undefined) {
+      flags.marked = true
+      return
+    }
+    if (state.pages.length > state.head) return set({ stale: true })
+    const chain = begin({ top: true, shown: false, held: [] })
+    queue.push({ request: { kind: "head", generation: state.generation }, chain })
     pump()
   }
   const arm = () => {
     cancel = input.timer(fire, input.delay ?? USER_ACTIVITY_REFRESH_MS)
   }
-  // Show newest, `reload` and the first read install a fresh first page; loads queued for the old pages go with them.
+  // Show newest, `reload` and the first read install a fresh head; reads queued for the old pages go with them.
   const fresh = () => {
-    for (let index = queue.length - 1; index >= 0; index--) if (queue[index]!.kind === "load") queue.splice(index, 1)
-    queue.push({ kind: "fresh" })
+    queue.length = 0
+    const chain = begin({ top: true, shown: true })
+    queue.push({ request: { kind: "fresh" }, chain })
     pump()
   }
   return {
     state: () => state,
     start: fresh,
-    /** An event that may change the log: arms the deadline, or marks the view while a read runs. */
+    /** An event that may change the log: arms the deadline, or marks the view while a chain of reads runs. */
     trigger() {
       if (flags.disposed) return
-      if (flags.busy) {
+      if (flags.busy || current !== undefined) {
         flags.marked = true
         return
       }
       if (cancel === undefined) arm()
     },
+    /** Reads older pages, unless an action's reads are running. */
     loadOlder() {
       const last = state.pages.at(-1)
-      if (flags.disposed || !last?.more || last.cursor === undefined) return
+      if (flags.disposed || current?.shown || !last?.more || last.cursor === undefined) return
       const index = state.pages.length - 1
-      if (queue.some((item) => item.kind === "load" && item.generation === state.generation && item.index === index))
-        return
-      queue.push({ kind: "load", generation: state.generation, index, cursor: last.cursor })
+      const request = { kind: "load", generation: state.generation, index, cursor: last.cursor } as const
+      queue.push({ request, chain: begin({ top: false, shown: true }) })
       pump()
     },
     showNewest() {

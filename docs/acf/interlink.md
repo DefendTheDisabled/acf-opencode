@@ -140,13 +140,17 @@ name. → shows the whole message, up to 4,000 characters, as far as the window 
 line, `… the rest opens in the session (Enter)`, says when there is more. Enter opens the session at the message, or at
 the call for a form answer, never in reply mode.
 
-Older entries load at the end. *Read back to <time>. Load older* says how far the read reached: each read examines at
-most 20,000 stored messages and 500 User Task rows. That limits how much one read scans on the service, which runs
-every session on one thread, and it means a page can end short, or even empty. Moving onto that row reads on only when
-the last read found entries; Enter always does. *No older recorded activity* marks the end. While the view shows only
-its newest page, it reads that page again shortly after any message is delivered in any session, after an undo is
-staged, cleared or committed, after a session is renamed, moved, archived, unarchived, deleted or switched to another
-agent, when a User Task changes, and on a reconnect. With older pages loaded, it shows *Newer activity may be
+Each request to the service examines at most 2,000 stored messages and 500 User Task rows. That limits how long one
+request holds the service, which runs every session on one thread, to about a tenth of a second even when nothing it
+reads is in memory. So opening the view, and *Load older*, each make up to 10 requests in turn, stopping once about 20
+entries are found or the log ends, and the service runs other sessions between them; the last row says *Reading older
+activity…* meanwhile. *Read back to <time>. Load older* then says how far the reads reached. Moving onto that row reads
+on only when the last *Load older* found entries; Enter always does. *No older recorded activity* marks the end.
+
+While the view shows only what it read on opening, it reads that again, with the same limits, shortly after any
+message is delivered in any session, after an undo is staged, cleared or committed, after a session is renamed, moved,
+archived, unarchived, deleted or switched to another agent, when a User Task changes, and on a reconnect; it shows the
+result once that is complete. With older entries loaded by *Load older*, it shows *Newer activity may be
 listed · Show newest* instead, and reads nothing until you choose it.
 
 Like the list, the view reads the stored records on each request, and nothing is copied into a separate store, so undo,

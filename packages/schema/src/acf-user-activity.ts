@@ -11,8 +11,11 @@ import { SessionMessage } from "./session-message.js"
 
 /** The most entries one page holds, and the default. */
 export const pageLimit = 50
-/** The most `session_message` index entries one read examines (4.3 step 3). */
-export const walkLimit = 20_000
+/**
+ * The most `session_message` index entries one read examines (4.3 step 3): about 100 ms when none is in the file cache
+ * (T5). A view chains reads for more (4.5d).
+ */
+export const walkLimit = 2_000
 /** The most `_acf_user_task` rows one read examines (4.3 step 2). */
 export const formLimit = 500
 /** The longest text an entry carries, in characters; a longer one is `cut`. */

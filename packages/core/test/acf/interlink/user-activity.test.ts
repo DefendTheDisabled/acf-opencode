@@ -541,42 +541,50 @@ describe("CP-ocp-125 T5: plans, visits and paging", () => {
     ),
   )
 
-  enabled.live("a tie of 20,137 in one millisecond, matches 1 in 400: bounded reads, five pages with no gap", () =>
-    withDir((dir) =>
-      Effect.gen(function* () {
-        const where = yield* location(dir, config())
-        const s = yield* party(where, "principal")
-        const time = Date.now() + 100_000
-        yield* tie({ session: s.session.id, prefix: "tie", time, count: 20_137, every: 400 })
-        const expected = Array.from({ length: 50 }, (_, index) => `tie ${20_000 - index * 400}`)
-
-        const one = page(yield* timed("50 entries over the tie", read()))
-        expect(one.entries.map(label)).toEqual(expected)
-        expect(one.spent.candidates).toBeLessThanOrEqual(AcfUserActivity.walkLimit)
-        // The cap's chunk holds no user record after the 50th match: every body read was kept.
-        expect(one.spent.bodies).toBe(50)
-        expect(one.more).toBe(true)
-        console.log(`CP-ocp-125 T5 spent, 50 entries over the tie: ${JSON.stringify(one.spent)}`)
-
-        const found = yield* pages(10)
-        for (const value of found) expect(value.spent.candidates).toBeLessThanOrEqual(AcfUserActivity.walkLimit)
-        expect(found.slice(0, 5).map((value) => value.entries.length)).toEqual([10, 10, 10, 10, 10])
-        expect(found.flatMap((value) => value.entries).map(label)).toEqual(expected)
-        expect(found.slice(0, 5).every((value) => value.through === time)).toBe(true)
-      }),
-    ),
-  )
-
   enabled.live(
-    "matches sparser than the cap: one read stops at 20,000 and the next continues in that millisecond",
+    "a tie longer than the walk in one millisecond, 50 matches in it: bounded reads, five pages with no gap",
     () =>
       withDir((dir) =>
         Effect.gen(function* () {
           const where = yield* location(dir, config())
           const s = yield* party(where, "principal")
           const time = Date.now() + 100_000
-          yield* tie({ session: s.session.id, prefix: "sparse", time, count: 20_137, every: 1_000 })
-          const one = page(yield* timed("a full walk of 20,000 with 20 matches", read()))
+          // The walk covers the newest `walkLimit` of these records, n = 38 and up; every 40th is a match, 50 in all.
+          const count = AcfUserActivity.walkLimit + 37
+          const every = AcfUserActivity.walkLimit / 50
+          yield* tie({ session: s.session.id, prefix: "tie", time, count, every })
+          const top = Math.floor(count / every) * every
+          const expected = Array.from({ length: 50 }, (_, index) => `tie ${top - index * every}`)
+
+          const one = page(yield* timed("50 entries over the tie", read()))
+          expect(one.entries.map(label)).toEqual(expected)
+          expect(one.spent.candidates).toBeLessThanOrEqual(AcfUserActivity.walkLimit)
+          // The cap's chunk holds no user record after the 50th match: every body read was kept.
+          expect(one.spent.bodies).toBe(50)
+          expect(one.more).toBe(true)
+          console.log(`CP-ocp-125 T5 spent, 50 entries over the tie: ${JSON.stringify(one.spent)}`)
+
+          const found = yield* pages(10)
+          for (const value of found) expect(value.spent.candidates).toBeLessThanOrEqual(AcfUserActivity.walkLimit)
+          expect(found.slice(0, 5).map((value) => value.entries.length)).toEqual([10, 10, 10, 10, 10])
+          expect(found.flatMap((value) => value.entries).map(label)).toEqual(expected)
+          expect(found.slice(0, 5).every((value) => value.through === time)).toBe(true)
+        }),
+      ),
+  )
+
+  enabled.live(
+    "matches sparser than the cap: one read stops at the walk limit and the next continues in that millisecond",
+    () =>
+      withDir((dir) =>
+        Effect.gen(function* () {
+          const where = yield* location(dir, config())
+          const s = yield* party(where, "principal")
+          const time = Date.now() + 100_000
+          // The walk covers n = 38 and up, with 20 matches; the 37 records below it hold none.
+          const every = AcfUserActivity.walkLimit / 20
+          yield* tie({ session: s.session.id, prefix: "sparse", time, count: AcfUserActivity.walkLimit + 37, every })
+          const one = page(yield* timed("a full walk with 20 matches", read()))
           expect(one.entries.length).toBe(20)
           expect(one.spent.candidates).toBe(AcfUserActivity.walkLimit)
           expect(one.spent.revisits).toBeGreaterThan(0)
@@ -584,22 +592,22 @@ describe("CP-ocp-125 T5: plans, visits and paging", () => {
           expect(one.through).toBe(time)
           console.log(`CP-ocp-125 T5 spent, a full walk: ${JSON.stringify(one.spent)}`)
           const boundary = yield* InterlinkUserActivity.decode(one.cursor!)
-          expect(boundary).toMatchObject({ kind: "message", time, id: "msg_sparse_000138" })
+          expect(boundary).toMatchObject({ kind: "message", time, id: "msg_sparse_000038" })
           const two = page(yield* read({ cursor: one.cursor }))
           expect(two.entries).toEqual([])
           expect(two.more).toBe(false)
-          expect(two.spent.candidates).toBeLessThan(1_000)
+          expect(two.spent.candidates).toBeLessThan(every)
 
           // No match at all in the walk: an empty page that still moves on.
           yield* tie({
             session: s.session.id,
             prefix: "none",
             time: time + 1,
-            count: 20_100,
+            count: AcfUserActivity.walkLimit + 100,
             every: 1_000_000,
             seq: 2_000_000,
           })
-          const empty = page(yield* timed("a full walk of 20,000 with no match", read()))
+          const empty = page(yield* timed("a full walk with no match", read()))
           expect(empty.entries).toEqual([])
           expect(empty.more).toBe(true)
           expect(empty.spent.candidates).toBe(AcfUserActivity.walkLimit)
@@ -773,7 +781,13 @@ describe("CP-ocp-125 T7: the merged stream", () => {
         const s = yield* party(where, "principal")
         const only = yield* typed(s.session.id, "the one")
         yield* setTime(only, at)
-        yield* tie({ session: s.session.id, prefix: "skip", time: at + 1, count: 20_050, every: 1_000_000 })
+        yield* tie({
+          session: s.session.id,
+          prefix: "skip",
+          time: at + 1,
+          count: AcfUserActivity.walkLimit + 50,
+          every: 1_000_000,
+        })
         const found = yield* pages()
         expect(found.map((value) => value.entries.length)).toEqual([0, 1])
         expect(found[0]!.more).toBe(true)

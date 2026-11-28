@@ -32,8 +32,10 @@ import {
   USER_ACTIVITY_END,
   USER_ACTIVITY_FAILED,
   USER_ACTIVITY_LABELS_NOTE,
+  USER_ACTIVITY_LOADING,
   USER_ACTIVITY_NEWER,
   USER_ACTIVITY_OFF,
+  USER_ACTIVITY_READING,
 } from "../../util/user-activity"
 
 // ACF CP-ocp-101: the Session Tree window's Shell and Terminals views, which replace upstream's bottom panel tabs.
@@ -258,6 +260,7 @@ export function TerminalsView(props: {
 const NEWER = "!newer"
 const OLDER = "!older"
 const END = "!end"
+const READING = "!reading"
 // Every event that can change what the log lists or how it labels it (4.5d); not enqueue or cancel, which change
 // neither. A deleted session is also remembered, so its entries stop opening at once.
 export const USER_ACTIVITY_TRIGGERS = [
@@ -337,9 +340,11 @@ export function UserActivityView(props: { titleView: JSX.Element }) {
     const last = state().pages.at(-1)
     const end: DialogSelectOption<string>[] = !last
       ? []
-      : last.more
-        ? [{ title: activityLoadOlder(last.through, now), value: OLDER }]
-        : [{ title: USER_ACTIVITY_END, value: END }]
+      : state().reading
+        ? [{ title: USER_ACTIVITY_READING, value: READING }]
+        : last.more
+          ? [{ title: activityLoadOlder(last.through, now), value: OLDER }]
+          : [{ title: USER_ACTIVITY_END, value: END }]
     return { options: [...newer, ...shown, ...end], clipped }
   })
   const find = (key: string) => entries().find((entry) => activityKey(entry) === key)
@@ -406,13 +411,13 @@ export function UserActivityView(props: { titleView: JSX.Element }) {
       // The selection follows its entry as pages are reread and newer entries arrive above it.
       preserveSelection
       emptyView={
-        state().status === "disabled" ? (
-          muted(USER_ACTIVITY_OFF)
-        ) : state().failed ? (
-          muted(USER_ACTIVITY_FAILED)
-        ) : state().status === "loading" ? (
-          <box />
-        ) : undefined
+        state().status === "disabled"
+          ? muted(USER_ACTIVITY_OFF)
+          : state().failed
+            ? muted(USER_ACTIVITY_FAILED)
+            : state().status === "loading" || state().reading
+              ? muted(USER_ACTIVITY_LOADING)
+              : undefined
       }
       footerHints={[
         VIEWS_HINT,
@@ -427,7 +432,7 @@ export function UserActivityView(props: { titleView: JSX.Element }) {
         { title: "expand", label: "→", side: "right" },
       ]}
       onMove={(option) => {
-        // Scrolling onto the end row reads on only when the last read added entries: empty pages are not chained.
+        // Scrolling onto the end row reads on only when the last action's reads found entries.
         if (option.value === OLDER && state().added) feed.loadOlder()
       }}
       onSelect={(option) => choose(option.value)}
