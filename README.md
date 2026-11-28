@@ -431,6 +431,8 @@ existing OpenCode database.
   - the bundled Interlink client, on commands that can start a test home or open a viewer, before it starts anything or
     sends a task; with a later Bun it notes that the Bun is newer than the tested 1.4.4 and carries on. Its commands
     that only contact a running service do not check.
+- On Linux, `lsof`: OpenCode's `service stop` uses it to confirm which process it stops, and the launcher refuses to
+  install, update or stop ACF without it ([details](docs/acf/launcher.md#installing)).
 - [Node.js](https://nodejs.org) on `PATH` if you run the test suites; a few tests start it (tested with 24.12).
 - For the [bundled Interlink client](docs/acf/interlink-client.md), for the test homes it manages and for tracked
   viewers: `ss` on Linux (in the `iproute2` package); on Windows, permission to run its PowerShell scripts, and Windows
@@ -455,7 +457,7 @@ OpenCode installation keeps its settings, plugins and sign-ins there. Source che
 the default database for source runs open the same `opencode-local.db` file. The
 [launcher](#update-and-rollback-launcher) gives ACF folders, a database and a service port of its own. Install it from
 your clone, giving the release to start with. The install ends by printing how to add its folder to your `PATH` (the
-folders your shell searches for commands); do that before the `acf` commands:
+folders your shell searches for commands), with a line for the terminal you are in; do that before the `acf` commands:
 
 ```bash
 bun --no-env-file --no-install acf/launcher/launcher.ts install <release>   # creates ~/acf-oc-home, starts ACF's service
@@ -473,8 +475,9 @@ launcher there. Then turn on ACF's features as _Configure_ describes.
 ## Configure
 
 Start from [acf/config/opencode.example.jsonc](acf/config/opencode.example.jsonc). Copy it, fill in the values in angle
-brackets, and save it as `opencode.jsonc` in the config folder of the ACF home the launcher made, while ACF's service is
-stopped (`acf-update stop`), so the service reads it when it starts; `acf-update status` prints the folder. One provider
+brackets, and save it as `opencode.jsonc` (merging it into one already there) in the config folder of the ACF home the
+launcher made, while ACF's service is stopped (`acf-update stop`), so the service reads it when it starts;
+`acf-update status` prints the folder. One provider
 and one model profile per agent are enough to begin. The agents' prompts come from the ACF hub: put its prompts folder
 next to your copy of the template, or delete the template's `system` lines to use OpenCode's default prompt.
 [Configuring ACF](docs/acf/configuration.md) covers the manual route, the skills the launcher adds, the settings that
@@ -527,6 +530,11 @@ on `@opencode/core`, directly or through another package. The tests of two of th
 Core, but none of those tests imports OpenCode 1.x history or exercises the changed Interlink rules. The type checks ran
 at `c214be83e9`; `bun run typecheck:acf` and `bun run typecheck` also ran at `f3022006a7`, the client's last change,
 with the same results. The test counts are the pass, fail and skip totals Bun prints for each package, added up.
+
+<!-- TODO(release): after c214be83e9 this cut also changes packages/core/src/session/refusal.ts (the text of one
+warning) with its tests, and the launcher (acf/launcher). Either rerun core and the packages that depend on it (cli,
+server, sdk, tui) at the final cut and replace the totals and commits above, or name the Core change above as one the
+counted runs did not include. The final wording also depends on the bundled Interlink client's branch. -->
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |

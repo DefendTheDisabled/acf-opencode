@@ -77,6 +77,11 @@ update it if you move the checkout. This is skill discovery, not a change to nat
 `acf` runs OpenCode in the folder you are in, so `acf models`, `acf run` and a relative project path work on that
 folder.
 
+On Linux, `acf service stop` (and `restart`) need `lsof`: OpenCode uses it to confirm which process listens on the
+service's port, and without it refuses to stop the service. Do not use `acf upgrade`: from a clone it would install or
+update upstream OpenCode beside ACF, not ACF. To update, check out a newer release in your clone and install its
+packages, with ACF's service stopped.
+
 To add ACF's plugins to this home, follow each plugin's README and put its `plugins` entry in this home's
 `opencode.jsonc`, the file the registration step above created in the config folder that `acf debug paths` prints, while
 ACF's service is stopped (`acf service stop`); the next `acf` command that needs the service starts it with the plugin.

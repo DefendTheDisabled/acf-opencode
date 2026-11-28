@@ -91,3 +91,9 @@ running, the chosen release would migrate its database, or a newer build had alr
 caller's folder. Windows passed 200 checks and WSL 212, with none failed. Not covered: a window held back during a
 switch, `acf-rollback.cmd` started from Explorer, a fresh Windows user profile, a real model request, macOS and Linux
 outside WSL.
+
+<!-- TODO(release): the launcher changed after ec5df33a6e: it refuses before acting on Linux without lsof, with a
+saved hostname off this computer and for acf upgrade; its home-path refusal names a private folder; install prints a
+PATH line for the terminal in use; a failed test stop's own message is reported. Four process tests, one unit test and
+mutants M95-M101 were added. Rerun the launcher suites on Windows and WSL, the mutants and the real-build checks at the
+final cut, then replace the counts, commit and tree above and say which real-build checks were repeated. -->

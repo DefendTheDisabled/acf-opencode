@@ -29,7 +29,7 @@ guide's steps, its `OPENCODE_DB` line included. Without that line the home's dat
 
 | Command | What it does |
 | --- | --- |
-| `acf [OpenCode arguments]` | Runs the current build in the folder you are in, with your arguments unchanged: OpenCode reads no folder, `.` or a relative path from there, including a folder given before `--session` (the ISC console's form). The arguments include OpenCode's own service commands (`acf service stop`, `restart`, `set`, `pair`, ...): those act on this home's service through OpenCode's own checks, as they would without the launcher. While a switch runs, `acf` waits; while a switch is interrupted, it refuses; it also refuses when the launcher's Bun is outside the range the current build declares (_Installing_). |
+| `acf [OpenCode arguments]` | Runs the current build in the folder you are in, with your arguments unchanged: OpenCode reads no folder, `.` or a relative path from there, including a folder given before `--session` (the ISC console's form). The arguments include OpenCode's own service commands (`acf service stop`, `restart`, `set`, `pair`, ...): those act on this home's service through OpenCode's own checks, as they would without the launcher. While a switch runs, `acf` waits; while a switch is interrupted, it refuses; it also refuses when the launcher's Bun is outside the range the current build declares (_Installing_). `acf upgrade` refuses: OpenCode's upgrade command would install or update upstream OpenCode beside ACF, not ACF; update ACF with `prepare` and `apply`. |
 | `acf-update stop` | Stops ACF's service the way a switch does (below): only a service it identifies as this home's. It also works while a switch is interrupted. Exit 0: it stopped the service and confirmed it ended, or no service is running and no ACF window or OpenCode command of this home is open. After a stop it also names any such window or command still open, since one can start the service again; that last check is best effort, and a failure of it is reported. Exit 3, not confirmed: it could not issue the stop or confirm its result (for example when the launcher's Bun cannot be started), or no service is running but such a window or command is open, or a service appeared while it checked; it names what it found. Exit 1: it refused before issuing any stop, for example because it cannot identify the running service as this home's or a step of an interrupted switch is still running. |
 | `acf-update install <release>` | Sets up the launcher home. Run it from your clone: `bun --no-env-file --no-install acf/launcher/launcher.ts install <release> [--home <folder>] [--fresh]`. |
 | `acf-update prepare <ref> [--note <text>] [--yes]` | Checks a release tag, or any branch or commit of your clone, out into the slot not in use, installs its packages and starts it once in a throwaway folder. You can keep working meanwhile. |
@@ -52,7 +52,21 @@ from your configuration, projects and sign-ins; it is not a sandbox.
 `install` needs Git and Bun: the version the release declares (`packageManager` in `package.json`), or a later one of
 the same major version, the range OpenCode's own build scripts accept (`^` of the declared version). With a later one,
 `prepare` and each switch print the version the build declares; an earlier Bun, another major version, or a Bun whose
-version cannot be read is refused with the version needed, by `acf` as well.
+version cannot be read is refused with the version needed, by `acf` as well. On Linux it also needs `lsof`: OpenCode's
+`service stop` uses it to confirm which process listens on the service's port and refuses to stop the service without
+it, so `install`, `prepare`, `apply`, `acf-rollback` and `acf-update stop` refuse, before they change anything, when
+`lsof` is not on `PATH`.
+
+The home holds ACF's database, with the sign-ins you save, the service's password and the code ACF runs, so other
+accounts must not be able to read or change it. The default, `acf-oc-home` in your user folder, is protected as your
+user folder is. If you choose another with `--home`, choose one in your user folder or make it private first: on
+Windows a new folder at a drive root, such as `C:\acf-oc-home`, lets every account on the computer read it and every
+signed-in account change it. To make a new, empty folder private on Windows, run
+`icacls <folder> /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"` in
+Command Prompt (the last two are SYSTEM and Administrators, named so in any Windows language); on Linux,
+`chmod 700 <folder>`. The launcher does not change a folder's permissions for you. Give `--home` a new or empty folder,
+or a home the first-run guide set up: install writes the commands (`acf`, `acf-update`, `acf-rollback`) and a
+`launcher` folder there, replacing files of those names.
 `install` refuses while the home's service is running, and when it finds ACF data in OpenCode's default folders: the
 launcher does not use or move that data, and `--fresh` starts a separate home. If you set the home up with the first-run
 guide, stop its service with the guide's own `acf service stop` before you install, and close its windows. A guide home
@@ -63,7 +77,9 @@ and `data/acf.db-shm` (under their old names, changes a `-wal` file holds would 
 ACF shows your sessions; or use `--fresh` to leave it where it is. It also
 refuses, writing nothing, when a folder of yours is where it creates slot `a`. It creates
 the home, gives the service a port of its own, prepares the release in slot `a` and starts it. Then add the home to your
-`PATH` as it prints. If your shell profile defines an `acf` function from the first-run guide, remove it. If `install`
+`PATH` as it prints: one line for the terminal you are in, and one that takes effect only in terminals opened
+afterwards (on Linux, after your next login). If your shell profile defines an `acf` function from the first-run
+guide, remove it. If `install`
 stops before it finishes, its commands may already be in the home but not on your `PATH`: run them by their full path,
 for example `~/acf-oc-home/acf-update status`, or in PowerShell `& "$HOME\acf-oc-home\acf-update.cmd" status`, and run
 `install` again from your clone as that prints. `prepare` notes when the free disk is less than a new slot and Bun's
@@ -94,7 +110,9 @@ configuration.
    the home's folders and service settings, and the database (below).
 2. It holds new ACF windows at the door: an `acf` started now waits and opens on whichever build is current afterwards.
 3. It lists the ACF windows already open and waits for you to close them. Ctrl+C here stops with nothing changed.
-4. It asks before stopping sessions that are running.
+4. It asks before stopping sessions that are running. Stopping the service also ends its open terminals (terminal
+   panes), including ones whose window you closed; with no session running it does not ask, so finish or save work in
+   those terminals before you switch.
 5. It identifies the running service: its process runs from one of this home's slots and answers with the
    registration's password. Then it runs that slot's own `service stop`, and confirms that the process has exited and
    that nothing of this home is registered or running. It stops nothing it cannot identify.
@@ -253,6 +271,15 @@ loaded.
   or the folder variables yourself is not supported; every OpenCode process the launcher starts clears them and uses
   the home's folders. The service's saved `env` setting must not move them either: if it does, the launcher names the
   setting, and you remove it from `config/opencode/service-local.json` in the home while ACF is stopped.
+- The launcher manages only a service that listens on this computer (`127.0.0.1`, `localhost` or `::1`). With another
+  `hostname` saved in `config/opencode/service-local.json`, `install` and switches refuse before they change anything;
+  `acf` still runs, and OpenCode's own service commands (`acf service ...`) manage such a service.
+- OpenCode's temporary folder is not in the home: it is `opencode` in the system temporary folder (`acf debug paths`
+  shows it), shared by every OpenCode and ACF home started with the same temporary folder, and ACF points agent shells'
+  `TEMP`, `TMP` and `TMPDIR` at it. On a Linux computer shared with other accounts, `/tmp/opencode` belongs to whichever
+  account creates it first: another account could then read or change files agents put there, or keep yours from
+  writing there. On such a computer, start ACF with `TMPDIR` set to a folder only you can use; the launcher passes it
+  on.
 - Windows that were not started through the launcher, including the desktop app, are not seen. A service they start is
   not this home's, so a switch holds and says why; close them first.
 - Through `acf.cmd`, folder names containing `%`, `^`, `&`, `!` or `"` are not supported, because `cmd` reads those
@@ -268,8 +295,9 @@ loaded.
 - `acf` starts OpenCode without `--cwd`, so a service an `acf` window starts gets the launcher's Bun settings from
   OpenCode itself, which passes them on from v2.2.5-acf.1. `prepare` refuses an older build, since its test start fails.
   Installing this launcher over a home whose builds are older does not check them; set that home up fresh instead.
-- Moving or deleting your clone breaks the slots, which are its worktrees; `git -C <clone> worktree repair` mends them
-  after a move.
+- Moving or deleting your clone breaks the slots, which are its worktrees. After a move, `git -C <clone> worktree repair`
+  mends Git's links and `acf` runs again, but `prepare` still looks for the clone where it was: move the clone back, or,
+  with ACF stopped, also set `clone` in `launcher/launcher.json` in the home to the clone's new path.
 - `acf-update stop` runs OpenCode's own stop for the service it identifies, which needs the home's folders to be
   usable. If one is not (for example, a folder replaced by a file), repair the folder. End a process yourself only
   when `acf-update status` identifies it as this home's service ("Service: process N, slot a, ..."); a process number
@@ -287,7 +315,9 @@ loaded.
 3. Check with `acf-update status` that it says "Service: not running" and no interrupted switch. If it says anything
    else, resolve that first; do not copy or delete while something may still write to the database.
 4. The launcher home holds ACF's database and configuration: copy what you want to keep, and check the copy.
-5. Delete the home and, in your clone, run `git worktree prune` so Git forgets the slots.
+5. Delete the home and, in your clone, run `git worktree prune` so Git forgets the slots. `prune` also forgets any other
+   worktree of the clone whose folder is missing, such as one on a drive that is not connected: connect such drives
+   first. If you added the home to your `PATH`, remove that entry.
 
 ## Tests
 
