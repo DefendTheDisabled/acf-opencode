@@ -600,8 +600,8 @@ const prepareRequest = (request: LLMRequest, cacheAnchor?: CacheAnchorKey) => {
     : LLMRequest.update(resolved, { http: mergeHttpOptions(new HttpOptions({ headers }), resolved.http) })
 }
 
-const withoutCacheAnchor = (options?: StreamOptions) => {
-  if (!options || !("cacheAnchor" in options)) return options
+const withoutCacheAnchor = <Options extends StreamOptions>(options: Options): Omit<Options, "cacheAnchor"> => {
+  if (!("cacheAnchor" in options)) return options
   const { cacheAnchor: _, ...forwarded } = options
   return forwarded
 }
@@ -623,7 +623,7 @@ const compile = Effect.fn("LLM.compile")(function* (request: LLMRequest, options
     )
   const resolved = prepareRequest(request, options?.cacheAnchor)
   const route = resolved.model.route
-  const forwarded = withoutCacheAnchor(options)
+  const forwarded = options && withoutCacheAnchor(options)
 
   const body = yield* route.body.from(resolved)
   const prepared = yield* route.prepareTransport(body, resolved, forwarded)
@@ -735,7 +735,7 @@ export const layer: Layer.Layer<Service, never, RequestExecutor.Service> = Layer
     function compact(request: LLMRequest, options?: EndpointCompactOptions | TriggerCompactOptions) {
       return Effect.suspend((): Effect.Effect<CompactionResponse | CompactionCheckpointResponse, AIError> => {
         if (options?.mechanism === "trigger" && canCompact(request, options))
-          return request.model.route.compact.trigger(prepareRequest(request), executor, options)
+          return request.model.route.compact.trigger(prepareRequest(request), executor, withoutCacheAnchor(options))
         if ((options?.mechanism === undefined || options.mechanism === "endpoint") && canCompact(request))
           return request.model.route.compact.endpoint(prepareRequest(request), executor, options)
         return unsupportedCompaction(request, options?.mechanism)

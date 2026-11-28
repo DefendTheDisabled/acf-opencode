@@ -1,7 +1,9 @@
-import { expect } from "bun:test"
+import { expect, spyOn } from "bun:test"
 import { Effect, Stream } from "effect"
+import { HttpClientRequest } from "effect/http"
 import { ai, LLMClient, LLMRequest } from "../../src/effect.js"
 import { Azure, OpenAI } from "../../src/providers.js"
+import { Route, type StreamOptions, type TriggerCompactOptions } from "../../src/route/client.js"
 import { testEffect } from "../lib/effect.js"
 import { dynamicResponse, fixedResponse } from "../lib/http.js"
 import { sseEvents } from "../lib/sse.js"
@@ -12,6 +14,72 @@ const request = ai.request({
   prompt: "hello",
 })
 const trigger = { mechanism: "trigger" } as const
+
+const compactionWire: string[] = []
+testEffect(
+  dynamicResponse(({ request, text, respond }) =>
+    Effect.sync(() => {
+      expect(request.headers["x-fixture-hook"]).toBe("ran")
+      compactionWire.push(text)
+      return respond(sseEvents({ type: "response.completed", response: { id: "resp_1", output: [checkpoint] } }), {
+        headers: { "content-type": "text/event-stream" },
+      })
+    }),
+  ),
+).effect("CP126 trigger compaction strips a supplied carrier before both checkpoint transport handoffs", () =>
+  Effect.gen(function* () {
+    const input = ai.request({
+      model: request.model,
+      messages: [{ id: "candidate", role: "user", content: "hello" }],
+      cache: { ttl: "1h" },
+    })
+    const handed: { prepare: Array<StreamOptions | undefined>; execute: Array<StreamOptions | undefined> } = {
+      prepare: [],
+      execute: [],
+    }
+    // Responses trigger makes its own concrete route. Wrap only its two handoffs, forwarding to the native transport.
+    const make = Route.make
+    const observer = spyOn(Route, "make").mockImplementation(((arg: unknown) => {
+      const route = Reflect.apply(make, Route, [arg]) as typeof input.model.route
+      return {
+        ...route,
+        prepareTransport: (...args: Parameters<typeof route.prepareTransport>) => {
+          handed.prepare.push(args[2])
+          return route.prepareTransport(...args)
+        },
+        streamPrepared: (...args: Parameters<typeof route.streamPrepared>) => {
+          handed.execute.push(args[3])
+          return route.streamPrepared(...args)
+        },
+      }
+    }) as typeof make)
+    yield* Effect.gen(function* () {
+      const ordinary = {
+        ...trigger,
+        http: (request, next) => next(HttpClientRequest.setHeader(request, "x-fixture-hook", "ran")),
+        observe: () => {},
+      } satisfies TriggerCompactOptions
+      const equivalent = { ...ordinary, extraFixtureField: true }
+      const supplied = { ...equivalent, cacheAnchor: { message: "candidate" } }
+      const first = yield* ai.compact(input, ordinary)
+      const second = yield* ai.compact(input, supplied)
+      expect(second).toEqual(first)
+      expect(first.checkpoint.id).toBe("cmp_1")
+      expect(compactionWire).toHaveLength(2)
+      expect(compactionWire[1]).toBe(compactionWire[0]!)
+      expect(JSON.parse(compactionWire[0]!).input.at(-1)).toEqual({ type: "compaction_trigger" })
+      for (const options of [handed.prepare, handed.execute]) {
+        expect(options).toHaveLength(2)
+        expect(options[0]).toBe(ordinary)
+        expect(options[1]).not.toHaveProperty("cacheAnchor")
+        expect(options[1]).toEqual(equivalent)
+        expect(options[1]?.http).toBe(ordinary.http)
+        expect(options[1]?.observe).toBe(ordinary.observe)
+      }
+      expect(supplied.cacheAnchor).toEqual({ message: "candidate" })
+    }).pipe(Effect.ensuring(Effect.sync(() => observer.mockRestore())))
+  }),
+)
 
 testEffect(
   dynamicResponse(({ request, text, respond }) =>
