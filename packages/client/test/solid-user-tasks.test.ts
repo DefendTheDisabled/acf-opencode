@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { createRoot } from "solid-js"
 import { createData, type CreateDataInput, UserTaskAnswerRefused } from "../src/solid"
 import { OpenCode, type OpenCodeEvent } from "../src/promise"
-import { userTaskRefresh } from "../src/solid/interlink"
+import { userTaskListed, userTaskRefresh } from "../src/solid/interlink"
 
 // CP-ocp-121 C16 and test 16's client cases: the User Task list is read only while watched, refreshes on the events
 // that can change it and never paints a read an event has made stale. CP-ocp-123 T32: an answer's request and rollback.
@@ -84,7 +84,7 @@ test("the list is opt-in: with no watcher, no event or reconnect reads it", asyn
     setup.emit(event("session.archived", sessionA))
     await settle()
     expect(setup.reads()).toEqual([])
-    expect(setup.data.session.userTasks.get()).toEqual({ enabled: false, tasks: [] })
+    expect(setup.data.session.userTasks.get()).toEqual({ enabled: false, tasks: [], recent: [] })
   } finally {
     setup.dispose()
   }
@@ -143,10 +143,10 @@ test("a stale first read is discarded: an undo of an unlisted session while the 
     await settle()
     // The stale snapshot is never painted, not even until the fresh read resolves.
     expect(setup.reads()).toHaveLength(2)
-    expect(setup.data.session.userTasks.get()).toEqual({ enabled: false, tasks: [] })
+    expect(setup.data.session.userTasks.get()).toEqual({ enabled: false, tasks: [], recent: [] })
     second.resolve(Response.json(list()))
     await setup.data.session.userTasks.sync()
-    expect(setup.data.session.userTasks.get()).toEqual({ enabled: true, tasks: [] })
+    expect(setup.data.session.userTasks.get()).toEqual({ enabled: true, tasks: [], recent: [] })
   } finally {
     release()
     setup.dispose()
@@ -159,7 +159,7 @@ test("a read that resolved before the task was written is corrected by the chang
   const release = setup.data.session.userTasks.watch()
   try {
     await setup.data.session.userTasks.sync()
-    expect(setup.data.session.userTasks.get()).toEqual({ enabled: true, tasks: [] })
+    expect(setup.data.session.userTasks.get()).toEqual({ enabled: true, tasks: [], recent: [] })
     state.tasks = [task("msg_ut_1", sessionA)]
     setup.emit(event("interlink.user_tasks.changed", sessionA))
     await settle()
@@ -208,6 +208,100 @@ test("T32: a refused answer rejects with its reason, and its optimistic row is r
     expect(setup.data.session.input.has(sessionA, body.id)).toBe(false)
     expect(setup.requests.some((line) => line.endsWith("/prompt"))).toBe(false)
   } finally {
+    setup.dispose()
+  }
+})
+
+// CP-ocp-125 T3: a session that holds only recent tasks is listed too, so its changes still refresh the list.
+const ended = (id: string, sessionID: string) => ({ task: task(id, sessionID), ended: "cancelled", at: 2 })
+
+test("T3: a session holding only recent tasks refreshes the list on a rename, delete or committed undo", async () => {
+  const state = { recent: [ended("msg_ut_done", sessionA)] }
+  const setup = fixture({ list: async () => Response.json({ enabled: true, tasks: [], recent: state.recent }) })
+  const release = setup.data.session.userTasks.watch()
+  try {
+    await setup.data.session.userTasks.sync()
+    expect(setup.data.session.userTasks.get().recent.map((item) => item.task.id)).toEqual(["msg_ut_done"])
+    const step = async (value: OpenCodeEvent, reads: number) => {
+      setup.emit(value)
+      await settle()
+      await setup.data.session.userTasks.sync()
+      expect(setup.reads()).toHaveLength(reads)
+    }
+    await step(event("session.renamed", "ses_ut_unlisted"), 1)
+    await step(event("session.renamed", sessionA), 2)
+    await step(event("session.deleted", sessionA), 3)
+    await step(event("session.revert.committed", sessionA), 4)
+  } finally {
+    release()
+    setup.dispose()
+  }
+})
+
+test("T3: the revision fence still drops a read a newer event overtook, with recent tasks listed", async () => {
+  const first = Promise.withResolvers<Response>()
+  const state = { reads: 0 }
+  const setup = fixture({
+    list: () =>
+      state.reads++ === 0 ? first.promise : Promise.resolve(Response.json({ enabled: true, tasks: [], recent: [] })),
+  })
+  const release = setup.data.session.userTasks.watch()
+  try {
+    const reading = setup.data.session.userTasks.sync()
+    await settle()
+    setup.emit(event("session.revert.committed", sessionA))
+    first.resolve(Response.json({ enabled: true, tasks: [], recent: [ended("msg_ut_done", sessionA)] }))
+    await reading
+    await settle()
+    await setup.data.session.userTasks.sync()
+    expect(setup.reads()).toHaveLength(2)
+    expect(setup.data.session.userTasks.get()).toEqual({ enabled: true, tasks: [], recent: [] })
+  } finally {
+    release()
+    setup.dispose()
+  }
+})
+
+test("T3: listed by an open task or a recent one, never by neither", () => {
+  const value = { enabled: true, tasks: [task("msg_ut_1", sessionA)], recent: [ended("msg_ut_2", sessionB)] }
+  expect(userTaskListed(value as never, sessionA)).toBe(true)
+  expect(userTaskListed(value as never, sessionB)).toBe(true)
+  expect(userTaskListed(value as never, "ses_ut_unlisted")).toBe(false)
+})
+
+test("T12: a list from an older server, without `recent`, reads as none", async () => {
+  const setup = fixture({ list: async () => Response.json(list(task("msg_ut_1", sessionA))) })
+  const release = setup.data.session.userTasks.watch()
+  try {
+    await setup.data.session.userTasks.sync()
+    expect(setup.data.session.userTasks.get().recent).toEqual([])
+    expect(setup.data.session.userTasks.get().tasks.map((item) => item.id)).toEqual(["msg_ut_1"])
+  } finally {
+    release()
+    setup.dispose()
+  }
+})
+
+test("S4: a failed read is recorded, with whether a list was read before; a later read clears it", async () => {
+  const state = { fail: true }
+  const setup = fixture({
+    list: async () => (state.fail ? Response.json({ message: "unavailable" }, { status: 500 }) : Response.json(list())),
+  })
+  const release = setup.data.session.userTasks.watch()
+  try {
+    expect(setup.data.session.userTasks.status()).toEqual({ read: false, failed: false })
+    await setup.data.session.userTasks.sync().catch(() => undefined)
+    expect(setup.data.session.userTasks.status()).toEqual({ read: false, failed: true })
+    state.fail = false
+    setup.data.session.userTasks.invalidate()
+    await setup.data.session.userTasks.sync()
+    expect(setup.data.session.userTasks.status()).toEqual({ read: true, failed: false })
+    state.fail = true
+    setup.data.session.userTasks.invalidate()
+    await setup.data.session.userTasks.sync().catch(() => undefined)
+    expect(setup.data.session.userTasks.status()).toEqual({ read: true, failed: true })
+  } finally {
+    release()
     setup.dispose()
   }
 })

@@ -50,7 +50,7 @@ describe("CP-ocp-121 audit A1: readiness before the changed event", () => {
             : Effect.void,
         )
         yield* Effect.addFinalizer(() => off)
-        expect(yield* service.userTasks.list()).toEqual({ enabled: false, tasks: [] })
+        expect(yield* service.userTasks.list()).toEqual({ enabled: false, tasks: [], recent: [] })
         accepted(yield* userTask(principal, "First"))
         accepted(yield* userTask(principal, "Warm"))
         expect(seen).toEqual([
@@ -125,14 +125,14 @@ describe("CP-ocp-121 audit A1: readiness before the changed event", () => {
                   perTurn: 3,
                 }),
               ).toEqual({ type: "gone" })
-            expect(yield* service.userTasks.list()).toEqual({ enabled: false, tasks: [] })
+            expect(yield* service.userTasks.list()).toEqual({ enabled: false, tasks: [], recent: [] })
             return yield* tableExists("_acf_user_task")
           }).pipe(Effect.scoped, Effect.provide(graphAt(file)))
           const later = yield* AcfInterlink.Service.use((service) => service.userTasks.list()).pipe(
             Effect.scoped,
             Effect.provide(graphAt(file)),
           )
-          expect({ table: first, ...later }).toEqual({ table: false, enabled: false, tasks: [] })
+          expect({ table: first, ...later }).toEqual({ table: false, enabled: false, tasks: [], recent: [] })
         }),
       ),
     )

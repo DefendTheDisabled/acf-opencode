@@ -2898,7 +2898,13 @@ export type AcfInterlinkViewTask = {
   age: number
 }
 
-export type AcfUserTasksList = { enabled: boolean; tasks: Array<AcfUserTasksTask> }
+export type AcfUserTasksEnded = {
+  task: AcfUserTasksTask
+  ended: "answered" | "cancelled" | "gone"
+  by?: "message" | "form"
+  queued?: true
+  at?: number
+}
 
 export type ConfigEntry =
   | {
@@ -3143,6 +3149,8 @@ export type AcfInterlinkView = {
   counts: { [x: string]: { open: number } }
   tasks: Array<AcfInterlinkViewTask>
 }
+
+export type AcfUserTasksList = { enabled: boolean; tasks: Array<AcfUserTasksTask>; recent?: Array<AcfUserTasksEnded> }
 
 export type SessionTransferData = {
   info: SessionInfo

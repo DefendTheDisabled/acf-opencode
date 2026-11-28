@@ -67,9 +67,18 @@ export function userTaskHomeLine(count: number, key: string | undefined) {
   return `${count} User Task${count === 1 ? "" : "s"}${key ? ` · ${key}` : ""}`
 }
 
+/** CP-ocp-125 4.5a: the list's sections after its User Tasks, whose names no session group may take. */
+export const NEEDS_YOU_SECTIONS = {
+  permissions: "Permission requests",
+  questions: "Questions",
+  recent: "Done recently",
+} as const
+const sectionNames: ReadonlySet<string> = new Set(Object.values(NEEDS_YOU_SECTIONS))
+
 /**
  * The list's group label per session: its title, or, when another listed session has the same title or it has none,
- * its title with the project's name and the end of its ID, so two groups never read the same.
+ * its title with the project's name and the end of its ID, so two groups never read the same. CP-ocp-125 4.5a (S3): a
+ * title that names one of the list's sections is labelled as a repeated title is, so a group never merges with one.
  */
 export function userTaskGroups(
   tasks: readonly AcfUserTasks.Task[],
@@ -83,13 +92,37 @@ export function userTaskGroups(
   return new Map(
     [...sessions.values()].map((task) => {
       const title = oneLine(task.title ?? "")
-      if (title && titled.get(title) === 1) return [task.sessionID, title]
+      if (title && titled.get(title) === 1 && !sectionNames.has(title)) return [task.sessionID, title]
       const label = [title || "Untitled session", project(task.projectID), task.sessionID.slice(-6)]
         .filter((item) => item !== undefined && item !== "")
         .join(" · ")
       return [task.sessionID, label]
     }),
   )
+}
+
+/** CP-ocp-125 4.5a: a Done recently row's footer: how the task ended, and how long ago. A gone task has no time. */
+export function userTaskEndedLine(item: AcfUserTasks.Ended, now: number) {
+  if (item.ended === "gone" || item.at === undefined) return "gone"
+  const how =
+    item.ended === "cancelled"
+      ? "cancelled"
+      : item.by === "form"
+        ? "answered on the form"
+        : item.queued
+          ? "answer queued"
+          : "answered"
+  return `${how} · ${userTaskAge(item.at, now)}`
+}
+
+/** CP-ocp-125 4.5a: the toast for a Done recently row whose call was undone. */
+export const USER_TASK_GONE_NOTICE = "Its call was undone, so there is nothing to open"
+
+/**
+ * CP-ocp-125 4.5a (S4): the list's first line after a failed read: the list shown is the last one read, or none was.
+ */
+export function userTaskReadFailure(read: boolean) {
+  return read ? "Couldn't read User Tasks; this is the last list read." : "Couldn't read User Tasks."
 }
 
 /** CP-ocp-123 4.12b: the line above the composer while a reply answers a User Task. */

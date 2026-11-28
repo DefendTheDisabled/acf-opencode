@@ -1,6 +1,6 @@
 export * as InterlinkUserTasks from "./user-tasks.js"
 
-import { and, desc, eq, isNull, sql } from "drizzle-orm"
+import { and, desc, eq, sql } from "drizzle-orm"
 import { Effect, Exit } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
@@ -136,7 +136,7 @@ export interface Interface {
 
 const none: Owned = { total: 0, oldest: undefined, items: [], archived: false }
 /** The list while Interlink is disabled or no User Task has been sent on this service: offer nothing. */
-const closedList: AcfUserTasks.List = { enabled: false, tasks: [] }
+const closedList: AcfUserTasks.List = { enabled: false, tasks: [], recent: [] }
 
 /** The pointed message, in its session: what the insert and every close require. */
 const pointed = sql`EXISTS (SELECT 1 FROM session_message m WHERE m.id = ${Table.sender_message} AND m.session_id = ${Table.sender_session})`
@@ -156,6 +156,133 @@ const answeredByMessage = sql`(EXISTS (SELECT 1 FROM session_message am
       AND json_extract(ai.payload, '$.metadata.acf.origin.answers.task') = ${Table.id}))`
 /** Open as it reads now: stored open, its message present, and answered by no message. */
 const openNow = and(eq(Table.state, "open"), pointed, sql`NOT ${answeredByMessage}`)
+
+/**
+ * CP-ocp-125 4.2: the most stored-ended rows one list read takes, newest closed first. The read has no early stop: a
+ * task closed before these and answered later is not read (2.5).
+ */
+export const HISTORY_POOL = 500
+
+/** CP-ocp-125 4.2: one candidate row of the list's read, with what its classification needs. */
+interface Candidate {
+  readonly id: ID
+  readonly sender_session: SessionID
+  readonly sender_message: ID
+  readonly sender_call: string
+  readonly sender_identity: string | null
+  readonly subject: string
+  readonly state: State
+  readonly answered_by: string | null
+  readonly time_created: number
+  readonly time_closed: number | null
+  /** Its session's ID, when the session exists. */
+  readonly session: string | null
+  readonly archived: number | null
+  readonly title: string | null
+  readonly project: string | null
+  /** Its call's message, when that exists in its session. */
+  readonly call: string | null
+  /** The first linked `user` row after the call, by seq: its time. */
+  readonly delivered: number | null
+  /** The earliest queued linked `user` item: its admission time. */
+  readonly queued: number | null
+}
+
+/**
+ * CP-ocp-125 4.2: the list's projection over one candidate set, newest created first. Each row's session and call
+ * message are joined by key. A row whose session is live and whose call exists, and that is not stored answered, also
+ * reads its linked answer: the first linked `user` row after the call by seq, through `(session_id, type, seq)`, which
+ * is CP-123's answered test asking for the row rather than its existence; and the earliest queued linked item.
+ */
+const projection = (from: string) => `SELECT t.id AS id, t.sender_session AS sender_session,
+    t.sender_message AS sender_message, t.sender_call AS sender_call, t.sender_identity AS sender_identity,
+    t.subject AS subject, t.state AS state, t.answered_by AS answered_by, t.time_created AS time_created,
+    t.time_closed AS time_closed, s.id AS session, s.time_archived AS archived, s.title AS title,
+    s.project_id AS project, c.id AS call,
+    CASE WHEN s.id IS NOT NULL AND s.time_archived IS NULL AND c.id IS NOT NULL AND t.state <> 'answered' THEN
+      (SELECT am.time_created FROM session_message am
+        WHERE am.session_id = t.sender_session AND am.type = 'user' AND am.seq > c.seq
+          AND json_extract(am.data, '$.metadata.acf.origin.answers.task') = t.id
+        ORDER BY am.seq LIMIT 1) END AS delivered,
+    CASE WHEN s.id IS NOT NULL AND s.time_archived IS NULL AND c.id IS NOT NULL AND t.state <> 'answered' THEN
+      (SELECT min(ai.time_created) FROM session_inbox ai
+        WHERE ai.session_id = t.sender_session AND ai.type = 'user'
+          AND json_extract(ai.payload, '$.metadata.acf.origin.answers.task') = t.id) END AS queued
+  FROM (${from}) t
+  LEFT JOIN session_v2 s ON s.id = t.sender_session
+  LEFT JOIN session_message c ON c.id = t.sender_message AND c.session_id = t.sender_session
+  ORDER BY t.time_created DESC, t.id DESC`
+
+/**
+ * CP-ocp-125 4.2: the list's two statements, run in one deferred read transaction; exported so their plans can be
+ * checked. `open`: every stored-open row, through `_acf_user_task_open_idx`, as the open list has read them. `ended`:
+ * at most `HISTORY_POOL` stored answered or closed rows, newest closed first, through `_acf_user_task_closed_idx`.
+ */
+export const HistorySql = {
+  open: projection(`SELECT * FROM _acf_user_task WHERE state = 'open'`),
+  ended: projection(
+    `SELECT * FROM _acf_user_task WHERE time_closed IS NOT NULL AND state IN ('answered', 'closed') ORDER BY time_closed DESC, id DESC LIMIT ${HISTORY_POOL}`,
+  ),
+} as const
+
+/** The stored identity, read as drizzle's JSON column reads it. */
+const identity = (value: string | null) =>
+  value === null ? undefined : ((JSON.parse(value) as AcfAgentIdentity.Info | null) ?? undefined)
+
+/**
+ * CP-ocp-125 4.2: one candidate, classified in CP-123 `get`'s precedence: out when its session is gone or archived;
+ * gone when its call is; stored answered (on the form when `answered_by` is a form's ID, else a v0.8 reply); a linked
+ * answer, delivered or only queued; stored closed; otherwise open.
+ */
+const classify = (
+  row: Candidate,
+):
+  | { readonly type: "open"; readonly task: AcfUserTasks.Task }
+  | { readonly type: "ended"; readonly ended: AcfUserTasks.Ended }
+  | undefined => {
+  if (row.session === null || row.archived !== null || row.project === null) return undefined
+  const sender = identity(row.sender_identity) ?? undefined
+  // The open list's item shape, as CP-123 builds it.
+  const task: AcfUserTasks.Task = {
+    id: row.id,
+    sessionID: row.sender_session,
+    projectID: row.project as AcfUserTasks.Task["projectID"],
+    title: row.title ?? undefined,
+    sender,
+    messageID: row.sender_message,
+    callID: row.sender_call,
+    subject: row.subject,
+    created: row.time_created,
+  }
+  const ended = (value: Omit<AcfUserTasks.Ended, "task">) => ({ type: "ended" as const, ended: { task, ...value } })
+  if (row.call === null) return ended({ ended: "gone" })
+  if (row.state === "answered")
+    return ended({
+      ended: "answered",
+      by: row.answered_by?.startsWith("frm_") ? "form" : "message",
+      ...(row.time_closed === null ? {} : { at: row.time_closed }),
+    })
+  if (row.delivered !== null) return ended({ ended: "answered", by: "message", at: row.delivered })
+  if (row.queued !== null) return ended({ ended: "answered", by: "message", queued: true, at: row.queued })
+  if (row.state === "closed")
+    return ended({ ended: "cancelled", ...(row.time_closed === null ? {} : { at: row.time_closed }) })
+  return { type: "open", task }
+}
+
+/**
+ * CP-ocp-125 4.2: History, ranked after every candidate is classified: the newest timed ends by when each ended, then
+ * gone tasks, which have no time, newest created first, `recentLimit` in all.
+ */
+const recent = (ended: readonly AcfUserTasks.Ended[]) => {
+  const newer = (a: number, b: number, ida: string, idb: string) => b - a || (idb > ida ? 1 : idb < ida ? -1 : 0)
+  const timed = ended
+    .filter((item) => item.at !== undefined)
+    .toSorted((a, b) => newer(a.at!, b.at!, a.task.id, b.task.id))
+  const gone = ended
+    .filter((item) => item.at === undefined)
+    .toSorted((a, b) => newer(a.task.created, b.task.created, a.task.id, b.task.id))
+  return [...timed, ...gone].slice(0, AcfUserTasks.recentLimit)
+}
 
 export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
   Effect.gen(function* () {
@@ -544,35 +671,33 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
 
     /**
      * C13: open User Tasks across the service whose session exists unarchived and whose message exists, newest first,
-     * with each session's title and project. One read; none before the first User Task. A task whose source is archived
-     * or gone is left out without any write.
+     * with each session's title and project; CP-ocp-125 4.2: with History, the recently ended ones, from the same
+     * read. One deferred read transaction over two candidate sets, so both sections see one snapshot and a task is in
+     * at most one; none before the first User Task. A task whose source is archived or gone is left out of the open
+     * list without any write.
      */
     const list: Interface["list"] = () =>
       state.userReady
         ? db
-            .select({ row: Table, title: SessionTable.title, projectID: SessionTable.project_id })
-            .from(Table)
-            .innerJoin(SessionTable, and(eq(SessionTable.id, Table.sender_session), isNull(SessionTable.time_archived)))
-            .where(openNow)
-            .orderBy(desc(Table.time_created))
-            .all()
+            .transaction(
+              () =>
+                Effect.all([db.all<Candidate>(sql.raw(HistorySql.open)), db.all<Candidate>(sql.raw(HistorySql.ended))]),
+              { behavior: "deferred" },
+            )
             .pipe(
               Effect.orDie,
-              Effect.map((rows) => ({
-                enabled: true,
-                tasks: rows.map((found) => ({
-                  id: found.row.id,
-                  sessionID: found.row.sender_session,
-                  projectID: found.projectID,
-                  title: found.title ?? undefined,
-                  sender: found.row.sender_identity ?? undefined,
-                  messageID: found.row.sender_message,
-                  callID: found.row.sender_call,
-                  subject: found.row.subject,
-                  created: found.row.time_created,
-                  ...(waits.has(found.row.id) ? { waiting: true as const } : {}),
-                })),
-              })),
+              Effect.map(([open, pool]) => {
+                const tasks: AcfUserTasks.Task[] = []
+                const ended: AcfUserTasks.Ended[] = []
+                for (const row of [...open, ...pool]) {
+                  const found = classify(row)
+                  if (found === undefined) continue
+                  if (found.type === "open")
+                    tasks.push(waits.has(row.id) ? { ...found.task, waiting: true as const } : found.task)
+                  else ended.push(found.ended)
+                }
+                return { enabled: true, tasks, recent: recent(ended) }
+              }),
             )
         : Effect.succeed(closedList)
 

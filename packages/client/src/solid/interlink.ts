@@ -16,7 +16,8 @@ export class UserTaskAnswerRefused extends Error {
  * CP-ocp-121 C16: whether an event should refresh the User Task list. A change to a User Task, a reconnect, and any
  * archive or unarchive always do: an unarchived session may hold tasks the list does not. A rename, move, delete or
  * committed undo does for a session the list holds, and for any session while the list's contents are not yet known
- * or its read is in flight, since that read may have captured a task the event has just removed.
+ * or its read is in flight, since that read may have captured a task the event has just removed. CP-ocp-125: the list
+ * holds a session when an open or a recent task names it.
  */
 export function userTaskRefresh(event: OpenCodeEvent, listed: (sessionID: string) => boolean, unsettled: boolean) {
   if (
@@ -34,6 +35,14 @@ export function userTaskRefresh(event: OpenCodeEvent, listed: (sessionID: string
   )
     return unsettled || listed(event.data.sessionID)
   return false
+}
+
+/** CP-ocp-125 4.4 (M7): whether the list holds the session, by an open task or a recent one. */
+export function userTaskListed(list: AcfUserTasks.List, sessionID: string) {
+  return (
+    list.tasks.some((task) => task.sessionID === sessionID) ||
+    list.recent.some((item) => item.task.sessionID === sessionID)
+  )
 }
 
 /** Existing committed events only. Tool receipts are independent of the optional loaded transcript projection. */

@@ -1,6 +1,6 @@
 export * as AcfUserTasks from "./acf-user-tasks.js"
 
-import { Schema } from "effect"
+import { Effect, Schema } from "effect"
 import { AcfAgentIdentity } from "./acf-agent-identity.js"
 import { Event } from "./event.js"
 import { Form } from "./form.js"
@@ -116,13 +116,33 @@ export const Task = Schema.Struct({
 }).annotate({ identifier: "AcfUserTasks.Task" })
 export interface Task extends Schema.Schema.Type<typeof Task> {}
 
+/** CP-ocp-125 4.2: the most History lists. */
+export const recentLimit = 10
+
+/**
+ * CP-ocp-125 4.1: one ended User Task, as History lists it. `answered`: by a message, delivered or still `queued` (or
+ * a v0.8 reply), or on its form; `cancelled`: closed by the agent; `gone`: its call was undone, so it has no time and
+ * nothing to open. `at` is when it ended: the settle or close time, an answer's delivery, or a queued answer's
+ * admission.
+ */
+export const Ended = Schema.Struct({
+  task: Task,
+  ended: Schema.Literals(["answered", "cancelled", "gone"]),
+  by: Schema.Literals(["message", "form"]).pipe(optional),
+  queued: Schema.Literal(true).pipe(optional),
+  at: NonNegativeInt.pipe(optional),
+}).annotate({ identifier: "AcfUserTasks.Ended" })
+export interface Ended extends Schema.Schema.Type<typeof Ended> {}
+
 /**
  * Open User Tasks across the service, newest first. `enabled` is false while Interlink is disabled or before any User
- * Task has been sent on this service; a client then offers nothing.
+ * Task has been sent on this service; a client then offers nothing. CP-ocp-125: `recent`, at most `recentLimit` ended
+ * tasks, newest first and then gone ones; a response without it, from an older server, reads as none.
  */
 export const List = Schema.Struct({
   enabled: Schema.Boolean,
   tasks: Schema.Array(Task),
+  recent: Schema.Array(Ended).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
 }).annotate({ identifier: "AcfUserTasks.List" })
 export interface List extends Schema.Schema.Type<typeof List> {}
 

@@ -47,7 +47,7 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { Schema } from "effect"
-import { interlinkSessions, UserTaskAnswerRefused, userTaskRefresh } from "./interlink"
+import { interlinkSessions, UserTaskAnswerRefused, userTaskListed, userTaskRefresh } from "./interlink"
 import {
   isFormAlreadySettledError,
   isFormNotFoundError,
@@ -151,6 +151,8 @@ type Store = {
     interlink: Record<string, AcfInterlinkView.Info>
     // ACF CP-ocp-121 C16: open User Tasks across the service, one home-wide list.
     userTasks: AcfUserTasks.List
+    // ACF CP-ocp-125 4.4 (S4): whether a list was ever read, and whether the latest read failed.
+    userTaskRead: { read: boolean; failed: boolean }
   }
   project: {
     info: Record<string, Project>
@@ -332,7 +334,8 @@ export function createData(config: CreateDataInput) {
       permission: {},
       form: {},
       interlink: {},
-      userTasks: { enabled: false, tasks: [] },
+      userTasks: { enabled: false, tasks: [], recent: [] },
+      userTaskRead: { read: false, failed: false },
     },
     project: {
       info: {},
@@ -2179,12 +2182,26 @@ export function createData(config: CreateDataInput) {
             userTaskReaders = Math.max(0, userTaskReaders - 1)
           }
         },
+        /** CP-ocp-125 4.4 (S4): whether a list was ever read, and whether the latest read failed. */
+        status() {
+          return store.session.userTaskRead
+        },
         sync() {
           return sync.run("user-tasks", async () => {
             const version = userTaskRevision
-            const value = Schema.decodeUnknownSync(AcfUserTasks.List)(await api().experimental.interlink.userTasks())
+            const value = await api()
+              .experimental.interlink.userTasks()
+              .then((raw) => Schema.decodeUnknownSync(AcfUserTasks.List)(raw))
+              .catch((error: unknown) => {
+                // The list keeps the last one read; the dialog says so (CP-ocp-125 4.5a).
+                setStore("session", "userTaskRead", "failed", true)
+                throw error
+              })
             if (version !== userTaskRevision) return
-            setStore("session", "userTasks", reconcile(value))
+            batch(() => {
+              setStore("session", "userTasks", reconcile(value))
+              setStore("session", "userTaskRead", { read: true, failed: false })
+            })
           })
         },
         invalidate() {
@@ -2611,7 +2628,7 @@ export function createData(config: CreateDataInput) {
         userTaskReaders > 0 &&
         userTaskRefresh(
           details,
-          (sessionID) => store.session.userTasks.tasks.some((task) => task.sessionID === sessionID),
+          (sessionID) => userTaskListed(store.session.userTasks, sessionID),
           !sync.has("user-tasks") || sync.pending("user-tasks"),
         )
       ) {

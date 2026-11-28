@@ -10,14 +10,17 @@ import { InputRenderable, TextareaRenderable } from "@opentui/core"
 import { planReveal, platform } from "../../../src/ui/reveal"
 import { interlinkSent, userTaskCall } from "../../../src/util/interlink-sent"
 import {
+  USER_TASK_GONE_NOTICE,
   userTaskAnswerLine,
   userTaskAnswerMark,
   userTaskCountLine,
+  userTaskEndedLine,
   userTaskQuestionLines,
   userTaskGroups,
   userTaskLanding,
   userTaskLine,
   userTaskOwnLine,
+  userTaskReadFailure,
 } from "../../../src/util/user-tasks"
 import { createAppFixture } from "../../fixture/app"
 import { tmpdir } from "../../fixture/fixture"
@@ -359,6 +362,8 @@ type Options = {
   /** CP-ocp-123 audit MUST-2: a second primary agent, and the agent switch's response. */
   agents?: boolean
   switchAgent?: () => Response | Promise<Response>
+  /** CP-ocp-125: the list's recently ended tasks; left out of the response when not given, as an older server does. */
+  recent?: readonly AcfUserTasks.Ended[]
 }
 
 function server(options: Options = {}) {
@@ -374,6 +379,8 @@ function server(options: Options = {}) {
     tasks: [...(options.tasks ?? [])] as AcfUserTasks.Task[],
     farForm: options.farForm,
     cancels: [] as string[],
+    // CP-ocp-125: whether the list read fails, which a test may change.
+    listFails: false,
   }
   const located = (where: string) =>
     where === FAR
@@ -443,7 +450,13 @@ function server(options: Options = {}) {
     if (url.pathname === "/api/config")
       return json([{ type: "document", info: { interlink: { enabled: options.interlink ?? true } } }])
     if (url.pathname === "/api/experimental/interlink/user-tasks")
-      return json({ enabled: options.enabled ?? true, tasks: state.tasks })
+      return state.listFails
+        ? json({ message: "unavailable" }, { status: 500 })
+        : json({
+            enabled: options.enabled ?? true,
+            tasks: state.tasks,
+            ...(options.recent === undefined ? {} : { recent: options.recent }),
+          })
     if (url.pathname === "/api/project" && options.projectFails)
       return json({ message: "unavailable" }, { status: 500 })
     if (url.pathname === "/api/project")
@@ -1855,5 +1868,234 @@ test("28: a window on an Interlink-off project offers another project's task; a 
     await Bun.sleep(300)
     const frame = await app.waitForFrame(() => true)
     expect(frame).not.toContain("User Task")
+  }
+})
+
+// CP-ocp-125 T2: History in "Needs you". The recently ended User Tasks come last, under Done recently, each with how it
+// ended in its muted footer; choosing one opens its call with no reply mode, and a gone one opens nothing.
+const ended = (
+  taskID: string,
+  subject: string,
+  outcome: Omit<AcfUserTasks.Ended, "task">,
+  input: { sessionID?: string; messageID?: string; title?: string; minutes?: number } = {},
+): AcfUserTasks.Ended => ({
+  task: task(taskID, input.sessionID ?? "ses_far", input.messageID ?? TARGET, subject, {
+    title: input.title ?? "Far work",
+  }),
+  ...outcome,
+  ...(outcome.ended === "gone" ? {} : { at: Date.now() - (input.minutes ?? 5) * 60_000 }),
+})
+const DONE = [
+  ended("msg_done0001", "Answered by message", { ended: "answered", by: "message" }),
+  ended("msg_done0002", "Answer still queued", { ended: "answered", by: "message", queued: true }),
+  ended("msg_done0003", "Answered on its form", { ended: "answered", by: "form" }),
+  ended("msg_done0004", "Cancelled by the agent", { ended: "cancelled" }),
+  ended("msg_done0005", "Its call was undone", { ended: "gone" }),
+]
+
+describe("CP-ocp-125 T2: the history helpers", () => {
+  test("a done row's footer says how it ended and when; a gone one has no time", () => {
+    const now = Date.now()
+    expect(DONE.map((item) => userTaskEndedLine(item, now))).toEqual([
+      "answered · 5m",
+      "answer queued · 5m",
+      "answered on the form · 5m",
+      "cancelled · 5m",
+      "gone",
+    ])
+  })
+
+  test("a session titled with a section's name is labelled as a repeated title is", () => {
+    const groups = userTaskGroups(
+      [
+        task("msg_g1", "ses_done_aaaaaa", "msg_a", "One", { title: "Done recently", projectID: "proj_test" }),
+        task("msg_g2", "ses_ques_bbbbbb", "msg_b", "Two", { title: "Questions", projectID: "proj_test" }),
+        task("msg_g3", "ses_perm_cccccc", "msg_c", "Three", { title: "Permission requests", projectID: "proj_test" }),
+        task("msg_g4", "ses_plain_dddddd", "msg_d", "Four", { title: "Ordinary", projectID: "proj_test" }),
+      ],
+      () => "test",
+    )
+    expect([...groups.values()]).toEqual([
+      "Done recently · test · aaaaaa",
+      "Questions · test · bbbbbb",
+      "Permission requests · test · cccccc",
+      "Ordinary",
+    ])
+  })
+})
+
+async function historyApp(options: Options, config: Record<string, unknown> = {}) {
+  const fake = server(options)
+  const app = await createAppFixture({
+    width: 120,
+    height: 44,
+    config: keyed({ tabs: { mode: "off" }, ...config }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitFor(() => fake.state.requests.some((request) => request.includes("/interlink/user-tasks")), {
+    maxPasses: 300,
+  })
+  return { fake, app }
+}
+
+test("T2: Done recently is last, each outcome in its footer; the open rows are unchanged", async () => {
+  const open = task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })
+  const setup = await historyApp({ tasks: [open], recent: DONE })
+  await using app = setup.app
+  await app.waitForFrame((value) => value.includes("Pick a filing deadline"), { maxPasses: 200 })
+  await openList(app)
+  const frame = await app.waitForFrame((value) => value.includes("Its call was undone"), { maxPasses: 300 })
+  const rows = frame.split("\n")
+  const at = (text: string) => rows.findIndex((row) => row.includes(text))
+  const section = rows.findIndex((row) => row.trim() === "Done recently")
+  expect(section).toBeGreaterThan(at("Pick a filing deadline"))
+  for (const [subject, footer] of [
+    ["Answered by message", "answered · 5m"],
+    ["Answer still queued", "answer queued · 5m"],
+    ["Answered on its form", "answered on the form · 5m"],
+    ["Cancelled by the agent", "cancelled · 5m"],
+    ["Its call was undone", "gone"],
+  ]) {
+    expect(at(subject!)).toBeGreaterThan(section)
+    expect(rows[at(subject!)]!.trimEnd().endsWith(footer!)).toBe(true)
+  }
+  // The open task's row is as CP-ocp-123 drew it: its subject and its age.
+  expect(rows[at("Pick a filing deadline")]!.trimEnd().endsWith("5m")).toBe(true)
+})
+
+test("T2: choosing a done row opens its call with no reply mode; a gone row says why and opens nothing", async () => {
+  {
+    const setup = await historyApp({ recent: [DONE[0]!] })
+    await using app = setup.app
+    await openList(app)
+    await app.waitForFrame((value) => value.includes("Answered by message"), { maxPasses: 300 })
+    app.mockInput.pressEnter()
+    await app.waitFor(() => setup.fake.state.requests.some(olderPage), { maxPasses: 300 })
+    const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
+      maxPasses: 300,
+    })
+    expect(frame).toContain("Interlink: User Task to the user")
+    expect(frame).not.toContain("Replying to User Task")
+    expect(setup.fake.state.posts).toEqual([])
+  }
+  {
+    const setup = await historyApp({ recent: [DONE[4]!] })
+    await using app = setup.app
+    await openList(app)
+    await app.waitForFrame((value) => value.includes("Its call was undone"), { maxPasses: 300 })
+    app.mockInput.pressEnter()
+    const frame = await app.waitForFrame((value) => value.includes(USER_TASK_GONE_NOTICE), { maxPasses: 300 })
+    // The list stays open, and nothing of the far session is read.
+    expect(frame).toContain("Done recently")
+    expect(setup.fake.state.requests.some((request) => request.includes("/api/session/ses_far/message"))).toBe(false)
+  }
+})
+
+test("T2: search finds a done row; sections and sessions titled like them stay apart, also under search", async () => {
+  const setup = await historyApp({
+    tasks: [
+      task("msg_utask0002", "ses_done_aaaaaa", "msg_a", "Review the filing", {
+        title: "Done recently",
+        projectID: "proj_test",
+      }),
+      task("msg_utask0003", "ses_ques_bbbbbb", "msg_b", "Review the exhibits", {
+        title: "Questions",
+        projectID: "proj_test",
+      }),
+    ],
+    recent: [ended("msg_done0006", "Review the draft", { ended: "cancelled" })],
+  })
+  await using app = setup.app
+  await openList(app)
+  const grouped = (frame: string) => {
+    const rows = frame.split("\n").map((row) => row.trim())
+    return {
+      section: rows.filter((row) => row === "Done recently").length,
+      done: rows.some((row) => row.startsWith("Done recently · ") && row.endsWith("aaaaaa")),
+      questions: rows.some((row) => row.startsWith("Questions · ") && row.endsWith("bbbbbb")),
+    }
+  }
+  const full = await app.waitForFrame((value) => value.includes("Review the draft"), { maxPasses: 300 })
+  expect(grouped(full)).toEqual({ section: 1, done: true, questions: true })
+  await app.mockInput.typeText("Review")
+  const searched = await app.waitForFrame(
+    (value) => value.includes("Review the draft") && value.includes("Review the filing"),
+    { maxPasses: 300 },
+  )
+  expect(grouped(searched)).toEqual({ section: 1, done: true, questions: true })
+  // The strip above the composer still names the open tasks; in the list, their groups go with them.
+  await app.mockInput.typeText(" the draft")
+  const narrowed = await app.waitForFrame((value) => !grouped(value).done && !grouped(value).questions, {
+    maxPasses: 300,
+  })
+  expect(grouped(narrowed).section).toBe(1)
+  expect(narrowed.split("\n").some((row) => row.includes("Review the draft") && row.includes("cancelled · 5m"))).toBe(
+    true,
+  )
+})
+
+// CP-ocp-125 T3: the command's gate is unchanged, `enabled || pending_asks`; a list with only recent tasks is enabled.
+test("T3: the list opens on an empty enabled list and on one with only recent tasks", async () => {
+  for (const recent of [[], [DONE[3]!]]) {
+    const setup = await historyApp({ tasks: [], recent })
+    await using app = setup.app
+    await openList(app)
+    const frame = await app.waitForFrame(
+      (value) => value.includes(recent.length === 0 ? "Nothing needs you." : "Cancelled by the agent"),
+      { maxPasses: 300 },
+    )
+    if (recent.length > 0) expect(frame).toContain("Done recently")
+  }
+})
+
+test("T2: a failed read says so, with or without a list read before", async () => {
+  // Never read: with nothing else to list, the dialog says so in place of "Nothing needs you.".
+  {
+    const fake = server({ enabled: true })
+    fake.state.listFails = true
+    await using app = await createAppFixture({
+      width: 120,
+      height: 40,
+      config: keyed({ tabs: { mode: "off" }, session: { pending_asks: true } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitFor(() => fake.state.requests.some((request) => request.includes("/interlink/user-tasks")), {
+      maxPasses: 300,
+    })
+    await openList(app)
+    const frame = await app.waitForFrame((value) => value.includes(userTaskReadFailure(false)), { maxPasses: 300 })
+    expect(frame).not.toContain("Nothing needs you.")
+  }
+  // Read once, then a refresh fails: the list keeps the last one read and says so first.
+  {
+    const open = task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })
+    const setup = await historyApp({ tasks: [open] })
+    await using app = setup.app
+    await app.waitForFrame((value) => value.includes("Pick a filing deadline"), { maxPasses: 200 })
+    const reads = () => setup.fake.state.requests.filter((request) => request.includes("/interlink/user-tasks")).length
+    const before = reads()
+    setup.fake.state.listFails = true
+    app.events.emit({
+      id: "evt_t2_changed",
+      created: 1,
+      type: "interlink.user_tasks.changed",
+      location: { directory },
+      data: { sessionID: "ses_far" },
+    } as never)
+    await app.waitFor(() => reads() > before, { maxPasses: 1000 })
+    await openList(app)
+    // The line may wrap under the title; read the frame as one run of words.
+    const words = (value: string) => value.replace(/\s+/g, " ")
+    const frame = await app.waitForFrame((value) => words(value).includes(userTaskReadFailure(true)), {
+      maxPasses: 300,
+    })
+    const rows = frame.split("\n")
+    expect(rows.findIndex((row) => row.includes("Couldn't read User Tasks"))).toBeLessThan(
+      rows.findIndex((row) => row.includes("Pick a filing deadline")),
+    )
   }
 })

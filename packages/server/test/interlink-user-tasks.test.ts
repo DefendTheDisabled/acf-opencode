@@ -227,7 +227,7 @@ it.live("the list and the answer's refusals over HTTP; standalone answers disabl
     yield* prepare(root)
     const session = yield* serve(root, "managed", async (client) => {
       // No User Task has been sent on this service yet: the list offers nothing (C13).
-      expect(await client().experimental.interlink.userTasks()).toEqual({ enabled: false, tasks: [] })
+      expect(await client().experimental.interlink.userTasks()).toEqual({ enabled: false, tasks: [], recent: [] })
       return (await client().session.create({ location: { directory: path.join(root, "on") } })).id
     })
     const seeded = sqlite(root, (db) => {
@@ -272,7 +272,7 @@ it.live("the list and the answer's refusals over HTTP; standalone answers disabl
         answered: false,
         reason: "disabled",
       })
-      expect(await client().experimental.interlink.userTasks()).toEqual({ enabled: false, tasks: [] })
+      expect(await client().experimental.interlink.userTasks()).toEqual({ enabled: false, tasks: [], recent: [] })
     })
     expect(stored(root, ids.stub)).toBeUndefined()
   }),
