@@ -230,7 +230,9 @@ async function main(args: readonly string[]) {
   const local = process.env.LOCALAPPDATA
   if (!local || !win.isAbsolute(local) || !/\\AppData\\Local$/i.test(local)) throw new Error("LOCALAPPDATA is not an account's AppData\\Local")
   await existingFolders(options.exclude)
-  const excluded = excludedFolders(process.env, options.exclude)
+  // Resolved here and carried in the manifest, so every later check (the controller's isolation and the vault setup's)
+  // compares against each excluded folder as spelled and as it physically is.
+  const excluded = await physicalFolders(excludedFolders(process.env, options.exclude))
   const checked = await checkParent({ parent: options.parent, run: options.run, session: process.env.OPENCODE_SESSION_ID,
     project: options.project, excluded, apartFrom: [build, path.dirname(process.execPath), path.dirname(gitPath)] })
   const bunSha256 = createHash("sha256").update(await readFile(process.execPath)).digest("hex")
