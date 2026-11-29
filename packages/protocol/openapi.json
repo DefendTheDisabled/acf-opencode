@@ -9384,8 +9384,81 @@
             }
           }
         },
-        "description": "Experimental: may change without compatibility guarantees. Open User Tasks across this service's sessions, newest first. A task whose session is archived, or whose session or message is gone, is left out. This read never activates a project.",
+        "description": "Experimental: may change without compatibility guarantees. Open User Tasks across this service's sessions, newest first. A task whose session is archived, or whose session or message is gone, is left out. `recent` holds up to ten recently ended ones from the same read, newest ended first, then those whose call is gone. This read never activates a project.",
         "summary": "List open User Tasks"
+      }
+    },
+    "/api/experimental/interlink/user-activity": {
+      "get": {
+        "tags": ["server.interlink"],
+        "operationId": "experimental.interlink.userActivity",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "required": false
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcfUserActivity.Read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcfUserActivity.Read"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. One page of the user messages recorded as typed in the terminal, and the User Task answers given on their forms, across this service's sessions, newest first, with each session's current title, project and agent. `limit` is clamped to 1-50. Pass a page's `cursor` to read on below it; a cursor that no longer names the same record answers `reload`. Each read examines a bounded number of records, so a page may hold fewer entries, or none, and still move on. Answers `disabled` when Interlink is off. This read never activates a project.",
+        "summary": "Read the user's recent activity"
       }
     },
     "/api/experimental/interlink/user-tasks/{taskID}/answer": {
@@ -9435,11 +9508,18 @@
             }
           },
           "404": {
-            "description": "SessionNotFoundError",
+            "description": "LocationNotFoundError | SessionNotFoundError",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                    }
+                  ]
                 }
               }
             }
@@ -17583,6 +17663,44 @@
         "required": ["sessionID", "projectID", "profile", "served", "scope"],
         "additionalProperties": false
       },
+      "AcfAgentIdentity.Info_1": {
+        "type": "object",
+        "properties": {
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "projectLabel": {
+            "type": "string"
+          },
+          "agentID": {
+            "$ref": "#/components/schemas/Agent.ID"
+          },
+          "agentLabel": {
+            "type": "string"
+          },
+          "parentID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "selectedModel": {
+            "$ref": "#/components/schemas/Model.Ref_1"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/AcfAgentIdentity.Profile"
+          },
+          "served": {
+            "$ref": "#/components/schemas/AcfAgentIdentity.Served_1"
+          },
+          "scope": {
+            "type": "string",
+            "enum": ["selection", "attempt"]
+          }
+        },
+        "required": ["sessionID", "projectID", "profile", "served", "scope"],
+        "additionalProperties": false
+      },
       "AcfAgentIdentity.Profile": {
         "anyOf": [
           {
@@ -17649,6 +17767,38 @@
               },
               "model": {
                 "$ref": "#/components/schemas/Model.Ref"
+              },
+              "assistantMessageID": {
+                "$ref": "#/components/schemas/Session.Message.ID"
+              }
+            },
+            "required": ["state", "model"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "AcfAgentIdentity.Served_1": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": ["unknown"]
+              }
+            },
+            "required": ["state"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": ["known"]
+              },
+              "model": {
+                "$ref": "#/components/schemas/Model.Ref_1"
               },
               "assistantMessageID": {
                 "$ref": "#/components/schemas/Session.Message.ID"
@@ -18745,6 +18895,241 @@
         "required": ["id", "state", "admitted", "holder", "created", "age"],
         "additionalProperties": false
       },
+      "AcfUserActivity.Entry": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/AcfUserActivity.Message"
+          },
+          {
+            "$ref": "#/components/schemas/AcfUserActivity.Form"
+          }
+        ]
+      },
+      "AcfUserActivity.Form": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["form"]
+          },
+          "taskID": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "messageID": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "callID": {
+            "type": "string"
+          },
+          "time": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "subject": {
+            "type": "string"
+          },
+          "session": {
+            "$ref": "#/components/schemas/AcfUserActivity.Session"
+          }
+        },
+        "required": ["kind", "taskID", "sessionID", "messageID", "callID", "time", "subject", "session"],
+        "additionalProperties": false
+      },
+      "AcfUserActivity.Message": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["message"]
+          },
+          "messageID": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "time": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "text": {
+            "type": "string"
+          },
+          "cut": {
+            "type": "boolean",
+            "enum": [true]
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "via": {
+            "type": "string"
+          },
+          "answers": {
+            "type": "object",
+            "properties": {
+              "task": {
+                "$ref": "#/components/schemas/Session.Message.ID"
+              },
+              "subject": {
+                "type": "string"
+              }
+            },
+            "required": ["task", "subject"],
+            "additionalProperties": false
+          },
+          "session": {
+            "$ref": "#/components/schemas/AcfUserActivity.Session"
+          }
+        },
+        "required": ["kind", "messageID", "sessionID", "time", "text", "files", "skills", "session"],
+        "additionalProperties": false
+      },
+      "AcfUserActivity.Read": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": ["disabled"]
+              }
+            },
+            "required": ["status"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": ["reload"]
+              }
+            },
+            "required": ["status"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": ["page"]
+              },
+              "entries": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/AcfUserActivity.Entry"
+                }
+              },
+              "cursor": {
+                "type": "string"
+              },
+              "through": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "more": {
+                "type": "boolean"
+              },
+              "spent": {
+                "$ref": "#/components/schemas/AcfUserActivity.Spent"
+              }
+            },
+            "required": ["status", "entries", "more", "spent"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "AcfUserActivity.Session": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "agent": {
+            "type": "string"
+          },
+          "parentID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "archived": {
+            "type": "boolean"
+          }
+        },
+        "required": ["projectID", "archived"],
+        "additionalProperties": false
+      },
+      "AcfUserActivity.Spent": {
+        "type": "object",
+        "properties": {
+          "candidates": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "revisits": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "bodies": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "tasks": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "sessions": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "forks": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "boundaries": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "calls": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "links": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": ["candidates", "revisits", "bodies", "tasks", "sessions", "forks", "boundaries", "calls", "links"],
+        "additionalProperties": false
+      },
       "AcfUserTasks.Answered": {
         "type": "object",
         "properties": {
@@ -18759,6 +19144,33 @@
         "required": ["answered"],
         "additionalProperties": false
       },
+      "AcfUserTasks.Ended": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "$ref": "#/components/schemas/AcfUserTasks.Task_1"
+          },
+          "ended": {
+            "type": "string",
+            "enum": ["answered", "cancelled", "gone"]
+          },
+          "by": {
+            "type": "string",
+            "enum": ["message", "form"]
+          },
+          "queued": {
+            "type": "boolean",
+            "enum": [true]
+          },
+          "at": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": ["task", "ended"],
+        "additionalProperties": false
+      },
       "AcfUserTasks.List": {
         "type": "object",
         "properties": {
@@ -18769,6 +19181,12 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/AcfUserTasks.Task"
+            }
+          },
+          "recent": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcfUserTasks.Ended"
             }
           }
         },
@@ -18792,6 +19210,46 @@
           },
           "sender": {
             "$ref": "#/components/schemas/AcfAgentIdentity.Info"
+          },
+          "messageID": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "callID": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "created": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "waiting": {
+            "type": "boolean",
+            "enum": [true]
+          }
+        },
+        "required": ["id", "sessionID", "projectID", "messageID", "subject", "created"],
+        "additionalProperties": false
+      },
+      "AcfUserTasks.Task_1": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "title": {
+            "type": "string"
+          },
+          "sender": {
+            "$ref": "#/components/schemas/AcfAgentIdentity.Info_1"
           },
           "messageID": {
             "$ref": "#/components/schemas/Session.Message.ID"
@@ -23496,6 +23954,22 @@
         ]
       },
       "Model.Ref": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "providerID": {
+            "$ref": "#/components/schemas/Provider.ID"
+          },
+          "variant": {
+            "type": "string"
+          }
+        },
+        "required": ["id", "providerID"],
+        "additionalProperties": false
+      },
+      "Model.Ref_1": {
         "type": "object",
         "properties": {
           "id": {
