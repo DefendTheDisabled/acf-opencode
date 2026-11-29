@@ -560,13 +560,14 @@ export class Homes {
   /**
    * CP-ocp-114 §14.21: the name a home-lease probe or holder child is given, bound here before any child is made: a
    * real home this controller created, by its current spelling, beside `anchor`'s own (the child's own sibling rule),
-   * never an alias, a home nested in another, or a Home value made elsewhere.
+   * never an alias, a home nested in another, or a Home value made elsewhere. Both are this run's top-level homes, at
+   * the spelling `homeRoots` gives their names under the run root: a nested copy is beside nothing, even itself.
    */
   leaseTarget(anchor: Home, target: Home) {
     const created = [...this.#homes].find((item) => !this.#aliases.has(item) && item.roots.home === target.roots.home)
-    if (created !== target || !this.#homes.has(anchor) || this.#aliases.has(anchor) ||
-        path.dirname(target.roots.home) !== path.dirname(anchor.roots.home))
-      throw new Error("A home-lease child names only a real home this controller created, beside its anchor")
+    const topLevel = (home: Home) => homeRoots(this.run.root, home.name).home === home.roots.home
+    if (created !== target || !this.#homes.has(anchor) || this.#aliases.has(anchor) || !topLevel(anchor) || !topLevel(target))
+      throw new Error("A home-lease child names only a real home this controller created at the run's top level, beside its anchor")
     return target.name
   }
 

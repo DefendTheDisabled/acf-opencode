@@ -438,6 +438,10 @@ test("a copy nested inside its source: made in the source's own folder on the b 
     expect(() => bare.leaseTarget(source, nested)).toThrow("beside its anchor")
     expect(() => bare.leaseTarget(nested, source)).toThrow("beside its anchor")
     expect(() => homes.leaseTarget(a, source)).toThrow("beside its anchor")
+    // The nested copy beside itself: a real home of this controller with itself as its sibling, the old parent rule's
+    // pass, but not one of the run's top-level homes; refused, where the source beside itself (valid but different) is
+    // named above.
+    expect(() => bare.leaseTarget(nested, nested)).toThrow("at the run's top level")
   } finally {
     await rm(parent, { recursive: true, force: true })
   }
