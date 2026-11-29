@@ -105,6 +105,61 @@ describe("Git worktrees", () => {
     }),
   )
 
+  // ACF: worktree paths are read from Git's NUL-separated listing, exactly. A name with a leading space or a trailing
+  // no-break space is legal on Windows too; the trailing one was trimmed away when lines were read. A lock reason with a
+  // newline, which -z leaves unquoted, starts no entry.
+  it.live("lists worktree paths exactly as Git registered them", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
+      )
+      yield* Effect.promise(() => initRepo(root.path))
+      const directory = AbsolutePath.make(yield* Effect.promise(() => fs.realpath(root.path)))
+      const base = `${directory}-exact-worktrees`
+      yield* Effect.addFinalizer(() => Effect.promise(() => fs.rm(base, { recursive: true, force: true })))
+      const spaced = path.join(base, " wt")
+      const nbsp = path.join(base, "wt\u00A0")
+      yield* Effect.promise(async () => {
+        await fs.mkdir(base)
+        for (const worktree of [spaced, nbsp]) await $`git worktree add --detach ${worktree}`.cwd(directory).quiet()
+        await $`git worktree lock --reason ${`held\nworktree ${base}`} ${spaced}`.cwd(directory).quiet()
+      })
+      const git = yield* Git.Service
+      const repo = yield* git.repo.discover(directory)
+      if (!repo) throw new Error("Repository not found")
+      const expected = [
+        { directory, kind: "main" as const },
+        { directory: AbsolutePath.make(spaced), kind: "linked" as const },
+        { directory: AbsolutePath.make(nbsp), kind: "linked" as const },
+      ]
+
+      expect((yield* git.worktree.list(repo)).map((entry) => ({ ...entry }))).toEqual(expected)
+      expect((yield* git.worktree.list(repo, { exact: true })).map((entry) => ({ ...entry }))).toEqual(expected)
+    }),
+  )
+
+  // ACF: an entry whose path is empty or is not valid UTF-8 cannot be represented exactly, so it is left out; the
+  // entries after it keep their kind.
+  it.live("leaves out worktree entries it cannot represent exactly", () =>
+    Effect.sync(() => {
+      const main = path.resolve("repo")
+      const trailing = path.resolve("a b ")
+      const output = Buffer.concat([
+        Buffer.from(`worktree ${main}\0HEAD 1\0branch refs/heads/main\0\0`),
+        Buffer.from(`worktree ${path.resolve("x")}`),
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from(`\0detached\0\0worktree \0detached\0\0`),
+        Buffer.from(`worktree ${trailing}\0detached\0locked held\nworktree ${path.resolve("injected")}\0\0`),
+      ])
+
+      expect(Git.worktreeEntries(output, main).map((entry) => ({ ...entry }))).toEqual([
+        { directory: AbsolutePath.make(main), kind: "main" },
+        { directory: AbsolutePath.make(trailing), kind: "linked" },
+      ])
+    }),
+  )
+
   it.live("reads no remote and no root commits from an unborn repository", () =>
     Effect.gen(function* () {
       const root = yield* Effect.acquireRelease(
