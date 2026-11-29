@@ -181,8 +181,9 @@ export async function observe(
   }
 }
 
-// A registration path's identity as lstat sees it, without opening it. A rename over it (as a service publishes its
-// registration) or a rewrite in place changes it.
+// A registration path's identity as lstat sees it, without opening it. A rename over it, which is how a service
+// publishes its registration, always changes it. A same-size rewrite in place may not (on NTFS the times can stay the
+// same); no service writes a registration that way.
 async function observed(file: string) {
   try {
     const seen = await lstat(file, { bigint: true })
