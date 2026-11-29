@@ -172,7 +172,8 @@ export const Plugin = {
                   const original =
                     previous ??
                     (yield* Effect.gen(function* () {
-                      const content = yield* FileMutation.readText(environment.files, target.absolute).pipe(
+                      // ACF: upstream-early #64868 (upstream reads through target.environment.files)
+                      const content = yield* FileMutation.readEditableText(environment.files, target.absolute).pipe(
                         Effect.mapError(
                           (error) =>
                             new ToolFailure({

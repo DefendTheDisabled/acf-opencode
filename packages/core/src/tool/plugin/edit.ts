@@ -297,9 +297,13 @@ export const Plugin = {
               const target = yield* access.resolve({ path: input.path, kind: "file" })
               yield* access.authorizeExternal([target], context, undefined, { intent: "write" })
 
-              const original = yield* FileMutation.readText(environment.files, target.absolute).pipe(
+              // ACF: upstream-early #64868 (upstream reads through target.environment.files)
+              const original = yield* FileMutation.readEditableText(environment.files, target.absolute).pipe(
                 Effect.catchTag("Environment.NotFound", () =>
                   Effect.fail(new ToolFailure({ message: `File not found: ${input.path}` })),
+                ),
+                Effect.catchTag("FileMutation.InvalidUtf8Error", (error) =>
+                  Effect.fail(new ToolFailure({ message: `Unable to edit ${input.path}: ${error.message}` })),
                 ),
                 Effect.catchTag("Environment.WrongKind", (error) =>
                   error.actual === "directory"
