@@ -114,6 +114,31 @@ test("an undo refuses a folder that is no longer the proved one, an alias of a c
   })
 })
 
+test("every effect refuses a folder reached through a moved ancestor's link, though the leaf is the very folder", async () => {
+  await scratch(async (_, root) => {
+    // The folder one level down, so an ancestor can be moved and a link put at its name: the leaf object is unchanged.
+    const home = path.join(root, "home")
+    const folder = path.join(home, "state")
+    await mkdir(folder, { recursive: true })
+    const change = await variantChange(folder, "bom")
+    const plant = await plantChange(folder)
+    const moved = path.join(root, "home-moved")
+    await rename(home, moved)
+    await symlink(moved, home, windows ? "junction" : "dir")
+    expect(await objectAt(folder)).toMatchObject({ dev: change.parent.dev, ino: change.parent.ino })
+    await expect(makeVariant(change)).rejects.toThrow("by a plain path")
+    await expect(plantFile(plant, bytes)).rejects.toThrow("by a plain path")
+    expect(await objectAt(path.join(moved, "state", "stash.json"))).toBeUndefined()
+    expect(await objectAt(path.join(moved, "state", plant.name))).toBeUndefined()
+    // Put back, the same effects proceed and undo.
+    await (windows ? rmdir(home) : unlink(home))
+    await rename(moved, home)
+    await makeVariant(change)
+    await undoVariant(change)
+    expect(await objectAt(path.join(folder, change.name))).toMatchObject({ dev: change.original.dev, ino: change.original.ino })
+  })
+})
+
 test("a failure between removing the variant and returning the original resumes from the stash", async () => {
   await scratch(async (folder) => {
     const change = await variantChange(folder, "folder")
@@ -181,6 +206,17 @@ test("an unplant holds a replacement, and a failed removal leaves the file owned
     expect(await objectAt(at)).toMatchObject({ kind: "file" })
     await unplantFile(change)
     expect(await objectAt(at)).toBeUndefined()
+  })
+  await scratch(async (folder) => {
+    // Created, but its proof failed: never removed blindly, held for the report.
+    const change = await plantChange(folder)
+    const at = path.join(folder, change.name)
+    await expect(plantFile(change, bytes, { at: (step) => { if (step === "before-proof") throw new Error("injected") } }))
+      .rejects.toThrow("injected")
+    expect(change.created).toBe(true)
+    expect(change.object).toBeUndefined()
+    await expect(unplantFile(change)).rejects.toThrow("created but never proved; held")
+    expect(await objectAt(at)).toMatchObject({ kind: "file" })
   })
 })
 

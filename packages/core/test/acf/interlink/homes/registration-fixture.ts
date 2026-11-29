@@ -1,11 +1,13 @@
 // CP-ocp-115: H-CRASH-RECOVERY's present-but-dead row changes a crashed home's registration name on purpose (an
 // unjudgeable variant in its place, another channel's registration beside it). These are the file mechanics, kept
-// apart from `Homes` so their undo can be tested without a process: every effect is made exclusively, every undo
-// re-proves the folder and the exact object it made before it touches a name, and anything not as it was left is held
-// and reported, never overwritten or deleted. The original registration is never rewritten: it is moved aside, as the
-// same file object, and moved back.
+// apart from `Homes` so their undo can be tested without a process: every created object is made exclusively (`wx`,
+// `mkdir`), every undo re-proves the folder by a plain path and the exact object it made before it touches a name, and
+// anything not as it was left is held and reported, never overwritten or deleted. The original registration is never
+// rewritten: it is moved aside, as the same file object, and moved back. Those two renames check that their target name
+// is free first; that is not an atomic no-replace against a concurrent writer, which the row's serial use excludes.
 import { lstat, mkdir, open, rename, rmdir, unlink } from "node:fs/promises"
 import path from "node:path"
+import { canonical } from "./manifest"
 
 export type Identity = { readonly dev: bigint; readonly ino: bigint }
 export type Proof = Identity & { readonly kind: "file" | "directory" }
@@ -25,10 +27,15 @@ export const sameObject = (found: Awaited<ReturnType<typeof objectAt>>, proof: P
   found !== undefined && proof !== undefined && found.kind === proof.kind && "dev" in found && found.dev === proof.dev &&
   found.ino === proof.ino
 
-/** The folder a fixture name is in must still be the very plain folder it was proved as. */
+/**
+ * The folder a fixture name is in must be reached through no link at all, every component from the volume root plain
+ * (`canonical`), and still be the very folder object it was proved as. A leaf identity alone would follow an ancestor
+ * replaced by a link to where the folder was moved.
+ */
 export async function requireFolder(folder: string, proof: Proof) {
-  if (proof.kind !== "directory" || !sameObject(await objectAt(folder), proof))
-    throw new Error("The registration's folder is no longer the plain folder object it was proved as")
+  const plain = await canonical(folder, "folder").then(() => true, () => false)
+  if (!plain || proof.kind !== "directory" || !sameObject(await objectAt(folder), proof))
+    throw new Error("The registration's folder is no longer the plain folder object it was proved as, by a plain path")
 }
 
 /** A test's injected failure at a named step of an undo or effect. */
@@ -137,20 +144,26 @@ export async function undoVariant(change: VariantChange, hooks?: Hooks) {
   change.stage = "planned"
 }
 
-/** Another channel's registration file this change created beside a crashed home's, and the object it created. */
+/**
+ * Another channel's registration file this change created beside a crashed home's. `created`: its exclusive create
+ * succeeded; `object`: what it created, proved by the handle. Created but not proved is held, never removed blindly.
+ */
 export type PlantChange = {
   readonly folder: string
   readonly name: string
   readonly parent: Proof
+  created?: boolean
   object?: Proof
 }
 
 /** Create the file exclusively; only a successful create, proved by its handle, gives the undo anything to remove. */
 export async function plantFile(change: PlantChange, bytes: Uint8Array, hooks?: Hooks) {
-  if (change.object) throw new Error("A planted file is made once")
+  if (change.created) throw new Error("A planted file is made once")
   await requireFolder(change.folder, change.parent)
   const handle = await open(path.join(change.folder, change.name), "wx", 0o600)
+  change.created = true
   try {
+    await step(hooks, "before-proof")
     const info = await handle.stat({ bigint: true })
     change.object = { dev: info.dev, ino: info.ino, kind: "file" }
     await step(hooks, "after-create")
@@ -162,7 +175,8 @@ export async function plantFile(change: PlantChange, bytes: Uint8Array, hooks?: 
 
 /** Remove exactly the object `plantFile` created: absent is done; another object at the name is held. */
 export async function unplantFile(change: PlantChange, hooks?: Hooks) {
-  if (!change.object) return
+  if (!change.created) return
+  if (!change.object) throw new Error("The planted file was created but never proved; held")
   await requireFolder(change.folder, change.parent)
   const at = path.join(change.folder, change.name)
   const found = await objectAt(at)
@@ -172,4 +186,5 @@ export async function unplantFile(change: PlantChange, hooks?: Hooks) {
     await unlink(at)
   }
   change.object = undefined
+  change.created = false
 }

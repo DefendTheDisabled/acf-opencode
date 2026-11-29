@@ -14,8 +14,8 @@ import {
 } from "../../../../../cli/test/fixture/owned-process"
 import { s74PluginName, s74PluginSource } from "../../../../../cli/script/interlink-homes-first-prompt"
 import {
-  makeVariant, objectAt, type PlantChange, plantFile, type Proof, readProved, sameObject, undoVariant, unplantFile,
-  type Variant, type VariantChange,
+  makeVariant, objectAt, type PlantChange, plantFile, type Proof, readProved, requireFolder, sameObject, undoVariant,
+  unplantFile, type Variant, type VariantChange,
 } from "./registration-fixture"
 import {
   beneath, canonical, canonicalDatabase, entry, hashFile, homeEnv, homeRoots, launcherEnv, launcherShapeProblems, object,
@@ -1134,6 +1134,15 @@ export class Homes {
     const database = await canonical(home.roots.database, "file")
     if (await readBirth(birth.pid, this.run.systemRoot)) throw new Error("Killed fixture PID is still occupied; registration retained")
     await available(home.port)
+    // A witnessed crash (the present-but-dead row): the name must hold the very object witnessed, in the very folder,
+    // and the PID must answer "no such process"; a replacement, even byte-identical, or a missing file is held.
+    const witness = this.#crashRegistrations.get(child)
+    if (witness) {
+      if (!processGone(birth.pid)) throw new Error("The killed fixture's PID is not proved free; registration retained")
+      await requireFolder(home.roots.state, witness.parent)
+      if (!sameObject(await objectAt(home.registration), witness.original))
+        throw new Error("The witnessed crash registration is not at its name as the same object; held")
+    }
     const registration = crashRegistrationDisposition(await readRegistration(home.registration), binding)
     if (registration === "removed") await unlink(home.registration)
     await this.assertStopped(home)
@@ -1428,6 +1437,7 @@ export class Homes {
     const witness = this.#crashRegistrations.get(child)
     if (!witness) throw new Error("A crashed-target helper needs the crash's registration witnessed first")
     if (!processGone(child.birth.pid)) throw new Error("The killed fixture's PID is not proved free")
+    await requireFolder(home.roots.state, witness.parent)
     const variant = this.#open.find((item): item is Extract<Change, { kind: "registration-variant" }> =>
       item.kind === "registration-variant" && item.home === home)
     const expected = variant ? (variant.change.stage === "made" ? variant.change.object : undefined) : witness.original
@@ -1879,6 +1889,13 @@ export class Homes {
         unresolved.push({ pid: child.process.pid, reason: error.message, exited: !alive(child) })
       })
     }
+    // N's journaled fixture changes, newest first: each exactly undone now that the children have ceased, or held.
+    for (const change of this.#open.toReversed())
+      await this.#settle(change).catch(async (error: Error) => {
+        await this.#journal(change, "held", error.message).catch(() => undefined)
+        unresolved.push({ pid: 0, reason: `Fixture ${change.kind} held: ${JSON.stringify(changePaths(change))}: ${error.message}` })
+      })
+    // Read after every journaled undo, which can return a registration to its name (the present-but-dead row's stash).
     for (const home of new Set(this.#children.map((child) => this.#real(child.home)))) {
       if (await entry(home.registration))
         unresolved.push({ pid: 0, reason: `Registration retained: ${home.registration}` })
@@ -1886,12 +1903,6 @@ export class Homes {
         unresolved.push({ pid: 0, reason: `Loopback port ${home.port} not released` }),
       )
     }
-    // N's journaled fixture changes, newest first: each exactly undone now that the children have ceased, or held.
-    for (const change of this.#open.toReversed())
-      await this.#settle(change).catch(async (error: Error) => {
-        await this.#journal(change, "held", error.message).catch(() => undefined)
-        unresolved.push({ pid: 0, reason: `Fixture ${change.kind} held: ${JSON.stringify(changePaths(change))}: ${error.message}` })
-      })
     await writeNew(path.join(this.run.privateDir, "cleanup.json"), {
       scope: "Direct child exit, home port and registration, and N's journaled renames (with any restore name), aliases, " +
         "second names and fixture entries; vault/descendants need case evidence",
