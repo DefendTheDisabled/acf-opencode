@@ -842,58 +842,219 @@ routes.live("K-FI-H2b over K's real end; the closed side through the labelled se
   }),
 )
 
-routes.live("K-FI-H2c: the same native outcome and time with the guard held; a deferral, or another row, fails", () =>
-  Effect.gen(function* () {
-    const made = yield* home
-    const [fs, hs] = [NOW, NOW + 100_000]
-    const exchange = (from: number, prefix: string, admitted: "read" | "pending") =>
-      Effect.gen(function* () {
-        yield* local(made, { id: id(`${prefix}1`), kind: "task", state: "returned", time_created: from + 10 })
-        yield* local(made, {
-          id: id(`${prefix}2`),
-          kind: "return",
-          task: id(`${prefix}1`),
-          time_created: from + 20,
-        } as never)
-        yield* local(made, { id: id(`${prefix}3`), kind: "message", admitted, time_created: from + 30 })
+routes.live(
+  "K-FI-H2c: the native outcome unchanged under a held guard; the peer task deferred, then delivered and returned once within one retry step; a new send inside the window refused; each departure fails",
+  () =>
+    Effect.gen(function* () {
+      const made = yield* home
+      const caller = yield* session
+      // The two phases' clocks: the free one first, then the held one, its window about 3 s.
+      const at = {
+        "free.begin": NOW,
+        "free.window": NOW + 100,
+        "free.start": NOW + 200,
+        "free.end": NOW + 1_200,
+        "free.done": NOW + 3_000,
+        "held.begin": NOW + 10_000,
+        "guard.held.at": NOW + 10_050,
+        "held.window": NOW + 10_100,
+        "held.start": NOW + 10_200,
+        "held.end": NOW + 11_500,
+        "guard.released.at": NOW + 13_500,
+        "held.done": NOW + 25_000,
+      }
+      const [FT, FR, FM, HT, HR, HM] = ["FT", "FR", "FM", "HT", "HR", "HM"].map(id) as [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+      const decided = (itemID: string, kind: "task" | "message" | "return", time: number) =>
+        made.base.db
+          .insert(InterlinkPeerTables.ReceiptTable)
+          .values({
+            peer_service: PEER,
+            id: itemID as never,
+            context: CONTEXT,
+            kind: kind as never,
+            digest: `sha-fixture-${itemID}`,
+            decision: "accepted",
+            result: { kind: `${kind}-recorded`, itemID },
+            row_id: itemID as never,
+            epoch: 1,
+            time_created: time,
+          })
+          .run()
+          .pipe(Effect.orDie)
+      const peerInput = (itemID: string, kind: "task" | "message" | "return", time: number, task?: string) =>
+        local(made, {
+          id: itemID,
+          kind: kind as never,
+          ...(task === undefined ? {} : { task }),
+          sender_session: null,
+          recipient_session: caller,
+          admitted: "read",
+          time_created: time,
+          peer_service: PEER,
+          peer_context: CONTEXT,
+        })
+      // A: each phase's task and later message, and the return it took from B. The held task's first attempt was
+      // claimed before the window and refused before any byte; its retry came at its step, after the release.
+      const atA = (
+        held: { readonly attempts?: number; readonly decidedAt?: number; readonly messages?: number } = {},
+      ) =>
+        Effect.gen(function* () {
+          yield* reset(made)
+          yield* outItem(made, {
+            id: FT,
+            kind: "task",
+            task_state: "returned",
+            local_session: caller,
+            first_sent_at: NOW + 60,
+            last_attempt_at: NOW + 60,
+            decided_at: NOW + 140,
+            time_created: NOW + 50,
+          })
+          yield* outItem(made, { id: FM, kind: "message", local_session: caller, time_created: NOW + 1_300 })
+          const decidedAt = held.decidedAt ?? NOW + 20_150
+          yield* outItem(made, {
+            id: HT,
+            kind: "task",
+            task_state: "returned",
+            local_session: caller,
+            attempts: held.attempts ?? 2,
+            first_sent_at: NOW + 10_040,
+            last_attempt_at: decidedAt - 50,
+            decided_at: decidedAt,
+            time_created: NOW + 10_020,
+          })
+          for (let index = 0; index < (held.messages ?? 1); index++)
+            yield* outItem(made, {
+              id: index === 0 ? HM : id(`HM${index}`),
+              kind: "message",
+              local_session: caller,
+              time_created: index === 0 ? NOW + 13_600 : NOW + 11_800,
+            })
+          yield* peerInput(FR, "return", NOW + 520, FT)
+          yield* decided(FR, "return", NOW + 520)
+          yield* peerInput(HR, "return", decidedAt + 400, HT)
+          yield* decided(HR, "return", decidedAt + 400)
+          return yield* rowsNow(made)
+        })
+      // B: the native exchange in each phase, A's items taken once, and its returns.
+      const atB = (options: { readonly twice?: boolean; readonly differ?: boolean; readonly stray?: boolean } = {}) =>
+        Effect.gen(function* () {
+          yield* reset(made)
+          for (const [phase, from] of [
+            ["F", at["free.start"]],
+            ["H", at["held.start"]],
+          ] as const) {
+            yield* local(made, { id: id(`${phase}N1`), kind: "task", state: "returned", time_created: from + 10 })
+            yield* local(made, {
+              id: id(`${phase}N2`),
+              kind: "return",
+              task: id(`${phase}N1`),
+              time_created: from + 20,
+            } as never)
+            yield* local(made, {
+              id: id(`${phase}N3`),
+              kind: "message",
+              admitted: phase === "H" && options.differ === true ? "pending" : "read",
+              time_created: from + 30,
+            })
+          }
+          yield* peerInput(FT, "task", NOW + 130)
+          yield* decided(FT, "task", NOW + 130)
+          yield* outItem(made, { id: FR, kind: "return", task: FT, peer_service: A, time_created: NOW + 500 })
+          yield* peerInput(FM, "message", NOW + 1_350)
+          yield* decided(FM, "message", NOW + 1_350)
+          yield* peerInput(HT, "task", NOW + 20_120)
+          yield* decided(HT, "task", NOW + 20_120)
+          if (options.twice === true) yield* peerInput(id("HT2"), "task", NOW + 20_130)
+          yield* outItem(made, { id: HR, kind: "return", task: HT, peer_service: A, time_created: NOW + 20_500 })
+          yield* peerInput(HM, "message", NOW + 13_650)
+          yield* decided(HM, "message", NOW + 13_650)
+          if (options.stray === true)
+            yield* outItem(made, { id: id("K1"), kind: "message", time_created: NOW + 10_215 })
+          return yield* rowsNow(made)
+        })
+      const on = words.links(undefined)
+      const linkedEverywhere = Object.fromEntries(
+        ["free", "held"].flatMap((phase) =>
+          ["a", "b"].flatMap((name) => [
+            [`${phase}.${name}.linked`, on],
+            [`${phase}.${name}.after`, on],
+          ]),
+        ),
+      )
+      const run = observe({
+        status: {
+          ...linkedEverywhere,
+          "held.task": "Interlink task sent.",
+          "held.return": "Returned.",
+          "held.message": "Delivered.",
+          "free.late": "Interlink message sent.",
+          "held.late": InterlinkText.peer.reach("busy"),
+          "held.late.again": "Interlink message sent.",
+        },
+        rows: { a: yield* atA(), b: yield* atB() },
+        metadata: {
+          "free.peer": { id: FT, kind: "task", task: FT, service: PEER },
+          "held.peer": { id: HT, kind: "task", task: HT, service: PEER },
+        },
+        facts: at,
       })
-    yield* exchange(fs, "F", "read")
-    yield* exchange(hs, "H", "read")
-    const same = yield* rowsNow(made)
-    yield* setRow(made, id("H3"), { admitted: "pending" })
-    const differ = yield* rowsNow(made)
-    const run = observe({
-      status: { "held.task": "Interlink task sent.", "held.return": "Returned.", "held.message": "Delivered." },
-      rows: { b: same },
-      facts: {
-        "free.start": fs,
-        "free.end": fs + 1_000,
-        "held.start": hs,
-        "held.end": hs + 1_500,
-        "guard.held.at": hs - 5_000,
-        "guard.released.at": hs + 5_000,
-        // The held boot's attach spent N's bounded registry wait (2 s): ready later by about that, not more.
-        "free.ready.ms": 1_800,
-        "held.ready.ms": 4_100,
-        "held.lag.ms": 120,
-      },
-    })
-    expectPass("K-FI-H2c", run)
-    // A stage stalled by the held guard: the boot waits up to the raised 10 s bound.
-    expectFail("K-FI-H2c", withFacts(run, { "held.ready.ms": 1_800 + 2_000 + 10_000 }), "stage within bootStageMs")
-    expectFail("K-FI-H2c", withFacts(run, { "held.ready.ms": undefined as never }), 'fact "held.ready.ms"')
-    expectFail("K-FI-H2c", withRows(run, { b: differ }), "the same native rows")
-    expectFail("K-FI-H2c", withStatus(run, { "held.message": "deferred: the store is busy" }), "no deferred or busy")
-    expectFail(
-      "K-FI-H2c",
-      withFacts(run, { "held.end": hs + 10_000, "guard.released.at": hs + 20_000 }),
-      "within the free one's range",
-    )
-    expectFail("K-FI-H2c", withFacts(run, { "held.lag.ms": 1_200 }), "no synchronous span")
-    yield* setRow(made, id("H3"), { admitted: "read" })
-    yield* outItem(made, { id: id("K1"), kind: "message", time_created: hs + 15 })
-    expectFail("K-FI-H2c", withRows(run, { b: yield* rowsNow(made) }), "no K receipt or outbox row")
-  }),
+      const passed = expectPass("K-FI-H2c", run)
+      expect(passed.checks.join("\n")).toContain("accepted 6650 ms after the release")
+      // The native part, as before.
+      expectFail("K-FI-H2c", withRows(run, { b: yield* atB({ differ: true }) }), "the same native rows")
+      expectFail("K-FI-H2c", withStatus(run, { "held.message": "deferred: the store is busy" }), "no deferred or busy")
+      expectFail(
+        "K-FI-H2c",
+        withFacts(run, { "held.end": NOW + 10_200 + 10_000, "guard.released.at": NOW + 21_000 }),
+        "within the free one's range",
+      )
+      expectFail("K-FI-H2c", withRows(run, { b: yield* atB({ stray: true }) }), "no other K receipt or outbox row")
+      // The window: taken after the links read on, and bounded.
+      expectFail(
+        "K-FI-H2c",
+        withFacts(run, { "guard.held.at": NOW + 9_000 }),
+        "the guard taken after both homes read links on",
+      )
+      expectFail("K-FI-H2c", withFacts(run, { "guard.released.at": NOW + 11_600 }), "the held window bounded")
+      expectFail(
+        "K-FI-H2c",
+        withStatus(run, { "held.b.after": words.links({ type: "links-off", since: NOW, cause: "fixture" }) }),
+        "held: B's links still on",
+      )
+      // The deferral: delivered only on the retry, after the release, within one retry step.
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { a: yield* atA({ attempts: 1 }) }),
+        "held: A's one peer task accepted on attempt 2",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { a: yield* atA({ decidedAt: NOW + 12_000 }) }),
+        "held: B received the task, and A recorded its acceptance, only after the release",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { a: yield* atA({ decidedAt: NOW + 13_500 + peerDefaults.retrySteps[0]! + 2_000 }) }),
+        "within one retry step",
+      )
+      // Exactly once at B.
+      expectFail("K-FI-H2c", withRows(run, { b: yield* atB({ twice: true }) }), "held: B took A's task once")
+      // The new send inside the window: refused, nothing written, then once.
+      expectFail(
+        "K-FI-H2c",
+        withStatus(run, { "held.late": "Interlink message sent." }),
+        "the later message, sent inside the window, refused",
+      )
+      expectFail("K-FI-H2c", withRows(run, { a: yield* atA({ messages: 2 }) }), "held: A holds one later message")
+    }),
 )
 
 routes.live(
