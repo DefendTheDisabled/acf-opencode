@@ -91,14 +91,31 @@ describe("account-folder vault release", () => {
     }
   })
 
-  test("refuses another vault beside this one, this vault as a link, an empty vault and another vault name", async () => {
+  test("another run's kept vault beside this one: this run's vault is released and the other is not read or touched", async () => {
+    await using s = await scratch()
+    const t = await tree(s.base)
+    const other = path.join(t.parent, "cp115-lease-holder-kept")
+    await mkdir(path.join(other, "keys"), { recursive: true })
+    await writeFile(path.join(other, "keys", "home_K1.pk8"), "kept")
+    await writeFile(path.join(other, "registry.json"), "kept")
+    const release = await releaseAccountVault(t.parent, t.vault)
+    expect(release).toMatchObject({ outcome: "removed", problems: [], vaultPresent: true, fixturesLeft: 1, othersLeft: ["cp115-lease-holder-kept"] })
+    expect(release.planned.every((item) => item === run || item.startsWith(`${run}${path.sep}`))).toBe(true)
+    expect(await entry(t.vault)).toBeUndefined()
+    expect(await readFile(path.join(other, "keys", "home_K1.pk8"), "utf8")).toBe("kept")
+    expect(await files(other)).toBe(2)
+  })
+
+  test("refuses when this run's vault is not there (another's is), this vault as a link, an empty vault and another vault name", async () => {
     {
       await using s = await scratch()
       const t = await tree(s.base)
-      await mkdir(path.join(t.parent, "cp115-other"))
-      expect(await releaseAccountVault(t.parent, t.vault)).toMatchObject({ outcome: "kept", vaultPresent: true,
-        problems: [`vault-fixtures holds ${[run, "cp115-other"].sort().join(", ")}`] })
-      expect(await files(t.vault)).toBe(9)
+      await rm(t.vault, { recursive: true })
+      await mkdir(path.join(t.parent, "cp115-lease-holder-kept", "keys"), { recursive: true })
+      await writeFile(path.join(t.parent, "cp115-lease-holder-kept", "keys", "home_K1.pk8"), "kept")
+      expect(await releaseAccountVault(t.parent, t.vault)).toMatchObject({ outcome: "kept", vaultPresent: false, removed: [],
+        problems: ["vault-fixtures does not hold this run's vault"] })
+      expect(await files(path.join(t.parent, "cp115-lease-holder-kept"))).toBe(1)
     }
     {
       await using s = await scratch()

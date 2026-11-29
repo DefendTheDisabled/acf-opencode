@@ -14,6 +14,8 @@ export type ReleasePlan = {
   readonly planned: readonly Planned[]
   /** Whether `vault-fixtures` held this run's vault when the plan read it; unknown when the plan stopped earlier. */
   readonly vaultPresent?: boolean
+  /** The other names in `vault-fixtures` when the plan read it (other runs' vaults): listed, never read through or touched. */
+  readonly others?: readonly string[]
 }
 
 export type Release = {
@@ -23,7 +25,9 @@ export type Release = {
   readonly vaultPresent?: boolean
   readonly planned: readonly string[]
   readonly removed: readonly string[]
+  /** How many names `vault-fixtures` holds afterwards, and which: a fact recorded, not a condition of `removed`. */
   readonly fixturesLeft?: number
+  readonly othersLeft?: readonly string[]
   readonly error?: string
 }
 
@@ -35,15 +39,19 @@ const pattern: Readonly<Record<string, RegExp>> = { keys: /^[A-Za-z0-9_-]+\.pk8$
 /**
  * The preflight, before any effect. ACF, then ACF\interlink, then vault-fixtures (`parent`) must each be a plain folder,
  * each proved before anything is read through it; nothing beside them is listed (ACF\interlink also holds the account's
- * real vault and the instance client's folder). vault-fixtures must hold exactly this run's vault, a plain folder in N's
- * layout: registry.json and registry.lock, keys\ with at least one .pk8 and leases\ with at least one .lock, nothing
- * else, every object plain and every file with one name. The plan lists each object by identity, files before the
- * folder holding them and the vault last. Stops at the first unsafe folder.
+ * real vault and the instance client's folder). vault-fixtures must hold this run's vault, a plain folder in N's layout:
+ * registry.json and registry.lock, keys\ with at least one .pk8 and leases\ with at least one .lock, nothing else, every
+ * object plain and every file with one name. Other names in vault-fixtures (another run's kept vault) are listed by name
+ * only, never read through and never touched: no release removes anything but its own run's vault, and none removes
+ * vault-fixtures itself. The plan lists each object by identity, files before the folder holding them and the vault
+ * last. Stops at the first unsafe folder.
  */
 export async function planAccountVaultRelease(parent: string, vault: string): Promise<ReleasePlan> {
   const problems: string[] = []
   const planned: Planned[] = []
-  const done = (vaultPresent?: boolean): ReleasePlan => ({ parent, vault, problems, planned, ...(vaultPresent === undefined ? {} : { vaultPresent }) })
+  let others: readonly string[] | undefined
+  const done = (vaultPresent?: boolean): ReleasePlan => ({ parent, vault, problems, planned,
+    ...(vaultPresent === undefined ? {} : { vaultPresent }), ...(others === undefined ? {} : { others }) })
   const interlink = path.dirname(parent)
   for (const [name, folder] of [["ACF", path.dirname(interlink)], ["interlink", interlink], ["vault-fixtures", parent]] as const) {
     if (!plainFolder(await stat(folder))) {
@@ -57,9 +65,10 @@ export async function planAccountVaultRelease(parent: string, vault: string): Pr
     return done()
   }
   const siblings = await readdir(parent)
-  if (siblings.length !== 1 || siblings[0] !== path.basename(vault)) {
-    problems.push(`vault-fixtures holds ${siblings.length ? siblings.join(", ") : "nothing"}`)
-    return done(siblings.includes(path.basename(vault)))
+  others = siblings.filter((name) => name !== path.basename(vault)).sort()
+  if (!siblings.includes(path.basename(vault))) {
+    problems.push("vault-fixtures does not hold this run's vault")
+    return done(false)
   }
   const top = await stat(vault)
   if (!top || !plainFolder(top)) {
@@ -126,8 +135,8 @@ export async function applyAccountVaultRelease(plan: ReleasePlan): Promise<Relea
       else await unlink(item.path)
       removed.push(path.relative(plan.parent, item.path))
     }
-    const fixturesLeft = (await readdir(plan.parent)).length
-    return { ...base, outcome: !(await stat(plan.vault)) && fixturesLeft === 0 ? "removed" : "partial", removed, fixturesLeft }
+    const left = (await readdir(plan.parent)).sort()
+    return { ...base, outcome: !(await stat(plan.vault)) ? "removed" : "partial", removed, fixturesLeft: left.length, othersLeft: left }
   } catch (error) {
     return { ...base, outcome: removed.length ? "partial" : "kept", reason: "stopped", removed,
       error: error instanceof Error ? error.message : String(error) }
