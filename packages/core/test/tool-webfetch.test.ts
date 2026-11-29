@@ -537,6 +537,52 @@ describe("WebFetchTool registration", () => {
     }),
   )
 
+  it.effect("matches rules against the URL as written without the fragment and rejects credentials", () =>
+    Effect.gen(function* () {
+      reset()
+      const registry = yield* Tool.Service
+
+      yield* executeTool(registry, call({ url: "https://Example.com#top", format: "text" }))
+      expect(assertions.map((assertion) => assertion.resources)).toEqual([["https://Example.com"]])
+
+      reset()
+      expect(yield* executeTool(registry, call({ url: "https://user@example.com/", format: "text" }))).toMatchObject({
+        status: "error",
+        error: { message: "URL must not include credentials" },
+      })
+      expect(assertions).toEqual([])
+      expect(requests).toEqual([])
+    }),
+  )
+
+  // ACF: upstream's test leaves out the redirect hops, which carry the same two rules.
+  it.effect("does not follow a redirect with credentials and drops a redirect target's fragment", () =>
+    Effect.gen(function* () {
+      reset()
+      const registry = yield* Tool.Service
+      const url = "https://example.com/a"
+      respond = () =>
+        Effect.succeed(new Response("", { status: 302, headers: { location: "https://user@example.org/next" } }))
+      expect(yield* executeTool(registry, call({ url, format: "text" }))).toMatchObject({
+        status: "error",
+        error: { message: "URL must not include credentials" },
+      })
+      expect(checks).toEqual([])
+      expect(requests.map((request) => request.url)).toEqual([url])
+
+      reset()
+      respond = (request) =>
+        Effect.succeed(
+          request.url === url
+            ? new Response("", { status: 302, headers: { location: "https://example.org/next#top" } })
+            : new Response("done", { headers: { "content-type": "text/plain" } }),
+        )
+      yield* executeTool(registry, call({ url, format: "text" }))
+      expect(checks.map((check) => check.resources)).toEqual([["https://example.org/next"]])
+      expect(requests.map((request) => request.url)).toEqual([url, "https://example.org/next"])
+    }),
+  )
+
   it.effect("rejects redirects to non-HTTP schemes and endless redirect chains", () =>
     Effect.gen(function* () {
       reset()

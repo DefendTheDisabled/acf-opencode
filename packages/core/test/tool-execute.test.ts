@@ -69,6 +69,9 @@ describe("fetch permissions", () => {
         if (url.pathname === "/cross") return Response.redirect(`${other.url.origin}/echo`, 302)
         if (url.pathname === "/loop") return Response.redirect(`${url.origin}/loop`, 302)
         if (url.pathname === "/to-ftp") return Response.redirect("ftp://example.com/file", 302)
+        if (url.pathname === "/to-credentials")
+          return Response.redirect(`${url.protocol}//user@${url.host}/allowed`, 302)
+        if (url.pathname === "/to-fragment") return Response.redirect(`${url.origin}/allowed#top`, 302)
         if (url.pathname === "/bad-location")
           return new Response(null, { status: 302, headers: { location: "http://[bad" } })
         return new Response("ok")
@@ -122,6 +125,26 @@ describe("fetch permissions", () => {
 
     expect(result.output.output).toContain("Permission denied")
     expect(hits).toEqual(["GET /redirect"])
+  })
+
+  test("fetch matches rules without the fragment and rejects credentials in the URL", async () => {
+    hits.length = 0
+    const asked: Array<ReadonlyArray<string>> = []
+    const result = await Effect.runPromise(
+      createCodeMode(
+        new Map(),
+        permissionService({ assert: (input) => Effect.sync(() => void asked.push(input.resources)) }),
+      ).execute(
+        {
+          code: `await fetch("${server.url.origin}/allowed#top"); try { await fetch("${server.url.protocol}//user@${server.url.host}/") } catch (e) { return e.message }`,
+        },
+        context,
+      ),
+    )
+
+    expect(result.output.output).toBe("fetch cannot be used with credentials in the URL.")
+    expect(asked).toEqual([[`${server.url.origin}/allowed`]])
+    expect(hits).toEqual(["GET /allowed"])
   })
 
   // ACF: the program sees the URL fetch reports for the response; only the rules see the URL as written.
@@ -231,6 +254,36 @@ describe("fetch permissions", () => {
 
     expect(result.output.output).toContain("fetch cannot follow a redirect to ftp: URLs.")
     expect(hits).toEqual(["GET /to-ftp"])
+  })
+
+  test("a redirect to a URL with credentials is not followed", async () => {
+    hits.length = 0
+    const result = await Effect.runPromise(
+      createCodeMode(new Map(), allowRedirects).execute(
+        { code: `try { await fetch("${server.url.origin}/to-credentials") } catch (e) { return e.message }` },
+        context,
+      ),
+    )
+
+    expect(result.output.output).toBe("fetch cannot follow a redirect with credentials in the URL.")
+    expect(hits).toEqual(["GET /to-credentials"])
+  })
+
+  test("a redirect target is checked without its fragment", async () => {
+    hits.length = 0
+    const checked: Array<ReadonlyArray<string>> = []
+    await Effect.runPromise(
+      createCodeMode(
+        new Map(),
+        permissionService({
+          assert: () => Effect.void,
+          assertNotDenied: (input) => Effect.sync(() => void checked.push(input.resources)),
+        }),
+      ).execute({ code: `await fetch("${server.url.origin}/to-fragment")` }, context),
+    )
+
+    expect(checked).toEqual([[`${server.url.origin}/allowed`]])
+    expect(hits).toEqual(["GET /to-fragment", "GET /allowed"])
   })
 
   test("a redirect to a malformed location rejects like a failed fetch", async () => {
