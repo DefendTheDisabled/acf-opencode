@@ -37,8 +37,13 @@ describe("issuer reachability", () => {
       (name) => `${network}${name}`,
     )
     const startup = await bundleInputs("packages/server/src/interlink-peer-startup.ts")
-    // The pure entry: node built-ins and type imports only, not even N's text.
-    expect(startup.filter((file) => file.startsWith("packages/core/"))).toEqual([])
+    // The pure entry: node built-ins, type imports and Core's registration reader only, not even N's text. The reader
+    // is the client package's file-system-only module (no service runtime, database or FFI), pinned by the client's
+    // own import-boundary test; here the whole graph is exactly the two files.
+    expect(startup.toSorted()).toEqual([
+      "packages/client/src/service-liveness.ts",
+      "packages/server/src/interlink-peer-startup.ts",
+    ])
     expect(reached(startup)).toEqual([])
     const handle = await bundleInputs("packages/server/src/interlink-peer-handle.ts")
     expect(handle.filter((file) => runtime.includes(file))).toEqual([])

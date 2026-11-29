@@ -4,7 +4,10 @@ import * as fs from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
+import { registrationLiveness } from "@opencode/client/service-liveness"
 import { InterlinkPeerStartup as startup } from "../src/interlink-peer-startup"
+
+const windows = process.platform === "win32"
 
 type Fixture = Awaited<ReturnType<typeof make>>
 
@@ -81,9 +84,75 @@ check(
     const failure = await api.sut.recover("disable-startup", f.target, true).catch((error: Error) => error.message)
     expect(failure).toContain(f.target.registrations[0])
     expect(failure).not.toContain(fixtureSecret)
+    // This module never opens the registration; Core's reader does, and returns only its judgment of the PID.
     expect(api.opens).not.toContain(registration)
     expect(await f.quarantine()).toEqual([])
     expect(await fs.readFile(f.lookup, "utf8")).toBe(f.reference())
+  },
+)
+
+check(
+  "N-T-STARTUP-RECOVERY: a crashed service's registrations pass only when every one found records a gone process",
+  async (f) => {
+    await f.write()
+    const original = f.reference()
+    const file = (name: string) => path.join(f.target.state, name)
+    const local = file("service-local.json")
+    const ended = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore" })
+    await ended.exited
+    const recorded = (pid: number, extra = "") => JSON.stringify({ url: "http://127.0.0.1:1", pid }) + extra
+    const refused = async (name: string) => {
+      await expect(startup.recover("disable-startup", f.target, true)).rejects.toThrow(
+        `The target's service registration ${JSON.stringify(file(name))} is present, and the process it records is not proved gone`,
+      )
+      expect([await f.quarantine(), await fs.readFile(f.lookup, "utf8")]).toEqual([[], original])
+    }
+    // The fixture reads as Core reads it: a gone process is "dead".
+    await fs.writeFile(local, recorded(ended.pid))
+    expect(await registrationLiveness(local)).toBe("dead")
+    // Invalid: the recorded process is alive.
+    await fs.writeFile(local, recorded(process.pid))
+    await refused("service-local.json")
+    // Invalid, and not the same: each names the gone process, but is not a registration Core can judge.
+    const unjudged: [string, () => Promise<void>][] = [
+      ["a folder", () => fs.mkdir(local)],
+      ["over 64 KiB", () => fs.writeFile(local, recorded(ended.pid, " ".repeat(64 * 1024)))],
+      ["not a registration's shape", () => fs.writeFile(local, JSON.stringify({ pid: ended.pid }))],
+      ["a byte-order mark", () => fs.writeFile(local, "\uFEFF" + recorded(ended.pid))],
+      // A system process this account may not query (Windows System, Linux init), or one running as this account.
+      ["a process not queried", () => fs.writeFile(local, recorded(windows ? 4 : 1))],
+    ]
+    if (!windows)
+      unjudged.push([
+        "a link to a registration",
+        async () => {
+          await fs.writeFile(path.join(f.root, "Fixture-registration.json"), recorded(ended.pid))
+          await fs.symlink(path.join(f.root, "Fixture-registration.json"), local)
+        },
+      ])
+    for (const [label, put] of unjudged) {
+      await fs.rm(local, { recursive: true, force: true })
+      await put()
+      expect([label, await registrationLiveness(local)]).toEqual([label, "unknown"])
+      await refused("service-local.json")
+    }
+    // Invalid: one live among the dead, found under another channel's name.
+    await fs.rm(local, { recursive: true, force: true })
+    await fs.writeFile(local, recorded(ended.pid))
+    await fs.writeFile(file("service.json"), recorded(ended.pid))
+    await fs.writeFile(file("service-other.json"), recorded(process.pid))
+    await refused("service-other.json")
+    // Valid but different: every registration found records a gone process. Disable, then enable, proceed, and the
+    // registrations are left as they were for the next native start.
+    await fs.rm(file("service-other.json"))
+    const marker = (await startup.recover("disable-startup", f.target, true))!
+    expect(marker.kind).toBe("disabled-startup")
+    expect(await startup.recover("enable-startup", f.target, true)).toMatchObject({ type: "enabled" })
+    expect(await fs.readFile(f.lookup, "utf8")).toBe(original)
+    expect([await fs.readFile(local, "utf8"), await fs.readFile(file("service.json"), "utf8")]).toEqual([
+      recorded(ended.pid),
+      recorded(ended.pid),
+    ])
   },
 )
 
@@ -265,7 +334,15 @@ async function instrument(root: string) {
   const source = await fs.readFile(new URL("../src/interlink-peer-startup.ts", import.meta.url), "utf8")
   const script = path.join(root, "interlink-peer-startup.ts")
   const fsFile = path.join(root, "fixture-fs.ts")
-  await fs.writeFile(script, source.replace('from "node:fs/promises"', 'from "./fixture-fs.ts"'))
+  // The copy sits outside the workspace, so Core's registration reader is named by its own file. That reader keeps
+  // the real file system: the cuts below see only this module's own opens.
+  const liveness = import.meta.resolve("@opencode/client/service-liveness")
+  await fs.writeFile(
+    script,
+    source
+      .replace('from "node:fs/promises"', 'from "./fixture-fs.ts"')
+      .replace('from "@opencode/client/service-liveness"', `from ${JSON.stringify(liveness)}`),
+  )
   await fs.writeFile(
     fsFile,
     `
