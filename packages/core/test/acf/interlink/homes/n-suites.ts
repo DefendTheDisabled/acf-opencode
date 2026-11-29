@@ -385,7 +385,7 @@ async function leaseHang(kit: NKit) {
  * channel (`cli/script/interlink-peer.ts:120-152`; nothing from the helper's own environment). B gets the grant and A is
  * untouched. Refusals before any mutation: a root outside B, a data or state root that is not native's `opencode`
  * folder (`:136-147`), a running B or an unjudgeable registration file (`{}`: no URL or PID) under another channel's
- * name in B's state folder (`interlink-peer-startup.ts:205-238`: only a registration Core's reader judges `dead` passes),
+ * name in B's state folder (`interlink-peer-startup.ts:206-239`: only a registration Core's reader judges `dead` passes),
  * and B's database with a second name, which a real start then reports as links
  * off for the same reason (`network/store.ts:849-872`, `network/bootstrap.ts:101-102`). No wrong-channel row: a stopped home
  * started under another channel has no named failure (it runs with links off for its true reason).

@@ -156,7 +156,7 @@ export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
 
 // N's operator texts that have no exported constant. Each is pinned to its product source by `n-operands.test.ts`.
 /**
- * `server/src/interlink-peer-startup.ts:237-238` (b8918224b5, CP-ocp-114 §14.22): any channel's registration in the
+ * `server/src/interlink-peer-startup.ts:238-239` (e33b0d97a9, CP-ocp-114 §14.22): any channel's registration in the
  * target's state folder that Core's `registrationLiveness` does not judge `dead` (a live or reused PID, or a file it
  * cannot judge), for the startup escape and every stopped-home helper alike. A `dead` registration passes as absent.
  */
