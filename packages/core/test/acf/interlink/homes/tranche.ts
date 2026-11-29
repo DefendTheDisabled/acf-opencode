@@ -684,7 +684,9 @@ export class TrancheDriver {
    * K-FI-H2c's held phase, just before the guard's release: A's first attempt read live (K-H-PASSIVE's wait-probe
    * shape, `firstAttemptRefusal`), so the deferral the verdict judges is the one N's busy pre-send sample made. The
    * attempt's observation time is overwritten when the retry is decided, so this reading is kept for the added row's
-   * record. A labelled live wait-probe; not verdict evidence.
+   * record. Since CP-ocp-113 v0.6.57 it is also verdict evidence, by a narrow exception to CP-ocp-115 28's stopped-only
+   * rule: K-FI-H2c scores this one pre-release live sample (`held.sample.*`), which the retry overwrites, joined to the
+   * stopped task row and the stopped-attested tool call. Nothing else this case scores is live.
    */
   private async h2cFirstAttempt() {
     const call = this.calls.get("held.peer")
@@ -715,7 +717,7 @@ export class TrancheDriver {
       last_attempt_at, next_attempt_at, "observation.type": observed.type ?? null, "observation.text": observed.observation ?? null,
       "observation.at": observed.at ?? null })) scalar(name, value)
     await writeNew(path.join(this.homes.run.privateDir, "h2c-held-first-attempt.json"), {
-      scope: "Live typed wait-probe of A's held-phase task just before the guard's release; not verdict evidence", ...this.#h2cFirst,
+      scope: "Live typed wait-probe of A's held-phase task just before the guard's release; scored by K-FI-H2c as held.sample.* (the one live input, CP-ocp-115 28's narrow exception), joined to the stopped row", ...this.#h2cFirst,
     })
     const refused = firstAttemptRefusal(row)
     requireFact(refused === undefined, `FINDING: H2c held: A's first attempt was not refused before the guard's release: ${refused}`)
