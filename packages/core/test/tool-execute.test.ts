@@ -50,16 +50,35 @@ test("execute rejects filesystem fetches", async () => {
 describe("fetch permissions", () => {
   const hits: Array<string> = []
   let server: ReturnType<typeof Bun.serve>
+  // ACF: a second origin, to show what a redirect to another origin does not carry along.
+  let other: ReturnType<typeof Bun.serve>
   beforeAll(() => {
+    other = Bun.serve({
+      port: 0,
+      fetch: (request) =>
+        new Response(`${request.method} authorization=${request.headers.get("authorization") ?? "none"}`),
+    })
     server = Bun.serve({
       port: 0,
       fetch: (request) => {
-        hits.push(`${request.method} ${new URL(request.url).pathname}`)
+        const url = new URL(request.url)
+        hits.push(`${request.method} ${url.pathname}`)
+        if (url.pathname === "/redirect") return Response.redirect(`${url.origin}/blocked`, 302)
+        // ACF: the routes below serve the redirect tests that follow upstream's.
+        if (url.pathname === "/see-other") return Response.redirect(`${url.origin}/allowed`, 303)
+        if (url.pathname === "/cross") return Response.redirect(`${other.url.origin}/echo`, 302)
+        if (url.pathname === "/loop") return Response.redirect(`${url.origin}/loop`, 302)
+        if (url.pathname === "/to-ftp") return Response.redirect("ftp://example.com/file", 302)
+        if (url.pathname === "/bad-location")
+          return new Response(null, { status: 302, headers: { location: "http://[bad" } })
         return new Response("ok")
       },
     })
   })
-  afterAll(() => server.stop(true))
+  afterAll(() => {
+    server.stop(true)
+    other.stop(true)
+  })
 
   test("fetch asks the webfetch permission for its URL as the execute call", async () => {
     hits.length = 0
@@ -85,6 +104,148 @@ describe("fetch permissions", () => {
         source: { type: "tool", messageID: context.messageID, id: context.id },
       },
     ])
+  })
+
+  test("a redirect to a URL denied for webfetch is never requested", async () => {
+    hits.length = 0
+    const denied = permissionService({
+      assert: () => Effect.void,
+      assertNotDenied: (input) =>
+        Effect.fail(new Permission.BlockedError({ rules: [], permission: input.action, resources: input.resources })),
+    })
+    const result = await Effect.runPromise(
+      createCodeMode(new Map(), denied).execute(
+        { code: `try { await fetch("${server.url.origin}/redirect") } catch (e) { return e.message }` },
+        context,
+      ),
+    )
+
+    expect(result.output.output).toContain("Permission denied")
+    expect(hits).toEqual(["GET /redirect"])
+  })
+
+  // ACF: the program sees the URL fetch reports for the response; only the rules see the URL as written.
+  test("the response URL is the one fetch reports, not the URL as written", async () => {
+    hits.length = 0
+    const asked: Array<ReadonlyArray<string>> = []
+    const written = server.url.origin.toUpperCase()
+    const result = await Effect.runPromise(
+      createCodeMode(
+        new Map(),
+        permissionService({ assert: (input) => Effect.sync(() => void asked.push(input.resources)) }),
+      ).execute({ code: `return (await fetch("${written}")).url` }, context),
+    )
+
+    expect(result.output.output).toBe(`${server.url.origin}/`)
+    expect(asked).toEqual([[written]])
+    expect(hits).toEqual(["GET /"])
+  })
+
+  // ACF: the tests below cover what upstream's single redirect test leaves out.
+  const allowRedirects = permissionService({ assert: () => Effect.void, assertNotDenied: () => Effect.void })
+
+  test("a redirect the rules allow is followed, and its URL is checked as a webfetch of its own", async () => {
+    hits.length = 0
+    const checked: Array<Permission.AssertInput> = []
+    const url = `${server.url.origin}/redirect`
+    const result = await Effect.runPromise(
+      createCodeMode(
+        new Map(),
+        permissionService({
+          assert: () => Effect.void,
+          assertNotDenied: (input) => Effect.sync(() => void checked.push(input)),
+        }),
+      ).execute(
+        {
+          code: `const response = await fetch("${url}"); return [response.url, response.redirected, await response.text()].join(" ")`,
+        },
+        context,
+      ),
+    )
+
+    expect(result.output.output).toBe(`${server.url.origin}/blocked true ok`)
+    expect(hits).toEqual(["GET /redirect", "GET /blocked"])
+    expect(checked).toEqual([
+      {
+        action: "webfetch",
+        resources: [`${server.url.origin}/blocked`],
+        metadata: { method: "GET", url: `${server.url.origin}/blocked`, redirectedFrom: url },
+        sessionID: context.sessionID,
+        agent: context.agent,
+        source: { type: "tool", messageID: context.messageID, id: context.id },
+      },
+    ])
+  })
+
+  test("a 303 after a POST is followed as a GET without the body", async () => {
+    hits.length = 0
+    const result = await Effect.runPromise(
+      createCodeMode(new Map(), allowRedirects).execute(
+        {
+          code: `const response = await fetch("${server.url.origin}/see-other", { method: "POST", body: "payload" }); return [response.status, response.redirected].join(" ")`,
+        },
+        context,
+      ),
+    )
+
+    expect(result.output.output).toBe("200 true")
+    expect(hits).toEqual(["POST /see-other", "GET /allowed"])
+  })
+
+  test("a redirect to another origin does not carry the authorization header along", async () => {
+    hits.length = 0
+    const result = await Effect.runPromise(
+      createCodeMode(new Map(), allowRedirects).execute(
+        {
+          code: `const response = await fetch("${server.url.origin}/cross", { headers: { authorization: "secret" } }); return await response.text()`,
+        },
+        context,
+      ),
+    )
+
+    expect(result.output.output).toBe("GET authorization=none")
+    expect(hits).toEqual(["GET /cross"])
+  })
+
+  test("a redirect chain is cut off after twenty hops", async () => {
+    hits.length = 0
+    const result = await Effect.runPromise(
+      createCodeMode(new Map(), allowRedirects).execute(
+        { code: `try { await fetch("${server.url.origin}/loop") } catch (e) { return e.message }` },
+        context,
+      ),
+    )
+
+    expect(result.output.output).toContain("Too many redirects (more than 20)")
+    expect(hits).toHaveLength(21)
+  })
+
+  test("a redirect to a URL that is not http or https is not followed", async () => {
+    hits.length = 0
+    const result = await Effect.runPromise(
+      createCodeMode(new Map()).execute(
+        { code: `try { await fetch("${server.url.origin}/to-ftp") } catch (e) { return e.message }` },
+        context,
+      ),
+    )
+
+    expect(result.output.output).toContain("fetch cannot follow a redirect to ftp: URLs.")
+    expect(hits).toEqual(["GET /to-ftp"])
+  })
+
+  test("a redirect to a malformed location rejects like a failed fetch", async () => {
+    hits.length = 0
+    const result = await Effect.runPromise(
+      createCodeMode(new Map(), allowRedirects).execute(
+        {
+          code: `try { await fetch("${server.url.origin}/bad-location"); return "no error" } catch (e) { return "caught" }`,
+        },
+        context,
+      ),
+    )
+
+    expect(result.output.output).toBe("caught")
+    expect(hits).toEqual(["GET /bad-location"])
   })
 
   test("a rejection with feedback reaches the program as the error message", async () => {
