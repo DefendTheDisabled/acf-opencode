@@ -74,8 +74,8 @@ Delegation-heavy work focused on agentic collaboration exposed limits in OpenCod
 Two capabilities were missing from OpenCode itself.
 
 The first was a way for lead agents in different top-level sessions to give each other work inside OpenCode, and to
-assign the user a task asynchronously: OpenCode's own question tool holds the agent until the user responds, while a
-User Task lets the agent keep working (see _Interlink_, which includes User Tasks).
+assign the user a task: OpenCode's own question tool holds the agent until the user responds, while a User Task lets
+the agent keep working, or wait only where its next step needs the answer (see _Interlink_, which includes User Tasks).
 
 The second was support for context management: letting the agent decide what stays in the context its model sees,
 instead of leaving automatic compaction to summarize the conversation for it. ICM first ran on OpenCode v1, where it
@@ -202,17 +202,22 @@ across ACF's component projects. [Interlink in detail](docs/acf/interlink.md) co
 and the tools; [ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the settings.
 
 _User Tasks: off unless `interlink.user_tasks` is `true`, and they need Interlink on._ ACF's example configuration turns
-them on. When a primary agent needs the user's attention, it can assign the user a task asynchronously and keep working;
-`interlink` permission rules for `@user` set which agents may (ACF's example configuration allows its Principal, the
-lead role among ACF's agents). In the full TUI (OpenCode's full-screen terminal interface, not `opencode mini` or the
-web app), a count on the home screen and a notice banner above each session's prompt show your open User Tasks, and the
-command palette's *User Tasks* entry lists them. Choosing one opens its session at the **Interlink: User Task to the
-user** entry, with the agent's full explanation directly below it. Once the service records your choice, the next
-message it accepts from the message box of the full TUI or `opencode mini` in that session completes the task, whatever
-it says, if the task is still open and User Tasks are on there; without a recorded choice, a message completes nothing,
-and automatically sent start-up text, `opencode run` and the full TUI's automatic resend after you choose *Subscribe* in
-its *Free limit reached* dialog never do. The agent that assigned a task can also cancel it. [User Tasks in
-detail](docs/acf/interlink.md#user-tasks) covers the rest.
+them on. When a primary agent needs a decision or input from the user, it sends a User Task; `interlink` permission
+rules for `@user` set which agents may (ACF's example configuration allows its Principal, the lead role among ACF's
+agents). Where User Tasks are on, they replace OpenCode's own question tool, which agents there no longer have. An agent
+whose next step needs the answer waits for it: the task's form takes the prompt's place in its session, as a question
+does, with the agent's explanation and any choices it offers. Esc leaves the form: the agent goes on without an answer,
+and the task stays open. Otherwise the agent keeps working. In the full TUI (OpenCode's full-screen terminal interface,
+not `opencode mini` or the web app), a count on the home screen and a notice banner above each session's prompt show
+the open User Tasks, and the command palette's *User Tasks* entry opens the *User Tasks* list. Under *Pending* it lists
+them, and also the pending permission requests and questions when `session.pending_asks` is on, each with its session
+and, for a User Task, when it was sent and how long ago. Choosing a task opens its session at its
+**Interlink: User Task to the user** entry, with the agent's full explanation directly below it, and puts the prompt in
+reply mode: a line above the prompt names the task, and the next message you send, files included, is your answer. Esc
+leaves reply mode. An answer sent while the agent is busy is accepted, and reaches the agent as any message sent then
+would. The agent that assigned a task can also cancel it. The list ends with *Completed*, the recently ended User
+Tasks, and the Sessions window's *User Activity* view lists what you typed, and your answers on User Task forms, across
+all sessions, newest first. [User Tasks in detail](docs/acf/interlink.md#user-tasks) covers the rest.
 
 _In development: Interlink networking._ Its design is approved, and its first phase is being built: it will link
 separate OpenCode homes on one computer, over loopback with mutual TLS. A home is a set of configuration, data and state
@@ -225,14 +230,14 @@ _On by default in the full TUI, with no switch; it replaces upstream's bottom pa
 need to see what each is doing and which one is waiting for you. Upstream's bottom panel lists either the running or the
 inactive subagents of a session, up to five rows high. The Sessions window shows the session tree, from the top session
 through its agents' tasks and subagents, ordered by recent activity, and marks sessions with a permission request or
-question waiting for you. Its other views list the background shell commands of the session and its subagents, and the
-current session's terminals. From the window you can interrupt a shell command, a running subagent, or the subagents
-still running under an idle one; session rows follow the same interrupt rules as the prompt
-([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)). With `session.pending_asks` on in `cli.json`, the notice
-banner above the prompt can show pending permission requests and session questions. In a top session's view, the banner
-leaves out requests and questions from that session and its known subagents, since that view's own prompt area shows
-them; in a subagent's view, the banner can include those from its own family too. Choose a permission request to answer
-it here, or a question to open its family's top session view.
+question waiting for you. Its other views list what you typed across all sessions (*User Activity*, see _Interlink_),
+the background shell commands of the session and its subagents, and the current session's terminals. From the window
+you can interrupt a shell command, a running subagent, or the subagents still running under an idle one; session rows
+follow the same interrupt rules as the prompt ([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)). With
+`session.pending_asks` on in `cli.json`, the notice banner above the prompt can show pending permission requests and
+session questions. In a top session's view, the banner leaves out requests and questions from that session and its
+known subagents, since that view's own prompt area shows them; in a subagent's view, the banner can include those from
+its own family too. Choose a permission request to answer it here, or a question to open its family's top session view.
 
 ![The Sessions window in the full TUI](docs/images/TUI-session-tree-view.png)
 

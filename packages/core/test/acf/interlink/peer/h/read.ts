@@ -51,14 +51,17 @@ export interface PeerInput {
 
 export interface NativeInput {
   readonly where: "inbox" | "transcript"
+  /** The session native holds the input in (its own `session_id`): where the input actually landed. */
+  readonly session: string
   readonly text: string
   /** Native's stored-notice marker (`SessionNotice.KEY`): set only for a passive notice, which never wakes. */
   readonly stored: boolean
 }
 
 type Carried = { readonly text?: unknown; readonly metadata?: Readonly<Record<string, unknown>> } | null
-const nativeOf = (where: NativeInput["where"], carried: Carried): NativeInput => ({
+const nativeOf = (where: NativeInput["where"], session: string, carried: Carried): NativeInput => ({
   where,
+  session,
   text: typeof carried?.text === "string" ? carried.text : "",
   stored: carried?.metadata?.[SessionNotice.KEY] !== undefined,
 })
@@ -117,18 +120,18 @@ export function rows(client: Database): KRows {
   const entries: Record<string, NativeInput> = {}
   if (ids.length > 0 && tables.has("session_message"))
     for (const row of db
-      .select({ id: SessionMessageTable.id, data: SessionMessageTable.data })
+      .select({ id: SessionMessageTable.id, session: SessionMessageTable.session_id, data: SessionMessageTable.data })
       .from(SessionMessageTable)
       .where(inArray(SessionMessageTable.id, ids))
       .all())
-      entries[row.id] = nativeOf("transcript", row.data as Carried)
+      entries[row.id] = nativeOf("transcript", row.session, row.data as Carried)
   if (ids.length > 0 && tables.has("session_inbox"))
     for (const row of db
-      .select({ id: SessionInboxTable.id, payload: SessionInboxTable.payload })
+      .select({ id: SessionInboxTable.id, session: SessionInboxTable.session_id, payload: SessionInboxTable.payload })
       .from(SessionInboxTable)
       .where(inArray(SessionInboxTable.id, ids))
       .all())
-      entries[row.id] = nativeOf("inbox", row.payload as Carried)
+      entries[row.id] = nativeOf("inbox", row.session, row.payload as Carried)
   return {
     present,
     scopes: present.scope ? db.select().from(InterlinkPeerTables.ScopeTable).all() : [],

@@ -56,10 +56,9 @@ export type Reply = { readonly text: string } | { readonly tool: "interlink"; re
 
 export type Step =
   /**
-   * Start a stopped home, on its own port again. `as` records `<as>.ready.ms` (launch to the authenticated `/api/info`;
-   * the application answers only after Interlink's boot returns, which waits for its stage up to `bootStageMs`,
-   * `server/process.ts:131-144`) and `<as>.lag.ms` (the longest synchronous span the harness observed in the child
-   * during that boot).
+   * Start a stopped home, on its own port again. `as` may name the start for the harness's evidence (its launch to the
+   * authenticated `/api/info` and the longest synchronous span it saw in the child); no K verdict reads either since
+   * K-FI-H2c's held boot was withdrawn, and no plan names one.
    */
   | { readonly step: "start"; readonly home: Home; readonly boot?: Boot; readonly as?: string }
   /** Stop a running home, gracefully; `whileHeld` stops it with a reached hold still held (the stop interrupts it). */
@@ -1431,9 +1430,13 @@ const exchange = (phase: "free" | "held"): readonly Step[] => [
  * H2c's held window: longer than an agent send's brief wait for N's guard (`peerTxPatient`, 775 ms in all,
  * `peer/scope.ts` `AGENT_GUARD_WAITS_MS`), so a new send inside it is refused, and far shorter than the run, so the
  * point is deferral and recovery, not a starved home. The plan's own rest after the later send keeps it near 3 s.
+ * There is no separate maximum: the release must come before the first retry's due time D (the refused attempt's
+ * observation plus `retrySteps[0]`, just over 10 s after the window's clock), which the verdict checks exactly. A
+ * fixed bound beside it could only be looser, or shadow that check a few milliseconds early. The plan's window is
+ * about 3-4 s, leaving about 6 s before D; were that margin to grow tight, B's fixture preparation would move before
+ * the hold, never the work under test.
  */
 export const H2C_WINDOW_MIN_MS = 2_000
-export const H2C_WINDOW_MAX_MS = 15_000
 const H2C_WINDOW_REST_MS = 1_500
 /**
  * H2c's peer side, in each phase, on homes whose links read on first (B's start leased): A's task to a session of B's,
@@ -1521,7 +1524,7 @@ const h2c: Plan = {
     { step: "read", home: "b", as: "b" },
   ],
   notes:
-    "The co-owner's C20 (c) condition and its bounded added row (2026-11-25). Both homes linked; the guard is taken only after both read links on and A's peer task's first claim has committed, held for a bounded window (about 3 s), then released. In each phase a native exchange on B (task, return, message between two local sessions) runs beside one peer task from A, which B returns, and a later message from A. Against the free phase: the same normalized native rows, no deferred or busy text, the native exchange within the free one's range; the peer task delivered and returned exactly once, accepted on its second attempt only after the release, within one retry step of it; the later message, sent inside the window, refused with the store-busy text and nothing written, then sent once after the release. The boot is no longer held: since CP-ocp-114's N1, a boot that finds the guard held past 2 s starts with its links off (`store-busy`), a different case. Reports the window, the time from release to acceptance and the attempt it was picked up on.",
+    "The co-owner's C20 (c) condition and its bounded added row (2026-11-25), judged against the retry's actual due time and each effect's own record (the cross-family review's MUST 1 and 2, 2026-11-29). Both homes linked; the guard is taken only after both read links on and A's peer task's first claim has committed, held for a bounded window (about 3 s), then released. In each phase a native exchange on B (task, return, message between two local sessions) runs beside one peer task from A, which B returns, and a later message from A. Against the free phase: the same normalized native rows, no deferred or busy text, the native exchange within the free one's range. The peer task: delivered and returned exactly once, accepted on its second attempt, at its due time D, the first attempt's refusal R (from the harness's sample of A's row, taken inside the window before the release) plus one retry step: release < D <= claim <= acceptance <= D + 1.5 s; the window's clock plus the step is only D's floor, reported. A due time brought forward after R (a contact with B does that) is inconclusive and reported as that contact; a later one fails. Each input lands in its intended session by native's own record: the task and the later message in b.<p>.h, the return in a.<p>.c; the later message's receipt is bound to its row, and across the whole phase the K rows on both homes are exactly the task, its return and that message. The later message sent inside the window ends in the tool's refusal, exactly the store-busy text, with no A outbox row for that call; sent again after the release, it goes once. The harness supplies, beside the usual facts: `sessions` (each `session` step's ID by name), `tools` (each recorded call's terminal state and native session, message and call by name) and the sample as facts `held.sample.*` (`at`, the read's clock; `task`; `local_session`, `local_message`, `local_call`; `attempts`, `delivery`, `in_flight`, `first_sent_at`, `last_attempt_at`, `next_attempt_at`; `observation.type`, `observation.text`, `observation.at`). The boot is no longer held: since CP-ocp-114's N1, a boot that finds the guard held past 2 s starts with its links off (`store-busy`), a different case. Because the held task is accepted on a retried attempt, A's caller (a.held.c) is also given the passive \"was delivered to\" notice (`dispatch.ts:612-616`, the notice K-H-PASSIVE samples): it wakes nothing and is served as a passive input on that session's next model request, an adapter allowance the harness grants by name (`passivesServedOnA`), not scored here; the free phase's first-attempt acceptance gives none. Reports the window, the time from release to acceptance, the delay after D, D's distance from its floor and the attempt it was picked up on.",
 }
 
 /** H2d: no end hint produced, by construction; A's open-relationship check ends the scope from the store. */

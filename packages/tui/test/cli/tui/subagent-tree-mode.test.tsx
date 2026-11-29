@@ -170,7 +170,7 @@ async function unfold(app: Awaited<ReturnType<typeof createAppFixture>>) {
 async function showTree(app: Awaited<ReturnType<typeof createAppFixture>>) {
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("s")
-  await app.waitForFrame((frame) => frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => frame.includes("Sessions   User Activity   Shell"))
   return unfold(app)
 }
 async function clickAction(app: Awaited<ReturnType<typeof createAppFixture>>, title: string) {
@@ -185,7 +185,9 @@ test("CP-ocp-095 idle branches fold into one row; Right, Left and Enter open and
   await app.waitForFrame((frame) => frame.includes("1 session"))
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("s")
-  const folded = await app.waitForFrame((frame) => frame.includes("Sessions   Shell") && frame.includes("inactive"))
+  const folded = await app.waitForFrame(
+    (frame) => frame.includes("Sessions   User Activity   Shell") && frame.includes("inactive"),
+  )
   const line = (frame: string, text: string) => frame.split("\n").find((row) => row.includes(text)) ?? ""
   // Running Draft stays; idle Review (with Find) and Plan fold, stamped with their latest update (Find's, 30).
   expect(line(folded, "General: Draft test plan")).toContain("├─ ")
@@ -233,7 +235,7 @@ test("CP-ocp-095 idle branches fold into one row; Right, Left and Enter open and
   app.mockInput.pressArrow("right")
   await app.waitForFrame((frame) => frame.includes("▾ 3 inactive sessions"))
   app.mockInput.pressEscape()
-  await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("s")
   await app.waitForFrame((frame) => frame.includes("▸ 3 inactive sessions"))
@@ -280,12 +282,14 @@ test("CP-ocp-095 ctrl+a shows every branch or folds them all again, for this win
   await app.waitForFrame((frame) => frame.includes("fold inactive ctrl+a"))
   app.mockInput.pressEnter()
   await app.waitForFrame(
-    (frame) => !frame.includes("Sessions   Shell") && header(frame).includes("Review caching plan"),
+    (frame) => !frame.includes("Sessions   User Activity   Shell") && header(frame).includes("Review caching plan"),
   )
   // The choice lasts for the window: the tree reopens showing every branch.
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("s")
-  const again = await app.waitForFrame((frame) => frame.includes("Sessions   Shell") && frame.includes("Plan rollout"))
+  const again = await app.waitForFrame(
+    (frame) => frame.includes("Sessions   User Activity   Shell") && frame.includes("Plan rollout"),
+  )
   expect(again).toContain("fold inactive ctrl+a")
   expect(again).not.toContain("inactive sessions")
 })
@@ -334,7 +338,7 @@ test("CP-ocp-095 Left in a nested fold selects that fold, not the row that takes
   // Plan now sits where the selection was; Enter must reopen the fold.
   app.mockInput.pressEnter()
   await app.waitForFrame((frame) => frame.includes("▾ 2 inactive sessions"))
-  expect(app.captureCharFrame()).toContain("Sessions   Shell")
+  expect(app.captureCharFrame()).toContain("Sessions   User Activity   Shell")
 })
 
 test("CP-ocp-077 tall family centers the held subagent at settle", async () => {
@@ -353,7 +357,9 @@ test("CP-ocp-077 tall family centers the held subagent at settle", async () => {
   await app.waitForFrame((frame) => header(frame).includes("Tall child 00"))
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("s")
-  await app.waitForFrame((frame) => frame.includes("Sessions   Shell") && !frame.includes("Loading the family…"))
+  await app.waitForFrame(
+    (frame) => frame.includes("Sessions   User Activity   Shell") && !frame.includes("Loading the family…"),
+  )
   await app.renderOnce()
   expect(
     app
@@ -378,7 +384,7 @@ test("CP-ocp-077 arrival ABOVE the pointer opens the originally pressed Plan, no
     await app.waitForFrame((frame) => frame.includes("General: Arrived above pointer"))
     expect(app.captureCharFrame().split("\n")[row]).toContain("Arrived above pointer")
     await app.mockMouse.release(x, row)
-    await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+    await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
     expect(header(app.captureCharFrame())).toContain("Root work › Plan rollout")
   } finally {
     release.resolve()
@@ -394,17 +400,18 @@ test.each(["heading", "ID footer"])(
     const lines = first.split("\n")
     const plan = lines.findIndex((line) => line.includes("General: Plan rollout"))
     await app.mockMouse.pressDown(lines[plan]!.indexOf("Plan rollout") + 1, plan)
-    const row = where === "heading" ? lines.findIndex((line) => line.includes("Sessions   Shell")) : plan
+    const row =
+      where === "heading" ? lines.findIndex((line) => line.includes("Sessions   User Activity   Shell")) : plan
     const x = where === "heading" ? lines[row]!.indexOf("Sessions") + 1 : lines[row]!.indexOf("ses_…EEEEEEEE") + 4
     await app.mockMouse.release(x, row)
     if (where === "ID footer") {
       await app.waitFor(() => copy.mock.calls.length === 1)
       expect(copy.mock.calls[0]?.[0]).toBe(ids.plan)
     }
-    expect(app.captureCharFrame()).toContain("Sessions   Shell")
+    expect(app.captureCharFrame()).toContain("Sessions   User Activity   Shell")
     app.mockInput.pressArrow("up")
     app.mockInput.pressEnter()
-    await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+    await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
     expect(header(app.captureCharFrame())).toContain("Root work › Review caching plan › Find call sites")
   },
 )
@@ -465,7 +472,7 @@ test.each([false, true])(
     await app.waitForFrame((frame) => frame.includes("1 session"))
     const first = await showTree(app)
     app.mockInput.pressEscape()
-    await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+    await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
     const running = read.filter((id) => id === ids.draft).length
     const idle = read.filter((id) => id === ids.plan).length
     const draft = records.find((item) => item.id === ids.draft)!
@@ -555,7 +562,7 @@ test("CP-ocp-077 loaded family settles without waiting for the deadline or showi
   await app.waitForFrame((frame) => frame.includes("1 session"))
   await showTree(app)
   app.mockInput.pressEscape()
-  await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
   using clock = settleClock()
   const frame = await showTree(app)
   expect(clock.requested).toEqual([400])
@@ -588,7 +595,8 @@ test.each(["24h", "12h"] as const)("CP-ocp-077 xlarge width and title budget at 
     expect(title.plainText).toBe("R".repeat(expected - 1) + "…")
     expect(panel.width).toBe(Math.min(116, width - 2))
     // At 50 the 16-cell title floor competes with the footer; the frame is intentionally recorded, not full-fit proof.
-    expect(app.captureCharFrame()).toContain("Sessions   Shell")
+    // CP-ocp-125: the four view names keep three cells between them where they fit, else fewer, before one is cut.
+    expect(app.captureCharFrame()).toMatch(width >= 60 ? /Sessions {2,3}User Activity {2,3}Shell/ : /Sessions/)
   }
 })
 
@@ -612,7 +620,7 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
   // Down opens the tree: whole family, current selected; the copy key copies the selected row.
   app.mockInput.pressArrow("down")
   const opened = await app.waitForFrame(
-    (frame) => frame.includes("Sessions   Shell") && frame.includes("Draft test plan"),
+    (frame) => frame.includes("Sessions   User Activity   Shell") && frame.includes("Draft test plan"),
   )
   expect(opened).toContain("Root work")
   expect(opened).toContain("General: Review caching plan")
@@ -628,7 +636,7 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
   await app.waitFor(() => copy.mock.calls.length === 2)
   expect(copy.mock.calls[1]?.[0]).toBe(ids.review)
   app.mockInput.pressEscape()
-  await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
 
   // Esc goes to the parent; → and ← move among its siblings by creation time (Review, Plan, Draft), wrapping.
   app.mockInput.pressEscape()
@@ -649,10 +657,10 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
 
   // In the tree, ←/→ belong to the dialog, not sibling navigation; Ctrl+D stops the selected running subagent.
   app.mockInput.pressArrow("down")
-  await app.waitForFrame((frame) => frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => frame.includes("Sessions   User Activity   Shell"))
   app.mockInput.pressArrow("right")
   await app.renderOnce()
-  expect(app.captureCharFrame()).toContain("Sessions   Shell")
+  expect(app.captureCharFrame()).toContain("Sessions   User Activity   Shell")
   app.mockInput.pressKey("d", { ctrl: true })
   await app.waitFor(() => interrupted.length === 1)
   expect(interrupted).toEqual([ids.draft])
@@ -669,7 +677,7 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
   expect(copy.mock.calls[2]?.[0]).toBe(ids.review)
   expect(header(app.captureCharFrame())).not.toContain("Review caching plan ses_")
   app.mockInput.pressEscape()
-  await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
 
   // CP-ocp-101: "Shell commands" opens the window on its Shell view; Esc closes it and stays in this subagent; the next
   // Esc goes to the parent.
@@ -679,7 +687,7 @@ test("tree mode: a subagent shows the path header and no panel; keys move, copy 
   await app.waitForFrame((frame) => /Shell commands\s+Session/.test(frame))
   app.mockInput.pressEnter()
   const shells = await app.waitForFrame((frame) => frame.includes("No running shell commands"))
-  expect(shells).toContain("Sessions   Shell")
+  expect(shells).toContain("Sessions   User Activity   Shell")
   expect(shells).not.toContain("Subagents")
   app.mockInput.pressEscape()
   await app.waitForFrame((frame) => !frame.includes("No running shell commands"))
@@ -696,11 +704,13 @@ test("tree mode: the root keeps its prompt; Down opens the tree only from an emp
   const lines = start.split("\n")
   const footer = lines.findIndex((line) => line.includes("1 session"))
   await app.mockMouse.click(lines[footer]!.indexOf("1 session") + 1, footer)
-  await app.waitForFrame((frame) => frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => frame.includes("Sessions   User Activity   Shell"))
   app.mockInput.pressEscape()
-  await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
   app.mockInput.pressArrow("down")
-  await app.waitForFrame((frame) => frame.includes("Sessions   Shell") && frame.includes("▸ 3 inactive sessions"))
+  await app.waitForFrame(
+    (frame) => frame.includes("Sessions   User Activity   Shell") && frame.includes("▸ 3 inactive sessions"),
+  )
   app.mockInput.pressEnter()
   await app.waitForFrame((frame) => header(frame).includes("Root work › Draft test plan"))
   // Up goes to the parent.
@@ -711,7 +721,7 @@ test("tree mode: the root keeps its prompt; Down opens the tree only from an emp
   await app.renderOnce()
   await Bun.sleep(200)
   await app.renderOnce()
-  expect(app.captureCharFrame()).not.toContain("Sessions   Shell")
+  expect(app.captureCharFrame()).not.toContain("Sessions   User Activity   Shell")
 })
 test("tree mode: the header's ID and path are click targets; Ctrl+X S and Up navigate; the tree never stops the root", async () => {
   const { app, copy, interrupted } = await open(ids.find, tree, {
@@ -723,7 +733,9 @@ test("tree mode: the header's ID and path are click targets; Ctrl+X S and Up nav
   // Ctrl+X S opens the session tree. On the root row Ctrl+D does nothing; on a running subagent it stops it.
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("s")
-  await app.waitForFrame((frame) => frame.includes("Sessions   Shell") && frame.includes("General: Plan rollout"))
+  await app.waitForFrame(
+    (frame) => frame.includes("Sessions   User Activity   Shell") && frame.includes("General: Plan rollout"),
+  )
   // Rows: Root work, Draft, Review, Find (on screen), Plan. Ctrl+D on the running root, then on idle Review, stops
   // nothing; on running Draft it stops Draft.
   for (const _ of [1, 2, 3]) app.mockInput.pressArrow("up")
@@ -737,7 +749,7 @@ test("tree mode: the header's ID and path are click targets; Ctrl+X S and Up nav
   await Bun.sleep(100)
   expect(interrupted).toEqual([ids.draft])
   app.mockInput.pressEscape()
-  await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
 
   // Up goes to the parent, one level.
   app.mockInput.pressArrow("up")
@@ -772,7 +784,7 @@ test("tree mode: ● marks the session on screen even while it runs; a moved sel
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("s")
   const opened = await app.waitForFrame(
-    (frame) => frame.includes("Sessions   Shell") && frame.includes("▸ 2 inactive sessions"),
+    (frame) => frame.includes("Sessions   User Activity   Shell") && frame.includes("▸ 2 inactive sessions"),
   )
   expect(opened).not.toContain("Find call sites")
   const row = (frame: string, title: string) =>
@@ -865,7 +877,9 @@ test("CP-ocp-077 tree mode: without moving, the settled start survives a later s
   const start = await app.waitForFrame((frame) => frame.includes("1 session"))
   const footer = start.split("\n").findIndex((line) => line.includes("1 session"))
   await app.mockMouse.click(start.split("\n")[footer]!.indexOf("1 session") + 1, footer)
-  await app.waitForFrame((frame) => frame.includes("Sessions   Shell") && frame.includes("▸ 3 inactive sessions"))
+  await app.waitForFrame(
+    (frame) => frame.includes("Sessions   User Activity   Shell") && frame.includes("▸ 3 inactive sessions"),
+  )
   // Opened on running Draft. A newer subagent must not take the selection, even before any move. (It is idle, so it
   // joins the fold, CP-ocp-095.)
   app.events.emit({
@@ -1087,7 +1101,7 @@ for (const viewed of [ids.find, ids.root]) {
     app.mockInput.pressKey("x", { ctrl: true })
     app.mockInput.pressKey("s")
     const frame = await app.waitForFrame(
-      (frame) => frame.includes("Sessions   Shell") && frame.includes("interrupt ctrl+x k"),
+      (frame) => frame.includes("Sessions   User Activity   Shell") && frame.includes("interrupt ctrl+x k"),
     )
     expect(frame).not.toContain("interrupt ctrl+d")
     if (viewed === ids.find) for (const _ of [1, 2]) app.mockInput.pressArrow("up")
@@ -1098,13 +1112,13 @@ for (const viewed of [ids.find, ids.root]) {
     await app.waitFor(() => interrupted.length === 1)
     await Bun.sleep(150)
     expect(interrupted).toEqual([ids.draft])
-    expect(app.captureCharFrame()).toContain("Sessions   Shell")
+    expect(app.captureCharFrame()).toContain("Sessions   User Activity   Shell")
     app.mockInput.pressArrow("up")
     chord()
     await Bun.sleep(150)
     expect(interrupted).toEqual([ids.draft])
     app.mockInput.pressEscape()
-    await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+    await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
     // The same chord outside the dialog acts on the viewed session, in one press.
     if (viewed === ids.root) await app.waitFor(() => app.renderer.currentFocusedEditor !== null)
     chord()

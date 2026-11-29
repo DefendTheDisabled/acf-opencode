@@ -1,6 +1,6 @@
 export * from "./data"
 export * from "./connection"
-export { interlinkSessions } from "./interlink"
+export { interlinkSessions, UserTaskAnswerRefused } from "./interlink"
 export * from "./pty"
 export * from "./retention"
 export * from "./usage"

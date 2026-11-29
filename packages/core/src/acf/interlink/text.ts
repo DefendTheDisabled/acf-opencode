@@ -80,7 +80,7 @@ export const parentAction = "interlink_parent"
 export const description = [
   "Send tasks, returns and messages between top-level OpenCode sessions on this service; subagent sessions take no part.",
   "",
-  'A "task" asks the recipient for work and an answer. The call returns at once with the task\'s ID; it never waits for the work. The recipient may do it, delegate it or decline it, and answers with a "return" citing the task.',
+  'A "task" to a session asks that session for work and an answer. The call returns at once with the task\'s ID; it never waits for the work. The recipient may do it, delegate it or decline it, and answers with a "return" citing the task.',
   'Every task you hold is answered with kind "return": your final text is not delivered to an Interlink caller. The first return closes the task.',
   'A "message" (the default kind) sends text without asking for work. A message citing a task goes to that task\'s other party.',
   'To withdraw a task you sent, give its ID as "cancel".',
@@ -136,7 +136,13 @@ export const field = {
   service:
     'The recipient\'s service, when it is not this one: its label (for example "laptop:daily") or ID. Omit it for a session on this service.',
   /** CP-ocp-121 §14.5: registered only where `interlink.user_tasks` is on; `prompt` keeps its text either way. */
-  user: "With `kind: task`, true sends a User Task: for a decision that is the user's or input you cannot continue without, not for updates. It is listed across this service by its `description`, a short subject. Opening it shows the user this call, with `prompt`, your full explanation, word for word.",
+  user: "With `kind: task`, true sends a User Task: for a decision that is the user's or input your work needs from the user, not for updates. It is listed across this service by its subject, `description` or else `prompt`'s first non-blank line, and kept across restarts; the user's answer closes it, as your `cancel` does. Opening it takes the user to this call, which carries `prompt`, your full explanation, word for word, so your reply need not repeat it.",
+  /** CP-ocp-123 4.13: registered with `user`, after it. */
+  async:
+    "With `user: true`: omitted or true, the call returns at once with the task's ID, and the user can answer later in their own words, with any attachments; the answer is delivered automatically as the user's message in this session, marked as the task's answer. False makes the call wait for the user's answer on a form and return it as this call's result; until then, your next step and messages to this session wait. Waiting suits a next step that needs the answer. A wait that ends without an answer doesn't close the task.",
+  /** CP-ocp-123 4.13: registered with `user`, after `async`. */
+  questions:
+    'With `user: true` and `async: false`, optional: questions the user answers on the form by choosing among `options` (`multiple: true` allows several) or by typing their own answer in the field the form adds; the result names each question and what was chosen or typed. Without them, the form takes one typed answer. If you recommend an option, list it first and end its label with "(Recommended)".',
 }
 
 /** CP-ocp-111 §2.8: the subagent's tool. It states the contract; it names no role or configuration. */
@@ -329,6 +335,11 @@ export const refusal = {
   userDenied: "Permission denied: you may not send User Tasks.",
   /** The message the task would point at no longer exists (an undo committed while the call ran). */
   userGone: "The message this User Task would point at no longer exists, so nothing was sent.",
+  // CP-ocp-123 4.13.
+  asyncQuestions:
+    "`questions` belong to a User Task with `async: false`; a User Task that doesn't wait is answered in the user's own words, so put any options in `prompt`.",
+  userOnly: (fields: readonly string[]) =>
+    `Fields that belong to a User Task (\`user: true\`): ${fields.join(", ")}. A send to a session returns at once and takes neither.`,
 }
 
 /** The kind word in a label line. */
@@ -435,13 +446,14 @@ export const notice = {
           ? [`Your message ${input.messages[0]} reached that turn or is waiting for it.`]
           : [`Your messages ${input.messages.join(", ")} reached that turn or are waiting for it.`]),
     ].join(" "),
-  /**
-   * CP-ocp-121 §4.6: the stored line before the user's terminal message that follows a User Task he went to. It says
-   * the message follows the task, not that the task closed: the agent's own close can win.
-   */
-  userTask: (id: string, subject: string) =>
-    `[User Task ${id} ${quoted(subject)}: the user's message below follows it]`,
 }
+
+/**
+ * CP-ocp-123 4.13: the harness's tag in front of a user message that answers a User Task, rendered in each request from
+ * the link stored on that message (4.5), in the bracketed form of Interlink's own deliveries. It names the task and its
+ * subject only: what the answer says is the user's.
+ */
+export const answerTag = (task: string, subject: string) => `[Answer to User Task · ${task} · ${quoted(subject)}]`
 
 /** A stored provider error as shown to a model: its status and message on one line, cut to 300 characters. */
 export const providerError = (error: { readonly message: string; readonly status?: number }) => {
@@ -1029,4 +1041,24 @@ export const receipt = {
   // CP-ocp-121 §4.4.
   userTask: (id: string) => `Accepted User Task ${id}. This confirms it was recorded, not that the user has seen it.`,
   userClosed: (id: string) => `User Task ${id} is closed.`,
+  /**
+   * CP-ocp-123 4.13: a waiting task answered on its form. Each question's answer as upstream's question formats it
+   * (`tool/plugin/question.ts`, `toModelContent`); without questions, the one typed answer, quoted.
+   */
+  userTaskAnswered: (
+    id: string,
+    questions: ReadonlyArray<{ readonly question: string }>,
+    answer: ReadonlyArray<ReadonlyArray<string>>,
+  ) =>
+    questions.length === 0
+      ? `The user answered User Task ${id}: ${JSON.stringify(answer[0]?.join(", ") ?? "")}.`
+      : `The user answered User Task ${id}: ${questions
+          .map(
+            (question, index) =>
+              `"${question.question}"="${answer[index]?.length ? answer[index].join(", ") : "Unanswered"}"`,
+          )
+          .join(", ")}.`,
+  /** CP-ocp-123 4.13: the wait ended without an answer (Esc, a client that can't show forms, shutdown). */
+  userTaskWaitEnded: (id: string) =>
+    `The wait for User Task ${id} ended without an answer. Ending the wait doesn't close the task.`,
 }

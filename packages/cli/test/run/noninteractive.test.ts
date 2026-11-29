@@ -6,6 +6,7 @@ import {
   type SessionMessageInfo,
 } from "@opencode/client/promise"
 import { runNonInteractivePrompt } from "../../src/run/noninteractive"
+import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 
 type V2Event = EventSubscribeOutput
 type FormInfo = Extract<V2Event, { type: "form.created" }>["data"]["form"]
@@ -538,6 +539,28 @@ describe("runNonInteractivePrompt", () => {
       location: { directory: "/work tree" },
     })
     expect(process.exitCode).toBe(1)
+  })
+
+  // ACF CP-ocp-123 T44: a User Task's waiting form is a question form, so `opencode run` cancels it with its
+  // message and the run goes on: the call returns its waited result, without the message (Core's T11).
+  test("cancels a User Task's waiting form with the question message, and the run goes on", async () => {
+    const userTask = {
+      id: "frm_user_task",
+      sessionID: "ses_1",
+      title: "Pick a runtime",
+      metadata: {
+        kind: "question",
+        user_task: "msg_user_task",
+        tool: { messageID: "msg_tools", id: "call_user_task" },
+      },
+      fields: [...AcfUserTasks.fields({ subject: "Pick a runtime", prompt: "Pick the runtime the filing tool uses." })],
+    } as FormInfo
+    const sdk = await run({ turn: (id) => [prompted(id), formCreated(userTask), settled()] })
+    const calls = (sdk.session.form.cancel as unknown as { mock: { calls: [Record<string, unknown>][] } }).mock.calls
+    expect(calls.map(([request]) => [request.sessionID, request.formID])).toEqual([["ses_1", "frm_user_task"]])
+    expect(calls[0]![0].message).toEqual(expect.any(String))
+    expect((calls[0]![0].message as string).length).toBeGreaterThan(0)
+    expect(process.exitCode).not.toBe(1)
   })
 
   test("attach mode cancels only session-owned forms", async () => {

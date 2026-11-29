@@ -139,6 +139,8 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
     if (url.pathname === "/api/session/active") return json({ data: {} })
     // ACF CP-ocp-121 C20: the application reads the service's User Tasks; none was ever sent here.
     if (url.pathname === "/api/experimental/interlink/user-tasks") return json({ enabled: false, tasks: [] })
+    // ACF CP-ocp-125 4.4: the Session Tree window's User Activity view reads the log; it's off here.
+    if (url.pathname === "/api/experimental/interlink/user-activity") return json({ status: "disabled" })
     if (/^\/api\/experimental\/session\/[^/]+\/context\/status$/.test(url.pathname))
       return json({ data: { enrolled: false, released: false, status: "absent" } })
     // message.sync reads the Session beside the first page, to learn a saved revert. Upstream's fixture fails an

@@ -258,10 +258,11 @@ async function open(
 
 type App = Awaited<ReturnType<typeof open>>["app"]
 
-const viewRow = (frame: string) => frame.split("\n").find((line) => line.includes("Sessions   Shell")) ?? ""
+const viewRow = (frame: string) =>
+  frame.split("\n").find((line) => line.includes("Sessions   User Activity   Shell")) ?? ""
 const closed = (app: App) =>
   app
-    .waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+    .waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
     .catch((error) => {
       throw new Error(`${error}\n${app.captureCharFrame()}`)
     })
@@ -286,7 +287,7 @@ test("each way in opens its view; the root footer counts the family's commands a
   const treeRows = (frame: string) => frame.includes("Draft test plan") && frame.includes(ids.draft.slice(-8))
   app.mockInput.pressArrow("down")
   const tree = await app.waitForFrame((frame) => treeRows(frame) && frame.includes("Terminals 1"))
-  expect(viewRow(tree)).toMatch(/Sessions {3}Shell 2 {3}Terminals 1/)
+  expect(viewRow(tree)).toMatch(/Sessions {3}User Activity {3}Shell 2 {3}Terminals 1/)
   app.mockInput.pressEscape()
   await closed(app)
 
@@ -297,7 +298,7 @@ test("each way in opens its view; the root footer counts the family's commands a
 
   app.mockInput.pressKey("F5")
   const shells = await app.waitForFrame(
-    (frame) => frame.includes("bun test --watch") && frame.includes("Sessions   Shell"),
+    (frame) => frame.includes("bun test --watch") && frame.includes("Sessions   User Activity   Shell"),
   )
   expect(shells).toContain("bun run dev")
   // Shell rows, not the tree's (which end in a short session ID).
@@ -314,7 +315,9 @@ test("each way in opens its view; the root footer counts the family's commands a
   await closed(app)
 
   await clickText(app, "2 shells")
-  await app.waitForFrame((frame) => frame.includes("bun test --watch") && frame.includes("Sessions   Shell"))
+  await app.waitForFrame(
+    (frame) => frame.includes("bun test --watch") && frame.includes("Sessions   User Activity   Shell"),
+  )
   app.mockInput.pressEscape()
   await closed(app)
   await clickText(app, "1 terminal")
@@ -322,7 +325,7 @@ test("each way in opens its view; the root footer counts the family's commands a
   app.mockInput.pressEscape()
   await closed(app)
   await clickText(app, "1 session")
-  await app.waitForFrame((frame) => treeRows(frame) && frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => treeRows(frame) && frame.includes("Sessions   User Activity   Shell"))
 })
 
 test("Tab and Shift+Tab cycle the views and wrap; a click on a view's name shows it", async () => {
@@ -330,6 +333,9 @@ test("Tab and Shift+Tab cycle the views and wrap; a click on a view's name shows
   await app.waitForFrame((frame) => frame.includes("2 shells"))
   app.mockInput.pressArrow("down")
   await app.waitForFrame((frame) => frame.includes("Draft test plan"))
+  // CP-ocp-125: User Activity is second; the fixture's service has it off.
+  app.mockInput.pressTab()
+  await app.waitForFrame((frame) => frame.includes("User Activity is off"))
   app.mockInput.pressTab()
   await app.waitForFrame((frame) => frame.includes("bun run dev"))
   app.mockInput.pressTab()
@@ -338,7 +344,7 @@ test("Tab and Shift+Tab cycle the views and wrap; a click on a view's name shows
   await app.waitForFrame((frame) => frame.includes("Draft test plan"))
   app.mockInput.pressTab({ shift: true })
   await app.waitForFrame((frame) => frame.includes("+ New terminal"))
-  await clickText(app, "Shell 2", (row) => row.includes("Sessions   Shell"))
+  await clickText(app, "Shell 2", (row) => row.includes("Sessions   User Activity   Shell"))
   await app.waitForFrame((frame) => frame.includes("bun run dev"))
   await clickText(app, "Sessions", (row) => row.includes("Shell 2"))
   await app.waitForFrame((frame) => frame.includes("Draft test plan"))
@@ -351,6 +357,8 @@ test("without persistent terminals the window has no Terminals view and the foot
   app.mockInput.pressArrow("down")
   const tree = await app.waitForFrame((frame) => frame.includes("Draft test plan"))
   expect(viewRow(tree)).not.toContain("Terminals")
+  app.mockInput.pressTab()
+  await app.waitForFrame((frame) => frame.includes("User Activity is off"))
   app.mockInput.pressTab()
   await app.waitForFrame((frame) => frame.includes("bun run dev"))
   // Shell wraps to the tree.
@@ -533,8 +541,9 @@ test("the tree keeps its selected row across a visit to another view; the copy k
   app.mockInput.pressKey("y", { ctrl: true })
   await app.waitFor(() => copy.mock.calls.length === 1)
   expect(copy.mock.calls[0]?.[0]).toBe(ids.review)
+  // CP-ocp-125: the view after the tree is User Activity, off in this fixture.
   app.mockInput.pressTab()
-  await app.waitForFrame((frame) => frame.includes("bun run dev"))
+  await app.waitForFrame((frame) => frame.includes("User Activity is off"))
   app.mockInput.pressKey("y", { ctrl: true })
   await app.renderOnce()
   await Bun.sleep(50)
@@ -625,7 +634,7 @@ test("the window closes with the session view that opened it, but never a dialog
     await closed(app)
     app.mockInput.pressKey("F9")
     await app.waitForFrame((frame) => frame.includes("2 shells"))
-    expect(app.captureCharFrame()).not.toContain("Sessions   Shell")
+    expect(app.captureCharFrame()).not.toContain("Sessions   User Activity   Shell")
   }
   // The output viewer is part of the window, so it goes too.
   app.mockInput.pressKey("F5")
@@ -641,7 +650,7 @@ test("the window closes with the session view that opened it, but never a dialog
   app.mockInput.pressArrow("down")
   await app.waitForFrame((frame) => frame.includes("Draft test plan"))
   leader(app, () => app.mockInput.pressKey("l"))
-  await app.waitForFrame((frame) => frame.includes("Sessions") && !frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => frame.includes("Sessions") && !frame.includes("Sessions   User Activity   Shell"))
   app.mockInput.pressKey("F9")
   await Bun.sleep(100)
   expect(app.captureCharFrame()).toContain("Sessions")
@@ -692,7 +701,8 @@ test("the window's hint reads view tab in each view", async () => {
   const { app } = await open(ids.root)
   await app.waitForFrame((frame) => frame.includes("2 shells"))
   app.mockInput.pressArrow("down")
-  const marks = ["Draft test plan", "bun run dev", "+ New terminal"]
+  // CP-ocp-125: User Activity is second; the fixture's service has it off.
+  const marks = ["Draft test plan", "User Activity is off", "bun run dev", "+ New terminal"]
   for (const mark of marks) {
     const frame = await app.waitForFrame((frame) => frame.includes(mark) && frame.includes("view tab"))
     expect(frame).not.toContain("views tab")
@@ -784,7 +794,7 @@ test.each([100, 44, 30])("Q-AT note at %s columns leaves the subagent bottom res
         .slice(-2)
         .every((line) => line.trim() === ""),
     ).toBe(true)
-    expect(frame).not.toContain("Sessions   Shell")
+    expect(frame).not.toContain("Sessions   User Activity   Shell")
     expect(footerRow(frame)).toBe("")
   }
 })
@@ -811,7 +821,7 @@ test("a footer count that goes to zero mid-click opens nothing", async () => {
   await Bun.sleep(50)
   const after = app.captureCharFrame()
   expect(after).not.toContain("+ New terminal")
-  expect(after).not.toContain("Sessions   Shell")
+  expect(after).not.toContain("Sessions   User Activity   Shell")
 })
 
 test("the home screen shows no window counts", async () => {

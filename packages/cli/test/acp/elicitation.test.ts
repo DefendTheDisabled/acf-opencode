@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { CreateElicitationResponse } from "@agentclientprotocol/sdk"
+import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { ACPElicitation } from "../../src/acp/elicitation"
 import {
   delivered,
@@ -71,6 +72,90 @@ describe("acp elicitation mapping", () => {
     expect(credentials.map((fields) => ACPElicitation.requestedSchema(form(fields), capable))).toEqual(
       credentials.map(() => undefined),
     )
+  })
+})
+
+// ACF CP-ocp-123 T43: a User Task's waiting form is a question form (4.2). ACP elicits it, with the agent's
+// explanation in the first field's description; when that prose reads like a credential request, it withholds the
+// form and cancels it with its unshown-question message, so the call returns its waited result.
+const userTaskForm = (prompt: string, sessionID = "ses_test", id = "frm_user_task") => ({
+  id,
+  sessionID,
+  title: "Pick a runtime",
+  metadata: {
+    kind: "question",
+    tool: { messageID: "msg_tools", id: "call_user_task" },
+    user_task: "msg_user_task",
+    user_task_question: "Which runtime?",
+  },
+  fields: AcfUserTasks.fields({
+    subject: "Pick a runtime",
+    prompt,
+    questions: [
+      {
+        question: "Which runtime?",
+        options: [
+          { label: "Bun", description: "Fast" },
+          { label: "Node", description: "Stable" },
+        ],
+      },
+    ],
+  }),
+})
+const EXPLANATION = "The build needs one runtime for the court filing tool; both work, and this picks the default."
+const CREDENTIAL = "Paste your API key below so the deploy can run, then pick the runtime."
+
+describe("acp elicitation of a User Task's form", () => {
+  test("its schema carries the explanation; credential prose in it withholds the form", () => {
+    const shown = ACPElicitation.requestedSchema(userTaskForm(EXPLANATION), capable)
+    expect(shown?.properties?.["q0"]).toMatchObject({ description: `${EXPLANATION}\n\nWhich runtime?` })
+    expect(ACPElicitation.requestedSchema(userTaskForm(CREDENTIAL), capable)).toBeUndefined()
+    // The one text field, without questions.
+    const text = { ...userTaskForm(EXPLANATION), fields: AcfUserTasks.fields({ subject: "Pick", prompt: EXPLANATION }) }
+    expect(ACPElicitation.requestedSchema(text, capable)?.properties?.["answer"]).toMatchObject({
+      description: EXPLANATION,
+    })
+  })
+
+  test("over the wire: answered through elicitation, or cancelled with the unshown message", async () => {
+    await using acp = await startSession({
+      capabilities: { elicitation: true },
+      onPrompt: ({ sessionID, id }) => [
+        delivered(sessionID, id),
+        toolStarted(sessionID, "call_user_task", "interlink"),
+        ephemeralEvent("form.created", { form: userTaskForm(EXPLANATION, sessionID) }),
+      ],
+      elicitation: () => accept({ q0: "Bun" }),
+      onFormReply: ({ sessionID, formID }) => [
+        ephemeralEvent("form.replied", { sessionID, id: formID, answer: {} }),
+        toolSucceeded(sessionID, "call_user_task", {}, "answered"),
+        succeeded(sessionID),
+      ],
+    })
+    expect((await acp.prompt(acp.sessionId, "hello")).stopReason).toBe("end_turn")
+    expect(acp.elicitations).toMatchObject([
+      { mode: "form", sessionId: acp.sessionId, toolCallId: "call_user_task", message: "Pick a runtime" },
+    ])
+    expect(JSON.stringify(acp.elicitations[0])).toContain(EXPLANATION)
+    expect(acp.server.repliedForms).toEqual([
+      { sessionID: acp.sessionId, formID: "frm_user_task", answer: { q0: "Bun" } },
+    ])
+
+    await using withheld = await startSession({
+      capabilities: { elicitation: true },
+      onPrompt: ({ sessionID, id }) => [
+        delivered(sessionID, id),
+        ephemeralEvent("form.created", { form: userTaskForm(CREDENTIAL, sessionID, "frm_withheld") }),
+      ],
+      elicitation: () => accept({ q0: "Bun" }),
+      onFormCancel: ({ sessionID }) => [succeeded(sessionID)],
+    })
+    expect((await withheld.prompt(withheld.sessionId, "hello")).stopReason).toBe("end_turn")
+    expect(withheld.elicitations).toEqual([])
+    expect(withheld.server.cancelledForms).toMatchObject([
+      { formID: "frm_withheld", message: ACPElicitation.UnshownQuestionMessage },
+    ])
+    expect(withheld.server.repliedForms).toEqual([])
   })
 })
 

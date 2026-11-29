@@ -1,16 +1,21 @@
 export * as InterlinkUserTasks from "./user-tasks.js"
 
-import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm"
+import { and, desc, eq, sql } from "drizzle-orm"
 import { Effect, Exit } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
+import type { Form } from "@opencode/schema/form"
+import type { PromptInput } from "@opencode/schema/prompt-input"
+import type { SessionInbox } from "@opencode/schema/session-inbox"
+import type { Session } from "../../../session.js"
 import { SessionMessage } from "../../../session/message.js"
-import { SessionNotice } from "../../../session/notice.js"
 import type { SessionSchema } from "../../../session/schema.js"
 import { SessionMessageTable, SessionTable } from "../../../session/sql.js"
+import { ContextHandoverUnit } from "../../context/handover-unit.js"
 import type { InterlinkBase } from "../base.js"
 import type { InterlinkGates } from "../gates.js"
-import { InterlinkMarker } from "../marker.js"
+import { InterlinkOrigin } from "../origin.js"
 import { UserTaskSql } from "./tables.js"
 
 // CP-ocp-121 C2: User Tasks, Interlink tasks whose recipient is the user. One row each in their own table; no inbox,
@@ -37,10 +42,22 @@ export interface Ref {
  */
 export type Source = "live" | "archived" | "gone"
 
+/**
+ * CP-ocp-123 4.6: a task as it reads now. `ended`: its source is gone. `answered`: stored so (a v0.8 reply, or a form's
+ * answer), or answered by a message that carries its link. A stored `open` row without either is `open`.
+ */
+export type Status = "open" | "answered" | "closed" | "ended"
+
 export interface Found {
   readonly row: Row
   readonly source: Source
+  readonly status: Status
+  /** Its sending call is waiting for the answer on a form (4.3). */
+  readonly waiting: boolean
 }
+
+/** The errors of native prompt admission, which an answer is (4.4 step 3). */
+export type PromptErrors = Effect.Error<ReturnType<Session.Interface["prompt"]>>
 
 export type Sent =
   | { readonly type: "sent"; readonly id: ID; readonly repeated: boolean }
@@ -71,55 +88,206 @@ export interface Interface {
     readonly identity: AcfAgentIdentity.Info
     readonly subject: string
     readonly perTurn: number
+    /** CP-ocp-123 4.2: the task's ID, created by a waiting send before its row exists; otherwise created here. */
+    readonly id?: ID
   }) => Effect.Effect<Sent>
+  /**
+   * CP-ocp-123 4.3: the tasks whose sending call is waiting for the user's answer on a form. In memory, as Forms are,
+   * so it ends with the process. An ID is reserved before its row exists and held through its settlement (4.2).
+   */
+  readonly waiting: {
+    readonly begin: (id: ID, sessionID: SessionID) => Effect.Effect<void>
+    /** Releases the reservation; with `publish`, the changed event follows, so every client re-reads. */
+    readonly end: (id: ID, options: { readonly publish: boolean }) => Effect.Effect<void>
+    readonly has: (id: string) => boolean
+  }
+  /**
+   * CP-ocp-123 4.2: a waiting task answered on its form. One conditional write, `answered` by the form's ID, while the
+   * row is open and its message exists; true when it changed the row.
+   */
+  readonly settle: (id: ID, formID: Form.ID) => Effect.Effect<boolean>
   readonly get: (id: string) => Effect.Effect<Found | undefined>
   readonly own: (sessionID: SessionID, limit: number) => Effect.Effect<Owned>
   /** C13: the user's list across the service. */
   readonly list: () => Effect.Effect<AcfUserTasks.List>
   readonly close: (id: ID, sessionID: SessionID) => Effect.Effect<Closed>
   /**
-   * The user followed this task (C2). Clears the follow on every row of its session, then sets this one's only if it is
-   * open with a live, unarchived source: a refused follow leaves no follow in that session.
+   * CP-ocp-123 4.4: the user's answer to one async task, admitted as the user's message in the task's session under
+   * the submission's own ID, with the task's link in its stamped origin. A retry of the same submission is accepted
+   * with nothing admitted; any refusal admits and wakes nothing.
    */
-  readonly follow: (id: string) => Effect.Effect<AcfUserTasks.Follow>
-  /** The session's followed, open and live task: the one a terminal reply prepared now binds to (C10). */
-  readonly bound: (sessionID: SessionID) => Effect.Effect<{ readonly id: ID; readonly subject: string } | undefined>
-  /** Closes the task a reply was bound to, if it is still open and its message exists (C9). */
   readonly answer: (input: {
-    readonly sessionID: SessionID
-    readonly inboxID: ID
-    readonly taskID: string
-    readonly at: number
-  }) => Effect.Effect<boolean>
-  /** Reopens the task a withdrawn reply had answered, while its session and message exist (C9). */
-  readonly reopen: (sessionID: SessionID, inboxID: ID) => Effect.Effect<boolean>
+    readonly id: string
+    /** The submission's own message ID, chosen by the client. */
+    readonly messageID?: SessionMessage.ID
+    readonly prompt: PromptInput.Prompt
+    /** The server's stamp: the classified origin, completed here with `answers`. */
+    readonly metadata?: Record<string, unknown>
+    readonly delivery?: SessionInbox.Delivery
+  }) => Effect.Effect<AcfUserTasks.Answered, PromptErrors>
+  /**
+   * CP-ocp-123 4.6, 4.9: a change in the session that can reopen a task with nothing written (a withdrawn or undone
+   * answer). Publishes the changed event when the session sent any User Task, so lists refresh.
+   */
+  readonly touched: (sessionID: SessionID) => Effect.Effect<void>
+  /** CP-ocp-123 4.4 step 4: the changed event for a committed answer, published by the service's subscriber. */
+  readonly announce: (sessionID: SessionID) => Effect.Effect<void>
+  /**
+   * CP-ocp-125 (audit M1): a committed delivery. When the delivered message is a linked answer, the changed event
+   * follows, since History then reads that task answered at the delivery rather than queued at the admission.
+   */
+  readonly delivered: (sessionID: SessionID, messageID: ID) => Effect.Effect<void>
 }
 
 const none: Owned = { total: 0, oldest: undefined, items: [], archived: false }
 /** The list while Interlink is disabled or no User Task has been sent on this service: offer nothing. */
-const closedList: AcfUserTasks.List = { enabled: false, tasks: [] }
-
-/** The stored notice's key, which is also the reply's binding (C9, C10): `user-task:<inbox ID>:<task ID>`. */
-export const key = (inboxID: string, taskID: string) => `user-task:${inboxID}:${taskID}`
-
-/**
- * The task an admitted input is bound to: its admission notice from Interlink whose key starts with exactly this
- * input's prefix. Not a split on `:`: a client-supplied message ID may contain one, and a task ID never does.
- */
-export const boundTo = (metadata: Readonly<Record<string, unknown>> | undefined, inboxID: string) => {
-  const prefix = key(inboxID, "")
-  const found = SessionNotice.admissions(metadata?.[SessionNotice.ADMISSION_KEY]).valid.find(
-    (entry) => entry.stored_notice.producer === InterlinkMarker.PRODUCER && entry.stored_notice.key.startsWith(prefix),
-  )
-  return found?.stored_notice.key.slice(prefix.length)
-}
+const closedList: AcfUserTasks.List = { enabled: false, tasks: [], recent: [] }
 
 /** The pointed message, in its session: what the insert and every close require. */
 const pointed = sql`EXISTS (SELECT 1 FROM session_message m WHERE m.id = ${Table.sender_message} AND m.session_id = ${Table.sender_session})`
-/** Its session exists and is not archived. */
-const unarchived = sql`EXISTS (SELECT 1 FROM ${SessionTable} WHERE ${SessionTable.id} = ${Table.sender_session} AND ${SessionTable.time_archived} IS NULL)`
-/** Its session exists, archived or not. */
-const sessionExists = sql`EXISTS (SELECT 1 FROM ${SessionTable} WHERE ${SessionTable.id} = ${Table.sender_session})`
+
+/**
+ * CP-ocp-123 4.6: answered by a message, read and not written. A `user` message in the task's session after its call,
+ * or a queued `user` item, whose stamped origin links this task. Only the answer route admits an item with the link
+ * (the server strips any a client supplies), and only for a task that exists, so the queued arm needs no `seq` bound.
+ * The link is in no index: an open task reads its session's later `user` rows until one matches (re-check S5).
+ */
+const answeredByMessage = sql`(EXISTS (SELECT 1 FROM session_message am
+    WHERE am.session_id = ${Table.sender_session} AND am.type = 'user'
+      AND am.seq > (SELECT ac.seq FROM session_message ac WHERE ac.id = ${Table.sender_message})
+      AND json_extract(am.data, '$.metadata.acf.origin.answers.task') = ${Table.id})
+  OR EXISTS (SELECT 1 FROM session_inbox ai
+    WHERE ai.session_id = ${Table.sender_session} AND ai.type = 'user'
+      AND json_extract(ai.payload, '$.metadata.acf.origin.answers.task') = ${Table.id}))`
+/** Open as it reads now: stored open, its message present, and answered by no message. */
+const openNow = and(eq(Table.state, "open"), pointed, sql`NOT ${answeredByMessage}`)
+
+/**
+ * CP-ocp-125 4.2: the most stored-ended rows one list read takes, newest closed first. The read has no early stop: a
+ * task closed before these and answered later is not read (2.5).
+ */
+export const HISTORY_POOL = 500
+
+/** CP-ocp-125 4.2: one candidate row of the list's read, with what its classification needs. */
+interface Candidate {
+  readonly id: ID
+  readonly sender_session: SessionID
+  readonly sender_message: ID
+  readonly sender_call: string
+  readonly sender_identity: string | null
+  readonly subject: string
+  readonly state: State
+  readonly answered_by: string | null
+  readonly time_created: number
+  readonly time_closed: number | null
+  /** Its session's ID, when the session exists. */
+  readonly session: string | null
+  readonly archived: number | null
+  readonly title: string | null
+  readonly project: string | null
+  /** Its call's message, when that exists in its session. */
+  readonly call: string | null
+  /** The first linked `user` row after the call, by seq: its time. */
+  readonly delivered: number | null
+  /** The earliest queued linked `user` item: its admission time. */
+  readonly queued: number | null
+}
+
+/**
+ * CP-ocp-125 4.2: the list's projection over one candidate set, newest created first. Each row's session and call
+ * message are joined by key. A row whose session is live and whose call exists, and that is not stored answered, also
+ * reads its linked answer: the first linked `user` row after the call by seq, through `(session_id, type, seq)`, which
+ * is CP-123's answered test asking for the row rather than its existence; and the earliest queued linked item.
+ */
+const projection = (from: string) => `SELECT t.id AS id, t.sender_session AS sender_session,
+    t.sender_message AS sender_message, t.sender_call AS sender_call, t.sender_identity AS sender_identity,
+    t.subject AS subject, t.state AS state, t.answered_by AS answered_by, t.time_created AS time_created,
+    t.time_closed AS time_closed, s.id AS session, s.time_archived AS archived, s.title AS title,
+    s.project_id AS project, c.id AS call,
+    CASE WHEN s.id IS NOT NULL AND s.time_archived IS NULL AND c.id IS NOT NULL AND t.state <> 'answered' THEN
+      (SELECT am.time_created FROM session_message am
+        WHERE am.session_id = t.sender_session AND am.type = 'user' AND am.seq > c.seq
+          AND json_extract(am.data, '$.metadata.acf.origin.answers.task') = t.id
+        ORDER BY am.seq LIMIT 1) END AS delivered,
+    CASE WHEN s.id IS NOT NULL AND s.time_archived IS NULL AND c.id IS NOT NULL AND t.state <> 'answered' THEN
+      (SELECT min(ai.time_created) FROM session_inbox ai
+        WHERE ai.session_id = t.sender_session AND ai.type = 'user'
+          AND json_extract(ai.payload, '$.metadata.acf.origin.answers.task') = t.id) END AS queued
+  FROM (${from}) t
+  LEFT JOIN session_v2 s ON s.id = t.sender_session
+  LEFT JOIN session_message c ON c.id = t.sender_message AND c.session_id = t.sender_session
+  ORDER BY t.time_created DESC, t.id DESC`
+
+/**
+ * CP-ocp-125 4.2: the list's two statements, run in one deferred read transaction; exported so their plans can be
+ * checked. `open`: every stored-open row, through `_acf_user_task_open_idx`, as the open list has read them. `ended`:
+ * at most `HISTORY_POOL` stored answered or closed rows, newest closed first, through `_acf_user_task_closed_idx`.
+ */
+export const HistorySql = {
+  open: projection(`SELECT * FROM _acf_user_task WHERE state = 'open'`),
+  ended: projection(
+    `SELECT * FROM _acf_user_task WHERE time_closed IS NOT NULL AND state IN ('answered', 'closed') ORDER BY time_closed DESC, id DESC LIMIT ${HISTORY_POOL}`,
+  ),
+} as const
+
+/** The stored identity, read as drizzle's JSON column reads it. */
+const identity = (value: string | null) =>
+  value === null ? undefined : ((JSON.parse(value) as AcfAgentIdentity.Info | null) ?? undefined)
+
+/**
+ * CP-ocp-125 4.2: one candidate, classified in CP-123 `get`'s precedence: out when its session is gone or archived;
+ * gone when its call is; stored answered (on the form when `answered_by` is a form's ID, else a v0.8 reply); a linked
+ * answer, delivered or only queued; stored closed; otherwise open.
+ */
+const classify = (
+  row: Candidate,
+):
+  | { readonly type: "open"; readonly task: AcfUserTasks.Task }
+  | { readonly type: "ended"; readonly ended: AcfUserTasks.Ended }
+  | undefined => {
+  if (row.session === null || row.archived !== null || row.project === null) return undefined
+  const sender = identity(row.sender_identity) ?? undefined
+  // The open list's item shape, as CP-123 builds it.
+  const task: AcfUserTasks.Task = {
+    id: row.id,
+    sessionID: row.sender_session,
+    projectID: row.project as AcfUserTasks.Task["projectID"],
+    title: row.title ?? undefined,
+    sender,
+    messageID: row.sender_message,
+    callID: row.sender_call,
+    subject: row.subject,
+    created: row.time_created,
+  }
+  const ended = (value: Omit<AcfUserTasks.Ended, "task">) => ({ type: "ended" as const, ended: { task, ...value } })
+  if (row.call === null) return ended({ ended: "gone" })
+  if (row.state === "answered")
+    return ended({
+      ended: "answered",
+      by: row.answered_by?.startsWith("frm_") ? "form" : "message",
+      ...(row.time_closed === null ? {} : { at: row.time_closed }),
+    })
+  if (row.delivered !== null) return ended({ ended: "answered", by: "message", at: row.delivered })
+  if (row.queued !== null) return ended({ ended: "answered", by: "message", queued: true, at: row.queued })
+  if (row.state === "closed")
+    return ended({ ended: "cancelled", ...(row.time_closed === null ? {} : { at: row.time_closed }) })
+  return { type: "open", task }
+}
+
+/**
+ * CP-ocp-125 4.2: History, ranked after every candidate is classified: the newest timed ends by when each ended, then
+ * gone tasks, which have no time, newest created first, `recentLimit` in all.
+ */
+const recent = (ended: readonly AcfUserTasks.Ended[]) => {
+  const newer = (a: number, b: number, ida: string, idb: string) => b - a || (idb > ida ? 1 : idb < ida ? -1 : 0)
+  const timed = ended
+    .filter((item) => item.at !== undefined)
+    .toSorted((a, b) => newer(a.at!, b.at!, a.task.id, b.task.id))
+  const gone = ended
+    .filter((item) => item.at === undefined)
+    .toSorted((a, b) => newer(a.task.created, b.task.created, a.task.id, b.task.id))
+  return [...timed, ...gone].slice(0, AcfUserTasks.recentLimit)
+}
 
 export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
   Effect.gen(function* () {
@@ -212,7 +380,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
     const send: Interface["send"] = (input) =>
       Effect.gen(function* () {
         const at = yield* now
-        const id = SessionMessage.ID.create()
+        const id = input.id ?? SessionMessage.ID.create()
         const inserted = { done: false }
         const kept = (refusal: Sent) =>
           byCallIn(input.ref).pipe(
@@ -267,7 +435,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
         .get()
         .pipe(Effect.orDie)
 
-    /** One primary-key read, with where its source stands. */
+    /** One primary-key read, with where its source stands and how it reads now (CP-ocp-123 4.6). */
     const get: Interface["get"] = (id) =>
       state.userReady
         ? db
@@ -276,6 +444,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
               session: SessionTable.id,
               archived: SessionTable.time_archived,
               message: SessionMessageTable.id,
+              byMessage: sql<number>`${answeredByMessage}`,
             })
             .from(Table)
             .leftJoin(SessionTable, eq(SessionTable.id, Table.sender_session))
@@ -290,18 +459,22 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
             .get()
             .pipe(
               Effect.orDie,
-              Effect.map((found) =>
-                found === undefined
-                  ? undefined
-                  : {
-                      row: found.row,
-                      source: (found.session === null || found.message === null
-                        ? "gone"
-                        : found.archived !== null
-                          ? "archived"
-                          : "live") as Source,
-                    },
-              ),
+              Effect.map((found) => {
+                if (found === undefined) return undefined
+                const source: Source =
+                  found.session === null || found.message === null
+                    ? "gone"
+                    : found.archived !== null
+                      ? "archived"
+                      : "live"
+                const status: Status =
+                  source === "gone"
+                    ? "ended"
+                    : found.row.state === "answered" || Boolean(found.byMessage)
+                      ? "answered"
+                      : found.row.state
+                return { row: found.row, source, status, waiting: waits.has(found.row.id) }
+              }),
             )
         : Effect.succeed(undefined)
 
@@ -312,7 +485,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
     const own: Interface["own"] = (sessionID, limit) =>
       Effect.gen(function* () {
         if (!state.userReady) return none
-        const open = and(eq(Table.sender_session, sessionID), eq(Table.state, "open"), pointed)
+        const open = and(eq(Table.sender_session, sessionID), openNow)
         const totals = yield* db
           .select({
             total: sql<number>`count(*)`,
@@ -339,7 +512,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
 
     /**
      * The agent's close. An archived task can be closed: the agent may close what the user cannot see. A gone one has
-     * nothing to close and reads `ended`.
+     * nothing to close and reads `ended`; one a message answers reads `answered` (CP-ocp-123 4.10).
      */
     const close: Interface["close"] = (id, sessionID) =>
       Effect.gen(function* () {
@@ -348,7 +521,7 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
           db
             .update(Table)
             .set({ state: "closed", time_closed: at })
-            .where(and(eq(Table.id, id), eq(Table.sender_session, sessionID), eq(Table.state, "open"), pointed))
+            .where(and(eq(Table.id, id), eq(Table.sender_session, sessionID), openNow))
             .returning({ id: Table.id })
             .all()
             .pipe(
@@ -359,147 +532,194 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
         )
         if (closed) return { type: "closed" } as Closed
         const found = yield* get(id)
-        if (found === undefined || found.source === "gone") return { type: "not-open", state: "ended" } as Closed
-        return { type: "not-open", state: found.row.state } as Closed
+        if (found === undefined || found.status === "ended") return { type: "not-open", state: "ended" } as Closed
+        return { type: "not-open", state: found.status } as Closed
       })
 
-    /**
-     * One transaction: every row of the task's session gets the target's follow time or none, by one statement whose
-     * eligibility check is inside it, then a by-ID read gives the result. Only rows whose value differs are written, so
-     * the changed event follows a real change, and the mark is the body's last step (review S1). An unknown ID matches
-     * no session and changes nothing.
-     */
-    const follow: Interface["follow"] = (id) =>
+    /** CP-ocp-123 4.3: each waiting task, with the session that sent it, for the release's changed event. */
+    const waits = new Map<ID, SessionID>()
+    const waiting: Interface["waiting"] = {
+      begin: (id, sessionID) =>
+        Effect.sync(() => {
+          waits.set(id, sessionID)
+        }),
+      end: (id, options) =>
+        Effect.suspend(() => {
+          const sessionID = waits.get(id)
+          waits.delete(id)
+          return options.publish && sessionID !== undefined ? publish(sessionID) : Effect.void
+        }),
+      has: (id) => waits.has(id as ID),
+    }
+
+    /** CP-ocp-123 4.2: the form's answer, recorded while the call still waits; the write publishes when it changed. */
+    const settle: Interface["settle"] = (id, formID) =>
       Effect.gen(function* () {
-        if (!state.userReady) return { followed: false, reason: "gone" }
+        if (hooks?.settling) yield* hooks.settling({ id })
         const at = yield* now
         return yield* write((mark) =>
-          Effect.gen(function* () {
-            const target = sql`CASE WHEN ${Table.id} = ${id} AND ${Table.state} = 'open' AND ${unarchived} AND ${pointed} THEN ${at} ELSE NULL END`
-            const changed = yield* db
-              .all<{ session: SessionID }>(
-                sql`UPDATE _acf_user_task SET followed_at = ${target}
-                    WHERE sender_session = (SELECT sender_session FROM _acf_user_task WHERE id = ${id})
-                      AND followed_at IS NOT ${target}
-                    RETURNING sender_session AS session`,
-              )
-              .pipe(Effect.orDie)
-            const found = yield* get(id)
-            const result: AcfUserTasks.Follow =
-              found === undefined || found.source === "gone"
-                ? { followed: false, reason: "gone" }
-                : found.row.state !== "open"
-                  ? { followed: false, reason: "not-open" }
-                  : found.source === "archived"
-                    ? { followed: false, reason: "archived" }
-                    : { followed: true }
-            if (changed.length > 0) mark(changed[0]!.session)
-            return result
-          }),
+          db
+            .update(Table)
+            .set({ state: "answered", answered_by: formID, time_closed: at })
+            .where(and(eq(Table.id, id), eq(Table.state, "open"), pointed))
+            .returning({ session: Table.sender_session })
+            .all()
+            .pipe(
+              Effect.orDie,
+              Effect.tap((rows) => Effect.sync(() => rows.length > 0 && mark(rows[0]!.session))),
+              Effect.map((rows) => rows.length > 0),
+            ),
         )
       })
 
-    const bound: Interface["bound"] = (sessionID) =>
-      state.userReady
-        ? db
-            .select({ id: Table.id, subject: Table.subject })
-            .from(Table)
-            .where(
-              and(
-                eq(Table.sender_session, sessionID),
-                eq(Table.state, "open"),
-                isNotNull(Table.followed_at),
-                unarchived,
-                pointed,
-              ),
-            )
-            .limit(1)
-            .get()
-            .pipe(Effect.orDie)
-        : Effect.succeed(undefined)
+    /** CP-ocp-123 4.4 step 1: who holds the submission's ID, read in one statement across transcript and inbox. */
+    const holder = (task: string, message: SessionMessage.ID) =>
+      db
+        .all<{ type: string; own: number; linked: number | null }>(
+          sql`SELECT m.type AS type, m.session_id = t.sender_session AS own,
+                     json_extract(m.data, '$.metadata.acf.origin.answers.task') = t.id AS linked
+                FROM session_message m, _acf_user_task t WHERE m.id = ${message} AND t.id = ${task}
+              UNION ALL
+              SELECT i.type, i.session_id = t.sender_session,
+                     json_extract(i.payload, '$.metadata.acf.origin.answers.task') = t.id
+                FROM session_inbox i, _acf_user_task t WHERE i.id = ${message} AND t.id = ${task}`,
+        )
+        .pipe(
+          Effect.orDie,
+          Effect.map((rows) => rows[0]),
+        )
 
     /**
-     * Closes exactly the task the reply was bound to; nothing selects a task here. `followed_at` stays as it is, so a
-     * withdrawn reply's task reopens as the active follow unless a newer follow cleared it (review R2). The message
-     * check makes a reply that committed a staged undo removing the task's message close nothing.
+     * CP-ocp-123 4.4 step 2: whether the session's staged undo, committed by this admission as by any prompt, would
+     * remove the task's call. Its boundary is normalized as the commit normalizes it (read only).
+     */
+    const undone = (row: Row) =>
+      Effect.gen(function* () {
+        const session = yield* base.store.get(row.sender_session)
+        const revert = session?.revert
+        if (revert === undefined) return false
+        const boundary = yield* ContextHandoverUnit.normalize(db, row.sender_session, revert.messageID)
+        if (boundary === undefined) return false
+        const call = yield* db
+          .select({ seq: SessionMessageTable.seq })
+          .from(SessionMessageTable)
+          .where(eq(SessionMessageTable.id, row.sender_message))
+          .get()
+          .pipe(Effect.orDie)
+        return call !== undefined && call.seq >= boundary.seq
+      })
+
+    /**
+     * CP-ocp-123 4.4: native admission does the rest, with its own wake; the changed event comes from the subscriber on
+     * the committed item (4.9), not from this fiber. A change to the session while the answer prepares is a named
+     * tradeoff (2.5), not guarded here.
      */
     const answer: Interface["answer"] = (input) =>
-      write((mark) =>
-        db
-          .update(Table)
-          .set({ state: "answered", answered_by: input.inboxID, time_closed: input.at })
-          .where(
-            and(
-              eq(Table.id, input.taskID as ID),
-              eq(Table.sender_session, input.sessionID),
-              eq(Table.state, "open"),
-              pointed,
-            ),
-          )
-          .returning({ id: Table.id })
-          .all()
-          .pipe(
-            Effect.orDie,
-            Effect.tap((rows) => Effect.sync(() => rows.length > 0 && mark(input.sessionID))),
-            Effect.map((rows) => rows.length > 0),
-          ),
-      )
+      Effect.gen(function* () {
+        const refused = (reason: NonNullable<AcfUserTasks.Answered["reason"]>): AcfUserTasks.Answered => ({
+          answered: false,
+          reason,
+        })
+        if (!state.userReady) return refused("gone")
+        // 1. A retry is this task's own answer in its own session, queued or delivered; anything else is a conflict.
+        if (input.messageID !== undefined) {
+          if (hooks?.answering) yield* hooks.answering({ messageID: input.messageID })
+          const held = yield* holder(input.id, input.messageID)
+          if (held !== undefined)
+            return held.type === "user" && Boolean(held.own) && Boolean(held.linked)
+              ? { answered: true }
+              : refused("conflict")
+        }
+        // 2. Preflight: refusals write nothing.
+        const found = yield* get(input.id)
+        if (found === undefined || found.status === "ended") return refused("gone")
+        if (found.source === "archived") return refused("archived")
+        if (found.status === "closed") return refused("closed")
+        if (found.waiting) return refused("waiting")
+        if (found.status === "answered") return refused("answered")
+        // The runner renders a `user` row from its skills' text, its text and its files; `agents` reach only metadata.
+        if (input.prompt.text.trim() === "" && !input.prompt.files?.length && !input.prompt.skills?.length)
+          return refused("empty")
+        if (yield* undone(found.row)) return refused("undone")
+        // 3. The user's message, under the submission's own ID, with the link the tag and the status read.
+        const at = yield* now
+        const origin = AcfOrigin.read(input.metadata) ?? { kind: "unknown", channel: AcfOrigin.channels.api, at }
+        const metadata = InterlinkOrigin.stamp(input.metadata, {
+          ...origin,
+          answers: { task: found.row.id, subject: found.row.subject },
+        })
+        const admitted = yield* base.sessions.prompt({
+          sessionID: found.row.sender_session,
+          ...(input.messageID === undefined ? {} : { id: input.messageID }),
+          ...input.prompt,
+          metadata,
+          ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
+        })
+        // Native reconciliation returned another item that took the ID first (v0.7 re-check S9).
+        if (admitted.type !== "user" || AcfOrigin.read(admitted.payload.metadata)?.answers?.task !== found.row.id)
+          return refused("conflict")
+        return { answered: true }
+      })
 
-    /** Archived still counts: a reopened task in an archived session stays hidden until it is unarchived. */
-    const reopen: Interface["reopen"] = (sessionID, inboxID) =>
-      write((mark) =>
-        db
-          .update(Table)
-          .set({ state: "open", answered_by: null, time_closed: null })
-          .where(
-            and(
-              eq(Table.answered_by, inboxID),
-              eq(Table.sender_session, sessionID),
-              eq(Table.state, "answered"),
-              sessionExists,
-              pointed,
-            ),
+    const touched: Interface["touched"] = (sessionID) =>
+      Effect.gen(function* () {
+        if (!state.userReady) return
+        const any = yield* db
+          .select({ id: Table.id })
+          .from(Table)
+          .where(eq(Table.sender_session, sessionID))
+          .limit(1)
+          .get()
+          .pipe(Effect.orDie)
+        if (any !== undefined) yield* publish(sessionID)
+      })
+
+    /**
+     * CP-ocp-125 (audit M1): one read of the delivered message by its key, for its stored link. Delivery keeps the
+     * inbox item's ID as its message's, and only a linked answer changes what History shows, so any other delivery
+     * publishes nothing. Not filtered by the listed tasks: a delivery can move an answer into History.
+     */
+    const delivered: Interface["delivered"] = (sessionID, messageID) =>
+      Effect.gen(function* () {
+        if (!state.userReady) return
+        const [found] = yield* db
+          .all<{ task: string | null }>(
+            sql`SELECT json_extract(data, '$.metadata.acf.origin.answers.task') AS task FROM session_message
+                  WHERE id = ${messageID} AND session_id = ${sessionID} AND type = 'user'`,
           )
-          .returning({ id: Table.id })
-          .all()
-          .pipe(
-            Effect.orDie,
-            Effect.tap((rows) => Effect.sync(() => rows.length > 0 && mark(sessionID))),
-            Effect.map((rows) => rows.length > 0),
-          ),
-      )
+          .pipe(Effect.orDie)
+        if (typeof found?.task === "string") yield* publish(sessionID)
+      })
 
     /**
      * C13: open User Tasks across the service whose session exists unarchived and whose message exists, newest first,
-     * with each session's title and project. One read; none before the first User Task. A task whose source is archived
-     * or gone is left out without any write.
+     * with each session's title and project; CP-ocp-125 4.2: with History, the recently ended ones, from the same
+     * read. One deferred read transaction over two candidate sets, so both sections see one snapshot and a task is in
+     * at most one; none before the first User Task. A task whose source is archived or gone is left out of the open
+     * list without any write.
      */
     const list: Interface["list"] = () =>
       state.userReady
         ? db
-            .select({ row: Table, title: SessionTable.title, projectID: SessionTable.project_id })
-            .from(Table)
-            .innerJoin(SessionTable, and(eq(SessionTable.id, Table.sender_session), isNull(SessionTable.time_archived)))
-            .where(and(eq(Table.state, "open"), pointed))
-            .orderBy(desc(Table.time_created))
-            .all()
+            .transaction(
+              () =>
+                Effect.all([db.all<Candidate>(sql.raw(HistorySql.open)), db.all<Candidate>(sql.raw(HistorySql.ended))]),
+              { behavior: "deferred" },
+            )
             .pipe(
               Effect.orDie,
-              Effect.map((rows) => ({
-                enabled: true,
-                tasks: rows.map((found) => ({
-                  id: found.row.id,
-                  sessionID: found.row.sender_session,
-                  projectID: found.projectID,
-                  title: found.title ?? undefined,
-                  sender: found.row.sender_identity ?? undefined,
-                  messageID: found.row.sender_message,
-                  callID: found.row.sender_call,
-                  subject: found.row.subject,
-                  created: found.row.time_created,
-                  followed: found.row.followed_at ?? undefined,
-                })),
-              })),
+              Effect.map(([open, pool]) => {
+                const tasks: AcfUserTasks.Task[] = []
+                const ended: AcfUserTasks.Ended[] = []
+                for (const row of [...open, ...pool]) {
+                  const found = classify(row)
+                  if (found === undefined) continue
+                  if (found.type === "open")
+                    tasks.push(waits.has(row.id) ? { ...found.task, waiting: true as const } : found.task)
+                  else ended.push(found.ended)
+                }
+                return { enabled: true, tasks, recent: recent(ended) }
+              }),
             )
         : Effect.succeed(closedList)
 
@@ -507,14 +727,16 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
       ready: () => state.userReady,
       byCall,
       send,
+      waiting,
+      settle,
       get,
       own,
       list,
       close,
-      follow,
-      bound,
       answer,
-      reopen,
+      touched,
+      announce: publish,
+      delivered,
     } satisfies Interface
   })
 
@@ -525,12 +747,15 @@ export const disabled: Interface = {
   ready: () => false,
   byCall: () => Effect.succeed(undefined),
   send: () => Effect.die(new Error("Interlink is disabled")),
+  // CP-ocp-123 4.3: nothing is ever waiting.
+  waiting: { begin: () => Effect.void, end: () => Effect.void, has: () => false },
+  settle: () => Effect.succeed(false),
   get: () => Effect.succeed(undefined),
   own: () => Effect.succeed(none),
   list: () => Effect.succeed(closedList),
   close: () => Effect.succeed({ type: "not-open", state: "ended" }),
-  follow: () => Effect.succeed({ followed: false, reason: "disabled" }),
-  bound: () => Effect.succeed(undefined),
-  answer: () => Effect.succeed(false),
-  reopen: () => Effect.succeed(false),
+  answer: () => Effect.succeed({ answered: false, reason: "disabled" }),
+  touched: () => Effect.void,
+  announce: () => Effect.void,
+  delivered: () => Effect.void,
 }

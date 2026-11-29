@@ -119,9 +119,15 @@ test("family rows appear while a contact read is unresolved; off never makes a c
 test("opening Shell does not start the window's contact map even when Interlink is enabled", async () => {
   const fake = contactMapFixture()
   await using app = await open(fake, "shell")
-  await app.waitForFrame((frame) => frame.includes("No running shell commands") && frame.includes("Sessions   Shell"))
+  await app.waitForFrame(
+    (frame) => frame.includes("No running shell commands") && frame.includes("Sessions   User Activity   Shell"),
+  )
   expect(fake.calls.contacts).toBe(0)
   expect(headerReads(fake)).toEqual([])
+  // CP-ocp-125: User Activity, between Shell and the tree, doesn't start it either.
+  app.mockInput.pressTab({ shift: true })
+  await app.waitForFrame((frame) => frame.includes("User Activity is off"))
+  expect(fake.calls.contacts).toBe(0)
   app.mockInput.pressTab({ shift: true })
   await app.waitForFrame((frame) => frame.includes("Interlink · Z history (120)"))
   expect(fake.calls.contacts).toBe(1)
@@ -170,7 +176,7 @@ test("new committed contacts and reconnect refresh membership, attention promote
   await app.waitForFrame((frame) => !frame.includes("History 000") && frame.includes("History 001"))
   expect(fake.calls.contacts).toBe(before + 2)
   app.mockInput.pressEscape()
-  await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
   app.events.emit(receipt(interlinkIDs.root, "ses_newafterclosedHHHHHHHH", 8) as never)
   await app.renderOnce()
   expect(fake.calls.contacts).toBe(before + 2)
@@ -189,7 +195,7 @@ test("a late read from a disposed window cannot replace the next window's map", 
   try {
     await app.waitForFrame(() => fake.calls.contacts === 1)
     app.mockInput.pressEscape()
-    await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+    await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
     fake.removed.add(fake.history[0]!.id)
     app.mockInput.pressKey("F6")
     await app.waitForFrame((frame) => frame.includes("Interlink · Z history (1)") && frame.includes("History 001"))
