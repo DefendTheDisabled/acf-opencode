@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from "bun:test"
 import { randomUUID } from "node:crypto"
-import { mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises"
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import files, { mkdir, mkdtemp, open, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -193,6 +194,161 @@ test("a short read is not the end of the file", async () => {
   expect(await capped(complete.length)).toBe("dead")
   expect(await capped(7)).toBe("dead")
   expect(prototype.read).toBe(original)
+})
+
+// Runs `change` and records whether it failed, so a fixture change that did not happen cannot pass as an `unknown`.
+function attempt(change: () => void, failures: unknown[]) {
+  try {
+    change()
+  } catch (error) {
+    failures.push(error)
+  }
+}
+
+// Runs the real process query, after `change` has altered the file at the moment the query is made.
+async function queried(file: string, pid: number, change: () => void) {
+  const original = process.kill
+  const failures: unknown[] = []
+  process.kill = ((target: number, signal?: number | NodeJS.Signals) => {
+    if (target === pid) attempt(change, failures)
+    return original.call(process, target, signal)
+  }) as typeof process.kill
+  const answer = await registrationLiveness(file).finally(() => {
+    process.kill = original
+  })
+  expect(failures).toEqual([])
+  return answer
+}
+
+// A new service publishes as the writer does: a temporary file renamed onto the path.
+function publish(file: string, text: string) {
+  return () => {
+    writeFileSync(file + ".tmp", text)
+    renameSync(file + ".tmp", file)
+  }
+}
+
+test("a registration replaced while its PID is queried is unknown, and dead when left alone", async () => {
+  const pid = await ended()
+  const file = await place(registration(pid))
+  expect(await queried(file, pid, () => {})).toBe("dead")
+  expect(await queried(file, pid, publish(file, registration(process.pid)))).toBe("unknown")
+  expect(readFileSync(file, "utf8")).toBe(registration(process.pid))
+  // The same bytes renamed onto the path are another file.
+  await writeFile(file, registration(pid))
+  expect(await queried(file, pid, publish(file, registration(pid)))).toBe("unknown")
+  await writeFile(file, registration(pid))
+  expect(await queried(file, pid, () => unlinkSync(file))).toBe("unknown")
+  expect(existsSync(file)).toBe(false)
+  await writeFile(file, registration(pid))
+  expect(await queried(file, pid, () => {})).toBe("dead")
+})
+
+test("a registration replaced after it is read again is unknown", async () => {
+  // The replacement lands once the second read's file is closed, before the path's last check.
+  const pid = await ended()
+  const file = await place(registration(pid))
+  const probe = await open(file, "r")
+  const prototype: { close: () => Promise<void> } = Object.getPrototypeOf(probe)
+  await probe.close()
+  const original = prototype.close
+  const replaced = async (change: () => void) => {
+    const armed: boolean[] = []
+    const failures: unknown[] = []
+    prototype.close = async function (this: unknown) {
+      await original.call(this)
+      if (armed.length === 1) attempt(change, failures)
+      if (armed.length > 0) armed.push(true)
+    }
+    const answer = await queried(file, pid, () => armed.push(true)).finally(() => {
+      prototype.close = original
+    })
+    expect(failures).toEqual([])
+    expect(armed.length).toBe(2)
+    return answer
+  }
+  expect(await replaced(publish(file, registration(process.pid)))).toBe("unknown")
+  expect(readFileSync(file, "utf8")).toBe(registration(process.pid))
+  await writeFile(file, registration(pid))
+  expect(await replaced(() => {})).toBe("dead")
+  expect(prototype.close).toBe(original)
+})
+
+test("a second read that fails is unknown, though the path still names the file", async () => {
+  const pid = await ended()
+  const file = await place(registration(pid))
+  const real = files.open
+  const run = async (fail: boolean) => {
+    const opens: boolean[] = []
+    files.open = (async (path: string, flags?: string | number, mode?: number) => {
+      opens.push(fail && opens.length === 1)
+      if (opens[opens.length - 1] === true) throw Object.assign(new Error("too many open files"), { code: "EMFILE" })
+      return real(path, flags, mode)
+    }) as typeof files.open
+    const answer = await queried(file, pid, () => {}).finally(() => {
+      files.open = real
+    })
+    return { answer, opens }
+  }
+  const refused = await run(true)
+  // The second open was the one refused, and the file was left as it was.
+  expect(refused.opens).toEqual([false, true])
+  expect(readFileSync(file, "utf8")).toBe(registration(pid))
+  expect(refused.answer).toBe("unknown")
+  const control = await run(false)
+  expect(control.opens).toEqual([false, false])
+  expect(control.answer).toBe("dead")
+  expect(files.open).toBe(real)
+})
+
+test("a registration rewritten in place while its PID is queried is unknown", async () => {
+  const pid = await ended()
+  const file = await place(registration(pid))
+  expect(await queried(file, pid, () => writeFileSync(file, registration(process.pid)))).toBe("unknown")
+  expect(readFileSync(file, "utf8")).toBe(registration(process.pid))
+  await writeFile(file, registration(pid))
+  expect(await queried(file, pid, () => {})).toBe("dead")
+})
+
+test("a rewrite the file's identity does not show is caught by its bytes", async () => {
+  // On Windows an in-place rewrite within one clock tick can leave the size and every time unchanged. Here every open
+  // file and the path's last check report the first identity seen, and the rewrite keeps the length, so only the bytes
+  // differ.
+  const pid = await ended()
+  const before = registration(pid)
+  const after = registration(process.pid)
+  const length = Math.max(before.length, after.length)
+  const file = await place(before.padEnd(length))
+  const probe = await open(file, "r")
+  const prototype: { stat: (options?: { bigint?: boolean }) => Promise<unknown> } = Object.getPrototypeOf(probe)
+  await probe.close()
+  const stat = prototype.stat
+  const lstat = files.lstat
+  const freeze = () => {
+    const seen: unknown[] = []
+    const first = (result: unknown) => {
+      if (seen.length === 0) seen.push(result)
+      return seen[0]
+    }
+    prototype.stat = async function (this: unknown, options?: { bigint?: boolean }) {
+      return first(await stat.call(this, options))
+    }
+    files.lstat = (async (path: string, options?: { bigint?: boolean }) =>
+      options?.bigint === true ? first(await lstat(path, { bigint: true })) : lstat(path)) as typeof files.lstat
+  }
+  const thaw = () => {
+    prototype.stat = stat
+    files.lstat = lstat
+  }
+  freeze()
+  const rewritten = await queried(file, pid, () => writeFileSync(file, after.padEnd(length))).finally(thaw)
+  expect(rewritten).toBe("unknown")
+  await writeFile(file, before.padEnd(length))
+  freeze()
+  const unchanged = await queried(file, pid, () => {}).finally(thaw)
+  expect(unchanged).toBe("dead")
+  expect(prototype.stat).toBe(stat)
+  expect(files.lstat).toBe(lstat)
 })
 
 test("a registration without a PID is unknown", async () => {
