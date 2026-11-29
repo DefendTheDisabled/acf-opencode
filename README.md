@@ -215,9 +215,9 @@ and, for a User Task, when it was sent and how long ago. Choosing a task opens i
 **Interlink: User Task to the user** entry, with the agent's full explanation directly below it, and puts the prompt in
 reply mode: a line above the prompt names the task, and the next message you send, files included, is your answer. Esc
 leaves reply mode. An answer sent while the agent is busy is accepted, and reaches the agent as any message sent then
-would. The agent that assigned a task can also cancel it. The list ends with *Completed*, the recently ended User Tasks, and the
-Sessions window's *User Activity* view lists what you typed, and your answers on User Task forms, across all sessions,
-newest first. [User Tasks in detail](docs/acf/interlink.md#user-tasks) covers the rest.
+would. The agent that assigned a task can also cancel it. The list ends with *Completed*, the recently ended User
+Tasks, and the Sessions window's *User Activity* view lists what you typed, and your answers on User Task forms, across
+all sessions, newest first. [User Tasks in detail](docs/acf/interlink.md#user-tasks) covers the rest.
 
 _In development: Interlink networking._ Its design is approved, and its first phase is being built: it will link
 separate OpenCode homes on one computer, over loopback with mutual TLS. A home is a set of configuration, data and state
@@ -230,14 +230,14 @@ _On by default in the full TUI, with no switch; it replaces upstream's bottom pa
 need to see what each is doing and which one is waiting for you. Upstream's bottom panel lists either the running or the
 inactive subagents of a session, up to five rows high. The Sessions window shows the session tree, from the top session
 through its agents' tasks and subagents, ordered by recent activity, and marks sessions with a permission request or
-question waiting for you. Its other views list the background shell commands of the session and its subagents, and the
-current session's terminals. From the window you can interrupt a shell command, a running subagent, or the subagents
-still running under an idle one; session rows follow the same interrupt rules as the prompt
-([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)). With `session.pending_asks` on in `cli.json`, the notice
-banner above the prompt can show pending permission requests and session questions. In a top session's view, the banner
-leaves out requests and questions from that session and its known subagents, since that view's own prompt area shows
-them; in a subagent's view, the banner can include those from its own family too. Choose a permission request to answer
-it here, or a question to open its family's top session view.
+question waiting for you. Its other views list what you typed across all sessions (*User Activity*, see _Interlink_),
+the background shell commands of the session and its subagents, and the current session's terminals. From the window
+you can interrupt a shell command, a running subagent, or the subagents still running under an idle one; session rows
+follow the same interrupt rules as the prompt ([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)). With
+`session.pending_asks` on in `cli.json`, the notice banner above the prompt can show pending permission requests and
+session questions. In a top session's view, the banner leaves out requests and questions from that session and its
+known subagents, since that view's own prompt area shows them; in a subagent's view, the banner can include those from
+its own family too. Choose a permission request to answer it here, or a question to open its family's top session view.
 
 ![The Sessions window in the full TUI](docs/images/TUI-session-tree-view.png)
 
