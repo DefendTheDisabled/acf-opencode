@@ -194,8 +194,14 @@ check(
     // Invalid, and not the same: after the verdict the judged file is gone, or the path can no longer be observed.
     // Neither is "present", and each says what was seen, with its code.
     for (const [then, said] of [
-      ["removed", "held a registration that disappeared while it was judged"],
-      ["denied", "could not be observed again after it was judged (EACCES)"],
+      [
+        "removed",
+        "changed while it was judged: the registration judged was gone afterwards, so the gone-process verdict cannot be matched to the file at that path",
+      ],
+      [
+        "denied",
+        "could not be observed again after it was judged (EACCES), so the gone-process verdict cannot be matched to the file at that path",
+      ],
     ] as const) {
       await fs.writeFile(local, recorded(ended.pid))
       let seen = 0

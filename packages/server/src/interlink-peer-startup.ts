@@ -215,18 +215,24 @@ export async function requireNoRegistration(state: string, names: RecoveryTarget
     const file = path.join(state, name)
     const before = await observed(file)
     if (before.type === "absent") continue
-    const unobserved = (observation: string) =>
+    const unobserved = (observation: string, consequence: string) =>
       new OperatorError(
-        `The target's service registration path ${JSON.stringify(file)} ${observation}, so neither its absence nor a gone process could be established and this home is not proved stopped. Check that path and its service by hand, then retry; this helper stops nothing and removes no registration.`,
+        `The target's service registration path ${JSON.stringify(file)} ${observation}, so ${consequence} and this home is not proved stopped. Check that path and its service by hand, then retry; this helper stops nothing and removes no registration.`,
       )
-    if (before.type === "unobserved") throw unobserved(`could not be observed (${before.code})`)
+    if (before.type === "unobserved")
+      throw unobserved(
+        `could not be observed (${before.code})`,
+        "neither its absence nor a gone process could be established",
+      )
     // The reader never rejects: anything it cannot judge is "unknown", which refuses.
     const dead = (await registrationLiveness(file)) === "dead"
     const after = dead ? await observed(file) : undefined
-    // Judged gone, then no longer there or no longer observable: the verdict's file cannot be confirmed either way.
-    if (after?.type === "absent") throw unobserved("held a registration that disappeared while it was judged")
+    // Judged gone, then no longer there or no longer observable: the verdict cannot be matched to the file at the path.
+    const unmatched = "the gone-process verdict cannot be matched to the file at that path"
+    if (after?.type === "absent")
+      throw unobserved("changed while it was judged: the registration judged was gone afterwards", unmatched)
     if (after?.type === "unobserved")
-      throw unobserved(`could not be observed again after it was judged (${after.code})`)
+      throw unobserved(`could not be observed again after it was judged (${after.code})`, unmatched)
     if (!dead || after?.type !== "present" || after.key !== before.key)
       throw new OperatorError(
         `The target's service registration ${JSON.stringify(file)} is present, and the process it records is not proved gone, so this home is not proved stopped. If its service is running, stop it through its own lifecycle procedure, then retry; this helper stops nothing and removes no registration. A registration it cannot judge (not a regular file, unreadable, not in a registration's shape, naming a process this account may not query, or replaced while it was judged) refuses the same way: check that file and its service by hand.`,
