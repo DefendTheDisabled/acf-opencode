@@ -51,6 +51,81 @@ afterEach(() => {
 })
 
 describe("run interactive runtime", () => {
+  test("ACF CP-ocp-122: the interrupt key's step chooses the session-only interrupt or the branch stop", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    const ui = createFooterApiFixture()
+    const lifecycle = defer<LifecycleInput>()
+    const registered = defer<void>()
+    const owns: Array<boolean | undefined> = []
+    const interrupted = defer<void>()
+    stubCatalogLists(client, { providers: [catalogProvider("test", "Provider")], models: [] })
+    spyOn(client.session, "get").mockResolvedValue({ agent: "build" } as never)
+    spyOn(client.message, "list").mockResolvedValue({ data: [], cursor: {} } as never)
+    const transport: SessionTransport = {
+      runPromptTurn: async () => {},
+      admitPromptTurn: async () => {},
+      waitForIdle: async () => {},
+      interruptActiveTurn: async (own) => {
+        owns.push(own)
+        if (owns.length === 3) interrupted.resolve()
+      },
+      selectSubagent() {},
+      replayOnResize: async () => false,
+      close: async () => {},
+    }
+    const task = runInteractiveDeferredMode(
+      {
+        host: host(),
+        sdk: client,
+        directory: "/tmp",
+        agent: undefined,
+        model: undefined,
+        variant: undefined,
+        files: [],
+        target: async () => ({
+          sessionID: "ses_two_step",
+          agent: "build",
+          model: { providerID: "test", modelID: "first" },
+          variant: undefined,
+          resume: true,
+          location: { directory: "/tmp", project: { id: "project", directory: "/tmp", canonical: "/tmp" } },
+        }),
+      },
+      {
+        createRuntimeLifecycle: async (input) => {
+          lifecycle.resolve(input)
+          return {
+            footer: ui.api,
+            onResize: () => () => {},
+            refreshTheme() {},
+            setTitle() {},
+            resetForReplay: async () => {},
+            close: async () => {},
+          }
+        },
+        streamTransport: Promise.resolve({
+          createSessionTransport: async () => {
+            registered.resolve()
+            return transport
+          },
+          formatUnknownError: String,
+        }),
+      },
+    )
+    try {
+      const input = await lifecycle.promise
+      await registered.promise
+      input.onInterrupt?.("session")
+      input.onInterrupt?.("subagents")
+      input.onInterrupt?.("branch")
+      await interrupted.promise
+      expect(owns).toEqual([true, false, false])
+    } finally {
+      ui.api.close()
+      await task
+    }
+  })
+
   test("Mini with role profiles off ignores selection acknowledgments instead of changing its native state", async () => {
     const client = OpenCode.make({ baseUrl: "https://opencode.test" })
     const ui = createFooterApiFixture()

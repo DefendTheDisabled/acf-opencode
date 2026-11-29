@@ -128,15 +128,16 @@ const input = (
 const observe = <T extends object>(value: T, queries: SQL[]): T =>
   new Proxy(value, {
     get(target, key) {
+      // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding: the property is chosen at run time.
       const method = Reflect.get(target, key, target)
       if (typeof method !== "function") return method
       return (...args: unknown[]) => {
-        const result = Reflect.apply(method, target, args)
+        const result = method.apply(target, args)
         if (key === "get" || key === "all")
           return Effect.sync(() => {
-            const getSQL = Reflect.get(target, "getSQL")
-            if (typeof getSQL !== "function") throw new Error("Observed terminal without getSQL")
-            queries.push(Reflect.apply(getSQL, target, []))
+            if (!("getSQL" in target) || typeof target.getSQL !== "function")
+              throw new Error("Observed terminal without getSQL")
+            queries.push(target.getSQL())
           }).pipe(Effect.andThen(result))
         return result &&
           typeof result === "object" &&

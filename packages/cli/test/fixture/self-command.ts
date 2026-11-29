@@ -2,11 +2,16 @@ import os from "node:os"
 import path from "node:path"
 import { selfCommand } from "../../src/util/process"
 
+declare global {
+  /** Set by self-command-preload.ts when a forwarded --preload runs. */
+  var acfSelfCommandPreload: boolean | undefined
+}
+
 // Prints selfCommand() after leaving the start folder, as the TUI does when it changes to the project.
 const mode = process.argv[2]
 const extension = path.extname(process.execPath)
 if (mode === "report") {
-  console.log(JSON.stringify({ preloaded: Reflect.get(globalThis, "acfSelfCommandPreload") === true, cwd: process.cwd() }))
+  console.log(JSON.stringify({ preloaded: globalThis.acfSelfCommandPreload === true, cwd: process.cwd() }))
   process.exit(0)
 }
 if (mode === "node") process.execPath = path.join(path.dirname(process.execPath), "node" + extension)

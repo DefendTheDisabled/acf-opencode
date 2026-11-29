@@ -39,6 +39,8 @@ import { ContextOwnership } from "@opencode/core/acf/context/ownership"
 import { ContextHandover } from "@opencode/core/acf/context/handover"
 import { ContextStore } from "@opencode/core/acf/context/store"
 import { ContextFixture } from "./acf/context/fixture"
+import { registerCacheAnchorTests } from "./acf/context/cache-anchor-runner"
+import { registerWithdrawTests } from "./acf/notice/withdraw-runner"
 import { template as contextTemplate } from "./acf/context/suite"
 import { Database } from "@opencode/core/database/database"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -806,7 +808,7 @@ const setup = Effect.gen(function* () {
   })
 })
 
-type Scenario = Effect.Success<typeof setup>
+export type Scenario = Effect.Success<typeof setup>
 
 const rebaselineSources = (s: Scenario) =>
   Instructions.make({
@@ -847,6 +849,7 @@ const legacyInstructionNotice = (s: Scenario) =>
 const scenario = (
   name: string,
   body: (s: Scenario) => Effect.gen.Return<void, unknown, Layer.Success<typeof layer> | Scope.Scope>,
+  timeout?: number,
 ) =>
   it.effect(
     name,
@@ -854,7 +857,9 @@ const scenario = (
       const s = yield* setup
       return yield* body(s)
     }),
+    timeout,
   )
+export type RunScenario = typeof scenario
 
 describe("CP-ocp-097 pushed row labels", () => {
   const model = AnthropicMessages.route.model({ id: "claude-sonnet-4-5", provider: "fake" })
@@ -12057,3 +12062,16 @@ for (const probe of ["control", "read", "write"] as const)
       }
     }),
   )
+
+// CP-ocp-124: a plugin withdraws its own waiting stored notice, on this file's fixture.
+registerWithdrawTests({
+  scenario,
+  sessionID,
+  requestText,
+  userTexts,
+  incompleteStream,
+  providerUnavailable,
+  continuationRejected,
+})
+
+registerCacheAnchorTests({ scenario, sessionID })

@@ -726,6 +726,27 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
         }),
       ),
     )
+    // ACF: CP-ocp-122. The interrupt above also stops every subagent running under the session; this one leaves running
+    // those the session is not waiting on.
+    .add(
+      HttpApiEndpoint.post("session.interruptOwn", "/api/experimental/session/:sessionID/interrupt-own", {
+        params: { sessionID: Session.ID },
+        query: { resume: BooleanFromString.pipe(Schema.optional) },
+        success: Schema.Struct({
+          interrupted: Schema.Boolean.annotate({
+            description: "Whether an active execution owned by this OpenCode process was interrupted.",
+          }),
+        }).annotate({ identifier: "SessionInterruptOwnResponse" }),
+        error: SessionNotFoundError,
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "experimental.session.interruptOwn",
+          summary: "Interrupt only the session's own execution",
+          description:
+            "Experimental: may change without compatibility guarantees. Interrupt this session's own execution and leave running the subagents under it that it is not waiting on: their results are delivered to the session as usual and may start it again. A subagent call the session is waiting on is interrupted with it. Returns interrupted=true when an active execution was interrupted and false for the idle no-op. When resume=true, execution resumes pending steering input, subagent results included.",
+        }),
+      ),
+    )
     .add(
       HttpApiEndpoint.post("session.background", "/api/session/:sessionID/background", {
         params: { sessionID: Session.ID },

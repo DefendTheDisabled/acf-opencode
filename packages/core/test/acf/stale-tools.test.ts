@@ -750,15 +750,15 @@ it.effect("actual positive delta plan materializes candidates before PK recheck,
       const observe = <T extends object>(value: T): T =>
         new Proxy(value, {
           get(target, key) {
+            // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding: the property is chosen at run time.
             const method = Reflect.get(target, key, target)
             if (typeof method !== "function") return method
             return (...args: unknown[]) => {
               if (key === "all") {
-                const getter = Reflect.get(target, "getSQL")
-                if (typeof getter !== "function") throw new Error("Missing statement")
-                queries.push(Reflect.apply(getter, target, []))
+                if (!("getSQL" in target) || typeof target.getSQL !== "function") throw new Error("Missing statement")
+                queries.push(target.getSQL())
               }
-              const result = Reflect.apply(method, target, args)
+              const result = method.apply(target, args)
               return result &&
                 typeof result === "object" &&
                 (typeof result.from === "function" || typeof result.all === "function")
@@ -769,6 +769,7 @@ it.effect("actual positive delta plan materializes candidates before PK recheck,
         })
       const select = f.db.select
       const stub = spyOn(f.db, "select").mockImplementation((...args: unknown[]) =>
+        // oxlint-disable-next-line no-restricted-globals -- One stand-in for every overload of select forwards its arguments as given.
         observe(Reflect.apply(select, f.db, args)),
       )
       yield* Effect.gen(function* () {

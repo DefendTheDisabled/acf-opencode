@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { demand, record } from "./wire.ts"
 
-export const WINDOWS_ONLY = "Tracked viewers require Windows. On Linux use --headless or --async for tasks, or status --session for a native attach recipe."
+export const WINDOWS_ONLY = "Tracked viewers require Windows. Run without a requested viewer, or use status --session for a native Linux attach recipe."
 export function requireWindows(): void { demand(process.platform === "win32", WINDOWS_ONLY) }
 export class PowerShellPolicyError extends Error {
   constructor() { super("PowerShell script execution blocked by Group Policy") }
@@ -17,7 +17,7 @@ export function systemPowerShell(): string {
 export const powershellFile = (shell: string, script: string): string[] =>
   [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script]
 const PROOF = fileURLToPath(new URL("./launch/process-proof.ps1", import.meta.url))
-type Operation = "policy" | "process" | "listeners" | "snapshot" | "terminate" | "drive" | "acl"
+type Operation = "policy" | "process" | "listeners" | "snapshot" | "terminate" | "drive" | "acl" | "mkdir-private"
 const ascii = (value: unknown): string => JSON.stringify(value).replace(/[^\x00-\x7f]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)
 function systemEnvironment(shell: string): NodeJS.ProcessEnv {
   const system = dirname(dirname(dirname(shell)))
@@ -48,7 +48,8 @@ export async function windowsProof(operation: Operation, input: Record<string, u
   const abort = () => { if (!exited) child.kill() } // Only this probe's own handle; never a service PID.
   // A bounded fixture can exit while its ACL probe is pending. Do not leave that own child behind.
   const exitCleanup = () => { try { abort() } catch { /* process is already exiting */ } }
-  if (operation === "acl") process.once("exit", exitCleanup)
+  const directoryProbe = operation === "acl" || operation === "mkdir-private"
+  if (directoryProbe) process.once("exit", exitCleanup)
   bounded.addEventListener("abort", abort, { once: true })
   if (bounded.aborted) abort()
   try {
@@ -61,7 +62,7 @@ export async function windowsProof(operation: Operation, input: Record<string, u
     }
     return JSON.parse(stdout)
   } finally {
-    if (operation === "acl") process.removeListener("exit", exitCleanup)
+    if (directoryProbe) process.removeListener("exit", exitCleanup)
     bounded.removeEventListener("abort", abort)
     if (!exited) { child.kill(); await ended }
   }
@@ -71,6 +72,16 @@ export async function checkPowerShellPolicy(shell: string): Promise<void> {
 }
 
 type PrivateDirectory = { folder: string; protectedRoot: boolean }
+/** The probe inspected a folder and it does not qualify, as distinct from a probe that failed or returned unusable evidence. */
+export class WindowsPrivacyRefusal extends Error {}
+
+/** Create one leaf with its protected DACL in effect from creation. An existing entry is never changed. */
+export async function createPrivateWindowsDirectory(folder: string): Promise<void> {
+  const evidence = record(await windowsProof("mkdir-private", { folder }))
+  demand(evidence && Object.keys(evidence).length === 1 && Number.isInteger(evidence.code), "Windows private directory creation evidence unavailable")
+  if (evidence.code !== 0 && evidence.code !== 183) // ERROR_ALREADY_EXISTS: checked by the caller, like any existing folder.
+    throw new WindowsPrivacyRefusal(`cannot create a private Windows directory: ${folder}; Windows error ${evidence.code}`)
+}
 
 // Sample all requested boundaries in one bounded process, without sharing filesystem evidence across folders.
 // This is a cooperating-operator check, not a handle-bound defence against concurrent path replacement.
@@ -82,8 +93,8 @@ export async function requirePrivateWindowsDirectories(directories: readonly Pri
       "private directory must be an absolute local drive path")
     return { folder: folder.replace(/\//g, "\\").replace(/\\+$/, ""), protectedRoot }
   })
-  const unavailable = ({ folder, protectedRoot }: PrivateDirectory) => new Error(
-    `cannot prove a private Windows directory: ${folder}; require a local fixed NTFS/ReFS folder owned by you, with only your SID and SYSTEM allowed${protectedRoot ? " and inheritance disabled" : ""}`)
+  const unavailable = ({ folder, protectedRoot }: PrivateDirectory, Kind: new (message: string) => Error = Error) => new Kind(
+    `cannot prove a private Windows directory: ${folder}; require a local fixed NTFS/ReFS folder owned by you, with only your SID, SYSTEM and optionally built-in Administrators allowed${protectedRoot ? " and inheritance disabled" : ""}`)
   const evidence = await windowsProof("acl", { folders }, shell).catch((error: unknown) => {
     if (error instanceof PowerShellPolicyError) throw error
     throw directories.length === 1 ? unavailable(directories[0]!) :
@@ -93,8 +104,8 @@ export async function requirePrivateWindowsDirectories(directories: readonly Pri
   const refused = typeof result?.refused === "number" && Number.isInteger(result.refused) ? directories[result.refused] : undefined
   if (refused && result) {
     if (Object.keys(result).length === 2 && typeof result.otherSid === "string" && /^S-\d+(?:-\d+){2,15}$/.test(result.otherSid))
-      throw new Error(`not a private Windows directory: ${refused.folder}; its ACL allows ${result.otherSid}. Prepare a new owner/SYSTEM-only directory; do not change another folder's permissions.`)
-    throw unavailable(refused)
+      throw new WindowsPrivacyRefusal(`not a private Windows directory: ${refused.folder}; its ACL allows ${result.otherSid}. Prepare a new owner/SYSTEM-only directory; do not change another folder's permissions.`)
+    throw unavailable(refused, WindowsPrivacyRefusal)
   }
   demand(result && Object.keys(result).length === 1 && result.checked === directories.length,
     "private directory ownership, ACL or local drive could not be proved")

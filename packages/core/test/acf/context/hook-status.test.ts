@@ -72,7 +72,9 @@ const overBudget = (f: Fixture, hook: Hook) =>
         Effect.ensuring(
           Effect.sync(() => {
             if (original) Object.defineProperty(performance, "now", original)
-            if (!original) Reflect.deleteProperty(performance, "now")
+            // Without an own original, deleting the override uncovers the inherited method.
+            const own: { now?: unknown } = performance
+            if (!original) delete own.now
           }),
         ),
       )

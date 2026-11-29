@@ -42,6 +42,7 @@ import type {
 } from "./network/contract.js"
 import type { LabelSnapshot } from "./network/format.js"
 import type { LinkState, Readiness } from "./peer/scope.js"
+import type { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
 
 export type ID = SessionMessage.ID
 export type SessionID = SessionSchema.ID
@@ -57,6 +58,17 @@ export interface Settings {
   readonly bootStageMs: number
   /** ACF: CP-ocp-113 (2.13). The kernel's constants; not user-settable in phase 1, fields so tests can shorten them. */
   readonly peer: PeerSettings
+  /**
+   * Seams for CP-ocp-121's witnessed schedules (tests 3, 8, 12, 16 and 18); production never sets them. `counted` runs
+   * after a User Task send's per-turn count and before its insert, inside its transaction; `committed` runs after that
+   * transaction has committed and before `ready` is published; `admitted` runs when the subscriber's User Task step
+   * takes up an admitted terminal input, before it reads the input's binding.
+   */
+  readonly userTaskHooks?: {
+    readonly counted?: (input: { readonly callID: string; readonly count: number }) => Effect.Effect<void>
+    readonly committed?: (input: { readonly callID: string }) => Effect.Effect<void>
+    readonly admitted?: (input: { readonly inboxID: string }) => Effect.Effect<void>
+  }
 }
 
 /** ACF: CP-ocp-113 (2.13). Every duration is in milliseconds. */
@@ -754,6 +766,8 @@ export interface Interface {
   readonly remotePeers: Effect.Effect<readonly string[]>
   /** ACF: CP-ocp-113 (CP 2.16): a session's open tasks with other services, for the window's `peerTasks`. */
   readonly remoteView: (sessionID: SessionID) => Effect.Effect<readonly PeerTaskView[]>
+  /** CP-ocp-121: User Tasks, tasks whose recipient is the user. */
+  readonly userTasks: InterlinkUserTasks.Interface
 }
 
 /** A Stop's closure, in its two parts (§2.8 item 4). */

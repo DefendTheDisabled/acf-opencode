@@ -36,15 +36,16 @@ const it = testEffect(ContextFixture.layer)
 const observe = <T extends object>(value: T, queries: SQL[]): T =>
   new Proxy(value, {
     get(target, key) {
+      // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding: the property is chosen at run time.
       const method = Reflect.get(target, key, target)
       if (typeof method !== "function") return method
       return (...args: unknown[]) => {
-        const result = Reflect.apply(method, target, args)
+        const result = method.apply(target, args)
         if (key === "get" || key === "all")
           return Effect.sync(() => {
-            const getSQL = Reflect.get(target, "getSQL")
-            if (typeof getSQL !== "function") throw new Error("Observed terminal without SQL")
-            queries.push(Reflect.apply(getSQL, target, []))
+            if (!("getSQL" in target) || typeof target.getSQL !== "function")
+              throw new Error("Observed terminal without SQL")
+            queries.push(target.getSQL())
           }).pipe(Effect.andThen(result))
         return result &&
           typeof result === "object" &&
@@ -595,7 +596,7 @@ it.effect("two bounded lifecycle timeouts set failing, and only same-hook recove
   }),
 )
 
-it.effect("notice is stored once per non-active status, only with live records, and reused responses defer", () =>
+it.effect("F3 notice is stored once per episode, only with live records, and reused responses defer", () =>
   Effect.gen(function* () {
     const f = yield* setup()
     yield* f.commit({
@@ -624,7 +625,7 @@ it.effect("notice is stored once per non-active status, only with live records, 
     yield* f.commit({ records: [], state: { version: 1, blob: "later management" } })
     const revised = (yield* f.store.session(f.id))!
     expect(revised.revision).toBeGreaterThan(state.revision)
-    expect((yield* ContextNotice.store(f.db, f.bus, f.owners, revised, { reused: false })).status).toBe("stored")
+    expect((yield* ContextNotice.store(f.db, f.bus, f.owners, revised, { reused: false })).status).toBe("existing")
     if (first.status !== "stored") throw new Error("Expected the first stored notice")
     yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: f.id, to: first.row.id })
     yield* drain

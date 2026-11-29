@@ -923,11 +923,25 @@ test("session startup prompt is submitted exactly once", async () => {
   }
 })
 
-test("home startup prompt is submitted exactly once", async () => {
+/** The composer's lines in a frame: the bordered block that ends with the agent and model line. */
+const composerLines = (frame: string) => {
+  const lines = frame.split("\n")
+  const end = lines.findIndex((line) => line.includes("Build · Model Provider"))
+  const block: string[] = []
+  for (let index = end; index >= 0 && lines[index]!.includes("┃"); index--) block.unshift(lines[index]!)
+  return block.join("\n")
+}
+
+// ACF CP-ocp-104 2.1: no one typed the `--prompt` start-up message (a script may launch the terminal), so its request
+// names OpenCode's command line; what is then typed into the same window names the terminal. Home's prompt binding is
+// module state set once per process, so this is the package run's only home start-up test; the others run in their own
+// processes (launch-prompt.test.ts).
+test("home startup prompt is submitted exactly once, naming the command line, and typed text names the terminal", async () => {
   await using state = await tmpdir()
   const cwd = process.cwd()
   const location = { directory: cwd, project: { id: "project", directory: cwd, canonical: cwd } }
   const bodies: unknown[] = []
+  const routes: (string | null)[] = []
   const submitted = Promise.withResolvers<void>()
   let session: unknown
   await using setup = await createAppFixture({
@@ -956,6 +970,7 @@ test("home startup prompt is submitted exactly once", async () => {
       }
       if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
         bodies.push(await request.json())
+        routes.push(request.headers.get("x-acf-client"))
         submitted.resolve()
         return json({ data: {} })
       }
@@ -976,7 +991,103 @@ test("home startup prompt is submitted exactly once", async () => {
   await Bun.sleep(20)
   expect(bodies).toHaveLength(1)
   expect(bodies[0]).toMatchObject({ text: "HOME_READY" })
+  expect(routes).toEqual(["command-line"])
+
+  // The sent start-up message has left the focused composer: what is typed now starts a new draft.
+  await setup.waitForFrame(
+    (frame) =>
+      composerLines(frame) !== "" &&
+      !composerLines(frame).includes("HOME_READY") &&
+      !!setup.renderer.currentFocusedRenderable,
+  )
+  await setup.mockInput.typeText("TYPED")
+  setup.mockInput.pressEnter()
+  const deadline = Date.now() + 5_000
+  while (bodies.length < 2) {
+    if (Date.now() > deadline) throw new Error("the typed prompt was not submitted")
+    await Bun.sleep(10)
+  }
+  expect(bodies[1]).toMatchObject({ text: "TYPED" })
+  expect(routes).toEqual(["command-line", "tui"])
 })
+
+// ACF CP-ocp-104 2.1: the same for a start-up message sent into an existing session (`--session` with `--prompt`),
+// whether it is a prompt or a configured command.
+test.each([
+  { kind: "prompt", startup: "STARTUP" },
+  { kind: "command", startup: "/review STARTUP" },
+] as const)(
+  "a session start-up $kind names the command line, and text typed after it names the terminal",
+  async (input) => {
+    await using state = await tmpdir()
+    const cwd = process.cwd()
+    const location = { directory: cwd, project: { id: "project", directory: cwd, canonical: cwd } }
+    const sent: { type: string; text: string; client: string | null }[] = []
+    const session = {
+      id: "dummy",
+      title: "Demo session",
+      projectID: "project",
+      location: { directory: cwd },
+      agent: "build",
+      model: { providerID: "provider", id: "model" },
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: 0, updated: 0 },
+    }
+    await using app = await createAppFixture({
+      state: state.path,
+      args: { sessionID: "dummy", prompt: input.startup },
+      config: { animations: false, tabs: { mode: "off" } },
+      fetch: async (url, request) => {
+        if (url.pathname === "/api/location") return json(location)
+        if (url.pathname === "/api/fs/list") return json({ location, data: [] })
+        if (url.pathname === "/api/agent")
+          return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+        if (url.pathname === "/api/model")
+          return json({ location, data: [{ id: "model", providerID: "provider", name: "Model", variants: [] }] })
+        if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
+        if (url.pathname === "/api/command")
+          return json({ location, data: [{ name: "review", description: "Review the input" }] })
+        if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
+        const type = url.pathname.match(/^\/api\/session\/[^/]+\/(prompt|command)$/)?.[1]
+        if (type) {
+          const body = (await request.json()) as { text: string }
+          sent.push({ type, text: body.text, client: request.headers.get("x-acf-client") })
+          return type === "prompt" ? json({ data: {} }) : new Response(null, { status: 204 })
+        }
+        if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
+          return json({ data: [], cursor: {} })
+        if (/^\/api\/session\/[^/]+$/.test(url.pathname)) return json({ data: session })
+        return undefined
+      },
+    })
+    const until = async (check: () => boolean, what: string) => {
+      const deadline = Date.now() + 5_000
+      while (!check()) {
+        if (Date.now() > deadline) throw new Error(`${what} did not happen`)
+        await Bun.sleep(10)
+      }
+    }
+
+    await app.ready
+    await until(() => sent.length === 1, "the start-up message")
+    // The sent start-up message has left the focused composer: what is typed now starts a new draft.
+    await app.waitForFrame(
+      (frame) =>
+        composerLines(frame) !== "" &&
+        !composerLines(frame).includes("STARTUP") &&
+        !!app.renderer.currentFocusedRenderable,
+    )
+    await app.mockInput.typeText("TYPED")
+    app.mockInput.pressEnter()
+    await until(() => sent.length === 2, "the typed prompt")
+
+    expect(sent).toEqual([
+      { type: input.kind, text: "STARTUP", client: "command-line" },
+      { type: "prompt", text: "TYPED", client: "tui" },
+    ])
+  },
+)
 
 test.each([false, true])("uses the resolved launch directory for new prompts (fallback: %s)", async (fallback) => {
   await using state = await tmpdir()
@@ -1390,10 +1501,10 @@ test("ctrl+c dismisses autocomplete and shell mode before exiting", async () => 
 
 test.skipIf(process.platform === "win32").each(["manual", "select"] as const)(
   "selection copy and pane management respect %s mode in the prompt and terminal pane",
-    async (copy) => {
-      await using state = await tmpdir()
-      const setup = await createTestRenderer({ width: 100, height: 30, kittyKeyboard: true })
-      await setup.renderer.setupTerminal()
+  async (copy) => {
+    await using state = await tmpdir()
+    const setup = await createTestRenderer({ width: 100, height: 30, kittyKeyboard: true })
+    await setup.renderer.setupTerminal()
     setup.renderer.start()
     const ready = Promise.withResolvers<void>()
     const session = {
@@ -1989,9 +2100,7 @@ test("free usage limit offers OpenCode Go once per 24h, transitions Subscribe to
   setup.mockInput.pressEnter()
   await setup.waitForFrame((frame) => frame.includes("GOGO-1234"))
   expect(openSpy).toHaveBeenCalledWith("https://opencode.ai/go")
-  expect(oauthRequests).toEqual([
-    { methodID: "device", answer: { server: "https://opencode.ai/console" } },
-  ])
+  expect(oauthRequests).toEqual([{ methodID: "device", answer: { server: "https://opencode.ai/console" } }])
   const connectFrame = setup.captureCharFrame()
   expect(connectFrame).toContain("OpenCode Console account")
   expect(connectFrame).not.toContain("Enter Go API key")
@@ -2280,7 +2389,13 @@ test("free usage limit Subscribe handles mid-auth/mid-sync Escape, sync failure,
     created: 6,
     type: "session.step.started",
     durable: { aggregateID: session.id, seq: 6, version: 1 },
-    data: { sessionID: session.id, assistantMessageID: "msg_free_assistant_expired", agent: "build", model, started: 6 },
+    data: {
+      sessionID: session.id,
+      assistantMessageID: "msg_free_assistant_expired",
+      agent: "build",
+      model,
+      started: 6,
+    },
   })
   setup.events.emit({
     id: "evt_free_limit_expired_fail",

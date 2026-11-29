@@ -107,6 +107,7 @@ type ChildState = {
   description: string
   status: FooterSubagentTab["status"]
   background: boolean
+  call?: FooterSubagentTab["call"]
   title?: string
   lastUpdatedAt: number
   frames: Frame[]
@@ -189,6 +190,24 @@ function childSessionID(metadata: Record<string, unknown> | undefined) {
   return { sessionID, running: status === "running" }
 }
 
+// ACF: CP-ocp-122. The receipts of a call that returned while its child ran on in the background.
+const OUTLASTING_RECEIPTS = new Set(["started", "released", "joined-async"])
+
+// ACF: CP-ocp-122. The parent's latest evidence on a child from one of its subagent calls: `waited` while the call
+// runs, `outlasting` once it returned with one of those receipts. Anything else (a synchronous join, a call that ended
+// with its child or failed, a receipt it does not know) is no evidence, and replaces what came before. Whether the
+// child runs now comes from its execution events and the active map, never from a call.
+function nextCall(
+  call: "running" | "returned" | "failed",
+  childRunning: boolean,
+  receipt: unknown,
+): ChildState["call"] {
+  if (call === "running") return "waited"
+  return call === "returned" && childRunning && typeof receipt === "string" && OUTLASTING_RECEIPTS.has(receipt)
+    ? "outlasting"
+    : undefined
+}
+
 function tab(child: ChildState): FooterSubagentTab {
   return {
     sessionID: child.sessionID,
@@ -196,6 +215,7 @@ function tab(child: ChildState): FooterSubagentTab {
     description: child.description || child.title || "",
     status: child.status,
     background: child.background ? true : undefined,
+    call: child.call,
     title: child.title,
   }
 }
@@ -950,6 +970,11 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
     if (!child) return
     applyMeta(child, record(tool.state.input))
     if (tool.state.status === "completed" && found.running) child.background = true
+    child.call = nextCall(
+      tool.state.status === "running" ? "running" : tool.state.status === "completed" ? "returned" : "failed",
+      found.running,
+      record(tool.state.metadata)?.receipt,
+    )
     if (child.status === "running") {
       const running = found.running && (!active || found.sessionID in active)
       child.status = running ? "running" : "completed"
@@ -995,10 +1020,19 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
       const child = admitChild(found.sessionID)
       if (!child) return
       applyMeta(child, pending)
-      if (event.type === "session.tool.success" && found.running) {
-        child.background = true
-        child.status = "running"
-      }
+      child.call = nextCall(
+        event.type === "session.tool.progress"
+          ? "running"
+          : event.type === "session.tool.success"
+            ? "returned"
+            : "failed",
+        found.running,
+        record(event.data.metadata)?.receipt,
+      )
+      // ACF: CP-ocp-122. The call's report does not set the child running: the child's run can end before its
+      // parent publishes the result, so a report arriving after the child's own terminal event would bring a
+      // finished child back. Its execution events and the active map say whether it runs.
+      if (event.type === "session.tool.success" && found.running) child.background = true
       if (event.type === "session.tool.success" && !found.running && child.status === "running")
         child.status = "completed"
       touch(child, event.created)
@@ -1085,6 +1119,10 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
         // Reconnect can miss a child's settled event; the active map is the
         // authoritative live signal for still-running children.
         if (child.status === "running" && !(child.sessionID in next.active)) child.status = "completed"
+        // ACF: CP-ocp-122. And a known child it lists runs, whatever an earlier call's result settled it to: a child
+        // the parent sent in the background after a foreground run that finished. Events since the snapshot apply
+        // after hydration, in order.
+        if (child.status !== "running" && child.sessionID in next.active) child.status = "running"
         child.blockersHydrated = false
       }
       const descendants = [...children.values()]

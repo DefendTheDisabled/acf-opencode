@@ -77,6 +77,19 @@ update it if you move the checkout. This is skill discovery, not a change to nat
 `acf` runs OpenCode in the folder you are in, so `acf models`, `acf run` and a relative project path work on that
 folder.
 
+On Linux, `acf service stop` (and `restart`) need `lsof`: OpenCode uses it to confirm which process listens on the
+service's port, and without it refuses to stop the service. Do not use `acf upgrade` or its other name, `acf update`:
+from a clone it can install or update a separate copy of upstream OpenCode, but does not update ACF. To update, check
+out a newer release in your clone and install its packages, with ACF's service stopped.
+
+To add ACF's plugins to this home, follow each plugin's README and put its `plugins` entry in this home's
+`opencode.jsonc`, the file the registration step above created in the config folder that `acf debug paths` prints, while
+ACF's service is stopped (`acf service stop`); the next `acf` command that needs the service starts it with the plugin.
+Installed this way, ISC (InterSession Coordination, ACF's plugin for sessions that coordinate their work) also gives
+this home's terminal-interface windows its coordination console, on Windows and Linux. ISC's
+[README](https://github.com/DefendTheDisabled/intersession-coordination#install-on-acf-opencode) covers its setup, where
+the console appears and how to leave it out of a window.
+
 The Bun flags matter: `--config` makes Bun use this repository's settings rather than a project's `bunfig.toml`,
 `--preload` loads the terminal interface's Solid support (the function looks it up in the checkout each time), and
 `--no-env-file` and `--no-install` stop it from loading a project's `.env` file or installing packages. They do not stop

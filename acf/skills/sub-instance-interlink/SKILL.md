@@ -19,9 +19,9 @@ Use your host's native subagent delegation for ordinary same-service work and th
 
 ## OpenCode v2
 
-Use `oc-interlink-v2.ts` in this skill's directory (`$IL2`) with the `bunfig.toml` next to it (`$ILCFG`). It reaches a session by ID and never starts, restarts or stops an unowned home's service. For an owned scratch home, run the driver from the checkout you want to test and commit your source changes before launch. Run every command for that generation with the driver copy that created it, named in the receipt. See **Owned scratch homes** in `references/instance-lifecycle-v2.md`.
+Use `oc-interlink-v2.ts` in this skill's directory (`$IL2`) with its adjacent `bunfig.toml` (`$ILCFG`). It reaches a session by ID and never starts, restarts or stops an unowned home's service. For an owned scratch home, invoke the driver in the source tree you want to run; a launch receipt distinguishes clean, dirty and no-Git source. Use the exact driver copy in the receipt for that generation. See **Owned scratch homes** in `references/instance-lifecycle-v2.md`.
 
-In the PowerShell examples, set `$IL2` to the driver's absolute path and `$ILCFG` to `Join-Path (Split-Path -Parent $IL2) 'bunfig.toml'`; use Bun 1.4.4.
+In the PowerShell examples, set `$IL2` to the driver's absolute path and `$ILCFG` to `Join-Path (Split-Path -Parent $IL2) 'bunfig.toml'`. See [Source and Bun for local launches](references/instance-lifecycle-v2.md#source-and-bun-for-local-launches) for the Bun requirement.
 
 ```powershell
 bun "--config=$ILCFG" --no-env-file --no-install $IL2 send --session $SID '…'              # a message: taken in at the session's next step, busy or not
@@ -43,11 +43,11 @@ On a v2 home every agent shares the service's one password, so this boundary is 
 The server cannot enumerate arbitrary attached TUI clients or tell whether a user is reading an idle window. Safety comes from:
 
 1. **Exact target** — home + instance + generation, verified process/start/listener, and home and port locks; never port alone.
-2. **Who may stop it** — only the creator of a headless, unhanded-over `agent-task`, holding its own creating receipt while no nonreleased client remains on it, needs no ask. Recover that receipt from your own session history, never discovery or lease files. Every other managed case needs the user's yes and `--reason` alone, not `--owner`; if the user declared themselves unavailable, investigate whether to wait or act and report afterwards. Never ask the user to run a script or type confirmation. An unrecoverable handle follows the ask/unavailable rule.
+2. **Who may stop it** — only the creator of a headless, unhanded-over `agent-task`, holding its own creating receipt while no nonreleased client remains on it, needs no ask. Recover that receipt from your own session history, never discovery or lease files. Every other managed case needs the user's yes and `--reason 'user-approved: …'` alone, not `--owner`; the creator need not be the caller. If the user declared themselves unavailable, investigate whether to wait or act and report afterwards. Never ask the user to run a script or type confirmation. An unrecoverable handle follows the ask/unavailable rule.
 3. **In-use report** — open viewers, running sessions and unknown states are reported. Stopping over them requires the exact current items in `--accept`, `--accept-active` and `--accept-incomplete`; these grant no authority or bypass of identity/health.
 4. **Proof-based cleanup** — any agent may clear a positively dead record, or a dependency proved finished or whose client processes are proved dead, without asking. Cleanup kills nothing.
 
-Managed `watch` needs no handoff. Reuse returns `owner:null`; it grants no creator handle and does not reload changed config or plugins. An owned scratch home's handoff is permanent and stopping it afterwards takes `--reason`, even for its creator. The unavailable path uses `--reason 'user-unavailable: <declaration and why acting now serves the work>'`. Reasons are agent statements, not verified consent. Acceptance grants no authority or identity bypass; never kill a terminal host, process name or port range.
+Managed `watch` needs no handoff. Reuse returns `owner:null`; it grants no creator handle and does not reload changed config or plugins. An owned scratch home's handoff is permanent and stopping it afterwards takes `--reason`, even for its creator. The unavailable path uses `--reason 'user-unavailable: <declaration and why acting now serves the work>'`. Reasons are agent statements, not verified consent. Acceptance grants no authority or identity bypass; never kill a terminal host, process name or port range. OpenCode's own `service stop` stops the service registered under the invoking shell's `XDG_STATE_HOME` (or its default when unset), whatever home Interlink selects: from your agent shell, normally the service your own session runs on. On Windows it ends that process without a graceful shutdown.
 
 ## Identity in JSON session reads
 
@@ -85,7 +85,7 @@ On v2, scratch homes included, a busy session takes a message at its next step a
 
 ## Interrupt
 
-`interrupt --session <id>` stops that session's current turn, as OpenCode's interrupt key does. It exists for the user's console: **agents do not run it**, including on their own subagents, until native multi-caller provides that control. It stops no server and closes no window. V2 keeps queued prompts parked and may resume waiting steering input at once. `stopped` and `not-running` are observations, not proof of cause; `active` means activity was still observed after the request. On `unknown`, inspect before asking again. An interrupted turn can leave a `collect` unresolved and ISC's idle time unknown.
+`interrupt --session <id>` stops that session's current turn and its running subagents in one step through OpenCode's stable interrupt route. It exists for the user's console: **agents do not run it**, including on their own subagents, until native multi-caller provides that control. It stops no server and closes no window. V2 keeps queued prompts parked and may resume waiting steering input at once. `stopped` and `not-running` are observations, not proof of cause; `active` means activity was still observed after the request. On `unknown`, inspect before asking again. An interrupted turn can leave a `collect` unresolved and ISC's idle time unknown.
 
 ## Dev/test feedback loops
 
@@ -117,7 +117,7 @@ Before calling an interlinked session stalled, failed, or complete:
 
 Tracked viewers use Windows Terminal (`wt`), the default when no terminal option is set. If it is unavailable or the user's preference does not allow it, continue headless; do not open a substitute window.
 
-Managed scratch lifecycle and HTTP commands cover Windows and Linux (Ubuntu 24.04 on WSL2 with native Linux Bun 1.4.4). Tracked viewers, `watch`, `focus` and `repair-dependency` are Windows-only. On Linux use `--headless` or `--async` for a task: the ordinary synchronous task defaults to a managed watch and is unsupported there. An operator can attach a native client in their own Linux terminal as described in the reference; it is not a tracked viewer or evidence of an Interlink viewer acknowledgment or blocker. Linux retirement is graceful only: if exit cannot be proved, the generation stays held for its owner.
+Managed scratch lifecycle and HTTP commands cover Windows and Linux (Ubuntu 24.04 on WSL2 with native Linux Bun). Tracked viewers, `watch`, `focus` and `repair-dependency` are Windows-only. On Linux a synchronous task runs headless; an explicit request for a tracked viewer refuses. An operator can attach a native client in their own Linux terminal as described in the reference; it is not a tracked viewer or evidence of an Interlink viewer acknowledgment or blocker. Linux retirement is graceful only: if exit cannot be proved, the generation stays held for its owner.
 
 ## Error recovery
 

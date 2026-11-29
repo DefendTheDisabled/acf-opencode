@@ -4,7 +4,7 @@ import { tmpdir, userInfo } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, homeDirectory, readHome, scratchHome } from "../state.ts"
-import { requirePrivateWindowsDirectories, requirePrivateWindowsDirectory, systemPowerShell } from "../windows.ts"
+import { WindowsPrivacyRefusal, requirePrivateWindowsDirectories, requirePrivateWindowsDirectory, systemPowerShell } from "../windows.ts"
 
 const fixture = fileURLToPath(new URL("./loopback-model.ts", import.meta.url))
 const roots: string[] = []
@@ -167,11 +167,13 @@ test.skipIf(process.platform !== "win32")("Q4a production scratch privacy gates 
     writeFileSync(join(exposed, "test-root-owner.json"), "not JSON")
     writeFileSync(join(homeDirectory(exposed), "servers.json"), "also not JSON")
     await expect(scratchHome(exposed)).rejects.toThrow("its ACL allows S-1-1-0")
+    await expect(scratchHome(exposed)).rejects.toThrow("Run scratch-parent to prepare the work-folder default or verify an override.") // a refusal gets the pointer
     await expect(readHome(exposed)).rejects.toThrow("its ACL allows S-1-1-0")
     const inheritedBase = join(base, "unprotected base"), another = join(inheritedBase, "scratch")
     mkdirSync(inheritedBase); setupAcl({ action: "create", path: another }); mkdirSync(join(another, "home"))
     process.env[SCRATCH_ROOT_ENV] = another
     await expect(scratchHome(join(another, "home"))).rejects.toThrow("inheritance disabled")
+    await expect(scratchHome(join(another, "home"))).rejects.toThrow("Run scratch-parent to prepare the work-folder default or verify an override.")
     const exposedParent = join(base, "exposed parent"), protectedHome = join(exposedParent, "protected home")
     setupAcl({ action: "create", path: exposedParent })
     setupAcl({ action: "create", path: protectedHome })
@@ -189,10 +191,16 @@ test.skipIf(process.platform !== "win32")("a private-directory batch refuses an 
   const scopes = [{ folder: base, protectedRoot }, { folder: parent, protectedRoot }, { folder: home, protectedRoot: false }]
   await requirePrivateWindowsDirectories(scopes)
   const missing = join(parent, "missing home")
-  await expect(requirePrivateWindowsDirectories([...scopes.slice(0, -1), { folder: missing, protectedRoot: false }]))
-    .rejects.toThrow(`cannot prove a private Windows directory: ${missing};`)
-  await expect(requirePrivateWindowsDirectories(scopes, join(parent, "missing PowerShell.exe")))
-    .rejects.toThrow("probe did not complete the batch; no folder-specific evidence")
+  const refusal = await requirePrivateWindowsDirectories([...scopes.slice(0, -1), { folder: missing, protectedRoot: false }]).catch((error: unknown) => error)
+  expect((refusal as Error).message).toStartWith(`cannot prove a private Windows directory: ${missing};`)
+  expect(refusal).toBeInstanceOf(WindowsPrivacyRefusal) // the probe inspected the folder: a refusal
+  const failed = await requirePrivateWindowsDirectories(scopes, join(parent, "missing PowerShell.exe")).catch((error: unknown) => error)
+  expect((failed as Error).message).toContain("probe did not complete the batch; no folder-specific evidence")
+  expect(failed).not.toBeInstanceOf(WindowsPrivacyRefusal)
+  // One folder and a probe that never ran: the same text as a refusal, but not a refusal.
+  const single = await requirePrivateWindowsDirectories([scopes[2]!], join(parent, "missing PowerShell.exe")).catch((error: unknown) => error)
+  expect((single as Error).message).toStartWith(`cannot prove a private Windows directory: ${home};`)
+  expect(single).not.toBeInstanceOf(WindowsPrivacyRefusal)
 }, 20000)
 
 describe("explicit loopback fixture", () => {
@@ -379,6 +387,20 @@ describe("explicit loopback fixture", () => {
       expect(existsSync(portFile)).toBe(false)
     }
   }, 30000)
+
+  test.skipIf(process.platform !== "win32")("protected ACL permits built-in Administrators but not nearby built-in Users", async () => {
+    const directory = root()
+    setupAcl({ action: "allow", path: directory, sid: "S-1-5-32-544", rights: "Modify" })
+    const child = mkdtempSync(join(directory, "inherits-admin-"))
+    const before = JSON.parse(setupAcl({ action: "inspect", path: directory }))
+    expect(before.aces.some((ace: { sid: string; type: string }) => ace.sid === "S-1-5-32-544" && ace.type === "AccessAllowed")).toBe(true)
+    await expect(requirePrivateWindowsDirectory(directory)).resolves.toBeUndefined()
+    await expect(requirePrivateWindowsDirectory(child, false)).resolves.toBeUndefined()
+    expect(JSON.parse(setupAcl({ action: "inspect", path: directory }))).toEqual(before)
+    setupAcl({ action: "allow", path: directory, sid: "S-1-5-32-545", rights: "Modify" })
+    await expect(requirePrivateWindowsDirectory(directory)).rejects.toThrow("its ACL allows S-1-5-32-545")
+    await expect(requirePrivateWindowsDirectory(child, false)).rejects.toThrow("its ACL allows S-1-5-32-545")
+  }, 20000)
 
   test.skipIf(process.platform !== "win32")("refuses a shared run folder before invoking Bun.serve", async () => {
     const hook = join(testArea(), "intercept.js")

@@ -12,6 +12,7 @@ import type {
   CommitResult,
   FloorBatch,
   OwnsFacts,
+  Projection,
   RegisterInput,
 } from "@opencode/plugin/effect/acf-context"
 import type { Instance } from "@opencode/core/instance/service"
@@ -2011,5 +2012,299 @@ it.effect("an absent owner keeps the inactive notice and compaction advice witho
     expect(notices.map((row) => row.text)).toEqual([expected])
     expect(notices[0]!.text).toContain(compactionAdvice)
     for (const request of f.run.requests.slice(1)) expect(JSON.stringify(request)).toContain(expected)
+  }),
+)
+
+const status = (f: Rig) => f.store.session(f.session.id).pipe(Effect.map((state) => f.owners.status(state)))
+
+const floorThrows = (f: Rig) => {
+  f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+  f.overrides.floor = () => Effect.die("floor threw")
+}
+
+for (const gap of [false, true])
+  it.effect(`F1 an under-trigger answer breaks the consecutive floor failures; between throws=${gap}`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      yield* managed(f)
+      floorThrows(f)
+      f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: f.projects.length !== (gap ? 2 : 3) })
+      const statuses: ContextOwners.Status[] = []
+      for (const _ of [0, 1, 2]) {
+        yield* f.prompt()
+        statuses.push(yield* status(f))
+      }
+      expect(f.projects).toHaveLength(3)
+      expect(f.floors).toHaveLength(2)
+      expect(f.run.requests).toHaveLength(3)
+      expect(statuses).toEqual(gap ? ["active", "active", "active"] : ["active", "failing", "active"])
+    }),
+  )
+
+it.effect("F1 an unanswered project does not clear standing floor failures", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    floorThrows(f)
+    yield* f.prompt()
+    yield* f.prompt()
+    expect(yield* status(f)).toBe("failing")
+    f.overrides.project = () => Effect.die("no projection")
+    yield* f.prompt()
+    expect(f.projects).toHaveLength(3)
+    expect(f.floors).toHaveLength(2)
+    expect(yield* status(f)).toBe("failing")
+  }),
+)
+
+it.effect("F1 a timed-out project and its later answer cannot clear standing floor failures", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    floorThrows(f)
+    yield* f.prompt()
+    yield* f.prompt()
+    expect(yield* status(f)).toBe("failing")
+
+    const timed = yield* Deferred.make<void>()
+    const started = yield* Deferred.make<void>()
+    const proceed = yield* Deferred.make<void>()
+    const old = Promise.withResolvers<Projection>()
+    f.overrides.project = () =>
+      f.projects.length === 3
+        ? Deferred.succeed(timed, undefined).pipe(Effect.andThen(Effect.promise(() => old.promise)))
+        : Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(proceed)),
+            Effect.as({ figure: 1000, overTrigger: true }),
+          )
+    const timeout = yield* f.prompt().pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Deferred.await(timed)
+    yield* drain
+    yield* TestClock.adjust(HOOK_BUDGETS.project + 1)
+    yield* Fiber.join(timeout)
+    expect(f.run.requests).toHaveLength(3)
+    expect(f.floors).toHaveLength(2)
+    expect(yield* status(f)).toBe("failing")
+
+    const next = yield* f.prompt().pipe(Effect.forkChild({ startImmediately: true }))
+    yield* Deferred.await(started)
+    expect(f.projects).toHaveLength(4)
+    expect(f.projects[3]!.assistantMessageID).not.toBe(f.projects[2]!.assistantMessageID)
+    expect(f.run.requests).toHaveLength(3)
+    old.resolve({ figure: 1000, overTrigger: false })
+    yield* Effect.promise(() => old.promise)
+    // Flush the late Promise continuation without advancing the fresh attempt's virtual timeout.
+    yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+    expect(yield* status(f)).toBe("failing")
+    yield* Deferred.succeed(proceed, undefined)
+    yield* Fiber.join(next)
+    expect(f.run.requests).toHaveLength(4)
+    expect(f.floors).toHaveLength(3)
+    // The fresh project succeeded, leaving no project failure to mask a lost floor count.
+    expect(yield* status(f)).toBe("failing")
+  }),
+)
+
+it.effect("F1 an over-trigger answer on the floor-disabled re-render does not reset floor", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: true })
+    f.overrides.floor = (facts) => Effect.succeed({ commit: shorten(f, facts) })
+    f.overrides.preRender = () =>
+      Effect.sync(() => {
+        // The floor that opened this re-render succeeded. Seed the count after that success to probe only the
+        // disabled pass; otherwise a spurious reset would leave the already-empty count unchanged.
+        if (f.before.length !== 2) return
+        f.owners.failed(f.session.id, "floor")
+        f.owners.failed(f.session.id, "floor")
+      })
+    yield* f.prompt()
+    expect(f.floors).toHaveLength(1)
+    expect(f.projects).toHaveLength(2)
+    expect(f.projects[0]!.assistantMessageID).toBe(f.projects[1]!.assistantMessageID)
+    expect(f.prepared[0]!.floor).toEqual({ mode: "prepare", accepted: "commit" })
+    expect(f.run.requests).toHaveLength(1)
+    expect(yield* status(f)).toBe("failing")
+  }),
+)
+
+it.effect("F1 an under-trigger answer only clears the floor's count, not lifecycle failures", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    floorThrows(f)
+    yield* f.prompt()
+    yield* f.prompt()
+    f.owners.failed(f.session.id, "lifecycle")
+    f.owners.failed(f.session.id, "lifecycle")
+    f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: false })
+    yield* f.prompt()
+    expect(f.floors).toHaveLength(2)
+    expect(yield* status(f)).toBe("failing")
+    f.owners.succeeded(f.session.id, "lifecycle")
+    expect(yield* status(f)).toBe("active")
+  }),
+)
+
+for (const hook of ["preRender", "prepared"] as const)
+  it.effect(`F1 an under-trigger answer leaves a standing ${hook} failure`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      yield* managed(f)
+      floorThrows(f)
+      f.overrides[hook] = () => Effect.die(`${hook} threw`)
+      yield* f.prompt()
+      expect(yield* status(f)).toBe("active")
+      yield* f.prompt()
+      expect(yield* status(f)).toBe("failing")
+
+      f.overrides.project = () => Effect.succeed({ figure: 1000, overTrigger: false })
+      yield* f.prompt()
+      expect(f.floors).toHaveLength(2)
+      expect(hook === "preRender" ? f.before : f.prepared).toHaveLength(3)
+      expect(yield* status(f)).toBe("failing")
+
+      // Only the failed hook's own success recovers the session. Floor has not run again.
+      delete f.overrides[hook]
+      yield* f.prompt()
+      expect(f.floors).toHaveLength(2)
+      expect(hook === "preRender" ? f.before : f.prepared).toHaveLength(4)
+      expect(f.run.requests).toHaveLength(4)
+      expect(yield* status(f)).toBe("active")
+    }),
+  )
+
+const revision = (f: Rig) => f.store.session(f.session.id).pipe(Effect.map((state) => state!.revision))
+const commitState = Effect.fn(function* (f: Rig, value: number) {
+  const base = yield* revision(f)
+  const result = yield* f.commits.commit("icm", f.session.id, {
+    base,
+    author: { kind: "preparation" },
+    records: [],
+    state: { version: 1, blob: value },
+  })
+  expect(result.ok).toBe(true)
+  const next = yield* revision(f)
+  expect(next).toBeGreaterThan(base)
+  return next
+})
+const projectThrows = (f: Rig) => {
+  f.overrides.project = () => Effect.die("project threw")
+}
+const startFailure = Effect.fn(function* (f: Rig) {
+  projectThrows(f)
+  yield* f.prompt()
+  expect(yield* status(f)).toBe("active")
+  yield* f.prompt()
+  expect(yield* status(f)).toBe("failing")
+  yield* f.prompt() // The runner stores the notice on the next load, before it runs project again.
+})
+const markerKey = (row: SessionMessage.Synthetic) => SessionNotice.marker(row.metadata)?.key
+
+it.effect("F3 one failing notice survives seven real context commits", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    yield* startFailure(f)
+    const [notice] = yield* contextNotices(f)
+    expect(notice?.text).toBe(degraded)
+    const state = (yield* f.store.session(f.session.id))!
+    expect(markerKey(notice!)).toBe(`${state.enrolledSeq}:failing:${state.revision}:icm hook failed or timed out`)
+    for (const value of [1, 2, 3, 4, 5, 6, 7]) {
+      yield* commitState(f, value)
+      yield* f.prompt()
+      expect(yield* status(f)).toBe("failing")
+    }
+    expect(f.run.requests).toHaveLength(10)
+    expect((yield* contextNotices(f)).map((row) => row.id)).toEqual([notice!.id])
+    expect(JSON.stringify(f.run.requests.at(-1))).toContain(degraded)
+  }),
+)
+
+for (const commit of [false, true])
+  it.effect(`F3 recovery only announces re-entry after a revision change; new commit=${commit}`, () =>
+    Effect.gen(function* () {
+      const f = yield* setup()
+      yield* managed(f)
+      yield* startFailure(f)
+      const [first] = yield* contextNotices(f)
+      expect(first?.text).toBe(degraded)
+      delete f.overrides.project
+      yield* f.prompt() // A successful project restores active after the notice checks for this request.
+      expect(yield* status(f)).toBe("active")
+      yield* f.prompt() // The notice path must actually observe active, not merely sample it in the test.
+      const base = yield* revision(f)
+      const next = commit ? yield* commitState(f, 1) : base
+      yield* startFailure(f)
+      const notices = yield* contextNotices(f)
+      expect(notices[0]?.id).toBe(first!.id)
+      expect(notices.map((row) => row.text)).toEqual(commit ? [degraded, degraded] : [degraded])
+      expect(yield* revision(f)).toBe(next)
+      if (commit) expect(markerKey(notices[1]!)).toBe(markerKey(first!)!.replace(`:${base}:`, `:${next}:`))
+    }),
+  )
+
+it.effect("F3 a revert that removed the failing notice lets the runner store it again at the same key", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    yield* startFailure(f)
+    const [first] = yield* contextNotices(f)
+    expect(first?.text).toBe(degraded)
+    const base = yield* revision(f)
+    yield* f.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID: f.session.id, to: first!.id })
+    yield* drain
+    expect(yield* contextNotices(f)).toEqual([])
+    expect(yield* revision(f)).toBeGreaterThan(base)
+    expect(yield* status(f)).toBe("failing")
+    yield* f.prompt()
+    const notices = yield* contextNotices(f)
+    expect(notices.map((row) => row.text)).toEqual([degraded])
+    expect(notices[0]!.id).not.toBe(first!.id)
+    expect(markerKey(notices[0]!)).toBe(markerKey(first!))
+    expect(JSON.stringify(f.run.requests.at(-1))).toContain(degraded)
+  }),
+)
+
+it.effect("F3 a changed reason starts a new episode while the owner stays failing", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    yield* managed(f)
+    yield* startFailure(f)
+    const [first] = yield* contextNotices(f)
+    expect(first?.text).toBe(degraded)
+    const next = yield* commitState(f, 1)
+    // Set the second reason after ownership resolves, without changing the real failing-hook path.
+    const reason = "another preparation failure"
+    f.overrides.preRender = () => Effect.sync(() => f.owners.unavailable(f.session.id, reason))
+    yield* f.prompt()
+    yield* f.prompt()
+    expect(yield* status(f)).toBe("failing")
+    const state = (yield* f.store.session(f.session.id))!
+    const notices = yield* contextNotices(f)
+    expect(notices.map((row) => row.text)).toEqual([degraded, degraded.replace("icm hook failed or timed out", reason)])
+    expect(markerKey(notices[1]!)).toBe(`${state.enrolledSeq}:failing:${next}:${reason}`)
+  }),
+)
+
+it.effect("F3 a fresh owners instance with no intervening commit honors the stored notice key", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const registered = yield* managed(f)
+    yield* startFailure(f)
+    const [first] = yield* contextNotices(f)
+    expect(first?.text).toBe(degraded)
+    const base = yield* revision(f)
+    const input = f.owners.current()!.input
+    yield* registered.dispose()
+    const fresh = yield* ContextOwners.make()
+    yield* fresh.register(input.owner, input)
+    // Keep the runner's captured service object and synthetic DB, but use a genuinely fresh registry behind it.
+    Object.assign(f.owners, fresh)
+    expect(yield* status(f)).toBe("active")
+    yield* startFailure(f)
+    expect(yield* revision(f)).toBe(base)
+    expect((yield* contextNotices(f)).map((row) => row.id)).toEqual([first!.id])
   }),
 )

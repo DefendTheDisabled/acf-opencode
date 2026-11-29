@@ -9,6 +9,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path"
 import { type Build, type LaunchDescription, DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV,
   ensureStateRoot, noRedirect } from "../state.ts"
 import { linuxHost } from "../linux.ts"
+import { checkNativeBun } from "../source.ts"
 
 // A parent allocates and labels this root. An unset/relative value must not turn into cwd or a real home.
 export const TEST_ROOT = process.env[TEST_ROOT_ENV] ?? ""
@@ -17,6 +18,7 @@ if (!isAbsolute(TEST_ROOT)) throw new Error(`${TEST_ROOT_ENV} must name an absol
 export const PROJECT = join(TEST_ROOT, "projects", randomUUID(), "project")
 const ACTIVE_SCOPE = Symbol.for("acf.interlink.source-test.active-fixture-scope")
 const active = globalThis as unknown as Record<symbol, string | undefined>
+const checkout = resolve(dirname(DRIVER), "..", "..", "..")
 
 /** Isolate each test file's public control/scratch namespaces; always restore its caller's environment. */
 export function fixtureScope(name: string) {
@@ -40,7 +42,10 @@ export function fixtureScope(name: string) {
     const marker = record(JSON.parse(await readFile(join(TEST_ROOT, "test-root-owner.json"), "utf8")))
     if (!owner || marker?.owner_session !== owner || !marker.purpose || !marker.retention)
       throw new Error("marked fixture root owner, purpose and retention must match the parent")
-    if (Bun.version !== "1.4.4") throw new Error("release source tests require Bun 1.4.4")
+    const manifest = record(JSON.parse(await readFile(join(checkout, "package.json"), "utf8").catch(() => {
+      throw new Error("Run the shipped tests inside the fork checkout containing this skill and its root package.json")
+    })))
+    checkNativeBun(manifest?.packageManager, process.versions.bun, true)
     if (active[ACTIVE_SCOPE]) throw new Error("fixture suites share process.env; run test files serially or in separate processes")
     active[ACTIVE_SCOPE] = root
     previous = Object.fromEntries([...Object.keys(values), ...ambient].map((key) => [key, process.env[key]]))
@@ -58,7 +63,6 @@ export function fixtureScope(name: string) {
 
 /** Schema-valid placeholders, never executables or a private checkout. DRIVER remains the actual P entry. */
 export function fixtureBuild(): Build {
-  const checkout = resolve(dirname(DRIVER), "..", "..", "..")
   const packageDir = join(checkout, "packages", "cli")
   return { packageDir, entry: join(packageDir, "src", "index.ts"),
     preload: join(checkout, "node_modules", "@opentui", "solid", "scripts", "preload.js"), commit: "b".repeat(40) }
@@ -72,7 +76,7 @@ export function fixtureLaunch(scratch: string): LaunchDescription {
   const ss = process.platform === "linux" ? Bun.which("ss") : null
   if (process.platform === "linux" && !ss) throw new Error("Linux source-test prerequisite: executable ss on PATH")
   const linux = ss ? linuxHost(ss) : undefined // Real host identity is checked even with injected lifecycle effects.
-  return { version: 1, driver: DRIVER, bun, bunVersion: "1.4.4", git, powershell,
+  return { version: 1, driver: DRIVER, bun, bunVersion: Bun.version, git, powershell,
     path: [tools].join(delimiter), scratchRoot: scratch, ...(linux ? { linux } : {}) }
 }
 export const ROOT = "ses_fixture_root"

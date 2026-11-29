@@ -6,6 +6,7 @@ import type { SessionSchema } from "../../session/schema.js"
 import { InterlinkIdentity } from "./identity.js"
 import type { AcfInterlink } from "./service.js"
 import { InterlinkText } from "./text.js"
+import type { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
 
 // `session_status` (CP-ocp-103 §2.7): live state, read-only. It writes no row, admits no input and wakes no session.
 // Every list has a fixed cap and says how many it left out; there is no paging and no history browsing.
@@ -20,11 +21,14 @@ type Session = SessionSchema.Info
 export interface Caller {
   readonly sessionID: SessionSchema.ID
   /**
-   * Whether the caller may contact (and so see the workload of) a session: Allow or Ask, never asking. Without a
-   * profile only the bare agent resource is evaluated; with one, the full set a send would assert.
+   * Whether the caller may contact (and so see the workload of) a session: Allow or Ask, never asking. Without an
+   * identity only the bare agent resource is evaluated; with one, the full set a send would assert
+   * (`InterlinkIdentity.contact`). False for an agent that is not known.
    */
-  /** Whether the caller may contact this agent (and profile); false for an agent that is not known. */
-  readonly visible: (agent: string | undefined, profile?: AcfAgentIdentity.Profile) => Effect.Effect<boolean>
+  readonly visible: (
+    agent: string | undefined,
+    identity?: Pick<AcfAgentIdentity.Info, "profile" | "selectedModel">,
+  ) => Effect.Effect<boolean>
 }
 
 /**
@@ -40,16 +44,18 @@ const reach = Effect.fnUntraced(function* (service: AcfInterlink.Interface, call
     return session.agent === undefined ? undefined : { identity: yield* service.stored(session), cold: true }
   const read = yield* service.identify(session).pipe(Effect.option)
   const identity = read._tag === "Some" ? read.value.identity : yield* service.stored(session)
-  const known = identity.profile.state === "known" ? identity.profile : undefined
+  // A known profile, or a selected model outside the listed profiles (named by its model ID), extends the set a send
+  // asserts beyond the bare agent.
+  const full = identity.profile.state === "known" || InterlinkIdentity.unlistedModel(identity) !== undefined
   // The agent it runs as: the read's, else (an unread or incomplete catalog) its project's default, resolved natively in
   // its own Location (already loaded here); undefined when none resolves or the read fails, which `visible` refuses.
   const agent =
     identity.agentID ??
     (yield* service.agentOf(session).pipe(Effect.catchTag("AcfInterlink.Refused", () => Effect.succeed(undefined))))
-  // Already judged above only for the same stored bare agent with no profile known; otherwise judge what a send would
-  // assert. An unset agent is never taken as judged.
-  const judged = session.agent !== undefined && agent === session.agent && known === undefined
-  if (!judged && !(yield* caller.visible(agent, known))) return undefined
+  // Already judged above only for the same stored bare agent with no further resource; otherwise judge what a send
+  // would assert. An unset agent is never taken as judged.
+  const judged = session.agent !== undefined && agent === session.agent && !full
+  if (!judged && !(yield* caller.visible(agent, full ? identity : undefined))) return undefined
   // 2.1: a loaded Location with Interlink off; its sessions are not recipients.
   return { identity, cold: false, off: read._tag === "Some" && !read.value.on }
 })
@@ -134,6 +140,20 @@ const remoteParties = Effect.fnUntraced(function* (service: AcfInterlink.Interfa
   }
   return parties
 })
+/**
+ * CP-ocp-121 C11: the open User Tasks this session sent, in the `tasks()` header form; omitted when there are none. An
+ * archived session's tasks are hidden from the user's lists, and the header says so.
+ */
+const userTasks = (owned: InterlinkUserTasks.Owned, now: number) => {
+  if (owned.total === 0) return []
+  const shown = owned.items.length
+  return [
+    `Open User Tasks you sent: ${owned.total}${shown < owned.total ? ` (newest ${shown} shown)` : ""}; oldest opened ${ago(now, owned.oldest)}${owned.archived ? "; hidden from the user's lists while this session is archived" : ""}`,
+    ...owned.items.map(
+      (row) => `- ${row.id} · ${InterlinkText.quoted(row.subject)} · opened ${ago(now, row.time_created)}`,
+    ),
+  ]
+}
 
 const own = Effect.fnUntraced(function* (service: AcfInterlink.Interface, sessionID: SessionSchema.ID, now: number) {
   const view = yield* service.view(sessionID, { limit: OPEN_LIMIT })
@@ -155,6 +175,7 @@ const own = Effect.fnUntraced(function* (service: AcfInterlink.Interface, sessio
     ),
     // ACF: CP-ocp-113 (K 8.1): tasks sent to other services, the links line and revision 8.4's summary.
     ...(yield* service.remoteOwn(sessionID)),
+    ...userTasks(yield* service.userTasks.own(sessionID, OPEN_LIMIT), now),
     ...work(yield* service.work(sessionID), now),
     ...(yield* finished(service, sessionID, now)),
   ]
@@ -230,17 +251,21 @@ const active = Effect.fnUntraced(function* (
     if (seen === undefined || seen.off) return undefined
     const state = yield* condition(service, session, running)
     const identity = seen.identity
-    // An unknown profile is shown with its reason. A loaded project whose plugin or configuration scan is incomplete
-    // (CP-102's inventory guard) reads catalog-unavailable: told apart from a cold one, which is never loaded here.
+    // An unknown profile is shown with its reason, and a selected model outside the listed profiles by its ID. A loaded
+    // project whose plugin or configuration scan is incomplete (CP-102's inventory guard) reads catalog-unavailable:
+    // told apart from a cold one, which is never loaded here.
+    const unlisted = InterlinkIdentity.unlistedModel(identity)
     const profile = seen.cold
       ? " · profile not verified (project not loaded)"
       : identity.profile.state === "known"
         ? ` · profile ${identity.profile.alias}`
-        : identity.profile.state === "unknown"
-          ? identity.profile.reason === "catalog-unavailable"
-            ? " · profile not verified (project loaded, but its plugins or configuration did not load completely)"
-            : ` · profile not verified (${identity.profile.reason})`
-          : ""
+        : unlisted !== undefined
+          ? ` · model ${unlisted.id}, not a listed profile`
+          : identity.profile.state === "unknown"
+            ? identity.profile.reason === "catalog-unavailable"
+              ? " · profile not verified (project loaded, but its plugins or configuration did not load completely)"
+              : ` · profile not verified (${identity.profile.reason})`
+            : ""
     return `- ${InterlinkIdentity.label(identity)} · ${state} · last activity ${ago(now, updated(session))}${profile}`
   })
   // Every running record is read and shown: the running set is never truncated.
@@ -272,7 +297,31 @@ const active = Effect.fnUntraced(function* (
   ]
 })
 
+/**
+ * CP-ocp-121 C12: a User Task by its ID, for its sender's session only. Archived reads as hidden, gone as ended (§4.5).
+ */
+const userTask = (found: InterlinkUserTasks.Found, now: number) => {
+  const row = found.row
+  const state =
+    found.source === "gone"
+      ? "ended (its message or session no longer exists)"
+      : found.source === "archived" && row.state === "open"
+        ? "open (its session is archived: hidden from the user's lists until it is unarchived)"
+        : row.state
+  return [
+    `User Task ${row.id}: ${state}`,
+    `Opened ${ago(now, row.time_created)}${row.time_closed === null ? "" : ` · closed ${ago(now, row.time_closed)}`}`,
+    "Subject:",
+    row.subject,
+  ]
+}
+
 const task = Effect.fnUntraced(function* (service: AcfInterlink.Interface, caller: Caller, id: string, now: number) {
+  const user = yield* service.userTasks.get(id)
+  if (user !== undefined)
+    return user.row.sender_session === caller.sessionID
+      ? userTask(user, now)
+      : [`User Task ${user.row.id}: not visible; only the session that sent it may read it.`]
   const found = yield* service.row(id as AcfInterlink.ID)
   const row = found?.kind === "return" && found.task !== null ? yield* service.row(found.task) : found
   if (row === undefined || row.kind !== "task") {

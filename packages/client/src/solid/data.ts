@@ -45,8 +45,9 @@ import { Worktree } from "@opencode/schema/worktree"
 import { SessionID } from "@opencode/schema/session-id"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
+import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { Schema } from "effect"
-import { interlinkSessions } from "./interlink"
+import { interlinkSessions, userTaskRefresh } from "./interlink"
 import {
   isFormAlreadySettledError,
   isFormNotFoundError,
@@ -148,6 +149,8 @@ type Store = {
     // Pending forms keyed by owner: a session ID or the temporary "global" elicitation sentinel.
     form: Record<string, FormWithLocation[]>
     interlink: Record<string, AcfInterlinkView.Info>
+    // ACF CP-ocp-121 C16: open User Tasks across the service, one home-wide list.
+    userTasks: AcfUserTasks.List
   }
   project: {
     info: Record<string, Project>
@@ -291,6 +294,17 @@ export function createData(config: CreateDataInput) {
     })
   }
 
+  // ACF: CP-ocp-122. A subagent call's progress or result that lands while the session's transcript read is out can be
+  // overwritten by that read's older copy of the same row, and the interrupt key takes such calls as evidence once the
+  // transcript is current (`message.current`). Read again behind it, as a revert does: until a read has seen the call,
+  // the transcript is not current and the key keeps the branch stop. Other events leave the read alone.
+  function rereadAfterSubagentCall(sessionID: string, metadata: unknown) {
+    const key = `session.message:${sessionID}`
+    if (!isRecord(metadata) || typeof metadata.sessionID !== "string" || !sync.pending(key)) return
+    sync.invalidate(key)
+    refresh(() => result.session.message.sync(sessionID))
+  }
+
   // Runs `load` once a burst of same-key events goes quiet, so N events cost one refetch.
   const settling = new Map<string, ReturnType<typeof setTimeout>>()
   onCleanup(() => settling.forEach((timer) => clearTimeout(timer)))
@@ -318,6 +332,7 @@ export function createData(config: CreateDataInput) {
       permission: {},
       form: {},
       interlink: {},
+      userTasks: { enabled: false, tasks: [] },
     },
     project: {
       info: {},
@@ -354,12 +369,21 @@ export function createData(config: CreateDataInput) {
       refresh(() => result.session.interlink.sync(id))
     }
   }
+  // ACF CP-ocp-121 C16: the User Task list is read only while a consumer watches it, and a read whose revision changed
+  // while it ran is discarded rather than painted, as B5's view is.
+  let userTaskReaders = 0
+  let userTaskRevision = 0
   let activeUpdates: Map<string, DataSessionStatus | undefined> | undefined
   const pendingUpdates = new Map<string, Map<string, SessionInboxInfo | SessionInbox.Delivery | undefined>>()
   // ACF CP-ocp-104 §2.4 (review B-08): the `permission.asked` and `permission.replied` events for a session that arrive
   // while its permission list is being read, as the inbox read keeps its own (`pendingUpdates`). Only the current read
   // for a session records; it is dropped when that read ends, so nothing accumulates beyond one read.
   const permissionUpdates = new Map<string, Map<string, PermissionRequest | undefined>>()
+  // ACF CP-ocp-104 (asks-questions review M3): the same for a session's forms, mirroring the permission reader: the
+  // `form.created`, `form.replied` and `form.cancelled` events, and this client's own replies and cancels, that arrive
+  // while the session's form list is being read. Without them an older empty snapshot erased a question announced
+  // during the read, and the pending-asks command said nothing was waiting.
+  const formUpdates = new Map<string, Map<string, FormWithLocation | undefined>>()
 
   function setSessionActive(sessionID: string, status: DataSessionStatus) {
     activeUpdates?.set(sessionID, status)
@@ -409,6 +433,7 @@ export function createData(config: CreateDataInput) {
         if ((!isFormNotFoundError(error) && !isFormAlreadySettledError(error)) || error.id !== input.formID) throw error
       })
       .then(() => {
+        formUpdates.get(input.sessionID)?.set(input.formID, undefined)
         if (!removeForm(input.sessionID, input.formID, ref)) return
         result.session.form.invalidate(input.sessionID, ref)
         void result.session.form.sync(input.sessionID, ref).catch(() => undefined)
@@ -1283,6 +1308,7 @@ export function createData(config: CreateDataInput) {
         message.editTool(event.data.sessionID, event.data.assistantMessageID, event.data.id, (tool) => {
           if (tool.state.status === "running") tool.state.metadata = event.data.metadata
         })
+        rereadAfterSubagentCall(event.data.sessionID, event.data.metadata)
         return
       case "session.tool.success":
         message.editTool(event.data.sessionID, event.data.assistantMessageID, event.data.id, (tool) => {
@@ -1297,6 +1323,7 @@ export function createData(config: CreateDataInput) {
           if (event.data.native) tool.native = { ...tool.native, ...event.data.native }
           tool.time.completed = event.created
         })
+        rereadAfterSubagentCall(event.data.sessionID, event.data.metadata)
         return
       case "session.tool.failed":
         message.editTool(event.data.sessionID, event.data.assistantMessageID, event.data.id, (tool) => {
@@ -1545,6 +1572,7 @@ export function createData(config: CreateDataInput) {
         return
       case "form.replied":
       case "form.cancelled":
+        formUpdates.get(event.data.sessionID)?.set(event.data.id, undefined)
         removeForm(event.data.sessionID, event.data.id, event.location)
         return
     }
@@ -1606,6 +1634,7 @@ export function createData(config: CreateDataInput) {
         refreshLocation("vcs", result.location.vcs, location)
         break
       case "form.created":
+        formUpdates.get(event.data.form.sessionID)?.set(event.data.form.id, event.data.form)
         if (store.session.form[event.data.form.sessionID]?.some((form) => form.id === event.data.form.id)) break
         setStore("session", "form", event.data.form.sessionID, [
           ...(store.session.form[event.data.form.sessionID] ?? []),
@@ -1991,8 +2020,15 @@ export function createData(config: CreateDataInput) {
       // upsert that same ID with the server's payload. Server admission is
       // idempotent per ID, so retrying with the identical payload cannot
       // double-admit.
-      prompt(input: SessionPromptInput & { gate?: Promise<unknown>; prepare?: () => Promise<unknown> }) {
-        const { gate, prepare, ...request } = input
+      // ACF CP-ocp-104 2.1: `headers` applies to this request only, so a start-up message can name another route.
+      prompt(
+        input: SessionPromptInput & {
+          gate?: Promise<unknown>
+          prepare?: () => Promise<unknown>
+          headers?: RequestInit["headers"]
+        },
+      ) {
+        const { gate, prepare, headers, ...request } = input
         const id = request.id ?? SessionMessage.ID.create()
         // A retry may reuse an ID that is already rendered — and possibly
         // already durable. Admit optimistically only for new IDs so a failed
@@ -2026,7 +2062,7 @@ export function createData(config: CreateDataInput) {
           request.sessionID,
           async () => {
             await prepare?.()
-            return api().session.prompt({ ...request, id })
+            return api().session.prompt({ ...request, id }, headers === undefined ? undefined : { headers })
           },
           gate,
         ).catch((error) => {
@@ -2110,9 +2146,47 @@ export function createData(config: CreateDataInput) {
           sync.invalidate(`session.interlink:${sessionID}`)
         },
       },
+      // ACF CP-ocp-121 C16: the user's open User Tasks across the service.
+      userTasks: {
+        get() {
+          return store.session.userTasks
+        },
+        watch() {
+          if (userTaskReaders === 0) result.session.userTasks.invalidate()
+          userTaskReaders++
+          return () => {
+            userTaskReaders = Math.max(0, userTaskReaders - 1)
+          }
+        },
+        sync() {
+          return sync.run("user-tasks", async () => {
+            const version = userTaskRevision
+            const value = Schema.decodeUnknownSync(AcfUserTasks.List)(await api().experimental.interlink.userTasks())
+            if (version !== userTaskRevision) return
+            setStore("session", "userTasks", reconcile(value))
+          })
+        },
+        invalidate() {
+          userTaskRevision++
+          sync.invalidate("user-tasks")
+        },
+        // On the session's admission chain, so a reply typed after the click is prepared after the follow settles.
+        follow(sessionID: string, id: string) {
+          return sendAdmission(sessionID, async () =>
+            Schema.decodeUnknownSync(AcfUserTasks.Follow)(await api().experimental.interlink.userTaskFollow({ id })),
+          )
+        },
+      },
       message: {
         list(sessionID: string) {
           return store.session.message[sessionID] ?? []
+        },
+        // ACF: CP-ocp-122. Whether the session's transcript was read since the connection last came up, or the session
+        // was created on it, so events have kept it whole. A transcript held from an earlier connection may lack what
+        // happened while the stream was down; a disconnect clears this until the next read. Not reactive.
+        current(sessionID: string) {
+          const key = `session.message:${sessionID}`
+          return sync.has(key) && !sync.pending(key)
         },
         get(sessionID: string, messageID: string) {
           const messages = store.session.message[sessionID]
@@ -2336,11 +2410,26 @@ export function createData(config: CreateDataInput) {
               return
             }
             const started = deletionEpoch
-            const list = await api().session.form.list({ sessionID }).catch(evictMissing)
-            if ((deletedAt.get(sessionID) ?? 0) > started) return
-            // ACF: as for permissions, an empty reply over no forms writes nothing.
-            if (list.length === 0 && !store.session.form[sessionID]?.length) return
-            setStore("session", "form", sessionID, list)
+            // ACF CP-ocp-104 (asks-questions review M3): as the permission reader does, record the events that overtake
+            // this read (`formUpdates`). Only global forms are read without it; they belong to no session's list.
+            const updates = new Map<string, FormWithLocation | undefined>()
+            formUpdates.set(sessionID, updates)
+            try {
+              const list = await api().session.form.list({ sessionID }).catch(evictMissing)
+              if ((deletedAt.get(sessionID) ?? 0) > started) return
+              // A form created during the read joins the snapshot and one replied or cancelled during it leaves, once
+              // by ID.
+              const current = new Map<string, FormWithLocation>(list.map((form) => [form.id, form]))
+              updates.forEach((form, id) => {
+                if (form === undefined) current.delete(id)
+                else current.set(id, form)
+              })
+              // ACF: as for permissions, an empty reply over no forms writes nothing.
+              if (current.size === 0 && !store.session.form[sessionID]?.length) return
+              setStore("session", "form", sessionID, [...current.values()])
+            } finally {
+              if (formUpdates.get(sessionID) === updates) formUpdates.delete(sessionID)
+            }
           })
         },
         invalidate(sessionID: string, ref?: LocationRef) {
@@ -2503,6 +2592,17 @@ export function createData(config: CreateDataInput) {
       handleEvent(details)
       if (interlinkReaders.size > 0)
         refreshInterlink(details.type === "server.connected" ? undefined : interlinkSessions(details))
+      if (
+        userTaskReaders > 0 &&
+        userTaskRefresh(
+          details,
+          (sessionID) => store.session.userTasks.tasks.some((task) => task.sessionID === sessionID),
+          !sync.has("user-tasks") || sync.pending("user-tasks"),
+        )
+      ) {
+        result.session.userTasks.invalidate()
+        refresh(() => result.session.userTasks.sync())
+      }
     }),
   )
 

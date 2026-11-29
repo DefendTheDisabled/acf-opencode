@@ -104,6 +104,9 @@ const layer = Layer.effect(
     const config = yield* Config.Service
     const refused = new Map<string, Set<string>>()
     const canon = (value: string) => FSUtil.normalizePath(value)
+    // Whether a path is under system temp goes by its real path on every system: a link under temp (on Windows, also a
+    // junction) that leads out of it is checked as the outside path it reaches. On Windows canon already resolves it.
+    const real = (value: string) => (process.platform === "win32" ? canon(value) : FSUtil.resolve(value))
 
     const resolve = Effect.fn("FileAccess.resolve")(function* (input: ResolveInput) {
       const absolute = AbsolutePath.make(resolvePath(location.directory, input.path))
@@ -146,16 +149,28 @@ const layer = Layer.effect(
     ) {
       const roots =
         location.workspaceID === undefined && global.systemTmp !== undefined
-          ? { system: canon(global.systemTmp), scratch: canon(global.tmp) }
+          ? { system: real(global.systemTmp), scratch: real(global.tmp) }
           : undefined
       const reviewed: Target[] = []
       for (const target of targets) {
         if (!target.externalDirectory) continue
         const intent = options?.intent ?? "read"
-        const full = roots ? canon(target.absolute) : target.absolute
+        const full = roots ? real(target.absolute) : target.absolute
         if (roots && FSUtil.contains(roots.system, full)) {
-          // Read-only temp access skips only the external-directory gate, never the tool's own permission.
-          if (intent === "read") continue
+          // Read-only temp access skips the external-directory ask, never an explicit Deny (a configured rule or a
+          // plugin's evaluate hook) and never the tool's own permission. Unattended is cleared for this check so that
+          // an unattended run's unanswerable ask is not turned into a Deny here.
+          if (intent === "read") {
+            yield* permission
+              .assertNotDenied({
+                action: "external_directory",
+                resources: [target.externalDirectory.resource],
+                ...(metadata === undefined ? {} : { metadata }),
+                ...invocation(context),
+              })
+              .pipe(Effect.provideService(Permission.Unattended, undefined))
+            continue
+          }
           if (!FSUtil.contains(roots.scratch, full)) {
             const candidate = intent === "write" ? full : canon(target.externalDirectory.directory)
             const present = intent === "shell" && (yield* exists(candidate).pipe(Effect.orElseSucceed(() => false)))

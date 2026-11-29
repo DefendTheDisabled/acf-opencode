@@ -167,15 +167,15 @@ export const project = Effect.fn(function* (host: Host, input: Omit<CommitInput,
 export const observe = <T extends object>(value: T, queries: SQL[]): T =>
   new Proxy(value, {
     get(target, key) {
+      // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding: the property is chosen at run time.
       const method = Reflect.get(target, key, target)
       if (typeof method !== "function") return method
       return (...args: unknown[]) => {
-        const result = Reflect.apply(method, target, args)
+        const result = method.apply(target, args)
         if (key === "get" || key === "all")
           return Effect.sync(() => {
-            const getSQL = Reflect.get(target, "getSQL")
             const query = args[0]
-            if (typeof getSQL === "function") queries.push(Reflect.apply(getSQL, target, []))
+            if ("getSQL" in target && typeof target.getSQL === "function") queries.push(target.getSQL())
             else if (query && typeof query === "object" && "getSQL" in query && typeof query.getSQL === "function")
               queries.push(query.getSQL())
           }).pipe(Effect.andThen(result))

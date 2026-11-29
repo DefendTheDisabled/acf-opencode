@@ -6,6 +6,7 @@ import type { Model } from "@opencode/schema/model"
 import type { Permission } from "@opencode/schema/permission"
 import { Event } from "@opencode/schema/event"
 import { FSUtil } from "@opencode/util/fs-util"
+import { NoticeWithdraw } from "../acf/notice/withdraw.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
 import { Instance } from "../instance/service.js"
@@ -318,6 +319,7 @@ export const make = Effect.fn("Session.make")(function* () {
         delivery?: SessionInbox.Delivery
         resume?: boolean
       },
+      writer?: NoticeWithdraw.Writer,
     ) =>
       Effect.uninterruptible(
         Effect.gen(function* () {
@@ -337,11 +339,13 @@ export const make = Effect.fn("Session.make")(function* () {
             }),
             delivery: notice === undefined ? (input.delivery ?? "steer") : "steer",
           } satisfies SessionInbox.Item
+          const commit = notice && writer ? NoticeWithdraw.record(database.db, writer, inputID) : undefined
           const admit = admission
             .admit({
               id: inputID,
               sessionID,
               item: admittedInput,
+              commit,
             })
             .pipe(
               Effect.catchTag(
@@ -359,6 +363,7 @@ export const make = Effect.fn("Session.make")(function* () {
             Effect.gen(function* () {
               const existing = yield* SessionNotice.find(database.db, sessionID, notice)
               if (existing !== undefined) return existing
+              if (commit) yield* NoticeWithdraw.ensure(database.db)
               const admitted = yield* admit
               // An ID that already names other input is not this notice.
               const held = SessionNotice.marker(admitted.payload.metadata)

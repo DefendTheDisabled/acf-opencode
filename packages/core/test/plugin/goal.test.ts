@@ -1,8 +1,10 @@
 import { describe, expect } from "bun:test"
+import { sql } from "drizzle-orm"
 import { Deferred, Effect, Layer, Option, Schedule, Schema, Stream } from "effect"
+import path from "node:path"
 import { AIError, InvalidRequestError, LanguageModel, type LLMRequest } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM, compileRequest } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
@@ -25,16 +27,20 @@ import { offlineModels } from "../fixture/models"
 import { tmpdirScoped } from "../fixture/tmpdir"
 import { testEffect } from "../lib/effect"
 import { Bus } from "@opencode/core/bus"
+import { Database } from "@opencode/core/database/database"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
+import { Event } from "@opencode/schema/event"
+import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionNotice } from "@opencode/core/session/notice"
 
 const llmLayer = TestLLM.testLayer({ fallback: TestLLM.text("Working on it", "work") })
 // The serving model's user notice setting. Unset means the ACF default, "refuse" (CP-ocp-108).
 const setting: { requestOnly?: "allow" | "refuse" } = {}
+const nodes = LayerNode.group([Session.node, LocationServiceMap.node, Job.node, KV.node, Bus.node, Database.node, Global.node])
 const it = testEffect(
   Layer.merge(
     llmLayer,
-    AppNodeBuilder.build(LayerNode.group([Session.node, LocationServiceMap.node, Job.node, KV.node, Bus.node]), [
+    AppNodeBuilder.build(nodes, [
       Global.node.replace(tempGlobalLayer),
       offlineModels,
       Watcher.node.replace(Watcher.configured({ enabled: false })),
@@ -350,6 +356,30 @@ describe("goal plugin", () => {
       const sessions = yield* Session.Service
       const llm = yield* TestLLM.Test
       const summarize = (request: LLMRequest) => JSON.stringify(request.messages.at(-1)).includes("summar")
+      const bus = yield* Bus.Service
+      const db = (yield* Database.Service).db
+      const writers = new Array<{ plugin_id: string; source: string } | undefined>()
+      const enqueues = new Array<Event.Payload<typeof SessionEvent.InboxEnqueued>["data"]>()
+      yield* Effect.acquireRelease(
+        bus.listen((event) =>
+          Effect.gen(function* () {
+            if (event.type !== SessionEvent.InboxEnqueued.type) return
+            const { inboxID, sessionID, item } = (event as Event.Payload<typeof SessionEvent.InboxEnqueued>).data
+            if (sessionID !== session.id || item.type !== "synthetic") return
+            if (SessionNotice.marker(item.payload.metadata)?.producer !== GoalPlugin.Plugin.id) return
+            enqueues.push({ inboxID, sessionID, item })
+            const exists = yield* db.get(sql`SELECT name FROM sqlite_master WHERE name = '_acf_notice_writer'`)
+            // Observe while still pending: ordinary delivery deletes the writer record with the inbox row.
+            const writer = exists
+              ? yield* db.get<{ plugin_id: string; source: string }>(
+                  sql`SELECT plugin_id, source FROM _acf_notice_writer WHERE inbox_id = ${inboxID}`,
+                )
+              : undefined
+            writers.push(writer)
+          }).pipe(Effect.orDie),
+        ),
+        (unsubscribe) => unsubscribe,
+      )
       yield* serve((request) =>
         summarize(request) ? TestLLM.text("## Objective\n- Make CI green", "summary") : TestLLM.text("On it.", "work"),
       )
@@ -409,6 +439,72 @@ describe("goal plugin", () => {
       const both = yield* stored
       expect(both).toHaveLength(2)
       expect(new Set(both.map((item) => item.marker.key)).size).toBe(2)
+      // Compare the actual Goal requests across builds. Only fixture-generated names in receipts are pinned; the
+      // request body itself only pins fixture paths embedded in instructions and the shell tool description.
+      const bodies = yield* Effect.forEach([...carry, ...next], (request) =>
+        compileRequest(request).pipe(Effect.map((x) => x.body)),
+      )
+      const full = yield* sessions.messages({ sessionID: session.id, order: "asc" })
+      const relativeName = (name: string) => JSON.stringify(name).slice(1, -1)
+      const temporary = relativeName(session.location.directory)
+      const work = relativeName((yield* Global.Service).tmp)
+      const digest = (bytes: string) => ({
+        bytes: Buffer.byteLength(bytes),
+        sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+      })
+      expect(enqueues).toHaveLength(2)
+      const receipts = enqueues.map((event, index) => {
+        const row = full.find((message) => message.id === event.inboxID)
+        if (row?.type !== "synthetic" || event.item.type !== "synthetic") throw new Error("Goal notice was not stored")
+        expect(row.metadata).toEqual(event.item.payload.metadata)
+        const prefix = "reminder:goal-compacted:"
+        const marker = SessionNotice.marker(row.metadata)!
+        expect(marker.key.startsWith(prefix)).toBe(true)
+        const response = marker.key.slice(prefix.length)
+        expect(full.some((message) => message.type === "assistant" && message.id === response)).toBe(true)
+        const stable = (value: unknown) =>
+          JSON.stringify(value)
+            .replaceAll(relativeName(event.inboxID), `fixture-notice-${index}`)
+            .replaceAll(relativeName(session.id), "fixture-session")
+            .replaceAll(relativeName(response), `fixture-response-${index}`)
+        return { enqueue: digest(stable(event)), row: digest(stable({ ...row, time: { ...row.time, created: 0 } })) }
+      })
+      const wires = bodies.map((body) =>
+        JSON.stringify(body).replaceAll(temporary, "fixture-location").replaceAll(work, "fixture-work"),
+      )
+      const dir = process.env.CP124_PARITY_DIR
+      if (dir)
+        yield* Effect.promise(() =>
+          Bun.write(path.join(dir, "goal.json"), JSON.stringify({ wires, location: session.location.directory })),
+        )
+      console.log(`CP124 parity ${JSON.stringify({ mode: "goal", bodies: wires.map(digest), receipts })}`)
+      expect(writers).toEqual(
+        Array.from({ length: 2 }, () => ({ plugin_id: "opencode.goal", source: "builtin:opencode.goal" })),
+      )
+    }),
+  )
+
+  it.live("CP124 the built-in Plan plugin's unmarked reminder does not initialize the writer table", () =>
+    Effect.gen(function* () {
+      const session = yield* project()
+      const sessions = yield* Session.Service
+      yield* sessions.prompt({ sessionID: session.id, text: "Read and plan" })
+      yield* sessions.wait(session.id)
+      yield* Bus.Service.use((bus) =>
+        bus.publish(SessionEvent.AgentSelected, {
+          sessionID: session.id,
+          agent: Agent.ID.make("plan"),
+          previous: Agent.ID.make("build"),
+        }),
+      )
+      const waiting = (yield* eventually(sessions.inbox(session.id), (items) =>
+        items.some((item) => item.type === "synthetic" && item.payload.text.includes("You are in Plan mode")),
+      )).find((item) => item.type === "synthetic" && item.payload.text.includes("You are in Plan mode"))
+      expect(waiting?.type).toBe("synthetic")
+      if (waiting?.type !== "synthetic") throw new Error("Missing Plan reminder")
+      expect(SessionNotice.marker(waiting.payload.metadata)).toBeUndefined()
+      const db = (yield* Database.Service).db
+      expect(yield* db.get(sql`SELECT name FROM sqlite_master WHERE name = '_acf_notice_writer'`)).toBeUndefined()
     }),
   )
 

@@ -1,11 +1,12 @@
 // CP-int-016 Part L: focused tests of the Linux evidence adapter (v2/linux.ts).
 // The parser and decision cases run on any OS. The "live" group runs only on Linux, as an unprivileged user.
 import { describe, expect, test } from "bun:test"
-import { chmodSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { type AddressInfo, createServer } from "node:net"
-import { LINUX_ONLY, type ProcIo, type RawEpoch, type RootFacts, assertLinuxHost, assertPrivateLinuxRoot, coveringFileSystem, linuxEpoch,
-  linuxEpochFrom, linuxHost, linuxListeners, linuxProcess, parseLinuxCmdline, parseLinuxStat, parseSsListeners,
-  requirePrivateLinuxRoot, sampleLinuxProcess } from "../linux.ts"
+import { LINUX_ONLY, type FolderAboveFacts, LinuxScratchRefusal, missingScratchFolder, type ProcIo, type RawEpoch, type RootFacts, assertLinuxFolderAbove, assertLinuxHost,
+  assertPrivateLinuxRoot, coveringFileSystem, linuxEpoch, linuxEpochFrom, linuxFoldersAbove, linuxHost, linuxListeners, linuxProcess,
+  linuxRecordVerdict, parseLinuxCmdline, parseLinuxStat, parseSsListeners, requireLinuxFoldersAbove, requirePrivateLinuxRoot,
+  sampleLinuxProcess, writerEpochVerdict } from "../linux.ts"
 
 const PID = 1234, PARENT = 1200, START = 8675309, UID = 1000
 const NS = { pid: "pid:[4026531836]", net: "net:[4026531840]" }
@@ -199,23 +200,41 @@ describe("host epoch", () => {
     expect(() => linuxEpochFrom({ ...raw, pidNamespace: NS.net })).toThrow("namespace identity")
     expect(() => linuxEpochFrom({ ...raw, netNamespace: "net:[x]" })).toThrow("namespace identity")
   })
+  test("earlier boot is not a shorthand for a foreign same-boot namespace, owner, or malformed epoch", () => {
+    const now = linuxEpochFrom(raw), old = { ...now, bootId: "908274aa-9ac7-4b25-b804-a5630b341af3", pidNamespace: "pid:[1]", netNamespace: "net:[2]" }
+    const row = (epoch: typeof now) => `linux:${epoch.bootId}:${epoch.pidNamespace}:${epoch.netNamespace}:uid:${epoch.uid}`
+    expect(linuxRecordVerdict(now, now)).toBe("current")
+    expect(writerEpochVerdict(row(now), now)).toBe("current")
+    expect(linuxRecordVerdict(old, now)).toBe("earlier-boot")
+    expect(writerEpochVerdict(row(old), now)).toBe("earlier-boot")
+    for (const [other, reason] of [[{ ...now, pidNamespace: old.pidNamespace }, "pidNamespace"],
+      [{ ...now, netNamespace: old.netNamespace }, "netNamespace"], [{ ...old, uid: now.uid + 1 }, "uid"]] as const) {
+      expect(() => linuxRecordVerdict(other, now)).toThrow(reason)
+      expect(() => writerEpochVerdict(row(other), now)).toThrow(reason)
+    }
+    expect(() => linuxRecordVerdict({ ...old, bootId: "-".repeat(36) }, now)).toThrow("boot identity")
+    expect(() => writerEpochVerdict(row({ ...old, bootId: "-".repeat(36) }), now)).toThrow("epoch unavailable")
+  })
 })
 
 describe("private scratch root", () => {
-  const ROOT = "/var/tmp/acf-test-1000/scratch"
+  const ROOT = "/var/tmp/acf-1000/interlink/scratch"
   const facts: RootFacts = { real: ROOT, directory: true, uid: UID, mode: 0o40700, filesystem: 0xef53, mountType: "ext4" }
 
-  test("same ext-family magic is not ext4 proof: select the closest covering mount, not a lexical prefix", () => {
+  test("select the unique closest covering mount, not a lexical prefix or a particular ext release", () => {
     const root = "1 0 8:0 / / rw - ext4 /dev/sda rw\n"
     const filesystems = root + "2 1 8:1 / /var/tmp/with\\040space rw - ext3 /dev/sdb rw\n"
     expect(coveringFileSystem("/var/tmp/with space/private", filesystems)).toBe("ext3")
     expect(coveringFileSystem("/var/tmp/with spaces/private", filesystems)).toBe("ext4")
     expect(coveringFileSystem("/var/tmp/with space/private", filesystems + "3 1 8:2 / /var/tmp/with\\040space rw - ext4 /dev/sdc rw\n")).toBeUndefined()
     expect(coveringFileSystem("/var/tmp", filesystems + "truncated")).toBeUndefined()
-    expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mountType: "ext3" }, UID)).toThrow("ext4")
+    expect(coveringFileSystem("/var/tmp/with space/private", filesystems + "3 1 8:2 / /var/tmp/with\\040space rw - ext3 /dev/sdc rw\n")).toBe("ext3")
+    expect(coveringFileSystem("/var/tmp/with space/private", filesystems + "3 1 8:2 / /var/tmp/with\\040space rw - ext4 /dev/sdc rw\n" +
+      "4 1 8:2 / /var/tmp/with\\040space rw - ext3 /dev/sdc rw\n")).toBeUndefined()
+    expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mountType: "ext3" }, UID)).not.toThrow()
   })
   test("own 0700 directory on ext", () => { expect(() => assertPrivateLinuxRoot(ROOT, facts, UID)).not.toThrow() })
-  test("refuses shared, foreign, redirected, non-directory and non-ext roots", () => {
+  test("refuses shared, foreign, redirected and non-directory roots independently of the filesystem", () => {
     expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mode: 0o40750 }, UID)).toThrow("0700")
     expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mode: 0o40701 }, UID)).toThrow("0700")
     expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mode: 0o40500 }, UID)).toThrow("0700")
@@ -223,8 +242,60 @@ describe("private scratch root", () => {
     expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, real: "/srv/elsewhere/scratch" }, UID)).toThrow("canonical")
     expect(() => assertPrivateLinuxRoot("scratch", { ...facts, real: "scratch" }, UID)).toThrow("canonical")
     expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, directory: false }, UID)).toThrow("not a directory")
-    for (const filesystem of [0x01021994, 0x01021997, 0x794c7630, 0x6969]) // tmpfs, 9p (Windows drives), overlay, NFS
-      expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, filesystem }, UID)).toThrow("ext4")
+  })
+  test("local writable filesystem evidence is not a network, overlay or unknown mount", () => {
+    for (const [mountType, filesystem] of [["ext2", 0xef53], ["xfs", 0x58465342], ["btrfs", 0x9123683e], ["f2fs", 0xf2f52010],
+      ["tmpfs", 0x01021994]] as const) expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mountType, filesystem }, UID)).not.toThrow()
+    for (const [mountType, filesystem, reason] of [["9p", 0x01021997, "host or Windows drive"], ["overlay", 0x794c7630, "backing files"],
+      ["nfs4", 0x6969, "another kernel"], ["ceph", 0x00c36400, "another kernel"], ["fuse.sshfs", 0x65735546, "FUSE ownership"],
+      ["unknown-user-fs", 42, "cannot establish"], [undefined, 0xef53, "unknown or ambiguous"], ["xfs", 0xef53, "probe disagree"]] as const)
+      expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, mountType, filesystem }, UID)).toThrow(reason)
+  })
+  test("a Windows or host drive is refused for its filesystem before its owner or mode", () => {
+    // WSL's /mnt/c usually shows 0777 directories owned by the default user, or by root.
+    for (const mountType of ["9p", "drvfs"]) for (const change of [{ mode: 0o40777 }, { uid: 0 }, { uid: 0, mode: 0o40777 }])
+      expect(() => assertPrivateLinuxRoot(ROOT, { ...facts, ...change, mountType, filesystem: 0x01021997 }, UID)).toThrow("host or Windows drive")
+  })
+})
+
+describe("folders above the private scratch base", () => {
+  const LEVEL = "/var/tmp/acf-1000"
+  const facts: FolderAboveFacts = { directory: true, uid: UID, gid: UID, mode: 0o40755 }
+  test("every folder from the base's parent up to / is checked, nearest first", () => {
+    expect(linuxFoldersAbove(`${LEVEL}/interlink`)).toEqual([LEVEL, "/var/tmp", "/var", "/"])
+    expect(linuxFoldersAbove("/shared/me/interlink")).toEqual(["/shared/me", "/shared", "/"])
+    expect(linuxFoldersAbove("/interlink")).toEqual(["/"])
+    for (const base of ["/", "interlink", "/var/tmp/../interlink", "/var/tmp/./interlink", "/var//tmp/interlink", "/var/tmp/interlink/"])
+      expect(() => linuxFoldersAbove(base)).toThrow("absolute path below /")
+  })
+  test("passes when only this user or root can replace its entries", () => {
+    for (const mode of [0o40755, 0o40700, 0o40750, 0o40711]) expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, mode }, UID)).not.toThrow()
+    for (const mode of [0o40755, 0o41777, 0o41770, 0o40755 | 0o1000]) expect(() => assertLinuxFolderAbove("/var/tmp", { ...facts, uid: 0, mode }, UID)).not.toThrow()
+    expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, mode: 0o41777 }, UID)).not.toThrow() // others can write, but sticky
+  })
+  test("refuses a folder group or others can write without the sticky bit, another user's folder, and a symlink or non-directory", () => {
+    for (const mode of [0o40777, 0o40775, 0o40770, 0o40757, 0o40773, 0o40722]) expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, mode }, UID)).toThrow("not sticky")
+    expect(() => assertLinuxFolderAbove("/shared", { ...facts, uid: 0, mode: 0o40777 }, UID)).toThrow("/shared, above the scratch base, is writable by group or others and not sticky")
+    expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, uid: 1001 }, UID)).toThrow("owned by another user")
+    expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, uid: 1001, mode: 0o41777 }, UID)).toThrow("owned by another user")
+    expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, directory: false }, UID)).toThrow("symlink or not a directory")
+    for (const refusal of [() => assertLinuxFolderAbove(LEVEL, { ...facts, mode: 0o40777 }, UID), () => linuxFoldersAbove("interlink"),
+      () => assertPrivateLinuxRoot("/var/tmp/x", { real: "/var/tmp/x", directory: true, uid: UID, mode: 0o40700, filesystem: 0x01021997, mountType: "9p" }, UID)])
+      expect(refusal).toThrow(LinuxScratchRefusal) // a refusal, as distinct from a failed inspection
+    expect(missingScratchFolder(Object.assign(new Error("ENOENT"), { code: "ENOENT" }))).toBe(false) // only the walk and root checks mark one
+  })
+  test("only your own folder that only its group can write is offered chmod g-w, with its gid", () => {
+    const remedy = (path: string, gid: number) => `${path}, above the scratch base, is yours, but its group (gid ${gid}) can write it and it is not sticky`
+    for (const mode of [0o40775, 0o40770, 0o42775]) {
+      expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, gid: 1234, mode }, UID)).toThrow(remedy(LEVEL, 1234))
+      expect(() => assertLinuxFolderAbove(LEVEL, { ...facts, gid: 1234, mode }, UID)).toThrow(`run chmod g-w '${LEVEL}'`)
+    }
+    expect(() => assertLinuxFolderAbove("/srv/o'brien", { ...facts, mode: 0o40775 }, UID)).toThrow(`run chmod g-w '/srv/o'\\''brien'`)
+    // Root's group-writable folder (Debian's root:staff 2775 /usr/local), and your own folder others can write: no chmod offered.
+    for (const [uid, mode] of [[0, 0o42775], [0, 0o40775], [UID, 0o40777], [UID, 0o40757]] as const) {
+      const refusal = (() => { try { assertLinuxFolderAbove("/usr/local", { ...facts, uid, gid: 50, mode }, UID) } catch (error) { return (error as Error).message } })()
+      expect(refusal).toBe("/usr/local, above the scratch base, is writable by group or others and not sticky, so they could rename or replace the base below it.")
+    }
   })
 })
 
@@ -235,12 +306,25 @@ describe.skipIf(process.platform === "linux")("off Linux", () => {
     await expect(linuxProcess(process.pid)).rejects.toThrow(LINUX_ONLY)
     await expect(linuxListeners(4096, "/usr/bin/ss")).rejects.toThrow(LINUX_ONLY)
     await expect(requirePrivateLinuxRoot("/var/tmp")).rejects.toThrow(LINUX_ONLY)
+    await expect(requireLinuxFoldersAbove("/var/tmp/acf-1000/interlink")).rejects.toThrow(LINUX_ONLY)
   })
 })
 
 // Live checks against the real /proc and ss. They need iproute2's ss on PATH and an unprivileged user.
 describe.skipIf(process.platform !== "linux")("live Linux", () => {
   const ss = Bun.which("ss") ?? ""
+  // Spawn can return before /proc reflects exec. Sample every 10 ms for up to 1 s; lack of proof still fails.
+  async function waitForExec(pid: number, executable: string, budgetMs = 1_000) {
+    const deadline = performance.now() + budgetMs
+    while (performance.now() < deadline) {
+      const sample = await linuxProcess(pid)
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) break
+      if (sample.present && sample.identity?.executable === executable) return { identity: sample.identity, stamp: sample.stamp }
+      await Bun.sleep(Math.min(10, remaining))
+    }
+    throw new Error(`child did not exec ${executable} within ${budgetMs} ms`)
+  }
   test("host and epoch agree, and another boot is refused", () => {
     const host = linuxHost(ss)
     expect(() => assertLinuxHost(host)).not.toThrow()
@@ -255,13 +339,26 @@ describe.skipIf(process.platform !== "linux")("live Linux", () => {
     const child = Bun.spawn(["/bin/sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" })
     let stamp = -1
     try {
-      const alive = await linuxProcess(child.pid)
-      expect(alive.present && alive.identity).toEqual({ pid: child.pid, parentPid: process.pid, processStartedAtMs: (alive as { stamp: number }).stamp,
-        executable: realpathSync("/bin/sleep"), commandLine: JSON.stringify(["/bin/sleep", "30"]) })
-      stamp = (alive as { stamp: number }).stamp
+      const executable = realpathSync("/bin/sleep")
+      const alive = await waitForExec(child.pid, executable)
+      expect(alive.identity).toEqual({ pid: child.pid, parentPid: process.pid, processStartedAtMs: alive.stamp,
+        executable, commandLine: JSON.stringify(["/bin/sleep", "30"]) })
+      stamp = alive.stamp
     } finally { child.kill(); await child.exited } // this test's own fixture child, through its own handle
     const gone = await linuxProcess(child.pid)
     expect(!gone.present || gone.stamp !== stamp).toBe(true)
+  })
+  test("a child that never execs the expected image still fails the bounded wait", async () => {
+    const executable = realpathSync("/bin/bash"), expected = realpathSync("/bin/sleep")
+    const child = Bun.spawn(["/bin/bash", "-c", "read -r line"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" })
+    try {
+      const ready = await waitForExec(child.pid, executable)
+      const start = performance.now()
+      await expect(waitForExec(child.pid, expected, 50)).rejects.toThrow(`child did not exec ${expected} within 50 ms`)
+      // Allow scheduler jitter in this check, not an unbounded wait or a successful timeout.
+      expect(performance.now() - start).toBeLessThan(1_000)
+      expect(await linuxProcess(child.pid)).toEqual({ present: true, stamp: ready.stamp, identity: ready.identity })
+    } finally { child.kill(); await child.exited }
   })
   test("another user's process is present without identity", async () => {
     expect(await linuxProcess(1)).toEqual({ present: true, stamp: expect.any(Number) })
@@ -283,5 +380,40 @@ describe.skipIf(process.platform !== "linux")("live Linux", () => {
       chmodSync(root, 0o750)
       await expect(requirePrivateLinuxRoot(root)).rejects.toThrow("0700")
     } finally { rmSync(`${root}-link`, { force: true }); rmSync(root, { recursive: true, force: true }) }
+  })
+  test("private root: a missing folder is reported plainly", async () => {
+    const outer = mkdtempSync("/var/tmp/acf-linux-adapter-test-")
+    try {
+      const missing = await requirePrivateLinuxRoot(`${outer}/missing`).catch((error: unknown) => error)
+      expect(missing).toMatchObject({ code: "ENOENT", message: `scratch root does not exist: ${outer}/missing` }) // callers still see ENOENT
+      expect(missingScratchFolder(missing)).toBe(true)
+    }
+    finally { rmSync(outer, { recursive: true, force: true }) }
+  })
+  test("folders above the base: own 0755 folders under root-owned /var/tmp pass; group-writable without the sticky bit refuses at each of three levels; symlink and missing refuse; nothing is changed", async () => {
+    // wrapper (0700, never widened) / a / b / c (0755) / base: the walk also reaches /var/tmp (root, sticky), /var and /.
+    const wrapper = mkdtempSync("/var/tmp/acf-linux-adapter-walk-"), a = `${wrapper}/a`, b = `${a}/b`, c = `${b}/c`, base = `${c}/interlink`
+    try {
+      mkdirSync(base, { recursive: true, mode: 0o700 })
+      for (const folder of [a, b, c]) chmodSync(folder, 0o755)
+      await requireLinuxFoldersAbove(base)
+      for (const folder of [c, b, a]) { // the base's parent, grandparent and great-grandparent
+        chmodSync(folder, 0o770)
+        await expect(requireLinuxFoldersAbove(base)).rejects.toThrow(
+          `${folder}, above the scratch base, is yours, but its group (gid ${statSync(folder).gid}) can write it and it is not sticky`)
+        await expect(requireLinuxFoldersAbove(base)).rejects.toThrow(`run chmod g-w '${folder}'`)
+        expect(statSync(folder).mode & 0o7777).toBe(0o770)
+        chmodSync(folder, 0o1770)
+        await requireLinuxFoldersAbove(base)
+        expect(statSync(folder).mode & 0o7777).toBe(0o1770)
+        chmodSync(folder, 0o755)
+      }
+      expect(statSync(wrapper).mode & 0o7777).toBe(0o700)
+      symlinkSync(c, `${b}/link`)
+      await expect(requireLinuxFoldersAbove(`${b}/link/interlink`)).rejects.toThrow(`${b}/link, above the scratch base, is a symlink`)
+      const gone = await requireLinuxFoldersAbove(`${b}/missing/interlink`).catch((error: unknown) => error)
+      expect(gone).toMatchObject({ code: "ENOENT", message: `${b}/missing, above the scratch base, does not exist.` })
+      expect(missingScratchFolder(gone)).toBe(true)
+    } finally { rmSync(wrapper, { recursive: true, force: true }) }
   })
 })

@@ -20,9 +20,12 @@ export interface ContextStatus {
   readonly enrolled: boolean
   readonly owner?: string
   /** In-memory, per-session OwnerHooks status: failing while any hook has two consecutive failures.
-   * Only that hook's success resets its count; reconcile is lifecycle. An owns throw still makes status failing
+   * Normally only that hook's success resets its count; reconcile is lifecycle. An owns throw still makes status failing
    * immediately, outside these counts. As before, the next successful owns or OwnerHooks call clears that owns
-   * failure. An OwnerHooks success also resets its own count, never another hook's. Owns keeps its separate gate.
+   * failure. An OwnerHooks success also resets its own count. Owns keeps its separate gate.
+   * A project answer with overTrigger: false resets only the floor's count.
+   * No answer, or an over-trigger re-render with floor disabled, does not reset it. This reset is not a floor success
+   * and adds no owns-bit settlement; the answered project's own success settles owns as before.
    * The existing active, absent and incompatible rules still apply; failure alone never hands over. */
   readonly status: "active" | "absent" | "incompatible" | "failing"
   readonly mode: "managed" | "native"
@@ -54,6 +57,27 @@ export interface ContextRowMetadata {
    * for human display. Notes require note-aware Core on replay. */
   readonly userOnly?: true
 }
+
+/* Intended session-domain API (CP-ocp-124), not a ctx.context feature:
+ * ctx.session.withdrawNotice({ sessionID, noticeID, key }) -> { status: "withdrawn" | "delivered" | "absent" | "not-owner" }.
+ * Feature-detect the optional function; its Promise adapter may expose an undefined property.
+ * withdrawn: this call durably removed the waiting item before returning; it cannot be stored later, even on restart.
+ * delivered: a stored synthetic with a valid notice marker matches this session, receipt ID and key. Its row stays
+ * unchanged. This is not proof of promotion or of a model read.
+ * absent: no matching waiting or stored notice (including wrong key, repeated withdrawal, undo, duplicate
+ * cancellation or concurrent session deletion). not-owner: a matching waiting notice is not provably yours,
+ * including one with no writer record. It never overrides delivered or absent. Neither result changes anything.
+ * Only a valid stored_notice still waiting from the recognized plugin's own synthetic is withdrawable; plain input,
+ * prompt attachments, native/HTTP admissions, unrecognized sources and request-only notices are not. Ownership is
+ * the plugin's bound ID and source, not marker.producer. Use the actual returned receipt and its key: the guarantee
+ * is for that admission. Let Core mint the ID; a new write with the same key may admit again. Replaying a withdrawn
+ * write is not idempotent, and reusing a caller-chosen ID is outside the exact-receipt guarantee.
+ * Supported in tool execution, request hooks outside the inbox lock, event subscribers and stream consumers. Not
+ * in setup/teardown, manual-compaction ownership/selection, or code holding or awaited by a lock holder (including
+ * cross-session lock cycles). An initially missing session gives the normal not-found error. A returned error means
+ * nothing changed; an interrupted/detached caller with no result cannot infer whether the withdrawal committed.
+ */
+
 /** Shared mechanism: presentation-only products are not stored SessionMessage rows (whose IDs start with msg_). */
 export type CarrierMessage = Omit<SessionMessage.Synthetic, "id"> & { readonly id: `ctx_${string}` }
 export type PresentedMessage = SessionMessage.Info | CarrierMessage
@@ -409,6 +433,13 @@ export interface Projection {
    * If this claim is wrong, the provider rejects the request and the late round recovers.
    * Without this field, nothing changes. */
   readonly outputBudget?: "separate"
+  /** The owner states that this request's messages through the last one sourced to `row`, and the request's first
+   * user message, stay unchanged in the requests that follow, and asks Core to keep a cache breakpoint there on this
+   * request. (The Claude add-on hashes the first user message's first text into the wire system[0].)
+   * `row` is a stored or carrier ID from this request's `sources`.
+   * Core may decline; a declined anchor leaves today's layout byte-identical; an emitted anchor moves one existing
+   * marker and adds none. It promises no particular read or billing. */
+  readonly cacheAnchor?: { readonly row: SessionMessage.ID | `ctx_${string}` }
 }
 export type FloorBatch = Omit<CommitInput, "author">
 /** Shared mechanism: last-moment prepare recovery and provider-overflow late recovery. */
@@ -497,7 +528,10 @@ export type LifecycleEvent =
   | { readonly type: "reconcile"; readonly sessionID: Session.ID }
 /** Shared mechanism: owner policy runs at host-controlled preparation and lifecycle seams.
  * Failures are counted per hook in this session. Two consecutive failures of a hook make it stand failed;
- * only a success of that same hook resets its count. Any standing failed hook makes status failing.
+ * normally only a success of that same hook resets its count. Any standing failed hook makes status failing.
+ * A project answer with overTrigger: false resets only the floor's count.
+ * No answer, or an over-trigger re-render with floor disabled, does not reset it. This reset is not a floor success
+ * and adds no owns-bit settlement; the answered project's own success settles owns as before.
  * Warn-only timeouts leave counts unchanged; a returned success past budget still resets its hook's count.
  * A returned success won the wait, possibly after synchronous work past budget; a value arriving after an
  * asynchronous timeout has already won is ignored for status and cannot reset any count.
@@ -525,9 +559,15 @@ export interface OwnerHooks {
    * A throw or timeout counts as a project failure. Two consecutive failures stand failed until project succeeds;
    * another hook's success cannot clear them, and a returned over-budget success does clear project's count. */
   readonly project: (input: ProjectInput) => Effect.Effect<Projection>
-  /** A throw counts as a floor failure. Two consecutive throws stand failed until floor succeeds,
-   * even if project or another hook succeeds between them. A timeout only warns and leaves its count/status unchanged;
-   * its late answer is discarded. A returned over-budget success resets floor's count. */
+  /** A throw counts as a floor failure. Two consecutive throws stand failed until floor succeeds
+   * or an under-trigger project answer resets the count; over-trigger project and other hook successes do not reset it.
+   * A timeout only warns and leaves the count and status unchanged; its late answer is discarded.
+   * A returned over-budget floor success resets the count.
+   * No answer, or an over-trigger re-render with floor disabled, does not reset it.
+   * The reset adds no floor-success or owns settlement; the answered project's own success settles owns as before.
+   * Disclosed: if each turn's under-trigger claim is followed by provider overflow and a late-round floor throw,
+   * each later under-trigger answer resets that late-floor failure, so no two-strike degraded notice appears.
+   * The provider's overflow errors and the hook warnings or throws remain visible. */
   readonly floor: (input: FloorInput) => Effect.Effect<FloorResult>
   /** The prepared wait budget is 25 ms. A throw counts as a prepared failure; two consecutive throws stand failed
    * until prepared succeeds. A timeout only warns and leaves its count/status unchanged.
@@ -575,7 +615,8 @@ export interface RegisterInput {
    * The owns wait budget is 50 ms. Its separate per-registration gate/failure policy is unchanged: a throw
    * immediately makes status failing, outside OwnerHooks' two-failure counts; a timeout warns without changing
    * status. As before, the next successful owns or OwnerHooks call clears that owns failure. Separately, an
-   * OwnerHooks success resets its own count, never another hook's. The two-failure counting does not apply to owns.
+   * OwnerHooks success resets its own count; the separate under-trigger floor-count reset adds no floor-success or owns settlement.
+   * The two-failure counting does not apply to owns.
    * In the enrollment path (no context row, no owner, or handed over), a late answer is used and cached with a warning
    * while its registration and enrollment are current. In an enrolled session, a late answer is no answer:
    * warning only, unchanged status, uncached; the session stays under its owner and a late decline never hands it over.

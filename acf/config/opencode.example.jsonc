@@ -15,12 +15,14 @@
 {
   "default_agent": "principal",
 
-  // For projects in a local folder, agents ask before using folders outside the project, except folders allowed
-  // below. Read-only file access under the system temp folder skips this check; the tool's own permissions still
-  // apply. Under the system temp folder, the first write outside both the project and OpenCode's temp folder is
-  // refused once, with guidance, and retrying the same path follows these rules (see ACF-CHANGES.md in the
-  // acf-opencode repository, Shells and working folders). The last matching rule applies. Permission rules are
-  // approvals for the tools OpenCode recognizes, not a sandbox.
+  // For projects in a local folder, agents are asked before checked calls reach folders outside the project, except
+  // folders allowed below. The file tools are checked, and in the shell the working directory, cd targets and a fixed
+  // list of file commands; a redirect target or a path given to another program is not checked. Read-only file
+  // access under the system temp folder is not asked about, though a Deny rule for a path there still refuses it and
+  // the tool's own permissions still apply. Under the system temp folder, the first write outside both the project
+  // and OpenCode's temp folder is refused once, with guidance, and retrying the same path follows these rules (see
+  // ACF-CHANGES.md in the acf-opencode repository, Shells and working folders). The last matching rule applies.
+  // Permission rules are approvals for the tools OpenCode recognizes, not a sandbox.
   "permissions": [
     { "action": "external_directory", "resource": "*", "effect": "ask" },
     // OpenCode's own temp folder: replace the placeholder with the path `debug paths` prints as tmp, keep the /**
@@ -34,18 +36,21 @@
   // Persistent retry is on by default: provider outage failures are retried with exponential backoff, nominal waits
   // from 2 to 256 seconds. Retrying stops after eight retries in one outage, or at the next failure once this much
   // failing time has passed: 15 minutes (900000 milliseconds) here, 3 hours if unset. It is not a wall-clock limit,
-  // and usage-limit waits that a provider plugin vouches for are not counted. "persistent": false restores OpenCode's
-  // standard retry policy.
+  // and usage-limit waits marked with the "x-opencode-retry: limit" header, a mark meant to be set by a provider
+  // plugin, are not counted (OpenCode does not check who set it; see Known limits in ACF-CHANGES.md).
+  // "persistent": false restores OpenCode's standard retry policy.
   "retry": { "give_up_after": 900000 },
 
   // An unanswered tool permission request expires after this many minutes.
   "permission_timeout": 10,
-  // A top-level Reject asks for a reason, and the agent continues with it.
+  // A rejected permission request or dismissed question no longer ends the agent's turn: the agent continues,
+  // with your reason when you give one.
   "continue_loop_on_deny": true,
   // Top-level sessions on the same background service can message and task each other. While Interlink is on, input
   // that reaches a session over HTTP (your terminal, a script, another program) is labelled with where it came from;
-  // add "marker": false to turn the label off.
-  "interlink": { "enabled": true },
+  // add "marker": false to turn the label off. "user_tasks" lets the Principal role send you User Tasks, requests to
+  // review one of its messages, which every window lists; it goes with the "@user" rule in the Principal role below.
+  "interlink": { "enabled": true, "user_tasks": true },
   // Optional:
   // A separate folder for agents' working files.
   // "work_dir": "<path to an agent work folder>",
@@ -87,10 +92,12 @@
   // per agent is enough to begin: delete the lines for a provider you do not use. Aliases are yours to choose (lower
   // case, up to 32 characters).
   //
-  // Role features turn on for the whole configuration as soon as it declares one anywhere: model-specific sections in
-  // an agent's system prompt (<acf-model ids="...">, as the hub's prompts use), per-model permission rules
-  // (model_permissions), or a superseded_by or unavailable entry for a retired agent ID. Then every agent gets role
-  // semantics, including agents that declare none. model_profiles alone gives profile selection, not role features.
+  // Role features turn on wherever the configuration that applies declares one: model-specific sections in
+  // an agent's system prompt (<acf-model ids="...">, as the hub's prompts use), per-model permission
+  // rules (model_permissions), or a superseded_by or unavailable entry for a retired agent ID. Then every agent,
+  // including one that declares none, gets agent:model labels, its profiles' names and efforts in the model picker
+  // and resolution of retired agent IDs; only an agent's own declarations change its prompt or permissions.
+  // model_profiles alone gives profile selection, not role features.
   //
   // These agents may edit files, run shell commands and fetch web pages without asking. That is ACF's choice for
   // working agents, not a restriction: use "ask" for any action you want to approve.
@@ -110,6 +117,7 @@
         { "action": "webfetch", "resource": "*", "effect": "allow" },
         { "action": "interlink", "resource": "principal", "effect": "allow" },
         { "action": "interlink", "resource": "principal#*", "effect": "allow" },
+        { "action": "interlink", "resource": "@user", "effect": "allow" },
       ],
     },
     "partner": {

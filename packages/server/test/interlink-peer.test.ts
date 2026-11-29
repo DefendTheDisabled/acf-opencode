@@ -518,6 +518,7 @@ describe("N1: the start's home is its record's own, and the record's binding hol
         const relock = f.vault.lease(f.pathsA.home, holder())
         if ("type" in relock) throw new Error("Fixture lease unexpectedly busy")
         expect((await start(f, 300)).type).toBe("busy")
+        expect(checks).toBe(2) // The second check ran and faulted.
         relock.release()
         // Free: links off with the fault's own cause, the lease free.
         checks = 0
@@ -529,6 +530,7 @@ describe("N1: the start's home is its record's own, and the record's binding hol
           },
           freeInScope: true,
         })
+        expect(checks).toBe(2)
         // Busy once, then the check faults, and every lease probe faults: unverified with the binding wording, which
         // claims no registry cause, and no holder.
         checks = 0
@@ -539,6 +541,7 @@ describe("N1: the start's home is its record's own, and the record's binding hol
           Effect.sync(() => ((peerStore.leaseFault = new Error("Fixture lease fault")), false)),
         )
         peerStore.leaseFault = undefined
+        expect(checks).toBe(2) // The injected check fault was reached, not only a registry timeout.
         expect(both.type).toBe("unverified")
         if (both.type === "unverified") expect(both.message.startsWith(text.bindingUnverified)).toBe(true)
         peerStore.cut = undefined

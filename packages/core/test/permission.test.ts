@@ -98,6 +98,27 @@ function waitForRequest(input: Partial<Permission.AssertInput> = {}) {
 }
 
 describe("Permission", () => {
+  // FileAccess's system-temp read check relies on this: only an explicit Deny refuses, an Ask does not unless
+  // Unattended turns it into one, and another action's rules (grep's pattern rules) do not apply.
+  it.effect("assertNotDenied refuses only an explicit Deny; an Ask refuses only when Unattended is set", () =>
+    Effect.gen(function* () {
+      yield* setup([
+        { action: "external_directory", resource: "*", effect: "ask" },
+        { action: "external_directory", resource: "/tmp/secret/*", effect: "deny" },
+        { action: "grep", resource: "*", effect: "deny" },
+      ])
+      const service = yield* Permission.Service
+      const check = (resource: string) =>
+        service.assertNotDenied(assertion({ action: "external_directory", resources: [resource] }))
+      yield* check("/tmp/other-app/*")
+      expect(yield* check("/tmp/secret/*").pipe(Effect.flip)).toBeInstanceOf(Permission.BlockedError)
+      expect(
+        yield* check("/tmp/other-app/*").pipe(Effect.provideService(Permission.Unattended, []), Effect.flip),
+      ).toBeInstanceOf(Permission.BlockedError)
+      expect(yield* service.list()).toEqual([])
+    }),
+  )
+
   for (const source of ["configured", "saved"] as const)
     it.effect(`keeps scoped folder Allow evaluation on unattended ${source} rules`, () =>
       Effect.gen(function* () {

@@ -42,7 +42,12 @@ export const Interlink = Schema.Struct({
   }),
   marker: Schema.Boolean.pipe(optional).annotate({
     description:
-      "Where Interlink is on, label input that reached a session over HTTP before the model reads it: the terminal's input with the configured username, a script's with its claimed sender, any other program's as unidentified. The input itself is unchanged. Defaults to the value of enabled, so it is on wherever Interlink is on; set false to turn it off.",
+      "Where Interlink is on, label each prompt a session admits over HTTP, commands that forward their origin included, before the model reads it: what is submitted from the composer of the terminal or Mini, with the configured username; what OpenCode's command line sends by itself (opencode run, or a start-up message given as an argument or piped in), as from the command line, sender not identified; an Interlink script's, with the sender it claims if it gives one; anything else, such as another program's, or a message resent after Subscribe that did not come by the command line, as unidentified. The input itself is unchanged. Defaults to the value of enabled, so it is on wherever Interlink is on; set false to turn it off.",
+  }),
+  // ACF: CP-ocp-121 C26.
+  user_tasks: Schema.Boolean.pipe(optional).annotate({
+    description:
+      "Where Interlink is on, let agents whose interlink permission covers @user send the user a User Task, a request to come review one of their messages. It adds the user field to the interlink tool. A change applies when the project's configuration reloads. Defaults to false.",
   }),
 }).annotate({ identifier: "Config.Interlink" })
 export type Interlink = typeof Interlink.Type
@@ -50,7 +55,7 @@ export type Interlink = typeof Interlink.Type
 export const fields = {
   interlink: Interlink.pipe(optional).annotate({
     description:
-      "Native Interlink between top-level sessions: { enabled, pair_limit, per_turn, marker }. Off unless enabled is true.",
+      "Native Interlink between top-level sessions: { enabled, pair_limit, per_turn, marker, user_tasks }. Off unless enabled is true.",
   }),
   permission_timeout: PositiveInt.pipe(optional).annotate({
     description:

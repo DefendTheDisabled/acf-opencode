@@ -5,11 +5,21 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import { Database } from "bun:sqlite"
-import { clone, home, ids, git, pause, exitAt, registration, startSlotService, WIN, type Clone, type Home } from "./helpers.ts"
+import { clone, dir, home, ids, git, pause, exitAt, registration, startSlotService, SOURCE, WIN, type Clone, type Home } from "./helpers.ts"
 
 const T = 300_000
 const BASE = ids("one", "two")
 const MORE = [...BASE, "20260201000000_three"]
+// Declared Bun versions around the one running the tests: older patch and older minor (this Bun is newer and runs them),
+// newer patch and next major (this Bun is older), and an earlier major (this Bun is a later major).
+const [BM, Bm, Bp] = Bun.version.split(/[-+]/)[0].split(".").map(Number)
+const BUNS: Record<string, string | undefined> = {
+  patch: Bp > 0 ? `${BM}.${Bm}.${Bp - 1}` : undefined,
+  minor: Bm > 0 ? `${BM}.${Bm - 1}.0` : undefined,
+  newer: `${BM}.${Bm}.${Bp + 1}`,
+  major: `${BM + 1}.0.0`,
+  zero: BM > 0 ? `${BM - 1}.${Bm}.0` : undefined,
+}
 let c: Clone
 const commits: Record<string, string> = {}
 const homes: Home[] = []
@@ -29,7 +39,7 @@ beforeAll(() => {
   // fixture variables).
   commits.F = c.build("F", BASE, undefined, (root) => fs.writeFileSync(path.join(root, ".fixture-control.json"), JSON.stringify({ F: { serve: "nopid:0" } })))
   git(c.root, "branch", "smokebad", commits.F)
-  // G and H: releases that bundle skills (acf/skills), as builds from aed29f045b on do.
+  // G and H: releases that bundle skills (acf/skills), as builds from e873a4fd88 on do.
   commits.G = c.build("G", BASE, "v1.0.0-acf.3", (root) => {
     fs.mkdirSync(path.join(root, "acf", "skills", "sub-instance-interlink"), { recursive: true })
     fs.writeFileSync(path.join(root, "acf", "skills", "sub-instance-interlink", "SKILL.md"), "---\nname: sub-instance-interlink\ndescription: fixture\n---\n")
@@ -45,12 +55,31 @@ beforeAll(() => {
   git(c.root, "branch", "preload", commits.P)
   commits.Q = c.build("Q", BASE, undefined, (root) => cliBunfig(root, 'smol = true\npreload = ["./fixture-preload.ts"]\n'))
   git(c.root, "branch", "badbunfig", commits.Q)
+  // S: a build whose own service stop refuses, as OpenCode's does on Linux without lsof (Q's bunfig.toml removed).
+  commits.S = c.build("S", BASE, undefined, (root) => {
+    fs.rmSync(path.join(root, "packages", "cli", "bunfig.toml"), { force: true })
+    fs.writeFileSync(path.join(root, ".fixture-control.json"), JSON.stringify({ S: { stop: "refuse" } }))
+  })
+  git(c.root, "branch", "stopfail", commits.S)
+  // Builds declaring another Bun than the one running the tests (the last builds: each rewrites package.json).
+  for (const [name, version] of Object.entries(BUNS))
+    if (version) {
+      c.build(`bun-${name}`, BASE, undefined, (root) => {
+        // A packages/cli/bunfig.toml may still be in the working tree; these builds are otherwise like A.
+        fs.rmSync(path.join(root, "packages", "cli", "bunfig.toml"), { force: true })
+        fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "fixture", private: true, packageManager: `bun@${version}` }, null, 2))
+      })
+      git(c.root, "branch", `bun-${name}`)
+    }
   git(c.root, "checkout", "--quiet", commits.A)
-})
+  // Many builds of Git work: past the default 5-second hook limit on a loaded machine.
+}, 120_000)
 
+// One `service stop` per slot of every home the file made, one at a time: past the default 5-second hook limit on a
+// loaded machine.
 afterAll(async () => {
   for (const h of homes) await h.stopAll()
-})
+}, 120_000)
 
 function track(h: Home) {
   homes.push(h)
@@ -69,6 +98,37 @@ async function prepared(label: string, ref = "v1.0.0-acf.2") {
   const result = await h.run(["prepare", ref])
   if (result.code !== 0) throw new Error(`prepare failed (${result.code}):\n${result.out}`)
   return h
+}
+
+// A database whose last change is only in its -wal file: the writer is killed, so nothing checkpoints it.
+async function walDatabase(file: string, migrations: string[]) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const code = [
+    `const { Database } = require("bun:sqlite")`,
+    `const db = new Database(${JSON.stringify(file)}, { create: true })`,
+    `db.exec("PRAGMA journal_mode = WAL")`,
+    `db.exec("CREATE TABLE session (id TEXT PRIMARY KEY)")`,
+    `db.exec("CREATE TABLE sentinel (value TEXT)")`,
+    `db.exec("CREATE TABLE migration (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)")`,
+    `for (const id of ${JSON.stringify(migrations)}) db.query("INSERT INTO migration VALUES (?, 1)").run(id)`,
+    `db.query("INSERT INTO sentinel VALUES ('kept')").run()`,
+    `db.exec("PRAGMA wal_checkpoint(TRUNCATE)")`,
+    `db.exec("PRAGMA wal_autocheckpoint = 0")`,
+    `db.query("INSERT INTO sentinel VALUES ('in-wal')").run()`,
+    `console.log("ready")`,
+    `setInterval(() => {}, 1000)`,
+  ].join("\n")
+  const child = Bun.spawn({ cmd: [process.execPath, "-e", code], stdout: "pipe", stderr: "pipe" })
+  const reader = child.stdout.getReader()
+  let seen = ""
+  while (!seen.includes("ready")) {
+    const chunk = await reader.read()
+    if (chunk.done) break
+    seen += new TextDecoder().decode(chunk.value)
+  }
+  child.kill("SIGKILL")
+  await child.exited
+  if (!seen.includes("ready")) throw new Error(`walDatabase: ${await new Response(child.stderr).text()}`)
 }
 
 const ok = (result: { code: number; out: string }) => expect(result.code, result.out).toBe(0)
@@ -176,19 +236,283 @@ describe("install", () => {
       clear()
       expect(h.state().pending.operation).toBe("install")
       expect((await h.run(["run", "--help"])).out).toContain("interrupted")
+      // The resume hint names the command that works: install, from the clone, with the release and this home.
+      const hint = "run install again from your clone:\n  bun --no-env-file --no-install acf/launcher/launcher.ts install v1.0.0-acf.1 --home "
+      const told = await h.run(["status"])
+      expect(told.out).toContain(`To resume it, ${hint}`)
+      expect(told.out).not.toContain("acf-update install")
+      const recovering = await h.run(["apply", "--yes"])
+      expect(recovering.code, recovering.out).toBe(1)
+      expect(recovering.out).toContain("a first install of v1.0.0-acf.1")
+      expect(recovering.out).toContain(`to resume it, ${hint}`)
+      // Control: the home's own copy, the one acf-update runs, cannot run install, even where the folder above the home is
+      // a Git repository's root (the copy's grandparent then passes a clone-root check).
+      const parent = path.dirname(h.home)
+      Bun.spawnSync({ cmd: ["git", "init", "--quiet", parent], stdout: "ignore", stderr: "ignore" })
+      const homeCopy = await h.run(["install", "v1.0.0-acf.1"])
+      expect(homeCopy.code, homeCopy.out).toBe(1)
+      expect(homeCopy.out).toContain("run install from your clone")
+      fs.rmSync(path.join(parent, ".git"), { recursive: true, force: true })
+      expect(h.state().pending.operation).toBe("install")
       ok(await h.install(c, "v1.0.0-acf.1"))
       expect(h.state().current.commit).toBe(commits.A)
       expect(h.state().pending).toBeUndefined()
+
+      // A ready service whose slot no longer is the worktree this install made (its .git names another worktree of the
+      // clone, at the same commit): install holds, commits nothing and stops nothing.
+      const h3 = track(home("install-ready-replaced"))
+      const clear3 = exitAt(h3, "switch-ready")
+      expect((await h3.install(c, "v1.0.0-acf.1")).code).toBe(137)
+      clear3()
+      const pid = registration(h3)?.pid
+      expect(pid).toBeDefined()
+      const made = path.join(dir("ready-replaced"), "wt")
+      git(c.root, "worktree", "add", "--quiet", "--detach", made, commits.A)
+      const dotgit = path.join(h3.home, "slots", "a", ".git")
+      const own = fs.readFileSync(dotgit, "utf8")
+      fs.writeFileSync(dotgit, fs.readFileSync(path.join(made, ".git"), "utf8"))
+      try {
+        const held = await h3.install(c, "v1.0.0-acf.1")
+        expect(held.code, held.out).toBe(3)
+        expect(held.out).toContain("is not the worktree this install made")
+        expect(held.out).toContain("the launcher did not stop it or make this build current")
+        expect(h3.state().current).toBeUndefined()
+        expect(h3.state().pending.operation).toBe("install")
+        expect(registration(h3)?.pid).toBe(pid)
+      } finally {
+        fs.writeFileSync(dotgit, own)
+        git(c.root, "worktree", "remove", "--force", made)
+      }
+      // The same slot intact again: install commits the ready service.
+      ok(await h3.install(c, "v1.0.0-acf.1"))
+      expect(h3.state().current.commit).toBe(commits.A)
+      // During an interrupted switch, install from another clone goes to status first, not to an install that would refuse.
+      const h4 = await prepared("install-clone-pending")
+      const clear4 = exitAt(h4, "switch-stopped")
+      expect((await h4.run(["apply", "--yes"])).code).toBe(137)
+      clear4()
+      const config4 = path.join(h4.home, "launcher", "launcher.json")
+      const saved4 = fs.readFileSync(config4, "utf8")
+      fs.writeFileSync(config4, JSON.stringify({ ...JSON.parse(saved4), clone: path.join(path.dirname(h4.home), "another-clone") }))
+      try {
+        const switching = await h4.install(c, "v1.0.0-acf.2")
+        expect(switching.code, switching.out).toBe(1)
+        expect(switching.out).toContain("a switch was interrupted in this home; run acf-update status")
+        expect(switching.out).not.toContain("was started from the clone")
+      } finally {
+        fs.writeFileSync(config4, saved4)
+      }
 
       const h2 = track(home("install-killed-early"))
       // Before the start was recorded (the record at "stopped"): nothing could have created a database yet.
       const clear2 = exitAt(h2, "switch-stopped")
       expect((await h2.install(c, "v1.0.0-acf.1")).code).toBe(137)
       clear2()
+      // From another clone than the one it began from, the interrupted install refuses and changes nothing.
+      const config = path.join(h2.home, "launcher", "launcher.json")
+      const saved = fs.readFileSync(config, "utf8")
+      const elsewhere = path.join(path.dirname(h2.home), "another-clone")
+      fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(saved), clone: elsewhere }))
+      const mismatch = await h2.install(c, "v1.0.0-acf.1")
+      expect(mismatch.code, mismatch.out).toBe(1)
+      expect(mismatch.out).toContain(`was started from the clone ${elsewhere}`)
+      expect(JSON.parse(fs.readFileSync(config, "utf8")).clone).toBe(elsewhere)
+      fs.writeFileSync(config, saved)
       const again = await h2.install(c, "v1.0.0-acf.1")
       ok(again)
       expect(again.out).toContain("Resuming")
       expect(h2.state().current.commit).toBe(commits.A)
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-13 a folder or checkout of the user's where a slot goes is not taken, by install (nothing written) or prepare; an empty folder is used",
+    async () => {
+      const h = track(home("install-slot-taken"))
+      const slot = path.join(h.home, "slots", "a")
+      fs.mkdirSync(slot, { recursive: true })
+      fs.writeFileSync(path.join(slot, "notes.txt"), "the user's notes\n")
+      const before = fs.readdirSync(h.home).sort()
+      const refused = await h.install(c, "v1.0.0-acf.1")
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain(`${slot} is in the way`)
+      expect(refused.out).toContain("Nothing was written")
+      expect(fs.readdirSync(h.home).sort()).toEqual(before)
+      expect(fs.readdirSync(path.join(h.home, "slots"))).toEqual(["a"])
+      expect(fs.readFileSync(path.join(slot, "notes.txt"), "utf8")).toBe("the user's notes\n")
+      // An empty folder there is not the user's work: install uses it.
+      fs.rmSync(path.join(slot, "notes.txt"))
+      ok(await h.install(c, "v1.0.0-acf.1"))
+      expect(h.state().current.commit).toBe(commits.A)
+      // A checkout of the user's own, even of the same clone, has a .git entry but is not a slot of this launcher.
+      const h2 = track(home("install-slot-checkout"))
+      const theirs = path.join(h2.home, "slots", "a")
+      fs.mkdirSync(path.dirname(theirs), { recursive: true })
+      git(path.dirname(theirs), "clone", "--quiet", "--no-checkout", c.root, "a")
+      git(theirs, "checkout", "--quiet", "--detach", commits.B)
+      fs.writeFileSync(path.join(theirs, "mine.txt"), "untracked work\n")
+      const listing = fs.readdirSync(h2.home).sort()
+      const taken = await h2.install(c, "v1.0.0-acf.1")
+      expect(taken.code, taken.out).toBe(1)
+      expect(taken.out).toContain(`${theirs} is in the way`)
+      expect(fs.readdirSync(h2.home).sort()).toEqual(listing)
+      expect(git(theirs, "rev-parse", "HEAD")).toBe(commits.B)
+      expect(fs.existsSync(path.join(theirs, "node_modules"))).toBe(false)
+      expect(fs.readFileSync(path.join(theirs, "mine.txt"), "utf8")).toBe("untracked work\n")
+      // Nor does prepare take, in the other slot of an installed home, a worktree of the same clone that the user made:
+      // the clone has it registered there, but this home has no record of a slot b.
+      const other = path.join(h.home, "slots", "b")
+      git(c.root, "worktree", "add", "--quiet", "--detach", other, commits.A)
+      try {
+        const prepared = await h.run(["prepare", "v1.0.0-acf.2"])
+        expect(prepared.code, prepared.out).toBe(1)
+        expect(prepared.out).toContain("is not a slot this launcher made")
+        expect(git(other, "rev-parse", "HEAD")).toBe(commits.A)
+        expect(fs.existsSync(path.join(other, "node_modules"))).toBe(false)
+        expect(h.state().next).toBeUndefined()
+      } finally {
+        git(c.root, "worktree", "remove", "--force", other)
+      }
+      // A slot this home made is used again: prepare into b, then into b once more.
+      ok(await h.run(["prepare", "v1.0.0-acf.2"]))
+      ok(await h.run(["prepare", "dev"]))
+      expect(h.state().next.commit).toBe(commits.D)
+      // A worktree of the clone made elsewhere and moved into the recorded slot's place (whose own registration stays
+      // behind): its .git names another worktree folder, whose gitdir names where it was made, not this slot.
+      const made = path.join(dir("moved-worktree"), "wt")
+      git(c.root, "worktree", "add", "--quiet", "--detach", made, commits.A)
+      fs.rmSync(other, { recursive: true, force: true })
+      fs.renameSync(made, other)
+      try {
+        const replaced = await h.run(["prepare", "v1.0.0-acf.2"])
+        expect(replaced.code, replaced.out).toBe(1)
+        expect(replaced.out).toContain("is not a slot this launcher made")
+        expect(git(other, "rev-parse", "HEAD")).toBe(commits.A)
+      } finally {
+        fs.renameSync(other, made)
+        git(c.root, "worktree", "remove", "--force", made)
+        git(c.root, "worktree", "prune")
+      }
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-14 a home whose database is under data/opencode refuses install before anything is written; --fresh, or the database copied with its -wal and -shm files to acf.db's names, installs",
+    async () => {
+      const h = track(home("install-guide-db"))
+      const guideDb = path.join(h.home, "data", "opencode", "opencode-local.db")
+      fs.mkdirSync(path.dirname(guideDb), { recursive: true })
+      fs.writeFileSync(guideDb, "a database the user cannot see if install starts a new one")
+      const before = fs.readdirSync(h.home).sort()
+      const refused = await h.install(c, "v1.0.0-acf.1")
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain(guideDb)
+      expect(refused.out).toContain(path.join(h.home, "data", "acf.db"))
+      expect(refused.out).toContain("Nothing was written")
+      expect(fs.readdirSync(h.home).sort()).toEqual(before)
+      // Valid but different: the guide's data folder without that database (its logs only) installs.
+      const h2 = track(home("install-guide-logs"))
+      fs.mkdirSync(path.join(h2.home, "data", "opencode", "log"), { recursive: true })
+      fs.writeFileSync(path.join(h2.home, "data", "opencode", "log", "opencode-local.log"), "log\n")
+      ok(await h2.install(c, "v1.0.0-acf.1"))
+      // --fresh starts this home on a new database and leaves that file where it is.
+      ok(await h.install(c, "v1.0.0-acf.1", ["--fresh"]))
+      expect(fs.readFileSync(guideDb, "utf8")).toBe("a database the user cannot see if install starts a new one")
+      expect(h.state().current.commit).toBe(commits.A)
+      // The remedy the refusal names: the database, with its -wal and -shm files under acf.db's names, keeps what only
+      // the -wal file held.
+      const h3 = track(home("install-guide-copied"))
+      const old = path.join(h3.home, "data", "opencode", "opencode-local.db")
+      await walDatabase(old, BASE)
+      expect(fs.statSync(old + "-wal").size).toBeGreaterThan(0)
+      // Calibration: the main file alone does not hold the row the -wal file does.
+      const alone = path.join(dir("main-only"), "main.db")
+      fs.copyFileSync(old, alone)
+      const witness = new Database(alone)
+      expect((witness.query("SELECT value FROM sentinel").all() as { value: string }[]).map((row) => row.value)).toEqual(["kept"])
+      witness.close()
+      for (const suffix of ["", "-wal", "-shm"]) if (fs.existsSync(old + suffix)) fs.copyFileSync(old + suffix, path.join(h3.home, "data", "acf.db" + suffix))
+      ok(await h3.install(c, "v1.0.0-acf.1"))
+      expect(h3.sentinel()).toEqual(["kept", "in-wal"])
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-11 a home, and a clone, reached through a link or junction install into the real folders",
+    async () => {
+      const h = track(home("install-link"))
+      fs.mkdirSync(h.home, { recursive: true })
+      const kind = WIN ? "junction" : "dir"
+      const homeLink = h.home + "-link"
+      const cloneLink = c.root + "-link-" + path.basename(path.dirname(h.home))
+      fs.symlinkSync(h.home, homeLink, kind)
+      fs.symlinkSync(c.root, cloneLink, kind)
+      try {
+        const child = Bun.spawn({
+          cmd: [process.execPath, "--no-env-file", "--no-install", path.join(cloneLink, "acf", "launcher", "launcher.ts"), "install", "v1.0.0-acf.1", "--home", homeLink],
+          cwd: cloneLink,
+          env: h.env,
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+        const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
+        const code = await child.exited
+        expect(code, out + err).toBe(0)
+        expect(out).toContain("leads to")
+        expect(fs.existsSync(path.join(h.home, "launcher", "state.json"))).toBe(true)
+        expect(h.state().current.commit).toBe(commits.A)
+        const status = await h.run(["status"])
+        ok(status)
+        expect(status.out).toContain("slot a")
+      } finally {
+        for (const link of [homeLink, cloneLink]) WIN ? fs.rmdirSync(link) : fs.unlinkSync(link) // the link only, never its target
+      }
+    },
+    T,
+  )
+
+  test(
+    "T-INSTALL-12 install refuses inside an OpenCode shell and into a home inside the clone; from a plain terminal, beside the clone, it runs",
+    async () => {
+      const h = track(home("install-guards"))
+      const run = async (homeDir: string, env: Record<string, string> = {}) => {
+        const child = Bun.spawn({
+          cmd: [process.execPath, "--no-env-file", "--no-install", path.join(c.root, "acf", "launcher", "launcher.ts"), "install", "v1.0.0-acf.1", "--home", homeDir],
+          cwd: c.root,
+          env: { ...h.env, ...env },
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+        const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
+        return { code: await child.exited, out: out + err }
+      }
+      for (const marker of [{ OPENCODE_SESSION_ID: "ses_x" }, { OPENCODE: "1" }] as Record<string, string>[]) {
+        const shell = await run(h.home, marker)
+        expect(shell.code, shell.out).toBe(1)
+        expect(shell.out).toContain("would interrupt the install part-way")
+        expect(fs.existsSync(path.join(h.home, "launcher"))).toBe(false)
+      }
+      const insideDir = path.join(c.root, "inside-home")
+      const inside = await run(insideDir)
+      expect(inside.code, inside.out).toBe(1)
+      expect(inside.out).toContain("git clean")
+      expect(fs.existsSync(insideDir)).toBe(false)
+      // A --home that names a file is refused by name, with the file left alone.
+      const file = h.home + ".txt"
+      fs.writeFileSync(file, "not a folder\n")
+      const notFolder = await run(file)
+      expect(notFolder.code, notFolder.out).toBe(1)
+      expect(notFolder.out).toContain("is not a folder")
+      expect(fs.readFileSync(file, "utf8")).toBe("not a folder\n")
+      ok(await run(h.home))
+      expect(h.state().current.commit).toBe(commits.A)
+      // With a build current, install only refreshes the launcher files; that runs from such a shell too.
+      const refresh = await run(h.home, { OPENCODE_SESSION_ID: "ses_x" })
+      ok(refresh)
+      expect(refresh.out).toContain("updated the launcher files and wrappers only")
     },
     T,
   )
@@ -417,6 +741,66 @@ describe("migrations", () => {
   )
 
   test(
+    "T-MIG-4 a data copy made before apply --migrate, put back: acf-rollback still refuses; prepare and apply of the earlier release open it",
+    async () => {
+      const h = await installed("migrate-restore")
+      ok(await h.run(["prepare", "v1.1.0-acf.1"]))
+      ok(await h.run(["stop"]))
+      const copy = path.join(h.home, "..", "migrate-restore-data")
+      fs.cpSync(path.join(h.home, "data"), copy, { recursive: true })
+      ok(await h.run(["apply", "--migrate", "--yes"]))
+      expect(h.ledger()).toEqual(MORE)
+      // Data written after the update, which putting the copy back loses.
+      ok(await h.run(["stop"]))
+      writeLedger(h, (handle) => handle.query("INSERT INTO sentinel (value) VALUES ('after')").run())
+      // Without the copy back, preparing the earlier release changes nothing.
+      const early = await h.run(["prepare", "v1.0.0-acf.1", "--yes"])
+      expect(early.code, early.out).toBe(1)
+      expect(early.out).toContain("nothing was changed")
+      expect(h.state().previous.commit).toBe(commits.A)
+      fs.rmSync(path.join(h.home, "data"), { recursive: true, force: true })
+      fs.cpSync(copy, path.join(h.home, "data"), { recursive: true })
+      expect(h.ledger()).toEqual(BASE)
+      // acf-rollback goes by the migration the launcher recorded, not by the database.
+      const back = await h.run(["rollback", "--yes"])
+      expect(back.code, back.out).toBe(1)
+      expect(back.out).toContain("acf-rollback cannot return to v1.0.0-acf.1")
+      // The current build would migrate the copy: acf refuses rather than start it.
+      const run = await h.run(["run", "models"])
+      expect(run.code, run.out).toBe(1)
+      expect(registration(h)).toBeUndefined()
+      expect(h.ledger()).toEqual(BASE)
+      const prep = await h.run(["prepare", "v1.0.0-acf.1", "--yes"])
+      ok(prep)
+      expect(prep.out).toContain("Database: this build opens it as it is; v1.1.0-acf.1")
+      expect(prep.out).toContain("so once you apply, acf-rollback cannot return to it")
+      expect(prep.out).not.toContain("both ways")
+      ok(await h.run(["apply", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.ledger()).toEqual(BASE)
+      expect(h.sentinel()).toEqual(["kept"])
+      ok(await h.run(["run", "models"]))
+      expect(h.records_("client").at(-1).name).toBe("A")
+      // Going forward again needs the migration again: acf-rollback to the migrating build refuses.
+      const forward = await h.run(["rollback", "--yes"])
+      expect(forward.code, forward.out).toBe(1)
+      expect(forward.out).toContain("would migrate")
+      expect(h.ledger()).toEqual(BASE)
+      // A later build with the same migrations opens the database, but the launcher keeps its record of the migration
+      // made from v1.0.0-acf.1: prepare promises no way back to it, and acf-rollback refuses by that record.
+      const later = await h.run(["prepare", "v1.0.0-acf.2", "--yes"])
+      ok(later)
+      expect(later.out).toContain("acf-rollback will not return to v1.0.0-acf.1")
+      expect(later.out).not.toContain("both ways")
+      ok(await h.run(["apply", "--yes"]))
+      const refused = await h.run(["rollback", "--yes"])
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("acf-rollback cannot return to v1.0.0-acf.1")
+    },
+    T,
+  )
+
+  test(
     "T-GUARD-2 the ledger changed by another program while the service is stopped: refused before start; the fallback refuses too",
     async () => {
       const h = await prepared("guard-stopped")
@@ -435,6 +819,76 @@ describe("migrations", () => {
       ok(recovered)
       expect(recovered.out).toContain("Recovered")
       expect(h.state().pending).toBeUndefined()
+    },
+    T,
+  )
+})
+
+describe("disk", () => {
+  test(
+    "T-DISK-1 prepare with little free disk notes it and goes on; with room it says nothing",
+    async () => {
+      const h = await installed("disk")
+      fs.mkdirSync(h.hooks, { recursive: true })
+      // Both figures are stood in, so the contrast does not depend on the runner's disk.
+      fs.writeFileSync(path.join(h.hooks, "free-bytes"), String(1024 ** 4))
+      const roomy = await h.run(["prepare", "v1.0.0-acf.2"])
+      ok(roomy)
+      expect(roomy.out).not.toContain("GB is free")
+      // The ordinary prepare of a release pair says both ways.
+      expect(roomy.out).toContain("it can switch both ways")
+      // Between a slot and a slot plus Bun's cache: the note comes, since a first install fills the cache too.
+      fs.writeFileSync(path.join(h.hooks, "free-bytes"), String((WIN ? 3 : 1) * 1024 ** 3))
+      const middle = await h.run(["prepare", "v1.0.0-acf.2", "--yes"])
+      ok(middle)
+      expect(middle.out).toContain(`${WIN ? "3.0" : "1.0"} GB is free`)
+      expect(middle.out).toContain("when that cache does not yet hold the packages")
+      fs.writeFileSync(path.join(h.hooks, "free-bytes"), String(64 * 1024 ** 2))
+      try {
+        const low = await h.run(["prepare", "dev", "--yes"])
+        ok(low)
+        expect(low.out).toContain("0.1 GB is free")
+        expect(h.state().next.commit).toBe(commits.D)
+      } finally {
+        fs.rmSync(path.join(h.hooks, "free-bytes"), { force: true })
+      }
+    },
+    T,
+  )
+})
+
+describe("Bun versions", () => {
+  test(
+    "T-BUN-2 a later Bun of the same major runs a build that declares an earlier one, with a note; an earlier Bun or another major is refused",
+    async () => {
+      const h = await installed("bun-range")
+      const equal = await h.run(["prepare", "v1.0.0-acf.2"])
+      ok(equal)
+      expect(equal.out).not.toContain("declares Bun")
+      for (const name of ["patch", "minor"]) {
+        const version = BUNS[name]
+        if (!version) continue
+        const prep = await h.run(["prepare", `bun-${name}`, "--yes"])
+        ok(prep)
+        expect(prep.out).toContain(`declares Bun ${version}; the launcher runs Bun ${Bun.version}`)
+        const applied = await h.run(["apply", "--yes"])
+        ok(applied)
+        expect(applied.out).toContain(`declares Bun ${version}`)
+        expect(h.state().current.ref).toBe(`bun-${name}`)
+        const run = await h.run(["run", "models"])
+        ok(run)
+        expect(run.out).not.toContain("needs Bun")
+      }
+      for (const name of ["newer", "major", "zero"]) {
+        const version = BUNS[name]
+        if (!version) continue
+        const before = JSON.stringify(h.state())
+        const prep = await h.run(["prepare", `bun-${name}`, "--yes"])
+        expect(prep.code, prep.out).toBe(1)
+        expect(prep.out).toContain(`needs Bun ${version} or a later`)
+        expect(prep.out).toContain(`is ${Bun.version}`)
+        expect(JSON.stringify(h.state())).toBe(before)
+      }
     },
     T,
   )
@@ -772,8 +1226,19 @@ describe("windows at the door, locks and interrupted switches", () => {
       const h = await installed("shell")
       const env = { OPENCODE_SESSION_ID: "ses_x" }
       ok(await h.run(["prepare", "v1.0.0-acf.2"], { env }))
-      expect((await h.run(["apply", "--yes"], { env })).out).toContain("not in a shell inside OpenCode")
-      expect((await h.run(["rollback", "--yes"], { env })).code).toBe(1)
+      for (const marker of [env, { OPENCODE: "1" }] as Record<string, string>[]) {
+        const refused = await h.run(["apply", "--yes"], { env: marker })
+        expect(refused.code, refused.out).toBe(1)
+        expect(refused.out).toContain("would interrupt the switch part-way")
+        expect(h.state().current.commit).toBe(commits.A)
+      }
+      ok(await h.run(["apply", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.B)
+      const back = await h.run(["rollback", "--yes"], { env })
+      expect(back.code, back.out).toBe(1)
+      expect(back.out).toContain("would interrupt the switch part-way")
+      ok(await h.run(["rollback", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.A)
     },
     T,
   )
@@ -910,16 +1375,18 @@ describe("environment and settings", () => {
 
 describe("run and wrappers", () => {
   test(
-    "T-RUN-1/2 no arguments and '.' become the caller's folder; other arguments pass unchanged; exit codes pass through",
+    "T-RUN-1/2 OpenCode runs in the caller's folder with its arguments unchanged; exit codes pass through",
     async () => {
       const h = await installed("run")
       const caller = path.join(h.home, "..")
       const args = async (...list: string[]) => {
         ok(await h.run(["run", ...list], { env: { ACF_CALLER_CWD: caller } }))
-        return h.records_("client").at(-1).args
+        const record = h.records_("client").at(-1)
+        expect(fs.realpathSync(record.cwd)).toBe(fs.realpathSync(caller))
+        return record.args
       }
-      expect(await args()).toEqual([caller])
-      expect(await args(".")).toEqual([caller])
+      expect(await args()).toEqual([])
+      expect(await args(".")).toEqual(["."])
       expect(await args("models")).toEqual(["models"])
       ok(await h.run(["run", "--help"], { env: { ACF_CALLER_CWD: caller } }))
       expect(h.records_("help").at(-1).args).toEqual(["--help"])
@@ -927,8 +1394,17 @@ describe("run and wrappers", () => {
       h.setControl({ A: { clientExit: 7 } })
       expect((await h.run(["run", "models"])).code).toBe(7)
       h.setControl({})
-      const relative = await h.run(["run", "relative", "--session", "ses_abc"])
-      expect(relative.code).toBe(1)
+      // The console's form passes unchanged too; OpenCode reads its folder from the caller's folder and changes to it
+      // before it starts any service, so a missing folder is OpenCode's to report.
+      fs.mkdirSync(path.join(caller, "relative"), { recursive: true })
+      expect(await args("relative", "--session", "ses_abc")).toEqual(["relative", "--session", "ses_abc"])
+      expect(await args("missing-folder", "--session", "ses_abc")).toEqual(["missing-folder", "--session", "ses_abc"])
+      // The folder acf was started from must exist: it is OpenCode's working folder, and no other is substituted.
+      const clients = h.records_("client").length
+      const gone = await h.run(["run", "models"], { env: { ACF_CALLER_CWD: path.join(caller, "gone") } })
+      expect(gone.code, gone.out).toBe(1)
+      expect(gone.out).toContain("is not an existing folder")
+      expect(h.records_("client").length).toBe(clients)
     },
     T,
   )
@@ -942,7 +1418,10 @@ describe("run and wrappers", () => {
       const cmd = (file: string, args: string[] = [], env: Record<string, string> = {}) =>
         Bun.spawnSync({ cmd: ["cmd.exe", "/d", "/c", file, ...args], cwd: folder, env: { ...h.env, ...env } })
       expect(cmd(path.join(h.home, "acf.cmd")).exitCode).toBe(0)
-      expect(h.records_("client").at(-1).args).toEqual([folder])
+      // OpenCode's arguments pass unchanged (none here); it runs in the folder the wrapper was started from.
+      const client = h.records_("client").at(-1)
+      expect(client.args).toEqual([])
+      expect(fs.realpathSync(client.cwd)).toBe(fs.realpathSync(folder))
       const rollback = cmd(path.join(h.home, "acf-rollback.cmd"), [], { ACF_NO_PAUSE: "1" })
       expect(rollback.exitCode).toBe(1)
       expect(rollback.stderr.toString()).toContain("no previous build")
@@ -1365,9 +1844,17 @@ describe("second review fixes", () => {
         const apply = await h.run(["apply", "--yes"])
         expect(apply.code, apply.out).toBe(1)
         expect(apply.out).toContain("9.9.9")
+        expect(apply.out).toContain("run install again with it, from your clone:\n  bun --no-env-file --no-install acf/launcher/launcher.ts install v1.0.0-acf.1 --home ")
+        expect(apply.out).not.toContain("acf-update install")
         expect(registration(h).pid).toBe(p0)
         expect(h.records_("service-stop").length).toBe(stops)
         expect(h.state().pending).toBeUndefined()
+        const clients = h.records_("client").length
+        const opened = await h.run(["run", "models"])
+        expect(opened.code, opened.out).toBe(1)
+        expect(opened.out).toContain("needs Bun")
+        expect(opened.out).toContain("9.9.9")
+        expect(h.records_("client").length).toBe(clients)
       } finally {
         fs.writeFileSync(file, original)
       }
@@ -1523,6 +2010,140 @@ describe("second review fixes", () => {
       expect(held.out).toContain("appeared while checking")
       ok(await h.run(["stop"]))
       expect(registration(h)).toBeUndefined()
+    },
+    T,
+  )
+
+  test(
+    "T-STOP-8 acf-update stop when the launcher's Bun cannot be started: exit 3, the stop not issued, the service still running",
+    async () => {
+      const h = await installed("stop-no-bun")
+      const pid = registration(h)?.pid
+      expect(pid).toBeDefined()
+      const file = path.join(h.home, "launcher", "launcher.json")
+      const saved = fs.readFileSync(file, "utf8")
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(saved), bun: path.join(h.home, WIN ? "no-such-bun.exe" : "no-such-bun") }))
+      try {
+        const held = await h.run(["stop"])
+        expect(held.code, held.out).toBe(3)
+        expect(held.out).toContain("could not issue or confirm the stop")
+        expect(held.out).not.toContain("the stop was issued")
+        expect(registration(h)?.pid).toBe(pid)
+      } finally {
+        fs.writeFileSync(file, saved)
+      }
+      ok(await h.run(["stop"]))
+      expect(registration(h)).toBeUndefined()
+    },
+    T,
+  )
+})
+
+describe("slot ownership", () => {
+  test(
+    "T-SLOT-2 a slot whose worktree links Git wrote relative is the launcher's; one whose links name another place is not",
+    async () => {
+      const { internal } = await import(SOURCE)
+      const base = dir("relative-links")
+      const repo = path.join(base, "repo")
+      fs.mkdirSync(repo)
+      git(repo, "init", "--quiet", "-b", "main")
+      git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "one")
+      // The slot sits one level deeper below the base than the worktree folder does, so the two bases differ.
+      const L = internal.layout(path.join(base, "deeper", "still", "home"))
+      const slot = path.join(L.slots, "a")
+      fs.mkdirSync(L.slots, { recursive: true })
+      git(repo, "worktree", "add", "--quiet", "--detach", slot, "HEAD")
+      const state = { schema: 1, fresh_db: true, migrated: [], slots: { a: "ready" } }
+      expect(internal.ownSlot(L, repo, "a", state)).toBe(true)
+      // As Git writes them with worktree.useRelativePaths: the slot's .git relative to the slot, the worktree folder's
+      // gitdir relative to that folder.
+      const dotgit = path.join(slot, ".git")
+      const admin = path.resolve(slot, /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotgit, "utf8"))![1])
+      fs.writeFileSync(dotgit, `gitdir: ${path.relative(slot, admin).replace(/\\/g, "/")}\n`)
+      fs.writeFileSync(path.join(admin, "gitdir"), `${path.relative(admin, dotgit).replace(/\\/g, "/")}\n`)
+      expect(internal.ownSlot(L, repo, "a", state)).toBe(true)
+      // Without this home's record, or with the worktree folder's gitdir naming another place, it is not.
+      expect(internal.ownSlot(L, repo, "a", { ...state, slots: {} })).toBe(false)
+      fs.writeFileSync(path.join(admin, "gitdir"), `${path.join(base, "elsewhere", ".git").replace(/\\/g, "/")}\n`)
+      expect(internal.ownSlot(L, repo, "a", state)).toBe(false)
+    },
+    T,
+  )
+})
+
+describe("printed commands", () => {
+  test(
+    "T-HINT-1 the install command a message prints reads back, in the shell it names, as the same arguments",
+    async () => {
+      const { internal } = await import(SOURCE)
+      const base = dir("hint")
+      const printer = path.join(base, "argv.ts")
+      fs.writeFileSync(printer, "console.log(JSON.stringify(process.argv.slice(2)))\n")
+      const cases = WIN
+        ? [
+            ["v1.0.0-acf.1", path.join(base, "home with space")],
+            ["@trial", path.join(base, "plain-home")],
+            ["feat/a+b", path.join(base, "cost$5 home")],
+            ["<release>", path.join(base, "home with space")],
+          ]
+        : [
+            ["v1.0.0-acf.1", path.join(base, "home with space")],
+            ["@trial", path.join(base, "it's $HOME äö")],
+            ["feat/a+b", path.join(base, "plain-home")],
+            ["<release>", path.join(base, "plain-home")],
+          ]
+      const prefix = "bun --no-env-file --no-install acf/launcher/launcher.ts install "
+      // With no release known, the placeholder and the note to replace it; a release named like it is not the placeholder.
+      const template: string = internal.installAgain(internal.layout(path.join(base, "plain-home")))
+      expect(template).toContain(`${prefix}<release> --home`)
+      expect(template).toContain("(replace <release> with the release to install)")
+      expect(internal.installAgain(internal.layout(path.join(base, "plain-home")), "<release>")).not.toContain("(replace <release>")
+      let n = 0
+      for (const [ref, folder] of cases) {
+        const text: string = internal.installAgain(internal.layout(folder), ref)
+        const lines = text.split("\n").map((line) => line.trim()).filter(Boolean)
+        const command = lines.find((line) => line.startsWith(prefix))
+        expect(command, text).toBeDefined()
+        const rest = command!.slice(prefix.length)
+        const powershell = lines.includes("(in PowerShell)")
+        expect(powershell, text).toBe(WIN && folder.includes("$"))
+        const shells = !WIN ? ["bash"] : powershell ? ["powershell"] : ["cmd", "powershell"]
+        for (const shell of shells) {
+          const script = path.join(base, `run-${++n}.${shell === "bash" ? "sh" : shell === "cmd" ? "cmd" : "ps1"}`)
+          if (shell === "bash") fs.writeFileSync(script, `'${process.execPath}' '${printer}' ${rest}\n`)
+          if (shell === "cmd") fs.writeFileSync(script, `@echo off\r\n"${process.execPath}" "${printer}" ${rest}\r\n`)
+          if (shell === "powershell") fs.writeFileSync(script, `& '${process.execPath}' '${printer}' ${rest}\r\n`)
+          const cmd =
+            shell === "bash"
+              ? ["bash", script]
+              : shell === "cmd"
+                ? ["cmd.exe", "/d", "/c", script]
+                : ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script]
+          const result = Bun.spawnSync({ cmd, stdout: "pipe", stderr: "pipe" })
+          const out = result.stdout.toString().trim()
+          expect(out, `${shell}: ${command}\n${result.stderr.toString()}`).toBe(JSON.stringify([ref, "--home", folder]))
+        }
+      }
+    },
+    T,
+  )
+
+  test(
+    "T-HINT-2 a first install whose start failed: status prints the reason on its own line and the command once, after it",
+    async () => {
+      const h = track(home("install-start-failed"))
+      h.setControl({ A: { serve: "fail", startTimeout: 4000 } })
+      const failed = await h.install(c, "v1.0.0-acf.1")
+      expect(failed.code, failed.out).toBe(3)
+      expect(failed.out).toContain("install did not complete")
+      expect(failed.out).toContain("run install again from your clone:")
+      const report = await h.run(["status"])
+      ok(report)
+      expect(report.out).toMatch(/^  Why: ACF is stopped; install did not complete/m)
+      const commands = report.out.split(/\r?\n/).filter((line) => line.includes("acf/launcher/launcher.ts install"))
+      expect(commands.length, report.out).toBe(1)
+      expect(commands[0].trimEnd(), report.out).toMatch(/ install v1\.0\.0-acf\.1 --home .*[^.)]$/)
     },
     T,
   )
@@ -1784,9 +2405,10 @@ describe("the caller's working folder", () => {
       h.setControl({})
       ok(await h.run(["stop"]))
       expect(registration(h)).toBeUndefined()
-      // `.` and no argument still name the caller's folder for the TUI.
+      // No argument: OpenCode gets none and runs in the caller's folder, which the TUI takes for the project.
       ok(await h.run(["run"], { env: { ACF_CALLER_CWD: folder } }))
-      expect(h.records_("client").at(-1).args).toEqual([folder])
+      expect(h.records_("client").at(-1).args).toEqual([])
+      expect(real(h.records_("client").at(-1).cwd)).toBe(real(folder))
     },
     T,
   )
@@ -1846,6 +2468,104 @@ describe("the caller's working folder", () => {
       fs.writeFileSync(file, original)
       ok(await h.run(["run", "models"]))
       expect(clients()).toBe(before + 1)
+    },
+    T,
+  )
+})
+describe("settings and tools the launcher cannot manage", () => {
+  test.skipIf(WIN)(
+    "T-LSOF-1 on Linux without lsof, install refuses before writing anything; with lsof on the same PATH it installs",
+    async () => {
+      const bin = dir("path-without-lsof")
+      fs.symlinkSync(Bun.which("git")!, path.join(bin, "git"))
+      const h = track(home("no-lsof", { PATH: bin }))
+      const refused = await h.install(c, "v1.0.0-acf.1")
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("lsof was not found on PATH")
+      expect(fs.existsSync(h.home)).toBe(false)
+      fs.symlinkSync(Bun.which("lsof")!, path.join(bin, "lsof"))
+      ok(await h.install(c, "v1.0.0-acf.1"))
+    },
+    T,
+  )
+
+  test(
+    "T-HOST-1 a saved hostname off this computer refuses install before writing and apply before stopping; localhost does not",
+    async () => {
+      const h = track(home("hostname"))
+      fs.mkdirSync(path.dirname(settingsFile(h)), { recursive: true })
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ hostname: "0.0.0.0" }))
+      const refused = await h.install(c, "v1.0.0-acf.1")
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain('set hostname "0.0.0.0"')
+      expect(fs.existsSync(path.join(h.home, "launcher"))).toBe(false)
+      expect(fs.existsSync(path.join(h.home, "slots"))).toBe(false)
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ hostname: "localhost" }))
+      const installed = await h.install(c, "v1.0.0-acf.1")
+      ok(installed)
+      // The PATH advice names a line for the terminal in use, ahead of the one for new terminals.
+      expect(installed.out).toContain("In this terminal, now:")
+      ok(await h.run(["prepare", "v1.0.0-acf.2"]))
+      const pid = registration(h)?.pid
+      const saved = JSON.parse(fs.readFileSync(settingsFile(h), "utf8"))
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ ...saved, hostname: "192.0.2.1" }))
+      const held = await h.run(["apply", "--yes"])
+      expect(held.code, held.out).toBe(1)
+      expect(held.out).toContain('set hostname "192.0.2.1"')
+      expect(registration(h)?.pid).toBe(pid)
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.state().pending).toBeUndefined()
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ ...saved, hostname: "127.0.0.1" }))
+      ok(await h.run(["apply", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.B)
+    },
+    T,
+  )
+
+  test(
+    "T-UPGRADE-1 acf upgrade and acf update refuse before OpenCode runs, also after an option's value; an option value that only looks like the command, and other commands, still run",
+    async () => {
+      const h = await installed("upgrade")
+      const before = h.records_().length
+      for (const args of [
+        ["upgrade"],
+        ["upgrade", "1.2.3"],
+        ["--print-logs", "upgrade"],
+        ["update"],
+        ["--server", "http://127.0.0.1:1", "upgrade"],
+        ["-s", "ses_fixture", "update"],
+      ]) {
+        const refused = await h.run(["run", ...args])
+        expect(refused.code, refused.out).toBe(1)
+        expect(refused.out).toContain("acf-update prepare")
+        expect(refused.out).toContain(`acf ${args.at(-1) === "1.2.3" ? "upgrade" : args.at(-1)} is OpenCode's own upgrade command`)
+      }
+      expect(h.records_().length).toBe(before)
+      // --prompt takes the next argument as its value, so this is no upgrade: it reaches OpenCode unchanged.
+      ok(await h.run(["run", "--prompt", "upgrade"]))
+      expect(h.records_("client").at(-1)?.args).toEqual(["--prompt", "upgrade"])
+      ok(await h.run(["run", "--help"]))
+    },
+    T,
+  )
+
+  test(
+    "T-SMOKE-STOP-1 when a test start's own stop fails, prepare reports what that stop said",
+    async () => {
+      const h = await installed("smoke-stop")
+      const refused = await h.run(["prepare", "stopfail"])
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("test processes did not exit")
+      expect(refused.out).toContain("OpenCode's service stop failed: fixture: could not confirm which process listens")
+      // The kept test folder's service was started by this test: end it here.
+      const tmp = path.join(h.home, "tmp")
+      for (const name of fs.readdirSync(tmp)) {
+        const file = path.join(tmp, name, "state", "opencode", "service-local.json")
+        if (!fs.existsSync(file)) continue
+        try {
+          process.kill(JSON.parse(fs.readFileSync(file, "utf8")).pid)
+        } catch {}
+      }
     },
     T,
   )

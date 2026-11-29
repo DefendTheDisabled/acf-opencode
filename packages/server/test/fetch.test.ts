@@ -98,10 +98,13 @@ it.live("manages a session whose directory was deleted", () =>
       yield* request(`/api/session/${session.id}`, "PATCH", { title: "Renamed" }),
       yield* request(`/api/session/${session.id}`, "PATCH", { archived: true }),
       yield* request(`/api/session/${session.id}/interrupt`, "POST"),
+      // ACF: CP-ocp-122. The session-only interrupt, plain and with resume.
+      yield* request(`/api/experimental/session/${session.id}/interrupt-own`, "POST"),
+      yield* request(`/api/experimental/session/${session.id}/interrupt-own?resume=true`, "POST"),
       yield* request(`/api/experimental/session/${session.id}/instructions/entries`, "GET"),
       yield* request(`/api/session/${session.id}/revert/commit`, "POST"),
     ].map((response) => response.status)
-    expect(statuses).toEqual([204, 204, 200, 200, 204])
+    expect(statuses).toEqual([204, 204, 200, 200, 200, 200, 204])
 
     const fetched = yield* request(`/api/session/${session.id}`, "GET")
     const updated = Schema.decodeUnknownSync(Schema.Struct({ data: Session.Info }))(
@@ -122,6 +125,9 @@ it.live("manages a session whose directory was deleted", () =>
     const missing = yield* request("/api/session/ses_missing/interrupt", "POST")
     expect(missing.status).toBe(404)
     expect(((yield* Effect.promise(() => missing.json())) as { _tag: string })._tag).toBe("SessionNotFoundError")
+    const missingOwn = yield* request("/api/experimental/session/ses_missing/interrupt-own", "POST")
+    expect(missingOwn.status).toBe(404)
+    expect(((yield* Effect.promise(() => missingOwn.json())) as { _tag: string })._tag).toBe("SessionNotFoundError")
   }),
 )
 

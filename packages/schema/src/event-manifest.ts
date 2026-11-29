@@ -2,6 +2,7 @@ export * as EventManifest from "./event-manifest.js"
 
 import { Schema } from "effect"
 import { AcfContextFigure } from "./acf-context-figure.js"
+import { AcfUserTasks } from "./acf-user-tasks.js"
 import { Agent } from "./agent.js"
 import { Artifact } from "./artifact.js"
 import { Command } from "./command.js"
@@ -54,6 +55,7 @@ const foundationDefinitions = Event.inventory(
 
 const featureDefinitions = Event.inventory(
   AcfContextFigure.Updated,
+  AcfUserTasks.Changed,
   ...FileSystem.Event.Definitions,
   ...Reference.Event.Definitions,
   ...Permission.Event.Definitions,

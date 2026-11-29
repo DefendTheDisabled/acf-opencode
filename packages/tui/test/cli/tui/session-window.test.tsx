@@ -496,7 +496,8 @@ test("Ctrl+D stops the selected command in its own location; a refused stop says
   app.mockInput.pressKey("d", { ctrl: true })
   await app.waitFor(() => requests.removed.length === 2)
   expect(requests.removed[1]!.searchParams.get("location[directory]")).toBe(home)
-  await app.waitForFrame((frame) => frame.includes("Stop failed"))
+  // ACF CP-ocp-122: the action and its failure say "interrupt".
+  await app.waitForFrame((frame) => frame.includes("Interrupt failed"))
 })
 
 test("under ACF's keys Shell stops a command on the tree's stop key, and upstream's kill key does nothing there", async () => {
@@ -508,7 +509,7 @@ test("under ACF's keys Shell stops a command on the tree's stop key, and upstrea
   const { app, requests } = await open(ids.root, { config: acf })
   await app.waitForFrame((frame) => frame.includes("2 shells"))
   app.mockInput.pressKey("F5")
-  const shell = await app.waitForFrame((frame) => frame.includes("bun run dev") && frame.includes("stop ctrl+x k"))
+  const shell = await app.waitForFrame((frame) => frame.includes("bun run dev") && frame.includes("interrupt ctrl+x k"))
   expect(shell).not.toContain("kill")
   app.mockInput.pressKey("d", { ctrl: true })
   await app.renderOnce()

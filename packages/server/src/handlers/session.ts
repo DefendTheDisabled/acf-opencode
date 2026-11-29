@@ -708,6 +708,14 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         }),
       )
       .handle(
+        "session.interruptOwn",
+        Effect.fn(function* (ctx) {
+          yield* requireSession(ctx.params.sessionID)
+          // ACF: CP-ocp-122. The session's own execution only; the subagents under it keep running.
+          return { interrupted: yield* subagents.interrupt(ctx.params.sessionID, { resume: ctx.query.resume }) }
+        }),
+      )
+      .handle(
         "session.background",
         Effect.fn(function* (ctx) {
           yield* session.background(ctx.params.sessionID).pipe(Effect.catchTag("Session.NotFoundError", missingSession))

@@ -3,20 +3,25 @@
 // The shared lock helper can query THIS test process's creation time; ordinary units need no host admission.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
-import { chmod, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises"
+import { chmod, mkdir, readFile, readdir, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
-import { join } from "node:path"
+import { homedir } from "node:os"
+import { basename, delimiter, dirname, join, parse } from "node:path"
+import { pathToFileURL } from "node:url"
 import { type HomeState, type Identity, type ServerLease, DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, VIEWER_STATE_HOME_ENV,
-  LockConflict, assertFreshHome, currentServer, ensureStateRoot, homeDirectory, nativeFile, readHome, saveHome, scratchHome, validateHomeState, withLock } from "./v2/state.ts"
+  LockConflict, acquireLock, assertCreatingDriver, assertFreshHome, canonicalJson, currentServer, ensureStateRoot, homeDirectory, nativeFile, readHome, releaseLock, saveHome,
+  scratchHome, scratchRoot, scratchSetupProblem, stateRoot, validateHomeState, withLock } from "./v2/state.ts"
 import { type Runtime, type ProcessRow, LifecycleError, accepts, childMatches, commandMatches, connectScratch, handoffScratch, killOwnedTree, ownedTree,
   lifecycleReceipt, predecessorsDead, recoverScratch, retireScratch, retirementAuthority, runnerCommand, scratchEnvironment,
   serveScratch, serverRunner, serviceCommand, windowsTokens } from "./v2/lifecycle.ts"
 import { Target, bootInfo } from "./v2/target.ts"
-import { record } from "./v2/wire.ts"
+import { ContractError, record } from "./v2/wire.ts"
 import { bunArgv, nativeArgv } from "./v2/source.ts"
+import { LinuxScratchRefusal, assertLinuxFolderAbove, linuxProcess, requireLinuxFoldersAbove } from "./v2/linux.ts"
+import { PowerShellPolicyError, WindowsPrivacyRefusal, systemPowerShell } from "./v2/windows.ts"
 import { describeService } from "./v2/query.ts"
 import { collectHome, main, parseArgs, sendHome } from "./oc-interlink-v2.ts"
-import { ROOT, TEST_ROOT, assistant, fixtureBuild, fixtureLaunch, fixtureScope, idle, memoryTransport, user } from "./v2/test/fixtures.ts"
+import { ROOT, TEST_ROOT, assistant, fixtureBuild, fixtureLaunch, fixtureScope, idle, inboxItem, memoryTransport, sessionInfo, user } from "./v2/test/fixtures.ts"
 import type { WatchEffects } from "./v2/watch.ts"
 
 const scope = fixtureScope("lifecycle")
@@ -25,6 +30,7 @@ const BUN = join(TEST_ROOT, "fixture-tools", process.platform === "win32" ? "bun
 const CLI = DRIVER
 const windowsTest = process.platform === "win32" ? test : test.skip
 const linuxTest = process.platform === "linux" ? test : test.skip
+const caseTest = process.platform === "linux" || process.env.OPENCODE_INTERLINK_V2_TEST_CASE_TWINS === "1" ? test : test.skip
 const empty = { expectedInstanceId: null, expectedGeneration: null, expectedTransitionVersion: null }
 const password = "FAKE_CONNECTION_PASSWORD_C3_NOT_A_CREDENTIAL"
 const pendingForever = new Promise<number>(() => {})
@@ -168,6 +174,482 @@ async function fixture(ready = true, fresh = false) {
     target, retire, recover, writeState, writeRegistration, registration }
 }
 
+caseTest("case twins: recovery releases only the actual home reservation", async () => {
+  for (const good of [false, true]) {
+    const f = await fixture(), file = join(f.root, "ports", "port_28920.json")
+    const twin = join(dirname(f.home), basename(f.home).replace(/^c3/, "C3"))
+    await mkdir(twin)
+    f.processes.delete(f.child.pid); f.processes.delete(f.runner.pid); f.control.dropListener = true
+    const alias = process.platform === "win32" ? f.home[0]!.toLowerCase() + f.home.slice(1) : f.home
+    const source = JSON.parse(await readFile(file, "utf8"))
+    const borrowed = JSON.stringify({ ...source, home: good ? alias : twin })
+    await writeFile(file, borrowed)
+    if (good) {
+      await expect(f.recover()).resolves.toMatchObject({ recovered: true, state: "released" })
+      expect(existsSync(file)).toBe(false)
+    } else {
+      await expect(f.recover()).rejects.toThrow("port reservation changed; preserved")
+      expect(await readFile(file, "utf8")).toBe(borrowed)
+    }
+    expect(f.control.killed).toEqual([])
+    expect(f.control.pty).toBe(0)
+  }
+})
+
+const otherBoot = (boot: string) => `${boot[0] === "0" ? "1" : "0"}${boot.slice(1)}`
+const useEarlierBoot = (lease: ServerLease) => {
+  const linux = lease.launch.linux!
+  lease.launch = { ...lease.launch, linux: { ...linux, bootId: otherBoot(linux.bootId), pidNamespace: "pid:[1]" } }
+}
+
+linuxTest("a prior boot settles exact death, not a same-boot namespace, live listener, or HTTP target", async () => {
+  const f = await fixture(), former = f.lease.launch.linux!
+  f.lease.launch = { ...f.lease.launch, linux: { ...former, pidNamespace: "pid:[1]" } }
+  await f.writeState()
+  await expect(f.recover()).rejects.toThrow("pidNamespace differs on the same boot")
+  expect(existsSync(join(f.root, "ports", "port_28920.json"))).toBe(true)
+  f.lease.launch = { ...f.launch, linux: former }; useEarlierBoot(f.lease)
+  // The earlier lease's PID/start now names this live test process. Its own /proc sample is a real, confusable contrast.
+  const self = await linuxProcess(process.pid)
+  if (!self.present || !self.identity) throw new Error("test process incarnation could not be sampled")
+  f.lease.runnerPid = process.pid; f.lease.runner = self.identity
+  await f.writeState()
+  let pidSamples = 0, nativeCalls = 0
+  f.effects.death = async () => { pidSamples++; return "alive-match" }
+  f.effects.probes.process = async () => { pidSamples++; return self.identity }
+  f.effects.fetcher = async () => { nativeCalls++; throw new Error("No historical route may issue native requests") }
+  await expect(f.target()).rejects.toThrow("before the Linux kernel restarted")
+  f.control.foreign = true
+  await expect(f.recover()).rejects.toThrow("recovery listener census not positively empty")
+  expect(existsSync(join(f.root, "ports", "port_28920.json"))).toBe(true)
+  f.control.foreign = false; f.control.dropListener = true
+  expect(await f.recover()).toMatchObject({ recovered: true, earlierBoot: true, state: "released", deathProven: true })
+  expect(existsSync(join(f.root, "ports", "port_28920.json"))).toBe(false)
+  expect(existsSync(nativeFile(f.home))).toBe(true) // Historical registration is not unlinked by recovery.
+  expect([pidSamples, nativeCalls, f.control.spawns.length, f.control.killed.length]).toEqual([0, 0, 0, 0])
+  expect(await linuxProcess(process.pid)).toEqual(self)
+})
+
+linuxTest("unbound earlier-boot registration cannot claim a current PID; exact retire preserves authority and uses no stop", async () => {
+  const unbound = await fixture()
+  useEarlierBoot(unbound.lease)
+  unbound.lease.state = "starting" // The child wrote a registration, but the runner has not bound it to a listening lease.
+  unbound.lease.nativeID = null // Keep the earlier registration's unique ID; this record never bound it.
+  unbound.control.dropListener = true
+  await unbound.writeState()
+  await expect(unbound.recover()).rejects.toThrow("unbound earlier-boot registration names a PID still present")
+  unbound.processes.delete(unbound.child.pid)
+  expect(await unbound.recover()).toMatchObject({ recovered: true, earlierBoot: true, state: "released" })
+
+  const bound = await fixture()
+  useEarlierBoot(bound.lease); bound.control.dropListener = true
+  bound.effects.fetcher = async () => { throw new Error("historical retirement must not contact a service") }
+  await bound.writeState()
+  await expect(bound.retire({ owner: "owner_fixture-wrong" })).rejects.toThrow("creator ineligible")
+  const retired = await bound.retire()
+  expect(retired).toMatchObject({ retired: true, state: "released", earlierBoot: true, killed: false })
+  expect(retired).not.toHaveProperty("stoppingKept")
+  expect(bound.control.pty).toBe(0); expect(bound.control.killed).toEqual([])
+})
+
+linuxTest("earlier-boot proof can settle an unrecorded PID intent without fabricating its exit stamp", async () => {
+  for (const missing of ["runner", "child"] as const) {
+    const f = await fixture()
+    f.lease.state = "starting"
+    delete f.lease[missing]; delete f.lease[`${missing}Pid`]
+    f.control.dropListener = true
+    // If the child is known, keep its bound registration: earlier-boot proof must not fall back to the recycled PID.
+    if (missing === "child") { f.lease.nativeID = null; await unlink(nativeFile(f.home)) }
+    await f.writeState()
+    await expect(f.recover()).rejects.toThrow("recorded process/runner alive or unknown")
+    useEarlierBoot(f.lease); await f.writeState()
+    let pidSamples = 0
+    f.effects.death = async () => { pidSamples++; return "alive-match" }
+    f.effects.absent = async () => { pidSamples++; return false }
+    const prior = await f.recover()
+    expect(prior).toMatchObject({ recovered: true, earlierBoot: true, state: "released", deathProven: false })
+    expect(pidSamples).toBe(0)
+    const row = currentServer((await readHome(f.home))!)!
+    expect(row[`${missing}Pid`]).toBeUndefined()
+    expect(row.deathProven).toBe(false)
+    expect(existsSync(nativeFile(f.home))).toBe(missing === "runner")
+  }
+})
+
+linuxTest("serve after an earlier boot checks the old port, does not reuse its live-looking PID or lose history", async () => {
+  const f = await fixture(), prior = f.lease.generation
+  const listeners = f.effects.probes.listeners, death = f.effects.death, avoided: number[] = []
+  useEarlierBoot(f.lease)
+  f.effects.death = async (pid, stamp) => {
+    if ([f.child.pid, f.runner.pid].includes(pid)) { avoided.push(pid); return "alive-match" }
+    return death(pid, stamp)
+  }
+  let oldPort: "registered" | "unknown" | "unrelated" = "registered"
+  f.effects.probes.listeners = (...args) => currentServer(f.state)?.generation === prior ? Promise.resolve({
+    known: args[0] !== 28920 || oldPort !== "unknown",
+    pids: args[0] !== 28920 || oldPort === "unknown" ? [] : [oldPort === "registered" ? f.child.pid : 999991],
+  }) : listeners(...args)
+  f.control.publishOnSleep = true
+  await f.writeState()
+  const serve = () => serveScratch({ home: f.home, database: f.database, port: 28921, effects: f.effects })
+  for (const [condition, message] of [["registered", `still has PID ${f.child.pid}`], ["unknown", "has unknown listeners"]] as const) {
+    oldPort = condition
+    await expect(serve()).rejects.toThrow(message)
+    expect(f.control.spawns).toEqual([])
+    expect(existsSync(join(f.root, "ports", "port_28920.json"))).toBe(true)
+    expect((await readHome(f.home))!.generations).toHaveLength(1)
+  }
+  oldPort = "unrelated" // Old socket has an inspectable different PID; the NEW port still has to be empty.
+  const receipt = await serve()
+  expect(receipt).toMatchObject({ reused: false, state: "listening", source: { state: "clean" } })
+  const records = (await readHome(f.home))!.generations
+  expect(records).toHaveLength(2)
+  expect(records[0]).toMatchObject({ generation: prior, deathProven: true, state: "released", launch: { linux: f.lease.launch.linux } })
+  expect(avoided).toEqual([]); expect(f.control.killed).toEqual([])
+  expect(f.control.spawns.map(({ kind }) => kind)).toEqual(["runner"])
+})
+
+linuxTest("only a local exact prior-boot lock intent can replace a lock without sampling its old PID", async () => {
+  for (const change of ["none", "namespace", "boot"] as const) {
+    const path = join(scope.root, `epoch-lock-${randomUUID()}`)
+    const first = await acquireLock(path, "home", empty)
+    const epoch = first.record.writerEpoch!
+    const boot = epoch.split(":")[1]!
+    const stamped = { ...first.record, writerEpoch: change === "boot" ? epoch.replace(boot, otherBoot(boot)) :
+      change === "namespace" ? epoch.replace(/pid:\[\d+\]/, "pid:[1]") : epoch }
+    if (change !== "none") for (const file of [first.canonicalPath, first.intentPath]) await writeFile(file, canonicalJson(stamped))
+    let sampled = 0
+    const compete = () => acquireLock(path, "home", empty, { attempts: 3, retryMs: 1,
+      processProbe: async () => { sampled++; return "alive-match" } })
+    if (change === "boot") {
+      const next = await compete()
+      expect(next.record.lockId).not.toBe(first.record.lockId)
+      expect(sampled).toBe(0)
+      await releaseLock(next)
+    } else {
+      if (change === "none") { await expect(compete()).rejects.toThrow(LockConflict); expect(sampled).toBeGreaterThan(0) }
+      else { await expect(compete()).rejects.toThrow("ambiguous lock"); expect(sampled).toBe(0) }
+      expect(await readFile(first.canonicalPath, "utf8")).toBe(canonicalJson(stamped))
+      expect(await readFile(first.intentPath, "utf8")).toBe(canonicalJson(stamped))
+      await releaseLock({ ...first, record: stamped }) // Exact fixture writer only.
+    }
+  }
+})
+
+describe("scratch parent selection and setup", () => {
+  const COMMAND = ["scratch-parent"]
+  const workFolder = (work: string) => ({ OPENCODE_WORK_DIR: work })
+  const setup = "Run scratch-parent to prepare the work-folder default or verify an override. It does not change permissions on an existing folder. If that folder is not private, choose a different work folder or set OPENCODE_INTERLINK_V2_SCRATCH_ROOT to a prepared private scratch parent. See \"Owned scratch homes\" in references/instance-lifecycle-v2.md. An existing home keeps its recorded scratch parent."
+  const choices = "Set OPENCODE_INTERLINK_V2_SCRATCH_ROOT to a private scratch parent, or configure work_dir so the agent shell gets OPENCODE_WORK_DIR, then run scratch-parent."
+  const unset = `No scratch parent is configured. ${choices} OpenCode looks in every folder above a test home for settings and skills, including Claude skills. A test home below those sources would read outside configuration.`
+  const invalid = (work: string) => `OPENCODE_WORK_DIR ${JSON.stringify(work)} must be an absolute local folder, not a drive/filesystem root. ${choices}`
+  async function venue() {
+    const root = join(scope.root, `setup-${randomUUID()}`), level = join(root, "space-é"), work = join(level, "work")
+    const temp = join(root, "tmp"), profile = join(root, "profile")
+    await mkdir(root, { mode: 0o700 }); await mkdir(level, { mode: 0o755 }); await mkdir(work, { mode: 0o755 })
+    await mkdir(temp, { mode: 0o700 }); await mkdir(profile, { mode: 0o700 })
+    if (process.platform === "linux") { await chmod(level, 0o755); await chmod(work, 0o755) }
+    const base = join(work, "interlink"), parent = join(base, "scratch")
+    // Production filesystem checks in a separate process, with only this fixture's paths, no harness or home credentials.
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(SystemRoot|SystemDrive|WINDIR|COMSPEC|PATHEXT)$/i.test(key))), PATH: process.env.PATH,
+      HOME: profile, USERPROFILE: profile, LOCALAPPDATA: profile, XDG_CONFIG_HOME: profile, XDG_STATE_HOME: profile,
+      XDG_DATA_HOME: profile, XDG_CACHE_HOME: profile, TEMP: temp, TMP: temp, TMPDIR: temp, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+      [STATE_ROOT_ENV]: scope.control }
+    async function invoke(settings: NodeJS.ProcessEnv, args = COMMAND, mask?: number) {
+      const argv = args[0] === "-e" ? args : [DRIVER, ...args]
+      const original = mask === undefined ? undefined : process.umask(mask)
+      let child
+      try { child = Bun.spawn([process.execPath, `--config=${join(dirname(DRIVER), "bunfig.toml")}`, "--no-env-file", "--no-install", ...argv],
+        { cwd: root, env: { ...env, ...settings }, stdout: "pipe", stderr: "pipe", windowsHide: true, timeout: 25_000 }) }
+      finally { if (original !== undefined) process.umask(original) }
+      const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+      return { code, out: out.trim(), err: err.trim() }
+    }
+    return { root, level, work, base, parent, env, invoke }
+  }
+  const selected = (r: Awaited<ReturnType<Awaited<ReturnType<typeof venue>>["invoke"]>>, path: string, source: string) => {
+    expect(r.code, r.err).toBe(0)
+    expect(r.err).toBe("")
+    expect(JSON.parse(r.out)).toEqual({ scratchParent: path, source })
+  }
+  async function controlRead(v: Awaited<ReturnType<typeof venue>>, settings: NodeJS.ProcessEnv) {
+    const targetKey = "a".repeat(64), registrationFile = join(v.root, "not-a-registration.json")
+    const directory = join(scope.control, "targets", targetKey)
+    const script = `const { readLedger } = await import(${JSON.stringify(pathToFileURL(DRIVER).href)});\n` +
+      `console.log(JSON.stringify(await readLedger(${JSON.stringify(directory)}, ${JSON.stringify({ targetKey, registrationFile })})));`
+    const accessed = await v.invoke(settings, ["-e", script])
+    expect(accessed.code, accessed.err).toBe(0)
+    expect(JSON.parse(accessed.out)).toEqual({ schemaVersion: 2, targetKey, registrationFile, revision: 0, work: [] })
+  }
+  async function localService(v: Awaited<ReturnType<typeof venue>>) {
+    const reg = join(v.root, "fixture-registration.json"), posts: ReturnType<typeof inboxItem>[] = []
+    const info = { version: "2.2.5", pid: process.pid, urls: [], paths: { tmp: v.root } }
+    const path = `/api/session/${ROOT}`
+    const service = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      const name = new URL(request.url).pathname
+      if (name === "/api/info") return Response.json(info)
+      if (name === "/api/session/active") return Response.json({ data: {} })
+      if (name === path) return Response.json({ data: sessionInfo(ROOT, { directory: v.work }) })
+      if (name === `${path}/inbox`) return Response.json({ data: posts })
+      if (name === `${path}/prompt` && request.method === "POST") {
+        const body = record(await request.json())
+        if (typeof body?.id !== "string" || typeof body.text !== "string" || !["steer", "queue"].includes(String(body.delivery)))
+          return new Response(null, { status: 400 })
+        const posted = { ...inboxItem(body.id, { text: body.text }), delivery: body.delivery as "steer" | "queue" }
+        posts.push(posted)
+        return Response.json({ data: posted })
+      }
+      return new Response(null, { status: 404 })
+    } })
+    try {
+      await writeFile(reg, JSON.stringify({ id: "fixture-link", pid: info.pid, version: info.version, url: `http://127.0.0.1:${service.port}` }), { flag: "wx" })
+    } catch (error) { await service.stop(true); throw error }
+    return { posts, service, info, args: ["--session", ROOT, "--service-file", reg] }
+  }
+  test("only work or override selects a parent, while the independent control default remains available", async () => {
+    const { work, parent } = await venue(), override = join(scope.root, "elsewhere", "scratch")
+    await expect(scratchRoot({ ...workFolder(work), SystemDrive: "C:" })).resolves.toBe(parent)
+    await expect(scratchRoot({ ...workFolder("relative"), [SCRATCH_ROOT_ENV]: override })).resolves.toBe(override)
+    await expect(scratchRoot({ SystemDrive: "C:" })).rejects.toThrow(unset)
+    await expect(scratchRoot({})).rejects.toThrow(unset)
+    const local = join(scope.root, "private-profile")
+    expect(stateRoot({ LOCALAPPDATA: local })).toBe(process.platform === "win32" ?
+      join(local, "ACF", "Interlink", "v2", "control") : join(homedir(), ".local", "state", "acf", "interlink", "v2", "control"))
+    expect(() => stateRoot({ [STATE_ROOT_ENV]: join(parent, "control"), ...workFolder(work) })).toThrow("control and scratch roots must not overlap")
+  })
+  test("with no scratch settings a control-ledger read and HTTP still work, but scratch launch refuses", async () => {
+    const v = await venue(), before = await readdir(scope.control)
+    for (const settings of [{}, workFolder(parse(v.work).root), workFolder("")]) await controlRead(v, settings)
+    const info = { version: "2.2.5", pid: process.pid, urls: [], paths: { tmp: v.root } }
+    const service = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      const path = new URL(request.url).pathname
+      if (path === "/api/info") return Response.json(info)
+      if (path === "/api/session/active") return Response.json({ data: {} })
+      return new Response(null, { status: 404 })
+    } })
+    try {
+      const status = await v.invoke({}, ["status", "--port", String(service.port)])
+      expect(status.code, status.err).toBe(0)
+      expect(JSON.parse(status.out)).toEqual({ info, active: {}, generationVerified: false })
+    } finally { await service.stop(true) }
+    const refused = await v.invoke({}, ["serve", "--home", join(v.root, "unprepared"), "--db", join(v.root, "unprepared", "db")])
+    expect(refused).toEqual({ code: 1, out: "", err: `Error: ${unset}` })
+    expect(await v.invoke({})).toEqual({ code: 1, out: "", err: `Error: ${unset}` })
+    expect(await v.invoke(workFolder(v.work), ["scratch-parent", "--home", v.work])).toEqual({ code: 1, out: "", err: "Error: scratch-parent takes no arguments" })
+    expect(await readdir(scope.control)).toEqual(before)
+    expect(await readdir(v.work)).toEqual([])
+  })
+  test("an invalid work setting does not stop a plain send to an external service", async () => {
+    const v = await venue(), { service, args, posts } = await localService(v)
+    try {
+      const sent = await v.invoke(workFolder(parse(v.work).root), ["send", ...args, "fixture message"])
+      expect(sent.code, sent.err).toBe(0)
+      expect(JSON.parse(sent.out)).toMatchObject({ admission: "accepted", delivery: "steer", posts: 1 })
+      expect(posts).toHaveLength(1)
+      expect(sent.err).not.toContain("scratch parent")
+    } finally { await service.stop(true) }
+  })
+  windowsTest("a default sync task warns and sends headless, while an explicitly requested viewer refuses", async () => {
+    const v = await venue(), bin = join(v.root, "terminal-fixture"), stub = join(bin, "wt.exe")
+    await mkdir(bin); await writeFile(stub, "Path selection only; must never execute.", { flag: "wx" })
+    const settings = { PATH: `${bin}${delimiter}${v.env.PATH ?? ""}` }
+    const terminal = await v.invoke(settings, ["-e", 'console.log(Bun.which("wt.exe"))'])
+    expect(terminal).toEqual({ code: 0, out: stub, err: "" }) // Not the separate no-terminal fallback.
+    const { service, args, posts } = await localService(v)
+    try {
+      for (const command of [["task", "--watch", ...args, "fixture task"], ["watch", ...args]])
+        expect(await v.invoke(settings, command)).toEqual({ code: 1, out: "", err: `Error: ${unset}` })
+      const home = join(v.work, "unprepared")
+      expect(await v.invoke(settings, ["task", "--home", home, "--db", join(home, "db"), "--directory", v.work, "fixture task"]))
+        .toEqual({ code: 1, out: "", err: `Error: ${unset}` })
+      expect(posts).toHaveLength(0)
+      const bad = parse(v.work).root
+      for (const [input, cause] of [[settings, unset], [{ ...settings, ...workFolder(bad) }, invalid(bad)]] as const) {
+        const sent = await v.invoke(input, ["task", ...args, "--wait", "0", "fixture task"])
+        expect(sent.code, sent.err).toBe(0)
+        expect(sent.err.split(/\r?\n/).filter((line) => line.startsWith("Interlink:"))).toEqual([`Interlink: this task will continue headless. ${cause}`])
+        const receipt = JSON.parse(sent.out)
+        expect(receipt).toMatchObject({ admission: "accepted", delivery: "queue", posts: 1 })
+        expect(receipt.watch).toBeUndefined()
+      }
+      expect(posts).toHaveLength(2)
+    } finally { await service.stop(true) }
+  })
+  windowsTest("a different preflight refusal neither falls back headless nor posts a task", async () => {
+    const v = await venue(), { service, args, posts } = await localService(v)
+    try {
+      const answer = await v.invoke({ OPENCODE_INTERLINK_TERMINAL: "unsupported" }, ["task", ...args, "--wait", "0", "fixture task"])
+      expect(answer).toEqual({ code: 1, out: "", err: "Error: unsupported declared terminal; continue headless or request another terminal; no alternate opened" })
+      expect(posts).toHaveLength(0)
+    } finally { await service.stop(true) }
+  })
+  test("relative, root and missing work folders refuse naming the input without creating anything", async () => {
+    const v = await venue(), missing = join(v.work, "not-created")
+    for (const work of ["relative", parse(v.work).root, ""]) {
+      const reason = invalid(work)
+      await expect(scratchRoot(workFolder(work))).rejects.toThrow(reason)
+      expect(await v.invoke(workFolder(work))).toEqual({ code: 1, out: "", err: `Error: ${reason}` })
+    }
+    expect(await v.invoke(workFolder(missing))).toEqual({ code: 1, out: "", err: `Error: OPENCODE_WORK_DIR ${JSON.stringify(missing)} must name an existing local folder. ${choices}` })
+    const file = join(v.level, "not-a-folder")
+    await writeFile(file, "fixture")
+    expect(await v.invoke(workFolder(file))).toEqual({ code: 1, out: "", err: `Error: OPENCODE_WORK_DIR ${JSON.stringify(file)} must name an existing local folder. ${choices}` })
+    expect(await readdir(v.work)).toEqual([])
+  })
+  test("default creates just two private leaves and concurrent callers accept the same parent", async () => {
+    const v = await venue()
+    const settings = workFolder(v.work), mask = process.platform === "linux" ? 0o022 : undefined
+    for (const r of await Promise.all([v.invoke(settings, COMMAND, mask), v.invoke(settings, COMMAND, mask)])) selected(r, v.parent, "work-folder")
+    expect(await readdir(v.work)).toEqual(["interlink"])
+    expect(await readdir(v.base)).toEqual(["scratch"])
+    expect(await readdir(v.parent)).toEqual([])
+    if (process.platform === "win32") {
+      const script = `$ErrorActionPreference='Stop'; [Console]::InputEncoding=[Text.Encoding]::UTF8; $f=[Console]::In.ReadToEnd()|ConvertFrom-Json; ` +
+        `$caller=[Security.Principal.WindowsIdentity]::GetCurrent().User; foreach($path in $f) { $acl=Get-Acl -LiteralPath $path; ` +
+        `$rules=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]); ` +
+        `if(!$acl.AreAccessRulesProtected -or !$acl.GetOwner([Security.Principal.SecurityIdentifier]).Equals($caller) -or $rules.Count -ne 2) { exit 4 }; ` +
+        `$ids=@($rules|ForEach-Object { if($_.IsInherited -or $_.AccessControlType -ne 'Allow' -or $_.FileSystemRights -ne 'FullControl' -or [int]$_.InheritanceFlags -ne 3 -or $_.PropagationFlags -ne 'None') { exit 5 }; $_.IdentityReference.Value }); ` +
+        `if($ids -notcontains $caller.Value -or $ids -notcontains 'S-1-5-18') { exit 6 } }; [Console]::Write('private')`
+      const probe = Bun.spawnSync([systemPowerShell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        { cwd: v.root, env: v.env, stdin: Buffer.from(JSON.stringify([v.base, v.parent])), stdout: "pipe", stderr: "pipe", windowsHide: true, timeout: 20_000 })
+      expect(probe.exitCode, probe.stderr.toString()).toBe(0)
+      expect(probe.stdout.toString()).toBe("private")
+    } else for (const path of [v.base, v.parent]) {
+      const info = await stat(path)
+      expect(info.mode & 0o7777).toBe(0o700)
+      expect(info.uid).toBe(process.getuid!())
+    }
+  })
+  linuxTest("both leaves are 0700 even under umask 0777", async () => {
+    const v = await venue()
+    for (const r of await Promise.all([v.invoke(workFolder(v.work), COMMAND, 0o777), v.invoke(workFolder(v.work), COMMAND, 0o777)]))
+      selected(r, v.parent, "work-folder")
+    for (const path of [v.base, v.parent]) expect((await stat(path)).mode & 0o7777).toBe(0o700)
+  })
+  linuxTest("a setgid work folder does not pass its special mode bit to the private leaves", async () => {
+    const v = await venue()
+    await chmod(v.work, 0o2755)
+    expect((await stat(v.work)).mode & 0o7777).toBe(0o2755)
+    selected(await v.invoke(workFolder(v.work)), v.parent, "work-folder")
+    for (const path of [v.base, v.parent]) expect((await stat(path)).mode & 0o7777).toBe(0o700)
+  })
+  test("override beats even an invalid work setting and verifies without creating missing folders", async () => {
+    const v = await venue()
+    const settings = { ...workFolder("invalid"), [SCRATCH_ROOT_ENV]: v.parent }
+    const missing = await v.invoke(settings)
+    expect(missing.code).toBe(1)
+    expect(missing.err).toContain(setup)
+    expect(existsSync(v.base)).toBe(false)
+    selected(await v.invoke(workFolder(v.work)), v.parent, "work-folder")
+    const before = await stat(v.parent)
+    selected(await v.invoke(settings), v.parent, "override")
+    expect((await stat(v.parent)).ctimeMs).toBe(before.ctimeMs)
+    expect(await readdir(v.parent)).toEqual([])
+  })
+  test("an existing non-private base refuses with setup, remains unchanged, and gets no child", async () => {
+    const v = await venue()
+    await mkdir(v.base, { mode: 0o755 })
+    if (process.platform === "linux") await chmod(v.base, 0o755)
+    const before = await stat(v.base), answer = await v.invoke(workFolder(v.work))
+    const reason = process.platform === "win32" ? `cannot prove a private Windows directory: ${v.base}; require a local fixed NTFS/ReFS folder owned by you, with only your SID, SYSTEM and optionally built-in Administrators allowed and inheritance disabled` :
+      "scratch root must be mode 0700: your own directory, closed to group and others"
+    expect(answer).toEqual({ code: 1, out: "", err: `Error: ${reason} ${setup}` })
+    const after = await stat(v.base)
+    expect([after.mode, after.ctimeMs]).toEqual([before.mode, before.ctimeMs])
+    expect(await readdir(v.base)).toEqual([])
+  })
+  test("a private base does not make an existing non-private scratch parent acceptable", async () => {
+    const v = await venue()
+    selected(await v.invoke(workFolder(v.work)), v.parent, "work-folder")
+    await rmdir(v.parent)
+    await mkdir(v.parent, { mode: 0o755 })
+    if (process.platform === "linux") await chmod(v.parent, 0o755)
+    const before = await stat(v.parent), refusal = await v.invoke(workFolder(v.work))
+    expect(refusal.code).toBe(1)
+    expect(refusal.err).toContain(setup)
+    expect((await stat(v.parent)).ctimeMs).toBe(before.ctimeMs)
+  })
+  test("a link to the work folder selects its real parent and accepts an ordinary private base below it", async () => {
+    const v = await venue(), alias = join(v.root, "work-link")
+    await symlink(v.work, alias, process.platform === "win32" ? "junction" : "dir")
+    const settings = workFolder(alias)
+    await expect(scratchRoot(settings)).resolves.toBe(v.parent)
+    selected(await v.invoke(settings), v.parent, "work-folder")
+    await controlRead(v, settings)
+    // Use the exact printed parent; neither the workspace alias nor a mutable spelling becomes a home authority.
+    const home = join(v.parent, "fresh"), database = join(home, "share", "fixture.db")
+    await mkdir(home, { mode: 0o700 })
+    await writeFile(join(home, "test-root-owner.json"), JSON.stringify({ owner: "fixture", purpose: "path check", retention: "test", credential_free: true, database }))
+    const source = pathToFileURL(join(dirname(DRIVER), "v2", "state.ts")).href
+    const script = `const { scratchHome } = await import(${JSON.stringify(source)});\n` +
+      `console.log(JSON.stringify(await scratchHome(${JSON.stringify(home)}, ${JSON.stringify(database)})));`
+    const accepted = await v.invoke(settings, ["-e", script])
+    expect(accepted.code, accepted.err).toBe(0)
+    expect(JSON.parse(accepted.out)).toEqual({ home, database })
+    expect(await readdir(home)).toEqual(["test-root-owner.json"])
+  })
+  test("a linked base refuses scratch setup but does not block an unrelated control read", async () => {
+    const v = await venue()
+    const decoy = join(v.root, "decoy"); await mkdir(decoy)
+    await symlink(decoy, v.base, process.platform === "win32" ? "junction" : "dir")
+    const refusal = await v.invoke(workFolder(v.work))
+    expect(refusal.code).toBe(1)
+    expect(refusal.err).toContain("redirect")
+    await controlRead(v, workFolder(v.work))
+    expect(await readdir(decoy)).toEqual([])
+  })
+  linuxTest("an ordinary 0755 chain accepts, but writable non-sticky ancestors refuse before creation", async () => {
+    const v = await venue()
+    try {
+      await chmod(v.work, 0o775)
+      const group = await v.invoke(workFolder(v.work))
+      expect(group.code).toBe(1)
+      expect(group.err).toContain(`chmod g-w '${v.work}'`)
+      expect(group.err).toContain(setup)
+      await chmod(v.work, 0o777)
+      const other = await v.invoke(workFolder(v.work))
+      expect(other.code).toBe(1)
+      expect(other.err).toContain("writable by group or others and not sticky")
+      expect(other.err).not.toContain("chmod g-w")
+      expect(await readdir(v.work)).toEqual([])
+      await chmod(v.work, 0o1777)
+      selected(await v.invoke(workFolder(v.work)), v.parent, "work-folder")
+    } finally { await chmod(v.work, 0o755) }
+  })
+  test("an outside .opencode prevents both parent setup and a subsequent launch", async () => {
+    const v = await venue()
+    const fixture = join(v.level, ".opencode")
+    await mkdir(fixture)
+    const reason = `Cannot isolate the test home: OpenCode would read outside configuration or skills at ${fixture}. Choose a work folder whose parent folders do not contain those settings or skills, or set OPENCODE_INTERLINK_V2_SCRATCH_ROOT to a prepared private scratch parent with that property. Then run scratch-parent.`
+    expect(await v.invoke(workFolder(v.work))).toEqual({ code: 1, out: "", err: `Error: ${reason}` })
+    expect(await readdir(v.work)).toEqual([])
+    await rmdir(fixture)
+    selected(await v.invoke(workFolder(v.work)), v.parent, "work-folder")
+    const home = join(v.parent, "isolation-case"), db = join(home, "data", "opencode.db")
+    await mkdir(home, { mode: 0o700 })
+    await writeFile(join(home, "test-root-owner.json"), JSON.stringify({ owner: "fixture", purpose: "isolation test", retention: "until test review", credential_free: true, database: db }), { flag: "wx", mode: 0o600 })
+    await mkdir(fixture)
+    expect(await v.invoke(workFolder(v.work), ["serve", "--home", home, "--db", db])).toEqual({ code: 1, out: "", err: `Error: ${reason}` })
+    expect(await readdir(home)).toEqual(["test-root-owner.json"])
+  })
+  test("a recorded older parent is not rebound; its explicit override still matches", async () => {
+    const v = await venue(), old = scope.scratch, launch = fixtureLaunch(old)
+    const before = [SCRATCH_ROOT_ENV, "OPENCODE_WORK_DIR"].map((key) => [key, process.env[key]] as const)
+    try {
+      delete process.env[SCRATCH_ROOT_ENV]
+      process.env.OPENCODE_WORK_DIR = v.work
+      await expect(assertCreatingDriver(launch)).rejects.toThrow(`record's scratch parent differs: set ${SCRATCH_ROOT_ENV} to ${old}`)
+      process.env[SCRATCH_ROOT_ENV] = old
+      await expect(assertCreatingDriver(launch)).resolves.toBeUndefined()
+    } finally { for (const [key, value] of before) value === undefined ? delete process.env[key] : process.env[key] = value }
+    const home = join(old, "recorded")
+    const mismatch = await v.invoke(workFolder(v.work), ["serve", "--home", home, "--db", join(home, "db")])
+    expect(mismatch.code).toBe(1)
+    expect(mismatch.err).toContain(`If this home was recorded under ${old}, set ${SCRATCH_ROOT_ENV} to ${old}.`)
+    expect(existsSync(home)).toBe(false)
+  })
+})
+
 describe("C3 confinement, source command grammar and secret boundary", () => {
   test("owned native attach hints require the same positively verified current generation", async () => {
     const f = await fixture(), target = await f.target()
@@ -192,6 +674,34 @@ describe("C3 confinement, source command grammar and secret boundary", () => {
     expect(f.control.spawns).toEqual([])
     expect((await readHome(f.home))?.clients).toEqual([])
   })
+  test("a production privacy refusal keeps its class and says how to set up a new home; nothing is created", async () => {
+    // A scratch parent directly under the filesystem root is refused before any folder is read for privacy.
+    const parent = join(parse(scope.root).root, `interlink-scratch-${randomUUID()}`), home = join(parent, "home")
+    const prior = [TEST_MODE_ENV, SCRATCH_ROOT_ENV].map((key) => [key, process.env[key]] as const)
+    try {
+      delete process.env[TEST_MODE_ENV]
+      process.env[SCRATCH_ROOT_ENV] = parent
+      const refusal = await scratchHome(home).catch((error: unknown) => error)
+      expect(refusal).toBeInstanceOf(ContractError)
+      expect((refusal as Error).message).toContain("not directly under the drive/filesystem root")
+      expect((refusal as Error).message).toContain("Run scratch-parent to prepare the work-folder default or verify an override.")
+      expect((refusal as Error).message).toContain(SCRATCH_ROOT_ENV)
+    } finally { for (const [key, value] of prior) value === undefined ? delete process.env[key] : process.env[key] = value }
+    expect(existsSync(parent)).toBe(false)
+  })
+  test("only a refusal or a missing folder gets the setup pointer; a failed inspection or probe does not", () => {
+    const verdict = (() => { try { assertLinuxFolderAbove("/srv/x", { directory: true, uid: 1, gid: 1, mode: 0o40777 }, 1000) } catch (error) { return error } })()
+    for (const error of [verdict, new LinuxScratchRefusal("scratch root must be mode 0700"), new WindowsPrivacyRefusal("not a private Windows directory: C:\\x")])
+      expect(scratchSetupProblem(error)).toBe(true)
+    // The shapes a failed probe or inspection takes: unusable Windows evidence is a ContractError, a one-folder Windows probe
+    // that never ran has a refusal's text, and an ENOENT from the mount table is not a missing scratch folder.
+    for (const error of [new ContractError("private directory ownership, ACL or local drive could not be proved"),
+      new Error("cannot prove a private Windows directory: C:\\x; require a local fixed NTFS/ReFS folder"),
+      new Error("Windows private-directory probe did not complete the batch; no folder-specific evidence is available"), new PowerShellPolicyError(),
+      Object.assign(new Error("ENOENT: no such file or directory, open '/proc/self/mountinfo'"), { code: "ENOENT" }),
+      Object.assign(new Error("cannot inspect /var/tmp/x, above the scratch base: EACCES"), { code: "EACCES" }), "not an Error"])
+      expect(scratchSetupProblem(error)).toBe(false)
+  })
   test("a fresh home admits only its seed and contained config, before any launch", async () => {
     const home = join(scope.scratch, `fresh-${randomUUID()}`)
     const database = join(home, "share", "fixture.db")
@@ -201,6 +711,31 @@ describe("C3 confinement, source command grammar and secret boundary", () => {
     await assertFreshHome(home)
     await writeFile(join(home, "unexpected-data"), "fixture")
     await expect(assertFreshHome(home)).rejects.toThrow("fresh scratch home")
+  })
+  test("first serve accepts a pre-made empty project but not a populated or redirected project or existing data", async () => {
+    const f = await fixture(true, true), project = join(f.home, "project"), share = join(f.home, "share")
+    const serve = () => serveScratch({ home: f.home, database: f.database, directory: project, effects: f.effects })
+    const other = join(scope.scratch, `other-project-${randomUUID()}`)
+    await mkdir(other, { mode: 0o700 })
+    await symlink(other, project, process.platform === "win32" ? "junction" : "dir")
+    await expect(serve()).rejects.toThrow("fresh scratch home")
+    if (process.platform === "win32") await rmdir(project); else await unlink(project)
+    await mkdir(project, { mode: 0o700 })
+    const data = join(project, "not-fresh.txt")
+    await writeFile(data, "retain me")
+    await expect(serve()).rejects.toThrow("empty project directory")
+    expect(await readFile(data, "utf8")).toBe("retain me")
+    await unlink(data)
+    await mkdir(share, { mode: 0o700 })
+    await expect(serve()).rejects.toThrow("do not adopt another home's data")
+    expect(await readdir(share)).toEqual([])
+    expect(await readHome(f.home)).toBeUndefined()
+    expect(f.control.spawns).toEqual([])
+    await rmdir(share)
+    f.control.publishOnSleep = true
+    expect(await serve()).toMatchObject({ state: "listening", reused: false })
+    expect(f.control.spawns.map(({ kind }) => kind)).toEqual(["runner"])
+    expect(await readdir(project)).toEqual([])
   })
   test("marked absolute DB succeeds; unmarked credential/DB escape and v1 ports refuse before spawn", async () => {
     const f = await fixture()
@@ -370,7 +905,66 @@ describe("one home across callers, exact binding and crash-safe spawn admission"
       generation: lease.generation, admission: "accepted", messageId: f.pending[0]!.id, sessionId: f.pending[0]!.sessionID })
     expect(receipt).not.toHaveProperty("watch")
   })
-  linuxTest("Q6 Linux production scratch privacy rejects each 0750 boundary before parsing marker or ledger", async () => {
+  test("an implicit unavailable viewer sends a plain task headless; explicit watch or terminal refuses before effects", async () => {
+    const f = await fixture(), file = join(homeDirectory(f.home), "servers.json"), bytes = await readFile(file, "utf8")
+    const handles = ["--home", f.home, "--instance", f.lease.instanceId, "--generation", f.lease.generation, "--session", ROOT, "--wait", "0", "--json"]
+    const viewer = { terminal: () => undefined } as WatchEffects // An unavailable terminal must not read any other effect.
+    const original = { log: console.log, warn: console.warn }
+    const notes: string[] = [], logs: string[] = [], native: string[] = []
+    const apply = f.effects.fetcher!
+    f.effects.fetcher = (url, input) => { native.push(`${input?.method ?? "GET"} ${new URL(url).pathname}`); return apply(url, input) }
+    const env = process.env.OPENCODE_INTERLINK_HEADLESS, terminalEnv = process.env.OPENCODE_INTERLINK_TERMINAL
+    console.log = (value: unknown) => { logs.push(String(value)) }; console.warn = (value: unknown) => { notes.push(String(value)) }
+    delete process.env.OPENCODE_INTERLINK_HEADLESS; delete process.env.OPENCODE_INTERLINK_TERMINAL
+    try {
+      const refusal = process.platform === "win32" ? "Windows Terminal is unavailable for the requested viewer" : "Tracked viewers require Windows"
+      for (const flags of [["--watch"], ["--terminal", "wt"]])
+        await expect(main(["task", ...handles, ...flags, "not admitted"], f.effects, viewer)).rejects.toThrow(refusal)
+      expect(native).toEqual([]); expect(notes).toEqual([]); expect(logs).toEqual([])
+      await main(["task", ...handles, "admitted once"], f.effects, viewer)
+      expect(native.filter((call) => call.startsWith("POST"))).toEqual([`POST /api/session/${ROOT}/prompt`])
+      expect(notes).toEqual(["Interlink: no managed viewer is available; this task will continue headless."])
+      expect(logs).toHaveLength(1)
+      expect(JSON.parse(logs[0]!)).toMatchObject({ sessionId: ROOT, admission: "accepted" })
+      expect(JSON.parse(logs[0]!)).not.toHaveProperty("watch")
+      expect(await readFile(file, "utf8")).toBe(bytes)
+      expect(f.control.spawns).toEqual([])
+    } finally {
+      console.log = original.log; console.warn = original.warn
+      if (env === undefined) delete process.env.OPENCODE_INTERLINK_HEADLESS; else process.env.OPENCODE_INTERLINK_HEADLESS = env
+      if (terminalEnv === undefined) delete process.env.OPENCODE_INTERLINK_TERMINAL; else process.env.OPENCODE_INTERLINK_TERMINAL = terminalEnv
+    }
+  })
+  test("fresh serve records incomplete source provenance without claiming a clean or reusable build", async () => {
+    const samples = [build, { ...build, commit: null, source: { state: "dirty", digest: "unavailable", reason: "git-deadline" } },
+      { ...build, source: { state: "dirty", digest: "a".repeat(64), partial: true, reason: "candidate-byte-limit" } }] as const
+    for (const [index, sampled] of samples.entries()) {
+      const f = await fixture(true, true)
+      f.control.publishOnSleep = true
+      let calls = 0
+      // A second sample can be known when the first timed out; it must not turn that launch record into a clean one.
+      f.effects.build = async () => ++calls === 2 && index === 1 ? build : sampled
+      const serve = () => serveScratch({ home: f.home, database: f.database, port: 28920, effects: f.effects })
+      const receipt = await serve()
+      const source = "source" in sampled ? sampled.source : { state: "clean" }
+      expect(receipt).toMatchObject({ state: "listening", reused: false, commit: sampled.commit, source })
+      expect(currentServer((await readHome(f.home))!)?.build).toEqual(sampled)
+      if (index) await expect(serve()).rejects.toThrow("source sample incomplete; cannot prove this is the running build")
+      else expect(await serve()).toMatchObject({ reused: true, source: { state: "clean" } })
+      expect(f.control.spawns.map(({ kind }) => kind)).toEqual(["runner"])
+    }
+    const changed = await fixture(true, true)
+    let calls = 0
+    changed.effects.build = async () => ++calls === 1 ? samples[1] : { ...build, entry: join(build.packageDir, "elsewhere.ts") }
+    await expect(serveScratch({ home: changed.home, database: changed.database, port: 28920, effects: changed.effects }))
+      .rejects.toThrow("source changed before runner launch")
+    expect(changed.control.spawns).toEqual([])
+  })
+  linuxTest("Q6 Linux production scratch privacy rejects each 0750 boundary, and a folder above the base group can write without the sticky bit, before parsing marker or ledger", async () => {
+    // The production walk below also covers TEST_ROOT and every folder above it, which the runner chose: check that first.
+    await requireLinuxFoldersAbove(dirname(scope.root)).catch((error: unknown) => {
+      throw new Error(`test precondition could not be established (see "Shipped tests" in references/instance-lifecycle-v2.md): ${error instanceof Error ? error.message : String(error)}`)
+    })
     const f = await fixture()
     const folders = [scope.root, scope.scratch, f.home]
     const marker = join(f.home, "test-root-owner.json"), ledger = join(homeDirectory(f.home), "servers.json")
@@ -389,6 +983,19 @@ describe("one home across callers, exact binding and crash-safe spawn admission"
           await expect(readHome(f.home)).rejects.toThrow("mode 0700")
         } finally { await chmod(dir, 0o700) }
       }
+      // The folders above the base are checked for who could replace the base, never made private. Group-writable, not
+      // world-writable: the same refusal without opening the folder to other accounts.
+      const above = dirname(scope.root), aboveMode = (await stat(above)).mode & 0o7777
+      try {
+        await chmod(above, 0o770)
+        await expect(scratchHome(f.home)).rejects.toThrow(`${above}, above the scratch base, is yours, but its group (gid ${(await stat(above)).gid}) can write it`)
+        await expect(scratchHome(f.home)).rejects.toThrow(`run chmod g-w '${above.replaceAll("'", "'\\''")}'`) // shell-quoted
+        await expect(scratchHome(f.home)).rejects.toThrow(SCRATCH_ROOT_ENV) // the refusal says how to set up instead
+        await chmod(scope.root, 0o750) // the base's own verdict is reported before the folders above it
+        try { await expect(scratchHome(f.home)).rejects.toThrow("mode 0700") } finally { await chmod(scope.root, 0o700) }
+        await chmod(above, 0o1770)
+        await expect(scratchHome(f.home)).rejects.toBeInstanceOf(SyntaxError) // passed every boundary, then parsed the marker
+      } finally { await chmod(above, aboveMode) }
       await expect(scratchHome(f.home)).rejects.toBeInstanceOf(SyntaxError)
       await writeFile(marker, markerBytes)
       await expect(readHome(f.home)).rejects.toBeInstanceOf(SyntaxError)
@@ -723,6 +1330,44 @@ describe("actual C3 TS runner publication with source-shaped process/native evid
     expect(p.f.control.spawns[0]!.env.OPENCODE_DB).toBe(p.f.database)
     p.f.processes.delete(p.birth.child!.pid); p.finish(0); await running
     expect(currentServer((await readHome(p.f.home))!)!.state).toBe("listening") // Exit alone still does not certify work.
+  })
+  linuxTest("a child reusing an earlier boot's PID waits for a new registration ID before it binds", async () => {
+    const p = await prepared(), got = serial + 1
+    const stale: ServerLease = { ...p.f.lease, instanceId: `inst_${randomUUID()}`, generation: `gen_${randomUUID()}`,
+      state: "released", nativeID: "native-prior-boot", childSpawnIntent: true, childPid: got, deathProven: true }
+    useEarlierBoot(stale)
+    p.f.state.generations.unshift(stale); await p.f.writeState()
+    const old = JSON.stringify({ id: stale.nativeID, pid: got, version: "local", url: `http://127.0.0.1:${stale.port}`, password })
+    await writeFile(nativeFile(p.f.home), old)
+    const spawn = p.f.effects.spawn, fetcher = p.f.effects.fetcher!, sleep = p.f.effects.sleep
+    let contactedOld = 0, publishedNew = false
+    p.f.effects.spawn = (...args) => {
+      const child = spawn(...args)
+      p.birth.registration = p.birth.registration!.then(() => writeFile(nativeFile(p.f.home), old))
+      return child
+    }
+    p.f.effects.fetcher = async (url, input) => {
+      if (new URL(url).pathname === "/api/info" && !publishedNew) contactedOld++
+      return fetcher(url, input) // Deliberately valid PID/auth/port replies even while the old file is still present.
+    }
+    p.f.effects.sleep = async (ms) => {
+      await sleep(ms)
+      if (!publishedNew && p.birth.child) {
+        publishedNew = true
+        await writeFile(nativeFile(p.f.home), JSON.stringify({ ...JSON.parse(old), id: "native-owned-child" }))
+      }
+    }
+    const running = serverRunner(p.f.home, p.f.lease.instanceId, p.f.lease.generation, p.f.effects)
+    try {
+      for (let count = 0; count < 100 && !p.birth.waiting; count++) await Bun.sleep(5)
+      expect(p.birth.child?.pid).toBe(got)
+      expect(p.birth.waiting).toBe(true)
+      expect(currentServer((await readHome(p.f.home))!)?.nativeID).toBe("native-owned-child")
+      expect(contactedOld).toBe(0)
+    } finally {
+      if (p.birth.child) p.f.processes.delete(p.birth.child.pid)
+      p.finish(0); await running
+    }
   })
   test("entry path only as -e data and wrong allocator birth do not spawn a native child", async () => {
     for (const bad of ["source-as-data", "parent-reused"]) {

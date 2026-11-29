@@ -16,8 +16,8 @@ export const Kind = Schema.Literals(["user", "agent", "system", "unknown"]).anno
 export type Kind = typeof Kind.Type
 
 /**
- * By which route: `tui`, `interlink`, `interlink-cli`, `api` or `plugin:<id>`. Consumers dispatch on kind plus
- * channel; `interlink-cli` and `api` are channels, not kinds.
+ * By which route: `tui`, `interlink`, `interlink-cli`, `command-line`, `api` or `plugin:<id>`. Consumers dispatch on
+ * kind plus channel; `interlink-cli`, `command-line` and `api` are channels, not kinds.
  */
 export const Channel = Schema.String.annotate({ identifier: "AcfOrigin.Channel" })
 export type Channel = typeof Channel.Type
@@ -26,6 +26,9 @@ export const channels = {
   tui: "tui",
   interlink: "interlink",
   cli: "interlink-cli",
+  // ACF: input OpenCode's own command line submitted without a person typing it into a composer: `opencode run`, or
+  // a terminal's or Mini's start-up message from its argument or piped input. A person or a script may have sent it.
+  command: "command-line",
   api: "api",
   /** ACF: CP-ocp-113 (K 6.1): an item from a session on another service, with `attested` and never `sender`. */
   peer: "interlink-peer",
@@ -92,8 +95,9 @@ export const CLAIM_LIMIT = 256
 
 /**
  * HTTP headers a client may send to name its route (CP-ocp-104 §2.1): `client` is `tui` from the terminal's own
- * client or `interlink-cli` from the script; `from` is the script's percent-encoded sender claim. Cooperative: they
- * name a route, not a person, and the server records them only where Interlink is on.
+ * client (and Mini's) for what is typed into it, `command-line` from OpenCode's command line, or `interlink-cli` from
+ * the script; `from` is the script's percent-encoded sender claim. Cooperative: they name a route, not a person, and
+ * the server records them only where Interlink is on.
  */
 export const headers = { client: "x-acf-client", from: "x-acf-from" } as const
 

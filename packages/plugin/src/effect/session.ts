@@ -18,8 +18,8 @@ import type { SessionInput } from "../session-input.js"
  * `session.synthetic({ sessionID, text, metadata: { stored_notice: { producer, key, kind } } })`. The host validates
  * the marker (a malformed one is refused), never wakes the session for it, always steers it and never queues it,
  * and keeps one stored copy per producer and key in a session: a second write returns the waiting or stored copy.
- * With no queued control (compaction or move), it is delivered before the running step's next request. Otherwise it
- * waits for the next step boundary or real input, never on its own. Omit `description` to keep it hidden in the transcript.
+ * It waits and is stored while the session runs, never on its own. Omit `description` to keep it hidden in the
+ * transcript.
  */
 export const storedNoticeKey = "stored_notice"
 
@@ -313,6 +313,18 @@ export type SessionDomain = Pick<
     readonly note?: (
       input: typeof SessionInput.Note.Type,
     ) => Effect.Effect<typeof SessionInput.NoteResult.Type, unknown>
+    /** ACF: durably withdraw a waiting stored notice admitted by this activation's plugin ID and install source.
+     * Use the host-minted `synthetic` receipt ID and its key. `delivered` means already stored, never removed;
+     * `absent` means no matching notice, and `not-owner` means a waiting notice is not provably yours.
+     * A returned error changes nothing; interruption without a result leaves the outcome unknown.
+     * Call from a tool, request hook or subscriber outside the inbox lock, never from setup, teardown or
+     * code the lock holder awaits (including manual compaction's selection and `owns`). Feature-detect by function.
+   * Called from an Effect context-owner hook, Core interrupts it when the hook's budget runs out. If it was still
+   * waiting for the session's inbox lock, nothing changed; if it had taken the lock, it finishes before the hook
+   * returns. Either way the hook gets no result and must treat the outcome as unknown. */
+    readonly withdrawNotice?: (
+      input: typeof SessionInput.WithdrawNotice.Type,
+    ) => Effect.Effect<typeof SessionInput.WithdrawNoticeResult.Type, unknown>
     /** ACF: all stored rows (decoded), with no implicit limit; default order is descending. Absent on stock hosts. */
     readonly messages?: (input: SessionInput.Messages) => Effect.Effect<SessionMessage.Info[], unknown>
     /** ACF S14: atomic whole-history baseline or changed rows in stored seq order. Feature-detect on stock hosts.

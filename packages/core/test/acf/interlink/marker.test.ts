@@ -51,6 +51,25 @@ describe("InterlinkMarker.label (2.1's table)", () => {
     )
     expect(forged?.split("\n")).toHaveLength(1)
   })
+  // ACF: OpenCode's command line is named as the route; a person or a script may have run it, so no sender is named.
+  test("OpenCode's command line names its route and no sender, and a command adds its name", () => {
+    const command = origin({ kind: "unknown", channel: AcfOrigin.channels.command })
+    expect(InterlinkMarker.label(command, "Alex")).toBe("[From OpenCode's command line, sender not identified · 08:05]")
+    expect(InterlinkMarker.label({ ...command, at: evening, via: "review" }, "Alex")).toBe(
+      "[From OpenCode's command line, sender not identified · 21:47 · /review]",
+    )
+    expect(InterlinkMarker.label({ ...command, via: " re\nview " }, "Alex")).toBe(
+      "[From OpenCode's command line, sender not identified · 08:05 · /re view]",
+    )
+    // A claim, if one were stored, names no one here; and no other kind on this route is the user or a script.
+    expect(InterlinkMarker.label({ ...command, claimedSender: "Alex" }, "Alex")).toBe(
+      "[From OpenCode's command line, sender not identified · 08:05]",
+    )
+    expect(InterlinkMarker.label(origin({ channel: AcfOrigin.channels.command }), "Alex")).toBe(undefined)
+    expect(InterlinkMarker.label(origin({ kind: "agent", channel: AcfOrigin.channels.command }), "Alex")).toBe(
+      undefined,
+    )
+  })
   test("any other program is unidentified; Interlink's own, system and plugin input get no label", () => {
     expect(InterlinkMarker.label(origin({ kind: "unknown", channel: AcfOrigin.channels.api }), "Alex")).toBe(
       "[From an unidentified local program · 08:05]",

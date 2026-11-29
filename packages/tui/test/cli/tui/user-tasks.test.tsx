@@ -1,0 +1,1472 @@
+// ACF CP-ocp-121 U5 (tests 22-28): User Tasks in the TUI. The helpers are pure; the rest runs the whole application
+// against a fake server: "go to message" follows first and pages older history to land on the message, the strip and
+// the bubble above the composer, the list and its command, the home count and the sent row.
+import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
+import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
+import { describe, expect, spyOn, test } from "bun:test"
+import { mkdirSync, writeFileSync } from "node:fs"
+import path from "node:path"
+import { InputRenderable, TextareaRenderable } from "@opentui/core"
+import { planReveal, platform } from "../../../src/ui/reveal"
+import { interlinkSent, userTaskCall } from "../../../src/util/interlink-sent"
+import {
+  USER_TASK_FOLLOW_UNKNOWN,
+  userTaskCountLine,
+  userTaskFollowNotice,
+  userTaskGroups,
+  userTaskLanding,
+  userTaskLine,
+  userTaskOwnLine,
+} from "../../../src/util/user-tasks"
+import { createAppFixture } from "../../fixture/app"
+import { tmpdir } from "../../fixture/fixture"
+import { waitForHighlightedFrame } from "../../fixture/frame"
+import { directory, json, worktree } from "../../fixture/tui-client"
+
+const model = { providerID: "provider", id: "model" }
+const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+const id = (prefix: string, at: number) => `msg_${prefix}_${String(at).padStart(4, "0")}`
+
+function user(prefix: string, text: string, at: number) {
+  return { id: id(prefix, at), type: "user", text, time: { created: at } }
+}
+function said(prefix: string, text: string, at: number) {
+  return {
+    id: id(prefix, at),
+    type: "assistant",
+    agent: "build",
+    model,
+    time: { created: at, completed: at + 1 },
+    finish: "stop",
+    cost: 0,
+    tokens,
+    content: [{ type: "text", text }],
+  }
+}
+type Tool = {
+  input: Record<string, unknown>
+  metadata?: Record<string, unknown>
+  running?: boolean
+  error?: string
+}
+/** An `interlink` tool part as the service stores it: its ID is the call's ID. */
+function toolPart(callID: string, at: number, tool: Tool) {
+  return {
+    type: "tool",
+    id: callID,
+    name: "interlink",
+    state: tool.running
+      ? { status: "running", input: tool.input, metadata: {} }
+      : tool.error !== undefined
+        ? { status: "error", input: tool.input, error: { type: "unknown", message: tool.error } }
+        : {
+            status: "completed",
+            input: tool.input,
+            content: [{ type: "text", text: "done" }],
+            metadata: tool.metadata ?? {},
+          },
+    time: { created: at, ran: at, completed: at + 1 },
+  }
+}
+/** One assistant step holding the given parts, in order. */
+function step(prefix: string, at: number, content: unknown[]) {
+  return {
+    id: id(prefix, at),
+    type: "assistant",
+    agent: "build",
+    model,
+    time: { created: at, completed: at + 1 },
+    finish: "tool-calls",
+    cost: 0,
+    tokens,
+    content,
+  }
+}
+function called(
+  prefix: string,
+  at: number,
+  tool: Tool & {
+    /** Text the step holds before its call. */
+    narration?: string
+    /** The call's ID; by default `call_<prefix>_<at>`. */
+    callID?: string
+  },
+) {
+  return step(prefix, at, [
+    ...(tool.narration === undefined ? [] : [{ type: "text", text: tool.narration }]),
+    toolPart(tool.callID ?? `call_${prefix}_${at}`, at, tool),
+  ])
+}
+/** A sent User Task call's input and receipt (§14.2): the subject in `description`, the explanation in `prompt`. */
+const sentTool = (subject: string, taskID: string, explanation = subject): Tool => ({
+  input: { kind: "task", user: true, prompt: explanation, description: subject },
+  metadata: { title: "User Task", user_task: { id: taskID, action: "sent" } },
+})
+const sentCall = (
+  prefix: string,
+  at: number,
+  subject: string,
+  taskID: string,
+  explanation = subject,
+  more: { narration?: string; callID?: string } = {},
+) => called(prefix, at, { ...sentTool(subject, taskID, explanation), ...more })
+
+function task(
+  taskID: string,
+  sessionID: string,
+  messageID: string,
+  subject: string,
+  input: { title?: string; projectID?: string; minutes?: number; callID?: string | null } = {},
+): AcfUserTasks.Task {
+  // §14.11: the service names the call that sent the task. The fixture's calls are `call_<prefix>_<at>` inside
+  // `msg_<prefix>_<at>`; `null` leaves it out, as a service from before §14.11 does.
+  const derived = /^msg_(.+)_(\d+)$/.exec(messageID)
+  const callID =
+    input.callID === null ? undefined : (input.callID ?? (derived && `call_${derived[1]}_${Number(derived[2])}`))
+  return {
+    id: taskID,
+    sessionID,
+    projectID: input.projectID ?? "proj_far",
+    ...(input.title === undefined ? {} : { title: input.title }),
+    messageID,
+    ...(callID ? { callID } : {}),
+    subject,
+    created: Date.now() - (input.minutes ?? 5) * 60_000,
+  } as AcfUserTasks.Task
+}
+
+describe("User Task helpers", () => {
+  const list = (...items: unknown[]) => items as SessionMessageInfo[]
+
+  // §14.4: the pointed step is where the explanation is (the call's row), so landing never looks elsewhere.
+  test("landing: on the pointer, whether it is a tool-only retry or holds narration, with text before or after", () => {
+    const messages = list(
+      user("t", "Request", 1),
+      said("t", "Earlier text in the turn", 2),
+      called("t", 3, { input: {}, narration: "Narration before the call" }),
+      // A retry: the first call was refused, and this tool-only step became the pointer.
+      called("t", 4, { input: {} }),
+      said("t", "Later text in the turn", 5),
+    )
+    for (const at of [3, 4])
+      expect(userTaskLanding({ messages, messageID: id("t", at), more: true })).toEqual({
+        type: "message",
+        messageID: id("t", at),
+      })
+  })
+
+  test("landing: a tool-only first row of the loaded history lands on itself; it pages only for an unloaded one", () => {
+    const messages = list(called("t", 3, { input: {} }), user("t", "Later", 4))
+    for (const more of [true, false])
+      expect(userTaskLanding({ messages, messageID: id("t", 3), more })).toEqual({
+        type: "message",
+        messageID: id("t", 3),
+      })
+  })
+
+  test("landing: not loaded pages older, then is missing; at or after a staged undo it is hidden", () => {
+    const messages = list(user("t", "Request", 1), said("t", "Answer", 2))
+    expect(userTaskLanding({ messages, messageID: "msg_absent", more: true })).toEqual({ type: "older" })
+    expect(userTaskLanding({ messages, messageID: "msg_absent", more: false })).toEqual({ type: "missing" })
+    expect(userTaskLanding({ messages, messageID: id("t", 2), more: false, revert: id("t", 1) })).toEqual({
+      type: "staged",
+    })
+    expect(userTaskLanding({ messages, messageID: id("t", 1), more: false, revert: id("t", 2) })).toEqual({
+      type: "message",
+      messageID: id("t", 1),
+    })
+  })
+
+  test("groups: a unique title alone; shared or missing titles add the project and the end of the session ID", () => {
+    const groups = userTaskGroups(
+      [
+        task("msg_g1", "ses_one_aaaaaa", "msg_m1", "A", { title: "Review", projectID: "proj_1" }),
+        task("msg_g2", "ses_two_bbbbbb", "msg_m2", "B", { title: "Review", projectID: "proj_2" }),
+        task("msg_g3", "ses_three_cccc", "msg_m3", "C", { title: "Unique" }),
+        task("msg_g4", "ses_four_dddddd", "msg_m4", "D"),
+      ],
+      (projectID) => ({ proj_1: "One", proj_2: "Two" })[projectID],
+    )
+    expect(groups.get("ses_one_aaaaaa")).toBe("Review · One · aaaaaa")
+    expect(groups.get("ses_two_bbbbbb")).toBe("Review · Two · bbbbbb")
+    expect(groups.get("ses_three_cccc")).toBe("Unique")
+    expect(groups.get("ses_four_dddddd")).toBe("Untitled session · dddddd")
+  })
+
+  test("the bubble row carries no agent: subject and age only", () => {
+    // §14.13: the bubble is the viewed session's own task, whose agent the footer already shows.
+    const row = task("msg_b1", "ses_b", "msg_m", "Pick  a\ndeadline", { title: "Home work", minutes: 5 })
+    const line = userTaskOwnLine({ ...row, sender: { agentID: "principal" } } as AcfUserTasks.Task, Date.now())
+    expect(line).toBe("Pick a deadline · 5m")
+    expect(line).not.toContain("principal")
+  })
+
+  test("a strip row from another session still shows its folder and title", () => {
+    const row = task("msg_r1", "ses_r", "msg_m", "Pick  a\ndeadline", { title: "Far work", minutes: 5 })
+    // §14.4 F4: the strip names the project's folder, not the agent, and says when the session is a tab here.
+    expect(
+      userTaskLine({ ...row, sender: { agentID: "principal" } } as AcfUserTasks.Task, Date.now(), {
+        project: "far-project",
+      }),
+    ).toBe('far-project · "Far work" · Pick a deadline · 5m')
+    expect(userTaskLine(row, Date.now(), { project: "far-project", tab: true })).toBe(
+      'far-project · "Far work" · Pick a deadline · 5m · tab here',
+    )
+  })
+
+  test("counts and follow outcomes", () => {
+    expect(userTaskCountLine(1, "other")).toBe("1 User Task in another session")
+    expect(userTaskCountLine(4, "here")).toBe("4 User Tasks here")
+    expect(userTaskFollowNotice({ followed: true })).toBeUndefined()
+    expect(userTaskFollowNotice({ followed: false, reason: "not-open" })).toBe(
+      "This User Task is already closed; your next message there won't close a task.",
+    )
+    expect(userTaskFollowNotice({ followed: false, reason: "archived" })).toContain("archived")
+    expect(userTaskFollowNotice({ followed: false, reason: "gone" })).toContain("no longer exists")
+    expect(USER_TASK_FOLLOW_UNKNOWN).toContain("unknown")
+  })
+
+  test("sent row: a sent User Task names the user; closed is ordinary; a pending call is unverified", () => {
+    const sent = { title: "User Task", user_task: { id: "msg_s", action: "sent" } }
+    expect(interlinkSent("interlink", { user: true, kind: "task" }, sent)).toEqual({
+      kind: "User Task",
+      label: "the user",
+      user: true,
+      verified: true,
+    })
+    expect(
+      interlinkSent("interlink", { cancel: "msg_s" }, { user_task: { id: "msg_s", action: "closed" } }),
+    ).toBeUndefined()
+    expect(interlinkSent("interlink", { user: true, kind: "task" }, {})).toMatchObject({ user: true, verified: false })
+    // Only the interlink tool's receipt is one: another tool's metadata never makes a User Task row.
+    expect(interlinkSent("other", {}, sent)).toBeUndefined()
+    expect(
+      interlinkSent(
+        "interlink",
+        { sessionID: "ses_peer", kind: "task" },
+        { kind: "task", recipient: "ses_peer", acf_interlink: { sessions: ["ses_peer"] } },
+      ),
+    ).toEqual({ kind: "task", recipient: "ses_peer", label: "ses_peer", verified: true })
+  })
+
+  // §14.11 (review M4): a cancel may carry the harmless keys Core ignores (§14.10); it is still a cancel, pending or done.
+  test("sent row: a pending cancel with user, kind and description is a cancel, not a User Task", () => {
+    const pending = interlinkSent(
+      "interlink",
+      { cancel: "msg_s", user: true, kind: "task", description: "x", sessionID: "ses_far" },
+      {},
+    )
+    expect(pending).toMatchObject({ kind: "cancel", verified: false })
+    expect(pending?.user).toBeUndefined()
+  })
+
+  // §14.11 (review M2, M4): one rule for the row and the group.
+  test("which calls are User Tasks: a sent receipt whatever the switch, a pending send, a failed call still listed", () => {
+    const part = (tool: Tool, callID = "call_x") =>
+      toolPart(callID, 1, tool) as unknown as Parameters<typeof userTaskCall>[0]
+    const none = () => false
+    const sent = sentTool("Subject", "msg_s", "Body")
+    const peer = { kind: "cancel", recipient: "ses_far", acf_interlink: { sessions: ["ses_far"] } }
+    // A stored receipt decides.
+    expect(userTaskCall(part(sent), none)).toBe(true)
+    expect(
+      userTaskCall(part({ input: sent.input, metadata: { user_task: { id: "msg_s", action: "closed" } } }), none),
+    ).toBe(false)
+    // A peer receipt never qualifies, whatever keys its call carried.
+    expect(userTaskCall(part({ input: { cancel: "msg_p", user: true, kind: "task" }, metadata: peer }), none)).toBe(
+      false,
+    )
+    expect(userTaskCall(part({ input: { cancel: "msg_p" }, metadata: peer }), none)).toBe(false)
+    // Pending: an actual task send to the user, and nothing else.
+    expect(userTaskCall(part({ input: sent.input, running: true }), none)).toBe(true)
+    expect(userTaskCall(part({ input: { cancel: "msg_p", user: true, kind: "task" }, running: true }), none)).toBe(
+      false,
+    )
+    expect(userTaskCall(part({ input: { user: true, kind: "message" }, running: true }), none)).toBe(false)
+    // Ended without its receipt: only while its task is listed open, by this call's ID.
+    const failed = part({ input: sent.input, error: "interrupted" }, "call_listed")
+    expect(userTaskCall(failed, (callID) => callID === "call_listed")).toBe(true)
+    expect(userTaskCall(failed, none)).toBe(false)
+    // Another tool never qualifies.
+    expect(userTaskCall({ ...part(sent), name: "other" } as Parameters<typeof userTaskCall>[0], () => true)).toBe(false)
+  })
+})
+
+// The viewed session is ses_view. ses_far is not loaded until the window opens it: its first page holds later turns;
+// the page before holds the agent's User Task call (§14.2: a tool-only step whose prompt is the explanation), with
+// text before it in the same turn and text after it.
+const EXPLANATION = ["EXPLANATION START", ...Array.from({ length: 18 }, (_, i) => `Explanation detail ${i + 1}.`)].join(
+  "\n\n",
+)
+const TARGET = id("far", 300)
+/** The far project's directory, with the `apart` option. */
+const FAR = "/tmp/far-project"
+
+type Options = {
+  tasks?: readonly AcfUserTasks.Task[]
+  enabled?: boolean
+  interlink?: boolean
+  /** Text the pointed step holds before its call. */
+  narration?: string
+  /** The pointed step itself, in place of the single call at 300 (§14.11 M1 shapes). */
+  step?: unknown
+  revert?: string
+  older?: Promise<void>
+  follow?: (taskID: string) => Response | Promise<Response>
+  view?: unknown[]
+  asks?: boolean | number
+  own?: "permission" | "form"
+  /** The far session in its own project and directory, so going to it crosses a Location (audit S3). */
+  apart?: boolean
+  /** The project list read fails (§14.11 S2). */
+  projectFails?: boolean
+}
+
+function server(options: Options = {}) {
+  const state = {
+    requests: [] as string[],
+    follows: [] as string[],
+    prompts: [] as string[],
+    /** Each request's Location: the client names it in the location[directory] query parameter. */
+    directories: [] as { path: string; directory?: string }[],
+  }
+  const located = (where: string) =>
+    where === FAR
+      ? { directory: FAR, project: { id: "proj_far", directory: FAR, canonical: FAR } }
+      : { directory, project: { id: "proj_test", directory: worktree, canonical: worktree } }
+  const info = (sessionID: string, title: string, projectID: string, extra: Record<string, unknown> = {}) =>
+    ({
+      id: sessionID,
+      title,
+      projectID,
+      agent: "build",
+      model,
+      location: { directory },
+      cost: 0,
+      tokens,
+      time: { created: 1, updated: 1 },
+      ...extra,
+    }) as SessionInfo
+  const sessions: Record<string, SessionInfo> = {
+    ses_view: info("ses_view", "Home work", "proj_test"),
+    ses_far: info("ses_far", "Far work", "proj_far", {
+      ...(options.apart ? { location: { directory: FAR } } : {}),
+      ...(options.revert ? { revert: { messageID: options.revert } } : {}),
+    }),
+  }
+  const older = [
+    user("far", "Older question", 100),
+    said("far", "Older answer", 101),
+    user("far", "Original request", 200),
+    said("far", "Earlier text in the turn", 250),
+    options.step ??
+      sentCall("far", 300, "Pick a filing deadline", "msg_utask0001", EXPLANATION, { narration: options.narration }),
+    said("far", "Later text in the turn", 350),
+  ]
+  const newest = [
+    called("far", 450, { input: { kind: "task", user: true, prompt: "Second question" } }),
+    ...Array.from({ length: 12 }, (_, i) => [
+      user("far", `Filler question ${i + 1}`, 500 + i * 2),
+      said("far", `Filler answer ${i + 1}`, 501 + i * 2),
+    ]).flat(),
+  ]
+  const asks = Array.from({ length: options.asks === true ? 1 : options.asks || 0 }, (_, i) => ({
+    id: i === 0 ? "per_peer" : `per_peer_${i}`,
+    sessionID: "ses_far",
+    action: "shell",
+    resources: [i === 0 ? "git push origin main" : `fixture request ${i}`],
+  }))
+  const ownPermission = { id: "per_own", sessionID: "ses_view", action: "shell", resources: ["npm publish --tag next"] }
+  const ownForm = {
+    id: "frm_own",
+    sessionID: "ses_view",
+    title: "Input requested",
+    fields: [
+      {
+        key: "target",
+        title: "Target",
+        type: "string",
+        options: ["Staging", "Canary", "Beta", "Production"].map((label) => ({ value: label.toLowerCase(), label })),
+      },
+    ],
+  }
+  const handler = async (url: URL, request: Request) => {
+    state.requests.push(`${request.method} ${url.pathname}${url.search}`)
+    const where = url.searchParams.get("location[directory]") ?? undefined
+    state.directories.push({ path: url.pathname, directory: where })
+    const location = located(where ?? directory)
+    if (url.pathname === "/api/config")
+      return json([{ type: "document", info: { interlink: { enabled: options.interlink ?? true } } }])
+    if (url.pathname === "/api/experimental/interlink/user-tasks")
+      return json({ enabled: options.enabled ?? true, tasks: options.tasks ?? [] })
+    if (url.pathname === "/api/project" && options.projectFails)
+      return json({ message: "unavailable" }, { status: 500 })
+    if (url.pathname === "/api/project")
+      return json(
+        [
+          { id: "proj_test", canonical: worktree },
+          { id: "proj_far", canonical: FAR },
+        ].map((project) => ({ ...project, time: { created: 1, updated: 1 }, sandboxes: [] })),
+      )
+    // B5's window reads, with Interlink on: no peer tasks or contacts here.
+    const view = /^\/api\/experimental\/interlink\/session\/([^/]+)(\/contacts)?$/.exec(url.pathname)
+    if (view) return json(view[2] ? { root: view[1], contacts: [] } : { root: view[1], counts: {}, tasks: [] })
+    const follow = /^\/api\/experimental\/interlink\/user-tasks\/([^/]+)\/follow$/.exec(url.pathname)
+    if (follow && request.method === "POST") {
+      state.follows.push(follow[1]!)
+      return options.follow ? options.follow(follow[1]!) : json({ followed: true })
+    }
+    if (url.pathname === "/api/agent")
+      return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+    if (url.pathname === "/api/model")
+      return json({ location, data: [{ id: "model", providerID: "provider", name: "Remote Model", variants: [] }] })
+    if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
+    if (url.pathname === "/api/session/active")
+      return json({ data: options.asks ? { ses_far: { type: "running" } } : {} })
+    if (request.method === "POST" && /^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
+      state.prompts.push(url.pathname)
+      return json({ data: {} })
+    }
+    const match = /^\/api\/session\/([^/]+)(?:\/([^/]+))?$/.exec(url.pathname)
+    const session = match ? sessions[match[1]!] : undefined
+    if (!match || !session) return undefined
+    if (!match[2]) return json({ data: session })
+    if (match[2] === "message") {
+      if (session.id === "ses_view") return json({ data: (options.view ?? []).toReversed(), cursor: {} })
+      if (url.searchParams.get("cursor") === "older") {
+        await options.older
+        return json({ data: older.toReversed(), cursor: {} })
+      }
+      return json({ data: newest.toReversed(), cursor: { next: "older" } })
+    }
+    if (match[2] === "permission")
+      return json({ data: session.id === "ses_far" ? asks : options.own === "permission" ? [ownPermission] : [] })
+    if (match[2] === "form") return json({ data: session.id === "ses_view" && options.own === "form" ? [ownForm] : [] })
+    if (match[2] === "inbox") return json({ data: [] })
+    return undefined
+  }
+  return { state, handler }
+}
+
+const keyed = (extra: Record<string, unknown> = {}) => ({
+  animations: false,
+  keybinds: { "session.user_tasks": "f7" },
+  ...extra,
+})
+
+type App = Awaited<ReturnType<typeof createAppFixture>>
+
+async function openList(app: App) {
+  app.mockInput.pressKey("F7")
+  await app.waitForFrame(
+    (frame) => frame.includes("User Tasks") && app.renderer.currentFocusedRenderable instanceof InputRenderable,
+    { maxPasses: 200 },
+  )
+}
+
+const index = (requests: string[], match: (request: string) => boolean) => requests.findIndex(match)
+const followed = (taskID: string) => (request: string) =>
+  request.startsWith(`POST /api/experimental/interlink/user-tasks/${taskID}/follow`)
+const olderPage = (request: string) =>
+  request.includes("/api/session/ses_far/message") && request.includes("cursor=older")
+
+for (const tabs of [false, true])
+  test(`22: go to message (tabs ${tabs ? "on" : "off"}) follows first, pages older and lands on the call's row`, async () => {
+    const fake = server({
+      apart: true,
+      tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
+    })
+    await using app = await createAppFixture({
+      width: 100,
+      height: 30,
+      config: keyed(tabs ? {} : { tabs: { mode: "off" } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+    await openList(app)
+    // Audit S3: the far session lives in another project and directory. Listing it reads no Location there.
+    const far = () => fake.state.directories.filter((request) => request.directory === FAR)
+    expect(far()).toEqual([])
+    expect(fake.state.directories.some((request) => request.path === "/api/experimental/interlink/user-tasks")).toBe(
+      true,
+    )
+    app.mockInput.pressEnter()
+    // The destination first: the view reads the far session's own Location, and its history.
+    await app.waitFor(() => far().some((request) => request.path === "/api/config"))
+    await app.waitFor(() => fake.state.requests.some(olderPage))
+    // §14.4: it lands on the pointed step, the call's row, whose body is the explanation the call carries.
+    const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
+      maxPasses: 300,
+    })
+    expect(frame).toContain("Interlink: User Task to the user")
+    // The target row's top in view means the newest turns are not: the view moved, it did not merely load.
+    expect(frame).not.toContain("Filler answer 12")
+    // The pointer is a tool-only step: landing does not look back to the text before it in the turn (v0.7 did).
+    expect(frame).not.toContain("Earlier text in the turn")
+    expect(fake.state.follows).toEqual(["msg_utask0001"])
+    const follow = index(fake.state.requests, followed("msg_utask0001"))
+    expect(follow).toBeGreaterThan(-1)
+    // Review M5: the follow goes at the click, gated on nothing the view loads: before paging. (The session's own first
+    // read starts as the view opens, concurrently: the follow waits a few ticks on the session's admission chain.)
+    expect(index(fake.state.requests, olderPage)).toBeGreaterThan(follow)
+  })
+
+test("23: at Low detail the call's row and body stay below its collapsed group, and go to message lands on them", async () => {
+  const fake = server({
+    tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
+  })
+  await using app = await createAppFixture({
+    width: 100,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" }, session: { verbosity: "low" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+  await openList(app)
+  app.mockInput.pressEnter()
+  // Low groups every tool call; the User Task's row registers the step's anchor below the collapsed group, so the
+  // jump has a visible target (without it the step has no mounted part and the jump does nothing).
+  const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
+    maxPasses: 300,
+  })
+  expect(index(fake.state.requests, olderPage)).toBeGreaterThan(-1)
+  expect(frame).toContain("Interlink: User Task to the user")
+  expect(frame).not.toContain("Filler answer 12")
+  // The group the call belongs to stays collapsed: its summary row is drawn with its "+" disclosure.
+  expect(frame.split("\n").some((row) => /^\s*\+ \d+ /.test(row))).toBe(true)
+})
+
+// §14.11 (review M1): go to message lands on the call that sent the task, not on the first row of its message. Each
+// shape puts a tall row above the call inside the same step; landing on the message would show that row instead.
+const tall = (start: string) =>
+  [start, ...Array.from({ length: 18 }, (_, i) => `${start.toLowerCase()} detail ${i + 1}.`)].join("\n\n")
+const M1 = [
+  {
+    name: "the second of two calls in one step",
+    step: step("far", 300, [
+      toolPart("call_far_300_a", 300, sentTool("Other subject", "msg_utask0009", tall("OTHER CALL BEGINS"))),
+      toolPart("call_far_300_b", 300, sentTool("Pick a filing deadline", "msg_utask0001", EXPLANATION)),
+    ]),
+    callID: "call_far_300_b",
+    above: "OTHER CALL BEGINS",
+    levels: ["medium", "low"],
+  },
+  {
+    name: "a call after reasoning in its step",
+    step: step("far", 300, [
+      { type: "reasoning", text: tall("REASONING BEGINS"), time: { created: 300, completed: 301 } },
+      toolPart("call_far_300", 300, sentTool("Pick a filing deadline", "msg_utask0001", EXPLANATION)),
+    ]),
+    callID: "call_far_300",
+    above: "REASONING BEGINS",
+    // Low folds reasoning into its group: the shape needs it drawn.
+    levels: ["medium"],
+  },
+  {
+    name: "a call after a long text preface in its step",
+    step: called("far", 300, {
+      ...sentTool("Pick a filing deadline", "msg_utask0001", EXPLANATION),
+      narration: tall("PREFACE BEGINS"),
+    }),
+    callID: "call_far_300",
+    above: "PREFACE BEGINS",
+    levels: ["medium", "low"],
+  },
+] as const
+for (const shape of M1)
+  for (const verbosity of shape.levels)
+    test(`§14.11 M1 (${verbosity}): go to message lands on ${shape.name}`, async () => {
+      const fake = server({
+        step: shape.step,
+        tasks: [
+          task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", {
+            title: "Far work",
+            callID: shape.callID,
+          }),
+        ],
+      })
+      await using app = await createAppFixture({
+        width: 108,
+        height: 23,
+        config: keyed({ tabs: { mode: "off" }, session: { verbosity, thinking: "show" } }),
+        args: { sessionID: "ses_view" },
+        fetch: fake.handler,
+      })
+      await app.ready
+      await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+      await openList(app)
+      app.mockInput.pressEnter()
+      const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
+        maxPasses: 300,
+      })
+      expect(frame).not.toContain(shape.above)
+      expect(frame).toContain("Interlink: User Task to the user")
+    })
+
+// §14.11 (review M2): the transcript keeps a committed task's explanation readable. Its stored receipt decides, not
+// whether Interlink is on in the project now; a call that ended after its task was committed (a Stop while the task
+// was being published) shows it too, keeping its failed status. A refused call has no task and stays generic.
+test("§14.11 M2: a sent User Task stays readable after Interlink is turned off in its project", async () => {
+  const fake = server({
+    interlink: false,
+    tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
+  })
+  await using app = await createAppFixture({
+    width: 100,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+  await openList(app)
+  app.mockInput.pressEnter()
+  const frame = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
+    maxPasses: 300,
+  })
+  expect(frame).toContain("Interlink: User Task to the user")
+})
+
+test("§14.11 M2: a call that ended after its task was committed shows its explanation; a refused one does not", async () => {
+  const fake = server({
+    tasks: [
+      task("msg_view0007", "ses_view", id("view", 10), "Interrupted subject", {
+        title: "Home work",
+        projectID: "proj_test",
+      }),
+    ],
+    view: [
+      user("view", "Start", 5),
+      called("view", 10, {
+        input: { kind: "task", user: true, prompt: "INTERRUPTED BODY TEXT", description: "Interrupted subject" },
+        error: "Tool execution was interrupted",
+      }),
+      called("view", 20, {
+        input: { kind: "task", user: true, prompt: "REFUSED BODY TEXT", description: "Refused subject" },
+        error: "Permission denied: you may not send User Tasks.",
+      }),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  const frame = await waitForHighlightedFrame(
+    app,
+    (value) => value.includes("INTERRUPTED BODY TEXT") && rowsWith(value, "Interlink: User Task to").length === 2,
+    { maxPasses: 300 },
+  )
+  expect(frame).not.toContain("REFUSED BODY TEXT")
+  expect(frame).not.toContain("Refused subject")
+  // Both rows keep their failed status.
+  for (const row of rowsWith(frame, "Interlink: User Task to")) expect(row.startsWith("✗")).toBe(true)
+})
+
+// §14.11 (review M4): a peer cancel stays in its collapsed group whatever harmless keys its call carried, and a running
+// one reads as a cancel.
+test("§14.11 M4: a peer cancel stays in its group with or without the keys Core ignores; a running one is a cancel", async () => {
+  const peer = { kind: "cancel", recipient: "ses_far", acf_interlink: { sessions: ["ses_far"] } }
+  const fake = server({
+    view: [
+      user("view", "Start", 5),
+      called("view", 10, { input: { cancel: "msg_peer0001" }, metadata: peer }),
+      user("view", "Next", 15),
+      called("view", 20, {
+        input: { cancel: "msg_peer0002", user: true, kind: "task", description: "harmless" },
+        metadata: peer,
+      }),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" }, session: { verbosity: "low" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  const frame = await app.waitForFrame(
+    (value) => value.split("\n").filter((row) => /^\s*\+ 1 tool/.test(row)).length === 2,
+    { maxPasses: 300 },
+  )
+  expect(frame).not.toContain("Interlink: cancel")
+
+  const running = server({
+    view: [
+      user("view", "Start", 5),
+      called("view", 10, {
+        input: { cancel: "msg_peer0003", user: true, kind: "task", sessionID: "ses_far" },
+        running: true,
+      }),
+    ],
+  })
+  await using second = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: running.handler,
+  })
+  await second.ready
+  const pending = await second.waitForFrame((value) => value.includes("Interlink: cancel to"), { maxPasses: 300 })
+  expect(pending).not.toContain("User Task")
+})
+
+test("22: a refused follow says the next reply closes nothing; a failed one says the outcome is unknown", async () => {
+  for (const [answer, notice] of [
+    [() => json({ followed: false, reason: "not-open" }), "This User Task is already closed"],
+    [() => json({ message: "unavailable" }, { status: 500 }), "Couldn't confirm which User Task"],
+  ] as const) {
+    const fake = server({
+      follow: answer,
+      tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
+    })
+    await using app = await createAppFixture({
+      width: 140,
+      height: 30,
+      config: keyed({ tabs: { mode: "off" } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+    await openList(app)
+    app.mockInput.pressEnter()
+    await app.waitForFrame((frame) => frame.includes(notice), { maxPasses: 300 })
+  }
+})
+
+test("22: with the follow held, a reply typed at once is sent only after it settles; with paging held, at once", async () => {
+  const hold = Promise.withResolvers<void>()
+  const fake = server({
+    follow: async () => {
+      await hold.promise
+      return json({ followed: true })
+    },
+    tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
+  })
+  await using app = await createAppFixture({
+    width: 100,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+  await openList(app)
+  app.mockInput.pressEnter()
+  await waitForHighlightedFrame(
+    app,
+    (value) =>
+      value.includes("EXPLANATION START") && app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+    { maxPasses: 300 },
+  )
+  await app.mockInput.typeText("Here is my answer")
+  app.mockInput.pressEnter()
+  await Bun.sleep(300)
+  expect(fake.state.prompts).toEqual([])
+  hold.resolve()
+  await app.waitFor(() => fake.state.prompts.length === 1, { maxPasses: 300 })
+  expect(index(fake.state.requests, (request) => request.includes("/prompt"))).toBeGreaterThan(
+    index(fake.state.requests, followed("msg_utask0001")),
+  )
+
+  // Paging held: the follow has settled, so a reply goes at once, while the older page is still loading.
+  const page = Promise.withResolvers<void>()
+  const paged = server({
+    older: page.promise,
+    tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
+  })
+  await using second = await createAppFixture({
+    width: 100,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: paged.handler,
+  })
+  await second.ready
+  await second.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+  await openList(second)
+  second.mockInput.pressEnter()
+  await second.waitFor(() => index(paged.state.requests, olderPage) !== -1, { maxPasses: 300 })
+  await second.waitForFrame(() => second.renderer.currentFocusedRenderable instanceof TextareaRenderable, {
+    maxPasses: 200,
+  })
+  await second.mockInput.typeText("Answer while it loads")
+  second.mockInput.pressEnter()
+  await second.waitFor(() => paged.state.prompts.length === 1, { maxPasses: 300 })
+  page.resolve()
+})
+
+test("24: a missing message and one hidden by a staged undo say so; a newer choice supersedes an older one", async () => {
+  // The notice wraps inside the toast, so each is matched by a word that cannot break across lines.
+  for (const [options, notice] of [
+    [{ tasks: [task("msg_utask0001", "ses_far", "msg_far_9999", "Gone", { title: "Far work" })] }, "longer"],
+    [
+      {
+        revert: id("far", 200),
+        tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
+      },
+      "staged",
+    ],
+  ] as const) {
+    const fake = server(options)
+    await using app = await createAppFixture({
+      width: 140,
+      height: 30,
+      config: keyed({ tabs: { mode: "off" } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitForFrame((frame) => frame.includes(options.tasks[0]!.subject), { maxPasses: 200 })
+    await openList(app)
+    app.mockInput.pressEnter()
+    await app.waitForFrame((frame) => frame.includes("The message this User Task") && frame.includes(notice), {
+      maxPasses: 300,
+    })
+  }
+
+  // Rapid reselection: A pages older (held); B is chosen before the page arrives. Both follows go, A's first, and only
+  // B aligns: B is the newest message of the first page, A the explanation one page older.
+  const page = Promise.withResolvers<void>()
+  const fake = server({
+    older: page.promise,
+    // Newest first, as the service lists them.
+    tasks: [
+      task("msg_utask0002", "ses_far", id("far", 523), "Second choice", { title: "Far work", minutes: 1 }),
+      task("msg_utask0001", "ses_far", id("far", 300), "First choice", { title: "Far work", minutes: 10 }),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 100,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes("First choice") && frame.includes("Second choice"), {
+    maxPasses: 200,
+  })
+  // The list is newest first: "Second choice", then "First choice".
+  await openList(app)
+  app.mockInput.pressArrow("down")
+  app.mockInput.pressEnter()
+  await app.waitFor(() => index(fake.state.requests, olderPage) !== -1, { maxPasses: 300 })
+  expect(fake.state.follows).toEqual(["msg_utask0001"])
+  await openList(app)
+  app.mockInput.pressEnter()
+  await app.waitFor(() => fake.state.follows.length === 2, { maxPasses: 300 })
+  page.resolve()
+  const frame = await waitForHighlightedFrame(app, (value) => value.includes("Filler answer 12"), { maxPasses: 300 })
+  await Bun.sleep(300)
+  const settled = await waitForHighlightedFrame(app, (value) => value.includes("Filler answer 12"), { maxPasses: 50 })
+  expect(fake.state.follows).toEqual(["msg_utask0001", "msg_utask0002"])
+  expect(frame).not.toContain("EXPLANATION START")
+  expect(settled).not.toContain("EXPLANATION START")
+})
+
+for (const [width, height] of [
+  [120, 40],
+  [60, 16],
+] as const)
+  test(`25 at ${width}x${height}: strip and bubble beside a foreign ask; the ask stays answerable, the composer usable`, async () => {
+    const own = Array.from({ length: 4 }, (_, i) =>
+      task(`msg_own000${i + 1}`, "ses_view", `msg_view_000${i + 1}`, `Own question ${i + 1}`, {
+        title: "Home work",
+        projectID: "proj_test",
+        minutes: i + 1,
+      }),
+    )
+    const fake = server({
+      asks: true,
+      tasks: [...own, task("msg_far0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
+    })
+    await using app = await createAppFixture({
+      width,
+      height,
+      config: keyed({ tabs: { mode: "off" }, session: { pending_asks: true } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    const compact = height < 20
+    // The foreign question is in the asks list ("△ Far work ..."), answerable from there as CP-104 built it.
+    const frame = await app.waitForFrame(
+      (value) =>
+        value.includes("△ Far work") &&
+        (compact
+          ? value.includes("1 User Task in another session") && value.includes("4 User Tasks here")
+          : value.includes("Pick a filing deadline") && value.includes("+1 more")),
+      { maxPasses: 300 },
+    )
+    if (!compact) {
+      expect(frame).toContain("Own question 1")
+      expect(frame).toContain("Own question 3")
+      expect(frame).not.toContain("Own question 4")
+    }
+    // The composer still takes typing.
+    await app.waitForFrame(() => app.renderer.currentFocusedRenderable instanceof TextareaRenderable, {
+      maxPasses: 200,
+    })
+    await app.mockInput.typeText("still usable")
+    await app.waitForFrame((value) => value.includes("still usable"), { maxPasses: 100 })
+    // "+1 more" (or the one-line form) opens the list.
+    const rows = (await app.waitForFrame(() => true)).split("\n")
+    const text = compact ? "4 User Tasks here" : "+1 more"
+    const y = rows.findIndex((row) => row.includes(text))
+    await app.mockMouse.click(rows[y]!.indexOf(text) + 1, y)
+    await app.waitForFrame((value) => value.includes("Search User Tasks") || value.includes("Home work"), {
+      maxPasses: 200,
+    })
+    await app.waitForFrame(() => app.renderer.currentFocusedRenderable instanceof InputRenderable, { maxPasses: 200 })
+  })
+
+// Audit A3: a chosen question keeps its choices on screen. At 60x20 both groups are full (three rows and "+1 more"
+// each), so without the rule the question's choices fall below the frame. With one shown, the groups take their
+// one-line counts, which still open the list. 60x19 (already compact) and no tasks are the controls.
+for (const [height, full] of [
+  [20, true],
+  [19, true],
+  [20, false],
+] as const)
+  test(`25 at 60x${height}, ${full ? "four tasks in each group" : "no tasks"}: a chosen ask shows its choices`, async () => {
+    const tasks = full
+      ? (["ses_view", "ses_far"] as const).flatMap((sessionID) =>
+          Array.from({ length: 4 }, (_, i) =>
+            task(`msg_${sessionID}_task${i}`, sessionID, `msg_${sessionID}_src${i}`, `Subject ${sessionID} ${i}`, {
+              title: sessionID === "ses_view" ? "Home work" : "Far work",
+              minutes: i + 1,
+            }),
+          ),
+        )
+      : []
+    const fake = server({ asks: 3, tasks })
+    await using app = await createAppFixture({
+      width: 60,
+      height,
+      config: keyed({ tabs: { mode: "off" }, session: { pending_asks: true } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitForFrame(
+      (value) =>
+        value.includes("△") &&
+        (!full || (height < 20 ? value.includes("4 User Tasks here") : value.includes("+1 more"))),
+      { maxPasses: 300 },
+    )
+    // Choose the first question through the palette, as the asks list's own tests do; a click on its row is the same.
+    app.mockInput.pressKey("p", { ctrl: true })
+    await app.waitForFrame((value) => value.includes("Commands"), { maxPasses: 200 })
+    await app.mockInput.typeText("Answer pending")
+    await app.waitForFrame((value) => value.includes("Answer pending questions"), { maxPasses: 200 })
+    app.mockInput.pressEnter()
+    await app.waitForFrame((value) => value.includes("Pending questions"), { maxPasses: 200 })
+    app.mockInput.pressEnter()
+    const shown = await app.waitForFrame((value) => value.includes("Permission required") && /reject/i.test(value), {
+      maxPasses: 200,
+    })
+    if (full) {
+      expect(shown).toContain("4 User Tasks in other sessions")
+      expect(shown).toContain("4 User Tasks here")
+      expect(shown).not.toContain("+1 more")
+    }
+  })
+
+// The same for this session's own questions: a permission prompt and a form replace the composer, and the groups
+// give way to their choices in the same way.
+for (const own of ["permission", "form"] as const)
+  test(`25 at 60x20, four tasks in each group: this session's own ${own} shows its choices`, async () => {
+    const tasks = (["ses_view", "ses_far"] as const).flatMap((sessionID) =>
+      Array.from({ length: 4 }, (_, i) =>
+        task(`msg_${sessionID}_task${i}`, sessionID, `msg_${sessionID}_src${i}`, `Subject ${sessionID} ${i}`, {
+          title: sessionID === "ses_view" ? "Home work" : "Far work",
+          minutes: i + 1,
+        }),
+      ),
+    )
+    const fake = server({ own, tasks })
+    await using app = await createAppFixture({
+      width: 60,
+      height: 20,
+      config: keyed({ tabs: { mode: "off" }, session: { pending_asks: true } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    const shown = await app.waitForFrame(
+      (value) =>
+        value.includes("4 User Tasks here") &&
+        (own === "permission"
+          ? value.includes("Permission required") && /reject/i.test(value)
+          : value.includes("Staging") && value.includes("Production")),
+      { maxPasses: 300 },
+    )
+    expect(shown).toContain("4 User Tasks in other sessions")
+    expect(shown).not.toContain("+1 more")
+  })
+
+test("25: the list groups by session with distinct labels; the home count reads the same snapshot", async () => {
+  const fake = server({
+    tasks: [
+      task("msg_lst0001", "ses_alpha_aaaaaa", "msg_a", "Alpha subject", { title: "Review", projectID: "proj_test" }),
+      task("msg_lst0002", "ses_beta_bbbbbb", "msg_b", "Beta subject", { title: "Review", projectID: "proj_test" }),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes("2 User Tasks"), { maxPasses: 200 })
+  await openList(app)
+  const frame = await app.waitForFrame((value) => value.includes("Alpha subject") && value.includes("Beta subject"), {
+    maxPasses: 200,
+  })
+  expect(frame).toContain("aaaaaa")
+  expect(frame).toContain("bbbbbb")
+})
+
+// §14.13: an entry is its subject alone; its group names the session and its footer the age, which tells apart two of
+// one session's tasks that share a subject.
+test("14.13: list entries carry no agent; two of one session's tasks with one subject differ by age", async () => {
+  const sent = (taskID: string, messageID: string, minutes: number) =>
+    ({
+      ...task(taskID, "ses_alpha_aaaaaa", messageID, "Same subject", {
+        title: "Review",
+        projectID: "proj_test",
+        minutes,
+      }),
+      sender: {
+        sessionID: "ses_alpha_aaaaaa",
+        projectID: "proj_test",
+        agentID: "principal",
+        profile: { state: "none" },
+        served: { state: "unknown" },
+        scope: "attempt",
+      },
+    }) as AcfUserTasks.Task
+  const fake = server({ tasks: [sent("msg_lst0003", "msg_c", 5), sent("msg_lst0004", "msg_d", 120)] })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    fetch: fake.handler,
+  })
+  await app.ready
+  await app.waitForFrame((frame) => frame.includes("2 User Tasks"), { maxPasses: 200 })
+  await openList(app)
+  const frame = await app.waitForFrame((value) => value.includes("Same subject") && value.includes("2h"), {
+    maxPasses: 200,
+  })
+  const entries = frame.split("\n").filter((line) => line.includes("Same subject"))
+  expect(entries).toHaveLength(2)
+  expect(entries.some((line) => line.includes("principal"))).toBe(false)
+  expect(entries.filter((line) => line.includes("5m"))).toHaveLength(1)
+  expect(entries.filter((line) => line.includes("2h"))).toHaveLength(1)
+})
+
+// §14.4 F4: a strip row names its project's folder rather than the agent, and says "tab here" when its session is
+// already a tab in this window. Go to a task in ses_far: there the strip shows ses_view's task (a tab since the window
+// opened on it) and a task of a session never opened.
+for (const tabs of [true, false])
+  test(`F4 (tabs ${tabs ? "on" : "off"}): a strip row is folder, title, subject and age; "tab here" only for a tab`, async () => {
+    const fake = server({
+      tasks: [
+        task("msg_f4far", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work", minutes: 1 }),
+        task("msg_f4view", "ses_view", id("view", 10), "Alpha subject", { title: "Home work", projectID: "proj_test" }),
+        task("msg_f4other", "ses_other", "msg_o", "Other subject", { title: "Other work", projectID: "proj_test" }),
+      ],
+    })
+    await using app = await createAppFixture({
+      width: 120,
+      height: 30,
+      config: keyed(tabs ? {} : { tabs: { mode: "off" } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+    // The list is newest first: the far task is chosen.
+    await openList(app)
+    app.mockInput.pressEnter()
+    const frame = await waitForHighlightedFrame(
+      app,
+      (value) =>
+        value.includes("EXPLANATION START") && value.includes("Alpha subject") && value.includes("Other subject"),
+      { maxPasses: 300 },
+    )
+    const strip = (subject: string) => rowsWith(frame, subject)[0] ?? ""
+    expect(strip("Alpha subject")).toContain('opencode · "Home work" · Alpha subject · 5m')
+    expect(strip("Other subject")).toContain('opencode · "Other work" · Other subject · 5m')
+    // No agent on a strip row.
+    expect(strip("Alpha subject")).not.toContain("an agent")
+    expect(strip("Alpha subject").endsWith("tab here")).toBe(tabs)
+    expect(strip("Other subject")).not.toContain("tab here")
+  })
+
+// §14.11 (review S2): the strip uses the project list the client loads on connecting. When that read fails, a row
+// has no folder label, and the strip makes no read of its own.
+test("F4: with the project list unavailable a strip row has no folder, and the strip reads it no further", async () => {
+  const fake = server({
+    projectFails: true,
+    tasks: [
+      task("msg_f4far", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work", minutes: 1 }),
+      task("msg_f4other", "ses_other", "msg_o", "Other subject", { title: "Other work", projectID: "proj_test" }),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  const frame = await app.waitForFrame((value) => value.includes("Other subject"), { maxPasses: 300 })
+  await Bun.sleep(300)
+  expect(rowsWith(frame, "Other subject")[0]).toContain('"Other work" · Other subject · 5m')
+  expect(rowsWith(frame, "Other subject")[0]).not.toContain("opencode ·")
+  // The client reads the list once per connection (a reset event stream reconnects); the strip adds no read.
+  const count = (prefix: string) => fake.state.requests.filter((request) => request.startsWith(prefix)).length
+  expect(count("GET /api/project")).toBeGreaterThan(0)
+  expect(count("GET /api/project")).toBeLessThanOrEqual(count("GET /api/event"))
+})
+
+test("26: the sent row names the user and opens the list; closed is an ordinary row; pending is not a link", async () => {
+  const fake = server({
+    tasks: [task("msg_view0001", "ses_view", id("view", 10), "Pick a filing deadline", { title: "Home work" })],
+    view: [
+      user("view", "Start", 5),
+      sentCall("view", 10, "Pick a filing deadline", "msg_view0001"),
+      called("view", 20, {
+        input: { cancel: "msg_view0001" },
+        metadata: { title: "User Task", user_task: { id: "msg_view0001", action: "closed" } },
+      }),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  const frame = await app.waitForFrame((value) => value.includes("Interlink: User Task to the user"), {
+    maxPasses: 300,
+  })
+  expect(frame.split("\n").filter((row) => row.includes("Interlink: User Task to the user"))).toHaveLength(1)
+  expect(frame).not.toContain("Interlink: cancel")
+  const rows = frame.split("\n")
+  const y = rows.findIndex((row) => row.includes("Interlink: User Task to the user"))
+  await app.mockMouse.click(rows[y]!.indexOf("the user") + 1, y)
+  await app.waitForFrame(() => app.renderer.currentFocusedRenderable instanceof InputRenderable, { maxPasses: 200 })
+})
+
+// §14.4 C22: the call's row shows the subject, and the explanation in full below it, open, rendered as a reply is.
+const LAYOUT = [
+  "## Layout options",
+  "",
+  "- First layout",
+  "- Second layout",
+  "",
+  "```ts",
+  "const answer = 42",
+  "```",
+].join("\n")
+const rowsWith = (frame: string, needle: string) =>
+  frame
+    .split("\n")
+    .filter((row) => row.includes(needle))
+    .map((row) => row.trim())
+
+for (const [width, height] of [
+  [120, 40],
+  [60, 20],
+] as const)
+  test(`C22 at ${width}x${height}: the row shows the subject and the whole explanation, open, as a reply renders`, async () => {
+    const wide = width === 120
+    const fake = server({
+      view: [
+        user("view", "Start", 5),
+        // Wide: the same Markdown as an ordinary reply, to compare the two renderings line by line.
+        ...(wide ? [said("view", LAYOUT, 8)] : []),
+        sentCall("view", 10, "Choose a layout", "msg_view0002", LAYOUT),
+      ],
+    })
+    await using app = await createAppFixture({
+      width,
+      height,
+      config: keyed({ tabs: { mode: "off" } }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    // Markdown text is drawn once highlighting settles.
+    const frame = await waitForHighlightedFrame(
+      app,
+      (value) =>
+        value.includes("Interlink: User Task to the user") &&
+        rowsWith(value, "First layout").length === (wide ? 2 : 1) &&
+        rowsWith(value, "Layout options").length === (wide ? 2 : 1),
+      { maxPasses: 300 },
+    )
+    const rows = frame.split("\n")
+    const row = rows.findIndex((value) => value.includes("Interlink: User Task to the user"))
+    // The subject sits on the row (its second line); the explanation follows without expanding anything.
+    expect(rows[row + 1]).toContain("Choose a layout")
+    // Markdown, not source: no heading marks or code fences, as an assistant reply draws it.
+    expect(frame).not.toContain("## Layout options")
+    expect(frame).not.toContain("```")
+    for (const needle of ["Layout options", "First layout", "Second layout", "const answer = 42"]) {
+      const drawn = rowsWith(frame, needle)
+      expect(drawn.length).toBe(wide ? 2 : 1)
+      // The body draws each line exactly as the reply above it does.
+      if (wide) expect(drawn[1]).toBe(drawn[0])
+    }
+  })
+
+for (const notices of ["show", undefined] as const)
+  test(`C22 (notices ${notices ?? "unset"}): each body starts open; a click on a row collapses only that one, a second reopens it`, async () => {
+    // §14.11 (review M3): the two calls share one call ID, in different messages, as a provider may give them. Each row
+    // keeps its own open state all the same.
+    const fake = server({
+      view: [
+        user("view", "Start", 5),
+        sentCall("view", 10, "First subject", "msg_view0003", "FIRST BODY TEXT", { callID: "call_shared" }),
+        sentCall("view", 20, "Second subject", "msg_view0004", "SECOND BODY TEXT", { callID: "call_shared" }),
+      ],
+    })
+    await using app = await createAppFixture({
+      width: 120,
+      height: 30,
+      config: keyed({ tabs: { mode: "off" }, ...(notices ? { session: { notices } } : {}) }),
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    // Markdown settles after its first draw; place the click on the settled layout.
+    await waitForHighlightedFrame(
+      app,
+      (value) => value.includes("FIRST BODY TEXT") && value.includes("SECOND BODY TEXT"),
+      {
+        maxPasses: 300,
+      },
+    )
+    // The row's own click, not its "the user" link (which opens the list): its subject line, or its first line. Two
+    // clicks on one cell in quick succession would be a double-click, which selects a word instead.
+    const clickRow = async (subject: string, line: "subject" | "first") => {
+      const rows = app.captureCharFrame().split("\n")
+      const at = rows.findIndex((value) => value.includes(subject))
+      const y = line === "subject" ? at : at - 1
+      await app.mockMouse.click(rows[y]!.indexOf(line === "subject" ? subject : "Interlink") + 1, y)
+    }
+    await clickRow("First subject", "subject")
+    // Markdown redraws after the layout changes; wait for the settled frame.
+    const collapsed = await waitForHighlightedFrame(
+      app,
+      (value) => !value.includes("FIRST BODY TEXT") && value.includes("SECOND BODY TEXT"),
+      { maxPasses: 300 },
+    )
+    expect(collapsed).toContain("First subject")
+    // No raw-input expansion: it would repeat `prompt`.
+    expect(collapsed).not.toContain("prompt:")
+    expect(collapsed).not.toContain("kind:")
+    await Bun.sleep(600)
+    await clickRow("First subject", "first")
+    const reopened = await waitForHighlightedFrame(
+      app,
+      (value) => value.includes("FIRST BODY TEXT") && value.includes("SECOND BODY TEXT"),
+      { maxPasses: 300 },
+    )
+    expect(reopened).not.toContain("prompt:")
+  })
+
+test("C22: a click on a path in the body shows it in the file manager; elsewhere in the body, nothing happens", async () => {
+  await using state = await tmpdir()
+  const folder = path.join(state.path, "task notes")
+  mkdirSync(folder)
+  const file = path.join(folder, "layout-report.md")
+  writeFileSync(file, "x")
+  const spawn = Bun.spawn
+  const reveals: string[][] = []
+  // Every file-manager launch is recorded and faked, so a regression cannot open a window here.
+  const launcher = /(?:^|[\\/])(?:explorer\.exe|powershell\.exe|dbus-send|xdg-open|open)$/i
+  using _spawn = spyOn(Bun, "spawn").mockImplementation(((cmd: string[], options?: object) => {
+    if (!Array.isArray(cmd) || !launcher.test(String(cmd[0]))) return spawn(cmd as never, options as never)
+    reveals.push(cmd)
+    return { exited: Promise.resolve(0) } as never
+  }) as never)
+  const fake = server({
+    view: [
+      user("view", "Start", 5),
+      sentCall("view", 10, "Review the report", "msg_view0005", `Report saved at \`${file}\`.\n\nPlease review it.`),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 140,
+    height: 30,
+    state: state.path,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  await waitForHighlightedFrame(app, (value) => value.includes("layout-report.md") && value.includes("Please review"), {
+    maxPasses: 300,
+  })
+  const click = async (needle: string) => {
+    const rows = app.captureCharFrame().split("\n")
+    const y = rows.findIndex((value) => value.includes(needle))
+    await app.mockMouse.click(rows[y]!.indexOf(needle) + 1, y)
+    await Bun.sleep(100)
+  }
+  await click("Please review")
+  // Not a path: no reveal, and the body stays open (only the row's own click collapses it).
+  expect(reveals).toEqual([])
+  expect(app.captureCharFrame()).toContain("Please review")
+  await click("layout-report.md")
+  await app.waitFor(() => reveals.length === 1, { maxPasses: 300 })
+  expect(reveals).toEqual([planReveal(file, platform())!.cmd])
+  expect(app.captureCharFrame()).toContain("Please review")
+})
+
+test("C22: a refused or failed User Task call keeps the generic row, with no subject line and no body", async () => {
+  const fake = server({
+    view: [
+      user("view", "Start", 5),
+      called("view", 10, {
+        input: { kind: "task", user: true, prompt: "REFUSED BODY TEXT", description: "Refused subject" },
+        error: "Permission denied: you may not send User Tasks.",
+      }),
+      sentCall("view", 20, "Accepted subject", "msg_view0006", "ACCEPTED BODY TEXT"),
+    ],
+  })
+  await using app = await createAppFixture({
+    width: 120,
+    height: 30,
+    config: keyed({ tabs: { mode: "off" } }),
+    args: { sessionID: "ses_view" },
+    fetch: fake.handler,
+  })
+  await app.ready
+  // Until the project's configuration arrives every interlink call draws as a generic row whose summary lists its
+  // input; wait for both rows to be drawn as User Task rows.
+  const frame = await waitForHighlightedFrame(
+    app,
+    (value) => rowsWith(value, "Interlink: User Task to").length === 2 && value.includes("ACCEPTED BODY TEXT"),
+    { maxPasses: 300 },
+  )
+  expect(frame).not.toContain("REFUSED BODY TEXT")
+  expect(frame).not.toContain("Refused subject")
+  expect(rowsWith(frame, "Interlink: User Task to")).toHaveLength(2)
+})
+
+test("27: the command is reachable from home and session, unbound by default, and absent while not offered", async () => {
+  const tasks = [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })]
+  // Default key "none": ctrl+x j types into the composer.
+  {
+    const fake = server({ tasks })
+    await using app = await createAppFixture({
+      width: 120,
+      height: 30,
+      config: { animations: false, tabs: { mode: "off" } },
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitForFrame(
+      (value) =>
+        value.includes("Pick a filing deadline") && app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+      { maxPasses: 200 },
+    )
+    const prompt = app.renderer.currentFocusedRenderable as TextareaRenderable
+    app.mockInput.pressKey("x", { ctrl: true })
+    app.mockInput.pressKey("j")
+    await app.waitForFrame(() => prompt.plainText.endsWith("j"), { maxPasses: 100 })
+  }
+  // ACF's cli.json line binds <leader>j: from home it opens the list.
+  {
+    const fake = server({ tasks })
+    await using app = await createAppFixture({
+      width: 120,
+      height: 30,
+      config: { animations: false, tabs: { mode: "off" }, keybinds: { "session.user_tasks": "<leader>j" } },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitForFrame((value) => value.includes("1 User Task"), { maxPasses: 200 })
+    app.mockInput.pressKey("x", { ctrl: true })
+    app.mockInput.pressKey("j")
+    await app.waitForFrame((value) => value.includes("Far work") && value.includes("Pick a filing deadline"), {
+      maxPasses: 200,
+    })
+    await app.waitForFrame(() => app.renderer.currentFocusedRenderable instanceof InputRenderable, { maxPasses: 200 })
+  }
+  // The palette lists it while offered and not otherwise.
+  for (const enabled of [true, false]) {
+    const fake = server({ enabled, tasks: enabled ? tasks : [] })
+    await using app = await createAppFixture({
+      width: 120,
+      height: 30,
+      config: { animations: false, tabs: { mode: "off" } },
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitFor(() => fake.state.requests.some((request) => request.includes("/interlink/user-tasks")), {
+      maxPasses: 300,
+    })
+    await Bun.sleep(200)
+    app.mockInput.pressKey("p", { ctrl: true })
+    await app.waitForFrame((value) => value.includes("Commands"), { maxPasses: 200 })
+    await app.mockInput.typeText("User Tasks")
+    await Bun.sleep(200)
+    const frame = await app.waitForFrame(() => true)
+    // The search input shows the typed text; the command, when offered, is a second row.
+    expect(frame.split("\n").filter((row) => row.includes("User Tasks")).length).toBe(enabled ? 2 : 1)
+  }
+})
+
+test("28: a window on an Interlink-off project offers another project's task; a service offering none shows nothing", async () => {
+  for (const enabled of [true, false]) {
+    const fake = server({
+      enabled,
+      interlink: false,
+      tasks: enabled ? [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })] : [],
+    })
+    await using app = await createAppFixture({
+      width: 120,
+      height: 30,
+      config: { animations: false, tabs: { mode: "off" } },
+      args: { sessionID: "ses_view" },
+      fetch: fake.handler,
+    })
+    await app.ready
+    await app.waitFor(() => fake.state.requests.some((request) => request.includes("/interlink/user-tasks")), {
+      maxPasses: 300,
+    })
+    if (enabled) {
+      await app.waitForFrame((value) => value.includes("Pick a filing deadline"), { maxPasses: 200 })
+      continue
+    }
+    await Bun.sleep(300)
+    const frame = await app.waitForFrame(() => true)
+    expect(frame).not.toContain("User Task")
+  }
+})

@@ -1,5 +1,14 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: 💬 Discord Community
-    url: https://discord.gg/opencode
-    about: For support, troubleshooting, how-to questions, and real-time discussion.
+  - name: Security problem
+    url: https://github.com/DefendTheDisabled/acf-opencode/blob/acf-main-v2/.github/SECURITY.md
+    about: Never in a public issue. Report privately, through this repository's Security tab (Report a vulnerability) or by email, as this policy says.
+  - name: Bug in upstream OpenCode
+    url: https://github.com/anomalyco/opencode/issues
+    about: The bug is in code ACF has not changed and also happens on the upstream release. If it gets in the way of using ACF, also open a bug report here that links it.
+  - name: ACF plugins, prompts and skills
+    url: https://github.com/DefendTheDisabled/agentic-collaboration-framework
+    about: ICM, ISC and SAMS have their own repositories, and prompts and skills live in the hub. Report there unless this fork causes the problem.
+  - name: How to contribute
+    url: https://github.com/DefendTheDisabled/acf-opencode/blob/acf-main-v2/.github/CONTRIBUTING.md
+    about: The fork's additions to ACF's contribution policy. A blank issue is fine for a question or a behaviour report (policy section 4).

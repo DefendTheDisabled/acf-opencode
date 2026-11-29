@@ -53,6 +53,38 @@ describe("InterlinkOrigin", () => {
       expect(of("prompt", client)).toEqual({ kind: "unknown", channel: "api", at })
   })
 
+  // ACF: OpenCode's command line (`opencode run`, a start-up message) names its route, never a person.
+  test("classify: OpenCode's command line is its own route, with no person, a claim or a sender", () => {
+    const at = 9
+    const of = (ingress: InterlinkOrigin.Ingress, client?: string, from?: string, via?: string) =>
+      InterlinkOrigin.classify({ ingress, client, from, at, via })
+    expect(AcfOrigin.channels.command).toBe("command-line")
+    expect(of("prompt", "command-line")).toEqual({ kind: "unknown", channel: "command-line", at })
+    expect(of("command", "command-line", undefined, "review")).toEqual({
+      kind: "unknown",
+      channel: "command-line",
+      at,
+      via: "review",
+    })
+    // A sender claim is the script's alone; the command line keeps none.
+    expect(of("prompt", "command-line", "a%40b")).toEqual({ kind: "unknown", channel: "command-line", at })
+    expect(of("synthetic", "command-line")).toEqual({ kind: "unknown", channel: "command-line", at })
+    // Names close to it, and an older Mini's, stay unidentified.
+    for (const client of ["Command-Line", "command line", "run", "mini", "mini-old", "cli"])
+      expect(of("prompt", client)).toEqual({ kind: "unknown", channel: "api", at })
+    // The terminal's own route is unchanged, key for key: the maintainers' desk accepts exactly this shape.
+    expect(Object.keys(of("prompt", "tui")).sort()).toEqual(["at", "channel", "kind"])
+  })
+
+  // ACF: rollback. An older Core reads the stored origin with this same schema, which ignores unknown channel values.
+  test("read decodes a command-line origin, and an unknown channel still reads", () => {
+    const stored = { kind: "unknown", channel: "command-line", at: 9 }
+    expect(AcfOrigin.read({ acf: { origin: stored } })).toEqual(stored as AcfOrigin.Info)
+    expect(AcfOrigin.read({ acf: { origin: { ...stored, channel: "channel-from-a-later-version" } } })?.channel).toBe(
+      "channel-from-a-later-version",
+    )
+  })
+
   test("a claim is decoded and cut on a code point boundary, never past the limit", () => {
     expect(InterlinkOrigin.claim(undefined)).toBeUndefined()
     expect(InterlinkOrigin.claim("")).toBeUndefined()

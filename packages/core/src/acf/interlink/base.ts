@@ -12,6 +12,7 @@ import { SessionExecution } from "../../session/execution.js"
 import { SessionInbox } from "../../session/inbox.js"
 import { SessionStore } from "../../session/store.js"
 import { InterlinkSql } from "./tables.js"
+import { UserTaskSql } from "./user-tasks/tables.js"
 import { unordered, type KTestControls, type NetworkInput, type Settings } from "./contract.js"
 import { project } from "./projectors.js"
 import { InterlinkPeerScope } from "./peer/scope.js"
@@ -38,9 +39,12 @@ export const make = (
     const sessions = yield* Session.Service
     const locations = yield* LocationServiceMap.Service
     const scope = yield* Scope.Scope
-    const state = { ordering: unordered, ready: false }
+    // `userReady`: CP-ocp-121 C2's flag for the User Task table, set here or when the first User Task commits. The table
+    // exists only once one has been sent: a send that inserts nothing rolls its `ensure` back with it.
+    const state = { ordering: unordered, ready: false, userReady: false }
     // Until the table exists no reader or projector issues SQL against it (§2.3, §2.10).
     if (settings.enabled) state.ready = yield* InterlinkSql.exists(db)
+    if (settings.enabled) state.userReady = yield* UserTaskSql.exists(db)
     const ensure = Effect.gen(function* () {
       if (state.ready) return
       yield* InterlinkSql.ensure(db)

@@ -1364,6 +1364,17 @@ describe("V2 mini transport", () => {
             payload: { text: "remove me", files: [image] },
             delivery,
           },
+          {
+            id: "msg_plugin_notice",
+            sessionID: "ses_1",
+            time: { created: 2 },
+            type: "synthetic",
+            payload: {
+              text: "plugin notice",
+              metadata: { stored_notice: { producer: "fixture", key: "mini", kind: "event" } },
+            },
+            delivery: "steer",
+          },
         ],
       },
     })
@@ -1383,11 +1394,19 @@ describe("V2 mini transport", () => {
       ["msg_queued", "queue"],
       ["msg_cancelled", delivery],
     ])
+    // Mini excludes synthetic notices from neighboring user prompts. The later steer is a processing barrier.
+    events.push({
+      id: "evt_plugin_notice_withdrawn",
+      created: 3,
+      type: "session.inbox.cancelled",
+      durable: durable("ses_1", 2),
+      data: { sessionID: "ses_1", inboxID: "msg_plugin_notice" },
+    })
     events.push({
       id: "evt_steered",
       created: 3,
       type: "session.inbox.delivery.changed",
-      durable: durable("ses_1", 2),
+      durable: durable("ses_1", 3),
       data: { sessionID: "ses_1", inboxID: "msg_queued", delivery: "steer" },
     })
     while (pending()?.[0]?.[1] !== "steer") await Bun.sleep(0)
@@ -1401,7 +1420,7 @@ describe("V2 mini transport", () => {
       id: "evt_queued",
       created: 4,
       type: "session.inbox.delivery.changed",
-      durable: durable("ses_1", 3),
+      durable: durable("ses_1", 4),
       data: { sessionID: "ses_1", inboxID: "msg_queued", delivery: "queue" },
     })
     while (pending()?.[0]?.[1] !== "queue") await Bun.sleep(0)
@@ -1413,7 +1432,7 @@ describe("V2 mini transport", () => {
       id: "evt_cancelled",
       created: 5,
       type: "session.inbox.cancelled",
-      durable: durable("ses_1", 4),
+      durable: durable("ses_1", 5),
       data: { sessionID: "ses_1", inboxID: "msg_cancelled" },
     })
     while (pending()?.length !== 1) await Bun.sleep(0)
@@ -1423,7 +1442,7 @@ describe("V2 mini transport", () => {
       id: "evt_promoted",
       created: 6,
       type: "session.inbox.delivered",
-      durable: durable("ses_1", 5),
+      durable: durable("ses_1", 6),
       data: { sessionID: "ses_1", inboxID: "msg_queued" },
     })
     while (pending()?.length !== 0) await Bun.sleep(0)
@@ -3403,6 +3422,74 @@ describe("V2 mini transport", () => {
 
     expect(aborted).toBe(true)
     expect(interrupted).not.toHaveBeenCalled()
+    await transport.close()
+  })
+
+  test("ACF CP-ocp-122: interrupts the session alone when asked, and otherwise stops its branch", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events] })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: ui.api,
+    })
+    const own = spyOn(client.experimental.session, "interruptOwn").mockImplementation(() => ok({ interrupted: true }))
+    const branch = spyOn(client.session, "interrupt").mockImplementation(() => ok({ interrupted: true }))
+
+    await transport.interruptActiveTurn(true)
+    expect(own).toHaveBeenCalledWith({ sessionID: "ses_1", resume: true })
+    expect(branch).not.toHaveBeenCalled()
+
+    await transport.interruptActiveTurn()
+    expect(branch).toHaveBeenCalledWith({ sessionID: "ses_1", resume: true })
+    expect(own).toHaveBeenCalledTimes(1)
+    await transport.close()
+  })
+
+  // ACF CP-ocp-104 2.1: only the start-up message's request names OpenCode's command line; typed input sends nothing of
+  // its own, so the client's terminal route applies.
+  test("a start-up message's prompt or command names the command line; typed input keeps the client's route", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events] })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: ui.api,
+    })
+    const prompt = spyOn(client.session, "prompt").mockImplementation(
+      (request) => ok(promptAdmission(request)) as never,
+    )
+    const command = spyOn(client.session, "command").mockImplementation(() => ok(undefined))
+    const admit = (
+      messageID: string,
+      extra: { origin?: "command-line"; command?: { name: string; arguments: string } },
+    ) =>
+      transport.admitPromptTurn(
+        {
+          agent: undefined,
+          model: undefined,
+          variant: undefined,
+          prompt: { messageID, text: extra.command ? "/deploy prod" : "hello", parts: [], ...extra },
+          files: [],
+          includeFiles: false,
+        },
+        "queue",
+      )
+    const deploy = { name: "deploy", arguments: "prod" }
+    await admit("msg_start", { origin: "command-line" })
+    await admit("msg_typed", {})
+    await admit("msg_start_command", { origin: "command-line", command: deploy })
+    await admit("msg_typed_command", { command: deploy })
+    const route = (call: readonly unknown[]) =>
+      new Headers((call[1] as { headers?: HeadersInit } | undefined)?.headers).get("x-acf-client")
+    expect(prompt.mock.calls.map(route)).toEqual(["command-line", null])
+    expect(command.mock.calls.map(route)).toEqual(["command-line", null])
     await transport.close()
   })
 

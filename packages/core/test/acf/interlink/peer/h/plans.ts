@@ -1393,7 +1393,7 @@ const h2bClosed: Plan = {
   notes: `${H2B_NOTE} The start's row is closed by a labelled seed (no real turn closes an uncreated reserved start: tranche-2 research §2.9).`,
 }
 
-/** H2c: native exchanges on the peer home, booted with the registry's guard free, then held throughout. */
+/** H2c: a native exchange between two of B's own sessions, in each phase. */
 const exchange = (phase: "free" | "held"): readonly Step[] => [
   { step: "session", home: "b", as: `b.${phase}.x` },
   { step: "session", home: "b", as: `b.${phase}.y` },
@@ -1428,28 +1428,100 @@ const exchange = (phase: "free" | "held"): readonly Step[] => [
   { step: "clock", as: `${phase}.end` },
 ]
 /**
- * Both H2c boots wait for the whole native stage (10 s bound, the same on both), so a stage the held guard stalled
- * shows in full in `ready.ms` rather than being cut at the default 2 s, where it could hide in noise.
+ * H2c's held window: longer than an agent send's brief wait for N's guard (`peerTxPatient`, 775 ms in all,
+ * `peer/scope.ts` `AGENT_GUARD_WAITS_MS`), so a new send inside it is refused, and far shorter than the run, so the
+ * point is deferral and recovery, not a starved home. The plan's own rest after the later send keeps it near 3 s.
  */
-export const H2C_STAGE_MS = 10_000
-const h2cBoot = { settings: { bootStageMs: H2C_STAGE_MS } } as const
+export const H2C_WINDOW_MIN_MS = 2_000
+export const H2C_WINDOW_MAX_MS = 15_000
+const H2C_WINDOW_REST_MS = 1_500
+/**
+ * H2c's peer side, in each phase, on homes whose links read on first (B's start leased): A's task to a session of B's,
+ * which B returns, and a later message from A to the same session. The task's first attempt is held at its claim's
+ * commit (`k.claim.after-commit`, after the outbox row and the claim commit, before any byte). In the held phase N's
+ * guard is taken there and the attempt released: N's pre-send sample reads busy and answers `notSent`, so the item
+ * stays owed for its retry, K's first retry step after that attempt (`retrySteps[0]`, 10 s). The later message is a
+ * new send inside the window: its record waits out the guard briefly and is refused, nothing written; sent again after
+ * the release, it goes once. In the free phase each goes at once.
+ */
+const peerSide = (phase: "free" | "held"): readonly Step[] => {
+  const held = phase === "held"
+  const late = message("b", `b.${phase}.h`, `Fixture H2c ${phase} late note`)
+  return [
+    { step: "session", home: "a", as: `a.${phase}.c` },
+    { step: "session", home: "a", as: `a.${phase}.d` },
+    { step: "session", home: "b", as: `b.${phase}.h` },
+    {
+      step: "reply",
+      home: "b",
+      to: `Fixture H2c ${phase} peer task`,
+      with: {
+        tool: "interlink",
+        args: { kind: "return", task: item(`${phase}.peer`), prompt: `Fixture H2c ${phase} peer back` },
+        as: `${phase}.peer.return`,
+      },
+    },
+    {
+      step: "reply",
+      home: "a",
+      to: `Fixture H2c ${phase} peer back`,
+      with: { text: `Fixture H2c ${phase} peer read` },
+    },
+    {
+      step: "reply",
+      home: "b",
+      to: `Fixture H2c ${phase} late note`,
+      with: { text: `Fixture H2c ${phase} late read` },
+    },
+    own("a", `a.${phase}.c`, { links: "on" }, `${phase}.a.linked`),
+    own("b", `b.${phase}.h`, { links: "on" }, `${phase}.b.linked`),
+    { step: "clock", as: `${phase}.begin` },
+    { step: "arm", home: "a", cut: { cut: "k.claim.after-commit", action: "hold", fire: "once" } },
+    ...inTurn(
+      "a",
+      `a.${phase}.c`,
+      task("b", `b.${phase}.h`, `Fixture H2c ${phase} peer task`),
+      `${phase}.peer`,
+      `Fixture begin H2c ${phase}`,
+    ),
+    { step: "reached", home: "a", cut: "k.claim.after-commit" },
+    ...(held ? [{ step: "store-hold", as: "guard" } as Step] : []),
+    { step: "clock", as: `${phase}.window` },
+    { step: "release", home: "a", cut: "k.claim.after-commit" },
+    ...exchange(phase),
+    send("a", `a.${phase}.d`, late, `${phase}.late`),
+    ...(held
+      ? ([
+          {
+            step: "elapse",
+            ms: H2C_WINDOW_REST_MS,
+            why: "the window's rest: the task stays owed for its retry, nothing else is sent",
+          },
+          { step: "store-release", as: "guard" },
+          send("a", `a.${phase}.d`, late, `${phase}.late.again`),
+        ] as Step[])
+      : []),
+    record("a", `a.${phase}.c`, `${phase}.peer`, { task: "returned" }),
+    { step: "settle", home: "b", session: `b.${phase}.h` },
+    { step: "settle", home: "a", session: `a.${phase}.c` },
+    own("a", `a.${phase}.c`, { links: "on" }, `${phase}.a.after`),
+    own("b", `b.${phase}.h`, { links: "on" }, `${phase}.b.after`),
+    { step: "clock", as: `${phase}.done` },
+  ]
+}
 const h2c: Plan = {
   case: "K-FI-H2c",
   setup: { a: linked, b: linked },
   steps: [
-    { step: "stop", home: "b" },
-    { step: "start", home: "b", boot: h2cBoot, as: "free" },
-    ...exchange("free"),
-    { step: "stop", home: "b" },
-    { step: "store-hold", as: "guard" },
-    { step: "start", home: "b", boot: h2cBoot, as: "held" },
-    ...exchange("held"),
-    { step: "store-release", as: "guard" },
+    ...peerSide("free"),
+    ...peerSide("held"),
+    { step: "stop", home: "a" },
+    { step: "read", home: "a", as: "a" },
     { step: "stop", home: "b" },
     { step: "read", home: "b", as: "b" },
   ],
   notes:
-    "The co-owner's C20 (c) condition: the same native exchange (task, return, message between two local sessions) on the peer home with the guard free and then held throughout boot; same normalized rows, no deferred or busy text; the boot stage within bootStageMs, no synchronous span of 1 s, the held exchange within the free one's range. The stage is judged by what the controller already observes: the held boot's `ready.ms` exceeds the free one's by at most N's own bounded registry wait (2 s, `network/bootstrap.ts:158-173`, spent only with the guard held) plus the default bootStageMs; both boots wait for the whole stage up to 10 s, so a stalled stage would show in full. Both durations are reported. With the guard held across the attach N's fact latches unavailable (store-busy): native work is judged either way.",
+    "The co-owner's C20 (c) condition and its bounded added row (2026-11-25). Both homes linked; the guard is taken only after both read links on and A's peer task's first claim has committed, held for a bounded window (about 3 s), then released. In each phase a native exchange on B (task, return, message between two local sessions) runs beside one peer task from A, which B returns, and a later message from A. Against the free phase: the same normalized native rows, no deferred or busy text, the native exchange within the free one's range; the peer task delivered and returned exactly once, accepted on its second attempt only after the release, within one retry step of it; the later message, sent inside the window, refused with the store-busy text and nothing written, then sent once after the release. The boot is no longer held: since CP-ocp-114's N1, a boot that finds the guard held past 2 s starts with its links off (`store-busy`), a different case. Reports the window, the time from release to acceptance and the attempt it was picked up on.",
 }
 
 /** H2d: no end hint produced, by construction; A's open-relationship check ends the scope from the store. */

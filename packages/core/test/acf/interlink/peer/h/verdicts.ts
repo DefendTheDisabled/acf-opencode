@@ -6,11 +6,16 @@
 // END-COPY-OWNER and NH10. Tranche 2: K-H-RETRY, K-H-PASSIVE, S72, S74, S75, RK2c, R1M1's restart side,
 // END-RESTART-GRACE's known side, NH11 (h) and (i), H2b-d, R1H2, NH4 (p), K-CTL-6, NH10's exposed items and the
 // co-owner's checks 1 and 2. Later in slice 8: K-H-WAITING, with its control and restored side. Synthetic IDs only.
-import { defaults, peerDefaults } from "@opencode/core/acf/interlink/contract"
-import { InterlinkNetworkSettings } from "@opencode/core/acf/interlink/network/settings"
+import { peerDefaults } from "@opencode/core/acf/interlink/contract"
 import { InterlinkPeerScope } from "@opencode/core/acf/interlink/peer/scope"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
-import { H2D_CHECK_MS, H2D_CLOCK_STEP_TOLERANCE_MS, H2D_FINAL_SCAN_MARGIN_MS } from "./plans"
+import {
+  H2C_WINDOW_MAX_MS,
+  H2C_WINDOW_MIN_MS,
+  H2D_CHECK_MS,
+  H2D_CLOCK_STEP_TOLERANCE_MS,
+  H2D_FINAL_SCAN_MARGIN_MS,
+} from "./plans"
 import type { KRows, Outbox, PeerRow, Receipt, Scope } from "./read"
 
 const words = InterlinkText.peer.status
@@ -1242,26 +1247,85 @@ const nativeOf = (rows: KRows, from: number, to: number) =>
     .map((row) => [row.kind, row.notice, row.state, row.reason, row.admitted, row.created, row.followups])
 const within = (time: number, from: number, to: number) => time >= from && time <= to
 
+/** The refusal of a new send while N's guard stays held past an agent send's brief wait (`peer/tool.ts` reach). */
+const STORE_BUSY = InterlinkText.peer.reach("busy")
+
 /**
- * K-FI-H2c (the co-owner's C20 (c) condition): with the registry's guard held throughout the peer home's boot, its
- * native exchange (task, return, message) has the same outcome as with the guard free, within the free one's time.
+ * H2c's peer side in one phase: A's task taken once at B and returned once, and one later message from A accepted at
+ * B, each under its sender's item ID, with both homes' links on before and after.
+ */
+const peerSide = (judge: Judge, phase: "free" | "held") => {
+  const held = phase === "held"
+  for (const [home, name] of [
+    ["A", "a"],
+    ["B", "b"],
+  ] as const) {
+    judge.that(links(judge.status(`${phase}.${name}.linked`))?.type === "on", `${phase}: ${home}'s links on first`)
+    judge.that(links(judge.status(`${phase}.${name}.after`))?.type === "on", `${phase}: ${home}'s links still on`)
+  }
+  const [begin, done] = [Number(judge.fact(`${phase}.begin`)), Number(judge.fact(`${phase}.done`))]
+  const inPhase = (row: { readonly time_created: number }) => within(row.time_created, begin, done)
+  const [atA, atB] = [judge.rows("a"), judge.rows("b")]
+  const id = judge.id(`${phase}.peer`)
+  const task = judge.out(atA, id)
+  const attempts = held ? 2 : 1
+  judge.that(
+    task?.kind === "task" &&
+      task.delivery === "accepted" &&
+      task.task_state === "returned" &&
+      task.in_flight === null &&
+      task.attempts === attempts &&
+      atA.outbox.filter((row) => row.kind === "task" && inPhase(row)).length === 1,
+    `${phase}: A's one peer task accepted on attempt ${attempts}, and returned`,
+  )
+  const taken = judge.receipt(atB, id)
+  const tasksAtB = atB.peerRows.filter((row) => row.kind === "task" && row.sender_session === null && inPhase(row))
+  judge.that(
+    taken?.decision === "accepted" && taken.row_id === id && tasksAtB.length === 1 && tasksAtB[0]!.id === id,
+    `${phase}: B took A's task once: one acceptance and one row, both under A's item ID`,
+  )
+  const returns = atB.outbox.filter((row) => row.kind === "return" && row.task === id)
+  const back = returns[0]
+  const backAtA = atA.peerRows.filter((row) => row.kind === "return" && row.task === id)
+  judge.that(
+    returns.length === 1 &&
+      back!.delivery === "accepted" &&
+      judge.receipt(atA, back!.id)?.row_id === back!.id &&
+      backAtA.length === 1 &&
+      backAtA[0]!.id === back!.id,
+    `${phase}: B returned it once, and A took the return once under B's item ID`,
+  )
+  const messages = atA.outbox.filter((row) => row.kind === "message" && inPhase(row))
+  judge.that(
+    messages.length === 1 &&
+      messages[0]!.delivery === "accepted" &&
+      judge.receipt(atB, messages[0]!.id)?.decision === "accepted",
+    `${phase}: A holds one later message, accepted at B`,
+  )
+  return { task: task!, message: messages[0]!, ids: [id, back!.id, messages[0]!.id] }
+}
+
+/**
+ * K-FI-H2c (the co-owner's C20 (c) condition, with its bounded added row, 2026-11-25). The native part: with N's
+ * guard held, B's native exchange (task, return, message) has the same outcome as with it free, within the free one's
+ * time. The added row: the guard taken only after both homes read links on, held for a bounded window. A peer task
+ * whose first attempt N refused before any byte (its pre-send sample busy) stays owed, and after the release is
+ * delivered and returned exactly once, within one retry step. A new send inside the window is refused, nothing
+ * written, and goes once when sent again after it. The free phase is the control.
  */
 export const h2c = verdict("K-FI-H2c", (judge) => {
   const [fs, fe, hs, he] = ["free.start", "free.end", "held.start", "held.end"].map((name) => Number(judge.fact(name)))
+  const [heldAt, releasedAt] = [Number(judge.fact("guard.held.at")), Number(judge.fact("guard.released.at"))]
+  const window = Number(judge.fact("held.window"))
   judge.that(
-    Number(judge.fact("guard.held.at")) < hs && he < Number(judge.fact("guard.released.at")),
-    "the guard held through the held boot's exchange",
+    Number(judge.fact("held.begin")) <= heldAt && heldAt <= window && window <= hs && he <= releasedAt,
+    "the guard taken after both homes read links on and A's first claim committed, and held through the exchange",
   )
-  // The stage, by what the controller observes: both boots wait for the whole stage (raised bound, the same on both),
-  // and only the held one spends N's bounded registry wait at its attach.
-  const [freeReady, heldReady] = [Number(judge.fact("free.ready.ms")), Number(judge.fact("held.ready.ms"))]
+  const span = releasedAt - heldAt
   judge.that(
-    Number.isFinite(freeReady) &&
-      Number.isFinite(heldReady) &&
-      heldReady - freeReady <= InterlinkNetworkSettings.defaults.registrySetupWaitMs + defaults.bootStageMs,
-    `the held boot's stage within bootStageMs: ready ${heldReady} ms against the free boot's ${freeReady} ms`,
+    span >= H2C_WINDOW_MIN_MS && span <= H2C_WINDOW_MAX_MS,
+    `the held window bounded: ${span} ms, from ${H2C_WINDOW_MIN_MS} to ${H2C_WINDOW_MAX_MS} ms`,
   )
-  judge.that(Number(judge.fact("held.lag.ms")) < 1_000, "held boot: no synchronous span of 1 s")
   const [free, held] = [fe - fs, he - hs]
   judge.that(
     held <= Math.max(2 * free, free + 2_000),
@@ -1275,11 +1339,39 @@ export const h2c = verdict("K-FI-H2c", (judge) => {
     freeRows.length > 0 && JSON.stringify(freeRows) === JSON.stringify(heldRows),
     "the same native rows in both exchanges (kind, state, admitted)",
   )
+  const freeSide = peerSide(judge, "free")
+  const heldSide = peerSide(judge, "held")
+  const ours = new Set([...freeSide.ids, ...heldSide.ids])
   judge.that(
     ![...atB.receipts, ...atB.outbox].some(
-      (row) => within(row.time_created, fs, fe) || within(row.time_created, hs, he),
+      (row) => !ours.has(row.id) && (within(row.time_created, fs, fe) || within(row.time_created, hs, he)),
     ),
-    "no K receipt or outbox row in either exchange",
+    "no other K receipt or outbox row in either exchange",
+  )
+  // The deferral: the first attempt inside the window, the acceptance only after the release, within one retry step.
+  const task = heldSide.task
+  const step = peerDefaults.retrySteps[0]!
+  judge.that(
+    task.first_sent_at !== null && task.first_sent_at <= window && task.decided_at !== null,
+    "held: the task's first attempt claimed before its release into the window",
+  )
+  const received = judge.receipt(atB, task.id)!.time_created
+  judge.that(
+    task.decided_at! >= releasedAt && received >= releasedAt - RETRY_SLACK_MS,
+    "held: B received the task, and A recorded its acceptance, only after the release",
+  )
+  const delay = task.decided_at! - releasedAt
+  judge.that(
+    delay <= step + RETRY_SLACK_MS,
+    `held: accepted ${delay} ms after the release, within one retry step (${step} ms, +${RETRY_SLACK_MS} ms); picked up on attempt ${task.attempts}, claimed ${(task.last_attempt_at ?? 0) - window} ms after the attempt N refused`,
+  )
+  judge.that(
+    judge.status("held.late").includes(STORE_BUSY) && heldSide.message.time_created >= releasedAt,
+    "held: the later message, sent inside the window, refused with the store-busy text and nothing written; sent once after the release",
+  )
+  judge.that(
+    freeSide.task.first_sent_at !== null && !judge.status("free.late").includes(STORE_BUSY),
+    "free: the task accepted at its first attempt, and the later message at once",
   )
 })
 

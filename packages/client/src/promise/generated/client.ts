@@ -105,6 +105,8 @@ import type {
   ExperimentalSessionInstructionsEntryRemoveOutput,
   ExperimentalSessionLogInput,
   ExperimentalSessionLogOutput,
+  ExperimentalSessionInterruptOwnInput,
+  ExperimentalSessionInterruptOwnOutput,
   MessageListInput,
   MessageListOutput,
   ModelListInput,
@@ -181,6 +183,9 @@ import type {
   ExperimentalInterlinkViewOutput,
   ExperimentalInterlinkContactsInput,
   ExperimentalInterlinkContactsOutput,
+  ExperimentalInterlinkUserTasksOutput,
+  ExperimentalInterlinkUserTaskFollowInput,
+  ExperimentalInterlinkUserTaskFollowOutput,
   FormListInput,
   FormListOutput,
   PermissionRequestListInput,
@@ -1204,6 +1209,18 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
+        interruptOwn: (input: ExperimentalSessionInterruptOwnInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalSessionInterruptOwnOutput>(
+            {
+              method: "POST",
+              path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/interrupt-own`,
+              query: { resume: input["resume"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ),
       },
       generate: {
         text: (input: ExperimentalGenerateTextInput, requestOptions?: RequestOptions) =>
@@ -1377,6 +1394,28 @@ export function make(options: ClientOptions) {
               path: `/api/experimental/interlink/session/${encodeURIComponent(input.sessionID)}/contacts`,
               successStatus: 200,
               declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        userTasks: (requestOptions?: RequestOptions) =>
+          request<ExperimentalInterlinkUserTasksOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/interlink/user-tasks`,
+              successStatus: 200,
+              declaredStatuses: [400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        userTaskFollow: (input: ExperimentalInterlinkUserTaskFollowInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalInterlinkUserTaskFollowOutput>(
+            {
+              method: "POST",
+              path: `/api/experimental/interlink/user-tasks/${encodeURIComponent(input.id)}/follow`,
+              successStatus: 200,
+              declaredStatuses: [400, 401],
               empty: false,
             },
             requestOptions,

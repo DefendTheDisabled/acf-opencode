@@ -1,7 +1,7 @@
 // ACF: CP-ocp-116 §3.11 item 1 (acceptance A1 and A2). One offline run through the real session runner, the real model
 // catalog and ModelResolver, a provider plugin that authenticates requests by replacing a placeholder credential, the
 // hold scheduler and a fake upstream. The hold the scheduler sends must hand the plugin's hook exactly what the
-// previous replay (07c901eb81) handed it for the same original request, with the same routing inputs, and the upstream
+// previous replay (9e2db57f84) handed it for the same original request, with the same routing inputs, and the upstream
 // must receive the same adapted request with only the ping added.
 import { describe, expect } from "bun:test"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
@@ -28,7 +28,7 @@ import { credential, frames, outputs, placeholder, setup, type HookInput } from 
 import { testEffect } from "./lib/effect"
 import { makePluginRunnerTestLayer } from "./plugin/fixture"
 
-/** The ping as 07c901eb81 sent it, frozen here: the candidate's own constant is not the reference. */
+/** The ping as 9e2db57f84 sent it, frozen here: the candidate's own constant is not the reference. */
 const PING =
   "This message is a ping meant to keepalive session cache — request you supply an immediate trivial response."
 const full = { cache_read_input_tokens: 120, cache_creation_input_tokens: 0, output_tokens: 0 }
@@ -103,7 +103,7 @@ const until = (predicate: Effect.Effect<boolean>) =>
 const without = (headers: Readonly<Record<string, string>>) =>
   Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== "content-length"))
 
-/** What 07c901eb81's replay handed the hook: the kept pre-hook request, minus content-length, with the ping appended. */
+/** What 9e2db57f84's replay handed the hook: the kept pre-hook request, minus content-length, with the ping appended. */
 const reference = (original: HookInput) => {
   const parsed = JSON.parse(original.body)
   return {

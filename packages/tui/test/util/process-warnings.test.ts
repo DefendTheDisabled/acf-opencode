@@ -3,7 +3,7 @@ import path from "node:path"
 import { warningTags } from "../../src/util/process-warnings"
 import { tmpdir } from "../fixture/fixture"
 
-// While the TUI draws, a printed process warning paints over the screen (the v2 real-account check saw a
+// While the TUI draws, a printed process warning paints over the screen (the v2 real-provider check saw a
 // MaxListenersExceededWarning that way). The warning must reach the log instead of stderr, other observers keep
 // receiving it, and printing must come back once the TUI lets the terminal go, also after a second run in the same
 // process. Run in a child process: the printer under test is the runtime's own.

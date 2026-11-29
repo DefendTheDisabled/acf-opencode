@@ -4465,6 +4465,83 @@
         "summary": "Interrupt session execution"
       }
     },
+    "/api/experimental/session/{sessionID}/interrupt-own": {
+      "post": {
+        "tags": ["session"],
+        "operationId": "experimental.session.interruptOwn",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          },
+          {
+            "name": "resume",
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": ["true", "false"]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "SessionInterruptOwnResponse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInterruptOwnResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Interrupt this session's own execution and leave running the subagents under it that it is not waiting on: their results are delivered to the session as usual and may start it again. A subagent call the session is waiting on is interrupted with it. Returns interrupted=true when an active execution was interrupted and false for the idle no-op. When resume=true, execution resumes pending steering input, subagent results included.",
+        "summary": "Interrupt only the session's own execution"
+      }
+    },
     "/api/session/{sessionID}/background": {
       "post": {
         "tags": ["session"],
@@ -9269,6 +9346,99 @@
         "summary": "List a family's Interlink contacts"
       }
     },
+    "/api/experimental/interlink/user-tasks": {
+      "get": {
+        "tags": ["server.interlink"],
+        "operationId": "experimental.interlink.userTasks",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcfUserTasks.List",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcfUserTasks.List"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Open User Tasks across this service's sessions, newest first. A task whose session is archived, or whose session or message is gone, is left out. This read never activates a project.",
+        "summary": "List open User Tasks"
+      }
+    },
+    "/api/experimental/interlink/user-tasks/{id}/follow": {
+      "post": {
+        "tags": ["server.interlink"],
+        "operationId": "experimental.interlink.userTaskFollow",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.Message.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "AcfUserTasks.Follow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcfUserTasks.Follow"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. Record that the user followed this open User Task, so the user's next terminal message in its session closes it. Any authorized client may call it; it is not proof of a human click. When Interlink is disabled, or the task is not open, is archived or is gone, it returns followed false with that reason. Except when disabled, the attempt has still cleared the session's previous follow, so the user's next terminal message there closes nothing.",
+        "summary": "Follow a User Task"
+      }
+    },
     "/api/form": {
       "get": {
         "tags": ["form"],
@@ -11313,6 +11483,7 @@
                     "session.revert.cleared",
                     "session.revert.committed",
                     "context.figure",
+                    "interlink.user_tasks.changed",
                     "filesystem.changed",
                     "reference.updated",
                     "permission.asked",
@@ -11427,6 +11598,7 @@
                           "session.revert.cleared",
                           "session.revert.committed",
                           "context.figure",
+                          "interlink.user_tasks.changed",
                           "filesystem.changed",
                           "reference.updated",
                           "permission.asked",
@@ -18543,6 +18715,77 @@
         "required": ["id", "state", "admitted", "holder", "created", "age"],
         "additionalProperties": false
       },
+      "AcfUserTasks.Follow": {
+        "type": "object",
+        "properties": {
+          "followed": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "enum": ["disabled", "not-open", "archived", "gone"]
+          }
+        },
+        "required": ["followed"],
+        "additionalProperties": false
+      },
+      "AcfUserTasks.List": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcfUserTasks.Task"
+            }
+          }
+        },
+        "required": ["enabled", "tasks"],
+        "additionalProperties": false
+      },
+      "AcfUserTasks.Task": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "projectID": {
+            "$ref": "#/components/schemas/Project.ID"
+          },
+          "title": {
+            "type": "string"
+          },
+          "sender": {
+            "$ref": "#/components/schemas/AcfAgentIdentity.Info"
+          },
+          "messageID": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "callID": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "created": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "followed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": ["id", "sessionID", "projectID", "messageID", "subject", "created"],
+        "additionalProperties": false
+      },
       "Agent.Color": {
         "type": "string"
       },
@@ -19740,6 +19983,9 @@
             "exclusiveMinimum": 0
           },
           "marker": {
+            "type": "boolean"
+          },
+          "user_tasks": {
             "type": "boolean"
           }
         },
@@ -25366,6 +25612,33 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "paths": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "config": {
+                            "type": "string"
+                          },
+                          "state": {
+                            "type": "string"
+                          },
+                          "configDirs": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "required": ["config", "state", "configDirs"],
+                        "additionalProperties": false,
+                        "description": "Experimental: may change without compatibility guarantees. Absolute folders this service resolved when it started. `config` and `state` are its `opencode` folders under XDG_CONFIG_HOME and XDG_STATE_HOME, or their defaults, where tools that follow those variables, plugins included, keep their settings and state. `configDirs` are the global folders Core looks in for its own configuration, in the order Core applies them, lowest priority first: OPENCODE_CONFIG_DIR when set, else `config`; then the system folder, whose managed settings override it. Each is listed whether or not it exists. Folder paths only, never file contents."
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "additionalProperties": false
@@ -26751,6 +27024,17 @@
           }
         },
         "required": ["data"],
+        "additionalProperties": false
+      },
+      "SessionInterruptOwnResponse": {
+        "type": "object",
+        "properties": {
+          "interrupted": {
+            "type": "boolean",
+            "description": "Whether an active execution owned by this OpenCode process was interrupted."
+          }
+        },
+        "required": ["interrupted"],
         "additionalProperties": false
       },
       "SessionInterruptResponse": {

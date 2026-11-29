@@ -1,5 +1,6 @@
 import { Service, type Endpoint } from "@opencode/client/effect/service"
 import { ClientError, OpenCode, type OpenCodeClient } from "@opencode/client/promise"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import type { MiniFrontendInput } from "@opencode/tui/mini"
 import { noTimeoutFetch } from "@opencode/util/no-timeout-fetch"
 import { setTimeout } from "node:timers/promises"
@@ -140,7 +141,9 @@ export function createMiniConnection(input: MiniCommandInput["server"]) {
   const make = (endpoint: Endpoint) =>
     OpenCode.make({
       baseUrl: endpoint.url,
-      headers: Service.headers(endpoint),
+      // ACF CP-ocp-104 2.1: Mini is a terminal composer, so what is typed into it names the terminal's route, on the
+      // first client and every reconnect client, as the TUI's does. Its start-up message overrides this per request.
+      headers: { ...Service.headers(endpoint), [AcfOrigin.headers.client]: AcfOrigin.channels.tui },
       // Session waits can remain idle until background work finishes.
       fetch: noTimeoutFetch,
     })

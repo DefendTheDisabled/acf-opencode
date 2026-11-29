@@ -236,7 +236,7 @@ it.effect("generates a title from the sole user message and renames the session"
   }),
 )
 
-// The first message of the 2026-10-22 v2 real-account check, whose Claude title was the model's refusal to use a tool
+// The first message of the 2026-10-22 v2 real-provider check, whose Claude title was the model's refusal to use a tool
 // ("I can't use tools in this context, and my only job here is to output a thread title..."): the title request sent
 // it unframed, as the request's only user text.
 const INSTRUCTION_FIRST =

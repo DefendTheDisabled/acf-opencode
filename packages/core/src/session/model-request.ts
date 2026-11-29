@@ -580,7 +580,15 @@ export const layer = Layer.effect(
               },
             }
           : {}),
-        options: { ...(http ? { http } : {}), ...(webSocket ? { webSocket } : {}), ...(observe ? { observe } : {}) },
+        options: {
+          ...(http ? { http } : {}),
+          ...(webSocket ? { webSocket } : {}),
+          ...(observe ? { observe } : {}),
+          // ACF: CP-ocp-126. The Claude add-on can rewrite the destination after compile.
+          ...(observation?.cacheAnchor && !process.env.ANTHROPIC_BASE_URL?.trim()
+            ? { cacheAnchor: observation.cacheAnchor }
+            : {}),
+        },
         retry: (event: Parameters<Prepared["retry"]>[0]) =>
           hooks.trigger("session", "retry", event).pipe(Effect.asVoid),
         // Permission.assert and the question tool throw declines as defects so tools cannot

@@ -1,16 +1,19 @@
 // Author: Partner-GPT 2026-10-27 (one-home substrate checkpoint)
 // Edited by: Partner-GPT 2026-11-15T14:57-06:00 — CP-ocp-104 route/claim headers, frozen existing sender and headerless controls
-// Fake HTTP only: no service, model or process launch. The fake follows native admission at c990 (session.ts:156-191).
+// Edited by: Partner-GPT 2026-11-21T23:12-06:00 — verify sender-project WAL lifetime with matched unclosed-reader controls
+// Fake HTTP only: no OpenCode service or model launch. The fake follows native admission at c990 (session.ts:156-191).
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
-import { mkdir, writeFile } from "node:fs/promises"
+import { Database, SQLiteError } from "bun:sqlite"
+import { lstat, mkdir, mkdtemp, readdir, readlink, realpath, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { RecordedWorkError, main, sendHome } from "./oc-interlink-v2.ts"
-import { DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, stateRoot } from "./v2/state.ts"
+import { DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, type HomeState, homeDirectory, stateRoot, validateHomeState } from "./v2/state.ts"
 import type { Runtime } from "./v2/lifecycle.ts"
-import { Target, ownTarget, type Platform } from "./v2/target.ts"
+import { Target, bootInfo, ownTarget, sameRegistrationSpelling, type Platform } from "./v2/target.ts"
 import { NativeClient, type Fetcher, type Inbox, type Message, type Session, session } from "./v2/wire.ts"
 import { describeService, querySession, senderIdentity, senderMessage, sessionRoot } from "./v2/query.ts"
-import { MODEL, PROJECT, assistant, cursor, fixtureScope, idle, inboxItem, sessionInfo, user } from "./v2/test/fixtures.ts"
+import { homeClientConfig } from "./v2/watch.ts"
+import { MODEL, PROJECT, assistant, cursor, fixtureBuild, fixtureLaunch, fixtureScope, idle, inboxItem, sessionInfo, user } from "./v2/test/fixtures.ts"
 
 const scope = fixtureScope("query")
 const root = join(scope.root, "query-fixture")
@@ -24,6 +27,41 @@ const home = { script: [] as Fault[], reads: true, down: false, dropMetadata: fa
   interrupted: true, onInterrupt: undefined as (() => void) | undefined, onWait: undefined as (() => void) | undefined }
 const json = (data: unknown, status = 200) => Response.json(data, { status })
 const lost = (): never => { throw new TypeError("fixture connection lost") }
+
+describe("authenticated loopback requests bypass environment proxies", () => {
+  for (const route of ["bootInfo", "NativeClient"] as const) test(`${route} contacts the service, not HTTP_PROXY`, async () => {
+    const synthetic = "fixture-only-local-auth", authorization = `Basic ${Buffer.from(`opencode:${synthetic}`).toString("base64")}`
+    const proxyHits: boolean[] = [], serviceHits: Array<{ path: string; expectedAuth: boolean }> = []
+    const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      proxyHits.push(request.headers.has("authorization")); return new Response(null, { status: 502 })
+    } })
+    const keys = /^(?:http|https|all|no)_proxy$/i
+    const saved = Object.entries(process.env).filter(([key]) => keys.test(key))
+    try {
+      const info = { version: "2.2.5", pid: process.pid, urls: [], paths: { tmp: scope.root } }
+      const origin = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+        serviceHits.push({ path: new URL(request.url).pathname, expectedAuth: request.headers.get("authorization") === authorization })
+        return json(info)
+      } })
+      try {
+        for (const key of Object.keys(process.env)) if (keys.test(key)) delete process.env[key]
+        process.env.HTTP_PROXY = `http://127.0.0.1:${proxy.port}`
+        const url = `http://127.0.0.1:${origin.port}`
+        const request = route === "bootInfo" ? bootInfo({ id: "fixture", url, pid: info.pid, password: synthetic }, scope.root) :
+          new NativeClient(url, synthetic, scope.root).info()
+        const result = await request.then((response) => ({ response }), () => ({ failed: true }))
+        expect(proxyHits, "the fake proxy received requests (entries record whether Authorization was present)").toEqual([])
+        expect(serviceHits).toEqual([{ path: "/api/info", expectedAuth: true }])
+        expect(result).toEqual({ response: route === "bootInfo" ? { pid: info.pid, version: info.version, ready: true } : info })
+      } finally { await origin.stop(true) }
+    } finally {
+      for (const key of Object.keys(process.env)) if (keys.test(key)) delete process.env[key]
+      for (const [key, value] of saved) if (value !== undefined) process.env[key] = value
+      await proxy.stop(true)
+    }
+  })
+})
+
 // Native admission: the same ID returns its pending row, or a row rebuilt from the delivered message that echoes the RETRY's delivery.
 function write(path: string, body: Record<string, any>): unknown {
   const id = path.split("/")[3]!
@@ -91,6 +129,14 @@ const probes: Platform = { process: async () => { throw new Error("real-home cli
 const env = { XDG_STATE_HOME: join(root, "state"), OPENCODE_SESSION_ID: "ses_caller", ISC_SESSION: "", ICM_SESSION_ID: "" }
 const connect = () => Target.connect(file, "", { probes, fetcher })
 const register = (id = "native-first", pid = 12345) => writeFile(file, JSON.stringify({ id, version: "local", pid, url: "http://127.0.0.1:28940/" }))
+const linkFolder = (target: string, alias: string) => symlink(target, alias, process.platform === "win32" ? "junction" : "dir")
+const unlinkFolder = (alias: string) => process.platform === "win32" ? rmdir(alias) : unlink(alias)
+async function registrationFixture(home: string, id = "native-folder-link") {
+  const stateBase = join(home, "state"), directory = join(stateBase, "opencode"), registration = join(directory, "service-local.json")
+  await mkdir(directory, { recursive: true })
+  await writeFile(registration, JSON.stringify({ id, version: "local", pid: state.pid, url: "http://127.0.0.1:28940/" }))
+  return { stateBase, registration }
+}
 const reset = () => {
   calls.length = 0; state.pid = 12345; state.active = { ses_caller: { type: "running" } }
   state.rows = []; state.pending = []; state.listFailure = false; state.activeFailure = false
@@ -128,6 +174,184 @@ beforeAll(async () => {
 })
 afterAll(() => { scope.restore() })
 describe("CP-086 one-home resolution and observation substrate", () => {
+  test.skipIf(process.platform !== "win32")("a deleted session project accepts only the proved ancestor spelling", async () => {
+    reset()
+    const base = await mkdtemp(join(root, "saved-project-")), gone = join(base, "Removed Project")
+    await mkdir(gone); await rmdir(gone)
+    const alias = gone.replace(/^[A-Z]:/, (drive) => drive.toLowerCase()), differentLeaf = join(base, "removed project")
+    expect(alias).not.toBe(gone)
+    state.sessions.set("ses_target", sessionInfo("ses_target", { directory: gone }))
+    const args = ["--service-file", file, "--session", "ses_target", "--json", "--directory"]
+    expect((await cli(["info", ...args, alias])).json?.location.directory).toBe(gone)
+    const readRefusal = await cli(["info", ...args, differentLeaf])
+    expect(readRefusal.result).toBeInstanceOf(Error)
+    expect(String(readRefusal.result)).toContain("differs from the session's stored project")
+    const selected = await connect()
+    await expect(sendHome(selected.at(differentLeaf), "ses_target", "No effect", { delivery: "steer" })).rejects.toThrow("session actual location differs")
+    expect(home.posts).toEqual([])
+    await expect(sendHome(selected.at(alias), "ses_target", "One matched fixture", { delivery: "steer" })).resolves.toMatchObject({ admission: "accepted" })
+    expect(prompts()).toHaveLength(1)
+    const newSession = await cli(["create", "--service-file", file, "--directory", alias, "--json"])
+    expect(newSession.result).toHaveProperty("code", "ENOENT")
+    expect(home.posts).toHaveLength(1)
+    await expect(lstat(gone)).rejects.toHaveProperty("code", "ENOENT")
+  })
+
+  test("a real linked external state folder binds without changing the selected receipt path", async () => {
+    reset()
+    const base = await mkdtemp(join(root, "linked-state-")), logical = join(base, "logical home"), linked = join(logical, "state")
+    const actual = await registrationFixture(join(base, "actual home"))
+    await mkdir(join(logical, "config", "opencode"), { recursive: true })
+    await linkFolder(actual.stateBase, linked)
+    const alias = join(linked, "opencode", "service-local.json")
+    expect(await realpath(alias)).toBe(actual.registration)
+    const selected = await Target.connect(alias, "", { probes, fetcher })
+    expect(selected.address).toMatchObject({ registrationFile: alias, class: "external-service", owner: null, nativeID: "native-folder-link" })
+    expect(selected.address.home).toBeUndefined()
+    expect(await homeClientConfig(alias, false)).toBeUndefined() // A registration alias is not evidence for reusing its sibling settings.
+    const implicit = await ownTarget({ ...env, XDG_STATE_HOME: linked }, { probes, fetcher })
+    expect(implicit.address).toEqual(selected.address)
+    const found = await cli(["instance-address", "--service-file", alias, "--json"])
+    expect(found.json?.registrationFile).toBe(alias)
+    state.active = { ses_target: { type: "running" } }
+    home.onInterrupt = () => { state.active = {} }
+    const interrupt = await cli(["interrupt", "--service-file", alias, "--session", "ses_target", "--json"])
+    expect(interrupt.json).toMatchObject({ outcome: "stopped", address: { serviceFile: alias, nativeID: "native-folder-link" } })
+    expect(home.events.filter((line) => line === "POST /api/session/ses_target/interrupt")).toHaveLength(1) // Fake native transport only.
+    await unlinkFolder(linked)
+    const other = await registrationFixture(join(base, "later home"), "native-elsewhere")
+    await linkFolder(other.stateBase, linked)
+    calls.length = 0
+    await expect(Target.connect(alias, "", { probes, fetcher, expectedLocation: actual.registration })).rejects.toThrow("registration folder changed during selection")
+    expect(calls).toEqual([])
+    expect((await Target.connect(alias, "", { probes, fetcher })).address.targetKey).not.toBe(selected.address.targetKey)
+  })
+
+  test("a linked registration cannot hide or acquire marked scratch authority", async () => {
+    reset()
+    const base = await mkdtemp(join(root, "owned-link-")), external = await registrationFixture(join(base, "ordinary"))
+    const marked = join(base, "marked"), externalAlias = join(base, "external alias")
+    await mkdir(join(marked, "interlink-v2"), { recursive: true })
+    await linkFolder(external.stateBase, join(marked, "state"))
+    await expect(Target.connect(join(marked, "state", "opencode", "service-local.json"), "", { probes, fetcher })).rejects.toThrow("only supported for external homes")
+    const actualOwned = join(base, "owned actual"), owned = await registrationFixture(actualOwned)
+    await mkdir(join(actualOwned, "interlink-v2"))
+    await mkdir(externalAlias)
+    await linkFolder(owned.stateBase, join(externalAlias, "state"))
+    await expect(Target.connect(join(externalAlias, "state", "opencode", "service-local.json"), "", { probes, fetcher })).rejects.toThrow("only supported for external homes")
+    expect(calls).toEqual([])
+  })
+
+  test("case-only state spellings cannot share authority, settings or a retargeted viewer key", async () => {
+    reset()
+    const base = await mkdtemp(join(root, "case-only-state-")), physical = join(base, "a"), named = join(base, "A")
+    const actual = await registrationFixture(physical)
+    const alias = join(named, "state", "opencode", "service-local.json")
+    const caseSensitive = await lstat(named).then(() => false, (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error
+      return true
+    })
+    expect(sameRegistrationSpelling(alias, actual.registration)).toBe(false)
+    if (!caseSensitive) return // The release check also runs this test on a real case-sensitive folder.
+    const directTwin = await registrationFixture(join(base, "Direct")), directOther = await registrationFixture(join(base, "direct"))
+    const direct = (file: string) => Target.connect(file, "", { probes, fetcher })
+    const firstKey = (await direct(directTwin.registration)).address.targetKey
+    expect((await direct(directOther.registration)).address.targetKey).not.toBe(firstKey)
+    if (process.platform === "win32") expect((await direct(directTwin.registration[0]!.toLowerCase() + directTwin.registration.slice(1))).address.targetKey).toBe(firstKey)
+    const namedConfig = join(named, "config", "opencode"), actualConfig = join(physical, "config", "opencode")
+    await mkdir(namedConfig, { recursive: true }); await mkdir(actualConfig, { recursive: true })
+    const link = join(named, "state")
+    await linkFolder(actual.stateBase, link)
+    expect((await lstat(link)).isSymbolicLink()).toBe(true)
+    expect(await realpath(alias)).toBe(actual.registration)
+    expect(await homeClientConfig(actual.registration, false)).toBe(join(physical, "config"))
+    expect(await homeClientConfig(alias, false)).toBeUndefined()
+    const target = () => Target.connect(alias, "", { probes, fetcher })
+    const selected = await target()
+    expect(selected.address).toMatchObject({ registrationFile: alias, class: "external-service", owner: null })
+    expect(selected.address.home).toBeUndefined()
+    calls.length = 0
+    for (const home of [named, physical]) {
+      const authority = join(home, "interlink-v2")
+      await mkdir(authority)
+      try { await expect(target()).rejects.toThrow("only supported for external homes") }
+      finally { await rmdir(authority) }
+      expect(calls).toEqual([])
+    }
+    // Same logical alias and exact same endpoint; only the independently resolved physical case now differs.
+    const other = join(physical, "STATE"), different = join(other, "opencode", "service-local.json")
+    await mkdir(join(other, "opencode"), { recursive: true })
+    await writeFile(different, JSON.stringify({ id: "native-case-twin", version: "local", pid: state.pid, url: "http://127.0.0.1:28940/" }))
+    await unlinkFolder(link); await linkFolder(other, link)
+    expect(await realpath(alias)).toBe(different)
+    await expect(Target.connect(alias, "", { probes, fetcher, expectedLocation: actual.registration })).rejects.toThrow("registration folder changed during selection")
+    expect(calls).toEqual([])
+    expect((await target()).address.targetKey).not.toBe(selected.address.targetKey)
+  })
+
+  test.skipIf(process.platform !== "win32")("an ordinary lowercase-drive spelling still binds the exact marked scratch generation", async () => {
+    reset()
+    const home = await mkdtemp(join(scope.scratch, "lower-drive-")), { registration } = await registrationFixture(home)
+    const launch = fixtureLaunch(scope.scratch), database = join(home, "data", "unused.db"), root = stateRoot()
+    const runner = { pid: 47201, processStartedAtMs: 2, executable: launch.bun, parentPid: 47200, commandLine: "owned fixture runner" }
+    const child = { pid: state.pid, processStartedAtMs: 3, executable: launch.bun, parentPid: runner.pid, commandLine: "owned fixture child" }
+    await mkdir(homeDirectory(home))
+    await writeFile(join(home, "test-root-owner.json"), JSON.stringify({ owner: "query fixture", purpose: "path binding", retention: "report", credential_free: true, database }))
+    const lease: HomeState["generations"][number] = { instanceId: "inst_drive", generation: "gen_drive", creator: "owner_drive", state: "listening", port: 28940,
+      nativeID: "native-folder-link", build: fixtureBuild(), launch, controlRoot: root, spawnOperation: "op_drive", allocator: { pid: 47200, processStartedAtMs: 1 },
+      spawnIntent: true, childSpawnIntent: true, handed: false, ptyShutdownUnconfirmed: false, deathProven: false, childExitProven: false, createdAt: "fixture",
+      runner, runnerPid: runner.pid, child, childPid: child.pid }
+    await writeFile(join(homeDirectory(home), "servers.json"), JSON.stringify(validateHomeState({ schemaVersion: 2, home, database, revision: 0, current: lease.generation, generations: [lease], clients: [] })))
+    const canonical = await realpath(registration), supplied = canonical[0]!.toLowerCase() + canonical.slice(1)
+    expect(supplied).not.toBe(canonical)
+    expect(await realpath(supplied)).toBe(canonical)
+    const target = await Target.connect(supplied, home, { ownedHome: true, fetcher, probes: { process: async () => child, listeners: async () => ({ known: true, pids: [child.pid] }) } })
+    expect(target.address).toMatchObject({ class: "agent-task", home, generation: lease.generation, registrationFile: supplied })
+    expect(target.registrationLocation).toBe(canonical)
+    expect(await target.ledgerDirectory(root)).toBe(homeDirectory(home))
+    expect((await target.viewerHints()).OPENCODE_INTERLINK_V2_VIEWER_STATE_HOME).toBe(join(home, "state"))
+  })
+
+  test("an actual link at the selected registration leaf refuses without HTTP", async () => {
+    reset()
+    const base = await mkdtemp(join(root, "registration-leaf-")), real = await registrationFixture(join(base, "real"))
+    const stateBase = join(base, "claimed", "state"), directory = join(stateBase, "opencode"), leaf = join(directory, "service-local.json")
+    await mkdir(directory, { recursive: true })
+    // Windows can create a directory junction without file-symlink privilege. ELF tests a leaf link to an otherwise valid file.
+    if (process.platform === "win32") await linkFolder(join(real.stateBase, "opencode"), leaf)
+    else await symlink(real.registration, leaf, "file")
+    expect((await lstat(leaf)).isSymbolicLink()).toBe(true)
+    await expect(Target.connect(leaf, "", { probes, fetcher })).rejects.toThrow("registration file is a link to another file")
+    await expect(ownTarget({ ...env, XDG_STATE_HOME: stateBase }, { probes, fetcher })).rejects.toThrow("registration file is a link to another file")
+    expect(calls).toEqual([])
+  })
+
+  test("an exact registration accepts the full IPv4 loopback range but never contacts non-loopback", async () => {
+    reset()
+    const selected = join(root, "explicit-loopback.json")
+    const inspected: string[] = []
+    const inspect: Fetcher = async (url, init) => {
+      inspected.push(url)
+      expect(init.redirect).toBe("error")
+      return fetcher(url, init)
+    }
+    const write = (url: string, pid = state.pid) => writeFile(selected, JSON.stringify({ id: "native-loopback", url, pid, version: "local" }))
+    const connect = () => Target.connect(selected, "", { probes, fetcher: inspect })
+    for (const host of ["127.0.0.2", "127.255.255.254", "localhost", "[::1]"]) {
+      const origin = `http://${host}:28940`
+      await write(origin)
+      expect((await connect()).address).toMatchObject({ registrationFile: selected, url: origin, nativeID: "native-loopback", owner: null })
+      expect(inspected.at(-1)).toBe(`${origin}/api/info`)
+    }
+    const before = inspected.length
+    for (const url of ["http://128.0.0.2:28940/", "http://127.0.0.2.example.invalid:28940/", "http://name@127.0.0.2:28940/"]) {
+      await write(url)
+      await expect(connect()).rejects.toThrow("service endpoint must be credential-free loopback HTTP")
+    }
+    expect(inspected).toHaveLength(before)
+    await write("http://127.0.0.2:28940/", state.pid + 1)
+    await expect(connect()).rejects.toThrow("authenticated info differs from the native home registration")
+  })
   test("external targets get no viewer roots, even from a process with an owned fixture namespace", async () => {
     reset()
     expect(await (await connect()).viewerHints()).toEqual({})
@@ -316,6 +540,119 @@ describe("CP-086 one-home resolution and observation substrate", () => {
     expect(bodies).toEqual([{ id: "msg_input", text: "hello", delivery: "queue" }])
     controller.abort(); expect(state.signal?.aborted).toBe(true)
   })
+})
+describe("sender project metadata WAL lifetime", () => {
+  type ExitMode = "normal" | "exit" | "throw"
+  const projectName = "fixture-from-wal"
+  const fault = "uncaught fixture error"
+  const budget = 100
+  const readSQL = "SELECT value FROM project_meta WHERE key = 'project_name'"
+  const linux = process.platform === "linux"
+
+  async function fixtureDescriptors(pid: number, dbPath: string) {
+    const db = await realpath(dbPath), table = `/proc/${pid}/fd`
+    const targets = new Set([db, `${db}-wal`, `${db}-shm`]), open: string[] = []
+    for (const fd of await readdir(table)) {
+      try {
+        const target = await readlink(join(table, fd))
+        if (targets.has(target)) open.push(target)
+      } catch (error) {
+        // An unrelated descriptor may close during the walk. A failed table read is not an empty table.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      }
+    }
+    return open
+  }
+
+  async function observeExit(mode: ExitMode, leak = false) {
+    const project = await mkdtemp(join(root, "sender-project-"))
+    const stateDir = join(project, ".state"), dbPath = join(stateDir, "sams.db")
+    await mkdir(stateDir)
+    const writer = new Database(dbPath, { create: true })
+    try {
+      expect(writer.query("PRAGMA journal_mode = WAL").get()).toEqual({ journal_mode: "wal" })
+      writer.run(`PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0; PRAGMA busy_timeout = ${budget}`)
+      expect(writer.query("PRAGMA busy_timeout").get()).toEqual({ timeout: budget })
+      writer.run("CREATE TABLE project_meta (key TEXT PRIMARY KEY, value TEXT)")
+      writer.run("INSERT INTO project_meta VALUES ('project_name', ?)", [projectName])
+      expect((await stat(`${dbPath}-wal`)).size).toBeGreaterThan(32)
+
+      const read = leak
+        ? `import { Database } from "bun:sqlite";
+           const db = globalThis.leakControl = new Database(".state/sams.db", { readonly: true, create: false });
+           console.log(db.query(${JSON.stringify(readSQL)}).get()?.value);`
+        : `import { senderProject } from ${JSON.stringify(new URL("./v2/query.ts", import.meta.url).href)};
+           console.log(await senderProject(process.cwd()));`
+      const leave = mode === "exit" ? "process.exit(17)"
+        : mode === "throw" ? `queueMicrotask(() => { throw new Error(${JSON.stringify(fault)}) })` : ""
+      // Gate exit until the holder sees the actual query result. Sample Linux descriptors before opening the gate.
+      const child = Bun.spawn([process.execPath, `--config=${join(import.meta.dir, "bunfig.toml")}`, "--no-env-file", "--no-install", "-e", `${read}\nawait Bun.stdin.text();\n${leave}`], {
+        cwd: project, env: { TEMP: project, TMP: project, TMPDIR: project,
+          ...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {}) },
+        stdin: "pipe", stdout: "pipe", stderr: "pipe", windowsHide: true,
+      })
+      const watchdog = setTimeout(() => child.kill(), 7_000)
+      try {
+        const stderr = new Response(child.stderr).text(), stdout = child.stdout.getReader()
+        const decoder = new TextDecoder()
+        let ready = ""
+        while (!ready.includes("\n")) {
+          const chunk = await stdout.read()
+          if (chunk.done) throw new Error(`reader did not return the fixture row: ${await stderr}`)
+          ready += decoder.decode(chunk.value, { stream: true })
+        }
+        expect(ready.trim()).toBe(projectName)
+        // Small WAL checkpoints can finish before the Linux writer's first probe. Check the connection directly.
+        const open = linux ? await fixtureDescriptors(child.pid, dbPath) : []
+        if (linux) expect(child.exitCode).toBeNull()
+        child.stdin.end()
+        let maxMs = 0, busy = 0
+        // Leave the writer idle at the gate so it does not win the checkpoint's first lock attempt.
+        if (!linux) {
+          do {
+            await Bun.sleep(5)
+            const before = performance.now()
+            let acquired = false
+            try { writer.run("BEGIN IMMEDIATE"); acquired = true }
+            catch (error) {
+              if (!(error instanceof SQLiteError) || error.code !== "SQLITE_BUSY") throw error
+              busy++
+            }
+            maxMs = Math.max(maxMs, performance.now() - before)
+            if (acquired) writer.run("ROLLBACK")
+          } while (child.exitCode === null)
+        }
+        expect(await child.exited).toBe(mode === "throw" ? 1 : mode === "exit" ? 17 : 0)
+        const errors = await stderr
+        if (mode === "throw") expect(errors).toContain(`error: ${fault}`)
+        else expect(errors).toBe("")
+        return { open, maxMs, busy, fast: busy === 0 && maxMs < budget }
+      } finally {
+        clearTimeout(watchdog)
+        if (child.exitCode === null) child.kill()
+        await child.exited
+      }
+    } finally { writer.close(true) }
+  }
+
+  for (const mode of ["normal", "exit", "throw"] as const) {
+    const closed = linux ? "the real reader holds no fixture DB descriptors before exit" : "writer gets the WAL lock within 100 ms as the real reader leaves"
+    const unclosed = linux ? "the unclosed reader holds a fixture DB descriptor before exit" : "an unclosed read-only connection exceeds the same lock budget"
+    test(`${closed}: ${mode}`, async () => {
+      const proof = await observeExit(mode)
+      if (linux) expect(proof.open).toEqual([])
+      else expect(proof.fast, JSON.stringify(proof)).toBe(true)
+    }, 10_000)
+    // Match each termination path; use the same handle or lock observation for its opposite control.
+    test(`${unclosed}: ${mode}`, async () => {
+      const proof = await observeExit(mode, true)
+      if (linux) expect(proof.open).not.toEqual([])
+      else {
+        expect(proof.fast, JSON.stringify(proof)).toBe(false)
+        expect(proof.busy).toBeGreaterThan(0)
+      }
+    }, 10_000)
+  }
 })
 describe("CP-104 cooperative script origin headers", () => {
   function fixture() {

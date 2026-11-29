@@ -11,6 +11,7 @@ import type {
   SessionInboxInfo,
 } from "@opencode/client/promise"
 import { ClientError } from "@opencode/client/promise"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Event } from "@opencode/schema/event"
 import { SnapshotNotices } from "@opencode/client/snapshot-notices"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -84,7 +85,8 @@ export type SessionTransport = {
   runPromptTurn(input: SessionTurnInput, admitted?: () => void): Promise<void>
   admitPromptTurn(input: SessionTurnInput, delivery: RunDelivery): Promise<void>
   waitForIdle(): Promise<void>
-  interruptActiveTurn(): Promise<void>
+  /** ACF CP-ocp-122: `own` interrupts the session alone, leaving its subagents running. */
+  interruptActiveTurn(own?: boolean): Promise<void>
   selectSubagent(sessionID: string | undefined): void
   replayOnResize(input: SessionResizeReplayInput): Promise<boolean>
   close(): Promise<void>
@@ -1830,6 +1832,11 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     const attachments = await prepareAttachments(next, command ? "command" : "prompt", input.readTextFile)
     const agents = promptAgents(next)
     const skills = promptSkills(next)
+    // ACF CP-ocp-104 2.1: the start-up message names OpenCode's command line instead of the client's terminal route.
+    const options = {
+      signal: next.signal,
+      ...(next.prompt.origin === undefined ? {} : { headers: { [AcfOrigin.headers.client]: next.prompt.origin } }),
+    }
     if (!command) {
       input.trace?.write("send.prompt", { sessionID: input.sessionID, messageID, delivery })
       return client.session.prompt(
@@ -1842,7 +1849,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
           skills: skills.length ? skills : undefined,
           delivery,
         },
-        { signal: next.signal },
+        options,
       )
     }
 
@@ -1857,7 +1864,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         skills: skills.length ? skills : undefined,
         delivery,
       },
-      { signal: next.signal },
+      options,
     )
   }
 
@@ -1942,7 +1949,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         admitted,
       )
     },
-    async interruptActiveTurn() {
+    async interruptActiveTurn(own = false) {
       // A running shell holds no drain, so session.interrupt cannot reach it;
       // abort the blocking request instead. The server-side command keeps its
       // own lifecycle and simply loses its waiter.
@@ -1957,7 +1964,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       // A failed request paints nothing, so the two-press gesture stays available for retry,
       // and a lifecycle event racing the ack wins via the epoch guard.
       const epoch = state.executionEpoch
-      await sdk.session.interrupt({ sessionID: input.sessionID, resume: true }).then(
+      const request = { sessionID: input.sessionID, resume: true }
+      await (own ? sdk.experimental.session.interruptOwn(request) : sdk.session.interrupt(request)).then(
         () => {
           if (state.executionEpoch === epoch) paintIdle(blockerStatus(state.view))
         },

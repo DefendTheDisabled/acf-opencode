@@ -16,6 +16,11 @@ export type SessionRoute = {
   type: "session"
   sessionID: string
   prompt?: PromptInfo
+  // ACF CP-ocp-121 C17: a message to scroll to once the session is open (a User Task's "go to message").
+  messageID?: string
+  // ACF CP-ocp-121 §14.11: with `messageID`, the call in it to land on. Only the User Tasks list sets it; a message
+  // route without it (a plugin's) takes the timeline's ordinary jump.
+  partID?: string
 }
 
 export type PluginRoute = {
@@ -57,7 +62,11 @@ function initialRoute(value: unknown): Route | undefined {
   if (!value || typeof value !== "object" || !("type" in value)) return
   if (value.type === "home") return { type: "home" }
   if (value.type === "session" && "sessionID" in value && typeof value.sessionID === "string") {
-    return { type: "session", sessionID: value.sessionID }
+    return {
+      type: "session",
+      sessionID: value.sessionID,
+      ...("messageID" in value && typeof value.messageID === "string" ? { messageID: value.messageID } : {}),
+    }
   }
   if (
     value.type === "plugin" &&

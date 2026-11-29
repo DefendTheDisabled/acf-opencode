@@ -219,7 +219,11 @@ const locate = Effect.fnUntraced(function* (candidate: Candidate, options: Optio
 
 // readlink reports EINVAL for anything that is not a link.
 const plain = (error: PlatformError) =>
-  error.reason._tag === "Unknown" && Reflect.get(Object(Reflect.get(error.reason, "cause")), "code") === "EINVAL"
+  error.reason._tag === "Unknown" &&
+  typeof error.reason.cause === "object" &&
+  error.reason.cause !== null &&
+  "code" in error.reason.cause &&
+  error.reason.cause.code === "EINVAL"
 
 /**
  * Refuses a path that crosses a link, without following one: realPath, stat and open all follow links, and a link may

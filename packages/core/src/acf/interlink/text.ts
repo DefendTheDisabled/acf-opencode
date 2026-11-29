@@ -135,6 +135,8 @@ export const field = {
   /** ACF: CP-ocp-113 (CP 5.1): only on a home whose enrolment fact is present (C-1). */
   service:
     'The recipient\'s service, when it is not this one: its label (for example "laptop:daily") or ID. Omit it for a session on this service.',
+  /** CP-ocp-121 §14.5: registered only where `interlink.user_tasks` is on; `prompt` keeps its text either way. */
+  user: "With `kind: task`, true sends a User Task: for a decision that is the user's or input you cannot continue without, not for updates. It is listed across this service by its `description`, a short subject. Opening it shows the user this call, with `prompt`, your full explanation, word for word.",
 }
 
 /** CP-ocp-111 §2.8: the subagent's tool. It states the contract; it names no role or configuration. */
@@ -214,11 +216,19 @@ export const refusal = {
   denied: (sessionID: string) => `Permission denied: you may not contact ${sessionID}.`,
   noReturnTool: (sessionID: string) =>
     `${sessionID} cannot use Interlink, so it could never return a task. Send a message instead, or contact another session.`,
-  profileUnknown: (sessionID: string, reason: string) =>
+  profileUnknown: (sessionID: string, reason: string, model?: string) =>
     reason === "catalog-unavailable"
       ? `The model profile of ${sessionID} cannot be verified: its project's plugins or configuration have not loaded completely (catalog-unavailable). Try again shortly, or check that project's configuration.`
-      : `The model profile of ${sessionID} is not known (${reason}), so profile-qualified contact is refused.`,
+      : reason === "selection-unavailable"
+        ? `${sessionID} has no model selected, so contact rules that name a model can't be checked; try again once a model is selected in that session.`
+        : reason === "ambiguous"
+          ? `${sessionID}'s model${model === undefined ? "" : ` \`${model}\``} is named by more than one profile of its agent, so contact rules that name a profile can't be checked; remove the duplicate from that agent's model_profiles, or select a model with one profile.`
+          : `The model profile of ${sessionID} is not known (${reason}), so profile-qualified contact is refused.`,
+  /** The native denial of a contact whose model none of the agent's profiles names (CP-ocp-103 P-2). */
+  modelDenied: (sessionID: string, model: string) =>
+    `Permission denied: you may not contact ${sessionID}: your \`interlink\` rules don't allow its model \`${model}\`.`,
   changed: "The target's agent or profile changed while waiting for your answer; send again.",
+  contactChanged: "The target's agent, model or profile changed while waiting for your answer; send again.",
   evidence: (reason: string) => `This call's sender cannot be identified: ${reason}.`,
   target: "Give exactly one of sessionID and target_project.",
   creationFields: (fields: readonly string[]) =>
@@ -229,7 +239,8 @@ export const refusal = {
   notHolder: (task: string) => `Task ${task} is not held by you, so you cannot return it.`,
   notCaller: (task: string) => `Task ${task} was not sent by you, so you cannot cancel it.`,
   unknownTask: (task: string) => `No Interlink task ${task} exists.`,
-  cancelAlone: "Cancel is used alone: give only cancel, and optionally prompt as a reason.",
+  cancelAlone: (fields: readonly string[]) =>
+    `Fields not valid for a cancel: ${fields.join(", ")}. Give cancel, and optionally prompt as a reason.`,
   callerDeleted: (task: string) => `The caller of task ${task} no longer exists; the return was not delivered.`,
   /** ACF: CP-ocp-113 (K 3.4 step 8, 3.5, 2.8.3 item 7): a return on a peer task that wrote nothing, and why. */
   remoteReturn: (
@@ -311,6 +322,13 @@ export const refusal = {
     `The exchange limit with ${sessionID} is waiting on the user's answer to a reset request; nothing more can be sent to it until then.`,
   resetRejected: (sessionID: string) =>
     `The user declined to reset the exchange limit with ${sessionID}; nothing more can be sent to it in this turn.`,
+  // CP-ocp-121 §4.3: User Tasks.
+  userKind: 'A User Task is a task: send kind "task" with "user": true. The user cannot be sent messages or returns.',
+  userFields: (fields: readonly string[]) =>
+    `Fields not valid for a User Task: ${fields.join(", ")}. A User Task goes to the user, not to a session.`,
+  userDenied: "Permission denied: you may not send User Tasks.",
+  /** The message the task would point at no longer exists (an undo committed while the call ran). */
+  userGone: "The message this User Task would point at no longer exists, so nothing was sent.",
 }
 
 /** The kind word in a label line. */
@@ -336,6 +354,12 @@ export const firstLine = (text: string | undefined) => {
   if (line === undefined) return ""
   return line.length > 120 ? `${line.slice(0, 119)}…` : line
 }
+
+/**
+ * A User Task subject on one line (CP-ocp-121 §4.5, §4.6): whitespace runs collapsed to single spaces, then quoted as
+ * JSON, so its own quotes are escaped.
+ */
+export const quoted = (subject: string) => JSON.stringify(subject.replace(/\s+/g, " ").trim())
 
 /**
  * The harness-written first line of every Interlink input (§2.6): stored text, written once at admission and never
@@ -411,6 +435,12 @@ export const notice = {
           ? [`Your message ${input.messages[0]} reached that turn or is waiting for it.`]
           : [`Your messages ${input.messages.join(", ")} reached that turn or are waiting for it.`]),
     ].join(" "),
+  /**
+   * CP-ocp-121 §4.6: the stored line before the user's terminal message that follows a User Task he went to. It says
+   * the message follows the task, not that the task closed: the agent's own close can win.
+   */
+  userTask: (id: string, subject: string) =>
+    `[User Task ${id} ${quoted(subject)}: the user's message below follows it]`,
 }
 
 /** A stored provider error as shown to a model: its status and message on one line, cut to 300 characters. */
@@ -996,4 +1026,7 @@ export const receipt = {
   asMessage: (task: string) => `Task ${task} was already closed, so this was delivered as a message citing it.`,
   cancelled: (task: string) => `Task ${task} is cancelled.`,
   alreadyClosed: (task: string, state: string) => `Task ${task} is already ${state}; nothing was changed.`,
+  // CP-ocp-121 §4.4.
+  userTask: (id: string) => `Accepted User Task ${id}. This confirms it was recorded, not that the user has seen it.`,
+  userClosed: (id: string) => `User Task ${id} is closed.`,
 }
