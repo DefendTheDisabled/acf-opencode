@@ -17,16 +17,19 @@
 // A hold that is never released ends itself after `holdSeconds`, and a run never acknowledged after `teardownSeconds`
 // (both measured on the monotonic clock). An interrupt (SIGINT, SIGTERM) releases at once and skips the acknowledgement.
 // Teardown always kills and joins this program's own children. It releases the vault only when the caller acknowledged
-// completion, A has no registration and its port is free, an owned probe reads A's lease free, nothing is unresolved and
-// the vault is the very folder made at enrollment; otherwise the vault is kept and the result says why. The run root
-// stays, as every CP-115 run root does.
+// completion, A has no registration and its port is free, nothing is unresolved and the vault is the very folder made at
+// enrollment; otherwise the vault is kept and the result says why. (No owned read of A's lease is made: the harness's
+// lease probe serves the run root's scratch vault only.) A kept vault is released later only by this program's
+// `--release-kept`, on the owner's recorded decision (`releaseKept`). The run root stays, as every CP-115 run root does.
 import { createHash } from "node:crypto"
 import { lstat, readFile, rename, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { applyAccountVaultRelease, planAccountVaultRelease, type Release } from "./account-vault"
-import { controlled, enrolledReference, liveIncarnation, loadRun, peerHelper, probeLease } from "./control"
+import { controlled, enrolledReference, liveIncarnation, loadRun, peerHelper } from "./control"
 import { Homes } from "./home"
-import { entry, launcherEnv, launcherShapeProblems, writeNew } from "./manifest"
+import {
+  accountFixtureNames, canonical, entry, homeRoots, launcherEnv, launcherShapeProblems, object, sameStoredName, writeNew,
+} from "./manifest"
 import { leaseRecords } from "./n-suites"
 
 /** The run names this holder takes: its vault is then `cp115-<run>`, which the vault release accepts. */
@@ -158,6 +161,7 @@ export async function hold(file: string, chosen: Limits) {
     const made = await lstat(run.vault, { bigint: true })
     if (!made.isDirectory() || made.isSymbolicLink()) throw new Error("The enrolled vault is not a plain folder")
     vaultIdentity = { dev: made.dev, ino: made.ino }
+    await writeNew(path.join(run.privateDir, "vault-identity.json"), { vault: run.vault, dev: String(made.dev), ino: String(made.ino), at: Date.now() })
     steps.enrolled = { service: sha256(enrolled.service), at: Date.now() }
     // H-LEASE-HANG's holder: an owned enrolled start of A, held (to be killed) at its lease cut, unregistered.
     const carrier = controlled(homes, {
@@ -251,8 +255,7 @@ export async function hold(file: string, chosen: Limits) {
     steps.acknowledgement = acknowledged
     if (!acknowledged.ok) kept.push(acknowledged.reason)
     else {
-      // Acknowledged: give a stopping start of the caller's a moment to remove its registration and free the port, then
-      // read A's lease by an owned probe (a retry still before its bind holds it).
+      // Acknowledged: give a stopping start of the caller's a moment to remove its registration and free the port.
       const quiet = performance.now() + 30_000
       while (((await entry(a.registration)) || !(await portFree(a.port))) && performance.now() < quiet) await Bun.sleep(200)
       const registered = Boolean(await entry(a.registration))
@@ -260,11 +263,6 @@ export async function hold(file: string, chosen: Limits) {
       steps.quiet = { registered, portFree: free, at: Date.now() }
       if (registered) kept.push("A still has a registration")
       else if (!free) kept.push("A's port is still in use")
-      else {
-        const probe = await probeLease(homes, a, a, false)
-        steps.leaseProbe = probe
-        if (probe.result !== "free") kept.push("A's lease is still held")
-      }
     }
   } catch (error) {
     failure = error instanceof Error ? (error.stack ?? error.message) : String(error)
@@ -311,8 +309,70 @@ export async function hold(file: string, chosen: Limits) {
   return failure === undefined && unresolved.length === 0 && vault.outcome === "removed" ? 0 : 1
 }
 
+/** A's registration names: the channel's own, and the older unchanneled one. */
+const registrationNames = (channel: string) => [`service-${channel}.json`, "service.json"]
+
+/**
+ * The owner's decision on a vault a run kept, carried out by this program through the same plan, never by an agent's
+ * own tools. Only for an ended run of this holder whose records say it kept its vault, whose teardown left nothing
+ * unresolved, whose A has no registration and a free port, whose vault is in `ACF\interlink\vault-fixtures` under the
+ * run's own name and, where the run recorded it, is the very folder made at enrollment. The decision is recorded before
+ * anything is planned (once per run: a second call refuses), an intent record precedes the first deletion and a
+ * terminal record follows.
+ */
+export async function releaseKept(runRoot: string, decision: string, free: (port: number) => Promise<boolean> = portFree) {
+  if (!decision.trim() || decision.length > 500 || /[\x00-\x1f]/.test(decision))
+    throw new Error("--decision must state the owner's decision in one line")
+  const root = await canonical(runRoot, "folder")
+  const read = async (file: string) => object(JSON.parse(await readFile(await canonical(file, "file"), "utf8")))
+  const run = await read(path.join(root, "private", "manifest.json"))
+  const { run: name, vault, vaultParent, channel, ports } = run
+  if (run.holder !== "lease-holder" || run.root !== root || typeof name !== "string" || !holderRun.test(name) ||
+    typeof vaultParent !== "string" || typeof vault !== "string" || vault !== path.join(vaultParent, `cp115-${name}`) ||
+    typeof channel !== "string" || !/^[a-z0-9-]+$/.test(channel))
+    throw new Error("These are not a lease-holder run's own records")
+  const levels = [path.dirname(path.dirname(vaultParent)), path.dirname(vaultParent), vaultParent].map((folder) => path.basename(folder))
+  if (!levels.every((level, index) => sameStoredName(level, accountFixtureNames[index])))
+    throw new Error("The run's vault is not in ACF\\interlink\\vault-fixtures")
+  if (!(await entry(path.join(root, signals.result))) && !(await entry(path.join(root, "results", signals.result))))
+    throw new Error("The run has not ended: it wrote no result")
+  if ((await read(path.join(root, "results", "vault-release.json"))).outcome !== "kept") throw new Error("The run did not keep its vault")
+  const unresolved = (await read(path.join(root, "private", "cleanup.json"))).unresolved
+  if (!Array.isArray(unresolved) || unresolved.length) throw new Error("The run's teardown left something unresolved")
+  const state = homeRoots(root, "FixtureA").state
+  for (const file of registrationNames(channel)) if (await entry(path.join(state, file))) throw new Error("A has a registration")
+  const port = object(ports).a
+  if (typeof port !== "number" || !(await free(port))) throw new Error("A's port is in use")
+  const identityFile = path.join(root, "private", "vault-identity.json")
+  const identity = (await entry(identityFile)) ? await read(identityFile) : undefined
+  await writeNew(path.join(root, "results", "vault-release-kept-decision.json"), { at: Date.now(), decision,
+    session: process.env.OPENCODE_SESSION_ID ?? null, identity: identity ? "recorded at enrollment" : "not recorded by this run" })
+  const plan = await planAccountVaultRelease(vaultParent, vault)
+  const top = plan.planned.at(-1)
+  let release: Release
+  if (!plan.problems.length && identity &&
+    !(top && top.path === vault && top.directory && String(top.dev) === identity.dev && String(top.ino) === identity.ino))
+    release = { outcome: "kept", reason: "the vault is not the folder made at enrollment", problems: [], planned: [], removed: [] }
+  else {
+    if (!plan.problems.length)
+      await writeNew(path.join(root, "results", "vault-release-kept-intent.json"), { at: Date.now(), parent: vaultParent, vault,
+        planned: plan.planned.map((item) => path.relative(plan.parent, item.path)) })
+    release = await applyAccountVaultRelease(plan)
+  }
+  await writeNew(path.join(root, "results", "vault-release-kept.json"), { at: Date.now(), parent: vaultParent, vault, ...release })
+  console.log(JSON.stringify({ event: "release-kept", vault: release.outcome, ...(release.reason ? { reason: release.reason } : {}) }))
+  return release.outcome === "removed" ? 0 : 1
+}
+
 if (import.meta.main) {
-  const [file, ...rest] = process.argv.slice(2)
-  if (!file || !path.isAbsolute(file)) throw new Error("Expected an explicit private Fixture<run>-input.json manifest")
-  process.exitCode = await hold(file, parseLimits(rest))
+  const args = process.argv.slice(2)
+  if (args[0] === "--release-kept") {
+    if (process.platform !== "win32" || args.length !== 4 || args[2] !== "--decision" || !path.isAbsolute(args[1]!))
+      throw new Error("Usage (Windows): --release-kept <run root> --decision <the owner's decision>")
+    process.exitCode = await releaseKept(args[1]!, args[3]!)
+  } else {
+    const [file, ...rest] = args
+    if (!file || !path.isAbsolute(file)) throw new Error("Expected an explicit private Fixture<run>-input.json manifest")
+    process.exitCode = await hold(file, parseLimits(rest))
+  }
 }

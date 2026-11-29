@@ -1,12 +1,13 @@
 // CP-ocp-115: the L-75 lease holder's pure parts and its command's checks, on disposable folders; no managed home runs.
 import { describe, expect, test } from "bun:test"
-import { link, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import {
   checkParent, excludedFolders, parentPurpose, parseOptions, prepareParent, qualified, within,
 } from "../../../../../cli/script/interlink-lease-holder"
-import { acknowledgement, awaitSignal, doneKind, holderRun, limits, parseLimits, signal } from "./lease-holder"
+import { acknowledgement, awaitSignal, doneKind, holderRun, limits, parseLimits, releaseKept, signal } from "./lease-holder"
+import { entry } from "./manifest"
 
 async function scratch() {
   const base = await realpath(await mkdtemp(path.join(os.tmpdir(), "cp115-lease-holder-")))
@@ -147,6 +148,96 @@ test("the excluded folders: each named one, plus the caller's own home as its en
     String.raw`D:\daily\share`, String.raw`D:\daily\state`, String.raw`D:\daily\cache`, String.raw`D:\daily\config\opencode`,
     String.raw`D:\testhome`, String.raw`D:\daily\share\opencode`, String.raw`D:\homes\standing`])
   expect(excludedFolders({ XDG_DATA_HOME: "relative" }, [])).toEqual([])
+})
+
+describe("the owner's release of a kept vault, by this program", () => {
+  const name = "lease-holder-t"
+  /** A kept run's records and its vault in N's layout, under `<base>\ACF\interlink\vault-fixtures`. */
+  async function kept(base: string, change: { manifest?: Record<string, unknown>; release?: unknown; unresolved?: readonly unknown[]; result?: boolean;
+    identity?: "same" | "other" | "none"; registration?: string } = {}) {
+    const parent = path.join(base, "ACF", "interlink", "vault-fixtures")
+    const vault = path.join(parent, `cp115-${name}`)
+    await mkdir(path.join(vault, "keys"), { recursive: true })
+    await mkdir(path.join(vault, "leases"))
+    for (const file of ["registry.json", "registry.lock", "keys/home_A1.pk8", "leases/l1.lock", "leases/l1.json"]) await writeFile(path.join(vault, file), "x")
+    const root = path.join(base, "runs", name)
+    const state = path.join(root, "FixtureA", "state", "opencode")
+    await mkdir(state, { recursive: true })
+    await mkdir(path.join(root, "private"))
+    await mkdir(path.join(root, "results"))
+    await writeFile(path.join(root, "private", "manifest.json"), JSON.stringify({ holder: "lease-holder", root, run: name, vault, vaultParent: parent,
+      channel: "local", ports: { a: 46600, b: 46601, model: 46602 }, ...change.manifest }))
+    await writeFile(path.join(root, "results", "vault-release.json"), JSON.stringify(change.release ?? { outcome: "kept", reason: "the run failed" }))
+    await writeFile(path.join(root, "private", "cleanup.json"), JSON.stringify({ scope: "x", unresolved: change.unresolved ?? [] }))
+    if (change.result !== false) await writeFile(path.join(root, "result.json"), "{}")
+    if (change.registration) await writeFile(path.join(state, change.registration), "{}")
+    if ((change.identity ?? "same") !== "none") {
+      const info = await lstat(change.identity === "other" ? path.join(vault, "keys") : vault, { bigint: true })
+      await writeFile(path.join(root, "private", "vault-identity.json"), JSON.stringify({ vault, dev: String(info.dev), ino: String(info.ino) }))
+    }
+    return { root, parent, vault }
+  }
+  const free = async () => true
+
+  test("an ended run that kept its vault: released by plan, with the decision, intent and terminal records", async () => {
+    for (const identity of ["same", "none"] as const) {
+      await using s = await scratch()
+      const t = await kept(s.base, { identity })
+      expect(await releaseKept(t.root, "Principal: release the kept fixture vault", free)).toBe(0)
+      expect(await entry(t.vault)).toBeUndefined()
+      expect(await readdir(t.parent)).toEqual([])
+      const decided = JSON.parse(await readFile(path.join(t.root, "results", "vault-release-kept-decision.json"), "utf8"))
+      expect(decided).toMatchObject({ decision: "Principal: release the kept fixture vault",
+        identity: identity === "same" ? "recorded at enrollment" : "not recorded by this run" })
+      expect(JSON.parse(await readFile(path.join(t.root, "results", "vault-release-kept.json"), "utf8"))).toMatchObject({ outcome: "removed", fixturesLeft: 0 })
+      expect(await entry(path.join(t.root, "results", "vault-release-kept-intent.json"))).toBeDefined()
+      // Once per run: a second call refuses at its decision record.
+      await expect(releaseKept(t.root, "again", free)).rejects.toThrow()
+    }
+  })
+
+  test("a vault that is not the folder made at enrollment is kept", async () => {
+    await using s = await scratch()
+    const t = await kept(s.base, { identity: "other" })
+    expect(await releaseKept(t.root, "Principal: release", free)).toBe(1)
+    expect(JSON.parse(await readFile(path.join(t.root, "results", "vault-release-kept.json"), "utf8")))
+      .toMatchObject({ outcome: "kept", reason: "the vault is not the folder made at enrollment" })
+    expect((await readdir(t.vault)).sort()).toEqual(["keys", "leases", "registry.json", "registry.lock"])
+  })
+
+  test("refusals before any record or deletion: not ended, not kept, unresolved, registered, port busy, not its records", async () => {
+    for (const [change, message, busy] of [
+      [{ result: false }, "has not ended", false],
+      [{ release: { outcome: "removed" } }, "did not keep", false],
+      [{ unresolved: [{ pid: 1 }] }, "unresolved", false],
+      [{ registration: "service-local.json" }, "registration", false],
+      [{ registration: "service.json" }, "registration", false],
+      [{}, "port is in use", true],
+      [{ manifest: { holder: "other" } }, "not a lease-holder run's own records", false],
+      [{ manifest: { run: "lease-holder-u" } }, "not a lease-holder run's own records", false],
+      [{ manifest: { run: "win-smoke-ordinary-01" } }, "not a lease-holder run's own records", false],
+    ] as const) {
+      await using s = await scratch()
+      const t = await kept(s.base, change)
+      await expect(releaseKept(t.root, "Principal: release", async () => !busy)).rejects.toThrow(message)
+      expect((await readdir(t.vault)).sort()).toEqual(["keys", "leases", "registry.json", "registry.lock"])
+      expect(await entry(path.join(t.root, "results", "vault-release-kept-decision.json"))).toBeUndefined()
+    }
+    {
+      await using s = await scratch()
+      const t = await kept(s.base)
+      await expect(releaseKept(t.root, " ", free)).rejects.toThrow("--decision")
+      await expect(releaseKept(t.root, "two\nlines", free)).rejects.toThrow("--decision")
+    }
+    {
+      // A vault folder elsewhere than ACF\interlink\vault-fixtures, even under the run's own name.
+      await using s = await scratch()
+      const other = path.join(s.base, "ACF", "interlink", "vault-fixture")
+      const t = await kept(s.base, { manifest: { vaultParent: other, vault: path.join(other, `cp115-${name}`) }, identity: "none" })
+      await expect(releaseKept(t.root, "Principal: release", free)).rejects.toThrow("not in ACF")
+      expect(await entry(t.vault)).toBeDefined()
+    }
+  })
 })
 
 describe.skipIf(process.platform !== "win32")("the run's parent: every check before any effect", () => {
