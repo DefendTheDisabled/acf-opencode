@@ -60,10 +60,10 @@ export const field = {
     "Optional short title for this input, shown in some lists and clients; it is not sent to the recipient's model.",
   cancel: "Cancel a task you sent, by its ID. Use it alone; prompt may give a reason.",
   /** CP-ocp-121 §14.5: registered only where `interlink.user_tasks` is on; `prompt` keeps its text either way. */
-  user: "With `kind: task`, true sends a User Task: for a decision that is the user's or input your work needs from the user, not for updates. It is listed across this service by its subject, `description` or else `prompt`'s first non-blank line, and kept across restarts; the user's answer closes it, as your `cancel` does. Opening it takes the user to this call, which carries `prompt`, your full explanation, word for word, so your reply need not repeat it.",
+  user: "With `kind: task` and no `sessionID`, true sends a User Task: for a decision that is the user's or input your work needs from the user, not for updates. It is listed across this service by its subject, `description` or else `prompt`'s first non-blank line, and stays open across restarts until the user answers it or you cancel it. Opening it takes the user to this call, which carries `prompt`, your full explanation, word for word, so your reply need not repeat it.",
   /** CP-ocp-123 4.13: registered with `user`, after it. */
   async:
-    "With `user: true`: omitted or true, the call returns at once with the task's ID, and the user can answer later in their own words, with any attachments; the answer is delivered automatically as the user's message in this session, marked as the task's answer. False makes the call wait for the user's answer on a form and return it as this call's result; until then, your next step and messages to this session wait. Waiting suits a next step that needs the answer. A wait that ends without an answer doesn't close the task.",
+    "With `user: true`: omitted or true, the call returns at once with the task's ID, and the user can answer later in their own words, with any attachments; the answer is delivered automatically as the user's message in this session, marked as the task's answer. False makes the call wait for the user's answer on a form and return it as this call's result; while it waits, your next step and messages to this session wait. Waiting suits a next step that needs the answer. A wait that ends without an answer doesn't close the task.",
   /** CP-ocp-123 4.13: registered with `user`, after `async`. */
   questions:
     'With `user: true` and `async: false`, optional: questions the user answers on the form by choosing among `options` (`multiple: true` allows several) or by typing their own answer in the field the form adds; the result names each question and what was chosen or typed. Without them, the form takes one typed answer. If you recommend an option, list it first and end its label with "(Recommended)".',
@@ -349,5 +349,5 @@ export const receipt = {
           .join(", ")}.`,
   /** CP-ocp-123 4.13: the wait ended without an answer (Esc, a client that can't show forms, shutdown). */
   userTaskWaitEnded: (id: string) =>
-    `The wait for User Task ${id} ended without an answer. Ending the wait doesn't close the task.`,
+    `The wait for User Task ${id} ended without an answer. The task stays open; if the user answers it later, the answer arrives as their message in this session, marked as the task's answer.`,
 }

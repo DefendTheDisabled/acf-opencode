@@ -188,6 +188,10 @@ describe("CP-ocp-123 U2: the sync wait", () => {
         const before = seen.length
         yield* cancelForm(principal.scoped, form.id)
         const result = yield* Fiber.join(running)
+        // CP-ocp-123 11.9: the receipt's own words, as the model reads them.
+        expect(text(result)).toBe(
+          `The wait for User Task ${row!.id} ended without an answer. The task stays open; if the user answers it later, the answer arrives as their message in this session, marked as the task's answer.`,
+        )
         expect(text(result)).toBe(InterlinkText.receipt.userTaskWaitEnded(row!.id))
         expect(result.metadata).toEqual({
           title: "User Task",
