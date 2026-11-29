@@ -677,6 +677,61 @@ describe("CP-ocp-123 U3: what can't count, and the long tail (T23)", () => {
     ),
   )
 
+  // CP-ocp-124's property, carried from v0.8's reply tests: a plugin's withdrawal of its own notice is not a
+  // withdrawal of the answer. The notice is a synthetic item without the link, and withdrawal removes only such an
+  // item (so naming the answer's ID withdraws nothing); the derived status reads the answer alone.
+  enabled.live("a plugin withdrawing an unrelated notice leaves an answer queued or delivered answering its task", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const p = yield* party(yield* location(dir, config()), "principal")
+        const sessions = yield* Session.Service
+        const writer = { pluginID: "fixture.plugin", source: "fixture-writer" }
+        const withdraw = (key: string) =>
+          Effect.gen(function* () {
+            const receipt = yield* sessions.synthetic(
+              {
+                sessionID: p.session.id,
+                text: "unrelated pending notice",
+                metadata: { stored_notice: { producer: "fixture", key, kind: "event" } },
+              },
+              writer,
+            )
+            expect(
+              yield* sessions.withdrawNotice({ sessionID: p.session.id, noticeID: receipt.id, key }, writer),
+            ).toEqual({ status: "withdrawn" })
+          })
+        const id = yield* sent(p)
+        const other = yield* sent(p, "Still open")
+        const messageID = SessionMessage.ID.create()
+        expect(yield* answer(id, "It's on.", { messageID })).toEqual({ answered: true })
+        const answered = Effect.gen(function* () {
+          expect((yield* get(id))?.status).toBe("answered")
+          expect(yield* listed(id)).toBeUndefined()
+          expect(yield* stored(id)).toEqual({ state: "open", answered_by: null })
+          // The control: the withdrawal answers and closes nothing either.
+          expect((yield* get(other))?.status).toBe("open")
+          expect((yield* listed(other))?.id).toBe(other)
+        })
+        // Queued.
+        yield* withdraw("unrelated-queued")
+        expect(
+          yield* sessions.withdrawNotice(
+            { sessionID: p.session.id, noticeID: messageID, key: "unrelated-queued" },
+            writer,
+          ),
+        ).toEqual({ status: "absent" })
+        expect((yield* inbox(p)).map((item) => item.id)).toEqual([messageID])
+        yield* answered
+        // Delivered.
+        expect(yield* promote(p)).toBe(1)
+        yield* withdraw("unrelated-delivered")
+        expect(yield* inbox(p)).toEqual([])
+        expect((yield* context(p.session.id)).some((message) => message.id === messageID)).toBe(true)
+        yield* answered
+      }),
+    ),
+  )
+
   enabled.live("one open task with 2,000 later user rows: list and own, timed", () =>
     withDir((dir) =>
       Effect.gen(function* () {
