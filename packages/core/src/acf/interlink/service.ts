@@ -27,6 +27,7 @@ import { InterlinkReads } from "./reads.js"
 import { InterlinkSend } from "./send.js"
 import { InterlinkGates } from "./gates.js"
 import { InterlinkLifecycle } from "./lifecycle.js"
+import { InterlinkUserActivity } from "./user-activity.js"
 import { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
 
 // Native multi-caller Interlink, the home-global service (CP-ocp-103 §2.1). It owns the `_acf_interlink` rows, their
@@ -72,6 +73,8 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/ac
 const watched = [
   SessionEvent.InboxEnqueued,
   SessionEvent.InboxCancelled,
+  // CP-ocp-125 (audit M1): only User Task history reads it.
+  SessionEvent.InboxDelivered,
   SessionEvent.Deleted,
   SessionEvent.RevertEvent.Committed,
   SessionEvent.AgentSelected,
@@ -89,6 +92,7 @@ const make = (settings: Settings) =>
     const lifePart = yield* InterlinkLifecycle.make(base, rowPart, readPart, sendPart, gatePart)
     // CP-ocp-121 C4: after the gates, whose per-turn count a User Task send shares.
     const userTasks = yield* InterlinkUserTasks.make(base, gatePart)
+    const userActivity = InterlinkUserActivity.make(base, settings.userActivityHooks)
     const bus = base.bus
     const store = base.store
     const projectService = base.projectService
@@ -138,32 +142,25 @@ const make = (settings: Settings) =>
     // ---- The committed-stream subscriber ----------------------------------------------------------------------
 
     /**
-     * CP-ocp-121 C9: a terminal reply closes exactly the User Task it was bound to at preparation (C10), read from the
-     * admitted item itself; a withdrawn reply reopens what it answered. Inert until the User Task table exists, and
-     * isolated: a failure here is logged and the native steps after it still run.
+     * CP-ocp-123 4.9: User Task status is read, not written (4.6), so this step only publishes the changed event, for a
+     * committed answer (whatever became of the route's fiber, 4.4 step 4), and for a withdrawal or an undo that can
+     * reopen a task with nothing written. Inert until the User Task table exists, and isolated: a failure here is logged
+     * and the native steps after it still run.
      */
     const userTaskStep = (event: Bus.SubscribePayload<typeof watched>) =>
       Effect.gen(function* () {
         if (!userTasks.ready()) return
         if (event.type === SessionEvent.InboxEnqueued.type) {
           const item = event.data.item
-          if (item.type !== "user") return
-          const origin = AcfOrigin.read(item.payload.metadata)
-          if (origin?.kind !== "user" || origin.channel !== AcfOrigin.channels.tui) return
-          const admitted = settings.userTaskHooks?.admitted
-          if (admitted) yield* admitted({ inboxID: event.data.inboxID })
-          const taskID = InterlinkUserTasks.boundTo(item.payload.metadata, event.data.inboxID)
-          if (taskID === undefined) return
-          yield* userTasks.answer({
-            sessionID: event.data.sessionID,
-            inboxID: event.data.inboxID,
-            taskID,
-            at: yield* now,
-          })
+          if (item.type === "user" && AcfOrigin.read(item.payload.metadata)?.answers !== undefined)
+            yield* userTasks.announce(event.data.sessionID)
           return
         }
-        if (event.type === SessionEvent.InboxCancelled.type)
-          yield* userTasks.reopen(event.data.sessionID, event.data.inboxID)
+        // CP-ocp-125 (audit M1): a delivered answer moves its task from "answer queued" to answered at the delivery.
+        if (event.type === SessionEvent.InboxDelivered.type)
+          return yield* userTasks.delivered(event.data.sessionID, event.data.inboxID)
+        if (event.type === SessionEvent.InboxCancelled.type || event.type === SessionEvent.RevertEvent.Committed.type)
+          yield* userTasks.touched(event.data.sessionID)
       }).pipe(
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
@@ -178,6 +175,8 @@ const make = (settings: Settings) =>
     const handle = (event: Bus.SubscribePayload<typeof watched>) =>
       Effect.gen(function* () {
         yield* userTaskStep(event)
+        // A delivery is the User Task step's alone (CP-ocp-125, audit M1).
+        if (event.type === SessionEvent.InboxDelivered.type) return
         // Inert until the table exists, the first send anywhere: no read and no per-event work (2.1).
         if (!state.ready) return
         if (event.type === SessionEvent.InboxEnqueued.type) {
@@ -283,6 +282,7 @@ const make = (settings: Settings) =>
       boot,
       afterRecovery,
       userTasks,
+      userActivity,
     })
   })
 
@@ -335,6 +335,7 @@ const disabled = Effect.gen(function* () {
     boot: none({ complete: true, wakes: new Set() }),
     afterRecovery: () => Effect.void,
     userTasks: InterlinkUserTasks.disabled,
+    userActivity: InterlinkUserActivity.disabled,
   })
 })
 

@@ -1,21 +1,47 @@
-import { createMemo, For, untrack, type JSX } from "solid-js"
-import { TextAttributes } from "@opentui/core"
-import { useTerminalDimensions } from "@opentui/solid"
+import { createMemo, createSignal, For, onCleanup, Show, untrack, type JSX } from "solid-js"
+import { CliRenderEvents, TextAttributes } from "@opentui/core"
+import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import type { LocationRef, SessionInfo, ShellInfo } from "@opencode/client"
 import { DIALOG_LIST_INSET, dialogWidth, useDialog } from "../../ui/dialog"
-import { DialogSelect, type DialogSelectOption, type DialogSelectRef } from "../../ui/dialog-select"
+import {
+  DialogSelect,
+  dialogSelectContentWidth,
+  type DialogSelectOption,
+  type DialogSelectRef,
+} from "../../ui/dialog-select"
 import { useClient } from "../../context/client"
-import type { useData } from "../../context/data"
+import { useData } from "../../context/data"
+import { useRoute } from "../../context/route"
 import { useSessionTerminals } from "../../context/session-terminals"
 import { useTheme } from "../../context/theme"
+import { useNewDesigns } from "../../config"
 import { useToast } from "../../ui/toast"
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
+import { projectName } from "../../util/project"
 import { stringWidth } from "../../util/string-width"
+import {
+  activityHeader,
+  activityKey,
+  activityLines,
+  activityLoadOlder,
+  activityRoom,
+  createActivityFeed,
+  FEED_INITIAL,
+  USER_ACTIVITY_DELETED,
+  USER_ACTIVITY_END,
+  USER_ACTIVITY_FAILED,
+  USER_ACTIVITY_LABELS_NOTE,
+  USER_ACTIVITY_LOADING,
+  USER_ACTIVITY_NEWER,
+  USER_ACTIVITY_OFF,
+  USER_ACTIVITY_READING,
+} from "../../util/user-activity"
 
 // ACF CP-ocp-101: the Session Tree window's Shell and Terminals views, which replace upstream's bottom panel tabs.
+// ACF CP-ocp-125 4.5b: and its User Activity view.
 
-export type SessionWindowView = "sessions" | "shell" | "terminals"
+export type SessionWindowView = "sessions" | "user-activity" | "shell" | "terminals"
 export type FamilyShell = ShellInfo & { location: LocationRef }
 type Data = Pick<ReturnType<typeof useData>, "shell">
 
@@ -48,15 +74,36 @@ export function familyShells(data: Data, sessionIDs: readonly string[]): FamilyS
     .toSorted((a, b) => b.time.started - a.time.started || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 }
 
+/**
+ * The gap between the window's view names: three cells, or fewer when the names would not fit `width` whole
+ * (CP-ocp-125: four names at 60 columns); below one cell's gap, the names give way.
+ */
+export function viewGap(labels: readonly string[], width: number | undefined) {
+  if (width === undefined) return 3
+  const names = labels.reduce((sum, label) => sum + stringWidth(label), 0)
+  const gaps = Math.max(1, labels.length - 1)
+  return [3, 2].find((gap) => names + gap * gaps <= width) ?? 1
+}
+
 /** The window's view names, each a click target; counts when above zero. */
 export function WindowViews(props: {
   views: readonly { id: SessionWindowView; label: string }[]
   current: SessionWindowView
   onSelect: (view: SessionWindowView) => void
+  /** The row's width, so the gap can narrow before a name is cut. */
+  width?: number
 }) {
   const theme = useTheme().surface("dialog")
   return (
-    <box flexDirection="row" gap={3} flexShrink={1} minWidth={0}>
+    <box
+      flexDirection="row"
+      gap={viewGap(
+        props.views.map((item) => item.label),
+        props.width,
+      )}
+      flexShrink={1}
+      minWidth={0}
+    >
       <For each={props.views}>
         {(item) => (
           <text
@@ -210,9 +257,204 @@ export function TerminalsView(props: {
   )
 }
 
+const NEWER = "!newer"
+const OLDER = "!older"
+const END = "!end"
+const READING = "!reading"
+// Every event that can change what the log lists or how it labels it (4.5d); not enqueue or cancel, which change
+// neither. A deleted session is also remembered, so its entries stop opening at once.
+export const USER_ACTIVITY_TRIGGERS = [
+  "session.inbox.delivered",
+  "session.revert.staged",
+  "session.revert.cleared",
+  "session.revert.committed",
+  "session.archived",
+  "session.unarchived",
+  "session.renamed",
+  "session.moved",
+  "session.agent.selected",
+  "interlink.user_tasks.changed",
+  "server.connected",
+] as const
+
+/**
+ * CP-ocp-125 4.5b: the newest-first log of the user's typed messages and form answers across the service's sessions.
+ * Its reads and event handlers live only while it is shown. Enter opens an entry's session at it, never in reply mode;
+ * → and ← expand and collapse the selected entry.
+ */
+export function UserActivityView(props: { titleView: JSX.Element }) {
+  const client = useClient()
+  const data = useData()
+  const route = useRoute()
+  const dialog = useDialog()
+  const toast = useToast()
+  const renderer = useRenderer()
+  const theme = useTheme().surface("dialog")
+  const dimensions = useTerminalDimensions()
+  const newDesigns = useNewDesigns()
+  const [state, setState] = createSignal(FEED_INITIAL)
+  const [expanded, setExpanded] = createSignal<ReadonlySet<string>>(new Set())
+  const [deleted, setDeleted] = createSignal<ReadonlySet<string>>(new Set())
+  const [list, setList] = createSignal<DialogSelectRef<string>>()
+  const feed = createActivityFeed({
+    read: (request) => data.session.userActivity.read(request),
+    timer: (run, ms) => {
+      const id = setTimeout(run, ms)
+      return () => clearTimeout(id)
+    },
+    changed: setState,
+  })
+  for (const type of USER_ACTIVITY_TRIGGERS) onCleanup(client.event.on(type, () => feed.trigger()))
+  onCleanup(
+    client.event.on("session.deleted", (event) => {
+      setDeleted((before) => new Set([...before, event.data.sessionID]))
+      feed.trigger()
+    }),
+  )
+  onCleanup(() => feed.dispose())
+  feed.start()
+
+  const entries = createMemo(() => state().pages.flatMap((page) => page.entries))
+  const width = () => dialogSelectContentWidth(Math.min(dialogWidth(dialog.size), dimensions().width))
+  const view = createMemo(() => {
+    const now = Date.now()
+    const clipped = new Set<string>()
+    const newer: DialogSelectOption<string>[] = state().stale ? [{ title: USER_ACTIVITY_NEWER, value: NEWER }] : []
+    const rows = { above: newer.length }
+    const shown = entries().map((entry): DialogSelectOption<string> => {
+      const key = activityKey(entry)
+      const result = activityLines(entry, {
+        expanded: expanded().has(key),
+        width: width(),
+        room: activityRoom(dimensions().height, newDesigns(), rows.above),
+      })
+      if (result.clipped) clipped.add(key)
+      rows.above += 1 + result.lines.length
+      return {
+        title: activityHeader(entry, projectName(data.project.get(entry.session.projectID)) || undefined, now),
+        value: key,
+        titleWidth: width(),
+        details: result.lines,
+      }
+    })
+    const last = state().pages.at(-1)
+    const end: DialogSelectOption<string>[] = !last
+      ? []
+      : state().reading
+        ? [{ title: USER_ACTIVITY_READING, value: READING }]
+        : last.more
+          ? [{ title: activityLoadOlder(last.through, now), value: OLDER }]
+          : [{ title: USER_ACTIVITY_END, value: END }]
+    return { options: [...newer, ...shown, ...end], clipped }
+  })
+  const find = (key: string) => entries().find((entry) => activityKey(entry) === key)
+  const selected = () => list()?.selected?.value
+  // An expanded entry is centred once laid out, so the rows it was given are on screen wherever the list had it.
+  const centre = (key: string) => {
+    renderer.once(CliRenderEvents.FRAME, () => {
+      if (selected() === key) list()?.moveTo(key)
+    })
+    renderer.requestRender()
+  }
+  const expand = (open: boolean) => {
+    const key = selected()
+    if (!key || !find(key) || expanded().has(key) === open) return
+    setExpanded((before) => {
+      const next = new Set(before)
+      if (open) next.add(key)
+      else next.delete(key)
+      return next
+    })
+    if (open) centre(key)
+  }
+  const choose = (key: string) => {
+    if (key === NEWER) return feed.showNewest()
+    if (key === OLDER) return feed.loadOlder()
+    const entry = find(key)
+    if (!entry) return
+    if (deleted().has(entry.sessionID)) return toast.show({ message: USER_ACTIVITY_DELETED, variant: "info" })
+    route.navigate({
+      type: "session",
+      sessionID: entry.sessionID,
+      messageID: entry.messageID,
+      ...(entry.kind === "form" ? { partID: entry.callID } : {}),
+    })
+    dialog.clear()
+  }
+  const muted = (text: string) => (
+    <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
+      <text fg={theme.text.muted}>{text}</text>
+    </box>
+  )
+  // The note on current labels and a failed reread go under the view names, not in the footer: there, at 60 columns,
+  // they would squeeze the key hints.
+  const titleView = (
+    <box>
+      {props.titleView}
+      <Show when={state().pages.length > 0}>
+        <text fg={theme.text.muted} wrapMode="word">
+          {USER_ACTIVITY_LABELS_NOTE}
+        </text>
+        <Show when={state().failed}>
+          <text fg={theme.text.muted}>{USER_ACTIVITY_FAILED}</text>
+        </Show>
+      </Show>
+    </box>
+  )
+  return (
+    <DialogSelect
+      ref={setList}
+      title="Session Tree"
+      titleView={titleView}
+      options={view().options}
+      renderFilter={false}
+      // The selection follows its entry as pages are reread and newer entries arrive above it.
+      preserveSelection
+      emptyView={
+        state().status === "disabled"
+          ? muted(USER_ACTIVITY_OFF)
+          : state().failed
+            ? muted(USER_ACTIVITY_FAILED)
+            : state().status === "loading" || state().reading
+              ? muted(USER_ACTIVITY_LOADING)
+              : undefined
+      }
+      footerHints={[
+        VIEWS_HINT,
+        {
+          title: (() => {
+            const key = selected()
+            return key && view().clipped.has(key) ? "the rest" : "open"
+          })(),
+          label: "enter",
+          side: "right",
+        },
+        { title: "expand", label: "→", side: "right" },
+      ]}
+      onMove={(option) => {
+        // Scrolling onto the end row reads on only when the last action, counted from its latest restart, or the last
+        // refresh that installed found entries (`added`).
+        if (option.value === OLDER && state().added) feed.loadOlder()
+      }}
+      onSelect={(option) => choose(option.value)}
+      bindings={[
+        { bind: "right", title: "Expand the entry", group: "Dialog", run: () => expand(true) },
+        { bind: "left", title: "Collapse the entry", group: "Dialog", run: () => expand(false) },
+      ]}
+    />
+  )
+}
+
 // "Sessions" is the maintainer's name for the default view: sessions hold agents, tasks and subagents.
 // The window is still the Session Tree, the name its lists carry; the view row stands in their header.
 export function viewLabel(view: SessionWindowView, count: number) {
-  const name = view === "sessions" ? "Sessions" : view === "shell" ? "Shell" : "Terminals"
-  return count > 0 && view !== "sessions" ? `${name} ${count}` : name
+  const name =
+    view === "sessions"
+      ? "Sessions"
+      : view === "user-activity"
+        ? "User Activity"
+        : view === "shell"
+          ? "Shell"
+          : "Terminals"
+  return count > 0 && (view === "shell" || view === "terminals") ? `${name} ${count}` : name
 }

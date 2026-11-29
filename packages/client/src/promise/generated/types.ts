@@ -318,7 +318,22 @@ export type AcfAgentIdentityProfile =
   | { state: "known"; alias: string }
   | { state: "unknown"; reason: "catalog-unavailable" | "selection-unavailable" | "unlisted" | "ambiguous" }
 
-export type AcfUserTasksFollow = { followed: boolean; reason?: "disabled" | "not-open" | "archived" | "gone" }
+export type AcfUserActivitySpent = {
+  candidates: number
+  revisits: number
+  bodies: number
+  tasks: number
+  sessions: number
+  forks: number
+  boundaries: number
+  calls: number
+  links: number
+}
+
+export type AcfUserTasksAnswered = {
+  answered: boolean
+  reason?: "disabled" | "gone" | "archived" | "closed" | "answered" | "waiting" | "undone" | "empty" | "conflict"
+}
 
 export type PermissionID = string
 
@@ -483,6 +498,14 @@ export type ConfigModelVariantSettings = {
 export type PermissionRule = { action: string; resource: string; effect: PermissionEffect }
 
 export type PluginInfo = { id?: PluginID; source: PluginSource; features: PluginFeatures; state: PluginState }
+
+export type AcfUserActivitySession = {
+  title?: string
+  projectID: ProjectID
+  agent?: string
+  parentID?: SessionID
+  archived: boolean
+}
 
 export type SessionForkBoundary =
   | { type: "before"; messageID: SessionMessageID }
@@ -1289,6 +1312,31 @@ export type ModelVariant = {
 }
 
 export type PermissionRuleset = Array<PermissionRule>
+
+export type AcfUserActivityMessage = {
+  kind: "message"
+  messageID: SessionMessageID
+  sessionID: SessionID
+  time: number
+  text: string
+  cut?: true
+  files: Array<string>
+  skills: Array<string>
+  via?: string
+  answers?: { task: SessionMessageID; subject: string }
+  session: AcfUserActivitySession
+}
+
+export type AcfUserActivityForm = {
+  kind: "form"
+  taskID: SessionMessageID
+  sessionID: SessionID
+  messageID: SessionMessageID
+  callID: string
+  time: number
+  subject: string
+  session: AcfUserActivitySession
+}
 
 export type UsageLimitsBudget = {
   id: string
@@ -2658,6 +2706,8 @@ export type SessionPermissions = {
   data: { sessionID: SessionID; permissions: PermissionRuleset }
 }
 
+export type AcfUserActivityEntry = AcfUserActivityMessage | AcfUserActivityForm
+
 export type UsageLimitsInfo = {
   workspace: { id: string; name?: string; usageURL: string }
   go?: UsageLimitsGo
@@ -2765,7 +2815,7 @@ export type AcfUserTasksTask = {
   callID?: string
   subject: string
   created: number
-  followed?: number
+  waiting?: true
 }
 
 export type AgentInfo = {
@@ -2817,6 +2867,18 @@ export type SessionsResponse = {
   data: Array<SessionInfo>
   cursor: { previous?: SessionsCursor | null; next?: SessionsCursor | null }
 }
+
+export type AcfUserActivityRead =
+  | { status: "disabled" }
+  | { status: "reload" }
+  | {
+      status: "page"
+      entries: Array<AcfUserActivityEntry>
+      cursor?: string
+      through?: number
+      more: boolean
+      spent: AcfUserActivitySpent
+    }
 
 export type SessionInboxInfo = SessionInboxUser | SessionInboxSynthetic | SessionInboxCompaction | SessionInboxMove
 
@@ -2895,7 +2957,13 @@ export type AcfInterlinkViewTask = {
   age: number
 }
 
-export type AcfUserTasksList = { enabled: boolean; tasks: Array<AcfUserTasksTask> }
+export type AcfUserTasksEnded = {
+  task: AcfUserTasksTask
+  ended: "answered" | "cancelled" | "gone"
+  by?: "message" | "form"
+  queued?: true
+  at?: number
+}
 
 export type ConfigEntry =
   | {
@@ -3140,6 +3208,8 @@ export type AcfInterlinkView = {
   counts: { [x: string]: { open: number } }
   tasks: Array<AcfInterlinkViewTask>
 }
+
+export type AcfUserTasksList = { enabled: boolean; tasks: Array<AcfUserTasksTask>; recent?: Array<AcfUserTasksEnded> }
 
 export type SessionTransferData = {
   info: SessionInfo
@@ -4810,9 +4880,43 @@ export type ExperimentalInterlinkContactsOutput = AcfInterlinkContacts
 
 export type ExperimentalInterlinkUserTasksOutput = AcfUserTasksList
 
-export type ExperimentalInterlinkUserTaskFollowInput = { readonly id: string }
+export type ExperimentalInterlinkUserActivityInput = {
+  readonly cursor?: string | undefined
+  readonly limit?: number | undefined
+}
 
-export type ExperimentalInterlinkUserTaskFollowOutput = AcfUserTasksFollow
+export type ExperimentalInterlinkUserActivityOutput = AcfUserActivityRead
+
+export type ExperimentalInterlinkUserTaskAnswerInput = {
+  readonly taskID: string
+  readonly id?: string | null | undefined
+  readonly text: string
+  readonly files?:
+    | ReadonlyArray<{
+        readonly uri: string
+        readonly source?: { readonly type: "inline" } | { readonly type: "uri"; readonly uri: string }
+        readonly name?: string
+        readonly description?: string
+        readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+      }>
+    | undefined
+  readonly agents?:
+    | ReadonlyArray<{
+        readonly name: string
+        readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+      }>
+    | undefined
+  readonly skills?:
+    | ReadonlyArray<{
+        readonly id: string
+        readonly mention?: { readonly start: number; readonly end: number; readonly text: string }
+      }>
+    | undefined
+  readonly metadata?: { readonly [x: string]: JsonValue } | undefined
+  readonly delivery?: ("steer" | "queue") | null | undefined
+}
+
+export type ExperimentalInterlinkUserTaskAnswerOutput = AcfUserTasksAnswered
 
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

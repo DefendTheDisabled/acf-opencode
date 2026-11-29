@@ -209,6 +209,18 @@ describe("native Interlink input boundaries", () => {
       expect(collectInterval(snap, information)).toEqual(result)
       expect(await refreshProof(memory.transport, snap, information, result.proof!)).toBe(true)
     })
+    // CP-ocp-123 T46: a sync call's receipt keeps action "sent" and adds its outcome, so either outcome gives the
+    // foreign boundary the async sent receipt gives; the collector needs no change.
+    test("a sync receipt, answered or waited, gives the same foreign boundary as the async sent receipt", () => {
+      const sent = scenario(withEarlierReturn(userTaskPart("sent")), facts(), true)
+      expect(sent.proof?.absorbedBy).toBe(peerReturn().id)
+      for (const outcome of ["answered", "waited"]) {
+        const part = userTaskPart("sent")
+        part.state.input = { kind: "task", user: true, async: false, prompt: "Review this" }
+        part.state.metadata = { title: "User Task", user_task: { id: userTaskID, action: "sent", outcome } }
+        expect(scenario(withEarlierReturn(part), facts(), true)).toEqual(sent)
+      }
+    })
     test("missing or malformed User Task metadata cannot clear an uncertain launch", () => {
       for (const metadata of [{ title: "User Task" }, { user_task: { action: "sent" } },
         { user_task: { id: userTaskID, action: "unexpected" } },

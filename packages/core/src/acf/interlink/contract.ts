@@ -16,6 +16,7 @@ import { Tool } from "../../tool.js"
 import { ProfileIdentity } from "../profiles/identity.js"
 import { InterlinkLimits } from "./limits.js"
 import { InterlinkSql } from "./tables.js"
+import type { InterlinkUserActivity } from "./user-activity.js"
 import type { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
 
 export type ID = SessionMessage.ID
@@ -33,14 +34,18 @@ export interface Settings {
   /**
    * Seams for CP-ocp-121's witnessed schedules (tests 3, 8, 12, 16 and 18); production never sets them. `counted` runs
    * after a User Task send's per-turn count and before its insert, inside its transaction; `committed` runs after that
-   * transaction has committed and before `ready` is published; `admitted` runs when the subscriber's User Task step
-   * takes up an admitted terminal input, before it reads the input's binding.
+   * transaction has committed and before `ready` is published. CP-ocp-123 T14: `settling` runs in a waiting task's
+   * `settle`, after its form was answered and before the write; T18: `answering` runs in an answer before the read of
+   * its submission's ID (4.4 step 1).
    */
   readonly userTaskHooks?: {
     readonly counted?: (input: { readonly callID: string; readonly count: number }) => Effect.Effect<void>
     readonly committed?: (input: { readonly callID: string }) => Effect.Effect<void>
-    readonly admitted?: (input: { readonly inboxID: string }) => Effect.Effect<void>
+    readonly settling?: (input: { readonly id: string }) => Effect.Effect<void>
+    readonly answering?: (input: { readonly messageID: string }) => Effect.Effect<void>
   }
+  /** CP-ocp-125 T7: `walked` runs in a User Activity read after its walks and before its joins. */
+  readonly userActivityHooks?: InterlinkUserActivity.Hooks
 }
 
 export const defaults: Settings = { enabled: false, pairLimit: 100, perTurn: 64, bootStageMs: 2_000 }
@@ -396,6 +401,8 @@ export interface Interface {
   readonly afterRecovery: (boot: Boot) => Effect.Effect<void>
   /** CP-ocp-121: User Tasks, tasks whose recipient is the user. */
   readonly userTasks: InterlinkUserTasks.Interface
+  /** CP-ocp-125: User Activity, the user's messages and form answers across the service, newest first. */
+  readonly userActivity: InterlinkUserActivity.Interface
 }
 
 /** A Stop's closure, in its two parts (§2.8 item 4). */

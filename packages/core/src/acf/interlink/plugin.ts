@@ -1,5 +1,6 @@
 export * as AcfInterlinkPlugin from "./plugin.js"
 
+import { Message as LLMMessage } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Tool as ToolSchema } from "@opencode/schema/tool"
@@ -13,6 +14,7 @@ import { Bus } from "../../bus.js"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { FileAccess } from "../../file-access.js"
+import { Form } from "../../form.js"
 import { Location } from "../../location.js"
 import { Model } from "../../model.js"
 import { AbsolutePath } from "../../schema.js"
@@ -20,6 +22,7 @@ import { Permission } from "../../permission.js"
 import { SessionEvent } from "../../session/event.js"
 import type { SessionSchema } from "../../session/schema.js"
 import type { Tool } from "../../tool.js"
+import { QuestionTool } from "../../tool/plugin/question.js"
 import { Wildcard } from "../../util/wildcard.js"
 import { ProfileAgent } from "../profiles/agent.js"
 import { InterlinkConfig } from "./config.js"
@@ -30,7 +33,7 @@ import { InterlinkReads } from "./reads.js"
 import { AcfInterlink } from "./service.js"
 import { InterlinkStatus } from "./status.js"
 import { InterlinkText } from "./text.js"
-import { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
+import { InterlinkUserTaskWait } from "./user-tasks/wait.js"
 
 // CP-ocp-103 §2.1–§2.2: Interlink's Location hooks. When the service is disabled (any entrypoint but the managed
 // venue) this plugin registers nothing at all. In the managed venue its tools and permission defaults exist exactly
@@ -62,6 +65,11 @@ export type Input = typeof Input.Type
 export const UserInput = Schema.Struct({
   ...Input.fields,
   user: Schema.optionalKey(Schema.Boolean).annotate({ description: InterlinkText.field.user }),
+  // CP-ocp-123 4.1: the wait choice and a waiting task's questions, last, so every field before them is unchanged.
+  async: Schema.optionalKey(Schema.Boolean).annotate({ description: InterlinkText.field.async }),
+  questions: Schema.optionalKey(Schema.Array(AcfUserTasks.Question)).annotate({
+    description: InterlinkText.field.questions,
+  }),
 })
 export type UserInput = typeof UserInput.Type
 
@@ -72,6 +80,8 @@ const USER = "@user"
  * `description` is its subject, so it is not among them.
  */
 const sessionOnly = ["sessionID", "target_project", "agent", "model_profile", "model", "task", "delivery"] as const
+/** CP-ocp-123 4.1: the fields that shape a User Task, which a session send refuses (it always returns at once). */
+const userOnly = ["async", "questions"] as const
 
 export const StatusInput = Schema.Struct({
   mode: Schema.optionalKey(Schema.Literals(["session", "active", "task", "report"])).annotate({
@@ -115,6 +125,8 @@ export const Plugin = {
     const agents = yield* Agent.Service
     const permission = yield* Permission.Service
     const files = yield* FileAccess.Service
+    // CP-ocp-123 4.2: a User Task's wait asks on the Location's Forms, as upstream's question does.
+    const forms = yield* Form.Service
     const scope = yield* Scope.Scope
 
     /**
@@ -172,26 +184,6 @@ export const Plugin = {
         if (origin === undefined) return
         const entries = yield* config.entries()
         const local = InterlinkConfig.read(entries)
-        // CP-ocp-121 C10: a terminal message prepared while the user follows one of this session's User Tasks is bound
-        // to that task here, once, by the stored notice the agent sees before it; the subscriber closes exactly the
-        // task named in its key. Ahead of the marker's return, so the binding does not depend on the marker.
-        if (
-          local.userTasks &&
-          origin.kind === "user" &&
-          origin.channel === AcfOrigin.channels.tui &&
-          service.userTasks.ready()
-        ) {
-          const bound = yield* service.userTasks.bound(event.sessionID)
-          if (bound !== undefined)
-            event.notices.push({
-              text: InterlinkText.notice.userTask(bound.id, bound.subject),
-              stored_notice: {
-                producer: InterlinkMarker.PRODUCER,
-                key: InterlinkUserTasks.key(event.messageID, bound.id),
-                kind: "event",
-              },
-            })
-        }
         if (!local.on || !local.marker) return
         const text = InterlinkMarker.label(origin, InterlinkMarker.userName(Config.latest(entries, "username")))
         if (text === undefined) return
@@ -527,19 +519,58 @@ export const Plugin = {
       // so a prompt of only whitespace is refused like an empty one, whatever `description` says.
       if (input.prompt === undefined || input.prompt.trim().length === 0)
         return yield* fail(InterlinkText.refusal.prompt)
+      // CP-ocp-123 4.1 (2.3): only `async: false` waits, and `questions` are answered on the form a waiting call shows;
+      // a task that doesn't wait is answered in the user's own words. An empty `questions` counts as none.
+      if ((input.questions?.length ?? 0) > 0 && input.async !== false)
+        return yield* fail(InterlinkText.refusal.asyncQuestions)
       yield* senderOn(caller)
       if (!(yield* contactable(context, [USER]))) return yield* fail(InterlinkText.refusal.userDenied)
       yield* authorizeOver(context, [USER], { kind: "task", target: "the user" })
       const perTurn = (yield* limitsOf(context)).perTurn ?? service.settings.perTurn
-      const sent = yield* service.userTasks.send({
+      const send = {
         ref: sender,
         identity: sender.identity,
         // §14.3: a long subject is cut, not refused; a refusal costs a retry, and the retry becomes the pointer.
         subject: AcfUserTasks.subject(input),
         perTurn,
-      })
+      }
+      // CP-ocp-123 4.2: `async: false` declares the wait; every other send returns at once, as before.
+      const sent =
+        input.async === false
+          ? yield* InterlinkUserTaskWait.wait({
+              userTasks: service.userTasks,
+              forms,
+              send,
+              prompt: input.prompt,
+              questions: input.questions ?? [],
+              tool: { messageID: context.messageID, id: context.id },
+            })
+          : yield* service.userTasks.send(send)
       if (sent.type === "per-turn") return yield* fail(InterlinkText.refusal.perTurn(sent.limit))
       if (sent.type === "gone") return yield* fail(InterlinkText.refusal.userGone)
+      // The receipt keeps v0.8's `action: "sent"`, which inter-coordination's collector reads; `outcome` is new (M9).
+      if (sent.type === "answered") {
+        const text = InterlinkText.receipt.userTaskAnswered(sent.id, input.questions ?? [], sent.answer)
+        return {
+          output: text,
+          content: text,
+          metadata: {
+            title: "User Task",
+            user_task: { id: sent.id, action: "sent", outcome: "answered" },
+            answer: sent.answer,
+          },
+        }
+      }
+      // An ordinary result, so the turn goes on (`Form.ask` gives a cancel as a value: `tool/AGENTS.md`); the cancel's
+      // own message is not passed on, and the task stays open for a later answer.
+      if (sent.type === "waited") {
+        const text = InterlinkText.receipt.userTaskWaitEnded(sent.id)
+        return {
+          output: text,
+          content: text,
+          metadata: { title: "User Task", user_task: { id: sent.id, action: "sent", outcome: "waited" } },
+        }
+      }
       return userResult(sent.id, "sent", InterlinkText.receipt.userTask(sent.id))
     })
 
@@ -753,6 +784,9 @@ export const Plugin = {
       if (input.user === true) return yield* sendUserTask(input, context, caller, sender)
 
       const kind = input.kind ?? "message"
+      // CP-ocp-123 4.1: a send to a session takes neither User Task field; it is refused before its gates.
+      const shaping = userOnly.filter((field) => input[field] !== undefined)
+      if (shaping.length > 0) return yield* fail(InterlinkText.refusal.userOnly(shaping))
       if (input.prompt === undefined || input.prompt.length === 0) return yield* fail(InterlinkText.refusal.prompt)
       const prompt = input.prompt
       const named = creation.filter((field) => input[field] !== undefined)
@@ -1036,7 +1070,12 @@ export const Plugin = {
 
     yield* ctx.tool.transform((editor) => {
       if (!state.on) return
-      // CP-ocp-121 C26: `UserInput` only where User Tasks are on; elsewhere the definition is today's, byte for byte.
+      // CP-ocp-123 4.8: where User Tasks are on, a User Task with `async: false` is how an agent asks the user and
+      // waits, so upstream's `question` leaves this Location's catalog, for every agent and session. Its plugin is
+      // registered before this one (`plugin/internal.ts`), and each reload re-runs its `add` before this `remove`.
+      if (state.userTasks) editor.remove(QuestionTool.name)
+      // CP-ocp-121 C26: `UserInput` only where User Tasks are on; elsewhere the input is the peer-only one (the
+      // description, shared by both, scopes a session task: CP-ocp-123 4.13).
       if (state.userTasks)
         editor.add({
           name: InterlinkText.name,
@@ -1080,7 +1119,20 @@ export const Plugin = {
     // the agent's; otherwise the native rules).
     const hook = (event: SessionHooks["context"]) =>
       Effect.gen(function* () {
-        // Off, the hook does nothing at all, whatever tools the request carries (LC-M01; T-17's byte equality).
+        // CP-ocp-123 4.5: an answer to a User Task reads, in every request, with a tag naming the task ahead of the
+        // user's own content, rendered from the link stored on that row. First, whatever the Location's switches now
+        // say, so an answer kept from before a switch-off keeps its tag. An in-place edit of the converted message, so
+        // it keeps the source row request preparation maps it to; a replacement object would lose it.
+        for (const message of event.messages) {
+          if (message.role !== "user") continue
+          const answers = AcfOrigin.read(message.metadata)?.answers
+          if (answers === undefined) continue
+          const tag = InterlinkText.answerTag(answers.task, answers.subject)
+          const first = message.content[0]
+          if (first?.type === "text" && first.text === tag) continue
+          ;(message as { content: typeof message.content }).content = [LLMMessage.text(tag), ...message.content]
+        }
+        // Off, the hook does nothing else at all, whatever tools the request carries (LC-M01; T-17's byte equality).
         if (!state.on) return
         // CP-ocp-111 §2.1: kept only in a subagent session whose merged rules leave `interlink_parent` open. One
         // session read through the host, only when the request carries the tool. The rules are this request's model's,

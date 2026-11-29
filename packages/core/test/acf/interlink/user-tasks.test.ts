@@ -70,9 +70,10 @@ const USER_PROPERTY = `"user":{"type":"boolean","description":${JSON.stringify(I
 
 describe("CP-ocp-121 U1: User Tasks", () => {
   // Test 21, the switch (C26): off by default, the tool definitions are the peer ones; on, only `interlink`'s input
-  // schema differs, by the `user` property and `prompt`'s sentence; off again, they are back, byte for byte.
+  // schema differs, by the `user`, `async` and `questions` properties, and `question` is gone (CP-ocp-123 4.1, 4.8);
+  // off again, they are back, byte for byte.
   enabled.live(
-    "the switch: off, the definitions are today's; on adds exactly the user field; off again restores them",
+    "the switch: off, the definitions are today's; on adds exactly the User Task fields and removes question; off again restores them",
     () =>
       withDir((dir) =>
         Effect.gen(function* () {
@@ -93,18 +94,24 @@ describe("CP-ocp-121 U1: User Tasks", () => {
           // §14.3: `prompt` keeps the text it has with the switch off.
           expect(schema).toContain(JSON.stringify(InterlinkText.field.prompt))
           expect(schema).toContain('"additionalProperties":false')
-          // Only the interlink tool's input schema changed: every other definition, and its own name and description.
+          // Only the interlink tool's input schema changed, and CP-ocp-123 4.8 removed `question`: every other
+          // definition, and interlink's own name and description, are unchanged.
           const before = JSON.parse(absent) as { name: string; description: string; inputSchema: unknown }[]
-          expect(withUser.map((definition) => definition.name)).toEqual(before.map((definition) => definition.name))
-          for (const [index, definition] of withUser.entries()) {
-            const previous = before[index]!
+          expect(before.map((definition) => definition.name)).toContain("question")
+          expect(withUser.map((definition) => definition.name)).toEqual(
+            before.map((definition) => definition.name).filter((name) => name !== "question"),
+          )
+          for (const definition of withUser) {
+            const previous = before.find((item) => item.name === definition.name)!
             expect(definition.description).toBe(previous.description)
             if (definition.name !== InterlinkText.name)
               expect(JSON.stringify(definition)).toBe(JSON.stringify(previous))
           }
-          // The exact difference (§14.5): `user` added last, nothing else.
-          const restored = schema.replace(`,${USER_PROPERTY}`, "")
-          expect(restored).toBe(
+          // The exact difference (§14.5; CP-ocp-123 4.1): `user`, then `async` and `questions`, added last; nothing else.
+          const parsed = JSON.parse(schema) as { properties: Record<string, unknown> }
+          expect(Object.keys(parsed.properties).slice(-3)).toEqual(["user", "async", "questions"])
+          for (const key of ["user", "async", "questions"]) delete parsed.properties[key]
+          expect(JSON.stringify(parsed)).toBe(
             JSON.stringify(before.find((definition) => definition.name === InterlinkText.name)?.inputSchema),
           )
 

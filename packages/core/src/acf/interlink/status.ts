@@ -133,13 +133,15 @@ const finished = Effect.fnUntraced(function* (
  * CP-ocp-121 C11: the open User Tasks this session sent, in the `tasks()` header form; omitted when there are none. An
  * archived session's tasks are hidden from the user's lists, and the header says so.
  */
-const userTasks = (owned: InterlinkUserTasks.Owned, now: number) => {
+const userTasks = (owned: InterlinkUserTasks.Owned, now: number, waiting: (id: string) => boolean) => {
   if (owned.total === 0) return []
   const shown = owned.items.length
   return [
     `Open User Tasks you sent: ${owned.total}${shown < owned.total ? ` (newest ${shown} shown)` : ""}; oldest opened ${ago(now, owned.oldest)}${owned.archived ? "; hidden from the user's lists while this session is archived" : ""}`,
+    // CP-ocp-123 4.13: a task whose call waits for its answer says so.
     ...owned.items.map(
-      (row) => `- ${row.id} · ${InterlinkText.quoted(row.subject)} · opened ${ago(now, row.time_created)}`,
+      (row) =>
+        `- ${row.id} · ${InterlinkText.quoted(row.subject)} · opened ${ago(now, row.time_created)}${waiting(row.id) ? " · waiting in your call" : ""}`,
     ),
   ]
 }
@@ -161,7 +163,7 @@ const own = Effect.fnUntraced(function* (service: AcfInterlink.Interface, sessio
       (task) =>
         `- ${task.id} to ${task.recipient} · opened ${ago(now, task.created)} · input ${task.admitted}${task.description ? ` · ${task.description}` : ""}`,
     ),
-    ...userTasks(yield* service.userTasks.own(sessionID, OPEN_LIMIT), now),
+    ...userTasks(yield* service.userTasks.own(sessionID, OPEN_LIMIT), now, service.userTasks.waiting.has),
     ...work(yield* service.work(sessionID), now),
     ...(yield* finished(service, sessionID, now)),
   ]
@@ -288,15 +290,18 @@ const active = Effect.fnUntraced(function* (
 
 /**
  * CP-ocp-121 C12: a User Task by its ID, for its sender's session only. Archived reads as hidden, gone as ended (§4.5).
+ * CP-ocp-123 4.6, 4.13: the state is derived, so `answered` covers an answer by message, and a waiting call says so.
  */
 const userTask = (found: InterlinkUserTasks.Found, now: number) => {
   const row = found.row
   const state =
-    found.source === "gone"
+    found.status === "ended"
       ? "ended (its message or session no longer exists)"
-      : found.source === "archived" && row.state === "open"
+      : found.source === "archived" && found.status === "open"
         ? "open (its session is archived: hidden from the user's lists until it is unarchived)"
-        : row.state
+        : found.status === "open" && found.waiting
+          ? "open (your call is waiting for the answer)"
+          : found.status
   return [
     `User Task ${row.id}: ${state}`,
     `Opened ${ago(now, row.time_created)}${row.time_closed === null ? "" : ` · closed ${ago(now, row.time_closed)}`}`,

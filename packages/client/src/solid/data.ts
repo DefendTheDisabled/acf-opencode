@@ -45,9 +45,10 @@ import { Worktree } from "@opencode/schema/worktree"
 import { SessionID } from "@opencode/schema/session-id"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
+import { AcfUserActivity } from "@opencode/schema/acf-user-activity"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { Schema } from "effect"
-import { interlinkSessions, userTaskRefresh } from "./interlink"
+import { interlinkSessions, UserTaskAnswerRefused, userTaskListed, userTaskRefresh } from "./interlink"
 import {
   isFormAlreadySettledError,
   isFormNotFoundError,
@@ -151,6 +152,8 @@ type Store = {
     interlink: Record<string, AcfInterlinkView.Info>
     // ACF CP-ocp-121 C16: open User Tasks across the service, one home-wide list.
     userTasks: AcfUserTasks.List
+    // ACF CP-ocp-125 4.4 (S4): whether a list was ever read, and whether the latest read failed.
+    userTaskRead: { read: boolean; failed: boolean }
   }
   project: {
     info: Record<string, Project>
@@ -332,7 +335,8 @@ export function createData(config: CreateDataInput) {
       permission: {},
       form: {},
       interlink: {},
-      userTasks: { enabled: false, tasks: [] },
+      userTasks: { enabled: false, tasks: [], recent: [] },
+      userTaskRead: { read: false, failed: false },
     },
     project: {
       info: {},
@@ -2021,14 +2025,17 @@ export function createData(config: CreateDataInput) {
       // idempotent per ID, so retrying with the identical payload cannot
       // double-admit.
       // ACF CP-ocp-104 2.1: `headers` applies to this request only, so a start-up message can name another route.
+      // ACF CP-ocp-123 4.11: with `answer`, a User Task's ID, the prompt goes to that task's answer route under the
+      // same fresh ID; a refusal throws, so the rollback below retracts the row.
       prompt(
         input: SessionPromptInput & {
           gate?: Promise<unknown>
           prepare?: () => Promise<unknown>
           headers?: RequestInit["headers"]
+          answer?: string
         },
       ) {
-        const { gate, prepare, headers, ...request } = input
+        const { gate, prepare, headers, answer, ...request } = input
         const id = request.id ?? SessionMessage.ID.create()
         // A retry may reuse an ID that is already rendered — and possibly
         // already durable. Admit optimistically only for new IDs so a failed
@@ -2062,7 +2069,25 @@ export function createData(config: CreateDataInput) {
           request.sessionID,
           async () => {
             await prepare?.()
-            return api().session.prompt({ ...request, id }, headers === undefined ? undefined : { headers })
+            const options = headers === undefined ? undefined : { headers }
+            if (answer === undefined) return api().session.prompt({ ...request, id }, options)
+            const result = Schema.decodeUnknownSync(AcfUserTasks.Answered)(
+              await api().experimental.interlink.userTaskAnswer(
+                {
+                  taskID: answer,
+                  id,
+                  text: request.text,
+                  files: request.files,
+                  agents: request.agents,
+                  skills: request.skills,
+                  metadata: request.metadata,
+                  delivery: request.delivery,
+                },
+                options,
+              ),
+            )
+            if (!result.answered) throw new UserTaskAnswerRefused(result.reason)
+            return result
           },
           gate,
         ).catch((error) => {
@@ -2158,22 +2183,41 @@ export function createData(config: CreateDataInput) {
             userTaskReaders = Math.max(0, userTaskReaders - 1)
           }
         },
+        /** CP-ocp-125 4.4 (S4): whether a list was ever read, and whether the latest read failed. */
+        status() {
+          return store.session.userTaskRead
+        },
         sync() {
           return sync.run("user-tasks", async () => {
             const version = userTaskRevision
-            const value = Schema.decodeUnknownSync(AcfUserTasks.List)(await api().experimental.interlink.userTasks())
+            const value = await api()
+              .experimental.interlink.userTasks()
+              .then((raw) => Schema.decodeUnknownSync(AcfUserTasks.List)(raw))
+              .catch((error: unknown) => {
+                // The list keeps the last one read; the dialog says so (CP-ocp-125 4.5a).
+                setStore("session", "userTaskRead", "failed", true)
+                throw error
+              })
             if (version !== userTaskRevision) return
-            setStore("session", "userTasks", reconcile(value))
+            batch(() => {
+              setStore("session", "userTasks", reconcile(value))
+              setStore("session", "userTaskRead", { read: true, failed: false })
+            })
           })
         },
         invalidate() {
           userTaskRevision++
           sync.invalidate("user-tasks")
         },
-        // On the session's admission chain, so a reply typed after the click is prepared after the follow settles.
-        follow(sessionID: string, id: string) {
-          return sendAdmission(sessionID, async () =>
-            Schema.decodeUnknownSync(AcfUserTasks.Follow)(await api().experimental.interlink.userTaskFollow({ id })),
+      },
+      // ACF CP-ocp-125 4.4: one page of User Activity. Not stored here: the view that reads it holds its own pages.
+      userActivity: {
+        async read(input: { cursor?: string; limit?: number } = {}) {
+          return Schema.decodeUnknownSync(AcfUserActivity.Read)(
+            await api().experimental.interlink.userActivity({
+              ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+              ...(input.limit === undefined ? {} : { limit: input.limit }),
+            }),
           )
         },
       },
@@ -2596,7 +2640,7 @@ export function createData(config: CreateDataInput) {
         userTaskReaders > 0 &&
         userTaskRefresh(
           details,
-          (sessionID) => store.session.userTasks.tasks.some((task) => task.sessionID === sessionID),
+          (sessionID) => userTaskListed(store.session.userTasks, sessionID),
           !sync.has("user-tasks") || sync.pending("user-tasks"),
         )
       ) {

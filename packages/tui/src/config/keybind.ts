@@ -109,6 +109,8 @@ export const Definitions = {
   "session.tree": keybind("none", "Open the session tree"),
   "session.tree.interrupt": keybind("ctrl+d", "Interrupt the selected session or shell command in the session tree"),
   "session.shells": keybind("none", "Open the session tree on its running shell commands"),
+  // ACF CP-ocp-125 4.5c: no default key; ACF's binding is the maintainer's cli.json choice.
+  "session.user_activity": keybind("none", "Open the session tree on User Activity"),
   "session.move": keybind("none", "Manage workspaces"),
   "session.new": keybind("<leader>n", "Create a new session"),
   "session.list": keybind("<leader>l", "List all sessions"),

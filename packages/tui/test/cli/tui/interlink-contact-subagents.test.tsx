@@ -166,7 +166,7 @@ test("a contact's running or asking subagents are listed under it and make it ac
 
   // Reopened, the contacts whose subagents stopped fold again; the running one stays under its contact.
   app.mockInput.pressEscape()
-  await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
   app.mockInput.pressKey("F6")
   const reopened = await app.waitForFrame(
     (frame) => frame.includes("Build lead") && frame.includes("4 inactive sessions"),

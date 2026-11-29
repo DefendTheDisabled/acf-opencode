@@ -15,7 +15,9 @@ import { useTheme } from "../context/theme"
 import { useUpdateNotification } from "../context/update-notification"
 import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
-import { UserTasksCount } from "../component/dialog-user-tasks"
+import { usePendingAsksSource, UserTasksCount } from "../component/dialog-user-tasks"
+import { pendingAsks, useOpenPendingForm, usePendingForms } from "./session/pending-asks"
+import { useConfig } from "../config"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 
 let once = false
@@ -38,6 +40,29 @@ export function Home() {
   // Global MCP elicitations can arrive without a session route, so keep them reachable from Home.
   const currentLocation = () => route.location ?? data.location.default()
   const forms = createMemo(() => data.session.form.list("global", currentLocation()) ?? [])
+  // ACF CP-ocp-123 4.12c: the User Tasks list from home lists every permission request and question, leaving none out; a
+  // permission opens its family's root, and forms open through home's one opener.
+  const config = useConfig().data
+  const asks = createMemo(() =>
+    config.session?.pending_asks !== true
+      ? []
+      : pendingAsks(
+          {
+            sessions: () => data.session.permission.sessions(),
+            list: (id) => data.session.permission.list(id),
+            session: (id) => data.session.get(id),
+            project: (id) => data.project.get(id),
+          },
+          new Set(),
+        ),
+  )
+  const opener = useOpenPendingForm()
+  usePendingAsksSource({
+    asks,
+    forms: usePendingForms(() => []),
+    answer: (ask) => opener.session(ask.request.sessionID),
+    opener,
+  })
   // ACF CP-ocp-104 2.1: whether this composer was given the start-up message. Set after the text is in, so a check
   // never sees the draft empty and takes that for a change.
   const [given, setGiven] = createSignal(false)

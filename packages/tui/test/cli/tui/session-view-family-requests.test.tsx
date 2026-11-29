@@ -63,9 +63,11 @@ test("a deep member's permission and question reach the root view's prompt; othe
   // Opening the window loads the deep member; the view then reads its lists, once.
   for (const _ of [1, 2]) {
     app.mockInput.pressKey("F6")
-    await app.waitForFrame((frame) => frame.includes("Sessions   Shell") && !frame.includes("Loading the family"))
+    await app.waitForFrame(
+      (frame) => frame.includes("Sessions   User Activity   Shell") && !frame.includes("Loading the family"),
+    )
     app.mockInput.pressEscape()
-    await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+    await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
   }
   await wait(() => lists.get(`permission ${grand}`) === 1 && lists.get(`form ${grand}`) === 1)
 

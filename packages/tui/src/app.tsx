@@ -826,11 +826,12 @@ function App() {
         },
       },
       {
-        // ACF CP-ocp-121 C20: offered while the service offers User Tasks (none sent yet: not offered).
+        // ACF CP-ocp-121 C20: offered while the service offers User Tasks (none sent yet: not offered). CP-ocp-123
+        // 4.12c: or while `session.pending_asks` is on, since the same list holds permission requests and questions.
         name: "session.user_tasks",
         title: "User Tasks",
         category: "Session",
-        enabled: () => data.session.userTasks.get().enabled,
+        enabled: () => data.session.userTasks.get().enabled || config.data.session?.pending_asks === true,
         run: () => {
           dialog.replace(() => <DialogUserTasks />)
         },

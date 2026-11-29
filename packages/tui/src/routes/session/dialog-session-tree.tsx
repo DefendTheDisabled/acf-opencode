@@ -36,6 +36,7 @@ import {
   ShellView,
   syncFamilyShells,
   TerminalsView,
+  UserActivityView,
   viewLabel,
   WindowViews,
   type FamilyShell,
@@ -825,6 +826,8 @@ export function DialogSessionTree(
   const terminalCount = () => (props.terminals ? terminals.get(current.sessionID).terminals.length : 0)
   const views = createMemo(() => [
     { id: "sessions" as const, label: viewLabel("sessions", 0) },
+    // ACF CP-ocp-125 4.5b: User Activity, second.
+    { id: "user-activity" as const, label: viewLabel("user-activity", 0) },
     { id: "shell" as const, label: viewLabel("shell", shells().length) },
     ...(props.terminals ? [{ id: "terminals" as const, label: viewLabel("terminals", terminalCount()) }] : []),
   ])
@@ -866,12 +869,13 @@ export function DialogSessionTree(
     ],
   }))
   const viewRow = () => {
+    // DialogSelect's header uses both list insets and reserves the native three-cell "esc" beside titleView.
+    const width = Math.max(0, Math.min(dialogWidth("xlarge"), dimensions().width - 2) - DIALOG_LIST_INSET * 2 - 3)
     const line = openTaskLine(interlink(), undefined, {
       title: (id) => data.session.get(id)?.title ?? contacts.header(id)?.title,
-      // DialogSelect's header uses both list insets and reserves the native three-cell "esc" beside titleView.
-      width: Math.max(0, Math.min(dialogWidth("xlarge"), dimensions().width - 2) - DIALOG_LIST_INSET * 2 - 3),
+      width,
     })
-    const tabs = <WindowViews views={views()} current={shown()} onSelect={setView} />
+    const tabs = <WindowViews views={views()} current={shown()} onSelect={setView} width={width} />
     if (!line || shown() !== "sessions") return tabs
     return (
       <box>
@@ -1038,6 +1042,9 @@ export function DialogSessionTree(
           }}
         />
       </Match>
+      <Match when={shown() === "user-activity"}>
+        <UserActivityView titleView={viewRow()} />
+      </Match>
       <Match when={shown() === "terminals"}>
         <TerminalsView
           titleView={viewRow()}
@@ -1113,6 +1120,8 @@ export function useSessionWindow(input: {
   const commands = () => [
     { title: "Session tree", id: "session.tree", group: "Session", run: () => open() },
     { title: "Shell commands", id: "session.shells", group: "Session", run: () => open("shell") },
+    // ACF CP-ocp-125 4.5c: the window on User Activity.
+    { title: "User Activity", id: "session.user_activity", group: "Session", run: () => open("user-activity") },
     {
       title: "Go to next sibling session",
       id: "session.child.next",

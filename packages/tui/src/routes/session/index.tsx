@@ -89,19 +89,27 @@ import {
   PendingAsksList,
   pendingAsks,
   pendingItems,
-  pendingOption,
   useOpenPendingForm,
   usePendingForms,
+  type PendingAsk,
   type PendingItem,
 } from "./pending-asks"
-import { UserTasksLink, UserTasksList } from "./user-tasks"
+import { UserTaskReplyLine, UserTasksLink, UserTasksList, useUserTaskFormCopy } from "./user-tasks"
 import {
   DialogUserTasks,
   useGoToUserTask,
   useListedUserTaskCall,
+  usePendingAsksSource,
   useOpenUserTasks,
 } from "../../component/dialog-user-tasks"
-import { USER_TASKS_COMPACT_HEIGHT, userTaskLanding, userTaskLandingNotice } from "../../util/user-tasks"
+import {
+  USER_TASKS_COMPACT_HEIGHT,
+  userTaskAnswerLine,
+  userTaskAnswerMark,
+  userTaskLanding,
+  userTaskLandingNotice,
+  userTaskQuestionLines,
+} from "../../util/user-tasks"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
@@ -305,24 +313,44 @@ export function Session(props: {
       own,
     )
   })
-  // ACF: the questions (forms) waiting outside the sessions whose forms this view shows; the notice banner and the
-  // pending-asks command both read this.
+  // ACF: the questions (forms) waiting outside the sessions whose forms this view shows, as the notice banner lists
+  // them; the pending-asks command shares their eligibility and also counts a listed User Task's form (below).
   const foreignForms = usePendingForms(formMembers)
+  // ACF CP-ocp-123 4.12d: the command counts a listed User Task's waiting form, which the banner shows as its ◇ row.
+  const waitingForms = usePendingForms(formMembers, { shown: false })
   const openForm = useOpenPendingForm()
   const [answering, setAnswering] = createSignal<string>()
   // Gone once the question is answered anywhere, or once it becomes this view's own.
   const answeringAsk = createMemo(() => foreignAsks().find((ask) => ask.request.id === answering()))
   // ACF CP-ocp-121 C19: the service's open User Tasks, kept in step by the application (app.tsx); "go to message"
-  // follows one and opens its session at its message.
+  // opens a task's session at its message.
   const userTasks = useOpenUserTasks()
   const userTaskListed = useListedUserTaskCall()
   const goToUserTask = useGoToUserTask()
+  // ACF CP-ocp-123 4.12b: reply mode, entered when "go to message" lands on a task that is not waiting. Each entry gets
+  // a new token, so a late outcome of an earlier answer cannot end a newer reply.
+  const [replying, setReplying] = createSignal<{ taskID: string; subject: string; token: number }>()
+  let replyToken = 0
+  const leaveReply = () => setReplying(undefined)
+  // ACF CP-ocp-123 4.12c: every explicit choice in the view wins over a question still finding its family's root.
+  const chooseAsk = (ask: PendingAsk) => {
+    openForm.invalidate()
+    setAnswering(ask.request.id)
+  }
+  const chooseUserTask = (task: AcfUserTasks.Task) => {
+    openForm.invalidate()
+    goToUserTask(task)
+  }
+  // The User Tasks list opened from this view lists the banner's own sets and answers through this view's opener.
+  usePendingAsksSource({ asks: foreignAsks, forms: foreignForms, answer: chooseAsk, opener: openForm })
   // ACF: as permissions above, then the location's global forms.
   const forms = createMemo(() =>
     formMembers()
       .flatMap((sessionID) => data.session.form.list(sessionID) ?? [])
       .concat(data.session.form.list("global", location()) ?? []),
   )
+  // ACF CP-ocp-123 4.12h: the form shown in the composer's place, with a User Task's explanation sized to the layout.
+  const formCopy = useUserTaskFormCopy(() => forms()[0])
   const pendingUsers = createMemo(() =>
     data.session.pending.list(route.sessionID).flatMap((item) => (item.type === "user" ? [item] : [])),
   )
@@ -344,6 +372,14 @@ export function Session(props: {
   const disabled = createMemo(
     () => promptedPermissions().length > 0 || forms().length > 0 || answeringAsk() !== undefined,
   )
+  // ACF CP-ocp-123 4.12b: reply mode applies only while the composer's own Prompt is the one shown.
+  const activeReply = createMemo(() => {
+    const value = replying()
+    const current = session()
+    if (!value || disabled() || !current || current.parentID) return undefined
+    if (currentLocation.error?.location.directory === current.location.directory) return undefined
+    return value
+  })
 
   const renderer = useRenderer()
   const dimensions = useTerminalDimensions()
@@ -1004,29 +1040,19 @@ export function Session(props: {
       return { composer: appendToSessionPrompt(sessionID, restored, renderer.widthMethod) }
     })
   const openPendingAsks = () => {
-    const items = pendingItems(foreignAsks(), foreignForms())
+    const items = pendingItems(foreignAsks(), waitingForms())
     if (items.length === 0) {
       toast.show({ message: "No questions waiting", variant: "info", duration: 3000 })
       return
     }
     // A permission is answered here; a question opens its family's root view, as its notice banner row does.
-    const open = (item: PendingItem) =>
-      item.type === "permission" ? setAnswering(item.ask.request.id) : openForm(item.form)
+    const open = (item: PendingItem) => (item.type === "permission" ? chooseAsk(item.ask) : openForm(item.form))
     if (items.length === 1) {
       open(items[0]!)
       return
     }
-    dialog.replace(() => (
-      <DialogSelect
-        title="Pending questions"
-        options={items.map(pendingOption)}
-        onSelect={(option) => {
-          const item = items.find((entry) => pendingOption(entry).value === option.value)
-          if (item) open(item)
-          dialog.clear()
-        }}
-      />
-    ))
+    // ACF CP-ocp-123 4.12c: otherwise the one User Tasks list.
+    dialog.replace(() => <DialogUserTasks />)
   }
   const openQueuedPrompts = () =>
     dialog.replace(() => (
@@ -1225,6 +1251,11 @@ export function Session(props: {
       const token = ++messageRoute
       const routed = route.sessionID
       const partID = route.partID
+      // ACF CP-ocp-123 4.12b: read with the message and cleared by the same replacement, so neither clears the other.
+      // A message route without a listed task to answer ends any reply mode.
+      const reply = route.reply
+      const task = reply === undefined ? undefined : userTasks().find((item) => item.id === reply && !item.waiting)
+      setReplying(task ? { taskID: task.id, subject: task.subject, token: ++replyToken } : undefined)
       // The initial position is this message's, not the session's saved place.
       restored = true
       navigate({ type: "session", sessionID: routed, ...(route.prompt ? { prompt: route.prompt } : {}) })
@@ -2007,7 +2038,15 @@ export function Session(props: {
             <Show when={session()?.parentID}>
               <SubagentHeader sessionID={route.sessionID} width={contentWidth()} />
             </Show>
-            <box flexGrow={1} minHeight={0} position="relative">
+            <box
+              flexGrow={1}
+              minHeight={0}
+              position="relative"
+              // ACF CP-ocp-123 4.12h: the transcript's height is the space a User Task form's explanation may use.
+              onSizeChange={function (this: BoxRenderable) {
+                formCopy.transcript(this.height)
+              }}
+            >
               <scrollbox
                 ref={(r) => {
                   scroll = r
@@ -2084,7 +2123,7 @@ export function Session(props: {
               <PendingAsksList
                 asks={foreignAsks().filter((ask) => ask.request.id !== answering())}
                 forms={foreignForms()}
-                onSelect={(ask) => setAnswering(ask.request.id)}
+                onSelect={chooseAsk}
                 openForm={openForm}
               />
               {/* ACF CP-ocp-121 C19: open User Tasks, of other sessions and of this one. While a permission or form
@@ -2099,11 +2138,15 @@ export function Session(props: {
                   promptedPermissions().length > 0 ||
                   forms().length > 0
                 }
-                onSelect={goToUserTask}
+                onSelect={chooseUserTask}
                 onOpen={() => dialog.replace(() => <DialogUserTasks />)}
               />
               <Show when={!disabled() && queuedPrompts().length > 0}>
                 <QueuedPromptDock prompts={queuedPrompts()} onOpen={openQueuedPrompts} />
+              </Show>
+              {/* ACF CP-ocp-123 4.12b: the task the composer answers. */}
+              <Show when={activeReply()}>
+                {(reply) => <UserTaskReplyLine subject={reply().subject} onLeave={leaveReply} />}
               </Show>
               <Slot path="session.composer.top" input={{ sessionID: route.sessionID }} />
               <Switch>
@@ -2137,7 +2180,20 @@ export function Session(props: {
                       const form = forms()[0]
                       return form ? (
                         <InteractivityProvider enabled={!sessionWindow.isOpen()}>
-                          <FormPrompt form={form} />
+                          {/* ACF CP-ocp-123 4.12h: a User Task's form shows as much of its explanation as fits;
+                              still keyed by the form's ID, so only its description changes. */}
+                          <box
+                            onSizeChange={function (this: BoxRenderable) {
+                              formCopy.box(form.id, this.width)
+                            }}
+                          >
+                            <FormPrompt
+                              form={(() => {
+                                const copy = formCopy.form()
+                                return copy?.id === form.id ? copy : form
+                              })()}
+                            />
+                          </box>
                         </InteractivityProvider>
                       ) : null
                     }}
@@ -2167,6 +2223,14 @@ export function Session(props: {
                       return mutatePending("steer", next.id)
                     }}
                     sessionID={route.sessionID}
+                    answer={(() => {
+                      const reply = activeReply()
+                      return reply ? { taskID: reply.taskID, token: reply.token } : undefined
+                    })()}
+                    onAnswered={(token) => {
+                      if (replying()?.token === token) setReplying(undefined)
+                    }}
+                    onLeaveReply={leaveReply}
                   />
                 </Match>
               </Switch>
@@ -2991,6 +3055,7 @@ function UserMessage(props: { message: SessionMessageUser }) {
   const delivery = createMemo(() => ctx.pendingDelivery(props.message.id))
   const dialog = useDialog()
   const renderer = useRenderer()
+  const answers = createMemo(() => AcfOrigin.read(props.message.metadata)?.answers)
 
   const updatePendingSteer = async (action: "queue" | "cancel") => {
     if (await ctx.mutatePending(action, props.message.id)) dialog.clear()
@@ -3088,6 +3153,10 @@ function UserMessage(props: { message: SessionMessageUser }) {
                 }}
               </For>
             </box>
+          </Show>
+          {/* ACF CP-ocp-123 4.12i: an answer to a User Task names it, from its row's stamped link. */}
+          <Show when={answers()}>
+            {(link) => <text fg={theme.text.muted}>{userTaskAnswerMark(link().subject)}</text>}
           </Show>
           {/* ACF CP-ocp-070 (UI-19): when it was sent; a queued or steering prompt is not sent yet. */}
           <Show when={config.data.session.timestamps === "show" && !delivery()}>
@@ -3402,6 +3471,11 @@ function GenericTool(props: ToolProps) {
     return subject === "" ? undefined : subject
   })
   const userBody = createMemo(() => (userTask() ? inputText("prompt")?.trim() || undefined : undefined))
+  // ACF CP-ocp-123 4.12f: its questions, read only, under the explanation; and a waiting task's answer once given.
+  const userQuestions = createMemo(() => (userTask() ? userTaskQuestionLines(props.input.questions) : []))
+  const userAnswer = createMemo(() =>
+    userTask() ? userTaskAnswerLine(props.metadata.answer, props.input.questions) : undefined,
+  )
   // Open unless the reader closed it: a click on the row collapses or reopens this body only, whatever
   // `session.notices` says. The row has no raw-input expansion, which would repeat `prompt`. The flag lives in the
   // session's disclosure store under this call's own key, so it survives the row being drawn again (a rebuild, or
@@ -3452,6 +3526,22 @@ function GenericTool(props: ToolProps) {
             flexShrink={0}
           >
             <AssistantMarkdown content={body()} streaming={loading()} />
+          </box>
+        )}
+      </Show>
+      <Show when={bodyOpen() && userQuestions().length > 0}>
+        <box
+          id={`user-task-questions-${props.messageID}-${props.part.id}`}
+          paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}
+          flexShrink={0}
+        >
+          <For each={userQuestions()}>{(line) => <text fg={theme.text.muted}>{line}</text>}</For>
+        </box>
+      </Show>
+      <Show when={userAnswer()}>
+        {(line) => (
+          <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH} flexShrink={0}>
+            <text fg={theme.text.base}>{line()}</text>
           </box>
         )}
       </Show>

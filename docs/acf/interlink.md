@@ -56,17 +56,132 @@ stopped, its work undone or OpenCode restarted.
 ## User Tasks
 
 User Tasks are off unless `interlink.user_tasks` is `true`, and they need Interlink on; ACF's example configuration
-turns them on. When a primary agent needs the user's attention, it can assign the user a task asynchronously and keep
-working; `interlink` permission rules for `@user` set which agents may (ACF's example configuration allows its
-Principal). The full TUI (OpenCode's full-screen terminal interface; not `opencode mini`, its minimal interactive
-interface, or the web app) shows your pending User Tasks: a count on the home screen, and rows in the notice banner
-above each session's prompt for the open tasks of other sessions and of that session. The User Tasks list opens from the
-command palette's *User Tasks* entry, which appears once a User Task has been sent on the service, or a key you bind to
-the `session.user_tasks` command (none is bound by default), which a plugin can also offer, for example as a side-panel
-link. Choosing a task in the notice banner or in the list opens the session containing it at its **Interlink: User Task
-to the user** entry, with the agent's full explanation directly below it for immediate review. Once the service records
-your choice, the next message it accepts from the full TUI or Mini composer in that same session completes the task,
-whatever the message says, if the task is still open and User Tasks are on in that session's project; so a task chosen
-in the full TUI can be answered from Mini. Without a recorded choice, a message completes no task. Automatically sent
-start-up text, `opencode run` and the full TUI's automatic resend after *Subscribe* in its *Free limit reached* dialog
-never complete one. The agent that assigned a task can also cancel it.
+turns them on. When a primary agent needs a decision or input from you, it sends a User Task; `interlink` permission
+rules for `@user` set which agents may (ACF's example configuration allows its Principal). Subagents cannot send them.
+Where User Tasks are on, agents there do not have OpenCode's own question tool: a User Task does its work, so the agent
+has one way to ask you rather than two.
+
+A User Task is sent in one of two ways, and the agent chooses:
+
+- **It waits** (`async: false`), when its next step needs your answer. The task's form takes the prompt's place in its
+  session, as a question does, and also appears in the other OpenCode clients (`opencode mini`, the web app, and editors
+  connected over ACP) as a question. Its title is the task's subject. Its first field carries the agent's explanation,
+  and, if the agent offered choices, its questions follow, each with a typed answer of your own as well. When you answer
+  on the form, the agent gets your answer and the task is done. When you leave the form (Esc), or a client that cannot
+  show forms (such as `opencode run`) cancels it, the agent is told the wait ended without an answer and goes on; the
+  task stays open, and you can answer it later as below. In the full TUI, a form whose explanation is too long for the
+  space left shows its beginning and a line pointing to the call above it when there is room for them, and otherwise
+  the question alone; the call always holds the full text.
+- **It doesn't wait** (the default). The agent goes on working, and the task stays open until you answer it or the agent
+  cancels it.
+
+The full TUI (OpenCode's full-screen terminal interface; not `opencode mini`, its minimal interactive interface, or the
+web app) shows your open User Tasks: a count on the home screen, and rows in the notice banner above each session's
+prompt for the open tasks of other sessions and of that session, a waiting task marked `waiting`. The *User Tasks* list
+holds them all under *Pending*; with `session.pending_asks` on in `cli.json`, *Pending* also lists, after them, the
+pending permission requests and then the questions the banner covers: a request put to you is a task for you as well.
+Each row is two lines. The first is the banner's own mark (`◇` a User Task, `△` a permission request, `?` a question)
+and what it asks. The second, muted, is for a User Task `sent <time> · <age> ago`, with `· waiting` while its form
+waits, then the session it was sent from: its title, or, when another listed session has the same title or it has
+none, its title with its project and the end of its ID. `<time>` is as the transcript's message footers show a time:
+the clock today, else the clock and the date. Permission requests and questions carry no time, so their second line is
+where they wait. It opens from the command palette's *User Tasks* entry, which appears once a User Task has
+been sent on the service or while `session.pending_asks` is on, or from a key you bind to the `session.user_tasks`
+command (none is bound by default), which a plugin can also offer, for example as a side-panel link; *Answer pending
+questions* opens it too when more than one item is waiting.
+
+Choosing a task in the notice banner or in the list opens the session containing it at its **Interlink: User Task to the
+user** entry, with the agent's full explanation directly below it. A waiting task opens with its form. Any other open
+task puts that session's prompt in reply mode: a line above the prompt reads `↳ Replying to User Task: <subject> · Esc
+to leave`, and the next message you send there, with any files you attach, is your answer. Esc leaves reply mode, and a
+second Esc then works as usual. Shell commands (`!`) and slash commands run as usual in reply mode and do not answer
+the task. Your answer appears in the session marked `◇ Answer to User Task "<subject>"`, and the agent sees it labelled
+as the answer to that task. An answer sent while the agent is busy is accepted and reaches the agent as any message
+sent then would.
+
+An answer is refused, and the draft is kept, when the task is waiting on its form, already closed or answered, or its
+session archived or gone, when the answer is empty, or when an undo you have staged would remove the task's call. Two
+answers sent at once, for example from two windows, can both be accepted; each is then linked to the task, and the
+later one may reach the agent first. Withdrawing a queued answer, or undoing a delivered one, reopens the task unless
+another answer to it remains, its call has been undone, or the agent has closed it; a task whose session is archived
+stays out of the list. Only the full TUI enters reply mode; Mini and the web app show a waiting task's form but not the
+other open tasks. The agent that assigned a task can also cancel it.
+
+Upgrading from the previous version: its TUI's way of answering (choosing a task, then sending any message) does not
+work with this Core, and this TUI's reply mode does not work with the previous Core; update both together. Tasks open
+before the update stay open and can be answered in reply mode.
+
+### Completed
+
+The *User Tasks* list ends with a section, *Completed*: up to 10 User Tasks that have ended, of sessions that still
+exist and are not archived, newest first. Each row's second line says how the task ended, when (`<time>` as above) and
+how long ago, then its session:
+
+- `answered <time> · <age> ago`: answered by a message, at its delivery;
+- `answer queued <time> · <age> ago`: the answer still waits in its session's queue, at the time it was queued;
+- `answered on the form <time> · <age> ago`;
+- `cancelled by the agent <time> · <age> ago`: the agent closed it;
+- `cancelled by undo`: its call was undone. No record says when, so these rows come after the others.
+
+Choosing a row opens its session at the agent's call, which shows the call and its explanation, and never enters reply
+mode; a row cancelled by undo cannot be opened. The section reads the same records as the open tasks above it, in the same read, so
+a task is never in both. To find them it reads at most the 500 most recently closed tasks, and ranks those by when each
+really ended (an agent can close a task while your answer to it is being prepared; the task then reads answered, at the
+answer's time). So when many of those 500 belong to archived or deleted sessions, the section shows fewer than 10, and a
+task closed before them and answered later is missed. The list's response (`GET /api/experimental/interlink/user-tasks`)
+carries the section as `recent`.
+
+### User Activity
+
+The Sessions window has a view, *User Activity*, between *Sessions* and *Shell*. The palette's *User Activity*, or a key
+bound to the `session.user_activity` command (none is bound by default), opens the window on it; so does Tab in the
+window. It lists, newest first, the messages you typed in the full TUI or `opencode mini` and your answers on User Task
+forms, across every session on the service.
+
+Each entry's first line is when it was delivered, as the transcript's footers show a time, and how long ago
+(`2:05 PM · 12m ago`), then its session's title, project and agent as they are now (a
+session renamed, moved or switched to another agent since shows its new ones), then `archived`, `subagent session` or
+`via /<command>` where they apply. Below it: `◇ Answer to User Task "<subject>"` when the message answered one,
+including answers sent under the previous version of User Tasks, which are found by their stored link, or
+`◇ Answered on the form: "<subject>"`; the message's first two lines and `+N more lines`; and its files and skills by
+name. → shows the whole message, up to 4,000 characters, as far as the window has room, and ← folds it again; a last
+line, `… the rest opens in the session (Enter)`, says when there is more. Enter opens the session at the message, or at
+the call for a form answer, never in reply mode.
+
+Each request to the service examines at most 1,500 stored messages and 500 User Task rows. That bounds how much one
+request reads while it holds the service, which runs every session on one thread, and the service can run other
+sessions between requests. (On one large history, requests of 2,000 whose records were not in memory took 80-150 ms;
+the limit is set from that cost per record, a fit, not a promise.) So opening the view, *Load older* and *Show newest*
+each make up to 10 requests in turn, reaching back at most 15,000 stored messages, and stop after the page that
+brings the entries found to 20 or more, or at the end of the log; choosing one stops the reads of any chosen before
+it. The last row says *Reading older activity…* meanwhile. *Read back to <time>. Load older* then says how far the
+reads reached. Moving onto that row reads on only when the last action found entries,
+counting from its latest restart if a changed record sent it back to the top, or when the last refresh that changed the
+list found some; Enter always does. *No older recorded activity* marks the end.
+
+While the view shows only what it read on opening, it reads that again, with the same limits, shortly after any
+message is delivered in any session, after an undo is staged, cleared or committed, after a session is renamed, moved,
+archived, unarchived, deleted or switched to another agent, when a User Task changes, and on a reconnect; it shows the
+result once that is complete. If those reads fail, the view says so; if they stop short, after a changed record sent
+them back to the top, the list stays as it was. Either way the next change reads again. With older entries loaded by
+*Load older*, it shows *Newer activity may be listed · Show newest* instead, and reads nothing until you choose it.
+
+Like the list, the view reads the stored records on each request, and nothing is copied into a separate store, so undo,
+delete, fork and archive need no repair: an undone message leaves the log as it leaves the transcript, the copies a fork
+or a context handover makes are not listed twice, and an archived session's entries stay, marked. With the service's
+Interlink off, the view says `User Activity is off on this service.`
+
+A message is listed as yours when its stored origin says the full TUI or Mini sent it (origin kind `user`). That is a
+recorded fact about the message, not proof of who typed it: a local program that sends the terminal's client header is
+recorded the same way. The view misses:
+
+- what you type in a project where Interlink is off, since no origin is recorded there;
+- what you type in the web app or an editor connected over ACP;
+- everything from before origins were recorded, including sessions imported from v1;
+- answers sent under the previous version of User Tasks whose message no longer exists (withdrawn, undone or deleted).
+
+Other clients read the same log from `GET /api/experimental/interlink/user-activity?cursor=&limit=` (`limit` 1 to 50,
+default 50). It answers `{ status: "page", entries, cursor?, through?, more, spent }`; `{ status: "reload" }` for a
+cursor that does not decode or whose boundary no longer matches, meaning read the first page again; or
+`{ status: "disabled" }` while the service's Interlink is off. It activates no project, and `spent` counts the read's
+work against its limits.

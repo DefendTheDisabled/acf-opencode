@@ -6,6 +6,7 @@ import { sql } from "drizzle-orm"
 import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core"
 import { Effect } from "effect"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
+import type { Form } from "@opencode/schema/form"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import type { Database } from "../../../database/database.js"
@@ -33,10 +34,13 @@ export const UserTaskTable = sqliteTable(
     sender_identity: text({ mode: "json" }).$type<AcfAgentIdentity.Info>(),
     subject: text().notNull(),
     state: text().$type<State>().notNull(),
-    /** When the user last followed it. At most one row per session carries it; active only while that row is open. */
+    /** v0.8's follow time. CP-ocp-123 4.6: no longer read or written, and left in place (schema_version 1). */
     followed_at: integer(),
-    /** The inbox ID of the user's reply that answered it. */
-    answered_by: text().$type<SessionMessage.ID>(),
+    /**
+     * What answered it: the inbox ID of the user's reply (CP-ocp-121 v0.8), or the `frm_` ID of the form a waiting call
+     * was answered on (CP-ocp-123 4.0). The column is unchanged; only its type here is widened to both.
+     */
+    answered_by: text().$type<SessionMessage.ID | Form.ID>(),
     time_created: integer().notNull(),
     time_closed: integer(),
   },
@@ -45,6 +49,8 @@ export const UserTaskTable = sqliteTable(
     index("_acf_user_task_sender_state_idx").on(table.sender_session, table.state),
     index("_acf_user_task_open_idx").on(table.time_created).where(sql.raw("state = 'open'")),
     index("_acf_user_task_answered_idx").on(table.answered_by).where(sql.raw("answered_by IS NOT NULL")),
+    // CP-ocp-125 4.2, 4.3: ended tasks, newest closed first, for History and User Activity's form answers.
+    index("_acf_user_task_closed_idx").on(table.time_closed, table.id).where(sql.raw("time_closed IS NOT NULL")),
   ],
 )
 export type Row = typeof UserTaskTable.$inferSelect
@@ -56,6 +62,8 @@ export const statements: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS _acf_user_task_sender_state_idx ON _acf_user_task(sender_session, state)",
   "CREATE INDEX IF NOT EXISTS _acf_user_task_open_idx ON _acf_user_task(time_created) WHERE state = 'open'",
   "CREATE INDEX IF NOT EXISTS _acf_user_task_answered_idx ON _acf_user_task(answered_by) WHERE answered_by IS NOT NULL",
+  // CP-ocp-125: added to an existing table by the first User Task send that commits after the update (`ensure`).
+  "CREATE INDEX IF NOT EXISTS _acf_user_task_closed_idx ON _acf_user_task(time_closed, id) WHERE time_closed IS NOT NULL",
 ]
 
 /**
