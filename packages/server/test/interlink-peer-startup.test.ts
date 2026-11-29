@@ -98,7 +98,7 @@ check(
     const original = f.reference()
     const file = (name: string) => path.join(f.target.state, name)
     const local = file("service-local.json")
-    const ended = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore" })
+    const ended = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore", windowsHide: true })
     await ended.exited
     const recorded = (pid: number, extra = "") => JSON.stringify({ url: "http://127.0.0.1:1", pid }) + extra
     const refused = async (name: string) => {
@@ -113,7 +113,8 @@ check(
     // Invalid: the recorded process is alive.
     await fs.writeFile(local, recorded(process.pid))
     await refused("service-local.json")
-    // Invalid, and not the same: each names the gone process, but is not a registration Core can judge.
+    // Invalid, and not the same: present, but not a registration Core can judge as gone. Each file form names the
+    // gone process; the folder has no content, and the last case names a process that is not queried.
     const unjudged: [string, () => Promise<void>][] = [
       ["a folder", () => fs.mkdir(local)],
       ["over 64 KiB", () => fs.writeFile(local, recorded(ended.pid, " ".repeat(64 * 1024)))],
@@ -145,6 +146,10 @@ check(
     // Valid but different: every registration found records a gone process. Disable, then enable, proceed, and the
     // registrations are left as they were for the next native start.
     await fs.rm(file("service-other.json"))
+    expect([await registrationLiveness(local), await registrationLiveness(file("service.json"))]).toEqual([
+      "dead",
+      "dead",
+    ])
     const marker = (await startup.recover("disable-startup", f.target, true))!
     expect(marker.kind).toBe("disabled-startup")
     expect(await startup.recover("enable-startup", f.target, true)).toMatchObject({ type: "enabled" })
@@ -153,6 +158,51 @@ check(
       recorded(ended.pid),
       recorded(ended.pid),
     ])
+  },
+)
+
+check(
+  "N-T-STARTUP-RECOVERY: a gone-process verdict holds only for the registration still at its path; an unobservable path is not absence",
+  async (f) => {
+    const local = path.join(f.target.state, "service-local.json")
+    const ended = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore", windowsHide: true })
+    await ended.exited
+    const recorded = (pid: number) => JSON.stringify({ url: "http://127.0.0.1:1", pid })
+    const api = await instrument(f.root)
+    const guard = () => api.sut.requireNoRegistration(f.target.state, f.target.registrations)
+    // Valid: the crashed service's registration, unchanged through the check, passes.
+    await fs.writeFile(local, recorded(ended.pid))
+    expect(await registrationLiveness(local)).toBe("dead")
+    await guard()
+    // Invalid: after the verdict on the judged file, another registration is published at the path by rename, as a
+    // service publishes its own. Each replacement also records a process: one live, one gone as well. Either way the
+    // verdict was about the file it displaced, so the check refuses.
+    for (const replacement of [process.pid, ended.pid]) {
+      await fs.writeFile(local, recorded(ended.pid))
+      let seen = 0
+      api.cuts.beforeLstat = async (target: string) => {
+        if (target !== local || ++seen !== 2) return
+        const staged = path.join(f.root, "Fixture-replacement.json")
+        await fs.writeFile(staged, recorded(replacement))
+        await fs.rename(staged, local)
+      }
+      await expect(guard()).rejects.toThrow(
+        `The target's service registration ${JSON.stringify(local)} is present, and the process it records is not proved gone`,
+      )
+      expect(seen).toBe(2) // The replacement was made after the verdict, before the second look.
+    }
+    api.cuts.beforeLstat = undefined
+    // Invalid, and not the same: the path itself cannot be observed. Neither absence nor a gone process is established.
+    api.cuts.beforeLstat = (target: string) => {
+      if (target === local) throw Object.assign(new Error("Fixture"), { code: "EACCES" })
+    }
+    await expect(guard()).rejects.toThrow(
+      `The target's service registration path ${JSON.stringify(local)} could not be observed (EACCES), so neither its absence nor a gone process could be established`,
+    )
+    // Valid but different: the path is observed missing. That is absence.
+    api.cuts.beforeLstat = undefined
+    await fs.rm(local)
+    await guard()
   },
 )
 
@@ -352,12 +402,16 @@ async function instrument(root: string) {
     export async function open(...args) { opens.push(args[0]); await cuts.open?.(...args); return fs.open(...args) }
     export async function rename(...args) { await cuts.beforeRename?.(...args); await fs.rename(...args); await cuts.afterRename?.(...args) }
     export async function link(...args) { await cuts.beforeLink?.(...args); return fs.link(...args) }
+    export async function lstat(...args) { await cuts.beforeLstat?.(...args); return fs.lstat(...args) }
   `,
   )
   const controls = (await import(pathToFileURL(fsFile).href)) as {
     readonly opens: string[]
     readonly cuts: Partial<
-      Record<"open" | "beforeRename" | "afterRename" | "beforeLink", (from: string, to: string) => void | Promise<void>>
+      Record<
+        "open" | "beforeRename" | "afterRename" | "beforeLink" | "beforeLstat",
+        (from: string, to: string) => void | Promise<void>
+      >
     >
   }
   const sut = (await import(pathToFileURL(script).href)) as typeof startup

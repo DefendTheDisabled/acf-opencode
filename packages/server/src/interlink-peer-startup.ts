@@ -181,12 +181,27 @@ export async function observe(
   }
 }
 
+// A registration path's identity as lstat sees it, without opening it. A rename over it (as a service publishes its
+// registration) or a rewrite in place changes it.
+async function observed(file: string) {
+  try {
+    const seen = await lstat(file, { bigint: true })
+    const key = [seen.dev, seen.ino, seen.size, seen.mtimeNs, seen.ctimeNs, seen.birthtimeNs].join(":")
+    return { type: "present", key } as const
+  } catch (error) {
+    if (code(error) === "ENOENT") return { type: "absent" } as const
+    return { type: "unobserved", code: code(error) ?? "error" } as const
+  }
+}
+
 // All names are direct children of the exact canonical state root. Every channel's registration found there counts,
 // not only the named channel's, so a wrong channel operand cannot hide a live service of the home's actual channel.
 // A present one passes only when Core's reader proves the process it records is gone, as a crashed service leaves it.
-// This module never opens registration content; the reader does, and returns nothing from it but that answer. "dead"
-// says only that the recorded process is gone, not that no other service is running or starting: the escape's
-// stopped-home attestation, and the helper's home lease and rechecks, cover that.
+// This module never opens registration content; the reader does, and returns nothing from it but that answer. That
+// answer is about the file the reader read, so the same file must still be at the path when it returns: a service
+// that published its own registration there meanwhile may have displaced, and outlived, the one judged. "dead" says
+// only that the recorded process is gone, not that no other service is running or starting: the escape's stopped-home
+// attestation, and the helper's home lease and rechecks, cover that.
 export async function requireNoRegistration(state: string, names: RecoveryTarget["registrations"]) {
   const registration = /^service(?:-[A-Za-z0-9._-]+)?\.json$/
   if (!names.length || names.some((name) => !registration.test(name)))
@@ -198,11 +213,18 @@ export async function requireNoRegistration(state: string, names: RecoveryTarget
   const listed = new RegExp(registration.source, process.platform === "win32" ? "i" : "")
   for (const name of new Set([...names, ...found.filter((entry) => listed.test(entry))])) {
     const file = path.join(state, name)
-    const present = await exists(file).catch(() => true)
-    // The reader never rejects: anything it cannot judge is "unknown", which refuses.
-    if (present && (await registrationLiveness(file)) !== "dead")
+    const before = await observed(file)
+    if (before.type === "absent") continue
+    if (before.type === "unobserved")
       throw new OperatorError(
-        `The target's service registration ${JSON.stringify(file)} is present, and the process it records is not proved gone, so this home is not proved stopped. If its service is running, stop it through its own lifecycle procedure, then retry; this helper stops nothing and removes no registration. A registration it cannot judge (not a regular file, unreadable, not in a registration's shape, or naming a process this account may not query) refuses the same way: check that file and its service by hand.`,
+        `The target's service registration path ${JSON.stringify(file)} could not be observed (${before.code}), so neither its absence nor a gone process could be established and this home is not proved stopped. Check that path and its service by hand, then retry; this helper stops nothing and removes no registration.`,
+      )
+    // The reader never rejects: anything it cannot judge is "unknown", which refuses.
+    const dead = (await registrationLiveness(file)) === "dead"
+    const after = dead ? await observed(file) : undefined
+    if (!dead || after?.type !== "present" || after.key !== before.key)
+      throw new OperatorError(
+        `The target's service registration ${JSON.stringify(file)} is present, and the process it records is not proved gone, so this home is not proved stopped. If its service is running, stop it through its own lifecycle procedure, then retry; this helper stops nothing and removes no registration. A registration it cannot judge (not a regular file, unreadable, not in a registration's shape, naming a process this account may not query, or replaced while it was judged) refuses the same way: check that file and its service by hand.`,
       )
   }
 }

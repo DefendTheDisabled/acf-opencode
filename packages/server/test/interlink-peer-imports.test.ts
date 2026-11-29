@@ -36,14 +36,17 @@ describe("issuer reachability", () => {
     const runtime = ["store.ts", "store.win32.ts", "store.posix.ts", "bootstrap.ts", "transport.ts", "identity.ts"].map(
       (name) => `${network}${name}`,
     )
-    const startup = await bundleInputs("packages/server/src/interlink-peer-startup.ts")
+    const pure = await bundle("packages/server/src/interlink-peer-startup.ts")
+    const startup = pure.inputs
     // The pure entry: node built-ins, type imports and Core's registration reader only, not even N's text. The reader
     // is the client package's file-system-only module (no service runtime, database or FFI), pinned by the client's
-    // own import-boundary test; here the whole graph is exactly the two files.
+    // own import-boundary test; here the whole graph is exactly the two files, and what they leave outside the bundle
+    // is exactly these Node built-ins (no `bun:ffi`, `bun:sqlite` or other runtime module).
     expect(startup.toSorted()).toEqual([
       "packages/client/src/service-liveness.ts",
       "packages/server/src/interlink-peer-startup.ts",
     ])
+    expect(pure.external).toEqual(["crypto", "fs", "fs/promises", "path", "timers/promises"])
     expect(reached(startup)).toEqual([])
     const handle = await bundleInputs("packages/server/src/interlink-peer-handle.ts")
     expect(handle.filter((file) => runtime.includes(file))).toEqual([])
@@ -77,7 +80,7 @@ describe("issuer reachability", () => {
   })
 })
 
-async function bundleInputs(entrypoint: string) {
+async function bundle(entrypoint: string) {
   const temporary = await mkdtemp(path.join(import.meta.dir, ".import-boundary-"))
   const metafile = path.join(temporary, "meta.json")
   try {
@@ -104,11 +107,26 @@ async function bundleInputs(entrypoint: string) {
       new Response(child.stderr).text(),
     ])
     if (exitCode !== 0) throw new Error(stdout + stderr)
-    const metadata = await Bun.file(metafile).json()
-    return Object.keys(metadata.inputs).map((input) =>
-      path.relative(root, path.resolve(root, input)).replaceAll(path.sep, "/"),
-    )
+    const metadata: { inputs: Record<string, { imports: Array<{ path: string; external?: boolean }> }> } =
+      await Bun.file(metafile).json()
+    return {
+      inputs: Object.keys(metadata.inputs).map((input) =>
+        path.relative(root, path.resolve(root, input)).replaceAll(path.sep, "/"),
+      ),
+      // Imports left outside the bundle: Node built-ins (reported without their `node:` prefix) and Bun's own modules.
+      external: Array.from(
+        new Set(
+          Object.values(metadata.inputs).flatMap((input) =>
+            input.imports.filter((item) => item.external).map((item) => item.path),
+          ),
+        ),
+      ).sort(),
+    }
   } finally {
     await rm(temporary, { recursive: true, force: true })
   }
+}
+
+async function bundleInputs(entrypoint: string) {
+  return (await bundle(entrypoint)).inputs
 }

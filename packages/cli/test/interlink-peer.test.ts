@@ -17,6 +17,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 // The helper's own test wrapper of its store (the labelled Windows walk stub); the CLI imports no Core module itself.
 import { peerStore } from "../../server/test/fixture/interlink-peer-store"
+import { registrationLiveness } from "@opencode/client/service-liveness"
 
 const windows = process.platform === "win32"
 const { run } = await import("../script/interlink-peer")
@@ -294,10 +295,11 @@ check(
     await unchanged(original)
     // Valid: a crashed service's registration, whose recorded process is gone, stays where it is; with nothing else
     // resolvable, disable, then enable.
-    const ended = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore" })
+    const ended = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore", windowsHide: true })
     await ended.exited
     const crashed = JSON.stringify({ url: "http://127.0.0.1:1", pid: ended.pid })
     await writeFile(registration, crashed)
+    expect(await registrationLiveness(registration)).toBe("dead")
     expect(await run(escape("disable-startup"))).toMatchObject({
       format: 1,
       kind: "disabled-startup",
