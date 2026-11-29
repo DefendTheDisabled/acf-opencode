@@ -2631,7 +2631,9 @@ test("T9: every trigger rereads; a staged undo drops a shown entry, a rename and
   )
   expect(frame).not.toContain("Undone later")
   expect(frame).toMatch(/"Renamed far" .*· plan/)
-})
+  // Eleven triggers, each waiting out the 750 ms refresh delay before its reread, take about ten seconds; the test
+  // carries the package script's 30 s budget itself, so a direct `bun test` of this file does not time it out at 5 s.
+}, 30_000)
 
 /** Waits until no read has started for a second, longer than the refresh deadline: none is in flight or armed. */
 async function quiet(app: App, reads: () => number) {
