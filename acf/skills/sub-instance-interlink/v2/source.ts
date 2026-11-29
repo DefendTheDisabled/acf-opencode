@@ -371,7 +371,7 @@ export function checkNativeBun(packageManager: unknown, actual: string, quiet = 
 }
 
 export async function validateBuild(directory?: string, selected?: LaunchDescription, options?: { quietBunNote?: boolean }): Promise<Build> {
-  const launch = selected ?? captureLaunch(scratchRoot())
+  const launch = selected ?? captureLaunch(await scratchRoot())
   await assertCreatingDriver(launch)
   demand(exactPath(await realpath(process.execPath), await authorityPath(launch.bun)) && Bun.version === launch.bunVersion, "launch must use its recorded canonical Bun executable/version")
   const driver = await authorityPath(launch.driver), root = resolve(dirname(driver), "..", "..", "..")

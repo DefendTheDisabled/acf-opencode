@@ -39,7 +39,7 @@ beforeAll(() => {
   // fixture variables).
   commits.F = c.build("F", BASE, undefined, (root) => fs.writeFileSync(path.join(root, ".fixture-control.json"), JSON.stringify({ F: { serve: "nopid:0" } })))
   git(c.root, "branch", "smokebad", commits.F)
-  // G and H: releases that bundle skills (acf/skills), as builds from aed29f045b on do.
+  // G and H: releases that bundle skills (acf/skills), as builds from e873a4fd88 on do.
   commits.G = c.build("G", BASE, "v1.0.0-acf.3", (root) => {
     fs.mkdirSync(path.join(root, "acf", "skills", "sub-instance-interlink"), { recursive: true })
     fs.writeFileSync(path.join(root, "acf", "skills", "sub-instance-interlink", "SKILL.md"), "---\nname: sub-instance-interlink\ndescription: fixture\n---\n")
@@ -55,11 +55,17 @@ beforeAll(() => {
   git(c.root, "branch", "preload", commits.P)
   commits.Q = c.build("Q", BASE, undefined, (root) => cliBunfig(root, 'smol = true\npreload = ["./fixture-preload.ts"]\n'))
   git(c.root, "branch", "badbunfig", commits.Q)
+  // S: a build whose own service stop refuses, as OpenCode's does on Linux without lsof (Q's bunfig.toml removed).
+  commits.S = c.build("S", BASE, undefined, (root) => {
+    fs.rmSync(path.join(root, "packages", "cli", "bunfig.toml"), { force: true })
+    fs.writeFileSync(path.join(root, ".fixture-control.json"), JSON.stringify({ S: { stop: "refuse" } }))
+  })
+  git(c.root, "branch", "stopfail", commits.S)
   // Builds declaring another Bun than the one running the tests (the last builds: each rewrites package.json).
   for (const [name, version] of Object.entries(BUNS))
     if (version) {
       c.build(`bun-${name}`, BASE, undefined, (root) => {
-        // Q's packages/cli/bunfig.toml is still in the working tree; these builds are otherwise like A.
+        // A packages/cli/bunfig.toml may still be in the working tree; these builds are otherwise like A.
         fs.rmSync(path.join(root, "packages", "cli", "bunfig.toml"), { force: true })
         fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "fixture", private: true, packageManager: `bun@${version}` }, null, 2))
       })
@@ -69,9 +75,11 @@ beforeAll(() => {
   // Many builds of Git work: past the default 5-second hook limit on a loaded machine.
 }, 120_000)
 
+// One `service stop` per slot of every home the file made, one at a time: past the default 5-second hook limit on a
+// loaded machine.
 afterAll(async () => {
   for (const h of homes) await h.stopAll()
-})
+}, 120_000)
 
 function track(h: Home) {
   homes.push(h)
@@ -2460,6 +2468,104 @@ describe("the caller's working folder", () => {
       fs.writeFileSync(file, original)
       ok(await h.run(["run", "models"]))
       expect(clients()).toBe(before + 1)
+    },
+    T,
+  )
+})
+describe("settings and tools the launcher cannot manage", () => {
+  test.skipIf(WIN)(
+    "T-LSOF-1 on Linux without lsof, install refuses before writing anything; with lsof on the same PATH it installs",
+    async () => {
+      const bin = dir("path-without-lsof")
+      fs.symlinkSync(Bun.which("git")!, path.join(bin, "git"))
+      const h = track(home("no-lsof", { PATH: bin }))
+      const refused = await h.install(c, "v1.0.0-acf.1")
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("lsof was not found on PATH")
+      expect(fs.existsSync(h.home)).toBe(false)
+      fs.symlinkSync(Bun.which("lsof")!, path.join(bin, "lsof"))
+      ok(await h.install(c, "v1.0.0-acf.1"))
+    },
+    T,
+  )
+
+  test(
+    "T-HOST-1 a saved hostname off this computer refuses install before writing and apply before stopping; localhost does not",
+    async () => {
+      const h = track(home("hostname"))
+      fs.mkdirSync(path.dirname(settingsFile(h)), { recursive: true })
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ hostname: "0.0.0.0" }))
+      const refused = await h.install(c, "v1.0.0-acf.1")
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain('set hostname "0.0.0.0"')
+      expect(fs.existsSync(path.join(h.home, "launcher"))).toBe(false)
+      expect(fs.existsSync(path.join(h.home, "slots"))).toBe(false)
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ hostname: "localhost" }))
+      const installed = await h.install(c, "v1.0.0-acf.1")
+      ok(installed)
+      // The PATH advice names a line for the terminal in use, ahead of the one for new terminals.
+      expect(installed.out).toContain("In this terminal, now:")
+      ok(await h.run(["prepare", "v1.0.0-acf.2"]))
+      const pid = registration(h)?.pid
+      const saved = JSON.parse(fs.readFileSync(settingsFile(h), "utf8"))
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ ...saved, hostname: "192.0.2.1" }))
+      const held = await h.run(["apply", "--yes"])
+      expect(held.code, held.out).toBe(1)
+      expect(held.out).toContain('set hostname "192.0.2.1"')
+      expect(registration(h)?.pid).toBe(pid)
+      expect(h.state().current.commit).toBe(commits.A)
+      expect(h.state().pending).toBeUndefined()
+      fs.writeFileSync(settingsFile(h), JSON.stringify({ ...saved, hostname: "127.0.0.1" }))
+      ok(await h.run(["apply", "--yes"]))
+      expect(h.state().current.commit).toBe(commits.B)
+    },
+    T,
+  )
+
+  test(
+    "T-UPGRADE-1 acf upgrade and acf update refuse before OpenCode runs, also after an option's value; an option value that only looks like the command, and other commands, still run",
+    async () => {
+      const h = await installed("upgrade")
+      const before = h.records_().length
+      for (const args of [
+        ["upgrade"],
+        ["upgrade", "1.2.3"],
+        ["--print-logs", "upgrade"],
+        ["update"],
+        ["--server", "http://127.0.0.1:1", "upgrade"],
+        ["-s", "ses_fixture", "update"],
+      ]) {
+        const refused = await h.run(["run", ...args])
+        expect(refused.code, refused.out).toBe(1)
+        expect(refused.out).toContain("acf-update prepare")
+        expect(refused.out).toContain(`acf ${args.at(-1) === "1.2.3" ? "upgrade" : args.at(-1)} is OpenCode's own upgrade command`)
+      }
+      expect(h.records_().length).toBe(before)
+      // --prompt takes the next argument as its value, so this is no upgrade: it reaches OpenCode unchanged.
+      ok(await h.run(["run", "--prompt", "upgrade"]))
+      expect(h.records_("client").at(-1)?.args).toEqual(["--prompt", "upgrade"])
+      ok(await h.run(["run", "--help"]))
+    },
+    T,
+  )
+
+  test(
+    "T-SMOKE-STOP-1 when a test start's own stop fails, prepare reports what that stop said",
+    async () => {
+      const h = await installed("smoke-stop")
+      const refused = await h.run(["prepare", "stopfail"])
+      expect(refused.code, refused.out).toBe(1)
+      expect(refused.out).toContain("test processes did not exit")
+      expect(refused.out).toContain("OpenCode's service stop failed: fixture: could not confirm which process listens")
+      // The kept test folder's service was started by this test: end it here.
+      const tmp = path.join(h.home, "tmp")
+      for (const name of fs.readdirSync(tmp)) {
+        const file = path.join(tmp, name, "state", "opencode", "service-local.json")
+        if (!fs.existsSync(file)) continue
+        try {
+          process.kill(JSON.parse(fs.readFileSync(file, "utf8")).pid)
+        } catch {}
+      }
     },
     T,
   )

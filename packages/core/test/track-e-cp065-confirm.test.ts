@@ -1,4 +1,4 @@
-// CP-ocp-065 confirmation counterexamples (Associate-GPT, against 9678ba3532), adopted as
+// CP-ocp-065 confirmation counterexamples (Associate-GPT, against 5a77165dbf), adopted as
 // regression tests for N1 (readiness failure), N2 (recovered debt position), N3 (successor capture), S1 (watcher
 // lifetime) and F6 (an early notice in flight across Stop). The acquisition restage lives in the audit file.
 import { expect } from "bun:test"

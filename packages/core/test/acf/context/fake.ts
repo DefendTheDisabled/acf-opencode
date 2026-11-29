@@ -22,6 +22,7 @@ import type {
   PreRenderFacts,
   PreparedInput,
   ProjectInput,
+  Projection,
   Reading,
   RegisterInput,
   StoredRow,
@@ -45,6 +46,7 @@ import { select } from "./population.js"
 import { fork, type ForkInput } from "./fork.js"
 import type { WaitingEntry } from "./suite.js"
 import { materialize, handovers, type HandoverInput, type HandoverResult } from "./handover.js"
+import { noticeInbox, type NoticeInboxSnapshot } from "./fake-inbox.js"
 
 export interface Snapshot {
   rows: readonly StoredRow[]
@@ -54,6 +56,8 @@ export interface Snapshot {
   enrolledSeq?: number
   handoverID?: SessionMessage.ID
   template: LabelTemplate | null
+  /** Only projected waiting synthetics and their writer records; there is no cancellation or delivery history. */
+  noticeInbox?: NoticeInboxSnapshot
   state?: OwnerState
   fork?: View["fork"]
   entries: readonly RecordEntry[]
@@ -71,11 +75,24 @@ export interface FakeOptions {
   readonly parentID?: Session.ID
   readonly caller?: string
   readonly snapshot?: Snapshot
+  /** False simulates an older host that does not advertise cache-anchor. */
+  readonly cacheAnchor?: boolean
   /** Test instrumentation only; real budgets remain HOOK_BUDGETS. */
   readonly budgets?: Partial<{ readonly [Key in keyof typeof HOOK_BUDGETS]: number }>
   /** Test invocation clock, separate from the durable session sequence. Defaults to monotonic performance.now. */
   readonly now?: () => number
   readonly invalidate?: () => Promise<void>
+}
+
+interface ProjectedAttempt extends Pick<ProjectInput, "sessionID" | "assistantMessageID" | "attempt"> {
+  readonly generation: number
+  readonly enrolledSeq: Snapshot["enrolledSeq"]
+  answer?: Projection
+}
+/** Fake-driver readback only. Neither field is part of the owner's PreparedInput or its request. */
+export interface PreparedAttempt extends PreparedInput {
+  readonly projection?: Projection
+  readonly cacheAnchor?: Projection["cacheAnchor"]
 }
 
 export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
@@ -97,6 +114,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     reconcile: false,
     floor: undefined as FloorOutcome | undefined,
     floorWindow: false,
+    projected: undefined as ProjectedAttempt | undefined,
     conflicts: [] as ContextOwnerConflict[],
     warnings: [] as { readonly hook: keyof typeof HOOK_BUDGETS; readonly budget: number }[],
     gate: false,
@@ -112,6 +130,8 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
   const next = () => ++state.clock
   const now = options.now ?? (() => performance.now())
   const parent = options.parentID
+  const inbox = noticeInbox(state, options.sessionID)
+  const features: readonly string[] = options.cacheAnchor === false ? Object.freeze([]) : CONTEXT_API_FEATURES
   const active = () => (state.owner ? registry.get(state.owner)?.input : undefined)
   const checkSession = (session: Session.ID) => {
     if (session !== options.sessionID) throw new Error("unknown fake session")
@@ -193,10 +213,10 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     )
   }
   const domainFor = (caller: string, floor?: { readonly bound: SessionMessage.ID }): ContextDomain => ({
-    api: Object.freeze({ major: CONTEXT_API_VERSION, features: CONTEXT_API_FEATURES }),
+    api: Object.freeze({ major: CONTEXT_API_VERSION, features }),
     async register(input) {
       if (input.owner !== caller) throw { _tag: "ContextOwnerMismatch", caller, owner: input.owner }
-      const missing = input.requires?.filter((feature) => !CONTEXT_API_FEATURES.includes(feature)) ?? []
+      const missing = (input.requires ?? []).filter((feature) => !features.includes(feature))
       if (input.api !== CONTEXT_API_VERSION || missing.length) {
         incompatible.add(input.owner)
         throw {
@@ -396,6 +416,11 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
   })
   const domain = domainFor(options.caller ?? "icm")
   const drive = {
+    pendingSynthetics: inbox.pending,
+    deliverStepBoundary: inbox.stepBoundary,
+    deliverBetweenAttempts: inbox.betweenAttempts,
+    stageRevert: inbox.stageRevert,
+    clearRevert: inbox.clearRevert,
     async enroll(facts: PreRenderFacts): Promise<boolean> {
       for (const registration of registry.values()) {
         const owner = registration.input
@@ -479,6 +504,15 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       runtime.bound = undefined
     },
     async project(input: ProjectInput) {
+      const projected: ProjectedAttempt = {
+        sessionID: input.sessionID,
+        assistantMessageID: input.assistantMessageID,
+        attempt: input.attempt,
+        generation: generation.value,
+        enrolledSeq: state.enrolledSeq,
+      }
+      // Each render, even one that gives no answer, supersedes the previous one. The driver prepares only the final render.
+      runtime.projected = projected
       const owner = active()
       const result =
         owner && state.handoverID === undefined && readable()
@@ -486,6 +520,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
           : undefined
       // The floor is no longer needed: reset only its count, without recording a floor success.
       if (result?.overTrigger === false) failures.delete("floor")
+      projected.answer = result
       return result
     },
     async floor(input: FloorInput) {
@@ -524,7 +559,9 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       }
       return finish("none", results)
     },
-    async prepared(input: Omit<PreparedInput, "population" | "intervals">) {
+    async prepared(input: Omit<PreparedInput, "population" | "intervals">): Promise<PreparedAttempt | undefined> {
+      const projected = runtime.projected
+      runtime.projected = undefined
       return (async () => {
         if (state.owner === undefined || state.handoverID !== undefined || !readable()) return
         state.bindings = [
@@ -532,6 +569,16 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
           { assistantMessageID: input.assistantMessageID, revision: input.revision, attempt: input.attempt },
         ]
         const owner = active()
+        const projection =
+          owner &&
+          projected?.sessionID === input.sessionID &&
+          projected.assistantMessageID === input.assistantMessageID &&
+          projected.attempt === input.attempt &&
+          projected.generation === generation.value &&
+          projected.enrolledSeq === state.enrolledSeq
+            ? projected.answer
+            : undefined
+        const cacheAnchor = projection?.cacheAnchor
         const population = select(state.rows, input.boundary)
         const range = { lo: population.boundary, hi: Number.MAX_SAFE_INTEGER }
         const resolved = lineage(state.entries.map(metadata), range)
@@ -558,7 +605,12 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         }
         runtime.floor = undefined
         if (owner) await call("prepared", () => owner.hooks.prepared(prepared))
-        return prepared
+        if (projection === undefined) return prepared
+        return {
+          ...prepared,
+          projection,
+          ...(cacheAnchor === undefined ? {} : { cacheAnchor }),
+        }
       })().finally(() => {
         runtime.floorWindow = false
       })
@@ -578,7 +630,8 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       const assistants = state.rows
         .filter((row) => deleted.has(row.message.id) && row.message.type === "assistant")
         .map((row) => row.message.id)
-      const dropped = waiting
+      // Legacy explicit waiting fixtures are additional inputs, not a replay of the modeled inbox.
+      const dropped = [...waiting, ...inbox.revert(boundary)]
         .filter((entry) => entry.type === "synthetic" && entry.enqueuedSeq >= boundary)
         .toSorted((a, b) => a.enqueuedSeq - b.enqueuedSeq)
         .map((entry) => entry.id)
@@ -606,7 +659,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         sessionID: options.sessionID,
         boundary,
         deletedAssistantIDs: assistants,
-        droppedSyntheticIDs: dropped,
+        droppedSyntheticIDs: [...new Set(dropped)],
       })
     },
     fork(input: ForkInput) {
@@ -730,8 +783,10 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       return [...runtime.warnings]
     },
     snapshot(): Snapshot {
+      const saved = inbox.snapshot()
       return {
         ...state,
+        ...(saved === undefined ? {} : { noticeInbox: saved }),
         rows: [...state.rows],
         entries: [...state.entries],
         commits: [...state.commits],
@@ -740,7 +795,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       }
     },
   }
-  return { domain, asOwner: (owner: string) => domainFor(owner), drive }
+  return { domain, asOwner: (owner: string) => domainFor(owner), asPlugin: inbox.byPlugin, drive }
 }
 
 function targets(record: RecordEntry["record"], rows: readonly StoredRow[]) {

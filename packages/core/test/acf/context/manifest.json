@@ -1,16 +1,41 @@
 {
-  "contract": "CP-ocp-097 C1/C2 and F1: PreRenderFacts.reading is the newest reading on a stored row that is not refused and may still be absent from the request. Core skips refused responses when selecting that reading; readings() is unchanged. A floor timeout only warns and leaves the count and status unchanged; throws count. An explicit under-trigger project answer resets only the floor count without settling floor or owns. Census: 191 JSON cases, 944 steps, 84 stored rows, 17 rejection codes, 63 private control groups. API 1, features [], signatures and 21 export paths are unchanged.",
+  "contract": "CP-ocp-097 C1/C2 and F1: PreRenderFacts.reading is the newest reading on a stored row that is not refused and may still be absent from the request. Core skips refused responses when selecting that reading; readings() is unchanged. A floor timeout only warns and leaves the count and status unchanged; throws count. An explicit under-trigger project answer resets only the floor count without settling floor or owns. Census: 191 JSON cases, 944 steps, 84 stored rows, 17 rejection codes, 63 private control groups. C1/C2/F1 preserve API 1 and the then-current 21 export paths. The CP-ocp-124 pin adds the documented optional session-domain method, a fake inbox and runner-neutral withdrawal controls, with 23 export paths. Native C1/C2/F1 metadata is retained; CP-124 does not add a feature flag. CP-ocp-126 v0.2 §5.7 (82f3c202) and CP-ctx-099 R7 §§2.1,2.8 (c0841c8a), with the cap/one-move clarification; direct child of 8034b73dfe448e3dd3bbcd1617237a9e96c98dc9. Add the optional cacheAnchor project declaration to both forms and advertise cache-anchor without changing API major 1. Keep marker placement and provider behavior native-only; preserve the CP-124 inbox and JSON corpus except the expected advertised feature list.",
   "api": 1,
   "effect": "4.0.6",
-  "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
+  "schema": {
+    "name": "@opencode/schema",
+    "version": "2.2.5",
+    "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21"
+  },
   "typecheck": [
-    { "name": "@opencode/ai", "version": "2.2.5" },
-    { "name": "@opencode/schema", "version": "2.2.5" },
-    { "name": "effect", "version": "4.0.6" },
-    { "name": "@standard-schema/spec", "version": "1.1.0" },
-    { "name": "typescript", "version": "5.9.3" },
-    { "name": "@types/node", "version": "24.12.2" },
-    { "name": "undici-types", "version": "7.16.0" }
+    {
+      "name": "@opencode/ai",
+      "version": "2.2.5"
+    },
+    {
+      "name": "@opencode/schema",
+      "version": "2.2.5"
+    },
+    {
+      "name": "effect",
+      "version": "4.0.6"
+    },
+    {
+      "name": "@standard-schema/spec",
+      "version": "1.1.0"
+    },
+    {
+      "name": "typescript",
+      "version": "5.9.3"
+    },
+    {
+      "name": "@types/node",
+      "version": "24.12.2"
+    },
+    {
+      "name": "undici-types",
+      "version": "7.16.0"
+    }
   ],
   "typecheck_scope": "Separate consumer-only tree using the published AI/schema declarations, strict/bundler/skipLibCheck and Node types. These are the seven packages TypeScript loads files from; AI's declared dependency closure also installs unused SDKs. IsAny checks need wrong-value and real-package identity controls to detect unresolved-import error types. Runtime portability remains a separate effect/schema-only proof.",
   "hash_format": "SHA-256 over LF bytes. git -c core.autocrlf=false archive. The manifest's self-hash and the containing C0 commit are pinned externally in results.json/report; embedding either would be circular.",
@@ -29,7 +54,7 @@
   "applicability_runtime": "contains, lineage, applies and Lineage/LineageEntry live in plugin/src/effect/acf-context.ts with no runtime imports. The Promise SDK and existing Core module paths re-export the same function objects; metadata() remains Core-only. applies takes structural unit?/anchorSeq? facts, not RecordEntry. That SDK relocation itself added or removed no export paths.",
   "applicability_build": "A one-file plugin tsconfig.context.json declaration project is referenced by Core source and package-build configs; the Core build script builds it before tsc -p. Core's existing rootDir/output layout is unchanged. shared-runtime.types.ts outside this export checks Core-path type equality plus wrong-value controls. These three build configs, build.ts and the compile-only guard are not portable-runtime inputs.",
   "fixture_bindings": "Each bind step reads current raw view/bodies and must equal the highest-seq non-user-only row other than an assistant without time.completed. The floor dispatcher derives the same eligible saved tail from raw bodies, not a raw max seq. U/A/N binds U for preparation/operator/floor; a later load binds completed A even though N is newer. The private floor binding remains pinned if A completes during computation. Existing position/settledness checks and raw newest/CAS watermarks remain; interval transparency does not waive unrelated validation.",
-  "fixture_pool": "fixtureRows() decodes and losslessly re-encodes the whole exported pool, then requires globally unique seqs AND message IDs before returning any rows. Every range/ID subset inherits that property. Optional encoded input exercises the same boundary; controls reconstruct all nine e492 collisions and separately refuse duplicate IDs with otherwise unique seqs. The old per-case-only seq guard was insufficient and is replaced, not stacked. Nine QAT rows use free seqs; QAT intervals/fork IDs/revert boundaries and the omitted-gap tail are adjusted without changing the fifteen cases' meaning. All170 pre-QAT JSON case bytes and original62 stored-row bytes are preserved.",
+  "fixture_pool": "fixtureRows() decodes and losslessly re-encodes the whole exported pool, then requires globally unique seqs AND message IDs before returning any rows. Every range/ID subset inherits that property. Optional encoded input exercises the same boundary; controls reconstruct all nine e492 collisions and separately refuse duplicate IDs with otherwise unique seqs. The old per-case-only seq guard was insufficient and is replaced, not stacked. Nine QAT rows use free seqs; QAT intervals/fork IDs/revert boundaries and the omitted-gap tail are adjusted without changing the fifteen cases' meaning. The pool-fix pin preserved all 170 pre-QAT JSON case bytes and original 62 stored-row bytes; CP-126 changes the one existing feature-list expectation noted above.",
   "project_figure": "Q-AU/Q-AU2's owner-measured final-request figure and shared-window primary fit remain the default. Q-AX adds only optional readonly outputBudget:separate in the common Projection exported by both forms. With a finite, positive figure it claims this route's output does not share the input window: Core fits requested output (catalog output limit, else32,000, at most256,000) without subtracting input. An uncarried default may rise; hook values/carried fits only lower and undefined remains undefined. Wrong owner claims cause provider rejection and late recovery, not silent overrun. Without the field, nothing changes. The fake has no maxTokens model or Projection decoder; an existing-driver control passes present/absent answers through and JSON-roundtrips them, while the separate public consumer probes optional/readonly/literal/identity types. Native fitting and provider qualification remain separate; Antigravity's separate-window premise is not tested here.",
   "user_only_notes": {
     "predicate": "One import-free SDK userOnly(message) function, re-exported by Promise and directly used by C0. Exact synthetic type, plain Object.prototype/null-prototype acf, own literal boolean true. Absent/false/string/numeric/unrelated/scalar/null/array/non-plain marks are confusable controls. SQL documentation keeps type='synthetic' and coalesce(json_type(data,'$.metadata.acf.userOnly') = 'true',0); bare NOT is not NULL-safe. No runtime SQL or timing is proved here.",
@@ -63,7 +88,7 @@
   "fork_units": "The carrier, every linked record and the carrier anchor as a target are copied whole or not at all. Per-record author/target eligibility is computed first, then any ineligible unit member excludes the entire unit. The test-only reopen driver models time.completed being cleared by reused session.step.started, not a full event replay.",
   "v1_presentation_parity": "A drop-emptied assistant row stays empty for the trailing label plan only when template.emit is true; original empty rows are unchanged and stored ordinals never shift. Source stripping includes user.skills[].text when present and standalone skill.text. A text replace on completed compaction.summary without native.messages is the sole keep-only replacement exception: no ordinal, required same-commit carrier unit, all ordinary unit lifetime/applicability rules. Native windows and incomplete/failed compactions remain refused. Stripping precedes replacement; the stored checkpoint and its boundary roles remain intact.",
   "empty_error_labels": "Step.Failed stores SessionMessage.Assistant.error with a structured string type. Upstream interruption emits type=aborted. plan suppresses a label only if there are no tool items, no text item with text.length>0, and error!==undefined && error.type!==aborted. Aborted empty, no-error empty, reasoning-only no-error and errored non-empty-text rows keep existing placement. Stored ordinals never shift; finish is not the discriminator.",
-  "revert_waiting_synthetics": "LifecycleEvent.revert requires droppedSyntheticIDs beside deletedAssistantIDs. It lists every waiting synthetic entry deleted by that same revert (enqueued_seq >= boundary), unfiltered by producer; [] when none. boundary is the first deleted seq. The shared declaration is exported by Effect and Promise. Test-only drive.revert(boundary, waiting?) accepts minimal id/SessionInbox.Info.type/enqueuedSeq metadata, orders selected IDs by their session-unique enqueuedSeq, and changes no stored-row deletion semantics. The equality sample pins the literal CP/upstream >= comparison; live message and enqueue events have distinct durable seqs, so equality is not a producer-reachable state. M2a owns real-Core capture and its adapter's waiting seed; the two new M2a cases do not change frozen M1 case censuses.",
+  "revert_waiting_synthetics": "LifecycleEvent.revert requires droppedSyntheticIDs beside deletedAssistantIDs. It lists every waiting synthetic entry deleted by that same revert (enqueued_seq >= boundary), unfiltered by producer; [] when none. boundary is the first deleted seq. The shared declaration is exported by Effect and Promise. Test-only drive.revert(boundary, waiting?) accepts minimal id/SessionInbox.Info.type/enqueuedSeq metadata, orders selected IDs by their session-unique enqueuedSeq, and changes no stored-row deletion semantics. The equality sample pins the literal CP/upstream >= comparison; live message and enqueue events have distinct durable seqs, so equality is not a producer-reachable state. M2a owns real-Core capture and its adapter's waiting seed; the two new M2a cases do not change frozen M1 case censuses. The CP-ocp-124 fake combines its extant inbox with optional legacy fixture metadata. A receipt already withdrawn is not dropped by undo.",
   "enrollment_readings": "View.enrolledSeq is optional and appears exactly with owner, on raw and presented reads. Normal enrollment and atomic enroll-and-import stamp the fake's shared durable counter; an import by an already enrolled owner keeps the original stamp. Handover retains it; return advances it while keeping K-8 and the stored template. Fork/snapshot transfer copy it. Reading membership is reading.seq > enrolledSeq; a late usage write never changes its row seq, and inherited fork rows still cannot be credited through View.fork.through. Copies have zero usage and can appear as zero readings, but the return's new enrolledSeq excludes them. Fake fork clock reservation includes copied enrolledSeq without changing the inherited context revision. The enrollment fixture step is a pure readback assertion, not a new Harness/domain method; native fixture drivers must adopt it AND capture max(context watermark, child enrolledSeq) for advanced, or they lose the reservation discriminator. The JSON roundtrip covers this fake snapshot with real encoded/decoded rows and no context records, not native SessionTransfer.",
   "floor_window": {
     "scope": "A runtime-only window for this fake session opens before the prepare-mode floor callback. An accepted primary or fallback keeps it open through re-render preparation; none accepted closes it at once. Late mode opens none. No Snapshot, View, PreRenderFacts, public commit option or new Harness method is added.",
@@ -92,6 +117,7 @@
     "packages/core/src/acf/context/present.ts",
     "packages/core/src/acf/context/labels.ts",
     "packages/core/test/acf/context/fake.ts",
+    "packages/core/test/acf/context/fake-inbox.ts",
     "packages/core/test/acf/context/fake-owner.ts",
     "packages/core/test/acf/context/fake-adapter.ts",
     "packages/core/test/acf/context/fork.ts",
@@ -99,6 +125,7 @@
     "packages/core/test/acf/context/population.ts",
     "packages/core/test/acf/context/suite.ts",
     "packages/core/test/acf/context/controls.ts",
+    "packages/core/test/acf/context/notice-fixtures.ts",
     "packages/core/test/acf/context/fixtures.json",
     "packages/core/test/acf/context/audit-fixtures.json",
     "packages/core/test/acf/context/consumer-fixtures.json",
@@ -109,11 +136,11 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "61c8bdadc913d6ede3afe74cb8124d7057e203a4959133019e7a1b08dce00dbe"
+      "sha256": "d75aa54051577652944dba84f4c7aafeef22547a33188c45ae23fcba4ea1e914"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
-      "sha256": "e9ef1bed2c736d6710dc8f06e164736b52687bc626bfcbca2a820951439813bb"
+      "sha256": "61fe94c1c52db6534d3129c8aae7a96fbad3d96a611dd93dd30506f679d05538"
     },
     {
       "path": "packages/plugin/src/promise/acf-context.ts",
@@ -137,19 +164,23 @@
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
-      "sha256": "693aa9a31cdd1431d1aaf66c9d96769c2014b921bcefbee367a44047c3b35c81"
+      "sha256": "c5ee234f361941b6d8e5606ad63952817fd6acca47ef7047ca2f9e041f75847e"
+    },
+    {
+      "path": "packages/core/test/acf/context/fake-inbox.ts",
+      "sha256": "6a17385f0eace607eac699567ba06f687221242bc369f478d341e875dc5addd4"
     },
     {
       "path": "packages/core/test/acf/context/fake-owner.ts",
-      "sha256": "db8b4e57fe1120e95db88a40263a8391bda929ae16f30c44ffec7ac486ae588b"
+      "sha256": "3ec62a1938ec426ba6636ab052d584b1c9828b3942c3b180acab89fdee71c962"
     },
     {
       "path": "packages/core/test/acf/context/fake-adapter.ts",
-      "sha256": "26fede9e39db1f8bb80d15522a044e74867414ebae05ea04046bf34be344413c"
+      "sha256": "5ad8cdd2bbe031f3d5b3cc2d80e50e4c0f0b0b39f62205ef16d29d1a692bd63d"
     },
     {
       "path": "packages/core/test/acf/context/fork.ts",
-      "sha256": "35d11909e211fdff50f0bfdc20d2fd538e379178e28db35c6c8ec82d200bc803"
+      "sha256": "d53dfad2c4ca5932a614704fd8311e42a284724ed5a75a03a0e09b1f1f8dccfe"
     },
     {
       "path": "packages/core/test/acf/context/handover.ts",
@@ -165,7 +196,11 @@
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "0ed019cfd620ddba6d99a0148327fba911656f94adb363664dc6ed45131ec6e7"
+      "sha256": "20750f91813f1d5bfc2e49156362c3ada139af6c592a6b8568796e8e5d6e2928"
+    },
+    {
+      "path": "packages/core/test/acf/context/notice-fixtures.ts",
+      "sha256": "ad1192f58b7f2126013e88c9ca01798019b2be65770e33200f5b889ff4b08d81"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
@@ -181,11 +216,25 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "3f84aa6af7b0f140c7556409dbd28bd9938f903fba4c6a0ea1d693c89e6eebb6"
+      "sha256": "1b0ca1f1b1c5536ba889f39ad2ef66613cb6b37bec23999b6294577b4949cd58"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",
       "sha256": "5389698ab413bd406450a964edeac8cd0a74c31c4ded677bc05a258734abaeb4"
     }
-  ]
+  ],
+  "withdraw_notice": {
+    "docs": "Intended API only in the common declaration. Feature-detect ctx.session.withdrawNotice by function. Match the exact eligible waiting/stored receipt and key. The writer is a host-bound ID and source, not metadata. A returned error changes nothing; no result leaves the outcome unknown.",
+    "consumer": "In A3, bind the modeled caller using createFake(...).asPlugin({pluginID,source}) and use the resulting Promise synthetic/withdrawNotice methods as the session seam. asPlugin() admits with no writer record. synthetic returns the entire real Schema.Encoded Session.Inbox.Synthetic, with epoch-ms time.created, sessionID, delivery and the original nested payload. Waiting before stored, session/producer/key dedupe is independent of the caller's writer identity. Stored receipts take the stored row time, not a retained admission timestamp.",
+    "driver": "Drive deliverStepBoundary for a continuing turn's steers or deliverBetweenAttempts({assistantMessageID,requestOnly}) with the actual current serving policy. Each attempt checks whether its response ID is already stored; only reused/refuse skips. pendingSynthetics is readback. The projected waiting rows and writer records live in Snapshot.noticeInbox; fresh restart restores them, not old callbacks or cancellations. Stage/clear only expose the undo marker's effect on the inbox; revert(boundary, waiting?) still reports droppedSyntheticIDs for the exact suffix and accepts additional legacy fixture metadata. Fork does not inherit pending state.",
+    "tests": "runNoticeContracts takes a runner-neutral NoticeContractAdapter; both C0 adapters run it through runControls, plus fake-only fork and timestamp controls. The 84-row global pool is unchanged; promotion and programmatic notice rows are decoded with the real schema. Check named results, full receipts, raw and waiting IDs, untouched stored bytes, preservation of the first writer after retries, no-op clock stamps, restart, and the enrolled revert lifecycle. Native adapters must drive real delivery work, waits, event publication and state transitions rather than substituting the fake's observations.",
+    "limits": "One modeled session and already-resolved fixture writer pair. No npm/HTTP/built-in identity resolution, prompt attachments or control/queue scheduling, move/delete or physical races, lock/publish/rollback or lost acknowledgement, Location routing, native notification or ICM policy classification. The adapter supplies an actual boundary; no runner or wake simulation. Native qualification is a separate build stage."
+  },
+  "cache_anchor": {
+    "contract": "One common Projection.cacheAnchor?:{readonly row:SessionMessage.ID|ctx_${string}} exposed by both forms. The owner's unchanged prefix includes the first user message. Decline preserves the ordinary layout byte for byte; one emission moves one existing marker and adds none, promising no read or billing. Owners must not list cache-anchor in requires.",
+    "consumer": "Use createFake(rows,{sessionID,cacheAnchor:false}) or fakeAdapter({cacheAnchor:false}) for an older same-major host with no feature; the default advertises cache-anchor. Register against the fake's actual feature list. fakeAdapter({project:[...]}) scripts answers via the existing fake owner; real ICM callbacks may use createFake directly.",
+    "driver": "For each render call drive.project with its own request and sources; call drive.prepared only for the final render. Use the same assistantMessageID and attempt on a floor re-render, but project again. The returned fake-only PreparedAttempt adds projection and a present cacheAnchor to the usual prepared facts. The latest render supersedes its predecessor even with no answer. Readback consumes that render, matches session/assistant/attempt and registration/enrollment, and passes even malformed supplied values through without interpreting them. There is no snapshot state, new invalidation or extra field in PreparedInput or LLMRequest.",
+    "tests": "Five scripted control groups cover feature advertisement/by-reference answer carry, a witnessed accepted floor and different second answer, later answers with distinct anchors then none plus mismatched and no-answer renders, an enrolled owner on an older host with no requires, and malformed/unresolved declarations. The existing Part2 registration case now expects cache-anchor in api.features, including when run on a native adapter; no new driver, JSON case, stored row or decoder is required.",
+    "limits": "Driver-controlled sequencing only. The fake does not run a re-render, reconstruct a request, resolve a row, validate a declaration, place a marker, model cache-hold replay or make a provider or billing claim. Everything at the wire boundary remains a separate native gate."
+  }
 }

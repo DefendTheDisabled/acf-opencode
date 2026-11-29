@@ -30,7 +30,7 @@ export type WatchMark = ClientMark & { watch: WatchDescriptor }
 /** What the CLI's preflight established once, before any session, service, ledger, root or window effect. */
 export type WatchPlan = { build: Build; terminal: string; launch: LaunchDescription }
 export type WatchEffects = { probes: Platform; death: ProcessProbe; build: (directory: string | undefined, launch: LaunchDescription, options?: { quietBunNote?: boolean }) => Promise<Build>;
-  launch: () => LaunchDescription; policy: (powershell: string) => Promise<void>;
+  launch: () => LaunchDescription | Promise<LaunchDescription>; policy: (powershell: string) => Promise<void>;
   repairStart?: (length: number) => number;
   window?: typeof captureWatchWindow;
   focus?: WindowEffects;
@@ -40,7 +40,7 @@ export type WatchEffects = { probes: Platform; death: ProcessProbe; build: (dire
 function runtime(injected?: WatchEffects): WatchEffects {
   demand(injected ? process.env[TEST_MODE_ENV] === "1" : process.env[TEST_MODE_ENV] !== "1",
     "TEST SAFETY: complete injected watch effects required in test mode; production refuses injected effects")
-  return injected ?? { probes: platform, death: defaultProcessProbe, build: validateBuild, launch: () => captureLaunch(scratchRoot()),
+  return injected ?? { probes: platform, death: defaultProcessProbe, build: validateBuild, launch: async () => captureLaunch(await scratchRoot()),
     policy: checkPowerShellPolicy, now: () => Date.now(), window: captureWatchWindow,
     sleep: (ms) => Bun.sleep(ms), terminal: () => process.platform === "win32" ? Bun.which("wt.exe") ?? undefined : undefined,
     open: async (command, env, cwd) => {
@@ -341,7 +341,7 @@ function watchFailure(stage: WatchStage, error: unknown, executable: string): Wa
 export class WatchError extends Error {
   constructor(readonly receipt: ReturnType<typeof watchReceipt> & { failure?: WatchFailure }) { super("Viewer acknowledgment not observed; inspect the exact receipt before acting.") }
 }
-// Only an unavailable adapter can turn an implicit task viewer into headless work. Other preflight refusals stay exact.
+// An unavailable adapter or scratch selection can make an implicit task headless. Other preflight refusals stay exact.
 export class ViewerUnavailable extends Error {}
 // Terminal, launch and build checks the CLI runs BEFORE any session, service, ledger, root or window effect.
 export async function watchPreflight(input: { packageDir?: string; terminal: string; root?: string; effects?: WatchEffects }): Promise<WatchPlan> {
@@ -350,7 +350,7 @@ export async function watchPreflight(input: { packageDir?: string; terminal: str
   const effects = runtime(input.effects)
   const terminal = effects.terminal()
   if (!terminal) throw new ViewerUnavailable("Windows Terminal is unavailable for the requested viewer; run headless or install Windows Terminal. Nothing was started.")
-  const launch = windowsLaunch(effects.launch()) // Captured once here; the mark records this exact value and never recomputes it.
+  const launch = windowsLaunch(await effects.launch()) // Capture once here; the mark records this exact value.
   const control = stateRoot(input.root ? { ...process.env, [STATE_ROOT_ENV]: input.root } : process.env)
   assertWatchArguments({ PowerShell: launch.powershell, "attach script": ATTACH, Bun: launch.bun, "Bun config": bunConfig(launch), "control root": control,
     "scratch root": launch.scratchRoot, ...(process.env[TEST_MODE_ENV] === "1" ? { "test root": process.env[TEST_ROOT_ENV] } : {}) })

@@ -1364,6 +1364,17 @@ describe("V2 mini transport", () => {
             payload: { text: "remove me", files: [image] },
             delivery,
           },
+          {
+            id: "msg_plugin_notice",
+            sessionID: "ses_1",
+            time: { created: 2 },
+            type: "synthetic",
+            payload: {
+              text: "plugin notice",
+              metadata: { stored_notice: { producer: "fixture", key: "mini", kind: "event" } },
+            },
+            delivery: "steer",
+          },
         ],
       },
     })
@@ -1383,11 +1394,19 @@ describe("V2 mini transport", () => {
       ["msg_queued", "queue"],
       ["msg_cancelled", delivery],
     ])
+    // Mini excludes synthetic notices from neighboring user prompts. The later steer is a processing barrier.
+    events.push({
+      id: "evt_plugin_notice_withdrawn",
+      created: 3,
+      type: "session.inbox.cancelled",
+      durable: durable("ses_1", 2),
+      data: { sessionID: "ses_1", inboxID: "msg_plugin_notice" },
+    })
     events.push({
       id: "evt_steered",
       created: 3,
       type: "session.inbox.delivery.changed",
-      durable: durable("ses_1", 2),
+      durable: durable("ses_1", 3),
       data: { sessionID: "ses_1", inboxID: "msg_queued", delivery: "steer" },
     })
     while (pending()?.[0]?.[1] !== "steer") await Bun.sleep(0)
@@ -1401,7 +1420,7 @@ describe("V2 mini transport", () => {
       id: "evt_queued",
       created: 4,
       type: "session.inbox.delivery.changed",
-      durable: durable("ses_1", 3),
+      durable: durable("ses_1", 4),
       data: { sessionID: "ses_1", inboxID: "msg_queued", delivery: "queue" },
     })
     while (pending()?.[0]?.[1] !== "queue") await Bun.sleep(0)
@@ -1413,7 +1432,7 @@ describe("V2 mini transport", () => {
       id: "evt_cancelled",
       created: 5,
       type: "session.inbox.cancelled",
-      durable: durable("ses_1", 4),
+      durable: durable("ses_1", 5),
       data: { sessionID: "ses_1", inboxID: "msg_cancelled" },
     })
     while (pending()?.length !== 1) await Bun.sleep(0)
@@ -1423,7 +1442,7 @@ describe("V2 mini transport", () => {
       id: "evt_promoted",
       created: 6,
       type: "session.inbox.delivered",
-      durable: durable("ses_1", 5),
+      durable: durable("ses_1", 6),
       data: { sessionID: "ses_1", inboxID: "msg_queued" },
     })
     while (pending()?.length !== 0) await Bun.sleep(0)

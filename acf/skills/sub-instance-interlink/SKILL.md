@@ -117,7 +117,7 @@ Before calling an interlinked session stalled, failed, or complete:
 
 Tracked viewers use Windows Terminal (`wt`), the default when no terminal option is set. If it is unavailable or the user's preference does not allow it, continue headless; do not open a substitute window.
 
-Managed scratch lifecycle and HTTP commands cover Windows and Linux (Ubuntu 24.04 on WSL2 with native Linux Bun). Tracked viewers, `watch`, `focus` and `repair-dependency` are Windows-only. On Linux use `--headless` or `--async` for a task: the ordinary synchronous task defaults to a managed watch and is unsupported there. An operator can attach a native client in their own Linux terminal as described in the reference; it is not a tracked viewer or evidence of an Interlink viewer acknowledgment or blocker. Linux retirement is graceful only: if exit cannot be proved, the generation stays held for its owner.
+Managed scratch lifecycle and HTTP commands cover Windows and Linux (Ubuntu 24.04 on WSL2 with native Linux Bun). Tracked viewers, `watch`, `focus` and `repair-dependency` are Windows-only. On Linux a synchronous task runs headless; an explicit request for a tracked viewer refuses. An operator can attach a native client in their own Linux terminal as described in the reference; it is not a tracked viewer or evidence of an Interlink viewer acknowledgment or blocker. Linux retirement is graceful only: if exit cannot be proved, the generation stays held for its owner.
 
 ## Error recovery
 

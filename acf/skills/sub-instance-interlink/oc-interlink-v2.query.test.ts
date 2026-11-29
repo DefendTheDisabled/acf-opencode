@@ -1,7 +1,7 @@
 // Author: Partner-GPT 2026-10-27 (one-home substrate checkpoint)
 // Edited by: Partner-GPT 2026-11-15T14:57-06:00 — CP-ocp-104 route/claim headers, frozen existing sender and headerless controls
 // Edited by: Partner-GPT 2026-11-21T23:12-06:00 — verify sender-project WAL lifetime with matched unclosed-reader controls
-// Fake HTTP only: no service or model launch. The fake follows native admission at c990 (session.ts:156-191).
+// Fake HTTP only: no OpenCode service or model launch. The fake follows native admission at c990 (session.ts:156-191).
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { Database, SQLiteError } from "bun:sqlite"
 import { lstat, mkdir, mkdtemp, readdir, readlink, realpath, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises"
@@ -9,7 +9,7 @@ import { join } from "node:path"
 import { RecordedWorkError, main, sendHome } from "./oc-interlink-v2.ts"
 import { DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, type HomeState, homeDirectory, stateRoot, validateHomeState } from "./v2/state.ts"
 import type { Runtime } from "./v2/lifecycle.ts"
-import { Target, ownTarget, sameRegistrationSpelling, type Platform } from "./v2/target.ts"
+import { Target, bootInfo, ownTarget, sameRegistrationSpelling, type Platform } from "./v2/target.ts"
 import { NativeClient, type Fetcher, type Inbox, type Message, type Session, session } from "./v2/wire.ts"
 import { describeService, querySession, senderIdentity, senderMessage, sessionRoot } from "./v2/query.ts"
 import { homeClientConfig } from "./v2/watch.ts"
@@ -27,6 +27,41 @@ const home = { script: [] as Fault[], reads: true, down: false, dropMetadata: fa
   interrupted: true, onInterrupt: undefined as (() => void) | undefined, onWait: undefined as (() => void) | undefined }
 const json = (data: unknown, status = 200) => Response.json(data, { status })
 const lost = (): never => { throw new TypeError("fixture connection lost") }
+
+describe("authenticated loopback requests bypass environment proxies", () => {
+  for (const route of ["bootInfo", "NativeClient"] as const) test(`${route} contacts the service, not HTTP_PROXY`, async () => {
+    const synthetic = "fixture-only-local-auth", authorization = `Basic ${Buffer.from(`opencode:${synthetic}`).toString("base64")}`
+    const proxyHits: boolean[] = [], serviceHits: Array<{ path: string; expectedAuth: boolean }> = []
+    const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      proxyHits.push(request.headers.has("authorization")); return new Response(null, { status: 502 })
+    } })
+    const keys = /^(?:http|https|all|no)_proxy$/i
+    const saved = Object.entries(process.env).filter(([key]) => keys.test(key))
+    try {
+      const info = { version: "2.2.5", pid: process.pid, urls: [], paths: { tmp: scope.root } }
+      const origin = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+        serviceHits.push({ path: new URL(request.url).pathname, expectedAuth: request.headers.get("authorization") === authorization })
+        return json(info)
+      } })
+      try {
+        for (const key of Object.keys(process.env)) if (keys.test(key)) delete process.env[key]
+        process.env.HTTP_PROXY = `http://127.0.0.1:${proxy.port}`
+        const url = `http://127.0.0.1:${origin.port}`
+        const request = route === "bootInfo" ? bootInfo({ id: "fixture", url, pid: info.pid, password: synthetic }, scope.root) :
+          new NativeClient(url, synthetic, scope.root).info()
+        const result = await request.then((response) => ({ response }), () => ({ failed: true }))
+        expect(proxyHits, "the fake proxy received requests (entries record whether Authorization was present)").toEqual([])
+        expect(serviceHits).toEqual([{ path: "/api/info", expectedAuth: true }])
+        expect(result).toEqual({ response: route === "bootInfo" ? { pid: info.pid, version: info.version, ready: true } : info })
+      } finally { await origin.stop(true) }
+    } finally {
+      for (const key of Object.keys(process.env)) if (keys.test(key)) delete process.env[key]
+      for (const [key, value] of saved) if (value !== undefined) process.env[key] = value
+      await proxy.stop(true)
+    }
+  })
+})
+
 // Native admission: the same ID returns its pending row, or a row rebuilt from the delivered message that echoes the RETRY's delivery.
 function write(path: string, body: Record<string, any>): unknown {
   const id = path.split("/")[3]!

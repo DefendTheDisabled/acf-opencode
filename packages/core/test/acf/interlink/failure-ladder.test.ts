@@ -1,4 +1,4 @@
-// CP-ocp-103 2.7, 2.8 (ISC 517) with the retry ladder (CP-ocp-054 A1, acf-main-v2 5ad15dbf5b), through the real
+// CP-ocp-103 2.7, 2.8 (ISC 517) with the retry ladder (CP-ocp-054 A1, acf-main-v2 071c871e3f), through the real
 // session runner and a test model. The recipient's own configuration turns on persistent retry, as a daily home
 // does. Interlink reads the record the ladder writes while it waits, and is told by the failure the ladder ends
 // with; a vouched usage-limit wait reads as retrying and never as a failure.

@@ -1,7 +1,7 @@
 // Ported from the late-seam audit's second fix confirmation, Appendix I (Associate-GPT, opencode-pr af031ca3; source
 // SHA-256 1290da516c1671418b1b63775f94bcba574fc945d0808924169cf099f05b7498), CP-ocp-103 2.1 (LC-M03). Real native
 // reloads, permission services and plugin activation; only the harness execution fake and I5's explicit catalog-port
-// fault. Deliberate changes: the diagnostic logs are removed, and I3/I4 also assert the wakes. At 37657f3fb0, I3
+// fault. Deliberate changes: the diagnostic logs are removed, and I3/I4 also assert the wakes. At fa57dcd0c8, I3
 // message-off, I3 task-off and I4 sender-off failed (LC-M03). v0.10.18: the maintainer chose option 3 on 2026-11-09, so the switch
 // governs availability as OpenCode's own configuration switches do, and a send already under way when it changes may
 // finish. The off cases of I1, I3 and I4 therefore assert that convention (the send completes; its row, input and wake

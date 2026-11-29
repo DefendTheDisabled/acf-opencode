@@ -79,11 +79,12 @@ Only if you use the client:
   refuses `.opencode`, `opencode.json` and `opencode.jsonc` entries, and a `skills` folder or link inside a `.claude` or
   `.agents` folder, except a real, non-redirected folder at `<home>/.claude/skills` or `<home>/.agents/skills`, where
   `<home>` is the test home. A `.claude` or `.agents` folder that holds only settings or notes passes. The first check
-  refuses before it creates a launch record or starts the test service, with
-  `Cannot isolate project configuration at <path>.` followed by
-  `Choose a project whose parent path does not load that outside configuration or skills.` or, for the scratch parent,
-  `Choose a scratch parent whose parent path does not load that outside configuration or skills.` and a hint for your
-  system; a later check during startup can refuse after a launch record exists.
+  names the outside source before it creates a launch record or starts the test service; a later check during startup
+  can refuse after a launch record exists. Run `scratch-parent` before preparing a home. The client creates and checks
+  the private folders at `interlink/scratch` under the real work-folder path (which it prints), or checks an existing private parent selected by
+  `OPENCODE_INTERLINK_V2_SCRATCH_ROOT`. Without either setting there is no scratch parent. Existing homes keep their
+  recorded parent; ordinary HTTP commands to a service Interlink did not start do not need one. A managed viewer
+  still needs a scratch parent selection. An optional viewer on a synchronous task can be skipped with a warning.
   [Owned scratch homes](../../acf/skills/sub-instance-interlink/references/instance-lifecycle-v2.md#owned-scratch-homes)
   in the skill's lifecycle reference covers setting up a private scratch parent and what a new test home may contain.
 
@@ -94,22 +95,22 @@ checked. For the Bun version the client needs, see the README's [Requirements](.
 ## How it was tested
 
 Its tests and test home runs are separate from the counts in the README's Platform status. These runs used Bun 1.4.4.
-The test counts, the redirected-profile install and the Linux first run with the default scratch folder are from commit
-`f3022006a7`, which carries this release's client code. The other runs are from `ac6673aa50`, before the client's
-default folders and its check of the folders above a scratch base last changed.
+The test counts, the redirected-profile install and the Linux first run with the then-default scratch parent are from
+`75db23e656`, before work-folder selection replaced the system defaults. The other runs are from `97dae3ee05`, before
+the client checked all the folders above a Linux scratch base.
 
 - Windows 10: across the client's nine test files, 492 tests pass, 22 are skipped as tests for other platforms, 0 fail.
   13 checks that put back the client's earlier behaviour each made a test fail, as they should. In a separate headless
   install, the launcher installed this repository on a simulated redirected Windows profile whose path contains spaces,
   in 150 seconds, keeping that profile's existing configuration and files: OpenCode listed the bundled skill and loaded
-  its instructions only when the skill was explicitly activated (the test did not run a model). At `ac6673aa50`, the
+  its instructions only when the skill was explicitly activated (the test did not run a model). At `97dae3ee05`, the
   test home's service then exited by itself 4.4 seconds after its registration was withdrawn, without being sent a
   signal, and the test confirmed that its process and listener were gone. On earlier client code, a Windows run also started a headless test
   home, sent a task to a credential-free local test model that returns a fixed reply, collected the reply and retired
   the home.
 - Ubuntu 24.04 under WSL 2 (ext4, Linux Bun): 399 pass, 115 are skipped as Windows-only tests, 0 fail. Through the
-  launcher, with no scratch folder set, a first run used the default `/var/tmp/acf-<uid>/interlink/scratch`, started a
-  test home headless, collected one task and retired the home. At `ac6673aa50`, with no `rg` on `PATH`, a native Linux
+  launcher, a first run used the then-default scratch parent, started a test home headless, collected one task and
+  retired the home. At `97dae3ee05`, with no `rg` on `PATH`, a native Linux
   run started a test home headless, sent and collected a task for a credential-free local test
   model that returns a fixed reply, interrupted a test session and retired the home gracefully. OpenCode's terminal
   interface, started in a private terminal and attached to the test service with `--server`, showed the reply and

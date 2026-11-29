@@ -6,8 +6,9 @@ export type * from "./acf-context-types.js"
  * Presentation-changing record additions need a new kind or a new major, never an optional field on an existing
  * kind. Optional record fields carry only non-presentation information. */
 export const CONTEXT_API_VERSION = 1
-/** Shared mechanism: everything in the first publication is baseline; later optional additions get names. */
-export const CONTEXT_API_FEATURES: readonly string[] = Object.freeze([])
+/** Shared mechanism: named optional additions. Owners must not list `cache-anchor` in `requires`;
+ * they work without it and can check `api.features` before declaring an anchor. */
+export const CONTEXT_API_FEATURES: readonly string[] = Object.freeze(["cache-anchor"])
 /** Host integrity: asynchronous wait budgets in ms; they cannot pre-empt synchronous owner work. */
 export const HOOK_BUDGETS = {
   owns: 50,

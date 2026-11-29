@@ -11,16 +11,15 @@ export type Action<T> =
   | { readonly kind: "return"; readonly value: T; readonly delay?: number }
   | { readonly kind: "throw" }
   | { readonly kind: "timeout" }
-export function scripted(
-  input: {
-    readonly owner?: string
-    readonly preRender?: readonly Action<void>[]
-    readonly project?: readonly Action<Projection>[]
-    readonly floor?: readonly Action<FloorResult>[]
-    readonly prepared?: readonly Action<void>[]
-    readonly lifecycle?: readonly Action<void>[]
-  } = {},
-) {
+export interface ScriptedOwnerOptions {
+  readonly owner?: string
+  readonly preRender?: readonly Action<void>[]
+  readonly project?: readonly Action<Projection>[]
+  readonly floor?: readonly Action<FloorResult>[]
+  readonly prepared?: readonly Action<void>[]
+  readonly lifecycle?: readonly Action<void>[]
+}
+export function scripted(input: ScriptedOwnerOptions = {}) {
   const calls: { hook: keyof OwnerHooks; input: unknown }[] = []
   const notices: ContextNoticePolicy[] = []
   const positions = { preRender: 0, project: 0, floor: 0, prepared: 0, lifecycle: 0 }

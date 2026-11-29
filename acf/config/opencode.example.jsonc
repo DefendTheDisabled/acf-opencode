@@ -18,11 +18,11 @@
   // For projects in a local folder, agents are asked before checked calls reach folders outside the project, except
   // folders allowed below. The file tools are checked, and in the shell the working directory, cd targets and a fixed
   // list of file commands; a redirect target or a path given to another program is not checked. Read-only file
-  // access under the system temp folder skips this check; the tool's own permissions still apply. Under the system
-  // temp folder, the first write outside both the project and OpenCode's temp folder is refused once, with guidance,
-  // and retrying the same path follows these rules (see ACF-CHANGES.md in the acf-opencode repository, Shells and
-  // working folders). The last matching rule applies. Permission rules are approvals for the tools OpenCode
-  // recognizes, not a sandbox.
+  // access under the system temp folder is not asked about, though a Deny rule for a path there still refuses it and
+  // the tool's own permissions still apply. Under the system temp folder, the first write outside both the project
+  // and OpenCode's temp folder is refused once, with guidance, and retrying the same path follows these rules (see
+  // ACF-CHANGES.md in the acf-opencode repository, Shells and working folders). The last matching rule applies.
+  // Permission rules are approvals for the tools OpenCode recognizes, not a sandbox.
   "permissions": [
     { "action": "external_directory", "resource": "*", "effect": "ask" },
     // OpenCode's own temp folder: replace the placeholder with the path `debug paths` prints as tmp, keep the /**

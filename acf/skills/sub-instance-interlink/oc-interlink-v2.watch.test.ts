@@ -51,7 +51,7 @@ beforeAll(async () => {
     [SCRATCH_ROOT_ENV]: join(ROOT, "c4-scratch"), TEMP: temp, TMP: temp })) {
     saved.set(key, process.env[key]); process.env[key] = value
   }
-  scratch = scratchRoot()
+  scratch = await scratchRoot()
   expect(pathWithin(ROOT, scratch) && !samePath(scratch, ROOT)).toBe(true)
   await mkdir(scratch, { recursive: true })
   // The work-folder and temp variables below are read directly by the code under test, and an agent's shell sets all three: no ambient

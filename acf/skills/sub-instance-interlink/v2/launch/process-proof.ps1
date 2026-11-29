@@ -21,10 +21,9 @@ function Row($rowValue) {
     if ($rowValue.birth -isnot [string] -or $rowValue.birth -cnotmatch '^[1-9][0-9]{0,18}$') { throw 'Invalid birth' }
     return @{pid=$foundId; parentPid=$parentId; birth=$rowValue.birth}
 }
-function DirectoryAcl($folder, $protectedRoot, $user, $system, $administrators) {
-    # Inspect the raw DACL, not localized names or a filtered list of familiar groups.
+function DirectoryPath($folder, [switch]$ParentOnly) {
     if ($folder -isnot [string] -or $folder -cnotmatch '^[A-Za-z]:\\' -or
-        $protectedRoot -isnot [bool] -or $folder -match '[\x00-\x1f*?<>|"/]' -or
+        $folder -match '[\x00-\x1f*?<>|"/]' -or
         $folder.Substring(2).Contains(':')) { throw 'Invalid private directory path' }
     $root = [IO.Path]::GetPathRoot($folder)
     $drive = [IO.DriveInfo]::new($root)
@@ -40,11 +39,17 @@ function DirectoryAcl($folder, $protectedRoot, $user, $system, $administrators) 
     # Get-Item must identify every component itself; do not knowingly follow any reparse point.
     foreach ($part in @('') + $parts) {
         if ($part) { $current = [IO.Path]::Combine($current, $part) }
+        if ($ParentOnly -and $current -eq $folder) { break }
         $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
         if ($item -isnot [IO.DirectoryInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'Not a real filesystem directory'
         }
     }
+}
+function DirectoryAcl($folder, $protectedRoot, $user, $system, $administrators) {
+    # Inspect the raw DACL, not localized names or a filtered list of familiar groups.
+    if ($protectedRoot -isnot [bool]) { throw 'Invalid ACL check' }
+    DirectoryPath $folder
     $security = Get-Acl -LiteralPath $folder -ErrorAction Stop
     if ($security -isnot [Security.AccessControl.DirectorySecurity]) { throw 'Directory ACL unavailable' }
     $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($security.GetSecurityDescriptorBinaryForm(), 0)
@@ -74,6 +79,43 @@ function DirectoryAcl($folder, $protectedRoot, $user, $system, $administrators) 
     }
     return $otherSid
 }
+function CreatePrivateDirectory($folder) {
+    DirectoryPath $folder -ParentOnly
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $user = $identity.User } finally { $identity.Dispose() }
+    if ($null -eq $user) { throw 'Caller SID unavailable' }
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetOwner($user)
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($id in $user, $system) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    }
+    # Unlike .NET's recursive CreateDirectory overload, Win32 creates just the last path component.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class InterlinkDirectory {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes {
+        public int Length;
+        public IntPtr Descriptor;
+        public int InheritHandle;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateDirectoryW(string path, ref SecurityAttributes security);
+    public static int Create(string path, byte[] descriptor) {
+        var pin = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+        try {
+            var security = new SecurityAttributes { Length = Marshal.SizeOf(typeof(SecurityAttributes)), Descriptor = pin.AddrOfPinnedObject() };
+            return CreateDirectoryW(path, ref security) ? 0 : Marshal.GetLastWin32Error();
+        } finally { pin.Free(); }
+    }
+}
+'@
+    return [InterlinkDirectory]::Create($folder, $acl.GetSecurityDescriptorBinaryForm())
+}
 
 try {
     $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
@@ -83,6 +125,7 @@ try {
             if ($request.root -isnot [string] -or $request.root -cnotmatch '^[A-Za-z]:\\$') { throw 'Invalid drive root' }
             $result = @{local=([System.IO.DriveInfo]::new($request.root).DriveType -eq 'Fixed')}
         }
+        'mkdir-private' { $result = @{code=(CreatePrivateDirectory $request.folder)} }
         'acl' {
             if ($request.folders -isnot [Array] -or $request.folders.Count -lt 1 -or $request.folders.Count -gt 3) {
                 throw 'Expected one to three folder checks'

@@ -12,6 +12,14 @@ export const Note = Schema.Struct({
   body: Schema.String,
 })
 export const NoteResult = Schema.Struct({ id: SessionMessage.ID })
+export const WithdrawNotice = Schema.Struct({
+  ...Ref.fields,
+  noticeID: SessionMessage.ID,
+  key: Schema.String.check(Schema.isMinLength(1)),
+})
+export const WithdrawNoticeResult = Schema.Struct({
+  status: Schema.Literals(["withdrawn", "delivered", "absent", "not-owner"]),
+})
 export const Messages = Schema.Struct({
   ...Ref.fields,
   limit: Schema.Number.pipe(Schema.optional),
