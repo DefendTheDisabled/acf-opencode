@@ -296,7 +296,12 @@ export class TrancheDriver {
   }
 
   get observation(): Observation {
-    return { status: this.status, metadata: this.metadata, facts: this.facts, rows: this.snapshots, seeded: this.#seeded }
+    // `sessions` (each `session` step's ID by name) and `tools` (each recorded call, a `call` step's or a reply's tool,
+    // with its terminal state and native identity) are read by K-FI-H2c (CP-ocp-113 v0.6.57); other verdicts ignore them.
+    const sessions = Object.fromEntries([...this.sessions].map(([name, session]) => [name, session.id]))
+    const tools = Object.fromEntries([...this.calls].map(([name, { result }]) =>
+      [name, { state: result.state, session: result.session, message: result.message, call: result.call }]))
+    return { status: this.status, metadata: this.metadata, facts: this.facts, rows: this.snapshots, seeded: this.#seeded, sessions, tools }
   }
 
   home(side: Side): Home {
@@ -694,7 +699,21 @@ export class TrancheDriver {
     }, 5_000, "live typed wait-probe of the held task's first counted attempt")
     const { attempts, delivery, in_flight, first_sent_at, last_attempt_at, next_attempt_at, last_observation } = row
     this.#h2cFirst = { read: fixtureClock(),
-      row: { attempts, delivery, in_flight, first_sent_at, last_attempt_at, next_attempt_at, last_observation } }
+      row: { id: row.id, local_session: row.local_session, local_message: row.local_message, local_call: row.local_call,
+        attempts, delivery, in_flight, first_sent_at, last_attempt_at, next_attempt_at, last_observation } }
+    // The sample K's verdict judges the retry from (CP-ocp-113 v0.6.57: `held.sample.*`, the row's own column names;
+    // `at` is this read's clock), with the row's own identity: its item and the native call that made it.
+    const observed = (typeof last_observation === "object" && last_observation !== null ? last_observation : {}) as
+      { readonly type?: unknown; readonly observation?: unknown; readonly at?: unknown }
+    const scalar = (name: string, value: unknown) => {
+      requireFact(value === null || typeof value === "string" || typeof value === "boolean" ||
+        (typeof value === "number" && Number.isFinite(value)), `H2c held sample: ${name} is not a scalar`)
+      this.facts[`held.sample.${name}`] = value as string | number | boolean | null
+    }
+    for (const [name, value] of Object.entries({ at: this.#h2cFirst.read.at, task: row.id, local_session: row.local_session,
+      local_message: row.local_message, local_call: row.local_call, attempts, delivery, in_flight, first_sent_at,
+      last_attempt_at, next_attempt_at, "observation.type": observed.type ?? null, "observation.text": observed.observation ?? null,
+      "observation.at": observed.at ?? null })) scalar(name, value)
     await writeNew(path.join(this.homes.run.privateDir, "h2c-held-first-attempt.json"), {
       scope: "Live typed wait-probe of A's held-phase task just before the guard's release; not verdict evidence", ...this.#h2cFirst,
     })

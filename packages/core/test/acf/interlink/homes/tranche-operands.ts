@@ -318,7 +318,8 @@ export type H2cTaskRow = Pick<Outbox, "id" | "attempts" | "first_sent_at" | "las
   "delivery" | "last_observation" | "told" | "time_created">
 export type H2cFirstReading = {
   readonly read: { readonly at: number; readonly mono: number }
-  readonly row: Pick<Outbox, "attempts" | "delivery" | "in_flight" | "first_sent_at" | "last_attempt_at" | "next_attempt_at" | "last_observation">
+  readonly row: Pick<Outbox, "id" | "local_session" | "local_message" | "local_call" | "attempts" | "delivery" | "in_flight" |
+    "first_sent_at" | "last_attempt_at" | "next_attempt_at" | "last_observation">
 }
 export type H2cClaimHit = { readonly at: number; readonly mono: number; readonly sequence: number; readonly action: string }
 /** One phase's raw inputs to the added row's record, as the controller observed them. */
