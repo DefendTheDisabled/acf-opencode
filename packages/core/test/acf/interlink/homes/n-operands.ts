@@ -98,9 +98,11 @@ export function nRows(windows: boolean) {
     },
     deadRegistration: {
       id: "H-CRASH-RECOVERY present-but-dead registration", lane: "ordinary",
-      missing: "OWED: a crash after registration leaves the home's registration present; the escape may act only once " +
-        "Core's post-release registrationLiveness reader proves it dead (server/src/interlink-peer-startup.ts:94-95, " +
-        "193). Until then the stub answers unknown and the escape refuses",
+      qualification: qualified(windows,
+        "A's start on the fixture-ancestry child, killed by TerminateProcess after it registered and linked; escape and " +
+          "retire ordinary; renew and enroll on the fixture-ancestry child",
+        "A's ordinary start, killed by SIGKILL after it registered and linked, and reaped before any check; every act " +
+          "ordinary"),
     },
   } as const satisfies Record<string, Case>
 }
@@ -153,9 +155,13 @@ export function nSchedule(suite: NSuite, windows: boolean): readonly Case[] {
 }
 
 // N's operator texts that have no exported constant. Each is pinned to its product source by `n-operands.test.ts`.
-/** `server/src/interlink-peer-startup.ts:194-196`, for every channel's registration file in the target's state folder. */
+/**
+ * `server/src/interlink-peer-startup.ts:237-238` (b8918224b5, CP-ocp-114 §14.22): any channel's registration in the
+ * target's state folder that Core's `registrationLiveness` does not judge `dead` (a live or reused PID, or a file it
+ * cannot judge), for the startup escape and every stopped-home helper alike. A `dead` registration passes as absent.
+ */
 export const registrationRefusal = (file: string) =>
-  `The target's service registration ${JSON.stringify(file)} is present or unreadable. Use its existing lifecycle procedure; this helper stops nothing and cannot clear a stale registration.`
+  `The target's service registration ${JSON.stringify(file)} is present, and the process it records is not proved gone, so this home is not proved stopped. If its service is running, stop it through its own lifecycle procedure, then retry; this helper stops nothing and removes no registration. A registration it cannot judge (not a regular file, unreadable, not in a registration's shape, naming a process this account may not query, or replaced while it was judged) refuses the same way: check that file and its service by hand.`
 /** `cli/script/interlink-peer.ts:122-123`. */
 export const outsideRoot = "The resolved data, state, config and database paths must belong to the exact home."
 /**

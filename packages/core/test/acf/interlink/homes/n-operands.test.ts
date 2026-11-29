@@ -4,6 +4,7 @@ import { link, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { isNSuite, isSuite, nSuites } from "../../../../../cli/script/interlink-homes-suites"
+import { registrationLiveness } from "../../../../../client/src/service-liveness"
 import { InterlinkPeerStartup } from "../../../../../server/src/interlink-peer-startup"
 import { InterlinkNetworkStore } from "../../../../src/acf/interlink/network/store"
 import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/network/text"
@@ -86,15 +87,27 @@ test("the busy line: a missing or repeated tag, the ordinary unverified failure,
   expect(() => parseBusy(valid.replace("PID 1", "PID 01"))).toThrow("holder record")
 })
 
-test("the registration refusal is the product's, for any channel's file; a confusable state file is not one", async () => {
+test("the registration refusal is the product's, for any channel's live or unjudgeable file; a dead one or a confusable name passes", async () => {
+  // A gone PID, as the product's own tests make one: a hidden child that has exited and been awaited (so reaped).
+  const exited = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore", windowsHide: true })
+  await exited.exited
+  const shaped = (pid: number) => JSON.stringify({ url: "http://127.0.0.1:9", pid })
+  const judged = (state: string) => InterlinkPeerStartup.requireNoRegistration(state, ["service-local.json"]).then(
+    () => "accepted", (error: Error) => error.message)
   await scratch(async (state) => {
     await writeFile(path.join(state, "services.json"), "{}")
-    await InterlinkPeerStartup.requireNoRegistration(state, ["service-local.json"])
+    expect(await judged(state)).toBe("accepted")
     const other = path.join(state, "service-FixtureOther.json")
+    // Valid but different (CP-ocp-114 §14.22): another channel's registration whose recorded process is gone passes.
+    await writeFile(other, shaped(exited.pid))
+    expect(await registrationLiveness(other)).toBe("dead")
+    expect(await judged(state)).toBe("accepted")
+    // Invalid: the same name recording a live process (this one), or a file the reader cannot judge.
+    await writeFile(other, shaped(process.pid))
+    expect(await judged(state)).toBe(registrationRefusal(other))
     await writeFile(other, "{}")
-    const message = await InterlinkPeerStartup.requireNoRegistration(state, ["service-local.json"]).then(
-      () => "accepted", (error: Error) => error.message)
-    expect(message).toBe(registrationRefusal(other))
+    expect(await registrationLiveness(other)).toBe("unknown")
+    expect(await judged(state)).toBe(registrationRefusal(other))
   })
 })
 

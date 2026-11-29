@@ -284,6 +284,12 @@ export type Allowance =
   /** The escape's `--confirm-stopped` for a home this controller is running: the deliberate false attestation. */
   | { readonly type: "false-attestation" }
   /**
+   * A target whose registration this controller's own intended kill left behind (CP-ocp-114 §14.22's present-but-dead
+   * row): no live child runs it, its latest boot is this controller's killed, exited and unretired child, and that
+   * child's PID is no longer occupied. The registration's content is the row's variable, so it is not checked here.
+   */
+  | { readonly type: "crashed-target" }
+  /**
    * Another spelling or folder inside the target home in place of one of its folder roots, for N's native-folder shape
    * rows: it must resolve to one of the target's own roots, their base folders or a fixture folder made here, and pass
    * through no link but one made here (`Homes.fixtureEntries`).
@@ -649,9 +655,14 @@ export class Homes {
       throw new Error("The helper's channel is not the run's, nor a fixture channel allowed for this case")
     const grant = values.get("--grant")
     if (grant !== undefined && !/^grt_[A-Za-z0-9_-]{22}$/.test(grant)) throw new Error("Supply the original exact grant")
-    if ((this.#live(target) || (await entry(target.registration))) &&
-        !take(allow.find((item) => item.type === (escape ? "false-attestation" : "live-target"))))
-      throw new Error("The helper's target is not proved stopped")
+    if (this.#live(target) || (await entry(target.registration))) {
+      const crashed = this.#live(target) ? undefined : allow.find((item) => item.type === "crashed-target")
+      if (crashed) {
+        await this.#provedCrashed(target)
+        take(crashed)
+      } else if (!take(allow.find((item) => item.type === (escape ? "false-attestation" : "live-target"))))
+        throw new Error("The helper's target is not proved stopped")
+    }
     if (allow.some((item) => !used.has(item))) throw new Error("An allowance this launch did not need")
     return target
   }
@@ -1380,6 +1391,20 @@ export class Homes {
   /** The real home an alias names (N's C-4 alias start); any other home is its own. */
   #real(home: Home) {
     return this.#aliases.get(home) ?? home
+  }
+
+  /**
+   * The `crashed-target` allowance's proof: `home` (never an alias) has no live child, and its latest boot is this
+   * controller's own intended kill, exited abnormally, bound to its registration's PID and not yet retired, whose PID no
+   * process holds now. Proves the target stopped as strongly as an absent registration would; says nothing of the file.
+   */
+  async #provedCrashed(home: Home) {
+    const child = this.#recentBoot.get(home)
+    if (this.#aliases.has(home) || this.#live(home) || !child || !this.#unretiredCrashes.has(child) || !child.intendedCrash ||
+        alive(child) || !child.birth || !child.binding || child.binding.pid !== child.birth.pid ||
+        child.birth.pid !== child.process.pid || (child.process.exitCode === 0 && child.process.signalCode === null))
+      throw new Error("A crashed-target helper needs this controller's own killed, exited latest boot of that home")
+    if (await readBirth(child.birth.pid, this.run.systemRoot)) throw new Error("The killed fixture's PID is occupied again")
   }
 
   /** Whether any live child runs this home's folder: under its own name or any alias of it. */

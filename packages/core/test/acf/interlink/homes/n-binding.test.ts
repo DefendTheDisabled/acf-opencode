@@ -6,7 +6,7 @@ import { cp, mkdir, mkdtemp, rename, rm, rmdir, symlink, unlink, writeFile } fro
 import os from "node:os"
 import path from "node:path"
 import { createdFixtureHome } from "../../../../../cli/script/interlink-homes-fixture-home"
-import { escapeOperands, helperOperands } from "./control"
+import { controlled, escapeOperands, helperLaunch, helperOperands } from "./control"
 import { cliArgv, helperArgs, type Home, Homes, type Operands } from "./home"
 import { canonical, homeRoots, type Run } from "./manifest"
 
@@ -181,6 +181,37 @@ test("a running target needs its row's allowance: live-target for a helper, the 
       .toBe("The helper's target is not proved stopped")
     await rm(a.registration)
     expect(await outcome(homes, escapeOperands(run, a, "disable-startup", { falseAttestation: true }))).toBe("An allowance this launch did not need")
+  })
+})
+
+test("a present registration binds as crashed only after this controller's own kill of the target's latest boot", async () => {
+  await using(async ({ run, homes, a, b }) => {
+    // A registration this controller never saw a kill leave: the crashed-target allowance proves nothing and refuses.
+    await writeFile(a.registration, JSON.stringify({ url: "http://127.0.0.1:9", pid: 4242 }))
+    const crashed = "A crashed-target helper needs this controller's own killed, exited latest boot of that home"
+    expect(await outcome(homes, helperOperands(run, b, "renew", { target: a, crashedTarget: true }))).toBe(crashed)
+    expect(await outcome(homes, escapeOperands(run, a, "disable-startup", { crashedTarget: true }))).toBe(crashed)
+    // It stands in for neither running-target allowance, nor they for it.
+    expect(await outcome(homes, { ...escapeOperands(run, a, "disable-startup"), allow: [{ type: "crashed-target" }] })).toBe(crashed)
+    expect(await outcome(homes, helperOperands(run, b, "renew", { target: a, live: true }))).toBe("FixtureA")
+    // With no registration at all it is a plan error, like any allowance a launch does not use.
+    await rm(a.registration)
+    expect(await outcome(homes, helperOperands(run, b, "renew", { target: a, crashedTarget: true }))).toBe("An allowance this launch did not need")
+    expect(await outcome(homes, escapeOperands(run, a, "disable-startup", { crashedTarget: true }))).toBe("An allowance this launch did not need")
+  })
+})
+
+test("the fixture-ancestry helper carries only the crashed-target allowance, bound with its exact operands", async () => {
+  await using(async ({ homes, a, b }) => {
+    const carried = helperLaunch(homes, b, "renew", { target: a, fixtureAncestry: true, crashedTarget: true }).launch
+    expect(carried.operands?.allow).toEqual([{ type: "crashed-target" }])
+    expect(helperLaunch(homes, b, "renew", { target: a, fixtureAncestry: true }).launch.operands?.allow).toEqual([])
+    // Any other departure stays off the fixture child, and no other plan takes an allowance.
+    expect(() => helperLaunch(homes, b, "renew", { target: a, fixtureAncestry: true, live: true })).toThrow("exact fixture operands")
+    expect(() => controlled(homes, { type: "boot", fixtureAncestry: true }, { allow: [{ type: "crashed-target" }] }))
+      .toThrow("Only a helper plan takes an allowance")
+    expect(() => controlled(homes, { type: "helper", fixtureAncestry: true, args: [] }, { allow: [{ type: "live-target" }] }))
+      .toThrow("Only a helper plan takes an allowance")
   })
 })
 

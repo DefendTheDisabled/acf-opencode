@@ -41,12 +41,19 @@ export async function liveIncarnation(homes: Homes, child: Owned) {
 /** `zone`: the child's own time zone at the beacon, when it reported one. */
 export type ClockBeacon = ClockStamp & { readonly cursor: number; readonly cutSequence: number; readonly zone?: string }
 
-/** `shape`: a boot carrier started in the ACF launcher's environment shape (CP-ocp-114 §14.21 H-NO-TEST-HOME). */
-export function controlled(homes: Homes, plan: ControlPlan, options?: { readonly shape?: "launcher" }) {
+/**
+ * `shape`: a boot carrier started in the ACF launcher's environment shape (CP-ocp-114 §14.21 H-NO-TEST-HOME). `allow`: a
+ * helper plan's one permitted allowance, `crashed-target` (§14.22's present-but-dead row), bound with its operands.
+ */
+export function controlled(homes: Homes, plan: ControlPlan,
+    options?: { readonly shape?: "launcher"; readonly allow?: readonly Allowance[] }) {
   const { run } = homes
   // An account-folder vault's run is the ordinary lane's proof: no child of it may stub N's ancestor walk.
   if (run.vaultParent !== undefined && plan.fixtureAncestry) throw new Error("The ordinary custody run takes no fixture ancestry")
   if (options?.shape !== undefined && plan.type !== "boot") throw new Error("Only a boot carrier takes the launcher's shape")
+  if (options?.allow !== undefined &&
+      (plan.type !== "helper" || options.allow.some((item) => item.type !== "crashed-target")))
+    throw new Error("Only a helper plan takes an allowance, and only crashed-target")
   const script = path.join(run.build, "packages", "cli", "script", "interlink-homes-child.ts")
   const argv = [
     run.bun,
@@ -101,7 +108,7 @@ export function controlled(homes: Homes, plan: ControlPlan, options?: { readonly
     entry: script,
     argv,
     // A helper plan's arguments are its operands: `Homes` binds them before the child can exist.
-    ...(plan.type === "helper" ? { operands: { args: plan.args, allow: [] } } : {}),
+    ...(plan.type === "helper" ? { operands: { args: plan.args, allow: options?.allow ?? [] } } : {}),
     ...(options?.shape ? { shape: options.shape } : {}),
     ipc(message: unknown, subprocess: Bun.Subprocess) {
       if (subprocess !== (created?.process ?? sender ?? subprocess)) return
@@ -420,6 +427,8 @@ type HelperOptions = {
   foreign?: { readonly flag: RootFlag; readonly from: Home }
   /** The target is a home this controller is running: a running-target refusal row's deliberate aim. */
   live?: true
+  /** The target's registration is the one this controller's own kill left (`Allowance` `crashed-target`). */
+  crashedTarget?: true
   /** Other spellings or folders inside the target home in place of its own folder roots (N's native-folder rows). */
   variant?: Partial<Record<VariantFlag, string>>
 }
@@ -439,6 +448,7 @@ export function helperOperands(run: Run, home: Home, action: HelperAction, optio
     ...Object.entries(variant).map(([flag, value]) => ({ type: "root-variant" as const, flag: flag as VariantFlag, value: value! })),
     ...(options?.channel !== undefined && options.channel !== run.channel ? [{ type: "channel" as const, channel: options.channel }] : []),
     ...(options?.live ? [{ type: "live-target" as const }] : []),
+    ...(options?.crashedTarget ? [{ type: "crashed-target" as const }] : []),
   ]
   return { args, allow }
 }
@@ -453,9 +463,12 @@ type Exited = { readonly code: number; readonly stdout: string }
 export function helperLaunch(homes: Homes, home: Home, action: HelperAction, options?: HelperOptions) {
   const operands = helperOperands(homes.run, home, action, options)
   if (options?.fixtureAncestry) {
-    if (operands.allow.length) throw new Error("The fixture child runs only exact fixture operands")
+    // Exact fixture operands only; the crashed-target allowance changes no operand, only the controller's stopped proof.
+    if (operands.allow.some((item) => item.type !== "crashed-target"))
+      throw new Error("The fixture child runs only exact fixture operands")
     const target = options.target && options.target !== home ? { target: options.target.name } : {}
-    const fixture = controlled(homes, { type: "helper", fixtureAncestry: true, args: [...operands.args], ...target })
+    const fixture = controlled(homes, { type: "helper", fixtureAncestry: true, args: [...operands.args], ...target },
+      operands.allow.length ? { allow: operands.allow } : undefined)
     return {
       launch: fixture as Launch,
       async answer(child: Exited) {
@@ -514,6 +527,8 @@ type EscapeOptions = {
   readonly absentVault?: true
   /** `--confirm-stopped` for a target this controller is running: the deliberate false attestation of a refusal row. */
   readonly falseAttestation?: true
+  /** The target's registration is the one this controller's own kill left (`Allowance` `crashed-target`). */
+  readonly crashedTarget?: true
   /** Another spelling or folder inside the target home as its state root (N's native-folder exemption row). */
   readonly stateVariant?: string
 }
@@ -532,6 +547,7 @@ export function escapeOperands(run: Run, target: Home, action: "disable-startup"
     ...(options.absentVault ? [{ type: "absent-vault" as const }] : []),
     ...(options.channel !== undefined && options.channel !== run.channel ? [{ type: "channel" as const, channel: options.channel }] : []),
     ...(options.falseAttestation ? [{ type: "false-attestation" as const }] : []),
+    ...(options.crashedTarget ? [{ type: "crashed-target" as const }] : []),
   ]
   return { args, allow }
 }
