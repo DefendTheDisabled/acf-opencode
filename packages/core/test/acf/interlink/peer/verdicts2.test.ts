@@ -9,6 +9,7 @@ import { eq, inArray, sql } from "drizzle-orm"
 import { Effect, Exit } from "effect"
 import { peerDefaults } from "@opencode/core/acf/interlink/contract"
 import type { EndEvidence, EnrollmentFact, Validity } from "@opencode/core/acf/interlink/network/contract"
+import { InterlinkNetworkText } from "@opencode/core/acf/interlink/network/text"
 import { InterlinkPeerStatus } from "@opencode/core/acf/interlink/peer/status"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Bus } from "@opencode/core/bus"
@@ -843,11 +844,15 @@ routes.live("K-FI-H2b over K's real end; the closed side through the labelled se
 )
 
 routes.live(
-  "K-FI-H2c: the native outcome unchanged under a held guard; the peer task deferred, then delivered and returned once within one retry step; a new send inside the window refused; each departure fails",
+  "K-FI-H2c: the native outcome unchanged under a held guard; the peer task deferred, then delivered and returned once at its due time; each input in its session; a new send inside the window refused; each departure fails",
   () =>
     Effect.gen(function* () {
       const made = yield* home
-      const caller = yield* session
+      // The six sessions the plan names, one per role and phase.
+      const named: Record<string, string> = {}
+      for (const name of ["a.free.c", "a.free.d", "b.free.h", "a.held.c", "a.held.d", "b.held.h"])
+        named[name] = yield* session
+      const sessionOf = (name: string) => named[name]! as Parameters<typeof peerRow>[1]["recipient"]
       // The two phases' clocks: the free one first, then the held one, its window about 3 s.
       const at = {
         "free.begin": NOW,
@@ -863,6 +868,7 @@ routes.live(
         "guard.released.at": NOW + 13_500,
         "held.done": NOW + 25_000,
       }
+      const step = peerDefaults.retrySteps[0]!
       const [FT, FR, FM, HT, HR, HM] = ["FT", "FR", "FM", "HT", "HR", "HM"].map(id) as [
         string,
         string,
@@ -871,7 +877,39 @@ routes.live(
         string,
         string,
       ]
-      const decided = (itemID: string, kind: "task" | "message" | "return", time: number) =>
+      // Each recorded call, as the harness saw it end: its state and the native call it was.
+      const callOf = (name: string, where: string, state: "completed" | "error" = "completed") => ({
+        state,
+        session: named[where]!,
+        message: id(`C${name}`),
+        call: `FixtureCall${name}`,
+      })
+      const tools = {
+        "free.peer": callOf("FP", "a.free.c"),
+        "free.late": callOf("FL", "a.free.d"),
+        "held.peer": callOf("HP", "a.held.c"),
+        "held.late": callOf("HL", "a.held.d", "error"),
+        "held.late.again": callOf("HA", "a.held.d"),
+      }
+      // The refused attempt's observation, 10 ms after the window's clock, and its retry due one step later.
+      const refusedAt = at["held.window"] + 10
+      const sample = {
+        "held.sample.at": NOW + 13_000,
+        "held.sample.task": HT,
+        "held.sample.local_session": tools["held.peer"].session,
+        "held.sample.local_message": tools["held.peer"].message,
+        "held.sample.local_call": tools["held.peer"].call,
+        "held.sample.attempts": 1,
+        "held.sample.delivery": "owed",
+        "held.sample.in_flight": null,
+        "held.sample.first_sent_at": NOW + 10_040,
+        "held.sample.last_attempt_at": NOW + 10_040,
+        "held.sample.next_attempt_at": refusedAt + step,
+        "held.sample.observation.type": "notSent",
+        "held.sample.observation.text": InterlinkNetworkText.transport,
+        "held.sample.observation.at": refusedAt,
+      }
+      const decided = (itemID: string, kind: "task" | "message" | "return", time: number, row = itemID) =>
         made.base.db
           .insert(InterlinkPeerTables.ReceiptTable)
           .values({
@@ -882,56 +920,102 @@ routes.live(
             digest: `sha-fixture-${itemID}`,
             decision: "accepted",
             result: { kind: `${kind}-recorded`, itemID },
-            row_id: itemID as never,
+            row_id: row as never,
             epoch: 1,
             time_created: time,
           })
           .run()
           .pipe(Effect.orDie)
-      const peerInput = (itemID: string, kind: "task" | "message" | "return", time: number, task?: string) =>
-        local(made, {
-          id: itemID,
-          kind: kind as never,
-          ...(task === undefined ? {} : { task }),
-          sender_session: null,
-          recipient_session: caller,
-          admitted: "read",
-          time_created: time,
-          peer_service: PEER,
-          peer_context: CONTEXT,
+      // A peer input landing: K's row, native's real admission under K's guard and its promotion, so native's own
+      // record holds the input, in the recipient's session.
+      const landed = (
+        itemID: string,
+        kind: "task" | "message" | "return",
+        time: number,
+        to: string,
+        text?: string,
+        task?: string,
+      ) =>
+        Effect.gen(function* () {
+          const recipient = sessionOf(to)
+          yield* peerRow(made.base, {
+            id: itemID,
+            kind: kind as "task",
+            recipient,
+            ...(task === undefined ? {} : { task }),
+            payload: {
+              type: "synthetic",
+              text: text ?? `peer ${kind} (fixture)`,
+              description: "Interlink: fixture",
+              metadata: {},
+              delivery: "steer",
+              wake: true,
+            },
+            ...(kind === "task" ? { state: "returned" as const } : {}),
+          })
+          yield* delivered(made, recipient, itemID)
+          yield* setRow(made, itemID, { time_created: time })
         })
-      // A: each phase's task and later message, and the return it took from B. The held task's first attempt was
-      // claimed before the window and refused before any byte; its retry came at its step, after the release.
+      // Native's records of an earlier fixture's inputs, so each landing is native's real admission afresh.
+      const forget = (ids: readonly string[]) =>
+        Effect.gen(function* () {
+          for (const table of [SessionMessageTable, SessionInboxTable])
+            yield* made.base.db
+              .delete(table)
+              .where(inArray(table.id, ids as never))
+              .run()
+              .pipe(Effect.orDie)
+        })
+      const fresh = (ids: readonly string[]) =>
+        Effect.gen(function* () {
+          yield* reset(made)
+          yield* forget(ids)
+          yield* scope(made.base)
+          yield* sampled(made.base)
+        })
+      // A: each phase's task and later message, each the call its session made, and the return it took from B.
       const atA = (
         held: {
           readonly attempts?: number
           readonly decidedAt?: number
           readonly claimedAt?: number
+          readonly dueAt?: number | null
           readonly messages?: number
+          readonly returnTo?: string
+          readonly taskCall?: (typeof tools)[keyof typeof tools]
+          readonly refusedRow?: boolean
         } = {},
       ) =>
         Effect.gen(function* () {
-          yield* reset(made)
+          yield* fresh([FR, HR])
+          const by = (call: (typeof tools)[keyof typeof tools]) => ({
+            local_session: call.session,
+            local_message: call.message,
+            local_call: call.call,
+          })
           yield* outItem(made, {
             id: FT,
             kind: "task",
             task_state: "returned",
-            local_session: caller,
+            ...by(tools["free.peer"]),
             first_sent_at: NOW + 60,
             last_attempt_at: NOW + 60,
             decided_at: NOW + 140,
             time_created: NOW + 50,
           })
-          yield* outItem(made, { id: FM, kind: "message", local_session: caller, time_created: NOW + 1_300 })
-          const decidedAt = held.decidedAt ?? NOW + 20_150
+          yield* outItem(made, { id: FM, kind: "message", ...by(tools["free.late"]), time_created: NOW + 1_300 })
+          const dueAt = held.dueAt === undefined ? refusedAt + step : held.dueAt
+          const claimedAt = held.claimedAt ?? (dueAt ?? NOW + 20_110) + 5
+          const decidedAt = held.decidedAt ?? claimedAt + 35
           yield* outItem(made, {
             id: HT,
             kind: "task",
             task_state: "returned",
-            local_session: caller,
+            ...by(held.taskCall ?? tools["held.peer"]),
             attempts: held.attempts ?? 2,
             first_sent_at: NOW + 10_040,
-            last_attempt_at: held.claimedAt ?? decidedAt - 50,
+            last_attempt_at: claimedAt,
+            next_attempt_at: dueAt,
             decided_at: decidedAt,
             time_created: NOW + 10_020,
           })
@@ -939,19 +1023,39 @@ routes.live(
             yield* outItem(made, {
               id: index === 0 ? HM : id(`HM${index}`),
               kind: "message",
-              local_session: caller,
+              ...by(index === 0 ? tools["held.late.again"] : callOf(`HX${index}`, "a.held.d")),
               time_created: index === 0 ? NOW + 13_600 : NOW + 11_800,
             })
-          yield* peerInput(FR, "return", NOW + 520, FT)
+          // A row recorded for the refused call itself, after the phase (a departure only the call's own check sees).
+          if (held.refusedRow === true)
+            yield* outItem(made, {
+              id: id("HLR"),
+              kind: "message",
+              ...by(tools["held.late"]),
+              time_created: NOW + 30_000,
+            })
+          yield* landed(FR, "return", NOW + 520, "a.free.c", undefined, FT)
           yield* decided(FR, "return", NOW + 520)
-          yield* peerInput(HR, "return", decidedAt + 400, HT)
+          yield* landed(HR, "return", decidedAt + 400, held.returnTo ?? "a.held.c", undefined, HT)
           yield* decided(HR, "return", decidedAt + 400)
           return yield* rowsNow(made)
         })
-      // B: the native exchange in each phase, A's items taken once, and its returns.
-      const atB = (options: { readonly twice?: boolean; readonly differ?: boolean; readonly stray?: boolean } = {}) =>
+      // B: the native exchange in each phase, A's items taken once in their sessions, and its returns.
+      const atB = (
+        options: {
+          readonly twice?: boolean
+          readonly differ?: boolean
+          readonly stray?: boolean
+          readonly receiptAfterEnd?: boolean
+          readonly taskTo?: string
+          readonly noteTo?: string
+          readonly noteRow?: string
+          readonly echo?: boolean
+          readonly taskAt?: number
+        } = {},
+      ) =>
         Effect.gen(function* () {
-          yield* reset(made)
+          yield* fresh([FT, FM, HT, HM, id("HT2"), id("HE")])
           for (const [phase, from] of [
             ["F", at["free.start"]],
             ["H", at["held.start"]],
@@ -970,19 +1074,41 @@ routes.live(
               time_created: from + 30,
             })
           }
-          yield* peerInput(FT, "task", NOW + 130)
+          yield* landed(FT, "task", NOW + 130, "b.free.h")
           yield* decided(FT, "task", NOW + 130)
           yield* outItem(made, { id: FR, kind: "return", task: FT, peer_service: A, time_created: NOW + 500 })
-          yield* peerInput(FM, "message", NOW + 1_350)
+          yield* landed(FM, "message", NOW + 1_350, "b.free.h", "Fixture H2c free late note")
           yield* decided(FM, "message", NOW + 1_350)
-          yield* peerInput(HT, "task", NOW + 20_120)
-          yield* decided(HT, "task", NOW + 20_120)
-          if (options.twice === true) yield* peerInput(id("HT2"), "task", NOW + 20_130)
+          yield* landed(HT, "task", NOW + 20_120, options.taskTo ?? "b.held.h")
+          yield* decided(HT, "task", options.taskAt ?? NOW + 20_120)
+          if (options.twice === true) yield* landed(id("HT2"), "task", NOW + 20_130, "b.held.h")
           yield* outItem(made, { id: HR, kind: "return", task: HT, peer_service: A, time_created: NOW + 20_500 })
-          yield* peerInput(HM, "message", NOW + 13_650)
-          yield* decided(HM, "message", NOW + 13_650)
+          yield* landed(HM, "message", NOW + 13_650, options.noteTo ?? "b.held.h", "Fixture H2c held late note")
+          yield* decided(HM, "message", NOW + 13_650, options.noteRow ?? HM)
           if (options.stray === true)
             yield* outItem(made, { id: id("K1"), kind: "message", time_created: NOW + 10_215 })
+          // A receipt between the exchange's end and the release: outside the exchange, inside the held phase.
+          if (options.receiptAfterEnd === true) yield* decided(id("K2"), "message", NOW + 12_000)
+          // A native input of B's own carrying the later message's text, outside the exchange window.
+          if (options.echo === true) {
+            yield* local(made, {
+              id: id("HE"),
+              kind: "message",
+              recipient_session: sessionOf("b.held.h"),
+              admitted: "pending",
+              payload: {
+                type: "synthetic",
+                text: "Fixture H2c held late note (echo)",
+                description: "Interlink: fixture",
+                metadata: {},
+                delivery: "steer",
+                wake: true,
+              },
+              time_created: NOW + 12_500,
+            })
+            yield* delivered(made, sessionOf("b.held.h"), id("HE"))
+            yield* setRow(made, id("HE"), { time_created: NOW + 12_500 })
+          }
           return yield* rowsNow(made)
         })
       const on = words.links(undefined)
@@ -1008,37 +1134,140 @@ routes.live(
         metadata: {
           "free.peer": { id: FT, kind: "task", task: FT, service: PEER },
           "held.peer": { id: HT, kind: "task", task: HT, service: PEER },
+          "free.late": { id: FM, kind: "message", service: PEER },
+          "held.late.again": { id: HM, kind: "message", service: PEER },
         },
-        facts: at,
+        facts: { ...at, ...sample },
+        sessions: named,
+        tools,
       })
+      const withTools = (o: Observation, change: Record<string, unknown>) =>
+        swap(o, { tools: { ...o.tools, ...change } as Observation["tools"] })
       const passed = expectPass("K-FI-H2c", run)
-      expect(passed.checks.join("\n")).toContain("accepted 6650 ms after the release")
+      const due = refusedAt + step
+      const floor = at["held.window"] + step
+      expect(passed.checks.join("\n")).toContain(
+        `delivered at the first retry due after the release, 40 ms after its due time (within +1500 ms); that due time 10 ms after the window's floor; accepted ${due + 40 - at["guard.released.at"]} ms after the release`,
+      )
       // The native part, as before.
       expectFail("K-FI-H2c", withRows(run, { b: yield* atB({ differ: true }) }), "the same native rows")
       expectFail("K-FI-H2c", withStatus(run, { "held.message": "deferred: the store is busy" }), "no deferred or busy")
       expectFail(
         "K-FI-H2c",
-        withFacts(run, { "held.end": NOW + 10_200 + 10_000, "guard.released.at": NOW + 21_000 }),
+        withFacts(run, { "held.end": NOW + 10_200 + 3_500, "guard.released.at": NOW + 13_800 }),
         "within the free one's range",
       )
-      expectFail("K-FI-H2c", withRows(run, { b: yield* atB({ stray: true }) }), "no other K receipt or outbox row")
       // The window: taken after the links read on, and bounded.
       expectFail(
         "K-FI-H2c",
         withFacts(run, { "guard.held.at": NOW + 9_000 }),
         "the guard taken after both homes read links on",
       )
-      expectFail("K-FI-H2c", withFacts(run, { "guard.released.at": NOW + 11_600 }), "the held window bounded")
+      expectFail("K-FI-H2c", withFacts(run, { "guard.released.at": NOW + 11_600 }), "the held window at least")
       expectFail(
         "K-FI-H2c",
         withStatus(run, { "held.b.after": words.links({ type: "links-off", since: NOW, cause: "fixture" }) }),
         "held: B's links still on",
       )
-      // The deferral: delivered at the first retry due after the release (due at the window's clock plus one retry
-      // step, NOW + 20,100 here), within that due time plus 1.5 s.
-      const due = at["held.window"] + peerDefaults.retrySteps[0]!
-      expect(passed.checks.join("\n")).toContain(
-        "delivered at the first retry due after the release, 50 ms after its due time",
+      // The whole phase's K rows (MUST 2): a stray outbox row in the exchange, and a receipt after it but before the
+      // release, each fail; the old check covered only the exchange's own interval.
+      for (const option of [{ stray: true }, { receiptAfterEnd: true }])
+        expectFail(
+          "K-FI-H2c",
+          withRows(run, { b: yield* atB(option) }),
+          "held: across the whole phase, K's rows on both homes are exactly",
+        )
+      // Each input in its session (MUST 2): the task, its return, the later message; and the message's receipt bound
+      // to its row.
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { b: yield* atB({ taskTo: "b.free.h" }) }),
+        "held: the task landed in B's b.held.h",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { a: yield* atA({ returnTo: "a.held.d" }) }),
+        "held: the return landed in A's a.held.c",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { b: yield* atB({ noteTo: "b.free.h" }) }),
+        "held: B took the later message once, under A's item ID, and it landed in b.held.h",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { b: yield* atB({ noteRow: id("HZ") }) }),
+        "held: B took the later message once, under A's item ID",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { b: yield* atB({ echo: true }) }),
+        "held: B's native record holds one input with the later message's text",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { a: yield* atA({ taskCall: callOf("HQ", "a.held.d") }) }),
+        "held: A's task row is the call a.held.c made",
+      )
+      // The deferral against its actual due time D (MUST 1). The sample: of the held task's own call, read before the
+      // release, one attempt cleared with N's transport text.
+      expectFail(
+        "K-FI-H2c",
+        withFacts(run, { "held.sample.local_call": "FixtureCallHL" }),
+        "held: the sample is of A's row for the held task's own call",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withFacts(run, { "held.sample.at": at["guard.released.at"] + 10 }),
+        "held: the sample read after the first attempt's refusal and before the release",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withFacts(run, { "held.sample.observation.text": InterlinkNetworkText.changed }),
+        "cleared as notSent with N's transport text",
+      )
+      // An on-time acceptance judged against D, not the floor F: the refusal 700 ms after the window's clock, the
+      // acceptance 930 ms after D (1,630 ms after F) passes.
+      const late = at["held.window"] + 700
+      const onTime = withFacts(
+        withRows(run, {
+          a: yield* atA({ dueAt: late + step, claimedAt: late + step + 6, decidedAt: late + step + 930 }),
+        }),
+        { "held.sample.observation.at": late, "held.sample.next_attempt_at": late + step },
+      )
+      expect(expectPass("K-FI-H2c", onTime).checks.join("\n")).toContain("930 ms after its due time")
+      // Claimed after F but before D: not the retry the refusal scheduled.
+      expectFail(
+        "K-FI-H2c",
+        withFacts(
+          withRows(run, {
+            a: yield* atA({ dueAt: late + step, claimedAt: floor + 100, decidedAt: floor + 150 }),
+          }),
+          { "held.sample.observation.at": late, "held.sample.next_attempt_at": late + step },
+        ),
+        "held: the retry claimed at or after its due time",
+      )
+      // A due time brought forward after the refusal, as a contact with B does: inconclusive, at the live read or only
+      // in the stopped row. One later than D has no cause and fails.
+      expectInconclusive(
+        "K-FI-H2c",
+        withRows(run, { a: yield* atA({ dueAt: NOW + 14_000, claimedAt: NOW + 14_000, decidedAt: NOW + 14_050 }) }),
+        "brought forward after the refusal",
+      )
+      expectInconclusive(
+        "K-FI-H2c",
+        withFacts(run, { "held.sample.next_attempt_at": NOW + 14_000 }),
+        "brought forward after the refusal",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { a: yield* atA({ dueAt: due + 500, claimedAt: due + 505, decidedAt: due + 540 }) }),
+        "held: A's retry due no later than the refusal plus",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { a: yield* atA({ dueAt: null, claimedAt: due + 5 }) }),
+        "held: A's retry due no later than the refusal plus",
       )
       expectFail(
         "K-FI-H2c",
@@ -1047,38 +1276,47 @@ routes.live(
       )
       expectFail(
         "K-FI-H2c",
-        withRows(run, { a: yield* atA({ decidedAt: NOW + 12_000 }) }),
-        "held: B received the task, and A recorded its acceptance, only after the release",
+        withRows(run, { a: yield* atA({ claimedAt: NOW + 11_900, decidedAt: NOW + 12_000 }) }),
+        "held: the retry claimed at or after its due time",
       )
-      // Late against its due time, though within one retry step of the release: the bound is the due time's, not the
-      // release's, so a longer hold cannot widen it.
-      expect(due + 1_900 <= at["guard.released.at"] + peerDefaults.retrySteps[0]! + 1_500).toBe(true)
+      // Late against its due time, though within one retry step of the release: the bound is the due time's.
+      expect(due + 1_900 <= at["guard.released.at"] + step + 1_500).toBe(true)
       expectFail(
         "K-FI-H2c",
         withRows(run, { a: yield* atA({ decidedAt: due + 1_900 }) }),
         "held: delivered at the first retry due after the release",
       )
-      // Claimed before its due time: an early wake, not the retry the refusal scheduled.
-      expectFail(
-        "K-FI-H2c",
-        withRows(run, { a: yield* atA({ claimedAt: NOW + 15_000, decidedAt: NOW + 15_050 }) }),
-        "held: the retry claimed at or after its due time",
-      )
       // The hold outlasted the first retry's due time, so that retry met the held guard too.
+      expectFail("K-FI-H2c", withFacts(run, { "guard.released.at": due + 100 }), "held: the guard released")
+      // B took the task only after the release.
       expectFail(
         "K-FI-H2c",
-        withFacts(run, { "guard.released.at": due + 100 }),
-        "held: the guard released before the first retry was due",
+        withRows(run, { b: yield* atB({ taskAt: NOW + 11_000 }) }),
+        "held: B received the task only after the release",
       )
       // Exactly once at B.
       expectFail("K-FI-H2c", withRows(run, { b: yield* atB({ twice: true }) }), "held: B took A's task once")
-      // The new send inside the window: refused, nothing written, then once.
+      // The new send inside the window: the tool's refusal, exactly the store-busy text, and no row for that call.
+      for (const status of ["Interlink message sent.", `${InterlinkText.peer.reach("busy")} (fixture)`])
+        expectFail(
+          "K-FI-H2c",
+          withStatus(run, { "held.late": status }),
+          "ended in the tool's refusal, exactly the store-busy text",
+        )
       expectFail(
         "K-FI-H2c",
-        withStatus(run, { "held.late": "Interlink message sent." }),
-        "the later message, sent inside the window, refused",
+        withTools(run, { "held.late": { ...tools["held.late"], state: "completed" } }),
+        "ended in the tool's refusal, exactly the store-busy text",
+      )
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { a: yield* atA({ refusedRow: true }) }),
+        "held: A holds no outbox row for that refused call",
       )
       expectFail("K-FI-H2c", withRows(run, { a: yield* atA({ messages: 2 }) }), "held: A holds one later message")
+      // The run must record what this verdict reads.
+      expectFail("K-FI-H2c", swap(run, { sessions: undefined }), 'session "')
+      expectFail("K-FI-H2c", swap(run, { tools: undefined }), 'tool call "')
     }),
 )
 
