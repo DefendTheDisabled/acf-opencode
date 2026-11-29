@@ -215,13 +215,18 @@ export async function requireNoRegistration(state: string, names: RecoveryTarget
     const file = path.join(state, name)
     const before = await observed(file)
     if (before.type === "absent") continue
-    if (before.type === "unobserved")
-      throw new OperatorError(
-        `The target's service registration path ${JSON.stringify(file)} could not be observed (${before.code}), so neither its absence nor a gone process could be established and this home is not proved stopped. Check that path and its service by hand, then retry; this helper stops nothing and removes no registration.`,
+    const unobserved = (observation: string) =>
+      new OperatorError(
+        `The target's service registration path ${JSON.stringify(file)} ${observation}, so neither its absence nor a gone process could be established and this home is not proved stopped. Check that path and its service by hand, then retry; this helper stops nothing and removes no registration.`,
       )
+    if (before.type === "unobserved") throw unobserved(`could not be observed (${before.code})`)
     // The reader never rejects: anything it cannot judge is "unknown", which refuses.
     const dead = (await registrationLiveness(file)) === "dead"
     const after = dead ? await observed(file) : undefined
+    // Judged gone, then no longer there or no longer observable: the verdict's file cannot be confirmed either way.
+    if (after?.type === "absent") throw unobserved("held a registration that disappeared while it was judged")
+    if (after?.type === "unobserved")
+      throw unobserved(`could not be observed again after it was judged (${after.code})`)
     if (!dead || after?.type !== "present" || after.key !== before.key)
       throw new OperatorError(
         `The target's service registration ${JSON.stringify(file)} is present, and the process it records is not proved gone, so this home is not proved stopped. If its service is running, stop it through its own lifecycle procedure, then retry; this helper stops nothing and removes no registration. A registration it cannot judge (not a regular file, unreadable, not in a registration's shape, naming a process this account may not query, or replaced while it was judged) refuses the same way: check that file and its service by hand.`,

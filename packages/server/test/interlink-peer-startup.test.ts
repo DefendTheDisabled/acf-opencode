@@ -191,6 +191,22 @@ check(
       )
       expect(seen).toBe(2) // The replacement was made after the verdict, before the second look.
     }
+    // Invalid, and not the same: after the verdict the judged file is gone, or the path can no longer be observed.
+    // Neither is "present", and each says what was seen, with its code.
+    for (const [then, said] of [
+      ["removed", "held a registration that disappeared while it was judged"],
+      ["denied", "could not be observed again after it was judged (EACCES)"],
+    ] as const) {
+      await fs.writeFile(local, recorded(ended.pid))
+      let seen = 0
+      api.cuts.beforeLstat = async (target: string) => {
+        if (target !== local || ++seen !== 2) return
+        if (then === "removed") await fs.rm(local)
+        else throw Object.assign(new Error("Fixture"), { code: "EACCES" })
+      }
+      await expect(guard()).rejects.toThrow(`The target's service registration path ${JSON.stringify(local)} ${said}`)
+      expect(seen).toBe(2)
+    }
     api.cuts.beforeLstat = undefined
     // Invalid, and not the same: the path itself cannot be observed. Neither absence nor a gone process is established.
     api.cuts.beforeLstat = (target: string) => {
