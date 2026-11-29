@@ -2,7 +2,7 @@
 // Pure, so the view's schedules can be tested apart from a renderer.
 import type { AcfUserActivity } from "@opencode/schema/acf-user-activity"
 import { wrapRows } from "./user-task-form"
-import { oneLine, userTaskAnswerMark } from "./user-tasks"
+import { oneLine, USER_TASK_MARKS, userTaskAnswerMark, userTaskClock, userTaskWhen } from "./user-tasks"
 
 export const USER_ACTIVITY_OFF = "User Activity is off on this service."
 export const USER_ACTIVITY_FAILED = "Couldn't read User Activity."
@@ -30,22 +30,18 @@ export type ActivityPage = Extract<AcfUserActivity.Read, { status: "page" }>
 export const activityKey = (entry: AcfUserActivity.Entry) =>
   entry.kind === "message" ? `m:${entry.messageID}` : `f:${entry.taskID}`
 
-/** When an entry was delivered: the time today, else the date and time. */
-export function activityStamp(time: number, now: number) {
-  const date = new Date(time)
-  const clock = date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
-  return date.toDateString() === new Date(now).toDateString() ? clock : `${date.toLocaleDateString()} ${clock}`
-}
-
-/** The end row while older entries may remain: how far back the read reached. */
+/** The end row while older entries may remain: how far back the read reached, as the transcript's footers show a time. */
 export function activityLoadOlder(through: number | undefined, now: number) {
-  return through === undefined ? "Load older" : `Read back to ${activityStamp(through, now)}. Load older`
+  return through === undefined ? "Load older" : `Read back to ${userTaskClock(through, now)}. Load older`
 }
 
-/** An entry's header: when, the session's current title, project and agent, and what kind of message it was. */
+/**
+ * An entry's header: when it was delivered, as the transcript's footers show a time, and how long ago; the session's
+ * current title, project and agent; and what kind of message it was.
+ */
 export function activityHeader(entry: AcfUserActivity.Entry, project: string | undefined, now: number) {
   const parts = [
-    activityStamp(entry.time, now),
+    userTaskWhen(entry.time, now),
     JSON.stringify(oneLine(entry.session.title ?? "") || "Untitled session"),
     ...(project ? [project] : []),
     ...(entry.session.agent ? [entry.session.agent] : []),
@@ -79,7 +75,7 @@ export function activityLines(
 ) {
   const mark =
     entry.kind === "form"
-      ? [`◇ Answered on the form: ${JSON.stringify(oneLine(entry.subject))}`]
+      ? [`${USER_TASK_MARKS.task} Answered on the form: ${JSON.stringify(oneLine(entry.subject))}`]
       : entry.answers
         ? [userTaskAnswerMark(entry.answers.subject)]
         : []

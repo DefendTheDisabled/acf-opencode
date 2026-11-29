@@ -15,7 +15,7 @@ import { useTheme } from "../context/theme"
 import { useUpdateNotification } from "../context/update-notification"
 import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
-import { useNeedsYouSource, UserTasksCount } from "../component/dialog-user-tasks"
+import { usePendingAsksSource, UserTasksCount } from "../component/dialog-user-tasks"
 import { pendingAsks, useOpenPendingForm, usePendingForms } from "./session/pending-asks"
 import { useConfig } from "../config"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
@@ -40,7 +40,7 @@ export function Home() {
   // Global MCP elicitations can arrive without a session route, so keep them reachable from Home.
   const currentLocation = () => route.location ?? data.location.default()
   const forms = createMemo(() => data.session.form.list("global", currentLocation()) ?? [])
-  // ACF CP-ocp-123 4.12c: "Needs you" from home lists every permission request and question, leaving none out; a
+  // ACF CP-ocp-123 4.12c: the User Tasks list from home lists every permission request and question, leaving none out; a
   // permission opens its family's root, and forms open through home's one opener.
   const config = useConfig().data
   const asks = createMemo(() =>
@@ -57,7 +57,7 @@ export function Home() {
         ),
   )
   const opener = useOpenPendingForm()
-  useNeedsYouSource({
+  usePendingAsksSource({
     asks,
     forms: usePendingForms(() => []),
     answer: (ask) => opener.session(ask.request.sessionID),

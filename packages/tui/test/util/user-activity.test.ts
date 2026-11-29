@@ -1,9 +1,11 @@
 // ACF CP-ocp-125 T8 and T9: the User Activity view's lines and the feed that holds its pages, apart from a renderer.
 import { describe, expect, test } from "bun:test"
 import type { AcfUserActivity } from "@opencode/schema/acf-user-activity"
+import { Locale } from "../../src/util/locale"
 import {
   activityHeader,
   activityLines,
+  activityLoadOlder,
   activityRoom,
   createActivityFeed,
   USER_ACTIVITY_CHAIN,
@@ -852,7 +854,7 @@ describe("CP-ocp-125 T8: an entry's lines", () => {
     expect(activityRoom(44, false, 100)).toBe(8)
   })
 
-  test("the header: time, the current title, project and agent, then what applies", () => {
+  test("the header: time as the transcript's footers show it and how long ago, the current title, project and agent, then what applies", () => {
     const now = new Date(2026, 10, 27, 20, 0).getTime()
     const time = new Date(2026, 10, 27, 9, 5).getTime()
     const header = activityHeader(
@@ -864,11 +866,16 @@ describe("CP-ocp-125 T8: an entry's lines", () => {
       "far-project",
       now,
     )
-    expect(header).toEndWith(' · "Far work" · far-project · plan · archived · subagent session · via /review')
+    expect(header).toBe(
+      `${Locale.time(time)} · 10h ago · "Far work" · far-project · plan · archived · subagent session · via /review`,
+    )
     expect(header).not.toContain(new Date(time).toLocaleDateString())
-    const older = activityHeader(message(2, { time: new Date(2026, 10, 25, 9, 5).getTime() }), undefined, now)
-    expect(older).toContain(new Date(2026, 10, 25).toLocaleDateString())
-    expect(older).toEndWith('· "Far work" · build')
+    const before = new Date(2026, 10, 25, 9, 5).getTime()
+    const older = activityHeader(message(2, { time: before }), undefined, now)
+    expect(older).toBe(`${Locale.datetime(before)} · 2d ago · "Far work" · build`)
+    // The end row gives the clock alone, in the same form.
+    expect(activityLoadOlder(before, now)).toBe(`Read back to ${Locale.datetime(before)}. Load older`)
+    expect(activityLoadOlder(time, now)).toBe(`Read back to ${Locale.time(time)}. Load older`)
   })
 
   test("the window's view names keep three cells between them where they fit, else fewer", () => {

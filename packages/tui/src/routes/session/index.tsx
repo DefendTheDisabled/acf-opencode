@@ -99,7 +99,7 @@ import {
   DialogUserTasks,
   useGoToUserTask,
   useListedUserTaskCall,
-  useNeedsYouSource,
+  usePendingAsksSource,
   useOpenUserTasks,
 } from "../../component/dialog-user-tasks"
 import {
@@ -341,8 +341,8 @@ export function Session(props: {
     openForm.invalidate()
     goToUserTask(task)
   }
-  // "Needs you" opened from this view lists the banner's own sets and answers through this view's opener.
-  useNeedsYouSource({ asks: foreignAsks, forms: foreignForms, answer: chooseAsk, opener: openForm })
+  // The User Tasks list opened from this view lists the banner's own sets and answers through this view's opener.
+  usePendingAsksSource({ asks: foreignAsks, forms: foreignForms, answer: chooseAsk, opener: openForm })
   // ACF: as permissions above, then the location's global forms.
   const forms = createMemo(() =>
     formMembers()
@@ -1051,7 +1051,7 @@ export function Session(props: {
       open(items[0]!)
       return
     }
-    // ACF CP-ocp-123 4.12c: otherwise the one "Needs you" list.
+    // ACF CP-ocp-123 4.12c: otherwise the one User Tasks list.
     dialog.replace(() => <DialogUserTasks />)
   }
   const openQueuedPrompts = () =>

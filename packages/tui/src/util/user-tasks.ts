@@ -1,7 +1,15 @@
-// ACF CP-ocp-121 C18-C21: User Task rows, list groups and where "go to message" lands. Pure, for the
+// ACF CP-ocp-121 C18-C21: User Task rows, the list's sections and where "go to message" lands. Pure, for the
 // strip and bubble above the composer, the list, the home count and the session view.
 import type { SessionMessageInfo } from "@opencode/client"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
+import { Locale } from "./locale"
+import { stringWidth } from "./string-width"
+
+/**
+ * The marks that tell a waiting item's kind, the same in the notice banner and the User Tasks list: a User Task, a
+ * permission request, a question.
+ */
+export const USER_TASK_MARKS = { task: "◇", permission: "△", question: "?" } as const
 
 /** Rows the strip and the bubble each show before a "+N more" that opens the list. */
 export const VISIBLE_USER_TASKS = 3
@@ -21,6 +29,43 @@ export function userTaskAge(created: number, now: number) {
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `${hours}h`
   return `${Math.floor(hours / 24)}d`
+}
+
+/** How long ago, for a row that also gives the clock: "just now", "12m ago", "3h ago", "2d ago". */
+export function userTaskAgo(at: number, now: number) {
+  const age = userTaskAge(at, now)
+  return age === "now" ? "just now" : `${age} ago`
+}
+
+/**
+ * A time as the transcript's message footers show one: the clock today, else the clock and the date in the footer's
+ * own form, so a row and a footer compare without converting.
+ */
+export function userTaskClock(at: number, now: number) {
+  return new Date(at).toDateString() === new Date(now).toDateString() ? Locale.time(at) : Locale.datetime(at)
+}
+
+/** When, then how long ago: "2:05 PM · 12m ago". */
+export function userTaskWhen(at: number, now: number) {
+  return `${userTaskClock(at, now)} · ${userTaskAgo(at, now)}`
+}
+
+/** An open User Task's time in the list: when it was sent, and `· waiting` while its call waits on its form. */
+export function userTaskSentLine(task: Pick<AcfUserTasks.Task, "created" | "waiting">, now: number) {
+  return `sent ${userTaskWhen(task.created, now)}${task.waiting ? " · waiting" : ""}`
+}
+
+/**
+ * The list's second line for an item, under its mark: its time, if it has one, then where it waits. At `width`
+ * columns, where it waits is cut from its end so the time stays whole.
+ */
+export function userTaskRowDetail(when: string | undefined, where: string | undefined, width: number) {
+  const indent = "  "
+  if (when === undefined) return `${indent}${where ?? ""}`
+  if (!where) return `${indent}${when}`
+  const room = width - stringWidth(indent) - stringWidth(when) - stringWidth(" · ")
+  if (room < 2) return `${indent}${when}`
+  return `${indent}${when} · ${Locale.truncateWidth(where, room)}`
 }
 
 /**
@@ -67,20 +112,20 @@ export function userTaskHomeLine(count: number, key: string | undefined) {
   return `${count} User Task${count === 1 ? "" : "s"}${key ? ` · ${key}` : ""}`
 }
 
-/** CP-ocp-125 4.5a: the list's sections after its User Tasks, whose names no session group may take. */
-export const NEEDS_YOU_SECTIONS = {
-  permissions: "Permission requests",
-  questions: "Questions",
-  recent: "Done recently",
+/**
+ * The User Tasks list's two sections, in upstream's to-do states: what waits on the user (open User Tasks, permission
+ * requests and other questions) and the User Tasks recently ended.
+ */
+export const USER_TASK_SECTIONS = {
+  pending: "Pending",
+  completed: "Completed",
 } as const
-const sectionNames: ReadonlySet<string> = new Set(Object.values(NEEDS_YOU_SECTIONS))
 
 /**
- * The list's group label per session: its title, or, when another listed session has the same title or it has none,
- * its title with the project's name and the end of its ID, so two groups never read the same. CP-ocp-125 4.5a (S3): a
- * title that names one of the list's sections is labelled as a repeated title is, so a group never merges with one.
+ * Each listed session's label, which names it on its rows: its title, or, when another listed session has the same
+ * title or it has none, its title with the project's name and the end of its ID, so two sessions never read the same.
  */
-export function userTaskGroups(
+export function userTaskSessionLabels(
   tasks: readonly AcfUserTasks.Task[],
   project: (projectID: string) => string | undefined,
 ): Map<string, string> {
@@ -92,7 +137,7 @@ export function userTaskGroups(
   return new Map(
     [...sessions.values()].map((task) => {
       const title = oneLine(task.title ?? "")
-      if (title && titled.get(title) === 1 && !sectionNames.has(title)) return [task.sessionID, title]
+      if (title && titled.get(title) === 1) return [task.sessionID, title]
       const label = [title || "Untitled session", project(task.projectID), task.sessionID.slice(-6)]
         .filter((item) => item !== undefined && item !== "")
         .join(" · ")
@@ -101,22 +146,25 @@ export function userTaskGroups(
   )
 }
 
-/** CP-ocp-125 4.5a: a Done recently row's footer: how the task ended, and how long ago. A gone task has no time. */
-export function userTaskEndedLine(item: AcfUserTasks.Ended, now: number) {
-  if (item.ended === "gone" || item.at === undefined) return "gone"
+/**
+ * CP-ocp-125 4.5a: a Completed row's time: how the task ended, when, and how long ago. One whose call was undone was
+ * cancelled by the undo, which no record dates.
+ */
+export function userTaskCompletedLine(item: AcfUserTasks.Ended, now: number) {
+  if (item.ended === "gone") return "cancelled by undo"
   const how =
     item.ended === "cancelled"
-      ? "cancelled"
+      ? "cancelled by the agent"
       : item.by === "form"
         ? "answered on the form"
         : item.queued
           ? "answer queued"
           : "answered"
-  return `${how} · ${userTaskAge(item.at, now)}`
+  return item.at === undefined ? how : `${how} ${userTaskWhen(item.at, now)}`
 }
 
-/** CP-ocp-125 4.5a: the toast for a Done recently row whose call was undone. */
-export const USER_TASK_GONE_NOTICE = "Its call was undone, so there is nothing to open"
+/** CP-ocp-125 4.5a: the toast for a Completed row whose call was undone. */
+export const USER_TASK_UNDONE_NOTICE = "Its call was undone, so there is nothing to open"
 
 /**
  * CP-ocp-125 4.5a (S4): the list's first line after a failed read: the list shown is the last one read, or none was.
@@ -133,7 +181,7 @@ export function userTaskReplyLine(subject: string) {
 /** CP-ocp-123 4.12b: why an answer was not sent, for its toast. The draft is kept either way. */
 export function userTaskAnswerRefusal(reason: AcfUserTasks.AnswerReason | undefined) {
   const why = {
-    waiting: "it is waiting for your answer on its form",
+    waiting: "it is waiting for an answer on its form",
     closed: "it is already closed",
     answered: "it is already answered",
     archived: "its session is archived",
@@ -143,12 +191,12 @@ export function userTaskAnswerRefusal(reason: AcfUserTasks.AnswerReason | undefi
     conflict: "this message ID belongs to another message",
     disabled: "User Tasks are off on this service",
   }[reason ?? "gone"]
-  return `Answer not sent: ${why}. Your text is kept.`
+  return `Answer not sent: ${why}. The draft is kept.`
 }
 
 /** CP-ocp-123 4.12i: the line under an answer in the transcript, in the model tag's words. TUI text only. */
 export function userTaskAnswerMark(subject: string) {
-  return `◇ Answer to User Task ${JSON.stringify(oneLine(subject))}`
+  return `${USER_TASK_MARKS.task} Answer to User Task ${JSON.stringify(oneLine(subject))}`
 }
 
 type Question = { question: string; header?: string; options: { label: string }[]; multiple?: boolean }

@@ -16,6 +16,16 @@ import {
 import { createAppFixture } from "../../fixture/app"
 import { createEventStream, directory, json } from "../../fixture/tui-client"
 
+/** The User Tasks list is open: its title row, which ends with the dialog's `esc`. */
+const listShown = (frame: string) => frame.split("\n").some((row) => /User Tasks {2,}esc$/.test(row.trimEnd()))
+/** The User Tasks list's own lines: each frame row from the list's left edge, past what the backdrop leaves visible. */
+const listLines = (frame: string) => {
+  const rows = frame.split("\n")
+  const title = rows.find((row) => /User Tasks {2,}esc$/.test(row.trimEnd()))
+  const left = title ? title.indexOf("User Tasks") : 0
+  return rows.map((row) => row.slice(left))
+}
+
 function info(id: string, title: string, input: { parentID?: string; agent?: string; projectID?: string } = {}) {
   return {
     id,
@@ -84,6 +94,17 @@ describe("pendingAsks", () => {
     expect(peer!.title).not.toBe("")
     const unloaded = pendingAsks(source, new Set(["ses_root", "ses_child", "ses_peer", "ses_orphan"]))[0]!
     expect(pendingAskLine(unloaded)).toBe(`ses_unloaded · ${unloaded.title}`)
+  })
+
+  // CP-ocp-125, Sean's labels: in the User Tasks list a permission request leads with the banner's mark, as a question
+  // and a User Task do, and gives where it waits on its own line.
+  test("a permission request's User Tasks row: its mark and what it is for, then where it waits", () => {
+    const [peer] = pendingAsks(source, new Set(["ses_root", "ses_child", "ses_orphan", "ses_unloaded"]))
+    expect(pendingOption({ type: "permission", ask: peer! })).toEqual({
+      title: `△ ${peer!.title}`,
+      where: "Peer (principal) · Other project",
+      value: "permission:per_peer",
+    })
   })
 })
 
@@ -168,11 +189,11 @@ describe("pendingForms", () => {
     expect(asks("Filing date")).toBe("Questions: Filing date")
   })
 
-  test("a question's dialog entry leads with what it asks; where it waits follows, muted", () => {
+  test("a question's User Tasks row leads with its mark and what it asks; where it waits is apart", () => {
     const deep = pendingForms(source, new Set())[2]!
     expect(pendingOption({ type: "form", form: deep })).toEqual({
       title: "? Questions: Deploy target",
-      description: "Peer › Peer child (explore)",
+      where: "Peer › Peer child (explore)",
       value: "form:frm_peer_child",
     })
   })
@@ -426,7 +447,7 @@ for (const enabled of [true, false])
     )
     expect(prompt.plainText).toBe(enabled ? draft : draft + "p")
     expect(frame.includes("No questions waiting")).toBe(enabled)
-    expect(frame).not.toContain("Needs you")
+    expect(listShown(frame)).toBe(false)
     expect(listed(frame)).toEqual([])
   })
 
@@ -859,7 +880,7 @@ test("notice banner: the pending-asks command opens a question waiting elsewhere
     { maxPasses: 200 },
   )
   expect(frame).not.toContain("No questions waiting")
-  expect(frame).not.toContain("Needs you")
+  expect(listShown(frame)).toBe(false)
   expect(state.replies).toEqual([])
 })
 
@@ -882,16 +903,16 @@ test("notice banner: the pending-asks command lists questions after permissions,
   })
   await app.waitForFrame((value) => listed(value).length === 3 && value.includes("+1 more"), { maxPasses: 200 })
   await openChosen(app)
-  const dialog = await app.waitForFrame(
-    (value) => value.includes("Needs you") && value.includes("? Questions: Deploy target"),
-    { maxPasses: 200 },
-  )
-  const lines = dialog.split("\n")
-  // The question leads its entry, with where it waits after it (the dialog cuts long titles at its width).
-  const question = lines.findIndex((line) => line.includes("? Questions: Deploy target Peer work › Peer child"))
+  const dialog = await app.waitForFrame((value) => listShown(value) && value.includes("? Questions: Deploy target"), {
+    maxPasses: 200,
+  })
+  const lines = listLines(dialog)
+  // The question leads its entry with its mark, and where it waits is on the line below.
+  const question = lines.findIndex((line) => line.startsWith("? Questions: Deploy target"))
   expect(question).toBeGreaterThan(-1)
+  expect(lines[question + 1]).toContain("Peer work › Peer child")
   for (const file of ["one.txt", "two.txt", "three.txt"]) {
-    const entry = lines.findIndex((line) => line.includes(file) && !line.includes("△ "))
+    const entry = lines.findIndex((line) => line.startsWith("△ ") && line.includes(file))
     expect(entry).toBeGreaterThan(-1)
     expect(entry).toBeLessThan(question)
   }
@@ -903,10 +924,9 @@ test("notice banner: the pending-asks command lists questions after permissions,
   app.mockInput.pressEnter()
   // The peer family's root view opens in a new tab (where its own permission requests are prompted first); answering
   // a permission in place instead would leave the tab strip as it was.
-  await app.waitForFrame(
-    (value) => !value.includes("Needs you") && (value.split("\n")[0] ?? "").includes("Peer work"),
-    { maxPasses: 200 },
-  )
+  await app.waitForFrame((value) => !listShown(value) && (value.split("\n")[0] ?? "").includes("Peer work"), {
+    maxPasses: 200,
+  })
   expect(state.replies).toEqual([])
 })
 
@@ -1245,15 +1265,15 @@ test("notice banner: a dialog opened while the family loads opens the root once 
     await fake.holding.promise
     await app.waitForFrame((value) => deepRows(value).some((line) => line.includes(DEEP.middle)), { maxPasses: 180 })
     app.mockInput.pressKey("F7")
-    await app.waitForFrame((value) => value.includes("Needs you"), { maxPasses: 120 })
+    await app.waitForFrame(listShown, { maxPasses: 120 })
     fake.release.resolve()
     await app.waitForFrame(
-      (value) => value.includes("Needs you") && deepRows(value).some((line) => line.includes("Remote root")),
+      (value) => listShown(value) && deepRows(value).some((line) => line.includes("Remote root")),
       { maxPasses: 120 },
     )
     app.mockInput.pressEnter()
     const landed = await app.waitForFrame(
-      (value) => !value.includes("Needs you") && value.includes(DEEP_QUESTION) && value.includes("Remote root"),
+      (value) => !listShown(value) && value.includes(DEEP_QUESTION) && value.includes("Remote root"),
       { maxPasses: 120 },
     )
     expect(landed).toContain("Remote root")
@@ -1277,7 +1297,7 @@ test("notice banner: the command's dialog shows what each question asks under on
   await app.ready
   await app.waitForFrame((value) => value.includes("+1 more"), { maxPasses: 200 })
   app.mockInput.pressKey("F7")
-  const dialog = await app.waitForFrame((value) => value.includes("Needs you"), { maxPasses: 120 })
+  const dialog = await app.waitForFrame(listShown, { maxPasses: 120 })
   const entries = dialog.split("\n").filter((line) => line.includes("? Questions: "))
   expect(entries).toHaveLength(headers.length)
   for (const header of headers) expect(entries.some((line) => line.includes(header))).toBe(true)
@@ -1341,11 +1361,11 @@ test("notice banner: a question chosen by the command after one chosen in the ba
     )
     await clickShown(app, shownAt(["? ", DEEP.middle]))
     app.mockInput.pressKey("F7")
-    await app.waitForFrame((value) => value.includes("Needs you") && value.includes("? Questions: Other header"), {
+    await app.waitForFrame((value) => listShown(value) && value.includes("? Questions: Other header"), {
       maxPasses: 120,
     })
     await clickShown(app, shownAt(["? Questions: Other header"], "? Questions:", 4))
-    await app.waitForFrame((value) => !value.includes("Needs you"), { maxPasses: 120 })
+    await app.waitForFrame((value) => !listShown(value), { maxPasses: 120 })
     fake.release.resolve()
     await app.waitFor(() => fake.requests.includes(`/api/session/${DEEP.root}`), { maxPasses: 120 })
     await Bun.sleep(300)
@@ -1518,11 +1538,11 @@ for (const flavour of ["older", "fresh"] as const)
     }
   })
 
-// ACF CP-ocp-123 T40: the one "Needs you" list. A selection waits on the view's one opener, not on the dialog, and every
+// ACF CP-ocp-123 T40: the one User Tasks list. A selection waits on the view's one opener, not on the dialog, and every
 // newer explicit choice in the view wins over it; the command reaches the list wherever either kind is offered.
 const needsConfig = { ...deepConfig, keybinds: { ...deepConfig.keybinds, "session.user_tasks": "f8" } }
 
-test("T40: a question chosen in Needs you while its family loads opens once the list has closed", async () => {
+test("T40: a question chosen in the User Tasks list while its family loads opens once the list has closed", async () => {
   const fake = deepFamily({ held: true, headers: ["Decide the filing date", "Approve backup scope"] })
   await using app = await createAppFixture({
     width: 125,
@@ -1536,23 +1556,23 @@ test("T40: a question chosen in Needs you while its family loads opens once the 
     await fake.holding.promise
     await app.waitForFrame((value) => deepRows(value).some((line) => line.includes(DEEP.middle)), { maxPasses: 180 })
     app.mockInput.pressKey("F8")
-    await app.waitForFrame((value) => value.includes("Needs you") && value.includes("? Questions: Decide"), {
+    await app.waitForFrame((value) => listShown(value) && value.includes("? Questions: Decide"), {
       maxPasses: 120,
     })
     app.mockInput.pressEnter()
-    await app.waitForFrame((value) => !value.includes("Needs you"), { maxPasses: 120 })
+    await app.waitForFrame((value) => !listShown(value), { maxPasses: 120 })
     fake.release.resolve()
     const landed = await app.waitForFrame((value) => value.includes(DEEP_QUESTION) && value.includes("Remote root"), {
       maxPasses: 120,
     })
-    expect(landed).not.toContain("Needs you")
+    expect(listShown(landed)).toBe(false)
   } finally {
     fake.release.resolve()
   }
 })
 
 for (const banner of ["permission", "task"] as const)
-  test(`T40: a question chosen in Needs you while its family loads, then a ${banner} chosen in the banner: the ${banner} wins`, async () => {
+  test(`T40: a question chosen in the User Tasks list while its family loads, then a ${banner} chosen in the banner: the ${banner} wins`, async () => {
     const fake = deepFamily({
       held: true,
       headers: ["Decide the filing date", "Approve backup scope"],
@@ -1577,11 +1597,11 @@ for (const banner of ["permission", "task"] as const)
         { maxPasses: 180 },
       )
       app.mockInput.pressKey("F8")
-      await app.waitForFrame((value) => value.includes("Needs you"), { maxPasses: 120 })
+      await app.waitForFrame(listShown, { maxPasses: 120 })
       await app.mockInput.typeText("Decide")
       await app.waitForFrame((value) => value.includes("? Questions: Decide"), { maxPasses: 120 })
       app.mockInput.pressEnter()
-      await app.waitForFrame((value) => !value.includes("Needs you"), { maxPasses: 120 })
+      await app.waitForFrame((value) => !listShown(value), { maxPasses: 120 })
       await clickShown(app, shownAt([mark, "Asking root"], mark))
       if (banner === "permission")
         await app.waitForFrame((value) => value.includes("Permission required"), { maxPasses: 120 })
@@ -1600,7 +1620,7 @@ for (const banner of ["permission", "task"] as const)
 
 // A task in another session leaves the view, which ends its opener's turn by itself; this session's own task, in its
 // bubble, keeps the view open, so only the opener's invalidation stops the held question's navigation.
-test("T40: a question chosen in Needs you while its family loads, then this session's own task: the task wins", async () => {
+test("T40: a question chosen in the User Tasks list while its family loads, then this session's own task: the task wins", async () => {
   const fake = deepFamily({ held: true, headers: ["Decide the filing date", "Approve backup scope"], task: "own" })
   await using app = await createAppFixture({
     width: 125,
@@ -1619,11 +1639,11 @@ test("T40: a question chosen in Needs you while its family loads, then this sess
       { maxPasses: 180 },
     )
     app.mockInput.pressKey("F8")
-    await app.waitForFrame((value) => value.includes("Needs you"), { maxPasses: 120 })
+    await app.waitForFrame(listShown, { maxPasses: 120 })
     await app.mockInput.typeText("Decide")
     await app.waitForFrame((value) => value.includes("? Questions: Decide"), { maxPasses: 120 })
     app.mockInput.pressEnter()
-    await app.waitForFrame((value) => !value.includes("Needs you"), { maxPasses: 120 })
+    await app.waitForFrame((value) => !listShown(value), { maxPasses: 120 })
     await clickShown(app, shownAt(["◇ ", "Review the exhibit list"], "◇ "))
     await Bun.sleep(200)
     fake.release.resolve()
@@ -1671,7 +1691,7 @@ for (const listed of [false, true] as const)
     expect(opened).not.toContain("Replying to User Task")
   })
 
-test("T40: a listed waiting question and a permission request: the command opens Needs you with both", async () => {
+test("T40: a listed waiting question and a permission request: the command opens the User Tasks list with both", async () => {
   const fake = deepFamily({ headers: [], waitingForm: true, task: true, ask: true })
   await using app = await createAppFixture({
     width: 125,
@@ -1688,14 +1708,14 @@ test("T40: a listed waiting question and a permission request: the command opens
   )
   app.mockInput.pressKey("F7")
   const list = await app.waitForFrame(
-    // The task's entry reads `waiting`; the permission is under its category.
-    (value) => value.includes("Needs you") && value.includes("waiting") && value.includes("Permission requests"),
+    // The task's entry reads `waiting`; the permission's row leads with its mark.
+    (value) => listShown(value) && value.includes("· waiting") && value.includes("△ Shell command"),
     { maxPasses: 300 },
   )
   expect(list).not.toContain("Permission required")
 })
 
-test("T40: in the family's root view, its own question is left out of Needs you; a subagent view lists it and opens the root", async () => {
+test("T40: in the family's root view, its own question is left out of the User Tasks list; a subagent view lists it and opens the root", async () => {
   const fake = deepFamily()
   await using root = await createAppFixture({
     width: 125,
@@ -1707,9 +1727,9 @@ test("T40: in the family's root view, its own question is left out of Needs you;
   await root.ready
   await root.waitForFrame((value) => value.includes(DEEP_QUESTION), { maxPasses: 200 })
   root.mockInput.pressKey("F8")
-  const shown = await root.waitForFrame((value) => value.includes("Needs you"), { maxPasses: 120 })
+  const shown = await root.waitForFrame(listShown, { maxPasses: 120 })
   expect(shown).not.toContain("? Questions")
-  expect(shown).toContain("Nothing needs you")
+  expect(shown).toContain("No User Tasks.")
 
   const child = deepFamily()
   await using sub = await createAppFixture({
@@ -1722,7 +1742,7 @@ test("T40: in the family's root view, its own question is left out of Needs you;
   await sub.ready
   await sub.waitForFrame((value) => deepRows(value).length > 0, { maxPasses: 200 })
   sub.mockInput.pressKey("F8")
-  await sub.waitForFrame((value) => value.includes("Needs you") && value.includes("? Questions: Decide"), {
+  await sub.waitForFrame((value) => listShown(value) && value.includes("? Questions: Decide"), {
     maxPasses: 120,
   })
   sub.mockInput.pressEnter()
@@ -1753,7 +1773,7 @@ for (const [label, pending, ask, task, offered] of [
     expect(frame.split("\n").filter((row) => row.includes("User Tasks")).length).toBe(offered ? 2 : 1)
     if (!offered || !ask) return
     app.mockInput.pressEnter()
-    const listed = await app.waitForFrame((value) => value.includes("Needs you") && value.includes("Permission"), {
+    const listed = await app.waitForFrame((value) => listShown(value) && value.includes("△ Shell command"), {
       maxPasses: 200,
     })
     expect(listed).toContain("Asking root")

@@ -16,6 +16,7 @@ import {
   userTaskLine,
   userTaskOwnLine,
   userTaskReplyLine,
+  USER_TASK_MARKS,
   VISIBLE_USER_TASKS,
 } from "../../util/user-tasks"
 
@@ -104,7 +105,7 @@ function Group(props: {
             fallback={
               <box {...row("count", props.onOpen)}>
                 <text fg={theme.text.base} wrapMode="none" truncate minWidth={0}>
-                  <span style={{ fg: theme.text.feedback.info.base }}>◇ </span>
+                  <span style={{ fg: theme.text.feedback.info.base }}>{`${USER_TASK_MARKS.task} `}</span>
                   {props.count(props.tasks.length)}
                 </text>
               </box>
@@ -114,7 +115,7 @@ function Group(props: {
               {(task) => (
                 <box {...row(task.id, () => props.onSelect(task))}>
                   <text fg={theme.text.base} wrapMode="none" truncate minWidth={0}>
-                    <span style={{ fg: theme.text.feedback.info.base }}>◇ </span>
+                    <span style={{ fg: theme.text.feedback.info.base }}>{`${USER_TASK_MARKS.task} `}</span>
                     {props.line(task, Date.now())}
                   </text>
                 </box>
