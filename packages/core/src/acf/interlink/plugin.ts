@@ -931,8 +931,13 @@ export const Plugin = {
       const identity = yield* service.sender(context).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       const sender = { ...ref, identity }
       // ACF: CP-ocp-113 (CP 2.15, 8.10 C-1): a call carrying `service` or a peer reference goes only while K is
-      // `linked`; otherwise it is refused with K's state before anything is counted or written.
-      const carried = service.remoteSchema ? InterlinkPeerGuard.carried(InterlinkText.name, input) : undefined
+      // `linked`; otherwise it is refused with K's state before anything is counted or written. A User Task send is
+      // never remote: it refuses `service` with its own fields' text whatever K's state is, below. A cancel ignores
+      // `user` (CP-ocp-121), so a cancel naming it keeps K's address rules.
+      const carried =
+        service.remoteSchema && !(input.user === true && input.cancel === undefined)
+          ? InterlinkPeerGuard.carried(InterlinkText.name, input)
+          : undefined
       if (carried?.type === "malformed") return yield* fail(carried.message)
       if (carried?.type === "intent") {
         const state = yield* service.remoteState

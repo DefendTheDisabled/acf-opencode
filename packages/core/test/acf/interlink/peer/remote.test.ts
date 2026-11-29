@@ -404,15 +404,32 @@ home(routed.network).live(
 // other session fields; the same User Task without it is sent, and neither writes to K's outbox.
 const both = doubles({ "workstation:daily": [A] })
 home(both.network).live(
-  "K-T-USERREMOTE: with the fact present and User Tasks on the tool takes both fields; a User Task refuses `service`, and the same one without it is sent",
+  "K-T-USERREMOTE: with the fact present and User Tasks on the tool takes every User Task field and `service`; a User Task refuses `service` with its own fields' text before K links and after, a cancel naming `user` keeps K's rules, and the same User Task without `service` is sent",
   () =>
     withDir((dir) =>
       Effect.gen(function* () {
-        expect(yield* linkedUp).toBe("linked")
+        // The object both switches register: every field of `UserInput` (CP-ocp-123's `async` and `questions` among
+        // them), in its order, then `service`, so a field added to `UserInput` cannot be dropped here.
+        expect(Object.keys(AcfInterlinkPlugin.RemoteUserInput.fields)).toEqual([
+          ...Object.keys(AcfInterlinkPlugin.UserInput.fields),
+          "service",
+        ])
         const where = yield* location(dir, { ...configuration, interlink: { enabled: true, user_tasks: true } })
         const a = yield* party(where, "principal")
         expect(yield* inputOf(a)).toBe(AcfInterlinkPlugin.RemoteUserInput)
         const task = { kind: "task", user: true, prompt: "decide the name", description: "the name" }
+        // Not yet linked (K has not booted): a User Task naming `service` gets its own fields' refusal, not K's
+        // state, and nothing is written.
+        const service = yield* AcfInterlink.Service
+        const state = yield* service.remoteState
+        expect(state).toBeDefined()
+        const early = text(yield* call(a, "interlink", { ...task, service: A }))
+        expect(early).toBe(InterlinkText.refusal.userFields(["service"]))
+        expect(yield* rows()).toHaveLength(0)
+        // A cancel ignores `user`, so one naming `service` keeps K's address rules: refused with K's state.
+        const cancel = text(yield* call(a, "interlink", { cancel: "msg_fixture_nothere", user: true, service: A }))
+        expect(cancel).toBe(InterlinkText.peer.unready(state!, false))
+        expect(yield* linkedUp).toBe("linked")
         const refused = text(yield* call(a, "interlink", { ...task, service: A }))
         expect(refused).toBe(InterlinkText.refusal.userFields(["service"]))
         expect(yield* rows()).toHaveLength(0)
