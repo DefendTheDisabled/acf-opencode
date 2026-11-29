@@ -1,7 +1,15 @@
-// ACF CP-ocp-121 C18-C21: User Task rows, list groups, follow outcomes and where "go to message" lands. Pure, for the
+// ACF CP-ocp-121 C18-C21: User Task rows, the list's sections and where "go to message" lands. Pure, for the
 // strip and bubble above the composer, the list, the home count and the session view.
 import type { SessionMessageInfo } from "@opencode/client"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
+import { Locale } from "./locale"
+import { stringWidth } from "./string-width"
+
+/**
+ * The marks that tell a waiting item's kind, the same in the notice banner and the User Tasks list: a User Task, a
+ * permission request, a question.
+ */
+export const USER_TASK_MARKS = { task: "◇", permission: "△", question: "?" } as const
 
 /** Rows the strip and the bubble each show before a "+N more" that opens the list. */
 export const VISIBLE_USER_TASKS = 3
@@ -23,6 +31,43 @@ export function userTaskAge(created: number, now: number) {
   return `${Math.floor(hours / 24)}d`
 }
 
+/** How long ago, for a row that also gives the clock: "just now", "12m ago", "3h ago", "2d ago". */
+export function userTaskAgo(at: number, now: number) {
+  const age = userTaskAge(at, now)
+  return age === "now" ? "just now" : `${age} ago`
+}
+
+/**
+ * A time as the transcript's message footers show one: the clock today, else the clock and the date in the footer's
+ * own form, so a row and a footer compare without converting.
+ */
+export function userTaskClock(at: number, now: number) {
+  return new Date(at).toDateString() === new Date(now).toDateString() ? Locale.time(at) : Locale.datetime(at)
+}
+
+/** When, then how long ago: "2:05 PM · 12m ago". */
+export function userTaskWhen(at: number, now: number) {
+  return `${userTaskClock(at, now)} · ${userTaskAgo(at, now)}`
+}
+
+/** An open User Task's time in the list: when it was sent, and `· waiting` while its call waits on its form. */
+export function userTaskSentLine(task: Pick<AcfUserTasks.Task, "created" | "waiting">, now: number) {
+  return `sent ${userTaskWhen(task.created, now)}${task.waiting ? " · waiting" : ""}`
+}
+
+/**
+ * The list's second line for an item, under its mark: its time, if it has one, then where it waits. At `width`
+ * columns, where it waits is cut from its end so the time stays whole.
+ */
+export function userTaskRowDetail(when: string | undefined, where: string | undefined, width: number) {
+  const indent = "  "
+  if (when === undefined) return `${indent}${where ?? ""}`
+  if (!where) return `${indent}${when}`
+  const room = width - stringWidth(indent) - stringWidth(when) - stringWidth(" · ")
+  if (room < 2) return `${indent}${when}`
+  return `${indent}${when} · ${Locale.truncateWidth(where, room)}`
+}
+
 /**
  * A strip row, for a task of another session (§14.4 F4): `project folder · "session title" · subject · age`, ending
  * `· tab here` when that session is already a tab in this window. The agent is left out: since one-agent roles, every
@@ -40,6 +85,8 @@ export function userTaskLine(
     oneLine(task.subject),
     userTaskAge(task.created, now),
     where.tab ? "tab here" : undefined,
+    // CP-ocp-123 4.12e: its call is waiting for the answer on a form.
+    task.waiting ? "waiting" : undefined,
   ]
     .filter((item) => item !== undefined)
     .join(" · ")
@@ -50,7 +97,7 @@ export function userTaskLine(
  * own agent, which the footer already shows.
  */
 export function userTaskOwnLine(task: AcfUserTasks.Task, now: number) {
-  return [oneLine(task.subject), userTaskAge(task.created, now)].join(" · ")
+  return [oneLine(task.subject), userTaskAge(task.created, now), ...(task.waiting ? ["waiting"] : [])].join(" · ")
 }
 
 /** The one-line form of the strip (other sessions) or the bubble (this session), below the compact height. */
@@ -66,10 +113,19 @@ export function userTaskHomeLine(count: number, key: string | undefined) {
 }
 
 /**
- * The list's group label per session: its title, or, when another listed session has the same title or it has none,
- * its title with the project's name and the end of its ID, so two groups never read the same.
+ * The User Tasks list's two sections, in upstream's to-do states: what waits on the user (open User Tasks, permission
+ * requests and other questions) and the User Tasks recently ended.
  */
-export function userTaskGroups(
+export const USER_TASK_SECTIONS = {
+  pending: "Pending",
+  completed: "Completed",
+} as const
+
+/**
+ * Each listed session's label, which names it on its rows: its title, or, when another listed session has the same
+ * title or it has none, its title with the project's name and the end of its ID, so two sessions never read the same.
+ */
+export function userTaskSessionLabels(
   tasks: readonly AcfUserTasks.Task[],
   project: (projectID: string) => string | undefined,
 ): Map<string, string> {
@@ -90,21 +146,109 @@ export function userTaskGroups(
   )
 }
 
-/** What a follow that did not take means for the user's next message there, or nothing when it took. */
-export function userTaskFollowNotice(result: AcfUserTasks.Follow) {
-  if (result.followed) return
-  const reason = {
-    "not-open": "This User Task is already closed",
-    archived: "This User Task's session is archived",
-    gone: "This User Task's message no longer exists",
-    disabled: "User Tasks are off on this service",
-  }[result.reason ?? "gone"]
-  return `${reason}; your next message there won't close a task.`
+/**
+ * CP-ocp-125 4.5a: a Completed row's time: how the task ended, when, and how long ago. One whose call was undone was
+ * cancelled by the undo, which no record dates.
+ */
+export function userTaskCompletedLine(item: AcfUserTasks.Ended, now: number) {
+  if (item.ended === "gone") return "cancelled by undo"
+  const how =
+    item.ended === "cancelled"
+      ? "cancelled by the agent"
+      : item.by === "form"
+        ? "answered on the form"
+        : item.queued
+          ? "answer queued"
+          : "answered"
+  return item.at === undefined ? how : `${how} ${userTaskWhen(item.at, now)}`
 }
 
-/** A follow whose request failed: the service may or may not have recorded it. */
-export const USER_TASK_FOLLOW_UNKNOWN =
-  "Couldn't confirm which User Task you're following; whether your next message there closes one is unknown."
+/** CP-ocp-125 4.5a: the toast for a Completed row whose call was undone. */
+export const USER_TASK_UNDONE_NOTICE = "Its call was undone, so there is nothing to open"
+
+/**
+ * CP-ocp-125 4.5a (S4): the list's first line after a failed read: the list shown is the last one read, or none was.
+ */
+export function userTaskReadFailure(read: boolean) {
+  return read ? "Couldn't read User Tasks; this is the last list read." : "Couldn't read User Tasks."
+}
+
+/** CP-ocp-123 4.12b: the line above the composer while a reply answers a User Task. */
+export function userTaskReplyLine(subject: string) {
+  return `↳ Replying to User Task: ${oneLine(subject)} · Esc to leave`
+}
+
+/** CP-ocp-123 4.12b: why an answer was not sent, for its toast. The draft is kept either way. */
+export function userTaskAnswerRefusal(reason: AcfUserTasks.AnswerReason | undefined) {
+  const why = {
+    waiting: "it is waiting for an answer on its form",
+    closed: "it is already closed",
+    answered: "it is already answered",
+    archived: "its session is archived",
+    gone: "it no longer exists",
+    undone: "the staged undo would remove its call",
+    empty: "the answer is empty",
+    conflict: "this message ID belongs to another message",
+    disabled: "User Tasks are off on this service",
+  }[reason ?? "gone"]
+  return `Answer not sent: ${why}. The draft is kept.`
+}
+
+/** CP-ocp-123 4.12i: the line under an answer in the transcript, in the model tag's words. TUI text only. */
+export function userTaskAnswerMark(subject: string) {
+  return `${USER_TASK_MARKS.task} Answer to User Task ${JSON.stringify(oneLine(subject))}`
+}
+
+type Question = { question: string; header?: string; options: { label: string }[]; multiple?: boolean }
+
+function questions(value: unknown): Question[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    if (typeof item !== "object" || item === null) return []
+    const entry = item as Record<string, unknown>
+    if (typeof entry.question !== "string" || !Array.isArray(entry.options)) return []
+    const options = entry.options.flatMap((option) =>
+      typeof option === "object" && option !== null && typeof (option as { label?: unknown }).label === "string"
+        ? [{ label: (option as { label: string }).label }]
+        : [],
+    )
+    return [
+      {
+        question: entry.question,
+        ...(typeof entry.header === "string" ? { header: entry.header } : {}),
+        options,
+        ...(entry.multiple === true ? { multiple: true } : {}),
+      },
+    ]
+  })
+}
+
+/**
+ * CP-ocp-123 4.12f: a User Task call's questions, read only, below its explanation: each question, then its options'
+ * labels, with "(choose any)" where several may be chosen.
+ */
+export function userTaskQuestionLines(value: unknown) {
+  return questions(value).flatMap((item) => [
+    oneLine(item.question),
+    `  ${[item.options.map((option) => oneLine(option.label)).join(" · "), item.multiple ? "(choose any)" : ""]
+      .filter((part) => part !== "")
+      .join("  ")}`,
+  ])
+}
+
+/**
+ * CP-ocp-123 4.12f: once a waiting User Task is answered on its form, its call row shows the answer, from the call's
+ * `answer` metadata (one list of choices per field). An async answer is the user's own message instead.
+ */
+export function userTaskAnswerLine(answer: unknown, value: unknown) {
+  if (!Array.isArray(answer) || !answer.every((field) => Array.isArray(field))) return
+  const fields = answer as unknown[][]
+  const text = (field: unknown[] | undefined) =>
+    field && field.length > 0 ? field.map((item) => oneLine(String(item))).join(", ") : "Unanswered"
+  const asked = questions(value)
+  if (asked.length === 0) return `Answered: ${text(fields[0])}`
+  return `Answered: ${asked.map((item, index) => `${oneLine(item.header ?? item.question)}: ${text(fields[index])}`).join("; ")}`
+}
 
 export type UserTaskLanding =
   | { readonly type: "message"; readonly messageID: string }

@@ -118,7 +118,7 @@ test.each([
       (node) => node instanceof TextRenderable && node.plainText.includes("Loading the family"),
     )
   const ready = (frame: string) =>
-    frame.includes("Sessions   Shell") &&
+    frame.includes("Sessions   User Activity   Shell") &&
     !loading() &&
     text().includes("Load limit reached (200)") === scenario.limited &&
     text().includes("1 session could not be loaded") === scenario.failed
@@ -160,6 +160,10 @@ test.each([
   if (scenario.failed && scenario.limited) {
     expect(text()).toContain("1 session could not be loaded\nLoad limit reached (200)")
   }
+  // CP-ocp-125: User Activity is second; it is off here, and the family's load note is the tree's and Shell's.
+  app.mockInput.pressTab()
+  const activity = await app.waitForFrame((frame) => frame.includes("User Activity is off"))
+  expect(activity).not.toContain("Load limit reached")
   app.mockInput.pressTab()
   const shell = await app.waitForFrame((frame) => ready(frame) && frame.includes("No running shell commands"))
   check(shell)

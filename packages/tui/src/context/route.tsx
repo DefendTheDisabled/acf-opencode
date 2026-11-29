@@ -21,6 +21,9 @@ export type SessionRoute = {
   // ACF CP-ocp-121 §14.11: with `messageID`, the call in it to land on. Only the User Tasks list sets it; a message
   // route without it (a plugin's) takes the timeline's ordinary jump.
   partID?: string
+  // ACF CP-ocp-123 4.12a: with `messageID`, the open User Task the composer answers once landed (reply mode). Only
+  // "go to message" sets it, for a task whose call is not waiting; the landing consumes it with the message.
+  reply?: string
 }
 
 export type PluginRoute = {

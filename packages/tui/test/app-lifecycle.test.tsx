@@ -1643,7 +1643,9 @@ test.skipIf(process.platform === "win32").each(["manual", "select"] as const)(
       setup.mockInput.pressKey("x", { ctrl: true })
       setup.mockInput.pressArrow("down")
       // ACF CP-ocp-101: the terminal picker is the Session Tree window's Terminals view.
-      await setup.waitForFrame((frame) => frame.includes("Sessions   Shell") && frame.includes("Terminals"))
+      await setup.waitForFrame(
+        (frame) => frame.includes("Sessions   User Activity   Shell") && frame.includes("Terminals"),
+      )
       expect(setup.renderer.currentFocusedRenderable).not.toBeInstanceOf(EmbeddedTerminalRenderable)
 
       setup.renderer.destroy()

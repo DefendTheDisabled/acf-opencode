@@ -81,7 +81,7 @@ test("a real pending ask promotes a folded session, and the row stays latched af
   const latched = await app.waitForFrame((frame) => frame.includes("Attention 1") && frame.includes("Attention 2"))
   expect(latched).not.toContain("2 inactive sessions")
   app.mockInput.pressEscape()
-  await app.waitForFrame((frame) => !frame.includes("Sessions   Shell"))
+  await app.waitForFrame((frame) => !frame.includes("Sessions   User Activity   Shell"))
   app.mockInput.pressKey("F6")
   const reopened = await app.waitForFrame((frame) => frame.includes("2 inactive sessions"))
   expect(reopened).not.toContain("Attention 1")

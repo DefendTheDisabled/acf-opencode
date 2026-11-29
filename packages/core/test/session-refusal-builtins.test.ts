@@ -69,6 +69,7 @@ import { readFileSync, realpathSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { TestClock } from "effect/testing"
+import { InterlinkUserActivity } from "@opencode/core/acf/interlink/user-activity"
 import { InterlinkUserTasks } from "@opencode/core/acf/interlink/user-tasks/user-tasks"
 import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
@@ -219,8 +220,17 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
   const order: string[] = []
   const externalTiers: unknown[] = []
   const state = {
-    due: true, disabled: false, parent: true, zero: 0, shell: 0, search: 0, gets: 0,
-    fast: false, warms: 0, speedGets: 0, goal: undefined as Goal.State | undefined,
+    due: true,
+    disabled: false,
+    parent: true,
+    zero: 0,
+    shell: 0,
+    search: 0,
+    gets: 0,
+    fast: false,
+    warms: 0,
+    speedGets: 0,
+    goal: undefined as Goal.State | undefined,
   }
   const catalog = [...cases, claude].map(
     (item) =>
@@ -293,6 +303,7 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
       settings: AcfInterlink.defaults,
       remoteSchema: false,
       userTasks: InterlinkUserTasks.disabled,
+      userActivity: InterlinkUserActivity.disabled,
     }),
     Layer.mock(SubagentJob.Service, {
       zero: (id) =>
@@ -341,8 +352,12 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
       permission: { ...base.permission, defaults: () => Effect.succeed(registration) },
       aisdk: { ...base.aisdk, hook: () => Effect.succeed(registration) },
       storage: {
-        get: (key) => Effect.sync(() => plugin.id === GoalPlugin.Plugin.id && key === `session:${sessionID}` ? state.goal : undefined),
-        set: () => unexpected(), remove: () => unexpected(),
+        get: (key) =>
+          Effect.sync(() =>
+            plugin.id === GoalPlugin.Plugin.id && key === `session:${sessionID}` ? state.goal : undefined,
+          ),
+        set: () => unexpected(),
+        remove: () => unexpected(),
         scan: () => Effect.succeed({ entries: [], next: undefined }),
       },
       provider: {
@@ -352,7 +367,9 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
             callback({
               list: () => [],
               get: () => undefined,
-              add: (input) => { expect(input.info.id).toBe(Provider.ID.make("claude-agent")) },
+              add: (input) => {
+                expect(input.info.id).toBe(Provider.ID.make("claude-agent"))
+              },
               update: unexpected,
               remove: unexpected,
               models: { set: unexpected, update: unexpected, remove: unexpected },
@@ -367,13 +384,16 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
             callback({
               list: () => [],
               get: () => undefined,
-              update: (id) => { expect(id).toBe(Provider.ID.make("claude-agent")) },
+              update: (id) => {
+                expect(id).toBe(Provider.ID.make("claude-agent"))
+              },
               remove: unexpected,
               method: {
                 list: () => [],
                 update: (input) => {
                   if (input.method.type !== "oauth" && input.method.type !== "external") return unexpected()
-                  if (input.method.type === "external") expect(input.method).toMatchObject({ id: "claude-login", type: "external" })
+                  if (input.method.type === "external")
+                    expect(input.method).toMatchObject({ id: "claude-login", type: "external" })
                   methods.push(input.method.id)
                 },
                 remove: unexpected,
@@ -461,7 +481,11 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
             writes.push(input)
             return item
           }),
-        generate: () => Effect.sync(() => { state.warms++; return unexpected() }),
+        generate: () =>
+          Effect.sync(() => {
+            state.warms++
+            return unexpected()
+          }),
       },
     })
     type Services<T> = T extends Effect.Effect<unknown, unknown, infer R> ? R : never
@@ -474,16 +498,22 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     const location = yield* Location.Service
     yield* initialize.pipe(
       Effect.provide(captured),
-      Effect.provideService(Environment.Service, gate === "spawner" ? { ...environment, spawner: EnvironmentUnavailable.spawner } : environment),
-      Effect.provideService(Location.Service, gate === "workspace" ? new Location.Info({ ...location, workspaceID: Workspace.ID.make("wrk_t17") }) : location),
+      Effect.provideService(
+        Environment.Service,
+        gate === "spawner" ? { ...environment, spawner: EnvironmentUnavailable.spawner } : environment,
+      ),
+      Effect.provideService(
+        Location.Service,
+        gate === "workspace" ? new Location.Info({ ...location, workspaceID: Workspace.ID.make("wrk_t17") }) : location,
+      ),
     )
     if (ordinals.has(plugin.id)) initialized.push(plugin.id)
   }
   // An off Location still initializes Interlink's plugin, which observes its switch as upstream's Schedule plugin does
   // (CP-ocp-103 LC-M01); only the build without the plugin lacks it. Request bytes are compared below.
-  const roster = (gate === "open" ? ROSTER : ROSTER.filter((slot) => slot[0] !== "opencode.provider.claude-agent")).filter(
-    (slot) => interlink !== "absent" || slot[0] !== "acf.interlink",
-  )
+  const roster = (
+    gate === "open" ? ROSTER : ROSTER.filter((slot) => slot[0] !== "opencode.provider.claude-agent")
+  ).filter((slot) => interlink !== "absent" || slot[0] !== "acf.interlink")
   const without = interlink === "absent" ? 1 : 0
   expect(initialized).toHaveLength((gate === "open" ? 20 : 19) - without)
   expect(initialized).toEqual([...new Set(roster.map((slot) => slot[0]))])
@@ -522,10 +552,19 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     ],
     tail: policy === "refuse" ? [] : [Message.make({ role: "user", content: snapshot, requestOnly: true })],
     tools: Object.fromEntries(
-      ["edit", "write", "patch", "shell", "subagent", "websearch", "read", "grep", "glob", "interlink", "interlink_parent"].map((name) => [
-        name,
-        { description: `T17 ${name}`, input: { type: "object" as const } },
-      ]),
+      [
+        "edit",
+        "write",
+        "patch",
+        "shell",
+        "subagent",
+        "websearch",
+        "read",
+        "grep",
+        "glob",
+        "interlink",
+        "interlink_parent",
+      ].map((name) => [name, { description: `T17 ${name}`, input: { type: "object" as const } }]),
     ),
     options: { maxTokens: 512 },
   })
@@ -557,7 +596,21 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     ])
     return event
   })
-  return { request, run, state, writes, seen, config, catalog, agents, hooks, registered, initialized, externalTiers, home: global.home }
+  return {
+    request,
+    run,
+    state,
+    writes,
+    seen,
+    config,
+    catalog,
+    agents,
+    hooks,
+    registered,
+    initialized,
+    externalTiers,
+    home: global.home,
+  }
 })
 
 describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
@@ -566,7 +619,9 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
       Effect.gen(function* () {
         const f = yield* fixture(gate)
         yield* f.run(f.request(claude, "allow"))
-        expect(f.seen.filter((entry) => entry.slot[0] === "opencode.provider.claude-agent")).toHaveLength(gate === "open" ? 2 : 0)
+        expect(f.seen.filter((entry) => entry.slot[0] === "opencode.provider.claude-agent")).toHaveLength(
+          gate === "open" ? 2 : 0,
+        )
         yield* f.run(f.request(cases[1], "refuse"))
         expect(f.seen.some((entry) => entry.slot[0] === "opencode.provider.claude-agent")).toBe(false)
         expect(f.seen.some((entry) => entry.slot[0] === "acf.speed")).toBe(false)
@@ -587,9 +642,14 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
         // Use the real carrier builder: a fixture that invents the metadata cannot catch B1's silent loss.
         const transcript = SessionModelRequest.baseTranscript({
           agent: required(f.agents.find((agent) => agent.id === "build")),
-          model: SessionRunnerModel.resolved(LanguageModel.make({ id: claude.id, provider: claude.provider, route: AnthropicMessages.route }), {
-            capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 8_000 },
-          }),
+          model: SessionRunnerModel.resolved(
+            LanguageModel.make({ id: claude.id, provider: claude.provider, route: AnthropicMessages.route }),
+            {
+              capabilities: { tools: true, input: ["text"], output: ["text"] },
+              cost: [],
+              limit: { context: 200_000, output: 8_000 },
+            },
+          ),
           tools: { definitions: [], execute: () => Effect.die("T17 carrier must not execute tools") },
           initial: keyed,
           messages: [],
@@ -597,19 +657,46 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
         expect(transcript.system[1]?.metadata).toEqual({ experimental: { instructions: keyed } })
         event.system = [...transcript.system, SystemPart.make("T17 unkeyed rules")]
         const results = [
-          ToolResultPart.make({ id: "aborted", name: "read", result: { type: "error", value: { error: { type: "aborted" } } } }),
-          ToolResultPart.make({ id: "failed", name: "read", result: { type: "error", value: "ordinary error" }, providerMetadata: { "claude-agent": { retained: "yes" }, other: { retained: true } } }),
+          ToolResultPart.make({
+            id: "aborted",
+            name: "read",
+            result: { type: "error", value: { error: { type: "aborted" } } },
+          }),
+          ToolResultPart.make({
+            id: "failed",
+            name: "read",
+            result: { type: "error", value: "ordinary error" },
+            providerMetadata: { "claude-agent": { retained: "yes" }, other: { retained: true } },
+          }),
           ToolResultPart.make({ id: "ok", name: "read", result: "ordinary result" }),
         ]
         event.messages.splice(2, 0, Message.make({ role: "tool", content: results }))
         const original = event.messages
         const before = JSON.stringify(original)
         yield* f.run(event)
-        const expected = results.map((part, index) => index === 2 ? part : { ...part, providerMetadata: { ...part.providerMetadata, "claude-agent": { ...part.providerMetadata?.["claude-agent"], toolError: true, toolAborted: index === 0 } } })
-        const projected = event.messages.map((message) => message.role === "tool" ? { ...message, content: results } : message)
+        const expected = results.map((part, index) =>
+          index === 2
+            ? part
+            : {
+                ...part,
+                providerMetadata: {
+                  ...part.providerMetadata,
+                  "claude-agent": {
+                    ...part.providerMetadata?.["claude-agent"],
+                    toolError: true,
+                    toolAborted: index === 0,
+                  },
+                },
+              },
+        )
+        const projected = event.messages.map((message) =>
+          message.role === "tool" ? { ...message, content: results } : message,
+        )
         expect(event.messages).not.toBe(original)
         expect(event.messages.every((message, index) => message !== original[index])).toBe(true)
-        expect(event.messages.map((message) => [message.id, message.role])).toEqual(original.map((message) => [message.id, message.role]))
+        expect(event.messages.map((message) => [message.id, message.role])).toEqual(
+          original.map((message) => [message.id, message.role]),
+        )
         expect(event.messages.find((message) => message.role === "tool")?.content).toEqual(expected)
         expect(JSON.stringify(projected)).toBe(before)
         expect(event.options.maxTokens).toBeUndefined()
@@ -633,62 +720,88 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
     for (const status of ["active", "paused", "none"] as const)
       for (const visible of [false, true])
         for (const last of ["user", "assistant"] as const)
-          it.effect(`T-17 Goal ${policy}/${status}/${visible ? "visible" : "absent"}/${last}: actual chain before finish`, () =>
-            Effect.gen(function* () {
-              const f = yield* fixture()
-              f.state.goal = status === "none" ? undefined : { id: "t17-goal", objective: "T17 objective", status, rounds: 2, maxRounds: 50, boot: "t17", updatedAt: 0 }
-              const event: SessionContext = { ...f.request(cases[1], policy), agent: Agent.ID.make("build") }
-              event.messages = [
-                ...(visible ? [Message.user("<untrusted_objective>\nT17 objective\n</untrusted_objective>")] : []),
-                Message.make({ id: "msg_t17_last_user", role: "user", content: "Continue" }),
-                ...(last === "assistant" ? [Message.assistant("Checking")] : []),
-              ]
-              const original = event.messages
-              const before = JSON.stringify(original)
-              const length = original.length
-              const inject = policy === "allow" && status === "active" && !visible
-              // CP-ocp-108: under refuse the same reminder is stored as a notice, keyed by this preparation.
-              const store = policy === "refuse" && status === "active" && !visible
-              yield* f.run(event)
-              expect(event.messages).toBe(original)
-              expect(event.messages).toHaveLength(length + Number(inject))
-              expect(f.writes).toHaveLength(Number(store))
-              if (store) {
-                expect(f.writes[0]).toMatchObject({
-                  sessionID,
-                  metadata: { stored_notice: { producer: "opencode.goal", key: "reminder:t17-goal:msg_t17_next", kind: "event" } },
-                })
-                expect(f.writes[0]?.text).toContain("<untrusted_objective>\nT17 objective\n</untrusted_objective>")
-                expect(f.writes[0]).not.toHaveProperty("description")
-                expect(f.writes[0]?.metadata).not.toHaveProperty("goalID")
-              }
-              if (policy === "refuse") expect(event.tail).toEqual([])
-              if (policy === "allow") expect(texts(event.tail ?? [])).toEqual([snapshot, DelegationText.STATUS])
-              if (!inject) { expect(JSON.stringify(event.messages)).toBe(before); return }
-              const index = last === "user" ? length - 1 : length
-              expect(texts(event.messages)[index]).toContain("<untrusted_objective>\nT17 objective\n</untrusted_objective>")
-              expect(event.messages[index]?.requestOnly).not.toBe(true)
-              expect(JSON.stringify(event.messages.toSpliced(index, 1))).toBe(before)
-            }),
+          it.effect(
+            `T-17 Goal ${policy}/${status}/${visible ? "visible" : "absent"}/${last}: actual chain before finish`,
+            () =>
+              Effect.gen(function* () {
+                const f = yield* fixture()
+                f.state.goal =
+                  status === "none"
+                    ? undefined
+                    : {
+                        id: "t17-goal",
+                        objective: "T17 objective",
+                        status,
+                        rounds: 2,
+                        maxRounds: 50,
+                        boot: "t17",
+                        updatedAt: 0,
+                      }
+                const event: SessionContext = { ...f.request(cases[1], policy), agent: Agent.ID.make("build") }
+                event.messages = [
+                  ...(visible ? [Message.user("<untrusted_objective>\nT17 objective\n</untrusted_objective>")] : []),
+                  Message.make({ id: "msg_t17_last_user", role: "user", content: "Continue" }),
+                  ...(last === "assistant" ? [Message.assistant("Checking")] : []),
+                ]
+                const original = event.messages
+                const before = JSON.stringify(original)
+                const length = original.length
+                const inject = policy === "allow" && status === "active" && !visible
+                // CP-ocp-108: under refuse the same reminder is stored as a notice, keyed by this preparation.
+                const store = policy === "refuse" && status === "active" && !visible
+                yield* f.run(event)
+                expect(event.messages).toBe(original)
+                expect(event.messages).toHaveLength(length + Number(inject))
+                expect(f.writes).toHaveLength(Number(store))
+                if (store) {
+                  expect(f.writes[0]).toMatchObject({
+                    sessionID,
+                    metadata: {
+                      stored_notice: {
+                        producer: "opencode.goal",
+                        key: "reminder:t17-goal:msg_t17_next",
+                        kind: "event",
+                      },
+                    },
+                  })
+                  expect(f.writes[0]?.text).toContain("<untrusted_objective>\nT17 objective\n</untrusted_objective>")
+                  expect(f.writes[0]).not.toHaveProperty("description")
+                  expect(f.writes[0]?.metadata).not.toHaveProperty("goalID")
+                }
+                if (policy === "refuse") expect(event.tail).toEqual([])
+                if (policy === "allow") expect(texts(event.tail ?? [])).toEqual([snapshot, DelegationText.STATUS])
+                if (!inject) {
+                  expect(JSON.stringify(event.messages)).toBe(before)
+                  return
+                }
+                const index = last === "user" ? length - 1 : length
+                expect(texts(event.messages)[index]).toContain(
+                  "<untrusted_objective>\nT17 objective\n</untrusted_objective>",
+                )
+                expect(event.messages[index]?.requestOnly).not.toBe(true)
+                expect(JSON.stringify(event.messages.toSpliced(index, 1))).toBe(before)
+              }),
           )
 
   for (const fast of [false, true])
     for (const provider of ["openai", "anthropic"] as const)
-      it.effect(`T-17 speed ${provider}/${fast ? "fast" : "standard"}: post-external, provider-filtered, history unchanged`, () =>
-        Effect.gen(function* () {
-          const f = yield* fixture("open", true)
-          f.state.fast = fast
-          const event = f.request(provider === "openai" ? cases[0] : cases[1], "refuse")
-          const original = event.messages
-          const before = JSON.stringify(original)
-          yield* f.run(event)
-          expect(f.externalTiers).toEqual([undefined])
-          expect(event.options.serviceTier).toBe(provider === "openai" && fast ? "priority" : undefined)
-          expect(f.state.speedGets).toBe(provider === "openai" ? 3 : 0)
-          expect(event.messages.every((message, index) => message === original[index])).toBe(true)
-          expect(JSON.stringify(event.messages)).toBe(before)
-          expect(event.tail).toEqual([])
-        }),
+      it.effect(
+        `T-17 speed ${provider}/${fast ? "fast" : "standard"}: post-external, provider-filtered, history unchanged`,
+        () =>
+          Effect.gen(function* () {
+            const f = yield* fixture("open", true)
+            f.state.fast = fast
+            const event = f.request(provider === "openai" ? cases[0] : cases[1], "refuse")
+            const original = event.messages
+            const before = JSON.stringify(original)
+            yield* f.run(event)
+            expect(f.externalTiers).toEqual([undefined])
+            expect(event.options.serviceTier).toBe(provider === "openai" && fast ? "priority" : undefined)
+            expect(f.state.speedGets).toBe(provider === "openai" ? 3 : 0)
+            expect(event.messages.every((message, index) => message === original[index])).toBe(true)
+            expect(JSON.stringify(event.messages)).toBe(before)
+            expect(event.tail).toEqual([])
+          }),
       )
 
   it.effect("T-17 speed fast root with an ineligible OpenAI model leaves serviceTier unset", () =>
@@ -715,7 +828,14 @@ describe("CP-ocp-075 T-17 pinned production builtin context callbacks", () => {
       Effect.gen(function* () {
         const f = yield* fixture()
         f.state.parent = false
-        yield* f.config.setEntries([new Document({ type: "document", info: new ConfigInfo({ warming: { prompt: "T17 warming", interval: Duration.seconds(1), duration: Duration.seconds(5) } }) })])
+        yield* f.config.setEntries([
+          new Document({
+            type: "document",
+            info: new ConfigInfo({
+              warming: { prompt: "T17 warming", interval: Duration.seconds(1), duration: Duration.seconds(5) },
+            }),
+          }),
+        ])
         const event: SessionContext = { ...f.request(cases[1], "refuse"), agent: Agent.ID.make("build") }
         const original = event.messages
         const before = JSON.stringify(original)
@@ -909,7 +1029,9 @@ describe("CP-ocp-103 T-17: a Location with Interlink off sends the request a bui
   it.effect("records the requests of a build without the Interlink builtin", () =>
     recordRequests("absent").pipe(Effect.asVoid),
   )
-  it.effect("records the requests with Interlink on (confusable control)", () => recordRequests("on").pipe(Effect.asVoid))
+  it.effect("records the requests with Interlink on (confusable control)", () =>
+    recordRequests("on").pipe(Effect.asVoid),
+  )
   it.effect("Interlink off: byte-equal to the build without it; on differs", () =>
     Effect.gen(function* () {
       const off = yield* recordRequests("off")

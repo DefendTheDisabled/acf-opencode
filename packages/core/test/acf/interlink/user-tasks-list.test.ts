@@ -31,7 +31,7 @@ describe("CP-ocp-121 U4: the list (C13, test 13)", () => {
         Effect.gen(function* () {
           const p = yield* party(yield* location(dir, config()), "principal")
           const q = yield* party(yield* location(other, config()), "principal")
-          expect(yield* list).toEqual({ enabled: false, tasks: [] })
+          expect(yield* list).toEqual({ enabled: false, tasks: [], recent: [] })
 
           const pointer = yield* step(p.session.id, "principal")
           const a = idOf(yield* userTask(p, "Choose a filing date", {}, { messageID: pointer, id: "call_choose_date" }))
@@ -51,10 +51,8 @@ describe("CP-ocp-121 U4: the list (C13, test 13)", () => {
           })
           expect(first?.sender?.sessionID).toBe(p.session.id)
           expect(first?.sender?.agentID as string | undefined).toBe("principal")
-          expect(first?.followed).toBeUndefined()
-
-          yield* AcfInterlink.Service.use((service) => service.userTasks.follow(a))
-          expect((yield* list).tasks.find((item) => item.id === a)?.followed).toBeNumber()
+          // CP-ocp-123 4.9: list items no longer carry a follow time.
+          expect(first !== undefined && "followed" in first).toBe(false)
         }),
       ),
     ),
@@ -108,7 +106,7 @@ describe("CP-ocp-121 U4: the list (C13, test 13)", () => {
 describe("CP-ocp-121 U4: the disabled service", () => {
   disabled.live("offers nothing", () =>
     Effect.gen(function* () {
-      expect(yield* list).toEqual({ enabled: false, tasks: [] })
+      expect(yield* list).toEqual({ enabled: false, tasks: [], recent: [] })
     }),
   )
 })

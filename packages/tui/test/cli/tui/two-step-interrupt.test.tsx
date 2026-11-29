@@ -237,7 +237,7 @@ test("the Sessions window interrupts a running subagent alone, then the subagent
   await app.waitForFrame((frame) => frame.includes("Root work"))
   app.mockInput.pressKey("x", { ctrl: true })
   app.mockInput.pressKey("s")
-  await app.waitForFrame((frame) => frame.includes("Sessions   Shell") && frame.includes("Child work"))
+  await app.waitForFrame((frame) => frame.includes("Sessions   User Activity   Shell") && frame.includes("Child work"))
   // The selection starts on the first running row under the root: the child.
   // The running child, with its own child running: the word is "interrupt", and it interrupts the child alone.
   await app.waitForFrame((frame) => action(frame).startsWith("interrupt ctrl+d"))

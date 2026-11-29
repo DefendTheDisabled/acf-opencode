@@ -13,7 +13,7 @@ import { SplitBorder } from "../../ui/border"
 import { useToast } from "../../ui/toast"
 import { permissionPresentation } from "../../util/permission"
 import { projectName } from "../../util/project"
-import { oneLine } from "../../util/user-tasks"
+import { oneLine, USER_TASK_MARKS } from "../../util/user-tasks"
 import { breadcrumbLabel, sessionPath } from "./header"
 
 export const VISIBLE_ASKS = 3
@@ -55,6 +55,14 @@ export type PendingForm = {
 type FormSource = Pick<Source, "session" | "project"> & {
   sessions: () => readonly string[]
   list: (sessionID: string) => readonly FormInfo[] | undefined
+  /** ACF CP-ocp-123 4.12d: whether the User Task list holds this task, which then shows its form as a ◇ row. */
+  listed?: (taskID: string) => boolean
+}
+
+/** ACF CP-ocp-123 4.12d: the User Task a waiting User Task's form answers, from the form's own metadata. */
+export function formUserTask(form: FormInfo) {
+  const task = (form.metadata as Record<string, unknown> | undefined)?.user_task
+  return typeof task === "string" ? task : undefined
 }
 
 /** Where a question waits: the asking session's breadcrumb (a parent the client has not loaded shows by its ID). */
@@ -103,11 +111,18 @@ export function pendingForms(source: FormSource, own: ReadonlySet<string>): Pend
     .filter((sessionID) => !own.has(sessionID))
     .flatMap((sessionID) => {
       const at = asking(source, sessionID)
-      return (source.list(sessionID) ?? []).map((form) => ({
-        form,
-        ...at,
-        title: formTitle(form),
-      }))
+      return (source.list(sessionID) ?? [])
+        .filter((form) => {
+          // CP-ocp-123 4.12d: a listed User Task's form shows as that task's ◇ row, not also as a `?` row. One whose
+          // task the list does not hold (not yet read) keeps its row, so it is never hidden from every row.
+          const task = formUserTask(form)
+          return task === undefined || source.listed?.(task) !== true
+        })
+        .map((form) => ({
+          form,
+          ...at,
+          title: formTitle(form),
+        }))
     })
 }
 
@@ -146,20 +161,27 @@ export function pendingFormLine(form: PendingForm) {
 
 /**
  * With `session.pending_asks` on, the forms waiting outside `own`; none while `own` is not given. The notice banner
- * and the `session.pending_asks` command read the same list, so they never disagree about what is waiting.
+ * and the `session.pending_asks` command share this eligibility, so they never disagree about what is waiting; only
+ * the banner's list (`shown`) leaves out a listed User Task's form.
  */
-export function usePendingForms(own: () => readonly string[] | undefined) {
+export function usePendingForms(own: () => readonly string[] | undefined, options: { shown?: boolean } = {}) {
   const data = useData()
   const config = useConfig().data
+  // ACF CP-ocp-123 4.12d: what is shown leaves out a listed User Task's form, which its ◇ row stands for. With
+  // `shown: false` the list keeps it: it is still a question waiting for an answer, for what counts them.
+  const shown = options.shown ?? true
   return createMemo(() => {
     const owners = own()
     if (owners === undefined || config.session?.pending_asks !== true) return []
+    const tasks = data.session.userTasks.get()
+    const listed = new Set(shown && tasks.enabled ? tasks.tasks.map((task) => task.id as string) : [])
     return pendingForms(
       {
         sessions: () => data.session.form.sessions(),
         list: (id) => data.session.form.list(id),
         session: (id) => data.session.get(id),
         project: (id) => data.project.get(id),
+        listed: (task) => listed.has(task),
       },
       new Set(owners),
     )
@@ -199,24 +221,38 @@ export async function familyRoot(
  * shared by its notice banner and its command: only the latest selection opens, should an earlier one resolve after
  * it, and leaving the view drops a selection still waiting, so it cannot take the window back. When there is no root
  * to open the view stays where it is and says so; choosing the question again tries again.
+ *
+ * ACF CP-ocp-123 4.12c: `invalidate()` drops a selection still waiting, for every other explicit choice in the view (a
+ * permission or a User Task, in the banner or the User Tasks list), so the newer choice wins. `session` opens a
+ * session's family root the same way, for a permission request chosen from home.
  */
-export function useOpenPendingForm() {
+export function useOpenPendingForm(): PendingFormOpener {
   const data = useData()
   const route = useRoute()
   const toast = useToast()
   const latest = { turn: 0 }
   onCleanup(() => latest.turn++)
-  return (item: PendingForm) => {
+  const open = (sessionID: string) => {
     const turn = ++latest.turn
-    void familyRoot(
-      { get: (id) => data.session.get(id), sync: (id) => data.session.sync(id) },
-      item.form.sessionID,
-    ).then((root) => {
-      if (turn !== latest.turn) return
-      if (root) return route.navigate({ type: "session", sessionID: root })
-      toast.show({ message: "Couldn't open this question's session", variant: "error", duration: 3000 })
-    })
+    void familyRoot({ get: (id) => data.session.get(id), sync: (id) => data.session.sync(id) }, sessionID).then(
+      (root) => {
+        if (turn !== latest.turn) return
+        if (root) return route.navigate({ type: "session", sessionID: root })
+        toast.show({ message: "Couldn't open this question's session", variant: "error", duration: 3000 })
+      },
+    )
   }
+  return Object.assign((item: PendingForm) => open(item.form.sessionID), {
+    invalidate: () => {
+      latest.turn++
+    },
+    session: open,
+  })
+}
+
+export type PendingFormOpener = ((item: PendingForm) => void) & {
+  readonly invalidate: () => void
+  readonly session: (sessionID: string) => void
 }
 
 /** One entry of the `session.pending_asks` command: a permission answers in place, a question opens its session. */
@@ -231,16 +267,21 @@ export function pendingItems(asks: readonly PendingAsk[], forms: readonly Pendin
 }
 
 /**
- * An entry's dialog option. A question leads with its marker and what it asks, and gives where it waits after that, in
- * the muted description: the dialog cuts a long title from the right, and several questions from one deep session would
+ * An entry's row in the User Tasks list: its kind's mark and what it asks, then, apart, where it waits (its breadcrumb,
+ * agent and project). The dialog cuts a long title from the right, and several requests from one deep session would
  * otherwise show the same breadcrumb and nothing else. The value carries the kind, so a request's ID and a form's ID
  * never collide.
  */
 export function pendingOption(item: PendingItem) {
-  if (item.type === "permission") return { title: pendingAskLine(item.ask), value: `permission:${item.ask.request.id}` }
+  if (item.type === "permission")
+    return {
+      title: `${USER_TASK_MARKS.permission} ${item.ask.title}`,
+      where: entryContext(item.ask),
+      value: `permission:${item.ask.request.id}`,
+    }
   return {
-    title: `? ${item.form.title}`,
-    description: entryContext(item.form),
+    title: `${USER_TASK_MARKS.question} ${item.form.title}`,
+    where: entryContext(item.form),
     value: `form:${item.form.form.id}`,
   }
 }
@@ -296,7 +337,7 @@ export function PendingAsksList(props: {
                 }
               >
                 <text fg={theme.text.base} wrapMode="none" truncate minWidth={0}>
-                  <span style={{ fg: theme.text.feedback.warning.base }}>△ </span>
+                  <span style={{ fg: theme.text.feedback.warning.base }}>{`${USER_TASK_MARKS.permission} `}</span>
                   {pendingAskLine(ask)}
                 </text>
                 <Show when={ask.tasks}>
@@ -323,7 +364,7 @@ export function PendingAsksList(props: {
                   >
                     {/* The same status role as a permission row (both wait on the user); the marker tells them apart. */}
                     <text fg={theme.text.base} wrapMode="none" truncate minWidth={0}>
-                      <span style={{ fg: theme.text.feedback.warning.base }}>? </span>
+                      <span style={{ fg: theme.text.feedback.warning.base }}>{`${USER_TASK_MARKS.question} `}</span>
                       {pendingFormLine(item())}
                     </text>
                   </box>

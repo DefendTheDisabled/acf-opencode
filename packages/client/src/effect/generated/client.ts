@@ -190,8 +190,10 @@ import type {
   ExperimentalInterlinkContactsInput,
   ExperimentalInterlinkContactsOutput,
   ExperimentalInterlinkUserTasksOutput,
-  ExperimentalInterlinkUserTaskFollowInput,
-  ExperimentalInterlinkUserTaskFollowOutput,
+  ExperimentalInterlinkUserActivityInput,
+  ExperimentalInterlinkUserActivityOutput,
+  ExperimentalInterlinkUserTaskAnswerInput,
+  ExperimentalInterlinkUserTaskAnswerOutput,
   FormListInput,
   FormListOutput,
   PermissionRequestListInput,
@@ -1332,17 +1334,37 @@ const EndpointExperimentalInterlinkUserTasks = (raw: RawClient["server.interlink
     raw["interlink.userTasks"]({}).pipe(Effect.mapError(mapClientError)),
   )
 
-const EndpointExperimentalInterlinkUserTaskFollow =
-  (raw: RawClient["server.interlink"]) => (input: ExperimentalInterlinkUserTaskFollowInput) =>
-    preserveEffect<ExperimentalInterlinkUserTaskFollowOutput>()(
-      raw["interlink.userTaskFollow"]({ params: { id: input["id"] } }).pipe(Effect.mapError(mapClientError)),
+const EndpointExperimentalInterlinkUserActivity =
+  (raw: RawClient["server.interlink"]) => (input?: ExperimentalInterlinkUserActivityInput) =>
+    preserveEffect<ExperimentalInterlinkUserActivityOutput>()(
+      raw["interlink.userActivity"]({ query: { cursor: input?.["cursor"], limit: input?.["limit"] } }).pipe(
+        Effect.mapError(mapClientError),
+      ),
+    )
+
+const EndpointExperimentalInterlinkUserTaskAnswer =
+  (raw: RawClient["server.interlink"]) => (input: ExperimentalInterlinkUserTaskAnswerInput) =>
+    preserveEffect<ExperimentalInterlinkUserTaskAnswerOutput>()(
+      raw["interlink.userTaskAnswer"]({
+        params: { taskID: input["taskID"] },
+        payload: {
+          id: input["id"],
+          text: input["text"],
+          files: input["files"],
+          agents: input["agents"],
+          skills: input["skills"],
+          metadata: input["metadata"],
+          delivery: input["delivery"],
+        },
+      }).pipe(Effect.mapError(mapClientError)),
     )
 
 const adaptGroupExperimentalInterlink = (raw: RawClient["server.interlink"]) => ({
   view: EndpointExperimentalInterlinkView(raw),
   contacts: EndpointExperimentalInterlinkContacts(raw),
   userTasks: EndpointExperimentalInterlinkUserTasks(raw),
-  userTaskFollow: EndpointExperimentalInterlinkUserTaskFollow(raw),
+  userActivity: EndpointExperimentalInterlinkUserActivity(raw),
+  userTaskAnswer: EndpointExperimentalInterlinkUserTaskAnswer(raw),
 })
 
 const EndpointFormList = (raw: RawClient["server.form"]) => (input?: FormListInput) =>

@@ -14,7 +14,7 @@ import { ContextMeter } from "@opencode/core/acf/context/meter"
 import { Form } from "@opencode/core/form"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkOrigin } from "@opencode/core/acf/interlink/origin"
-import { Cause, Clock, DateTime, Effect, Option, Stream } from "effect"
+import { Cause, DateTime, Effect, Option, Stream } from "effect"
 import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { SessionMediaMessageResponse } from "@opencode/protocol/groups/message"
@@ -39,6 +39,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { locationErrors } from "../location"
 import { echoSupport, noLoadMarker, unsupported } from "../no-load"
 import { failedMessageDecode, failedRestore, missingMessage, missingSession } from "./session-error"
+import { InterlinkIngress } from "./interlink-origin"
 
 function missingForm(id: Form.ID) {
   return new FormNotFoundError({ id, message: `Form not found: ${id}` })
@@ -53,28 +54,14 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
     const instances = yield* Instance.Service
     const locations = yield* LocationServiceMap.Service
     const interlink = yield* AcfInterlink.Service
-    // CP-ocp-104 §2.1: the origin of input arriving here, only where Interlink is on for the session it reaches.
-    const origin = Effect.fnUntraced(function* (sessionID: Session.ID, ingress: InterlinkOrigin.Ingress, via?: string) {
-      if (!(yield* InterlinkOrigin.stamping(interlink, sessionID))) return undefined
-      const request = yield* HttpServerRequest.HttpServerRequest
-      return InterlinkOrigin.classify({
-        ingress,
-        client: request.headers[InterlinkOrigin.CLIENT],
-        from: request.headers[InterlinkOrigin.FROM],
-        at: yield* Clock.currentTimeMillis,
-        via,
-      })
-    })
-    // A client-supplied `acf.origin` is discarded whether or not Interlink is on; every other key is kept.
-    const ingress = Effect.fnUntraced(function* (
+    // CP-ocp-104 §2.1: the origin of input arriving here (interlink-origin.ts, shared with the User Task answer).
+    const origin = (sessionID: Session.ID, kind: InterlinkOrigin.Ingress, via?: string) =>
+      InterlinkIngress.origin(interlink, sessionID, kind, via)
+    const ingress = (
       sessionID: Session.ID,
       kind: InterlinkOrigin.Ingress,
       metadata: Record<string, unknown> | undefined,
-    ) {
-      const kept = InterlinkOrigin.strip(metadata)
-      const found = yield* origin(sessionID, kind)
-      return found === undefined ? kept : InterlinkOrigin.stamp(kept, found)
-    })
+    ) => InterlinkIngress.ingress(interlink, sessionID, kind, metadata)
     const requireSession = (sessionID: Session.ID) =>
       session.get(sessionID).pipe(Effect.catchTag("Session.NotFoundError", missingSession))
     // CP-ocp-102 C4: this advisory check never acquires a cold Location. Only a positively enabled existing
