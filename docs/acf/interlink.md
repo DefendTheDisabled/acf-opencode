@@ -77,9 +77,15 @@ A User Task is sent in one of two ways, and the agent chooses:
 
 The full TUI (OpenCode's full-screen terminal interface; not `opencode mini`, its minimal interactive interface, or the
 web app) shows your open User Tasks: a count on the home screen, and rows in the notice banner above each session's
-prompt for the open tasks of other sessions and of that session, a waiting task marked `waiting`. The *Needs you* list
-lists them all; with `session.pending_asks` on in `cli.json`, it also lists the pending permission requests and
-questions the banner covers. It opens from the command palette's *User Tasks* entry, which appears once a User Task has
+prompt for the open tasks of other sessions and of that session, a waiting task marked `waiting`. The *User Tasks* list
+holds them all under *Pending*; with `session.pending_asks` on in `cli.json`, *Pending* also lists, after them, the
+pending permission requests and then the questions the banner covers: a request put to you is a task for you as well.
+Each row is two lines. The first is the banner's own mark (`◇` a User Task, `△` a permission request, `?` a question)
+and what it asks. The second, muted, is for a User Task `sent <time> · <age> ago`, with `· waiting` while its form
+waits, then the session it was sent from: its title, or, when another listed session has the same title or it has
+none, its title with its project and the end of its ID. `<time>` is as the transcript's message footers show a time:
+the clock today, else the clock and the date. Permission requests and questions carry no time, so their second line is
+where they wait. It opens from the command palette's *User Tasks* entry, which appears once a User Task has
 been sent on the service or while `session.pending_asks` is on, or from a key you bind to the `session.user_tasks`
 command (none is bound by default), which a plugin can also offer, for example as a side-panel link; *Answer pending
 questions* opens it too when more than one item is waiting.
@@ -93,7 +99,7 @@ the task. Your answer appears in the session marked `◇ Answer to User Task "<s
 as the answer to that task. An answer sent while the agent is busy is accepted and reaches the agent as any message
 sent then would.
 
-An answer is refused, and your text is kept, when the task is waiting on its form, already closed or answered, or its
+An answer is refused, and the draft is kept, when the task is waiting on its form, already closed or answered, or its
 session archived or gone, when the answer is empty, or when an undo you have staged would remove the task's call. Two
 answers sent at once, for example from two windows, can both be accepted; each is then linked to the task, and the
 later one may reach the agent first. Withdrawing a queued answer, or undoing a delivered one, reopens the task unless
@@ -105,19 +111,20 @@ Upgrading from the previous version: its TUI's way of answering (choosing a task
 work with this Core, and this TUI's reply mode does not work with the previous Core; update both together. Tasks open
 before the update stay open and can be answered in reply mode.
 
-### Done recently
+### Completed
 
-The *Needs you* list ends with a section, *Done recently*: up to 10 User Tasks that have ended, of sessions that still
-exist and are not archived, newest first. Each row's footer says how the task ended, and when:
+The *User Tasks* list ends with a section, *Completed*: up to 10 User Tasks that have ended, of sessions that still
+exist and are not archived, newest first. Each row's second line says how the task ended, when (`<time>` as above) and
+how long ago, then its session:
 
-- `answered · <age>`: answered by a message, at its delivery;
-- `answer queued · <age>`: the answer still waits in its session's queue, at the time it was queued;
-- `answered on the form · <age>`;
-- `cancelled · <age>`: the agent closed it;
-- `gone`: its call was undone. No record says when, so these rows come after the others.
+- `answered <time> · <age> ago`: answered by a message, at its delivery;
+- `answer queued <time> · <age> ago`: the answer still waits in its session's queue, at the time it was queued;
+- `answered on the form <time> · <age> ago`;
+- `cancelled by the agent <time> · <age> ago`: the agent closed it;
+- `cancelled by undo`: its call was undone. No record says when, so these rows come after the others.
 
 Choosing a row opens its session at the agent's call, which shows the call and its explanation, and never enters reply
-mode; a gone row cannot be opened. The section reads the same records as the open tasks above it, in the same read, so
+mode; a row cancelled by undo cannot be opened. The section reads the same records as the open tasks above it, in the same read, so
 a task is never in both. To find them it reads at most the 500 most recently closed tasks, and ranks those by when each
 really ended (an agent can close a task while your answer to it is being prepared; the task then reads answered, at the
 answer's time). So when many of those 500 belong to archived or deleted sessions, the section shows fewer than 10, and a
@@ -131,7 +138,8 @@ bound to the `session.user_activity` command (none is bound by default), opens t
 window. It lists, newest first, the messages you typed in the full TUI or `opencode mini` and your answers on User Task
 forms, across every session on the service.
 
-Each entry's first line is when it was delivered, then its session's title, project and agent as they are now (a
+Each entry's first line is when it was delivered, as the transcript's footers show a time, and how long ago
+(`2:05 PM · 12m ago`), then its session's title, project and agent as they are now (a
 session renamed, moved or switched to another agent since shows its new ones), then `archived`, `subagent session` or
 `via /<command>` where they apply. Below it: `◇ Answer to User Task "<subject>"` when the message answered one,
 including answers sent under the previous version of User Tasks, which are found by their stored link, or

@@ -159,12 +159,13 @@ whose next step needs the answer waits for it: the task's form takes the prompt'
 does, with the agent's explanation and any choices it offers. Esc leaves the form: the agent goes on without an answer,
 and the task stays open. Otherwise the agent keeps working. In the full TUI (OpenCode's full-screen terminal interface,
 not `opencode mini` or the web app), a count on the home screen and a notice banner above each session's prompt show
-your open User Tasks, and the command palette's *User Tasks* entry opens *Needs you*, which lists them, and also the
-pending permission requests and questions when `session.pending_asks` is on. Choosing a task opens its session at its
+the open User Tasks, and the command palette's *User Tasks* entry opens the *User Tasks* list. Under *Pending* it lists
+them, and also the pending permission requests and questions when `session.pending_asks` is on, each with its session
+and, for a User Task, when it was sent and how long ago. Choosing a task opens its session at its
 **Interlink: User Task to the user** entry, with the agent's full explanation directly below it, and puts the prompt in
 reply mode: a line above the prompt names the task, and the next message you send, files included, is your answer. Esc
 leaves reply mode. An answer sent while the agent is busy is accepted, and reaches the agent as any message sent then
-would. The agent that assigned a task can also cancel it. *Needs you* ends with your recently ended User Tasks, and the
+would. The agent that assigned a task can also cancel it. The list ends with *Completed*, the recently ended User Tasks, and the
 Sessions window's *User Activity* view lists what you typed, and your answers on User Task forms, across all sessions,
 newest first. [User Tasks in detail](docs/acf/interlink.md#user-tasks) covers the rest.
 
