@@ -19,7 +19,11 @@ const managed = { onListen: () => Effect.succeed(Effect.void) }
 type Client = (headers?: Record<string, string>) => ReturnType<typeof OpenCode.make>
 
 /** Starts the server for the body, managed or standalone; the body makes clients that send the headers it names. */
-const serve = <A>(root: string, mode: "managed" | "standalone", body: (client: Client) => Promise<A>) =>
+const serve = <A>(
+  root: string,
+  mode: "managed" | "standalone",
+  body: (client: Client, baseUrl: string) => Promise<A>,
+) =>
   Effect.gen(function* () {
     const scope = yield* Scope.make()
     const server = yield* ServerProcess.start<never, never>(
@@ -35,9 +39,10 @@ const serve = <A>(root: string, mode: "managed" | "standalone", body: (client: C
       },
       mode === "managed" ? managed : undefined,
     ).pipe(Scope.provide(scope))
+    const baseUrl = HttpServer.formatAddress(server.address)
     const client: Client = (extra = {}) =>
       OpenCode.make({
-        baseUrl: HttpServer.formatAddress(server.address),
+        baseUrl,
         fetch: Object.assign(
           (input: string | URL | Request, init?: RequestInit) => {
             const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
@@ -48,7 +53,7 @@ const serve = <A>(root: string, mode: "managed" | "standalone", body: (client: C
           { preconnect: fetch.preconnect },
         ),
       })
-    return yield* Effect.promise(() => body(client)).pipe(Effect.ensuring(Scope.close(scope, Exit.void)))
+    return yield* Effect.promise(() => body(client, baseUrl)).pipe(Effect.ensuring(Scope.close(scope, Exit.void)))
   })
 
 type Stored = { session: string; text: string; metadata?: Record<string, unknown> }
@@ -287,6 +292,35 @@ it.live("a command's invocation carries its origin with the command named, throu
       // A plugin command that does not forward it admits with no origin: plugin input is never stamped (§2.1).
       expect(find(root, `${api} dropped from the terminal`).metadata).toBeUndefined()
     }
+  }),
+)
+
+it.live("CP124 an HTTP stored-notice write cannot claim the local plugin's writer identity", () =>
+  Effect.gen(function* () {
+    const root = (yield* tmpdirScoped("oc-notice-http-")).path
+    const plugin = path.join(import.meta.dir, "fixture", "origin-plugins", "promise")
+    yield* setup(root, { project: { plugins: [plugin] } })
+    yield* serve(root, "standalone", async (client, baseUrl) => {
+      const api = client()
+      const session = await api.session.create({ location: { directory: path.join(root, "project") } })
+      const source = process.platform === "win32" ? plugin.toLowerCase() : plugin
+      const response = await fetch(`${baseUrl}/api/session/${session.id}/synthetic`, {
+        method: "POST",
+        headers: { authorization: `Basic ${btoa("opencode:secret")}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          text: "HTTP notice stays waiting",
+          metadata: { stored_notice: { producer: "origin-promise", key: "from-http", kind: "event" } },
+          writer: { pluginID: "origin-promise", source },
+        }),
+      })
+      expect(response.status).toBe(200)
+      const result = (await response.json()) as { data: { id: string } }
+      expect(result.data.id).toMatch(/^msg_/)
+      await api.session.command({ sessionID: session.id, name: "promise-withdraw-notice", text: result.data.id })
+    })
+    expect(find(root, "HTTP notice stays waiting").metadata?.stored_notice).toMatchObject({ key: "from-http" })
+    expect(find(root, "plugin withdrawal: ").text).toBe("plugin withdrawal: not-owner; own: withdrawn")
+    expect(stored(root).some((row) => row.text === "local plugin owns this notice")).toBe(false)
   }),
 )
 

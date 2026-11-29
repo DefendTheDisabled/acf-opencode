@@ -72,6 +72,7 @@ import { Job } from "./job.js"
 import type { Command } from "./command.js"
 import { SessionEnvironment } from "./session/environment.js"
 import { InstructionEntry } from "./session/instruction-entry.js"
+import { NoticeWithdraw } from "./acf/notice/withdraw.js"
 
 // get project -> project.locations
 //
@@ -155,6 +156,10 @@ export interface Interface {
   readonly note: (
     input: typeof SessionInput.Note.Type,
   ) => Effect.Effect<typeof SessionInput.NoteResult.Type, NotFoundError | Schema.SchemaError>
+  readonly withdrawNotice: (
+    input: typeof SessionInput.WithdrawNotice.Type,
+    writer?: NoticeWithdraw.Writer,
+  ) => Effect.Effect<typeof SessionInput.WithdrawNoticeResult.Type, NotFoundError | Schema.SchemaError>
   readonly message: (input: {
     sessionID: SessionSchema.ID
     messageID: SessionMessage.ID
@@ -262,6 +267,7 @@ export interface Interface {
   readonly interrupt: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
   readonly synthetic: (
     input: Parameters<Session.Handle["synthetic"]>[0] & { sessionID: SessionSchema.ID },
+    writer?: NoticeWithdraw.Writer,
   ) => ReturnType<Session.Handle["synthetic"]>
   readonly revert: {
     readonly stage: (input: {
@@ -498,6 +504,11 @@ const layer = Layer.effect(
         })
         return { id: SessionMessage.ID.fromEvent(event.id) }
       }),
+      withdrawNotice: Effect.fn("Session.withdrawNotice")(function* (input, writer) {
+        const data = yield* Schema.decodeUnknownEffect(SessionInput.WithdrawNotice)(input)
+        yield* result.get(data.sessionID)
+        return yield* NoticeWithdraw.withdraw(database.db, bus, data, writer)
+      }),
       messages: Effect.fn("Session.messages")(function* (input) {
         yield* result.get(input.sessionID)
         return yield* store.messages(input)
@@ -605,7 +616,7 @@ const layer = Layer.effect(
           .pipe(Effect.catchTag("Session.SyntheticConflictError", Effect.die))
       }),
       resume: (sessionID) => sessions.forSession(sessionID).resume(),
-      synthetic: (input) => sessions.forSession(input.sessionID).synthetic(input),
+      synthetic: (input, writer) => sessions.forSession(input.sessionID).synthetic(input, writer),
       interrupt: (sessionID, options) => sessions.forSession(sessionID).interrupt(options),
       revert: {
         stage: (input) => sessions.forSession(input.sessionID).revert.stage(input),

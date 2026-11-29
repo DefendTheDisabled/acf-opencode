@@ -1,4 +1,5 @@
 import { expect, spyOn } from "bun:test"
+import { sql } from "drizzle-orm"
 import { Effect, Layer } from "effect"
 import { TestClock } from "effect/testing"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
@@ -23,6 +24,7 @@ import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionStore } from "@opencode/core/session/store"
 import { SessionHistory } from "@opencode/core/session/history"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -54,6 +56,37 @@ const it = testEffect(
       SessionExecution.node.replace(SessionExecution.noopLayer),
     ],
   ),
+)
+
+it.effect("CP124 SDK registration admits a marked notice but cannot own it", () =>
+  Effect.gen(function* () {
+    const sdk = yield* SdkPlugins.Service
+    const sessions = yield* Session.Service
+    const instances = yield* Instance.Service
+    const db = (yield* Database.Service).db
+    const bus = yield* Bus.Service
+    const api: { session?: SessionDomain } = {}
+    yield* sdk.register(
+      define({ id: "notice-sdk", effect: (ctx) => Effect.sync(() => void (api.session = ctx.session)) }),
+    )
+    const directory = yield* tmpdirScoped()
+    const session = yield* sessions.create({ location: { directory: AbsolutePath.make(directory.path) } })
+    yield* Plugin.awaitActivation.pipe(instances.provide(session))
+    const domain = api.session!
+    const key = "sdk-key"
+    const receipt = yield* domain.synthetic({
+      sessionID: session.id,
+      text: "SDK notice",
+      metadata: { stored_notice: { producer: "notice-sdk", key, kind: "event" } },
+    })
+    expect(yield* db.get(sql`SELECT name FROM sqlite_master WHERE name = '_acf_notice_writer'`)).toBeUndefined()
+    const input = { sessionID: session.id, noticeID: receipt.id, key }
+    expect(typeof domain.withdrawNotice).toBe("function")
+    expect(yield* domain.withdrawNotice!(input)).toEqual({ status: "not-owner" })
+    expect((yield* sessions.inbox(session.id)).map((item) => item.id)).toEqual([receipt.id])
+    yield* SessionInbox.promoteNotices(db, bus, session.id)
+    expect(yield* domain.withdrawNotice!(input)).toEqual({ status: "delivered" })
+  }),
 )
 
 it.effect("Q-AT notes never wake or commit a staged revert and follow its ordinary raw visibility and deletion", () =>

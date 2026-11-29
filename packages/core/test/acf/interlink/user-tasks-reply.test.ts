@@ -505,6 +505,36 @@ describe("CP-ocp-121 U3: one follow marker and withdrawal (tests 9, 10)", () => 
       ),
   )
 
+  enabled.live("CP124 withdrawing a plugin notice does not reopen the bound User Task", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const { p, gate } = yield* world(dir)
+        const a = idOf(yield* userTask(p, "Task A"))
+        yield* follow(a)
+        const bound = yield* reply(p, "to A")
+        yield* answered(a)
+        const before = yield* task(a)
+        expect(before).toMatchObject({ state: "answered", answered_by: bound })
+        const sessions = yield* Session.Service
+        const writer = { pluginID: "fixture.plugin", source: "fixture-writer" }
+        const receipt = yield* sessions.synthetic(
+          {
+            sessionID: p.session.id,
+            text: "unrelated pending notice",
+            metadata: { stored_notice: { producer: "fixture", key: "unrelated", kind: "event" } },
+          },
+          writer,
+        )
+        expect(
+          yield* sessions.withdrawNotice({ sessionID: p.session.id, noticeID: receipt.id, key: "unrelated" }, writer),
+        ).toEqual({ status: "withdrawn" })
+        yield* barrier(gate)
+        expect(yield* task(a)).toEqual(before)
+        expect((yield* sessions.inbox(p.session.id)).some((item) => item.id === bound)).toBe(true)
+      }),
+    ),
+  )
+
   // A delivery-mode change is not a withdrawal, and withdrawing an unrelated input reopens nothing.
   enabled.live("a delivery change and an unrelated withdrawal reopen nothing", () =>
     withDir((dir) =>

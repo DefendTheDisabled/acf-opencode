@@ -307,6 +307,17 @@ export type SessionDomain = Pick<
 > & Pick<ExperimentalSessionApi, "wait" | "instructions"> & {
   /** ACF Q-AT: a nonwaking, user-only chat receipt. No input, caller metadata, dedupe or context commit. Absent on stock hosts. */
   readonly note?: (input: typeof SessionInput.Note.Encoded) => Promise<typeof SessionInput.NoteResult.Encoded>
+  /** ACF: durably withdraw a waiting stored notice admitted by this activation's plugin ID and install source.
+   * Use the host-minted `synthetic` receipt ID and its key. `delivered` means already stored, never removed;
+   * `absent` means no matching notice, and `not-owner` means a waiting notice is not provably yours.
+   * A returned error changes nothing; interruption without a result leaves the outcome unknown.
+   * Call from a tool, request hook or subscriber outside the inbox lock, never from setup, teardown or
+   * code the lock holder awaits (including manual compaction's selection and `owns`). Feature-detect by function.
+   * A context-owner hook's budget bounds Core's wait for the hook; a withdrawal started by a Promise hook can still
+   * settle after that wait ends. */
+  readonly withdrawNotice?: (
+    input: typeof SessionInput.WithdrawNotice.Encoded,
+  ) => Promise<typeof SessionInput.WithdrawNoticeResult.Encoded>
   /** ACF: all stored rows (encoded), with no implicit limit; default order is descending. Absent on stock hosts. */
   readonly messages?: (
     input: typeof SessionInput.Messages.Encoded,

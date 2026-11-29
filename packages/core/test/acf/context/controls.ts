@@ -19,6 +19,7 @@ import { fakeAdapter } from "./fake-adapter.js"
 import { scripted } from "./fake-owner.js"
 import { window as native } from "./population.js"
 import { materialize, marking } from "./handover.js"
+import { runNoticeContracts } from "./notice-fixtures.js"
 import { decodeRow, equal, facts, fixtureRows, match, runContracts, SESSION, template, tokens } from "./suite.js"
 
 const id = (value: string) => value as SessionMessage.ID
@@ -2721,6 +2722,50 @@ export async function runControls() {
       "known decoded notes cannot enter an otherwise correct provided goal projection",
     )
     passed.push("Q-AT pure handover materialization excludes receipts while raw lifecycle storage retains them")
+  }
+  passed.push(...(await runNoticeContracts(fakeAdapter())))
+  {
+    const selected = {
+      seq: 1,
+      message: decodeRow({ id: "msg_cp124_time", type: "user", text: "input", time: { created: 10000 } }),
+    }
+    const host = createFake([selected], { sessionID: SESSION })
+    const receipt = await host.asPlugin().synthetic({
+      sessionID: SESSION,
+      text: "notice",
+      metadata: { stored_notice: { producer: "fixture", key: "time", kind: "event" } },
+    })
+    equal(receipt.time.created > 10000, true, "CP124 admission follows the fixture's existing tail time, not its seq")
+    host.drive.deliverStepBoundary()
+    const stored = host.drive.snapshot().rows.at(-1)!
+    equal(stored.message.id, receipt.id, "CP124 timestamp sample was delivered")
+    equal(
+      Schema.encodeSync(MessageSchema.Info)(stored.message).time.created > receipt.time.created,
+      true,
+      "CP124 delivery uses a later encoded time without changing the caller's receipt",
+    )
+    passed.push("CP124 fake time follows scaled fixture rows and admission")
+  }
+  {
+    const host = createFake(rows, { sessionID: SESSION })
+    const written = await host.asPlugin({ pluginID: "fixture", source: "fixture-install" }).synthetic({
+      sessionID: SESSION,
+      text: "parent only",
+      metadata: { stored_notice: { producer: "fixture", key: "fork", kind: "event" } },
+    })
+    host.drive.stageRevert(rows.at(-1)!.seq)
+    const child = host.drive.fork({
+      sessionID: "ses_notice_fork" as typeof SESSION,
+      eventID: "evt_notice_fork",
+      through: rows.at(-1)!.seq,
+    })
+    equal(child.snapshot.noticeInbox, undefined, "CP124 fork copies no inbox, writer or staged undo")
+    equal(
+      host.drive.pendingSynthetics().map((item) => item.id),
+      [written.id],
+      "CP124 fork preserves its parent's waiting receipt",
+    )
+    passed.push("CP124 fork excludes waiting synthetics and writer state")
   }
   return passed
 }

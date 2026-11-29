@@ -23,6 +23,7 @@ import { ContextOwners } from "./acf/context/owners.js"
 import { ContextRelease } from "./acf/context/release.js"
 import { ContextStore } from "./acf/context/store.js"
 import { ContextView } from "./acf/context/view.js"
+import { NoticeWithdraw } from "./acf/notice/withdraw.js"
 import { Database } from "./database/database.js"
 import { Location } from "./location.js"
 import { LocationServiceMap } from "./location-service-map.js"
@@ -140,21 +141,23 @@ const layer = Layer.effect(
       // ACF: names the plugin's setup as running work when the service thread is held (EventLoop).
       const exit = yield* EventLoop.track(
         `plugin setup ${plugin.id}`,
-        Effect.suspend(() =>
-          plugin.effect(
+        Effect.gen(function* () {
+          const writer = yield* NoticeWithdraw.writer(plugin.id, plugin.source)
+          return yield* plugin.effect(
             PluginHost.activation(
               host,
               {
                 pluginID: plugin.id,
                 contextSource: ContextInventory.source(plugin.source),
                 builtin: plugin.source?.type === "builtin",
+                notice: { sessions, writer },
                 kv,
                 integration,
               },
               activation.scope,
             ),
-          ),
-        ),
+          )
+        }),
       ).pipe(
         grouped,
         inherit,

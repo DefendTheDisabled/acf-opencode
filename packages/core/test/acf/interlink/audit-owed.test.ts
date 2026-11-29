@@ -215,6 +215,53 @@ enabled.live("Q2 a notice boot decides about a later row wakes its recipient onc
   ),
 )
 
+enabled.live("CP124 plugin withdrawal leaves the tracked Interlink row and its owed effects alone", () =>
+  withDir((dir) =>
+    Effect.gen(function* () {
+      const where = yield* location(dir)
+      const a = yield* party(where, "principal")
+      const b = yield* party(where, "principal")
+      const service = yield* AcfInterlink.Service
+      const sessions = yield* Session.Service
+      const id = metadata(yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "tracked" }))
+        .id as SessionMessage.ID
+      const before = yield* service.row(id)
+      expect(before).toBeDefined()
+      expect((yield* sessions.inbox(b.session.id)).some((item) => item.id === id)).toBe(true)
+      const owed = yield* notices(id, a.session.id, "closed")
+      expect(owed).toEqual([])
+      const writer = { pluginID: "fixture.plugin", source: "fixture-writer" }
+      const receipt = yield* sessions.synthetic(
+        {
+          sessionID: b.session.id,
+          text: "owned notice, not a task",
+          metadata: { stored_notice: { producer: "fixture", key: "separate", kind: "event" } },
+        },
+        writer,
+      )
+      expect(
+        yield* sessions.withdrawNotice({ sessionID: b.session.id, noticeID: receipt.id, key: "separate" }, writer),
+      ).toEqual({ status: "withdrawn" })
+      expect(yield* service.row(id)).toEqual(before)
+      expect(yield* service.row(receipt.id)).toBeUndefined()
+      expect(yield* notices(id, a.session.id, "closed")).toEqual(owed)
+      expect((yield* sessions.inbox(b.session.id)).map((item) => item.id)).toEqual([id])
+
+      // The tracked positive acts as a barrier on the SAME subscriber stream. Use a different task, so closing the
+      // protected row prematurely could not make both the negative and the positive look correct.
+      const sentinel = metadata(yield* call(a, "interlink", { kind: "task", sessionID: b.session.id, prompt: "barrier" }))
+        .id as SessionMessage.ID
+      expect(sentinel).not.toBe(id)
+      yield* sessions.cancelInbox({ sessionID: b.session.id, inboxID: sentinel })
+      yield* eventually(notices(sentinel, a.session.id, "closed").pipe(Effect.map((items) => items.length === 1)))
+      expect(yield* service.row(id)).toEqual(before)
+      expect(yield* service.row(receipt.id)).toBeUndefined()
+      expect(yield* notices(id, a.session.id, "closed")).toEqual(owed)
+      expect((yield* sessions.inbox(b.session.id)).map((item) => item.id)).toEqual([id])
+    }),
+  ),
+)
+
 enabled.live("Q3 a withdrawal finished at boot measures the same window as one finished at once (OE-03)", () =>
   withDir((dir) =>
     Effect.gen(function* () {

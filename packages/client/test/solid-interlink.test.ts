@@ -126,6 +126,59 @@ test("B5 unrelated receipts do not read, and reconnect revalidates the watched v
   }
 })
 
+test("CP124 cancellation retracts only the pending synthetic and refreshes the mounted Interlink view", async () => {
+  const refreshing = Promise.withResolvers<void>()
+  const state = { reads: 0 }
+  const setup = fixture(async () => {
+    if (++state.reads === 2) refreshing.resolve()
+    return Response.json(view(1))
+  })
+  const release = setup.data.session.interlink.watch(root)
+  try {
+    await setup.data.session.interlink.sync(root)
+    const enqueue = (
+      id: string,
+      seq: number,
+      item: Extract<OpenCodeEvent, { type: "session.inbox.enqueued" }>["data"]["item"],
+    ) =>
+      setup.emit({
+        id: `evt_${id}`,
+        created: seq,
+        type: "session.inbox.enqueued",
+        durable: { aggregateID: root, seq, version: 1 },
+        data: { sessionID: root, inboxID: id, item },
+      })
+    enqueue("msg_keep", 1, { type: "user", delivery: "queue", payload: { text: "unrelated input" } })
+    enqueue("msg_withdraw", 2, {
+      type: "synthetic",
+      delivery: "steer",
+      payload: { text: "notice", metadata: { stored_notice: { producer: "fixture", key: "withdraw", kind: "event" } } },
+    })
+    const pending = () => setup.data.session.pending.list(root).map((item) => item.id)
+    const messages = () => setup.data.session.message.list(root).map((item) => item.id)
+    expect(pending()).toEqual(["msg_keep", "msg_withdraw"])
+    expect(messages()).toEqual(["msg_keep", "msg_withdraw"])
+    expect(state.reads).toBe(1)
+    setup.emit({
+      id: "evt_cancelled_notice",
+      created: 3,
+      type: "session.inbox.cancelled",
+      durable: { aggregateID: root, seq: 3, version: 1 },
+      data: { sessionID: root, inboxID: "msg_withdraw" },
+    })
+    expect(pending()).toEqual(["msg_keep"])
+    expect(messages()).toEqual(["msg_keep"])
+    // The event must start the refresh; sync can only wait for that read, not cause it.
+    await refreshing.promise
+    await setup.data.session.interlink.sync(root)
+    expect(state.reads).toBe(2)
+    expect(setup.data.session.interlink.get(root)?.counts[root]?.open).toBe(1)
+  } finally {
+    release()
+    setup.dispose()
+  }
+})
+
 test("B5 rejects an in-flight obsolete snapshot and coalesces an event burst into the queued reload", async () => {
   const first = Promise.withResolvers<Response>()
   const second = Promise.withResolvers<Response>()
