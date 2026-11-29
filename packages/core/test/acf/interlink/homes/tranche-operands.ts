@@ -4,6 +4,7 @@ import { initialCases, type InitialSuite } from "../../../../../cli/script/inter
 import { s74PromptDelay } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Arg, type Args, type Cut, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
 import type { Observation } from "../peer/h/verdicts"
+import type { Outbox } from "../peer/h/read"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import type { Side } from "./model"
 
@@ -310,6 +311,114 @@ export function deliveredNoticeLayout(task: string, label: string) {
   if (!before || !one || extra.length || !between || !after || seven !== `${between}7${after}`)
     throw new Error("Unexpected exact native delivered-notice layout")
   return { before, between, after }
+}
+
+/** A's stopped outbox fields K-FI-H2c's retry is judged from. */
+export type H2cTaskRow = Pick<Outbox, "id" | "attempts" | "first_sent_at" | "last_attempt_at" | "next_attempt_at" | "decided_at" |
+  "delivery" | "last_observation" | "told" | "time_created">
+export type H2cFirstReading = {
+  readonly read: { readonly at: number; readonly mono: number }
+  readonly row: Pick<Outbox, "attempts" | "delivery" | "in_flight" | "first_sent_at" | "last_attempt_at" | "next_attempt_at" | "last_observation">
+}
+export type H2cClaimHit = { readonly at: number; readonly mono: number; readonly sequence: number; readonly action: string }
+/** One phase's raw inputs to the added row's record, as the controller observed them. */
+export type H2cPhaseInput = {
+  readonly task?: H2cTaskRow
+  /** B's stopped receipt for the task (`time_created`). */
+  readonly receivedAtB?: number
+  /** Every `k.claim.after-commit` on A's carrier stream inside the phase's fences, or why they could not be read. */
+  readonly claims: { readonly hits: readonly H2cClaimHit[] } | { readonly problem: string }
+  /** The held task's live reading just before the guard's release (`h2cFirstAttempt`). */
+  readonly first?: H2cFirstReading
+  readonly inTurn?: { readonly state: string; readonly delivery: unknown }
+}
+
+/** A derived value: its formula, each input it read (by name, with its value), and null when any input is absent. */
+function derived(formula: string, terms: Readonly<Record<string, number | null | undefined>>, compute: (terms: Record<string, number>) => number) {
+  const known = Object.values(terms).every((value) => typeof value === "number" && Number.isFinite(value))
+  return { value: known ? compute(terms as Record<string, number>) : null, formula,
+    from: Object.fromEntries(Object.entries(terms).map(([name, value]) => [name, value ?? null])) }
+}
+
+/**
+ * K-FI-H2c's added row's raw times, so its retry bound can be re-judged without rerunning (the co-owner's form,
+ * 2026-11-29: delivered at the first retry attempt due after the release, within that attempt's due time plus the
+ * slack). Pure; never throws for absent inputs: each is recorded as null, with what it would have been read from.
+ *
+ * Due times: `dueFloor` is the verdict's (`held.window` + `retrySteps[0]`); the refused attempt's observation follows
+ * the window's clock, so the product's own due time is at or after it. A's stored `next_attempt_at` is that own due
+ * time: the refused attempt's `notSent` sets it (`peer/dispatch.ts:628-637`, `peer/scope.ts:297-303`: its observation
+ * time plus `retrySteps[0]`, never before a peer's `retryAfter`), and the accepting attempt leaves it (`:584-626`).
+ * Only a contact that brings the scope's owed attempts forward rewrites it first (`peer/reconcile.ts:111-125,151`).
+ * The held phase's live reading keeps the refused attempt's own observation, which acceptance overwrites.
+ */
+export function h2cAddedRow(facts: Readonly<Record<string, unknown>>, phases: Readonly<Record<"free" | "held", H2cPhaseInput>>,
+    retryStepMs: number, slackMs: number) {
+  const fact = (name: string) => {
+    const value = facts[name]
+    return typeof value === "number" && Number.isFinite(value) ? value : null
+  }
+  const [heldAt, releasedAt] = [fact("guard.held.at"), fact("guard.released.at")]
+  const phase = (name: "free" | "held") => {
+    const input = phases[name]
+    const task = input.task
+    const clocks = Object.fromEntries(["begin", "window", "start", "end", "done"].map((mark) => [mark, fact(`${name}.${mark}`)]))
+    const window = clocks.window
+    const dueFloor = window === null ? null : window + retryStepMs
+    const stored = task ? { attempts: task.attempts, first_sent_at: task.first_sent_at, last_attempt_at: task.last_attempt_at,
+      next_attempt_at: task.next_attempt_at, decided_at: task.decided_at, delivery: task.delivery, last_observation: task.last_observation,
+      told: task.told, time_created: task.time_created } : null
+    const observed = input.first?.row.last_observation?.at
+    const held = name === "held"
+    return {
+      clocks,
+      task: task ? { id: task.id, stored, receivedAtB: input.receivedAtB ?? null } : { missing: "A's stopped outbox row for the task" },
+      inTurn: input.inTurn ?? null,
+      claims: "hits" in input.claims
+        ? { cut: "k.claim.after-commit", count: input.claims.hits.length,
+            hits: input.claims.hits.map(({ at, mono, sequence, action }) => ({ at, mono, cutSequence: sequence, action })) }
+        : { cut: "k.claim.after-commit", problem: input.claims.problem },
+      first: input.first ?? null,
+      derived: {
+        ...(held ? {
+          windowSpanMs: derived("guard.released.at - guard.held.at", { "guard.released.at": releasedAt, "guard.held.at": heldAt },
+            (t) => t["guard.released.at"]! - t["guard.held.at"]!),
+          releaseToAcceptanceMs: derived("decided_at - guard.released.at", { decided_at: task?.decided_at, "guard.released.at": releasedAt },
+            (t) => t.decided_at! - t["guard.released.at"]!),
+          releaseBeforeDueFloorMs: derived("dueFloor - guard.released.at", { dueFloor, "guard.released.at": releasedAt },
+            (t) => t.dueFloor! - t["guard.released.at"]!),
+        } : {}),
+        pickupAttempt: { value: task?.attempts ?? null, formula: "stored attempts", from: { attempts: task?.attempts ?? null } },
+        dueFloor: derived(`${name}.window + retrySteps[0]`, { [`${name}.window`]: window, "retrySteps[0]": retryStepMs },
+          (t) => t[`${name}.window`]! + t["retrySteps[0]"]!),
+        claimDelayAfterDueFloorMs: derived("last_attempt_at - dueFloor", { last_attempt_at: task?.last_attempt_at, dueFloor },
+          (t) => t.last_attempt_at! - t.dueFloor!),
+        acceptanceAfterDueFloorMs: derived("decided_at - dueFloor", { decided_at: task?.decided_at, dueFloor },
+          (t) => t.decided_at! - t.dueFloor!),
+        claimDelayAfterStoredDueMs: derived("last_attempt_at - next_attempt_at", { last_attempt_at: task?.last_attempt_at,
+          next_attempt_at: task?.next_attempt_at }, (t) => t.last_attempt_at! - t.next_attempt_at!),
+        acceptanceAfterStoredDueMs: derived("decided_at - next_attempt_at", { decided_at: task?.decided_at,
+          next_attempt_at: task?.next_attempt_at }, (t) => t.decided_at! - t.next_attempt_at!),
+        refusedObservedFromStoredDue: derived("next_attempt_at - retrySteps[0] (exact only without retryAfter or a forward)",
+          { next_attempt_at: task?.next_attempt_at, "retrySteps[0]": retryStepMs }, (t) => t.next_attempt_at! - t["retrySteps[0]"]!),
+        ...(held ? {
+          storedDueAfterDueFloorMs: derived("next_attempt_at - dueFloor", { next_attempt_at: task?.next_attempt_at, dueFloor },
+            (t) => t.next_attempt_at! - t.dueFloor!),
+          liveRefusedObservedAt: { value: typeof observed === "number" ? observed : null,
+            formula: "the live reading's last_observation.at", from: { "first.row.last_observation.at": typeof observed === "number" ? observed : null } },
+          liveDueEqualsStored: { value: input.first && task ? input.first.row.next_attempt_at === task.next_attempt_at : null,
+            formula: "first.row.next_attempt_at === stored next_attempt_at (false: the due time moved after the release)",
+            from: { "first.row.next_attempt_at": input.first?.row.next_attempt_at ?? null, next_attempt_at: task?.next_attempt_at ?? null } },
+        } : {}),
+      },
+    }
+  }
+  return {
+    clocks: "Epoch ms on this host's wall clock: phase clocks and guard times from the controller and its guard holder, stored "
+      + "times from each home's own process; `mono` is each process's own monotonic ms and compares only within it",
+    retryStepMs, slackMs, guard: { heldAt, releasedAt },
+    phases: { free: phase("free"), held: phase("held") },
+  }
 }
 
 /**

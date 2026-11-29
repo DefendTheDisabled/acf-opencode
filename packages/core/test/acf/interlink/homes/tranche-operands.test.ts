@@ -5,8 +5,8 @@ import { COPY_CLOSED, plans, type Plan, type Step } from "../peer/h/plans"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { isPassiveText } from "./model"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
-  copyCase, deliveredNoticeLayout, downgradeFamily, firstAttemptRefusal, h2cClockProblem, h2cCue, h2cProblems, namesBoot, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, slice8Case, slice8Steps, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, validateSlice8, wakeBoot,
-  registryBusyRefusal, registryBusyText, settleWithin, stepBudget, unprovedBoot, windowPlan } from "./tranche-operands"
+  copyCase, deliveredNoticeLayout, downgradeFamily, firstAttemptRefusal, h2cAddedRow, h2cClockProblem, h2cCue, h2cProblems, namesBoot, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, slice8Case, slice8Steps, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, validateSlice8, wakeBoot,
+  registryBusyRefusal, registryBusyText, settleWithin, stepBudget, unprovedBoot, windowPlan, type H2cFirstReading, type H2cTaskRow } from "./tranche-operands"
 
 /** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
 function changed(name: Plan["case"], edit: (steps: Step[]) => void): Plan {
@@ -211,6 +211,52 @@ test("H2c's clocks: each phase clock where the plan puts it; one fact out of pla
   expect(h2cClockProblem("free.begin", { ...state(false, false), running: { a: true, b: false } })).toBe("both homes must be running")
   expect(h2cClockProblem("free.start.mono", state(false, false))).toBe("not one of H2c's phase clocks")
   expect(h2cClockProblem("free.ready", state(false, false))).toBe("not one of H2c's phase clocks")
+})
+
+test("H2c's added-row record keeps the raw times and derives each bound's inputs; a moved due time and absent inputs show", () => {
+  const facts = { "free.window": 50_000, "held.begin": 100_000, "held.window": 101_000, "held.start": 101_500, "held.end": 104_000,
+    "held.done": 125_000, "guard.held.at": 100_900, "guard.released.at": 105_500 }
+  // Synthetic stored rows (K's branded IDs and union states are product types; the record reads plain values).
+  const row = (value: object) => value as unknown as H2cTaskRow
+  const task = row({ id: "msg_FixtureHeldPeer1", attempts: 2, first_sent_at: 100_950, last_attempt_at: 111_200, next_attempt_at: 111_100,
+    decided_at: 111_400, delivery: "accepted", last_observation: { type: "decided", at: 111_400 }, told: "msg_FixtureTold1", time_created: 100_940 })
+  const first = { read: { at: 105_400, mono: 9 }, row: { attempts: 1, delivery: "owed", in_flight: null, first_sent_at: 100_950,
+    last_attempt_at: 100_950, next_attempt_at: 111_100, last_observation: { type: "notSent", observation: "busy", at: 101_100 } } } as unknown as H2cFirstReading
+  const hits = [{ at: 100_950, mono: 1, sequence: 7, action: "hold" }, { at: 111_200, mono: 2, sequence: 31, action: "observe" }]
+  const free = { task: row({ ...task, id: "msg_FixtureFreePeer1", attempts: 1, next_attempt_at: null, last_attempt_at: 50_010, decided_at: 50_060 }),
+    receivedAtB: 50_050, claims: { hits: [hits[0]!] } }
+  const record = h2cAddedRow(facts, { free, held: { task, receivedAtB: 111_350, claims: { hits }, first } }, 10_000, 1_500)
+  const held = record.phases.held
+  const value = (name: string) => (held.derived as Record<string, { readonly value: unknown }>)[name]?.value
+  expect(record.guard).toEqual({ heldAt: 100_900, releasedAt: 105_500 })
+  expect(held.task as unknown).toEqual({ id: task.id, stored: { attempts: 2, first_sent_at: 100_950, last_attempt_at: 111_200, next_attempt_at: 111_100,
+    decided_at: 111_400, delivery: "accepted", last_observation: { type: "decided", at: 111_400 }, told: "msg_FixtureTold1", time_created: 100_940 },
+    receivedAtB: 111_350 })
+  expect(held.claims).toEqual({ cut: "k.claim.after-commit", count: 2, hits: [{ at: 100_950, mono: 1, cutSequence: 7, action: "hold" },
+    { at: 111_200, mono: 2, cutSequence: 31, action: "observe" }] })
+  expect([value("windowSpanMs"), value("releaseToAcceptanceMs"), value("releaseBeforeDueFloorMs"), value("pickupAttempt")])
+    .toEqual([4_600, 5_900, 5_500, 2])
+  expect([value("dueFloor"), value("claimDelayAfterDueFloorMs"), value("acceptanceAfterDueFloorMs")]).toEqual([111_000, 200, 400])
+  expect([value("claimDelayAfterStoredDueMs"), value("acceptanceAfterStoredDueMs"), value("refusedObservedFromStoredDue"),
+    value("storedDueAfterDueFloorMs"), value("liveRefusedObservedAt"), value("liveDueEqualsStored")])
+    .toEqual([100, 300, 101_100, 100, 101_100, true])
+  expect((held.derived as Record<string, { readonly from: unknown }>).dueFloor!.from).toEqual({ "held.window": 101_000, "retrySteps[0]": 10_000 })
+  // The confusable: a contact after the release brought the owed retry forward (`reconcile.ts` forward), so the stored
+  // due time is no longer the refused attempt's: the live reading disagrees, and the stored due sits before the floor.
+  const forwarded = h2cAddedRow(facts, { free, held: { task: row({ ...task, next_attempt_at: 106_000 }), claims: { hits }, first } }, 10_000, 1_500)
+  const moved = forwarded.phases.held.derived as Record<string, { readonly value: unknown }>
+  expect([moved.liveDueEqualsStored!.value, moved.storedDueAfterDueFloorMs!.value, moved.liveRefusedObservedAt!.value])
+    .toEqual([false, -5_000, 101_100])
+  // The free phase: accepted at its first attempt, so nothing was scheduled; due-based values are null, held-only absent.
+  const control = record.phases.free.derived as Record<string, { readonly value: unknown }>
+  expect([control.pickupAttempt!.value, control.dueFloor!.value, control.claimDelayAfterStoredDueMs!.value]).toEqual([1, 60_000, null])
+  expect(Object.hasOwn(control, "windowSpanMs") || Object.hasOwn(control, "liveDueEqualsStored")).toBe(false)
+  // Absent inputs: recorded as such, never thrown.
+  const absent = h2cAddedRow({}, { free: { claims: { problem: "Fixture cut stream is incomplete" } }, held: { claims: { hits: [] } } }, 10_000, 1_500)
+  expect(absent.phases.held.task).toEqual({ missing: "A's stopped outbox row for the task" })
+  expect(absent.phases.free.claims).toEqual({ cut: "k.claim.after-commit", problem: "Fixture cut stream is incomplete" })
+  const none = absent.phases.held.derived as Record<string, { readonly value: unknown }>
+  expect([none.windowSpanMs!.value, none.dueFloor!.value, none.liveDueEqualsStored!.value, none.pickupAttempt!.value]).toEqual([null, null, null, null])
 })
 
 test("the held task's passive delivered notice is allowed in its exact form only, and its first attempt by its refusal", () => {

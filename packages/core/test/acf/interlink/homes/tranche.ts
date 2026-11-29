@@ -4,11 +4,12 @@ import { fixtureClock, type ClockStamp, type CutEvent } from "../../../../../cli
 import { s74PromptDelay, type FirstTaskPromptEvent } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { InterlinkNetworkText } from "../../../../src/acf/interlink/network/text"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
-import { offline, type KRows, type NativeInput, type Outbox } from "../peer/h/read"
+import { offline, type KRows, type NativeInput } from "../peer/h/read"
 import { COPY_CLOSED, H2D_CLOCK_STEP_TOLERANCE_MS, plans, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
 import { calibrateIdentity, fileIdentity, type Identity, sameFile } from "./collector-corpus"
 import { seeds } from "../peer/h/seeds"
-import { downgradeAllowed, links, meets, verdicts, type Observation } from "../peer/h/verdicts"
+import { downgradeAllowed, links, meets, RETRY_SLACK_MS, verdicts, type Observation } from "../peer/h/verdicts"
+import { peerDefaults } from "../../../../src/acf/interlink/contract"
 import {
   armTool, type Attested, attestedRecord, canonicalJSON, countedNotices, firstTurn, fixtureProjectID, idle, kRowsOf, liveNoticeFacts, nativeNotice,
   nativeNoticeCandidates, nativeNoticeReceipt,
@@ -29,7 +30,8 @@ import {
   ClockWatch, type Clocks, type derivedFact, judgeOrder, pairGuard, STOPPED_TIME_TOLERANCE_MS, storedIDs, type StoredIDs, storedTimes,
   timedOutcome, type TimedFact, watchOver, watchSummary,
 } from "./stopped-times"
-import { copyCase, deliveredNoticeLayout, downgradeFamily, failureFact, firstAttemptRefusal, foundSession, h2cClockProblem, h2cCue, type H2cCue,
+import { copyCase, deliveredNoticeLayout, downgradeFamily, failureFact, firstAttemptRefusal, foundSession, h2cAddedRow, h2cClockProblem, h2cCue,
+  type H2cCue, type H2cFirstReading, type H2cPhaseInput,
   stepBudget, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
   preKPermit, receiverCrashCut, resolvePlanArgs,
   registryBusyRefusal, registryBusyText, s74LocalProbes, s74PeerProbes, selectedSide, settleWithin, slice8Case, steppedExchange, stoppedReservation, unprovedBoot,
@@ -181,8 +183,11 @@ export class TrancheDriver {
   /** Enrolled boots started under a held guard, numbered for their records. */
   #guardBoots = 0
   /** K-FI-H2c's held task, read live just before the guard's release (`h2cFirstAttempt`). */
-  #h2cFirst: { readonly read: ClockStamp; readonly row: Pick<Outbox, "attempts" | "delivery" | "in_flight" | "first_sent_at" |
-    "last_attempt_at" | "next_attempt_at" | "last_observation"> } | undefined
+  #h2cFirst: H2cFirstReading | undefined
+  /** K-FI-H2c: each phase's fences on A's carrier stream (beacons at `begin` and `done`) and the claim cuts between them. */
+  readonly #h2cFences = new Map<"free" | "held", { readonly begin: ClockBeacon; claims?: H2cPhaseInput["claims"] }>()
+  /** K-FI-H2c's added row's record (`h2c-added-row.json`), also exported in the case evidence. */
+  #h2cRecord: Record<string, unknown> | undefined
   /** A launched child not yet proved ready because its plan holds a pre-service cut (CHECK-2's lease). */
   readonly #unready = new Map<Side, Owned>()
   readonly #armCursors = new Map<string, number>()
@@ -695,6 +700,56 @@ export class TrancheDriver {
     })
     const refused = firstAttemptRefusal(row)
     requireFact(refused === undefined, `FINDING: H2c held: A's first attempt was not refused before the guard's release: ${refused}`)
+  }
+
+  /**
+   * K-FI-H2c: close a phase's fence on A's carrier stream just after its `done`, and keep every `k.claim.after-commit`
+   * between the fences (the child's own `at`, `mono` and cut sequence; cuts carry no item ID), so each attempt's claim
+   * time is on record. A fence that cannot be read is recorded as such: the record is evidence, not a gate.
+   */
+  private async h2cClaims(phase: "free" | "held") {
+    const fence = this.#h2cFences.get(phase)
+    requireFact(fence && !fence.claims, "H2c closes each phase's claim fence once, after it opened")
+    const carrier = this.running("a").carrier
+    const done = await carrier.clockBeacon()
+    try {
+      fence.claims = { hits: countedCuts(windowCuts(carrier.events, fence.begin, done), "k.claim.after-commit").hits
+        .map(({ at, mono, sequence, action }) => ({ at, mono, sequence, action })) }
+    } catch (error) {
+      fence.claims = { problem: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  /**
+   * K-FI-H2c's added row's raw times (`h2c-added-row.json`, `h2cAddedRow`), written after both stopped reads and before
+   * the verdict, so the co-owner's retry bound can be re-judged from them without rerunning. Also kept for the case's
+   * evidence file. A record, never a gate: absent inputs are recorded as null with their source.
+   */
+  private async writeH2cAddedRow() {
+    const input = (phase: "free" | "held"): H2cPhaseInput => {
+      const item = this.metadata[`${phase}.peer`]?.id
+      const task = typeof item === "string" ? this.snapshots.a?.outbox.find((row) => row.id === item) : undefined
+      const call = this.calls.get(`${phase}.peer`)
+      return {
+        task,
+        receivedAtB: task ? this.snapshots.b?.receipts.find((row) => row.id === task.id)?.time_created : undefined,
+        claims: this.#h2cFences.get(phase)?.claims ?? { problem: "the phase's claim fences were not both taken" },
+        first: phase === "held" ? this.#h2cFirst : undefined,
+        inTurn: call ? { state: call.result.state, delivery: this.metadata[`${phase}.peer`]?.delivery ?? null } : undefined,
+      }
+    }
+    // The passive inputs the model served on A, one entry per answered request (the held delivered notice, if any).
+    const served = new Map<number, readonly { readonly name: string; readonly digest: string }[]>()
+    for (const entry of this.model.observations())
+      if (entry.side === "a" && entry.passives?.length && !served.has(entry.call)) served.set(entry.call, entry.passives)
+    const record = {
+      scope: "K-FI-H2c's added row: the raw times to re-judge its retry bound without rerunning, after both stopped reads",
+      case: this.caseID, run: this.homes.run.id,
+      ...h2cAddedRow(this.facts, { free: input("free"), held: input("held") }, peerDefaults.retrySteps[0]!, RETRY_SLACK_MS),
+      passivesServedOnA: [...served.entries()].map(([call, passives]) => ({ call, passives })),
+    }
+    await writeNew(path.join(this.homes.run.privateDir, "h2c-added-row.json"), record)
+    this.#h2cRecord = record
   }
 
   /**
@@ -2482,6 +2537,9 @@ export class TrancheDriver {
           status: (name) => Object.hasOwn(this.status, name),
         })
         requireFact(problem === undefined, `H2c's clock ${step.as} out of place: ${problem}`)
+        // The phase's fence on A's carrier stream opens just before its `begin` (`h2cClaims` closes it after `done`).
+        if (step.as.endsWith(".begin"))
+          this.#h2cFences.set(step.as.startsWith("held") ? "held" : "free", { begin: await this.running("a").carrier.clockBeacon() })
       }
       const exchange = this.caseID === h2cCase
       // NH10: each home's start, just after it, against the owed item's stored period end (K's inconclusive check).
@@ -2497,6 +2555,7 @@ export class TrancheDriver {
       const stamp = fixtureClock()
       this.facts[step.as] = stamp.at
       this.facts[`${step.as}.mono`] = stamp.mono
+      if (this.caseID === h2cCase && step.as.endsWith(".done")) await this.h2cClaims(step.as.startsWith("held") ? "held" : "free")
       return
     }
     // K's check-1 fixture names its stopped home by `of`, not `home`: dispatch it before the generic home requirement.
@@ -3073,6 +3132,8 @@ export class TrancheDriver {
     }
     if (isCheck1(this.caseID)) this.proveCheck1()
     if (this.caseID === h2cCase) {
+      // The record first: a stepped clock leaves the row inconclusive, and its raw times are still kept.
+      await this.writeH2cAddedRow()
       const step = steppedExchange(this.facts, H2D_CLOCK_STEP_TOLERANCE_MS)
       await writeNew(path.join(this.homes.run.privateDir, "h2c-exchange-clocks.json"), {
         scope: "Each phase's exchange (start-end) and whole phase (begin-done) on the controller's wall and monotonic clocks",
@@ -3115,6 +3176,7 @@ export class TrancheDriver {
       case: plan.case,
       ...this.observation,
       stoppedAttested: attested,
+      ...(this.#h2cRecord ? { h2cAddedRow: this.#h2cRecord } : {}),
       verdict,
     })
     return verdict
