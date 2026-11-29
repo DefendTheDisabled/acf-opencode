@@ -14,6 +14,10 @@ import {
 } from "../../../../../cli/test/fixture/owned-process"
 import { s74PluginName, s74PluginSource } from "../../../../../cli/script/interlink-homes-first-prompt"
 import {
+  makeVariant, objectAt, type PlantChange, plantFile, type Proof, readProved, sameObject, undoVariant, unplantFile,
+  type Variant, type VariantChange,
+} from "./registration-fixture"
+import {
   beneath, canonical, canonicalDatabase, entry, hashFile, homeEnv, homeRoots, launcherEnv, launcherShapeProblems, object,
   profileFolder, registerSecondName, releaseSecondName, type Roots, type Run, secondName, writeNew,
 } from "./manifest"
@@ -505,6 +509,10 @@ type Change = { readonly seq: number; made: boolean } & (
       done: number
       readonly proofs: { readonly dev: bigint; readonly ino: bigint; readonly resolved: string }[]
     }
+  /** H-CRASH-RECOVERY's present-but-dead row: an unjudgeable variant in place of a crashed home's own registration. */
+  | { readonly kind: "registration-variant"; readonly home: Home; readonly change: VariantChange }
+  /** The same row's other-channel registration file, created exclusively beside the crashed home's own. */
+  | { readonly kind: "registration-plant"; readonly home: Home; readonly change: PlantChange }
 )
 
 function changePaths(change: Change) {
@@ -514,6 +522,9 @@ function changePaths(change: Change) {
   if (change.kind === "root-rename")
     return { from: path.join(change.from.roots.home, change.base), to: path.join(change.from.roots.home, `${change.base}-renamed`) }
   if (change.kind === "entries") return { home: change.home.roots.home, entries: change.entries }
+  if (change.kind === "registration-variant")
+    return { registration: path.join(change.change.folder, change.change.name), stash: change.change.stash, variant: change.change.variant }
+  if (change.kind === "registration-plant") return { planted: path.join(change.change.folder, change.change.name) }
   return { database: change.database, second: change.second }
 }
 
@@ -529,6 +540,8 @@ export class Homes {
   #auxiliary = new Set<Owned>()
   #recentBoot = new WeakMap<Home, Owned>()
   #unretiredCrashes = new WeakSet<Owned>()
+  /** A killed child's registration as it was left, witnessed once against its live binding (`witnessCrashRegistration`). */
+  #crashRegistrations = new WeakMap<Owned, { readonly parent: Proof; readonly original: Proof }>()
   /** N's C-4 alias homes, each to the real home its link names. */
   #aliases = new Map<Home, Home>()
   /** Each real home's folder object as this controller created it (a rename keeps it): what a helper target must be. */
@@ -1112,6 +1125,8 @@ export class Homes {
         birth.pid !== child.process.pid || binding.pid !== birth.pid || alive(child) ||
         this.#children.some((other) => other.home === home && alive(other)))
       throw new Error("Crash retirement requires the latest exact killed, bound and exited fixture")
+    if (this.#open.some((item) => (item.kind === "registration-variant" || item.kind === "registration-plant") && item.home === home))
+      throw new Error("Crash retirement waits for the row's registration fixtures to be restored")
     const exit = await child.process.exited
     const signal = child.process.signalCode
     if (exit === 0 && signal === null) throw new Error("No proved abnormal fixture exit")
@@ -1123,6 +1138,7 @@ export class Homes {
     if (registration === "removed") await unlink(home.registration)
     await this.assertStopped(home)
     this.#unretiredCrashes.delete(child)
+    this.#crashRegistrations.delete(child)
     return { pid: birth.pid, born: birth.born, registration, registrationID: binding.id, exit, signal, database, at: Date.now() }
   }
 
@@ -1274,7 +1290,9 @@ export class Homes {
           await rmdir(item.path)
         }
       }
-    } else if (change.kind === "root-rename") await this.#unrenameRoot(change)
+    } else if (change.kind === "registration-variant") await undoVariant(change.change)
+    else if (change.kind === "registration-plant") await unplantFile(change.change)
+    else if (change.kind === "root-rename") await this.#unrenameRoot(change)
     else await this.#unrename(change)
     this.#open.splice(this.#open.indexOf(change), 1)
     await this.#journal(change, "undone")
@@ -1394,9 +1412,12 @@ export class Homes {
   }
 
   /**
-   * The `crashed-target` allowance's proof: `home` (never an alias) has no live child, and its latest boot is this
-   * controller's own intended kill, exited abnormally, bound to its registration's PID and not yet retired, whose PID no
-   * process holds now. Proves the target stopped as strongly as an absent registration would; says nothing of the file.
+   * The `crashed-target` allowance's proof, for H-CRASH-RECOVERY's present-but-dead row only: `home` (never an alias) has
+   * no live child; its latest boot is this controller's own intended kill, exited abnormally, bound to its
+   * registration's PID, not yet retired, and its registration witnessed after the kill; the PID now answers "no such
+   * process" to a no-signal query (any other answer refuses); and the registration name holds exactly what this
+   * controller journaled there: the witnessed original, or the one open variant's own object. Scoped to that serial row:
+   * it reserves nothing against a concurrent launch, which this row never makes while the allowance is in use.
    */
   async #provedCrashed(home: Home) {
     const child = this.#recentBoot.get(home)
@@ -1404,7 +1425,105 @@ export class Homes {
         alive(child) || !child.birth || !child.binding || child.binding.pid !== child.birth.pid ||
         child.birth.pid !== child.process.pid || (child.process.exitCode === 0 && child.process.signalCode === null))
       throw new Error("A crashed-target helper needs this controller's own killed, exited latest boot of that home")
-    if (await readBirth(child.birth.pid, this.run.systemRoot)) throw new Error("The killed fixture's PID is occupied again")
+    const witness = this.#crashRegistrations.get(child)
+    if (!witness) throw new Error("A crashed-target helper needs the crash's registration witnessed first")
+    if (!processGone(child.birth.pid)) throw new Error("The killed fixture's PID is not proved free")
+    const variant = this.#open.find((item): item is Extract<Change, { kind: "registration-variant" }> =>
+      item.kind === "registration-variant" && item.home === home)
+    const expected = variant ? (variant.change.stage === "made" ? variant.change.object : undefined) : witness.original
+    if (!sameObject(await objectAt(home.registration), expected))
+      throw new Error("The registration name holds an object this controller did not journal there")
+  }
+
+  /**
+   * After this controller's own kill of `child` (`stop(child, "crash")`): its home's registration as the crash left it,
+   * a plain one-link file whose record is the live binding's, proved by the handle it is read through. Recorded once, as
+   * the object the present-but-dead row's journaled changes return to. Only its size and digest leave here.
+   */
+  async witnessCrashRegistration(child: Owned) {
+    const { home, binding } = child
+    if (this.#recentBoot.get(home) !== child || !this.#unretiredCrashes.has(child) || !binding || alive(child) ||
+        this.#aliases.has(home) || this.#crashRegistrations.has(child))
+      throw new Error("A crash registration is witnessed once, after this controller's own kill of the home's latest boot")
+    const file = await canonical(home.registration, "file")
+    const original = await objectAt(file)
+    const parent = await objectAt(home.roots.state)
+    if (original?.kind !== "file" || !("dev" in original) || parent?.kind !== "directory" || !("dev" in parent))
+      throw new Error("The crash registration is not a plain file in a plain state folder")
+    const bytes = await readProved(file, original)
+    const record: unknown = JSON.parse(bytes.toString("utf8"))
+    if (!matchesRegistration(record, binding.pid, binding.url, home.password) || record.id !== binding.id)
+      throw new Error("The crash registration is not the one its live boot published")
+    this.#crashRegistrations.set(child, { parent, original })
+    return { size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }
+  }
+
+  #crashFixture(child: Owned, kind: "registration-variant" | "registration-plant") {
+    const witness = this.#crashRegistrations.get(child)
+    if (!witness || this.#recentBoot.get(child.home) !== child || !this.#unretiredCrashes.has(child))
+      throw new Error("A registration fixture needs this controller's own witnessed, unretired crash")
+    if (this.#open.some((item) => item.kind === kind && item.home === child.home))
+      throw new Error("One registration fixture of a kind at a time")
+    return witness
+  }
+
+  /** One unjudgeable variant in place of the crash's registration, journaled before its effect; undone by `restoreRegistration`. */
+  async registrationVariant(child: Owned, variant: Variant) {
+    await this.#provedCrashed(child.home)
+    const witness = this.#crashFixture(child, "registration-variant")
+    const change = await this.#plan<Extract<Change, { kind: "registration-variant" }>>({
+      kind: "registration-variant", home: child.home,
+      change: {
+        folder: child.home.roots.state, name: path.basename(child.home.registration), stash: crashStash(child.home),
+        parent: witness.parent, original: witness.original, variant, stage: "planned",
+      },
+    })
+    try {
+      await makeVariant(change.change)
+      change.made = true
+    } catch (error) {
+      await this.#settle(change).catch(() => undefined)
+      throw error
+    }
+    await this.#journal(change, "made")
+    return change as object
+  }
+
+  /** Another channel's registration-shaped file beside the crash's, recording `pid`, created exclusively and journaled. */
+  async plantRegistration(child: Owned, name: string, pid: number) {
+    await this.#provedCrashed(child.home)
+    const witness = this.#crashFixture(child, "registration-plant")
+    if (!/^service-Fixture[A-Za-z0-9-]+\.json$/.test(name) || name === path.basename(child.home.registration) ||
+        !Number.isInteger(pid) || pid <= 0)
+      throw new Error("A planted registration is another fixture channel's name recording a positive PID")
+    const change = await this.#plan<Extract<Change, { kind: "registration-plant" }>>({
+      kind: "registration-plant", home: child.home, change: { folder: child.home.roots.state, name, parent: witness.parent },
+    })
+    try {
+      await plantFile(change.change, Buffer.from(JSON.stringify({ url: "http://127.0.0.1:9", pid })))
+      change.made = true
+    } catch (error) {
+      await this.#settle(change).catch(() => undefined)
+      throw error
+    }
+    await this.#journal(change, "made")
+    return change as object
+  }
+
+  /** Undo exactly one open registration fixture of this controller; one that cannot be is held and reported by `close`. */
+  async restoreRegistration(handle: object) {
+    const change = this.#open.find((item) => item === handle && (item.kind === "registration-variant" || item.kind === "registration-plant"))
+    if (!change) throw new Error("Not an open registration fixture of this controller")
+    await this.#settle(change)
+  }
+
+  /** Every open registration fixture of `home`, newest first (a row's cleanup); each held one stays for `close`. */
+  async restoreRegistrations(home: Home) {
+    const errors: string[] = []
+    for (const change of this.#open.toReversed())
+      if ((change.kind === "registration-variant" || change.kind === "registration-plant") && change.home === home)
+        await this.#settle(change).catch((error: Error) => errors.push(error.message))
+    if (errors.length) throw new Error(`Registration fixtures held: ${errors.join("; ")}`)
   }
 
   /** Whether any live child runs this home's folder: under its own name or any alias of it. */
@@ -1789,6 +1908,19 @@ async function runToken(birth: Birth, id: string) {
 function alive(child: Owned) {
   return child.process.exitCode === null && child.process.signalCode === null
 }
+
+/** A no-signal existence query for `pid`: only "no such process" (ESRCH) is gone; EPERM or any other answer is not. */
+export function processGone(pid: number) {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH"
+  }
+}
+
+/** The one name a crashed home's registration is moved aside to while a variant stands in its place. */
+export const crashStash = (home: Home) => path.join(home.roots.state, "cp115-crash-registration-stash.json")
 
 async function readRegistration(file: string): Promise<unknown> {
   if (!(await entry(file))) return

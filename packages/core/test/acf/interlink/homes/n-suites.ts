@@ -1,7 +1,7 @@
 // CP-ocp-115 §9.1: CP-ocp-114's N rows on real homes. Every child is owned through `Homes`; every scored value is an
 // exact observation (exit code and stderr/stdout, stored files, cut streams, native status), compared with the
 // product's own text. Pure operands and expected texts are in `n-operands.ts`.
-import { chmod, lstat, mkdir, readdir, readFile, realpath, rmdir, unlink, writeFile } from "node:fs/promises"
+import { lstat, readdir, readFile, realpath, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { registrationLiveness } from "../../../../../client/src/service-liveness"
 import type { NSuite } from "../../../../../cli/script/interlink-homes-suites"
@@ -11,7 +11,7 @@ import { links } from "../peer/h/verdicts"
 import { requireFact, session, tool } from "./assert"
 import type { Attempt, Pass } from "./cases"
 import { controlled, enrolledReference, escapeHelper, helperLaunch, liveIncarnation, peerHelper } from "./control"
-import { type FixtureEntry, type Home, type Homes, type Owned, until } from "./home"
+import { crashStash, type FixtureEntry, type Home, type Homes, type Owned, until } from "./home"
 import { canonical, entry, hashFile, object, writeNew } from "./manifest"
 import type { scriptedModel, Side } from "./model"
 import {
@@ -965,214 +965,234 @@ async function crashRecovery(kit: NKit) {
   await attempt(rows.deadRegistration, () => presentButDead(kit, a, b, enrolled))
 }
 
-/** A registration's bytes as evidence: their size and SHA-256 only (the file holds the service's password). */
-const fileFacts = (bytes: Buffer) => ({ size: bytes.length, sha256: digest(bytes) })
+/**
+ * What a name holds, as evidence: absent; a file's size and SHA-256 only (a registration holds the service's password);
+ * a folder; a link; or another kind of entry.
+ */
+async function entryState(at: string) {
+  const found = await lstat(at).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined
+    throw error
+  })
+  if (!found) return "absent" as const
+  if (found.isSymbolicLink()) return { kind: "link" } as const
+  if (found.isDirectory()) return { kind: "folder" } as const
+  if (!found.isFile()) return { kind: "other" } as const
+  const bytes = await readFile(at)
+  return { kind: "file", size: bytes.length, sha256: digest(bytes) } as const
+}
+type EntryState = Awaited<ReturnType<typeof entryState>>
+const fileSize = (state: EntryState) => (typeof state === "object" && state.kind === "file" ? state.size : undefined)
+
+/** The vault's own files, keys and leases: what the startup escape never writes (it writes only A's startup files). */
+const vaultPart = (snapshot: Awaited<ReturnType<typeof authority>>) =>
+  ({ registry: snapshot.registry, vault: snapshot.vault, keys: snapshot.keys, leases: snapshot.leases })
 
 /**
  * H-CRASH-RECOVERY's present-but-dead row (CP-ocp-114 §14.22, its CP-115 interface). A, enrolled, starts, registers and
  * links; while it runs, the escape refuses on that live registration. Then this controller kills it (`Homes.stop`
- * "crash": TerminateProcess on Windows, SIGKILL on Linux, its exit awaited so a Linux child is reaped), which leaves the
- * same registration bytes behind. Core's own reader is asked first, as a calibration: `unknown` while A ran, `dead` now.
- * With those bytes made unjudgeable (a BOM, padded past 64 KiB, a folder in their place) or another channel's live
- * registration beside them, the escape still refuses, naming the file, and changes nothing. With the dead registration
- * alone, or beside another channel's dead one, disable-startup places the marker and enable-startup restores the lookup,
- * and renew, enroll (a reuse), repair-permissions and retire proceed; the registration is byte-unchanged throughout. The
- * controller then retires its own crash's registration exactly as it found it (`Homes.retireCrashRegistration`).
+ * "crash": TerminateProcess on Windows, SIGKILL on Linux, its exit awaited so a Linux child is reaped) and witnesses the
+ * registration it leaves. Core's own reader is asked at each arm as the fixture's calibration: `unknown` while A ran,
+ * `dead` after. Each arm is checked as soon as it ran, from readings taken immediately before and after it:
+ * - with the dead registration replaced by an unjudgeable variant (a BOM, padded past 64 KiB, a folder in its place) or
+ *   another channel's live registration beside it, the escape refuses naming that file and changes nothing;
+ * - with it dead, beside another channel's dead registration, disable-startup places the marker; alone, enable-startup
+ *   restores the lookup; renew, enroll (a reuse), repair-permissions and retire proceed; it stays byte-unchanged.
+ * Every change at those names is `Homes`' journaled registration fixture, made exclusively and undone by object
+ * (`registration-fixture.ts`); the controller then retires its own crash's registration exactly as it found it.
  */
 async function presentButDead(kit: NKit, a: Home, b: Home, enrolled: { readonly grant: string; readonly service: string }) {
   const { homes } = kit
   const run = homes.run
-  const registration = path.join(a.roots.state, await registrationName(run.channel))
-  requireFact(registration === a.registration, "A's registration path is not the one the CLI derives for the run's channel")
-  const other = path.join(a.roots.state, await registrationName("FixtureOther"))
-  requireFact(other !== registration, "The confusable channel must differ")
+  const registration = a.registration
+  requireFact(registration === path.join(a.roots.state, await registrationName(run.channel)),
+    "A's registration path is not the one the CLI derives for the run's channel")
+  const otherName = await registrationName("FixtureOther")
+  const other = path.join(a.roots.state, otherName)
+  requireFact(otherName !== path.basename(registration), "The confusable channel must differ")
   const lookup = await startupFiles(a)
   requireFact(lookup.lookup !== undefined, "A has no enrollment reference before the crash")
   const child = await kit.plan.boot(a)
   let crashed = false
-  let planted = false
-  const retired: { value?: unknown } = {}
-  // Whatever happened, no fixture registration of this row stays behind: a planted file goes, a running A stops, and a
-  // crash's registration is retired only while it still matches its live witness (else it is retained and reported).
+  // A running A stops; after the crash, every open registration fixture is undone by object (a held one stays for
+  // `close`, which reports it) and only then is the crash's own registration retired, while it matches its witness.
   const cleanup = async () => {
-    if (planted) await unlink(other).catch(() => undefined)
     if (!crashed) return homes.stop(child)
-    retired.value = await homes.retireCrashRegistration(child)
-    await record(homes, "n-h-crash-recovery-dead-retired", retired.value)
+    await homes.restoreRegistrations(a)
+    await record(homes, "n-h-crash-recovery-dead-retired", await homes.retireCrashRegistration(child))
   }
   return thenCleanup(cleanup, async () => {
+    const stage = (name: string, value: unknown) => record(homes, `n-h-crash-recovery-dead-${name}`, value)
+    const snap = async () => ({ authority: await authority(homes, [a, b]), registration: await entryState(registration),
+      other: await entryState(other), stash: await entryState(crashStash(a)) })
+    const escape = (action: "disable-startup" | "enable-startup", options: Parameters<typeof escapeHelper>[4]) =>
+      escapeHelper(homes, b, a, action, options)
+    const quiet = (snapshot: Awaited<ReturnType<typeof snap>>) => snapshot.stash === "absent"
+
+    // Invalid, live: the registration while its process runs. Only the live holder's own lease lock may go unread.
     await kit.linked(a, "a", "FixtureDeadLinked")
-    const original = await readFile(await canonical(registration, "file"))
-    const mode = (await lstat(registration)).mode & 0o777
-    const recorded = object(JSON.parse(original.toString("utf8"))).pid
+    const original = await entryState(registration)
+    requireFact(typeof original === "object" && original.kind === "file", "A's registration is not a plain file")
+    const recorded = object(JSON.parse(await readFile(registration, "utf8"))).pid
     requireFact(recorded === child.process.pid, "A's registration does not record the started child's PID")
-    const reads: Record<string, string> = { live: await registrationLiveness(registration) }
-    const act = (label: string, action: "disable-startup" | "enable-startup", options: Parameters<typeof escapeHelper>[4]) =>
-      escapeHelper(homes, b, a, action, options).then((result) => ({ label, result }))
-    const state = async () => ({ authority: await authority(homes, [a, b]), registration: await registrationState() })
-    const registrationState = async () => {
-      const found = await entry(registration)
-      if (!found) return "absent"
-      return found.isFile() ? fileFacts(await readFile(registration)) : "folder"
-    }
-
-    // Invalid, live: the same bytes while their process runs. Only the live holder's own lease lock may go unread.
+    const liveRead = await registrationLiveness(registration)
     const held = [await heldLockReading(homes, child.process.pid)]
-    const liveBefore = await state()
-    const liveRefused = await act("live", "disable-startup", { falseAttestation: true })
-    const liveAfter = await state()
+    const liveBefore = await snap()
+    const liveRefused = await escape("disable-startup", { falseAttestation: true })
+    const liveAfter = await snap()
     await liveIncarnation(homes, child)
-
-    // The crash. Its registration stays, byte for byte, and Core's reader now judges it dead.
-    const stopped = await homes.stop(child, "crash")
-    crashed = stopped === "crash"
-    requireFact(crashed, `The owned kill did not end A's running start (${stopped})`)
-    const crash = { pid: child.process.pid, exit: child.process.exitCode, signal: child.process.signalCode }
-    requireFact((await readFile(registration)).equals(original), "The crash changed or removed A's registration")
-    reads.crashed = await registrationLiveness(registration)
-
-    // Invalid, unknown: the dead registration made unjudgeable, each restored to the exact original bytes after.
-    const unjudged: Record<string, unknown> = {}
-    const restore = async () => {
-      const found = await entry(registration)
-      if (found?.isDirectory()) await rmdir(registration)
-      await writeFile(registration, original, { mode })
-      if (!windows) await chmod(registration, mode)
-      requireFact((await readFile(registration)).equals(original), "The original registration bytes were not restored")
-    }
-    const variants: [string, () => Promise<void>][] = [
-      ["a byte-order mark", () => writeFile(registration, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), original]))],
-      ["padded past 64 KiB (still valid JSON)", () => writeFile(registration, Buffer.concat([original, Buffer.alloc(64 * 1024, 0x20)]))],
-      ["a folder in its place", async () => {
-        await unlink(registration)
-        await mkdir(registration)
-      }],
-    ]
-    for (const [label, make] of variants) {
-      await make()
-      try {
-        const judged = await registrationLiveness(registration)
-        const before = await state()
-        const refused = await act(label, "disable-startup", { crashedTarget: true })
-        const after = await state()
-        unjudged[label] = { judged, refused: refused.result, before, after }
-      } finally {
-        await restore()
-      }
-    }
-    reads.restored = await registrationLiveness(registration)
-
-    // Invalid, another channel's live registration beside the dead one (this controller's own PID: a live process).
-    const shaped = (pid: number) => Buffer.from(JSON.stringify({ url: "http://127.0.0.1:9", pid }))
-    const plant = async (pid: number) => {
-      planted = true
-      await writeFile(other, shaped(pid), { flag: "wx", mode: 0o600 })
-    }
-    const unplant = async () => {
-      await unlink(other)
-      planted = false
-    }
-    await plant(process.pid)
-    reads.otherLive = await registrationLiveness(other)
-    const otherBefore = await state()
-    const otherRefused = await act("another channel's live registration", "disable-startup", { crashedTarget: true })
-    const otherAfter = await state()
-    await unplant()
-
-    // Valid: the dead registration alone, then beside another channel's dead one (the crashed PID). Disable, enable.
-    const from = Date.now()
-    await plant(crash.pid)
-    reads.otherDead = await registrationLiveness(other)
-    reads.beforeDisable = await registrationLiveness(registration)
-    const disabled = await act("dead, beside another channel's dead registration", "disable-startup", { crashedTarget: true })
-    const to = Date.now()
-    await unplant()
-    const placed = await startupFiles(a)
-    const enabled = await act("dead", "enable-startup", { crashedTarget: true })
-    const reopened = await startupFiles(a)
-    const afterEscape = await registrationState()
-
-    // Valid: the helper's private acts with the dead registration present; retire last, as it ends the grant.
-    const helpers = {
-      renew: await peerHelper(homes, b, "renew", { target: a, fixtureAncestry: windows, crashedTarget: true }),
-      enroll: await peerHelper(homes, b, "enroll", { target: a, fixtureAncestry: windows, crashedTarget: true }),
-      "repair-permissions": await peerHelper(homes, b, "repair-permissions", { target: a, crashedTarget: true }),
-      retire: await peerHelper(homes, b, "retire", { target: a, grant: enrolled.grant, crashedTarget: true }),
-    }
-    const final = await registrationState()
-    await record(homes, "n-h-crash-recovery-dead", {
-      registration: { path: registration, ...fileFacts(original), mode }, pid: recorded, crash, reads,
-      live: { refused: liveRefused.result, before: liveBefore, after: liveAfter }, unjudged,
-      other: { path: other, refused: otherRefused.result, before: otherBefore, after: otherAfter },
-      escape: { from, to, disabled: disabled.result, placed: placed.names, enabled: enabled.result, names: reopened.names,
-        registration: afterEscape },
-      helpers, final,
-    })
-
-    // Scored, in the order recorded. The reader's answers are the calibration of the fixture, not the product verdict.
-    requireFact(reads.live === "unknown", `Core's reader judged A's live registration ${reads.live}, not unknown`)
-    requireFact(reads.crashed === "dead" && reads.restored === "dead" && reads.beforeDisable === "dead",
-      `Core's reader did not judge the killed start's registration dead (${reads.crashed}, ${reads.restored}, ${reads.beforeDisable})`)
-    requireFact(reads.otherLive === "unknown" && reads.otherDead === "dead",
-      `The other channel's planted registrations read ${reads.otherLive} (live) and ${reads.otherDead} (dead)`)
-    requireFact(refusedWith(liveRefused.result, registrationRefusal(registration)),
+    await stage("live", { registration: original, pid: recorded, read: liveRead, refused: liveRefused, before: liveBefore, after: liveAfter })
+    requireFact(liveRead === "unknown", `Core's reader judged A's live registration ${liveRead}, not unknown`)
+    requireFact(refusedWith(liveRefused, registrationRefusal(registration)),
       "While A ran, the escape did not refuse on its live registration")
     const unprovedLockBytes = requireUnchanged(liveBefore.authority, liveAfter.authority,
       "The refused escape changed a startup, vault, key or lease file", held)
-    requireFact(same(liveBefore.registration, liveAfter.registration), "The refused escape changed A's registration")
-    for (const [label, value] of Object.entries(unjudged)) {
-      const item = value as { judged: string; refused: Awaited<ReturnType<typeof escapeHelper>>; before: Awaited<ReturnType<typeof state>>; after: Awaited<ReturnType<typeof state>> }
-      requireFact(item.judged === "unknown", `Core's reader judged the registration with ${label} ${item.judged}`)
-      requireFact(refusedWith(item.refused, registrationRefusal(registration)),
-        `With ${label}, the escape did not refuse naming A's registration`)
-      requireUnchanged(item.before.authority, item.after.authority, `With ${label}, the refused escape changed a file`)
-      requireFact(same(item.before.registration, item.after.registration), `With ${label}, the refused escape changed it`)
+    requireFact(same(liveBefore.registration, original) && same(liveAfter.registration, original) &&
+      liveBefore.other === "absent" && liveAfter.other === "absent" && quiet(liveBefore) && quiet(liveAfter),
+      "The refused escape changed A's registration or the names beside it")
+
+    // The crash. Its registration stays byte for byte, is witnessed against its live binding, and now reads dead.
+    const stopped = await homes.stop(child, "crash")
+    crashed = stopped === "crash"
+    requireFact(crashed, `The owned kill did not end A's running start (${stopped})`)
+    const crash = {
+      pid: child.process.pid, exit: child.process.exitCode, signal: child.process.signalCode,
+      witnessed: await homes.witnessCrashRegistration(child), registration: await entryState(registration),
+      read: await registrationLiveness(registration),
     }
-    requireFact(refusedWith(otherRefused.result, registrationRefusal(other)),
-      "Another channel's live registration beside the dead one was not refused by name")
-    requireUnchanged(otherBefore.authority, otherAfter.authority, "The refused escape changed a file")
-    const value = disabled.result.result
+    await stage("crash", crash)
+    requireFact(same(crash.registration, original), "The crash changed or removed A's registration")
+    requireFact(crash.read === "dead",
+      `Core's reader judged the killed start's registration ${crash.read}: the fixture is not calibrated (an unreaped child or a reused PID)`)
+
+    // Invalid, unknown: each unjudgeable variant in place of the dead registration, then the original object back.
+    const variants = [
+      ["bom", "a byte-order mark", (made: EntryState) => fileSize(made) === original.size + 3],
+      ["padded", "padded past 64 KiB (still valid JSON)", (made: EntryState) => fileSize(made) === original.size + 64 * 1024],
+      ["folder", "a folder in its place", (made: EntryState) => typeof made === "object" && made.kind === "folder"],
+    ] as const
+    for (const [variant, label, shaped] of variants) {
+      const handle = await homes.registrationVariant(child, variant)
+      const made = await entryState(registration)
+      const read = await registrationLiveness(registration)
+      const before = await snap()
+      const refused = await escape("disable-startup", { crashedTarget: true })
+      const after = await snap()
+      await homes.restoreRegistration(handle)
+      const restored = { registration: await entryState(registration), stash: await entryState(crashStash(a)),
+        read: await registrationLiveness(registration) }
+      await stage(`unjudged-${variant}`, { label, made, read, refused, before, after, restored })
+      requireFact(shaped(made), `The ${label} variant was not made as planned`)
+      requireFact(read === "unknown", `Core's reader judged the registration with ${label} ${read}`)
+      requireFact(refusedWith(refused, registrationRefusal(registration)), `With ${label}, the escape did not refuse naming A's registration`)
+      requireUnchanged(before.authority, after.authority, `With ${label}, the refused escape changed a file`, [])
+      requireFact(same(before.registration, made) && same(after.registration, made) && after.other === "absent" &&
+        same(before.stash, after.stash), `With ${label}, the refused escape changed the registration or the names beside it`)
+      requireFact(same(restored.registration, original) && restored.stash === "absent" && restored.read === "dead",
+        `After ${label}, the original registration did not return exactly`)
+    }
+
+    // Invalid: another channel's live registration (this controller's own PID) beside the dead one.
+    {
+      const handle = await homes.plantRegistration(child, otherName, process.pid)
+      const planted = await entryState(other)
+      const read = await registrationLiveness(other)
+      const before = await snap()
+      const refused = await escape("disable-startup", { crashedTarget: true })
+      const after = await snap()
+      await homes.restoreRegistration(handle)
+      const removed = await entryState(other)
+      await stage("other-live", { path: other, planted, read, refused, before, after, removed })
+      requireFact(read === "unknown", `Core's reader judged the other channel's live registration ${read}`)
+      requireFact(refusedWith(refused, registrationRefusal(other)), "Another channel's live registration beside the dead one was not refused by name")
+      requireUnchanged(before.authority, after.authority, "The refused escape changed a file", [])
+      requireFact(same(before.registration, original) && same(after.registration, original) && same(before.other, planted) &&
+        same(after.other, planted) && quiet(before) && quiet(after) && removed === "absent",
+        "The refused escape changed a registration, or the planted one was not removed")
+    }
+
+    // Valid: disable with the dead registration beside another channel's dead one (the crashed PID).
+    const deadHandle = await homes.plantRegistration(child, otherName, crash.pid)
+    const deadPlanted = await entryState(other)
+    const reads = { other: await registrationLiveness(other), own: await registrationLiveness(registration) }
+    const from = Date.now()
+    const disableBefore = await snap()
+    const disabled = await escape("disable-startup", { crashedTarget: true })
+    const to = Date.now()
+    const disableAfter = await snap()
+    const placed = await startupFiles(a)
+    await homes.restoreRegistration(deadHandle)
+    const deadRemoved = await entryState(other)
+    await stage("disable", { reads, disabled, before: disableBefore, after: disableAfter, placed: placed.names, removed: deadRemoved })
+    requireFact(reads.other === "dead" && reads.own === "dead",
+      `Core's reader did not judge both dead registrations dead (other ${reads.other}, own ${reads.own})`)
+    const value = disabled.result
     const problems = markerProblems(value, { home: a.roots.home, channel: run.channel, from, to, sha256: digest(lookup.lookup!) })
-    requireFact(disabled.result.code === 0 && problems.length === 0,
-      `With a dead registration, disable-startup did not place the marker: ${problems.join(", ") || `exit ${disabled.result.code}`}`)
+    requireFact(disabled.code === 0 && problems.length === 0,
+      `With dead registrations, disable-startup did not place the marker: ${problems.join(", ") || `exit ${disabled.code}`}`)
     const basename = String(object(object(value).reference).basename)
     requireFact(placed.names.includes(basename) && (await placed.bytes(basename)).equals(lookup.lookup!) &&
         placed.lookup?.equals(Buffer.from(`${JSON.stringify(value)}\n`)),
       "The original reference was not quarantined byte-for-byte under the marker")
-    const out = enabled.result.result && object(enabled.result.result)
-    requireFact(enabled.result.code === 0 && out?.type === "enabled" && out.observation === restored &&
-        reopened.lookup?.equals(lookup.lookup!), "With a dead registration, enable-startup did not restore the original lookup")
-    requireFact(same(afterEscape, fileFacts(original)), "The escape changed A's dead registration")
-    const result = (name: keyof typeof helpers) => {
-      const item = helpers[name]
-      return { code: item.code, value: item.result ? object(item.result) : undefined }
+    requireUnchanged(vaultPart(disableBefore.authority), vaultPart(disableAfter.authority), "disable-startup changed a vault, key or lease file", [])
+    requireFact(same(disableBefore.registration, original) && same(disableAfter.registration, original) &&
+      same(disableBefore.other, deadPlanted) && same(disableAfter.other, deadPlanted) && quiet(disableBefore) &&
+      quiet(disableAfter) && deadRemoved === "absent", "disable-startup changed a dead registration, or the planted one was not removed")
+
+    // Valid: enable with the dead registration alone.
+    const enableBefore = await snap()
+    const enabled = await escape("enable-startup", { crashedTarget: true })
+    const enableAfter = await snap()
+    const reopened = await startupFiles(a)
+    const out = enabled.result && object(enabled.result)
+    const capturedMarker = typeof out?.capturedMarker === "string" && reopened.names.includes(out.capturedMarker)
+      ? await reopened.bytes(out.capturedMarker) : undefined
+    await stage("enable", { enabled: enabled.result, before: enableBefore, after: enableAfter, names: reopened.names })
+    requireFact(enabled.code === 0 && out?.type === "enabled" && out.observation === restored &&
+      reopened.lookup?.equals(lookup.lookup!), "With a dead registration, enable-startup did not restore the original lookup")
+    requireFact(capturedMarker?.equals(placed.lookup!) === true, "Enable did not keep the marker it replaced")
+    requireUnchanged(vaultPart(enableBefore.authority), vaultPart(enableAfter.authority), "enable-startup changed a vault, key or lease file", [])
+    requireFact(same(enableBefore.registration, original) && same(enableAfter.registration, original) &&
+      enableAfter.other === "absent" && quiet(enableAfter), "enable-startup changed A's dead registration")
+
+    // Valid: the helper's private acts with the dead registration present, each read immediately around it; retire
+    // last, as it ends the grant. B is the stopped caller; A is the target.
+    const acts = [
+      ["renew", () => peerHelper(homes, b, "renew", { target: a, fixtureAncestry: windows, crashedTarget: true })],
+      ["enroll", () => peerHelper(homes, b, "enroll", { target: a, fixtureAncestry: windows, crashedTarget: true })],
+      ["repair-permissions", () => peerHelper(homes, b, "repair-permissions", { target: a, crashedTarget: true })],
+      ["retire", () => peerHelper(homes, b, "retire", { target: a, grant: enrolled.grant, crashedTarget: true })],
+    ] as const
+    for (const [name, act] of acts) {
+      const before = await entryState(registration)
+      const result = await act()
+      const after = await entryState(registration)
+      await stage(`helper-${name}`, { result, before, after })
+      const value = result.result ? object(result.result) : undefined
+      if (name === "renew")
+        requireFact(result.code === 0 && value?.type === "renewed" && value.homeGrantID === enrolled.grant &&
+          value.serviceID === enrolled.service, "With a dead registration, renew did not renew A's exact grant")
+      else if (name === "enroll")
+        requireFact(result.code === 0 && value?.type === "enrolled" && value.reused === true &&
+          object(value.reference).homeGrantID === enrolled.grant, "With a dead registration, enroll did not reuse A's exact grant")
+      else if (name === "repair-permissions") {
+        // Windows' scratch chain refuses the repair at its ancestry, after the preflight registration check passed.
+        if (windows) requireFact(repairRefused(result, run.vault, vaultVolume(run.vault)) !== undefined,
+          "With a dead registration, Windows repair-permissions did not reach its scratch-chain custody refusal")
+        else requireFact(result.code === 0 && value?.type === "permissions-checked",
+          "With a dead registration, repair-permissions did not check the vault")
+      } else requireFact(result.code === 0 && value?.type === "retired" && value.homeGrantID === enrolled.grant &&
+          value.observation === retiredObservation, "With a dead registration, retire did not end A's exact grant")
+      requireFact(same(before, original) && same(after, original), `${name} changed A's dead registration`)
     }
-    const renew = result("renew")
-    requireFact(renew.code === 0 && renew.value?.type === "renewed" && renew.value.homeGrantID === enrolled.grant &&
-      renew.value.serviceID === enrolled.service, "With a dead registration, renew did not renew A's exact grant")
-    const enroll = result("enroll")
-    const reference = enroll.value && object(enroll.value.reference)
-    requireFact(enroll.code === 0 && enroll.value?.type === "enrolled" && enroll.value.reused === true &&
-      reference?.homeGrantID === enrolled.grant, "With a dead registration, enroll did not reuse A's exact grant")
-    const repair = helpers["repair-permissions"]
-    if (windows) {
-      // The scratch chain refuses the repair after the stopped check: its refusal is the custody one, never the registration's.
-      requireFact(repairRefused(repair, run.vault, vaultVolume(run.vault)) !== undefined,
-        "With a dead registration, Windows repair-permissions did not reach its scratch-chain custody refusal")
-    } else requireFact(repair.code === 0 && object(repair.result ?? {}).type === "permissions-checked",
-      "With a dead registration, repair-permissions did not check the vault")
-    const retire = result("retire")
-    requireFact(retire.code === 0 && retire.value?.type === "retired" && retire.value.homeGrantID === enrolled.grant &&
-      retire.value.observation === retiredObservation, "With a dead registration, retire did not end A's exact grant")
-    requireFact(same(final, fileFacts(original)), "A helper act changed A's dead registration")
     return proved(undefined,
       "A real crash after registration (" + (windows ? "TerminateProcess" : "SIGKILL, reaped") + ") left A's registration; " +
-        "Core's reader judged it dead, and disable-startup, enable-startup, renew, enroll (a reuse), repair-permissions and " +
-        "retire each proceeded with it present, beside another channel's dead registration for the disable",
-      "The same bytes while A ran, the bytes made unjudgeable (a BOM, padded past 64 KiB, a folder in their place) and " +
-        "another channel's live registration beside them each refused naming that file, with every startup, vault, key " +
-        "and lease file and the registration unchanged; the registration was byte-unchanged by every act",
-      { killed: windows ? "TerminateProcess" : "SIGKILL", unjudged: Object.keys(unjudged).length,
+        "Core's reader judged it dead, and disable-startup (beside another channel's dead registration), enable-startup, " +
+        "renew, enroll (a reuse), repair-permissions and retire each proceeded with it present",
+      "The same bytes while A ran, each unjudgeable variant (a BOM, padded past 64 KiB, a folder in their place) and " +
+        "another channel's live registration beside them refused naming that file, with every startup, vault, key and " +
+        "lease file and both names unchanged; each act left the registration byte-unchanged, read just before and after",
+      { killed: windows ? "TerminateProcess" : "SIGKILL", unjudged: variants.length,
         repair: windows ? "scratch-chain custody refusal" : "checked", unprovedLockBytes })
   })
 }
