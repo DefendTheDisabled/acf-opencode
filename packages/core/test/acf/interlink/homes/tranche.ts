@@ -4,7 +4,7 @@ import { fixtureClock, type ClockStamp, type CutEvent } from "../../../../../cli
 import { s74PromptDelay, type FirstTaskPromptEvent } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { InterlinkNetworkText } from "../../../../src/acf/interlink/network/text"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
-import { offline, type KRows, type NativeInput } from "../peer/h/read"
+import { offline, type KRows, type NativeInput, type Outbox } from "../peer/h/read"
 import { COPY_CLOSED, H2D_CLOCK_STEP_TOLERANCE_MS, plans, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
 import { calibrateIdentity, fileIdentity, type Identity, sameFile } from "./collector-corpus"
 import { seeds } from "../peer/h/seeds"
@@ -29,7 +29,8 @@ import {
   ClockWatch, type Clocks, type derivedFact, judgeOrder, pairGuard, STOPPED_TIME_TOLERANCE_MS, storedIDs, type StoredIDs, storedTimes,
   timedOutcome, type TimedFact, watchOver, watchSummary,
 } from "./stopped-times"
-import { copyCase, downgradeFamily, failureFact, foundSession, stepBudget, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
+import { copyCase, deliveredNoticeLayout, downgradeFamily, failureFact, firstAttemptRefusal, foundSession, h2cClockProblem, h2cCue, type H2cCue,
+  stepBudget, isCheck1, isH2b, isH2d, isR1m1, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash,
   preKPermit, receiverCrashCut, resolvePlanArgs,
   registryBusyRefusal, registryBusyText, s74LocalProbes, s74PeerProbes, selectedSide, settleWithin, slice8Case, steppedExchange, stoppedReservation, unprovedBoot,
   waitingCase, wakeBoot, windowMarks, windowPlan } from "./tranche-operands"
@@ -52,7 +53,6 @@ const r1h2Hazard = "K-FI-R1H2 hazard"
 const ctl6 = "K-CTL-6"
 /** K's downgrade plans: B's own local prompts (exact plain cues); every other B input there is A's peer task or start. */
 const downgradeLocalPrompts = new Set(["Fixture NH4 first", "Fixture CTL6 busy"])
-const h2cClocks = ["free.start", "free.end", "held.start", "held.end"] as const
 /** K's slice-8 cases this adapter routes by name (the rest of the family is `slice8Case`). */
 const s83 = "K-FI-S83"
 const nh12c = "K-FI-NH12 (c)"
@@ -107,14 +107,6 @@ type QuietWindow = {
   mark?: { readonly as: string; readonly clock: ClockStamp; readonly child: ClockBeacon }
   sleep?: { readonly requested: number; readonly before: ClockStamp; readonly firstWake: ClockStamp; readonly after: ClockStamp }
   finish?: { readonly end: ClockStamp; readonly child: ClockBeacon; readonly events: readonly CutEvent[] }
-}
-
-/** H2c's three B replies, by their exact planned text: the task at y, the return at x, the message at y. */
-function h2cInput(text: string) {
-  const match = /^Fixture H2c (free|held) (task|back|note)$/.exec(text)
-  if (!match) return
-  const kind = match[2] === "task" ? "task" as const : match[2] === "back" ? "return" as const : "message" as const
-  return { phase: match[1] as "free" | "held", kind }
 }
 
 /** A boot's own origin: before its first IPC event and first cut, so `windowCuts` validates the whole stream to a beacon. */
@@ -188,6 +180,9 @@ export class TrancheDriver {
   readonly #guards = new Map<string, Awaited<ReturnType<typeof holdRegistry>>>()
   /** Enrolled boots started under a held guard, numbered for their records. */
   #guardBoots = 0
+  /** K-FI-H2c's held task, read live just before the guard's release (`h2cFirstAttempt`). */
+  #h2cFirst: { readonly read: ClockStamp; readonly row: Pick<Outbox, "attempts" | "delivery" | "in_flight" | "first_sent_at" |
+    "last_attempt_at" | "next_attempt_at" | "last_observation"> } | undefined
   /** A launched child not yet proved ready because its plan holds a pre-service cut (CHECK-2's lease). */
   readonly #unready = new Map<Side, Owned>()
   readonly #armCursors = new Map<string, number>()
@@ -638,16 +633,86 @@ export class TrancheDriver {
   }
 
   /**
-   * H2c's exact local cue. A return names its task, which exists only once x's call succeeded; y's return tool call
-   * resolves only after that recorded metadata (`reply`'s resolve), so x cannot receive the return before the task is
-   * known. The getter reads it at match time and fails closed if it is still absent.
+   * H2c's exact peer input for a cue (`h2cCue`): its exact sender session, and across homes the sender home's clock
+   * label. A return names its task, which exists only once its call succeeded; the return's tool call resolves only
+   * after that recorded metadata (`reply`'s resolve), so the input cannot arrive before the task is known. The getter
+   * reads it at match time and fails closed if it is still absent. A's own prompt is no peer input.
    */
-  private h2cPeer(input: NonNullable<ReturnType<typeof h2cInput>>) {
-    const from = this.fixtureSender(`b.${input.phase}.${input.kind === "return" ? "y" : "x"}`, "b", false)
-    if (input.kind !== "return") return { kind: input.kind, from }
+  private h2cPeer(cue: H2cCue) {
+    const input = cue.input
+    if (!input) return undefined
+    const sender = { kind: input.kind, from: this.fixtureSender(input.from, input.fromSide, input.remote),
+      ...(input.remote ? { clockLabel: this.home(input.fromSide).name } : {}) }
+    if (input.task === undefined) return sender
     const metadata = this.metadata
-    const name = `${input.phase}.task`
-    return { kind: input.kind, from, get task() { return outcomeItem(metadata, name) } }
+    const name = input.task
+    return { ...sender, get task() { return outcomeItem(metadata, name) } }
+  }
+
+  /**
+   * K-FI-H2c: A's task call returns once its released first attempt is decided (free) or left owed (held: N's pre-send
+   * sample busy). It is recorded here, so B's return, which names the task, and the plan's later record of it can
+   * resolve the item; the plan settles A's session only after that record. In the held phase the task is then accepted
+   * on its second counted attempt, so N tells A's session a passive delivered notice (`peer/dispatch.ts:620-624`) that
+   * native promotes with A's next input: it is allowed there in its one exact form (`allowPassive`).
+   */
+  private async settleH2cTask(side: Side) {
+    const phase = Object.hasOwn(this.facts, "held.window") ? "held" : "free"
+    const name = `${phase}.peer`
+    requireFact(side === "a" && !this.calls.has(name), "H2c releases A's first claim once in each phase")
+    await this.settle("a", foundSession(this.sessions, `a.${phase}.c`, "a").id)
+    const call = this.calls.get(name)
+    requireFact(call?.side === "a" && call.result.state === "completed" && this.metadata[name],
+      "Expected A's actual peer task result after its first claim's release")
+    if (phase !== "held") return
+    const task = outcomeItem(this.metadata, name)
+    this.model.allowPassive("a", { label: this.#label(), reply: "Fixture H2c held delivered read",
+      passives: [{ name: "held-delivered", kind: "notice", task, ...deliveredNoticeLayout(task, this.home("b").name) }] })
+  }
+
+  /**
+   * K-FI-H2c's held phase, just before the guard's release: A's first attempt read live (K-H-PASSIVE's wait-probe
+   * shape, `firstAttemptRefusal`), so the deferral the verdict judges is the one N's busy pre-send sample made. The
+   * attempt's observation time is overwritten when the retry is decided, so this reading is kept for the added row's
+   * record. A labelled live wait-probe; not verdict evidence.
+   */
+  private async h2cFirstAttempt() {
+    const call = this.calls.get("held.peer")
+    requireFact(call?.side === "a" && call.result.state === "completed" && !this.#h2cFirst,
+      "Expected A's actual held-phase peer task result, read once before the guard's release")
+    const id = outcomeItem(this.metadata, "held.peer")
+    const { session, message, call: part } = call.result
+    const row = await until(async () => {
+      const found = (await kRowsOf(this.home("a"))).outbox.find((entry) => entry.id === id && entry.local_session === session &&
+        entry.local_message === message && entry.local_call === part)
+      return found && found.attempts >= 1 && found.in_flight === null ? found : undefined
+    }, 5_000, "live typed wait-probe of the held task's first counted attempt")
+    const { attempts, delivery, in_flight, first_sent_at, last_attempt_at, next_attempt_at, last_observation } = row
+    this.#h2cFirst = { read: fixtureClock(),
+      row: { attempts, delivery, in_flight, first_sent_at, last_attempt_at, next_attempt_at, last_observation } }
+    await writeNew(path.join(this.homes.run.privateDir, "h2c-held-first-attempt.json"), {
+      scope: "Live typed wait-probe of A's held-phase task just before the guard's release; not verdict evidence", ...this.#h2cFirst,
+    })
+    const refused = firstAttemptRefusal(row)
+    requireFact(refused === undefined, `FINDING: H2c held: A's first attempt was not refused before the guard's release: ${refused}`)
+  }
+
+  /**
+   * K-FI-H2c's record of A's task (the `until` on A's `c` for the task returned): B's return reaches that session first,
+   * so it is answered, and the session idle, before any status poll there. A poll's prompt promoted into the same turn
+   * as the return would take its answer. Inside the step's one budget (`settleWithin`).
+   */
+  private async settleH2cReturn(session: string, left: (what: string) => number) {
+    const phase = /^a\.(free|held)\.c$/.exec(session)?.[1]
+    requireFact(phase, "H2c records only A's peer task, on its own session")
+    const replies = this.#replies.filter((reply) => reply.side === "a" && reply.cue === `Fixture H2c ${phase} peer back` && !reply.consumed)
+    requireFact(replies.length === 1, "Expected B's one return to A's task, armed and unanswered")
+    await settleWithin(replies, left, async (reply, within) => {
+      await seen(this.model, reply.label, within)
+      reply.consumed = true
+    }, async () => {
+      await idle(this.home("a"), foundSession(this.sessions, session, "a").id)
+    })
   }
 
   private fixtureSender(session: string, side: Side, remote = true, project = "FixtureProject") {
@@ -1432,9 +1497,10 @@ export class TrancheDriver {
     // K's downgrade plans: B's own prompts are plain; R1H2's hazard start is the reservation the pre-K boot finishes.
     const localPrompt = downgradeFamily(this.caseID) && side === "b" && downgradeLocalPrompts.has(step.to)
     const preKStart = this.caseID === r1h2Hazard && side === "b" && step.to === "Fixture R1H2 start"
-    // H2c's exchange is local to B: x tasks and messages y, y returns to x. Each cue names its exact local sender.
-    const h2c = this.caseID === h2cCase ? h2cInput(step.to) : undefined
-    requireFact(this.caseID !== h2cCase || (h2c && side === "b" && !step.hold), "Unexpected H2c reply operand")
+    // H2c: B's local exchange and the added row's peer inputs, each cue bound to its exact sender (`h2cCue`).
+    const h2c = this.caseID === h2cCase ? h2cCue(step.to) : undefined
+    requireFact(this.caseID !== h2cCase || (h2c && side === h2c.side && ("tool" in step.with) === h2c.tool && !step.hold),
+      "Unexpected H2c reply operand")
     const peer = copyPeer ?? (h2c ? this.h2cPeer(h2c) : strict && (side === "b" || returned) && this.caseID !== s74 && !localPrompt ? {
       kind: returned ? "return" as const : message ? "message" as const : "task" as const,
       ...(returned ? { task: outcomeItem(this.metadata, "t") } : start || preKStart ? { task: outcomeItem(this.metadata, "s") } : {}),
@@ -2378,6 +2444,7 @@ export class TrancheDriver {
           scope: "Live typed fixture read used only to release after the first counted pre-byte outcome; not verdict evidence", ...wait,
         })
       }
+      if (this.caseID === h2cCase) await this.h2cFirstAttempt()
       const released = await guard.release()
       this.#guards.delete(step.as)
       this.facts[`${step.as}.released.at`] = released.releasedAt
@@ -2405,11 +2472,18 @@ export class TrancheDriver {
       // S74's release clock: K's branch still held on A's second boot, both held-state probes recorded.
       const branch = this.caseID === s74 && step.as === "release" && this.#held.get("a")?.name === "k.branch.after-prepass" &&
         Object.hasOwn(this.facts, "local.held.exists") && Object.hasOwn(this.facts, "peer.held.exists")
-      // H2c's exchange bounds: B running on the named boot, the guard exactly as that boot had it, start before end.
-      const phase = this.caseID === h2cCase && h2cClocks.includes(step.as as never) ? step.as.split(".") as [string, string] : undefined
-      const exchange = phase !== undefined && this.boots.has("b") && Object.hasOwn(this.facts, `${phase[0]}.ready.ms`) &&
-        (phase[0] === "held") === this.#guards.has("guard") &&
-        (phase[1] === "start" || Object.hasOwn(this.facts, `${phase[0]}.start`))
+      // H2c's phase clocks: each where the plan puts it, with both homes running and the claim and guard as it has them.
+      if (this.caseID === h2cCase) {
+        const problem = h2cClockProblem(step.as, {
+          running: { a: this.boots.has("a"), b: this.boots.has("b") },
+          guard: this.#guards.has("guard"),
+          claim: this.#held.get("a")?.name === "k.claim.after-commit",
+          recorded: (fact) => Object.hasOwn(this.facts, fact),
+          status: (name) => Object.hasOwn(this.status, name),
+        })
+        requireFact(problem === undefined, `H2c's clock ${step.as} out of place: ${problem}`)
+      }
+      const exchange = this.caseID === h2cCase
       // NH10: each home's start, just after it, against the owed item's stored period end (K's inconclusive check).
       const started = this.caseID === nh10 && ((step.as === "a.started" && this.boots.has("a") && Boolean(this.#copy)) ||
         (step.as === "copy.started" && this.boots.has("copy") && !this.#copy?.enrolled))
@@ -2522,6 +2596,17 @@ export class TrancheDriver {
             "Expected the control's real holder return before the quiet window")
           await this.beginQuietWindow()
         }
+        // H2c's free phase: A's task reached B's `h` at its release, so B's turn on it (its return and that call's
+        // continuation) settles before the later message reaches the same session; native would promote a message
+        // arriving mid-turn into the return's continuation. In the held phase the later message comes first.
+        if (this.caseID === h2cCase && step.as === "free.late") await this.settle("b", foundSession(this.sessions, "b.free.h", "b").id)
+        // H2c's held phase: the later message sent inside the window was refused with nothing written (K's verdict reads
+        // that refusal), so B's one late-note reply is still unasked when the message is sent again after the release.
+        if (this.caseID === h2cCase && step.as === "held.late.again") {
+          const late = this.#replies.filter((reply) => reply.side === "b" && reply.cue === "Fixture H2c held late note")
+          requireFact(late.length === 1 && !this.model.observations().some((seen) => seen.side === "b" && seen.label === late[0]!.label),
+            "FINDING: H2c held: B received the later message before it was sent again after the release")
+        }
         const { result } = await this.call(side, prepared(step.session), step.tool, args)
         this.#record(side, step.as, result, step.tool)
         if (this.caseID === s75 && step.as === "t") await this.armTaskClose()
@@ -2541,7 +2626,7 @@ export class TrancheDriver {
         const copied = copyCase(this.caseID)
         // Copy and slice-8 plans settle inputs before polling, so their polls take only what is left of K's window.
         // S75's held witness is K's `within` too: a listing that returns after it is not the witness K planned.
-        const budgeted = copied || slice8Case(this.caseID) || (this.caseID === s75 && step.as === "b.held.peers")
+        const budgeted = copied || slice8Case(this.caseID) || this.caseID === h2cCase || (this.caseID === s75 && step.as === "b.held.peers")
         if (copied) {
           const id = prepared(step.session)
           await this.settleCopyNotices(side, id, () => left("the copy notices"))
@@ -2549,6 +2634,8 @@ export class TrancheDriver {
         }
         // K's slice-8 plans: the notice or late input this session awaits is answered first, inside K's window.
         if (slice8Case(this.caseID)) await this.settleSlice8Inputs(side, step.session, left)
+        // H2c: B's return to A's task is answered before the task's record polls the session it reaches.
+        if (this.caseID === h2cCase && args.mode === "task") await this.settleH2cReturn(step.session, left)
         let polls = 0
         const result = await until(async () => {
           // A budgeted plan's poll starts only within K's window, and a true reading counts only if it returned within it.
@@ -2842,6 +2929,7 @@ export class TrancheDriver {
           this.#check2Release = await this.running(side).carrier.resumeFenced(cut)
         } else this.running(side).carrier.resume(cut)
         this.#held.delete(side)
+        if (this.caseID === h2cCase && cut.name === "k.claim.after-commit") await this.settleH2cTask(side)
         if (this.caseID === s75 && cut.name === "k.resume.before-gate") await this.settleTaskClose()
         const unready = this.#unready.get(side)
         if (unready) {
@@ -2987,10 +3075,10 @@ export class TrancheDriver {
     if (this.caseID === h2cCase) {
       const step = steppedExchange(this.facts, H2D_CLOCK_STEP_TOLERANCE_MS)
       await writeNew(path.join(this.homes.run.privateDir, "h2c-exchange-clocks.json"), {
-        scope: "Each phase's exchange on the controller's wall and monotonic clocks", tolerance: H2D_CLOCK_STEP_TOLERANCE_MS,
-        stepped: step ?? null,
+        scope: "Each phase's exchange (start-end) and whole phase (begin-done) on the controller's wall and monotonic clocks",
+        tolerance: H2D_CLOCK_STEP_TOLERANCE_MS, stepped: step ?? null,
       })
-      if (step) throw new CaseInconclusive(`H2c's ${step.phase} exchange: wall ${step.wall} ms against monotonic ${step.mono} ms; rerun`)
+      if (step) throw new CaseInconclusive(`H2c's ${step.phase} ${step.span}: wall ${step.wall} ms against monotonic ${step.mono} ms; rerun`)
     }
     if (this.caseID === s75) {
       const notice = this.#taskClose

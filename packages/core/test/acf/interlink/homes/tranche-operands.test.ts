@@ -2,8 +2,10 @@ import { expect, test } from "bun:test"
 import path from "node:path"
 import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { COPY_CLOSED, plans, type Plan, type Step } from "../peer/h/plans"
+import { InterlinkText } from "../../../../src/acf/interlink/text"
+import { isPassiveText } from "./model"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
-  copyCase, downgradeFamily, h2cProblems, namesBoot, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, slice8Case, slice8Steps, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, validateSlice8, wakeBoot,
+  copyCase, deliveredNoticeLayout, downgradeFamily, firstAttemptRefusal, h2cClockProblem, h2cCue, h2cProblems, namesBoot, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, slice8Case, slice8Steps, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, validateSlice8, wakeBoot,
   registryBusyRefusal, registryBusyText, settleWithin, stepBudget, unprovedBoot, windowPlan } from "./tranche-operands"
 
 /** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
@@ -124,14 +126,112 @@ test("check 1's N fixture is routed by `of` alone", () => {
   expect(() => nFixtureOperand({ step: "n-fixture", name: "later-profile-end", of: "a", home: "a" } as unknown as Step)).toThrow()
 })
 
-test("an H2c exchange with a stepped wall clock is caught even when row membership could survive", () => {
-  const clean = { "free.start": 1_000, "free.start.mono": 50, "free.end": 4_000, "free.end.mono": 3_050,
-    "held.start": 10_000, "held.start.mono": 9_050, "held.end": 19_000, "held.end.mono": 18_050 }
+test("an H2c exchange or phase with a stepped wall clock is caught even when row membership could survive", () => {
+  const clean = { "free.begin": 0, "free.begin.mono": -950, "free.start": 1_000, "free.start.mono": 50, "free.end": 4_000,
+    "free.end.mono": 3_050, "free.done": 6_000, "free.done.mono": 5_050,
+    "held.begin": 9_000, "held.begin.mono": 8_050, "held.start": 10_000, "held.start.mono": 9_050, "held.end": 19_000,
+    "held.end.mono": 18_050, "held.done": 30_000, "held.done.mono": 29_050 }
   expect(steppedExchange(clean, 1_000)).toBeUndefined()
   // Held truly took 9 s; a 4 s backward step before its end scores 5 s on the wall (under a 6 s limit).
-  expect(steppedExchange({ ...clean, "held.end": 15_000 }, 1_000)).toEqual({ phase: "held", wall: 5_000, mono: 9_000 })
-  expect(steppedExchange({ ...clean, "free.end": 9_000 }, 1_000)?.phase).toBe("free")
+  expect(steppedExchange({ ...clean, "held.end": 15_000, "held.done": 26_000 }, 1_000))
+    .toEqual({ phase: "held", span: "start-end", wall: 5_000, mono: 9_000 })
+  expect(steppedExchange({ ...clean, "free.end": 9_000, "free.done": 11_000 }, 1_000)?.phase).toBe("free")
+  // A step after the exchange, between the window and the retry the verdict times: the exchange is clean, the phase is not.
+  expect(steppedExchange({ ...clean, "held.done": 27_000 }, 1_000)).toEqual({ phase: "held", span: "begin-done", wall: 18_000, mono: 21_000 })
+  // Within the tolerance on both spans: not a step.
+  expect(steppedExchange({ ...clean, "held.done": 29_500 }, 1_000)).toBeUndefined()
   expect(() => steppedExchange({ ...clean, "held.end.mono": undefined }, 1_000)).toThrow("Missing H2c clock")
+  expect(() => steppedExchange({ ...clean, "free.done.mono": undefined }, 1_000)).toThrow("Missing H2c clock")
+})
+
+test("H2c's cues: each exact text names its answering home, tool or text, and exact sender; near misses are none", () => {
+  expect(h2cCue("Fixture begin H2c held")).toEqual({ phase: "held", side: "a", tool: true })
+  expect(h2cCue("Fixture H2c free peer task")).toEqual({ phase: "free", side: "b", tool: true,
+    input: { kind: "task", from: "a.free.c", fromSide: "a", remote: true } })
+  expect(h2cCue("Fixture H2c held peer back")).toEqual({ phase: "held", side: "a", tool: false,
+    input: { kind: "return", from: "b.held.h", fromSide: "b", remote: true, task: "held.peer" } })
+  expect(h2cCue("Fixture H2c held late note")).toEqual({ phase: "held", side: "b", tool: false,
+    input: { kind: "message", from: "a.held.d", fromSide: "a", remote: true } })
+  expect(h2cCue("Fixture H2c free back")).toEqual({ phase: "free", side: "b", tool: false,
+    input: { kind: "return", from: "b.free.y", fromSide: "b", remote: false, task: "free.task" } })
+  expect(h2cCue("Fixture H2c held task")?.input).toEqual({ kind: "task", from: "b.held.x", fromSide: "b", remote: false })
+  expect(h2cCue("Fixture H2c held note")?.input).toEqual({ kind: "message", from: "b.held.x", fromSide: "b", remote: false })
+  for (const near of ["Fixture H2c free peer tasks", "Fixture H2c warm peer task", "Fixture begin H2c", "Fixture begin H2c held ",
+      "Fixture H2c held late", "Fixture H2c held peer back read", "Fixture H2c free back read", "fixture H2c free task"])
+    expect(h2cCue(near)).toBeUndefined()
+  // Every reply K's plan arms is one of these, answered on its home, with a tool exactly when the cue says.
+  const replies = plans["K-FI-H2c"].steps.flatMap((step) => step.step === "reply" ? [step] : [])
+  // Seven in each phase: the three local cues, the three peer inputs and A's own prompt.
+  expect(replies.length).toBe(14)
+  expect(new Set(replies.map((reply) => reply.to)).size).toBe(14)
+  for (const reply of replies) {
+    const cue = h2cCue(reply.to)
+    expect(cue?.side).toBe(reply.home as "a" | "b")
+    expect(cue?.tool).toBe("tool" in reply.with)
+  }
+})
+
+test("H2c's clocks: each phase clock where the plan puts it; one fact out of place is refused, by name", () => {
+  const facts = new Set<string>()
+  const status = new Set<string>()
+  const state = (guard: boolean, claim: boolean) => ({ running: { a: true, b: true }, guard, claim,
+    recorded: (fact: string) => facts.has(fact), status: (name: string) => status.has(name) })
+  const take = (as: string, guard: boolean, claim: boolean) => {
+    expect(h2cClockProblem(as, state(guard, claim))).toBeUndefined()
+    facts.add(as)
+  }
+  // The free phase, then the held: links read, claim held at the window, the guard only across the held window.
+  for (const phase of ["free", "held"] as const) {
+    const held = phase === "held"
+    expect(h2cClockProblem(`${phase}.begin`, state(false, false))).toBe("both homes' links read on first")
+    status.add(`${phase}.a.linked`).add(`${phase}.b.linked`)
+    take(`${phase}.begin`, false, false)
+    expect(h2cClockProblem(`${phase}.window`, state(held, false))).toBe("A's first claim must be held")
+    if (held) expect(h2cClockProblem("held.window", state(false, true))).toBe("the guard must be held")
+    else expect(h2cClockProblem("free.window", state(true, true))).toBe("no guard may be held")
+    take(`${phase}.window`, held, true)
+    expect(h2cClockProblem(`${phase}.start`, state(held, true))).toBe("A's first claim must not be held")
+    take(`${phase}.start`, held, false)
+    if (held) expect(h2cClockProblem("held.end", state(false, false))).toBe("the guard must be held")
+    take(`${phase}.end`, held, false)
+    expect(h2cClockProblem(`${phase}.done`, state(false, false))).toBe("both homes' links read on again first")
+    status.add(`${phase}.a.after`).add(`${phase}.b.after`)
+    if (held) {
+      expect(h2cClockProblem("held.done", state(true, false))).toBe("no guard may be held")
+      expect(h2cClockProblem("held.done", state(false, false))).toBe("the guard's release is recorded first")
+      facts.add("guard.released.at")
+    }
+    take(`${phase}.done`, false, false)
+    if (!held) expect(h2cClockProblem("free.done", state(false, false))).toBe("already taken")
+  }
+  facts.clear()
+  status.add("held.a.linked")
+  expect(h2cClockProblem("held.begin", state(false, false))).toBe("it follows free.done")
+  expect(h2cClockProblem("free.window", state(false, true))).toBe("it follows free.begin")
+  expect(h2cClockProblem("free.begin", { ...state(false, false), running: { a: true, b: false } })).toBe("both homes must be running")
+  expect(h2cClockProblem("free.start.mono", state(false, false))).toBe("not one of H2c's phase clocks")
+  expect(h2cClockProblem("free.ready", state(false, false))).toBe("not one of H2c's phase clocks")
+})
+
+test("the held task's passive delivered notice is allowed in its exact form only, and its first attempt by its refusal", () => {
+  const task = "msg_FixtureHeldPeer1"
+  const passive = { name: "held-delivered", kind: "notice" as const, task, ...deliveredNoticeLayout(task, "FixtureB") }
+  const at = Date.UTC(2026, 10, 29, 9, 30)
+  const notice = (id: string, label: string) =>
+    `[Interlink notice · task ${id} · ${InterlinkText.localTime(at)}]\n${InterlinkText.peer.outcome.delivered(id, label, at, at - 3 * 60_000)}`
+  expect(isPassiveText(notice(task, "FixtureB"), passive)).toBe(true)
+  // Another task's notice, or the same task's delivered to another peer, is not this passive input.
+  expect(isPassiveText(notice("msg_FixtureHeldPeer2", "FixtureB"), passive)).toBe(false)
+  expect(isPassiveText(notice(task, "FixtureA"), passive)).toBe(false)
+  // The first attempt: refused by N's pre-send sample (owed, cleared, notSent), or not.
+  const refused = { attempts: 1, delivery: "owed", in_flight: null, last_observation: { type: "notSent", observation: "busy", at } }
+  expect(firstAttemptRefusal(refused)).toBeUndefined()
+  expect(firstAttemptRefusal({ ...refused, delivery: "accepted", last_observation: { type: "decided", at } }))
+    .toBe("attempts 1, delivery accepted, in flight none, last observation decided")
+  expect(firstAttemptRefusal({ ...refused, attempts: 2 })).toContain("attempts 2")
+  expect(firstAttemptRefusal({ ...refused, in_flight: 1 })).toContain("in flight 1")
+  expect(firstAttemptRefusal({ ...refused, last_observation: { type: "unknown", at } })).toContain("last observation unknown")
+  expect(firstAttemptRefusal({ ...refused, last_observation: null })).toContain("last observation none")
 })
 
 test("the H carrier selects only wired plans and rejects unwired case surfaces", () => {

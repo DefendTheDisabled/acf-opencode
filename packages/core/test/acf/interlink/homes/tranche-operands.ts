@@ -4,6 +4,7 @@ import { initialCases, type InitialSuite } from "../../../../../cli/script/inter
 import { s74PromptDelay } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Arg, type Args, type Cut, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
 import type { Observation } from "../peer/h/verdicts"
+import { InterlinkText } from "../../../../src/acf/interlink/text"
 import type { Side } from "./model"
 
 export { initialCases, type InitialSuite }
@@ -203,20 +204,126 @@ export function milestones(plan: Plan) {
 }
 
 /**
- * H2c's exchange durations are wall-clock differences (K bins rows by wall time). A phase whose wall and monotonic
- * durations differ beyond the tolerance had its wall clock stepped: its comparison is inconclusive, never scored.
+ * H2c's durations and bounds are wall-clock differences: K bins rows by wall time between a phase's `begin` and
+ * `done`, compares the exchanges' `start`-`end` spans, and judges the held task's retry against `held.window` plus the
+ * first retry step on A's stored wall times. A phase whose wall and monotonic span differ beyond the tolerance, over
+ * its exchange or over the whole phase, had its wall clock stepped: its comparison is inconclusive, never scored.
  */
 export function steppedExchange(facts: Readonly<Record<string, unknown>>, tolerance: number) {
-  for (const phase of ["free", "held"] as const) {
-    const read = (key: string) => {
-      const value = facts[key]
-      if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`Missing H2c clock ${key}`)
-      return value
-    }
-    const wall = read(`${phase}.end`) - read(`${phase}.start`)
-    const mono = read(`${phase}.end.mono`) - read(`${phase}.start.mono`)
-    if (mono < 0 || Math.abs(wall - mono) > tolerance) return { phase, wall, mono }
+  const read = (key: string) => {
+    const value = facts[key]
+    if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`Missing H2c clock ${key}`)
+    return value
   }
+  for (const phase of ["free", "held"] as const)
+    for (const [from, to] of [["start", "end"], ["begin", "done"]] as const) {
+      const wall = read(`${phase}.${to}`) - read(`${phase}.${from}`)
+      const mono = read(`${phase}.${to}.mono`) - read(`${phase}.${from}.mono`)
+      if (mono < 0 || Math.abs(wall - mono) > tolerance) return { phase, span: `${from}-${to}`, wall, mono }
+    }
+}
+
+/**
+ * K-FI-H2c's exact reply cues at K's `3476394fc7`: the home that answers each, whether with a tool call, and the input
+ * it answers, by its exact sender session (`from`, on `fromSide`; `remote` when it crosses homes, so its header carries
+ * the sender home's clock) and, for a return, the task it names (`task`, an alias the plan records). B's local
+ * exchange: x tasks y, y returns to x, x messages y. The added row: A's `c` tasks B's `h`, which returns to `c`; A's
+ * `d` messages `h`; A's own prompt starts the task's turn and is no peer input.
+ */
+export type H2cCue = {
+  readonly phase: "free" | "held"
+  readonly side: "a" | "b"
+  readonly tool: boolean
+  readonly input?: {
+    readonly kind: "task" | "return" | "message"
+    readonly from: string
+    readonly fromSide: "a" | "b"
+    readonly remote: boolean
+    readonly task?: string
+  }
+}
+export function h2cCue(text: string): H2cCue | undefined {
+  const begin = /^Fixture begin H2c (free|held)$/.exec(text)
+  if (begin) return { phase: begin[1] as H2cCue["phase"], side: "a", tool: true }
+  const match = /^Fixture H2c (free|held) (task|back|note|peer task|peer back|late note)$/.exec(text)
+  if (!match) return
+  const phase = match[1] as H2cCue["phase"]
+  const local = (kind: "task" | "return" | "message", from: string, task?: string) =>
+    ({ kind, from: `b.${phase}.${from}`, fromSide: "b" as const, remote: false, ...(task ? { task } : {}) })
+  switch (match[2]) {
+    case "task": return { phase, side: "b", tool: true, input: local("task", "x") }
+    case "back": return { phase, side: "b", tool: false, input: local("return", "y", `${phase}.task`) }
+    case "note": return { phase, side: "b", tool: false, input: local("message", "x") }
+    case "peer task": return { phase, side: "b", tool: true, input: { kind: "task", from: `a.${phase}.c`, fromSide: "a", remote: true } }
+    case "peer back": return { phase, side: "a", tool: false,
+      input: { kind: "return", from: `b.${phase}.h`, fromSide: "b", remote: true, task: `${phase}.peer` } }
+    default: return { phase, side: "b", tool: false, input: { kind: "message", from: `a.${phase}.d`, fromSide: "a", remote: true } }
+  }
+}
+
+/** What the controller holds when an H2c clock is taken. */
+export type H2cClockState = {
+  readonly running: { readonly a: boolean; readonly b: boolean }
+  /** The run's registry guard is held now. */
+  readonly guard: boolean
+  /** A's first claim is held at `k.claim.after-commit` now. */
+  readonly claim: boolean
+  readonly recorded: (fact: string) => boolean
+  readonly status: (name: string) => boolean
+}
+/**
+ * One of K-FI-H2c's phase clocks, taken where the plan puts it: its phase's own, after the one before it, with both
+ * homes running, links read on both before `begin` and again before `done`, A's first claim held at `window` only,
+ * and the guard held at the held phase's `window`, `start` and `end` only (and released before its `done`), never in
+ * the free phase. Undefined is that place; otherwise what is out of place.
+ */
+export function h2cClockProblem(as: string, state: H2cClockState) {
+  const match = /^(free|held)\.(begin|window|start|end|done)$/.exec(as)
+  if (!match) return "not one of H2c's phase clocks"
+  const [, phase, mark] = match as unknown as [string, "free" | "held", "begin" | "window" | "start" | "end" | "done"]
+  if (state.recorded(as)) return "already taken"
+  if (!state.running.a || !state.running.b) return "both homes must be running"
+  const previous = { begin: phase === "held" ? "free.done" : undefined, window: `${phase}.begin`, start: `${phase}.window`,
+    end: `${phase}.start`, done: `${phase}.end` }[mark]
+  if (previous !== undefined && !state.recorded(previous)) return `it follows ${previous}`
+  if (mark === "begin" && !(state.status(`${phase}.a.linked`) && state.status(`${phase}.b.linked`)))
+    return "both homes' links read on first"
+  if (mark === "done" && !(state.status(`${phase}.a.after`) && state.status(`${phase}.b.after`)))
+    return "both homes' links read on again first"
+  if (state.claim !== (mark === "window")) return mark === "window" ? "A's first claim must be held" : "A's first claim must not be held"
+  const guarded = phase === "held" && (mark === "window" || mark === "start" || mark === "end")
+  if (state.guard !== guarded) return guarded ? "the guard must be held" : "no guard may be held"
+  if (phase === "held" && mark === "done" && !state.recorded("guard.released.at")) return "the guard's release is recorded first"
+}
+
+/**
+ * N's passive delivered notice for an owned item accepted after more than one counted attempt (`peer/dispatch.ts:620-624`),
+ * as `allowPassive` matches it (`model.ts` `passiveAt`): the body's exact text around its one native time and minute
+ * count (`text.ts` `outcome.delivered`), for `task` to the peer labelled `label`.
+ */
+export function deliveredNoticeLayout(task: string, label: string) {
+  const time = InterlinkText.localTime(0)
+  const [before, one, ...extra] = InterlinkText.peer.outcome.delivered(task, label, 0, 0).split(time)
+  const [, seven] = InterlinkText.peer.outcome.delivered(task, label, 0, -7 * 60_000).split(time)
+  const between = one?.slice(0, one.indexOf("1")) ?? ""
+  const after = one?.slice(one.indexOf("1") + 1) ?? ""
+  if (!before || !one || extra.length || !between || !after || seven !== `${between}7${after}`)
+    throw new Error("Unexpected exact native delivered-notice layout")
+  return { before, between, after }
+}
+
+/**
+ * The held phase's first attempt, read live just before the guard's release (K-H-PASSIVE's `waitForFirstNoSend`
+ * shape): claimed once, its claim cleared, still owed, and N's pre-send answer `notSent` (`network/transport.ts:915`,
+ * `peer/dispatch.ts:628-637`). Undefined is that shape; otherwise how it differs.
+ */
+export function firstAttemptRefusal(row: {
+  readonly attempts: number; readonly delivery: string; readonly in_flight: number | null
+  readonly last_observation: Record<string, unknown> | null
+}) {
+  const observed = row.last_observation?.type
+  if (row.attempts === 1 && row.in_flight === null && row.delivery === "owed" && observed === "notSent") return
+  return `attempts ${row.attempts}, delivery ${row.delivery}, in flight ${row.in_flight ?? "none"}, last observation ${String(observed ?? "none")}`
 }
 
 const linkedPair = (plan: Plan) => plan.setup.a?.state === "linked" && plan.setup.b?.state === "linked"
