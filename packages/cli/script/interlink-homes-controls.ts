@@ -19,46 +19,6 @@ export type ClockStamp = {
 
 export const fixtureClock = (): ClockStamp => ({ at: Date.now(), mono: Number(process.hrtime.bigint() / 1_000_000n) })
 
-/** H2c's child-side lag window: the longest gap between successive ticks of an unref'd interval, in ms. */
-export const lagIntervalMs = 20
-export type LagWindow = {
-  readonly maxGapMs: number
-  readonly ticks: number
-  readonly intervalMs: number
-  readonly fromMono: number
-  readonly toMono: number
-}
-/**
- * The maximum event-loop gap through the child's report. Ticks run only when the loop is free, so a synchronous span
- * inside the window lies within one inter-tick gap: the largest gap bounds every such span from above. It is not the
- * span's measurement: scheduling, descheduling, other callbacks and IPC delivery can also widen a gap. The raw gap
- * is reported, never reduced: a small gap is a conservative bound inside the window, a large one needs diagnosis or a
- * quiet comparison, never attribution to N. Work after the window closes is not covered. Reading it ends the window.
- */
-export function lagSampler(interval = lagIntervalMs) {
-  const now = () => Number(process.hrtime.bigint()) / 1e6
-  const from = now()
-  let last = from
-  let maxGapMs = 0
-  let ticks = 0
-  const timer = setInterval(() => {
-    const at = now()
-    maxGapMs = Math.max(maxGapMs, at - last)
-    last = at
-    ticks++
-  }, interval)
-  timer.unref()
-  return {
-    read(): LagWindow {
-      clearInterval(timer)
-      // The open tail since the last tick counts as well: a span still running when the window closes is not lost.
-      const to = now()
-      maxGapMs = Math.max(maxGapMs, to - last)
-      return { maxGapMs: Math.round(maxGapMs * 1000) / 1000, ticks, intervalMs: interval, fromMono: from, toMono: to }
-    },
-  }
-}
-
 export type CutEvent = ClockStamp & {
   readonly type: "cut"
   readonly name: string
@@ -75,8 +35,6 @@ type Boot = {
   readonly listenerFault?: true
   readonly witnessListener?: true
   readonly slowPromptMs?: number
-  /** H2c only: sample the child's event loop from just before the native service runs until the controller asks. */
-  readonly lagWindow?: true
   /**
    * H-NO-TEST-HOME guard busy (b) only: when the native run returns, send its terminal fence (the child's clock, its
    * exit code so far and how many cuts it emitted) and wait, bounded, for the controller's acknowledgement.

@@ -1,6 +1,6 @@
 import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
-import type { ClockStamp, ControlPlan, CutEvent, CutInstruction, LagWindow } from "../../../../../cli/script/interlink-homes-controls"
+import type { ClockStamp, ControlPlan, CutEvent, CutInstruction } from "../../../../../cli/script/interlink-homes-controls"
 import type { AddressPlan, AddressReceipt } from "../../../../../server/test/fixture/interlink-homes-address"
 import type { ProfileEndReceipt } from "../../../../../server/test/fixture/interlink-homes-profile-end"
 import { readBirth, sameBirth } from "../../../../../cli/test/fixture/owned-process"
@@ -202,22 +202,6 @@ export function controlled(homes: Homes, plan: ControlPlan, options?: { readonly
       if (event.exitCode !== null && !Number.isSafeInteger(event.exitCode)) throw new Error("Malformed return fence exit code")
       return { ...readClock(event), cursor: fences[0]!, cutSequence: sequenceNumber(event.cutSequence),
         outcome: event.outcome, exitCode: event.exitCode as number | null }
-    },
-    /** H2c: close and read the child's one lag window (see `lagSampler`). Only a boot planned with `lagWindow`. */
-    async lagWindow(): Promise<LagWindow & ClockStamp> {
-      const child = created
-      if (!child?.birth || child.process.exitCode !== null || child.process.signalCode !== null ||
-        plan.type !== "boot" || plan.lagWindow !== true || events.some((event) => event.type === "lag-window"))
-        throw new Error("Lag window requires this owned live boot, planned with it, read once")
-      child.process.send({ type: "lag-window", sequence: 1 })
-      const event = await wait(() => events.find((value) => value.type === "lag-window" && value.sequence === 1),
-        "owned fixture child lag window")
-      const window = object(event.window)
-      const numbers = ["maxGapMs", "ticks", "intervalMs", "fromMono", "toMono"].map((key) => window[key])
-      if (!numbers.every((value) => typeof value === "number" && Number.isFinite(value) && value >= 0))
-        throw new Error("Malformed fixture lag window")
-      const [maxGapMs, ticks, intervalMs, fromMono, toMono] = numbers as number[]
-      return { maxGapMs: maxGapMs!, ticks: ticks!, intervalMs: intervalMs!, fromMono: fromMono!, toMono: toMono!, ...readClock(event) }
     },
     resume(cut: CutEvent) {
       assertAction(cut, "hold").process.send({ type: "resume", sequence: cut.sequence })

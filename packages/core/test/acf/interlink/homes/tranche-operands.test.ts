@@ -2,9 +2,11 @@ import { expect, test } from "bun:test"
 import path from "node:path"
 import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { COPY_CLOSED, plans, type Plan, type Step } from "../peer/h/plans"
+import { InterlinkText } from "../../../../src/acf/interlink/text"
+import { isPassiveText } from "./model"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
-  copyCase, downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, slice8Case, slice8Steps, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, validateSlice8, wakeBoot,
-  registryBusyRefusal, registryBusyText, settleWithin, stepBudget, unprovedBoot, windowPlan } from "./tranche-operands"
+  copyCase, deliveredNoticeLayout, downgradeFamily, firstAttemptRefusal, h2cAddedRow, h2cClockProblem, h2cCue, h2cProblems, namesBoot, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, slice8Case, slice8Steps, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, validateSlice8, wakeBoot,
+  registryBusyRefusal, registryBusyText, settleWithin, stepBudget, unprovedBoot, windowPlan, type H2cFirstReading, type H2cTaskRow } from "./tranche-operands"
 
 /** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
 function changed(name: Plan["case"], edit: (steps: Step[]) => void): Plan {
@@ -39,25 +41,83 @@ test("timing and fence validators accept K's plans and refuse near misses", () =
     steps.splice(at(steps, (step) => step.step === "release") + 1, 0, count!)
   }))).toThrow()
   expect(() => validateCheck2({ ...plans["K-H-CHECK-2"], setup: { ...plans["K-H-CHECK-2"].setup, b: { state: "enrolled-stopped" } } })).toThrow()
-  // H2c's held clocks outside the guard, or the free boot's stage bound changed.
-  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
-    const [release] = steps.splice(at(steps, (step) => step.step === "store-release"), 1)
-    steps.splice(at(steps, (step) => step.step === "clock" && step.as === "held.end"), 0, release!)
-  }))).toThrow()
-  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
-    const index = at(steps, (step) => step.step === "start" && step.as === "free")
-    steps[index] = { ...steps[index], boot: { settings: { bootStageMs: 2_000 } } } as Step
-  }))).toThrow()
-  // H2c's end clock moved before the held phase's final settle, or the free message moved outside its clocks: the
-  // milestones alone are unchanged, the exchange projection is not.
-  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
-    const [end] = steps.splice(at(steps, (step) => step.step === "clock" && step.as === "held.end"), 1)
-    steps.splice(at(steps, (step) => step.step === "store-release") - 1, 0, end!)
-  }))).toThrow("inside the held clocks")
-  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
-    const [message] = steps.splice(at(steps, (step) => step.step === "call" && step.as === "free.message"), 1)
-    steps.splice(at(steps, (step) => step.step === "clock" && step.as === "free.start"), 0, message!)
-  }))).toThrow("inside the free clocks")
+})
+
+test("K-FI-H2c's added row: the wired plan passes; each confusable near miss fails on its own named check", () => {
+  expect(h2cProblems(plans["K-FI-H2c"])).toEqual([])
+  expect(selectedPlan("h-h2c").case).toBe("K-FI-H2c")
+  // Each near miss keeps every step kind and count; only where one step sits, or one operand, changes.
+  const move = (steps: Step[], from: (step: Step) => boolean, before: (step: Step) => boolean, after = 0) => {
+    const [moved] = steps.splice(at(steps, from), 1)
+    steps.splice(at(steps, before) + after, 0, moved!)
+  }
+  const clock = (as: string) => (step: Step) => step.step === "clock" && step.as === as
+  const hold = (step: Step) => step.step === "store-hold"
+  const release = (step: Step) => step.step === "store-release"
+  const cases: [string, Plan][] = [
+    // The guard taken before A's claim was reached (the window would open before the refused attempt exists).
+    ["held: the guard taken once, after A's first claim was reached", changed("K-FI-H2c", (steps) => {
+      move(steps, hold, (step) => step.step === "prompt" && step.text === "Fixture begin H2c held")
+    })],
+    // The guard released before the window's rest, or only after the later message is sent again.
+    ["held: the guard released once, after the window's rest", changed("K-FI-H2c", (steps) => {
+      move(steps, release, (step) => step.step === "elapse")
+    })],
+    ["held: the guard released once, after the window's rest", changed("K-FI-H2c", (steps) => {
+      move(steps, release, (step) => step.step === "call" && step.as === "held.late.again", 1)
+    })],
+    // The free phase given the held phase's guard and rest.
+    ["free: no guard and no rest", changed("K-FI-H2c", (steps) => {
+      move(steps, hold, clock("free.window"))
+      move(steps, release, (step) => step.step === "call" && step.as === "free.late", 1)
+    })],
+    // A phase's clocks out of order: the window clock taken before the claim was reached.
+    ["free: A's first claim armed after begin", changed("K-FI-H2c", (steps) => {
+      move(steps, clock("free.window"), (step) => step.step === "reached")
+    })],
+    ["held: its clocks begin, window, start, end and done", changed("K-FI-H2c", (steps) => {
+      move(steps, clock("held.done"), clock("held.end"))
+    })],
+    // The later message sent inside the exchange's clocks.
+    ["held: the later message sent after the exchange", changed("K-FI-H2c", (steps) => {
+      move(steps, (step) => step.step === "call" && step.as === "held.late", clock("held.end"))
+    })],
+    // B's native message moved outside its exchange clocks.
+    ["free: B's task, message and their settles inside its exchange clocks", changed("K-FI-H2c", (steps) => {
+      move(steps, (step) => step.step === "call" && step.as === "free.message", clock("free.start"))
+    })],
+    // Two sessions created in the other order: every named check holds; only the projected sequence differs.
+    ["the step sequence this adapter was wired to", changed("K-FI-H2c", (steps) => {
+      move(steps, (step) => step.step === "session" && step.as === "a.free.d", (step) => step.step === "session" && step.as === "a.free.c")
+    })],
+    // The later note's text changed (invisible to the projection), or the window's rest shortened (visible to it).
+    ["every behaviour-bearing operand as wired", changed("K-FI-H2c", (steps) => {
+      const index = at(steps, (step) => step.step === "call" && step.as === "free.late")
+      const call = steps[index] as Extract<Step, { step: "call" }>
+      steps[index] = { ...call, args: { ...call.args, prompt: "Fixture H2c free late notes" } }
+    })],
+    ["the step sequence this adapter was wired to", changed("K-FI-H2c", (steps) => {
+      const index = at(steps, (step) => step.step === "elapse")
+      steps[index] = { ...steps[index], ms: 500 } as Step
+    })],
+    ["both homes linked from setup", { ...plans["K-FI-H2c"], setup: { ...plans["K-FI-H2c"].setup, b: { state: "enrolled-stopped" } } }],
+  ]
+  for (const [named, plan] of cases) {
+    const problems = h2cProblems(plan)
+    expect(problems.some((problem) => problem.startsWith(named))).toBe(true)
+    expect(() => validateH2c(plan)).toThrow(named)
+  }
+  // Only the operand change is invisible to the projection: its sequence is unchanged, its digest is not.
+  const operand = cases.find(([named]) => named.startsWith("every behaviour-bearing"))![1]
+  expect(h2cProblems(operand)).toEqual(["every behaviour-bearing operand as wired (digest)"])
+})
+
+test("no plan names a boot: the timed-boot instrument was withdrawn with H2c's held boot", () => {
+  for (const plan of Object.values(plans)) expect(namesBoot(plan)).toBe(false)
+  expect(namesBoot(changed("K-H-CHECK-1", (steps) => {
+    const index = at(steps, (step) => step.step === "start")
+    steps[index] = { ...steps[index], as: "free" } as Step
+  }))).toBe(true)
 })
 
 test("check 1's N fixture is routed by `of` alone", () => {
@@ -66,14 +126,158 @@ test("check 1's N fixture is routed by `of` alone", () => {
   expect(() => nFixtureOperand({ step: "n-fixture", name: "later-profile-end", of: "a", home: "a" } as unknown as Step)).toThrow()
 })
 
-test("an H2c exchange with a stepped wall clock is caught even when row membership could survive", () => {
-  const clean = { "free.start": 1_000, "free.start.mono": 50, "free.end": 4_000, "free.end.mono": 3_050,
-    "held.start": 10_000, "held.start.mono": 9_050, "held.end": 19_000, "held.end.mono": 18_050 }
+test("an H2c exchange or phase with a stepped wall clock is caught even when row membership could survive", () => {
+  const clean = { "free.begin": 0, "free.begin.mono": -950, "free.start": 1_000, "free.start.mono": 50, "free.end": 4_000,
+    "free.end.mono": 3_050, "free.done": 6_000, "free.done.mono": 5_050,
+    "held.begin": 9_000, "held.begin.mono": 8_050, "held.start": 10_000, "held.start.mono": 9_050, "held.end": 19_000,
+    "held.end.mono": 18_050, "held.done": 30_000, "held.done.mono": 29_050 }
   expect(steppedExchange(clean, 1_000)).toBeUndefined()
   // Held truly took 9 s; a 4 s backward step before its end scores 5 s on the wall (under a 6 s limit).
-  expect(steppedExchange({ ...clean, "held.end": 15_000 }, 1_000)).toEqual({ phase: "held", wall: 5_000, mono: 9_000 })
-  expect(steppedExchange({ ...clean, "free.end": 9_000 }, 1_000)?.phase).toBe("free")
+  expect(steppedExchange({ ...clean, "held.end": 15_000, "held.done": 26_000 }, 1_000))
+    .toEqual({ phase: "held", span: "start-end", wall: 5_000, mono: 9_000 })
+  expect(steppedExchange({ ...clean, "free.end": 9_000, "free.done": 11_000 }, 1_000)?.phase).toBe("free")
+  // A step after the exchange, between the window and the retry the verdict times: the exchange is clean, the phase is not.
+  expect(steppedExchange({ ...clean, "held.done": 27_000 }, 1_000)).toEqual({ phase: "held", span: "begin-done", wall: 18_000, mono: 21_000 })
+  // Within the tolerance on both spans: not a step.
+  expect(steppedExchange({ ...clean, "held.done": 29_500 }, 1_000)).toBeUndefined()
   expect(() => steppedExchange({ ...clean, "held.end.mono": undefined }, 1_000)).toThrow("Missing H2c clock")
+  expect(() => steppedExchange({ ...clean, "free.done.mono": undefined }, 1_000)).toThrow("Missing H2c clock")
+})
+
+test("H2c's cues: each exact text names its answering home, tool or text, and exact sender; near misses are none", () => {
+  expect(h2cCue("Fixture begin H2c held")).toEqual({ phase: "held", side: "a", tool: true })
+  expect(h2cCue("Fixture H2c free peer task")).toEqual({ phase: "free", side: "b", tool: true,
+    input: { kind: "task", from: "a.free.c", fromSide: "a", remote: true } })
+  expect(h2cCue("Fixture H2c held peer back")).toEqual({ phase: "held", side: "a", tool: false,
+    input: { kind: "return", from: "b.held.h", fromSide: "b", remote: true, task: "held.peer" } })
+  expect(h2cCue("Fixture H2c held late note")).toEqual({ phase: "held", side: "b", tool: false,
+    input: { kind: "message", from: "a.held.d", fromSide: "a", remote: true } })
+  expect(h2cCue("Fixture H2c free back")).toEqual({ phase: "free", side: "b", tool: false,
+    input: { kind: "return", from: "b.free.y", fromSide: "b", remote: false, task: "free.task" } })
+  expect(h2cCue("Fixture H2c held task")?.input).toEqual({ kind: "task", from: "b.held.x", fromSide: "b", remote: false })
+  expect(h2cCue("Fixture H2c held note")?.input).toEqual({ kind: "message", from: "b.held.x", fromSide: "b", remote: false })
+  for (const near of ["Fixture H2c free peer tasks", "Fixture H2c warm peer task", "Fixture begin H2c", "Fixture begin H2c held ",
+      "Fixture H2c held late", "Fixture H2c held peer back read", "Fixture H2c free back read", "fixture H2c free task"])
+    expect(h2cCue(near)).toBeUndefined()
+  // Every reply K's plan arms is one of these, answered on its home, with a tool exactly when the cue says.
+  const replies = plans["K-FI-H2c"].steps.flatMap((step) => step.step === "reply" ? [step] : [])
+  // Seven in each phase: the three local cues, the three peer inputs and A's own prompt.
+  expect(replies.length).toBe(14)
+  expect(new Set(replies.map((reply) => reply.to)).size).toBe(14)
+  for (const reply of replies) {
+    const cue = h2cCue(reply.to)
+    expect(cue?.side).toBe(reply.home as "a" | "b")
+    expect(cue?.tool).toBe("tool" in reply.with)
+  }
+})
+
+test("H2c's clocks: each phase clock where the plan puts it; one fact out of place is refused, by name", () => {
+  const facts = new Set<string>()
+  const status = new Set<string>()
+  const state = (guard: boolean, claim: boolean) => ({ running: { a: true, b: true }, guard, claim,
+    recorded: (fact: string) => facts.has(fact), status: (name: string) => status.has(name) })
+  const take = (as: string, guard: boolean, claim: boolean) => {
+    expect(h2cClockProblem(as, state(guard, claim))).toBeUndefined()
+    facts.add(as)
+  }
+  // The free phase, then the held: links read, claim held at the window, the guard only across the held window.
+  for (const phase of ["free", "held"] as const) {
+    const held = phase === "held"
+    expect(h2cClockProblem(`${phase}.begin`, state(false, false))).toBe("both homes' links read on first")
+    status.add(`${phase}.a.linked`).add(`${phase}.b.linked`)
+    take(`${phase}.begin`, false, false)
+    expect(h2cClockProblem(`${phase}.window`, state(held, false))).toBe("A's first claim must be held")
+    if (held) expect(h2cClockProblem("held.window", state(false, true))).toBe("the guard must be held")
+    else expect(h2cClockProblem("free.window", state(true, true))).toBe("no guard may be held")
+    take(`${phase}.window`, held, true)
+    expect(h2cClockProblem(`${phase}.start`, state(held, true))).toBe("A's first claim must not be held")
+    take(`${phase}.start`, held, false)
+    if (held) expect(h2cClockProblem("held.end", state(false, false))).toBe("the guard must be held")
+    take(`${phase}.end`, held, false)
+    expect(h2cClockProblem(`${phase}.done`, state(false, false))).toBe("both homes' links read on again first")
+    status.add(`${phase}.a.after`).add(`${phase}.b.after`)
+    if (held) {
+      expect(h2cClockProblem("held.done", state(true, false))).toBe("no guard may be held")
+      expect(h2cClockProblem("held.done", state(false, false))).toBe("the guard's release is recorded first")
+      facts.add("guard.released.at")
+    }
+    take(`${phase}.done`, false, false)
+    if (!held) expect(h2cClockProblem("free.done", state(false, false))).toBe("already taken")
+  }
+  facts.clear()
+  status.add("held.a.linked")
+  expect(h2cClockProblem("held.begin", state(false, false))).toBe("it follows free.done")
+  expect(h2cClockProblem("free.window", state(false, true))).toBe("it follows free.begin")
+  expect(h2cClockProblem("free.begin", { ...state(false, false), running: { a: true, b: false } })).toBe("both homes must be running")
+  expect(h2cClockProblem("free.start.mono", state(false, false))).toBe("not one of H2c's phase clocks")
+  expect(h2cClockProblem("free.ready", state(false, false))).toBe("not one of H2c's phase clocks")
+})
+
+test("H2c's added-row record keeps the raw times and derives each bound's inputs; a moved due time and absent inputs show", () => {
+  const facts = { "free.window": 50_000, "held.begin": 100_000, "held.window": 101_000, "held.start": 101_500, "held.end": 104_000,
+    "held.done": 125_000, "guard.held.at": 100_900, "guard.released.at": 105_500 }
+  // Synthetic stored rows (K's branded IDs and union states are product types; the record reads plain values).
+  const row = (value: object) => value as unknown as H2cTaskRow
+  const task = row({ id: "msg_FixtureHeldPeer1", attempts: 2, first_sent_at: 100_950, last_attempt_at: 111_200, next_attempt_at: 111_100,
+    decided_at: 111_400, delivery: "accepted", last_observation: { type: "decided", at: 111_400 }, told: "msg_FixtureTold1", time_created: 100_940 })
+  const first = { read: { at: 105_400, mono: 9 }, row: { attempts: 1, delivery: "owed", in_flight: null, first_sent_at: 100_950,
+    last_attempt_at: 100_950, next_attempt_at: 111_100, last_observation: { type: "notSent", observation: "busy", at: 101_100 } } } as unknown as H2cFirstReading
+  const hits = [{ at: 100_950, mono: 1, sequence: 7, action: "hold" }, { at: 111_200, mono: 2, sequence: 31, action: "observe" }]
+  const free = { task: row({ ...task, id: "msg_FixtureFreePeer1", attempts: 1, next_attempt_at: null, last_attempt_at: 50_010, decided_at: 50_060 }),
+    receivedAtB: 50_050, claims: { hits: [hits[0]!] } }
+  const record = h2cAddedRow(facts, { free, held: { task, receivedAtB: 111_350, claims: { hits }, first } }, 10_000, 1_500)
+  const held = record.phases.held
+  const value = (name: string) => (held.derived as Record<string, { readonly value: unknown }>)[name]?.value
+  expect(record.guard).toEqual({ heldAt: 100_900, releasedAt: 105_500 })
+  expect(held.task as unknown).toEqual({ id: task.id, stored: { attempts: 2, first_sent_at: 100_950, last_attempt_at: 111_200, next_attempt_at: 111_100,
+    decided_at: 111_400, delivery: "accepted", last_observation: { type: "decided", at: 111_400 }, told: "msg_FixtureTold1", time_created: 100_940 },
+    receivedAtB: 111_350 })
+  expect(held.claims).toEqual({ cut: "k.claim.after-commit", count: 2, hits: [{ at: 100_950, mono: 1, cutSequence: 7, action: "hold" },
+    { at: 111_200, mono: 2, cutSequence: 31, action: "observe" }] })
+  expect([value("windowSpanMs"), value("releaseToAcceptanceMs"), value("releaseBeforeDueFloorMs"), value("pickupAttempt")])
+    .toEqual([4_600, 5_900, 5_500, 2])
+  expect([value("dueFloor"), value("claimDelayAfterDueFloorMs"), value("acceptanceAfterDueFloorMs")]).toEqual([111_000, 200, 400])
+  expect([value("claimDelayAfterStoredDueMs"), value("acceptanceAfterStoredDueMs"), value("refusedObservedFromStoredDue"),
+    value("storedDueAfterDueFloorMs"), value("liveRefusedObservedAt"), value("liveDueEqualsStored")])
+    .toEqual([100, 300, 101_100, 100, 101_100, true])
+  expect((held.derived as Record<string, { readonly from: unknown }>).dueFloor!.from).toEqual({ "held.window": 101_000, "retrySteps[0]": 10_000 })
+  // The confusable: a contact after the release brought the owed retry forward (`reconcile.ts` forward), so the stored
+  // due time is no longer the refused attempt's: the live reading disagrees, and the stored due sits before the floor.
+  const forwarded = h2cAddedRow(facts, { free, held: { task: row({ ...task, next_attempt_at: 106_000 }), claims: { hits }, first } }, 10_000, 1_500)
+  const moved = forwarded.phases.held.derived as Record<string, { readonly value: unknown }>
+  expect([moved.liveDueEqualsStored!.value, moved.storedDueAfterDueFloorMs!.value, moved.liveRefusedObservedAt!.value])
+    .toEqual([false, -5_000, 101_100])
+  // The free phase: accepted at its first attempt, so nothing was scheduled; due-based values are null, held-only absent.
+  const control = record.phases.free.derived as Record<string, { readonly value: unknown }>
+  expect([control.pickupAttempt!.value, control.dueFloor!.value, control.claimDelayAfterStoredDueMs!.value]).toEqual([1, 60_000, null])
+  expect(Object.hasOwn(control, "windowSpanMs") || Object.hasOwn(control, "liveDueEqualsStored")).toBe(false)
+  // Absent inputs: recorded as such, never thrown.
+  const absent = h2cAddedRow({}, { free: { claims: { problem: "Fixture cut stream is incomplete" } }, held: { claims: { hits: [] } } }, 10_000, 1_500)
+  expect(absent.phases.held.task).toEqual({ missing: "A's stopped outbox row for the task" })
+  expect(absent.phases.free.claims).toEqual({ cut: "k.claim.after-commit", problem: "Fixture cut stream is incomplete" })
+  const none = absent.phases.held.derived as Record<string, { readonly value: unknown }>
+  expect([none.windowSpanMs!.value, none.dueFloor!.value, none.liveDueEqualsStored!.value, none.pickupAttempt!.value]).toEqual([null, null, null, null])
+})
+
+test("the held task's passive delivered notice is allowed in its exact form only, and its first attempt by its refusal", () => {
+  const task = "msg_FixtureHeldPeer1"
+  const passive = { name: "held-delivered", kind: "notice" as const, task, ...deliveredNoticeLayout(task, "FixtureB") }
+  const at = Date.UTC(2026, 10, 29, 9, 30)
+  const notice = (id: string, label: string) =>
+    `[Interlink notice · task ${id} · ${InterlinkText.localTime(at)}]\n${InterlinkText.peer.outcome.delivered(id, label, at, at - 3 * 60_000)}`
+  expect(isPassiveText(notice(task, "FixtureB"), passive)).toBe(true)
+  // Another task's notice, or the same task's delivered to another peer, is not this passive input.
+  expect(isPassiveText(notice("msg_FixtureHeldPeer2", "FixtureB"), passive)).toBe(false)
+  expect(isPassiveText(notice(task, "FixtureA"), passive)).toBe(false)
+  // The first attempt: refused by N's pre-send sample (owed, cleared, notSent), or not.
+  const refused = { attempts: 1, delivery: "owed", in_flight: null, last_observation: { type: "notSent", observation: "busy", at } }
+  expect(firstAttemptRefusal(refused)).toBeUndefined()
+  expect(firstAttemptRefusal({ ...refused, delivery: "accepted", last_observation: { type: "decided", at } }))
+    .toBe("attempts 1, delivery accepted, in flight none, last observation decided")
+  expect(firstAttemptRefusal({ ...refused, attempts: 2 })).toContain("attempts 2")
+  expect(firstAttemptRefusal({ ...refused, in_flight: 1 })).toContain("in flight 1")
+  expect(firstAttemptRefusal({ ...refused, last_observation: { type: "unknown", at } })).toContain("last observation unknown")
+  expect(firstAttemptRefusal({ ...refused, last_observation: null })).toContain("last observation none")
 })
 
 test("the H carrier selects only wired plans and rejects unwired case surfaces", () => {
