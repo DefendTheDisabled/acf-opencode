@@ -104,7 +104,7 @@ async function vaultState(homes: Homes) {
  */
 async function activeStart(kit: NthKit, home: Home, side: Side, prefix: string, samples: TimingSample[], links = true) {
   const started = await shapedStart(kit.homes, home)
-  problemsFact(activeProblems(started.trace), "The start was not an active, leased start")
+  problemsFact(activeProblems(started.trace, process.platform), "The start was not an active, leased start")
   const sample = timingSample(started.cuts)
   samples.push(sample)
   const own = links ? await ownLinks(home, side, kit.model, prefix) : undefined
@@ -352,7 +352,7 @@ async function timedStart(kit: NthKit, a: Home, starts: TimingStart[]) {
     Object.assign(entry, { pid: started.child.process.pid, birth: started.child.birth ?? null, readyMs: started.readyMs,
       cuts: started.cuts, sample: timingSample(started.cuts) })
     await thenCleanup(() => stopped(kit.homes, started.child), async () => {
-      problemsFact(activeProblems(started.trace), "The start was not an active, leased start")
+      problemsFact(activeProblems(started.trace, process.platform), "The start was not an active, leased start")
       const own = await ownLinks(a, "a", kit.model, `FixtureNTHTiming${entry.start}`)
       requireFact(own.links.type === "on", `The active start's links line read ${JSON.stringify(own.links)}, not on`)
     })

@@ -141,11 +141,27 @@ export type BootTrace = ReturnType<typeof bootTrace>
 /** The lock cuts the binding check's own guard makes: one on Linux, none on Windows (see `bootTrace`). */
 export const guardLockCuts = (platform: NodeJS.Platform) => (platform === "win32" ? 0 : 1)
 
-/** An active start: one binding check, completed, and the lease kept. */
-export const activeProblems = (trace: BootTrace) => [
-  ...(trace.checks === 1 && trace.checked === 1 ? [] : [`binding checks begun ${trace.checks}, completed ${trace.checked}; expected one each`]),
-  ...(trace.leased ? [] : ["the lease was not kept (no n.lease.acquired)"]),
-]
+/**
+ * An active start: one binding check, completed, and the lease kept; and its window well formed, as a refusal's must be
+ * (`bindingRefusedProblems`): the check begun before it completed, exactly one `guard-acquired` inside it (the check's
+ * own guard, `store.ts:1005,1126`), and inside it only the guard's own lock cuts for `platform`, each immediately before
+ * that marker. Locks after the window are the lease's and later registry work's, and are not judged here; no time bound.
+ */
+export const activeProblems = (trace: BootTrace, platform: NodeJS.Platform) => {
+  const one = trace.checks === 1 && trace.checked === 1
+  return [
+    ...(one ? [] : [`binding checks begun ${trace.checks}, completed ${trace.checked}; expected one each`]),
+    ...(trace.leased ? [] : ["the lease was not kept (no n.lease.acquired)"]),
+    ...(!one || trace.ordered ? [] : ["the binding check's completion precedes its start"]),
+    // With no ordered window there is nothing inside it to judge: the ordering problem above is the finding.
+    ...(!one || !trace.ordered || trace.guardsInWindow === 1 ? []
+      : [`${trace.guardsInWindow} guard-acquired cut(s) inside the binding check's window; its own guard is exactly one`]),
+    ...(!one || !trace.ordered || trace.locksInWindow === guardLockCuts(platform) ? []
+      : [`${trace.locksInWindow} lock(s) inside the binding check's window; its own guard makes ${guardLockCuts(platform)} here`]),
+    ...(!one || !trace.ordered || !trace.strayLocksInWindow ? []
+      : [`${trace.strayLocksInWindow} lock(s) inside the binding check's window not immediately before its guard's marker`]),
+  ]
+}
 /**
  * The lock cut a lease taken on a free lease leaves, on this platform: an active start's lease lock seen between its
  * completed check and its kept lease. The positive control for the refusals' "no lock" negatives.
