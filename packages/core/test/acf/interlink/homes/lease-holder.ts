@@ -5,26 +5,33 @@
 //
 // One run, Windows only, ordinary lane: A's vault is the account-folder fixture vault `ACF\interlink\vault-fixtures\
 // cp115-<run>`, created and released by this program (CP-ocp-115 32); its ancestors are walked by N's own custody check,
-// so the caller's ordinary start can use it. The run root's files are the protocol, each written once and atomically:
-//   lease-held.json      the lease is held: everything a contender needs to start A (written by this program)
-//   release              the caller asks for the lease back: any entry at that name (made by the caller)
-//   lease-released.json  the held start was killed at its cut; the lease is free (written by this program)
-//   done                 the caller has finished with A, its own starts stopped: any entry (made by the caller)
-//   result.json          the outcome, written last, whatever happened (written by this program)
-// A hold that is never released ends itself after `holdSeconds`, and a run never marked done after `teardownSeconds`.
-// Teardown releases the vault only when A is proved stopped (no registration, its port free, no child of this program
-// alive); otherwise the vault is kept and said so. The run root stays, as every CP-115 run root does.
+// so the caller's ordinary start can use it. The run root's files are the protocol. Each signal this program writes
+// appears complete, by one rename from a name only it writes; the caller's two are any entry (`release`) and a JSON
+// acknowledgement (`done`), which the caller should write the same way:
+//   lease-held.json      the lease is held: everything a contender needs to start A, and the `done` it must write
+//   release              the caller asks for the lease back
+//   lease-released.json  the held start was killed at its cut; the lease is free of it
+//   done                 {"kind":"cp115-lease-holder-done","run":<run>,"fixtureRun":<id>,"joined":true,"detachedStopped":true}:
+//                        the caller joined every process it started for A and proved its detached starts stopped
+//   result.json          the outcome, written last, whatever happened (or results\result.json if the root refuses it)
+// A hold that is never released ends itself after `holdSeconds`, and a run never acknowledged after `teardownSeconds`
+// (both measured on the monotonic clock). An interrupt (SIGINT, SIGTERM) releases at once and skips the acknowledgement.
+// Teardown always kills and joins this program's own children. It releases the vault only when the caller acknowledged
+// completion, A has no registration and its port is free, an owned probe reads A's lease free, nothing is unresolved and
+// the vault is the very folder made at enrollment; otherwise the vault is kept and the result says why. The run root
+// stays, as every CP-115 run root does.
 import { createHash } from "node:crypto"
-import { rename, writeFile } from "node:fs/promises"
+import { lstat, readFile, rename, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { applyAccountVaultRelease, planAccountVaultRelease, type Release } from "./account-vault"
-import { controlled, enrolledReference, liveIncarnation, loadRun, peerHelper } from "./control"
-import { Homes, type Owned } from "./home"
+import { controlled, enrolledReference, liveIncarnation, loadRun, peerHelper, probeLease } from "./control"
+import { Homes } from "./home"
 import { entry, launcherEnv, launcherShapeProblems, writeNew } from "./manifest"
 import { leaseRecords } from "./n-suites"
 
 /** The run names this holder takes: its vault is then `cp115-<run>`, which the vault release accepts. */
 export const holderRun = /^lease-holder-[a-z0-9-]{1,40}$/
+export const doneKind = "cp115-lease-holder-done"
 
 export const signals = {
   held: "lease-held.json",
@@ -59,7 +66,7 @@ export function parseLimits(args: readonly string[]): Limits {
   return { holdSeconds, teardownSeconds }
 }
 
-/** Write a signal file once and atomically: a new temporary name, then one rename onto the free final name. */
+/** Write a signal file once: a name only this process writes, then one rename onto the free final name. */
 export async function signal(root: string, name: string, value: unknown) {
   const final = path.join(root, name)
   if (await entry(final)) throw new Error(`The signal ${name} already exists`)
@@ -68,13 +75,45 @@ export async function signal(root: string, name: string, value: unknown) {
   await rename(temporary, final)
 }
 
-/** Wait until `name` exists in `root` (any entry), the deadline passes or `stop()` says so. */
+/** Wait until `name` exists in `root` (any entry), the monotonic `deadline` (`performance.now()`) passes or `stop()` says so. */
 export async function awaitSignal(root: string, name: string, deadline: number, stop: () => boolean, everyMs = 100) {
   for (;;) {
     if (await entry(path.join(root, name))) return "signal" as const
     if (stop()) return "interrupted" as const
-    if (Date.now() >= deadline) return "timeout" as const
+    if (performance.now() >= deadline) return "timeout" as const
     await Bun.sleep(everyMs)
+  }
+}
+
+export type Acknowledgement = { readonly ok: true } | { readonly ok: false; readonly reason: string }
+
+/**
+ * The caller's `done`: a plain file holding exactly the acknowledgement this run asked for. A folder, an empty or partial
+ * file, another run's acknowledgement or one that does not say the caller joined its processes and stopped its
+ * detached starts is not one. A file that does not parse is read once more after `retryMs` (a write in progress).
+ */
+export async function acknowledgement(file: string, run: string, fixtureRun: string, retryMs = 500): Promise<Acknowledgement> {
+  for (let attempt = 0; ; attempt++) {
+    const found = await entry(file)
+    if (!found) return { ok: false, reason: "no acknowledgement" }
+    if (found.isSymbolicLink() || !found.isFile()) return { ok: false, reason: "the acknowledgement is not a plain file" }
+    let value: unknown
+    try {
+      value = JSON.parse(await readFile(file, "utf8"))
+    } catch {
+      if (attempt === 0) {
+        await Bun.sleep(retryMs)
+        continue
+      }
+      return { ok: false, reason: "the acknowledgement does not parse" }
+    }
+    const ack = typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+    const keys = Object.keys(ack).sort().join(",")
+    if (keys !== "detachedStopped,fixtureRun,joined,kind,run" || ack.kind !== doneKind || ack.run !== run || ack.fixtureRun !== fixtureRun)
+      return { ok: false, reason: "the acknowledgement is not this run's" }
+    if (ack.joined !== true || ack.detachedStopped !== true)
+      return { ok: false, reason: "the caller did not acknowledge that its processes are joined and its detached starts stopped" }
+    return { ok: true }
   }
 }
 
@@ -103,17 +142,22 @@ export async function hold(file: string, chosen: Limits) {
   process.on("SIGINT", interrupt)
   process.on("SIGTERM", interrupt)
   const steps: Record<string, unknown> = {}
+  const kept: string[] = []
   let failure: string | undefined
-  let held: { readonly carrier: ReturnType<typeof controlled>; readonly child: Owned; readonly cut: Parameters<ReturnType<typeof controlled>["crash"]>[0] } | undefined
-  let home: Awaited<ReturnType<Homes["create"]>> | undefined
+  let held: { readonly carrier: ReturnType<typeof controlled>; readonly cut: Parameters<ReturnType<typeof controlled>["crash"]>[0] } | undefined
+  let vaultIdentity: { readonly dev: bigint; readonly ino: bigint } | undefined
+  let acknowledged: Acknowledgement = { ok: false, reason: "the run did not reach its acknowledgement" }
   try {
     await writeNew(path.join(run.privateDir, "manifest.json"), { ...run, holder: "lease-holder", limits: chosen, runtime: Bun.version })
     // A plain first start makes A's database, as every CP-115 provision does; then the ordinary stopped helper
     // enrols A in the account-folder vault on N's real ancestor walk.
     const a = await homes.create("FixtureA", run.ports.a, { interlink: { enabled: true } })
-    home = a
     await homes.stop(await homes.start(a))
     const enrolled = await enrolledReference(homes, a, (await peerHelper(homes, a, "enroll")).result)
+    // The vault this run made, by identity: the release later removes only this very folder.
+    const made = await lstat(run.vault, { bigint: true })
+    if (!made.isDirectory() || made.isSymbolicLink()) throw new Error("The enrolled vault is not a plain folder")
+    vaultIdentity = { dev: made.dev, ino: made.ino }
     steps.enrolled = { service: sha256(enrolled.service), at: Date.now() }
     // H-LEASE-HANG's holder: an owned enrolled start of A, held (to be killed) at its lease cut, unregistered.
     const carrier = controlled(homes, {
@@ -121,7 +165,7 @@ export async function hold(file: string, chosen: Limits) {
     })
     const child = await homes.launch(a, carrier)
     const cut = await carrier.cut("n.lease.acquired", 0, "kill")
-    held = { carrier, child, cut }
+    held = { carrier, cut }
     const holder = await liveIncarnation(homes, child)
     if (await entry(a.registration)) throw new Error("The holder registered before its lease cut")
     const records = await leaseRecords(homes)
@@ -136,18 +180,20 @@ export async function hold(file: string, chosen: Limits) {
     const cli = path.join(run.build, "packages", "cli")
     const index = path.join(cli, "src", "index.ts")
     const heldAt = Date.now()
-    const releaseBy = heldAt + chosen.holdSeconds * 1000
+    const releaseDeadline = performance.now() + chosen.holdSeconds * 1000
+    const busy = "INTERLINK_ENROLLED_START_BUSY:"
     await signal(root, signals.held, {
-      format: 1,
+      format: 2,
       kind: "cp115-lease-held",
       run: run.run,
+      fixtureRun: run.id,
       at: heldAt,
       harness: run.pin,
       holder: { pid: holder.pid, born: holder.born, lease: records[0]!.record },
       home: {
         root: a.roots.home, data: a.roots.data, state: a.roots.state, config: a.roots.config, cache: a.roots.cache,
         database: a.roots.database, project: a.roots.project, registration: a.registration, reference: a.reference,
-        serviceConfig: a.serviceConfig, port: a.port,
+        serviceConfig: a.serviceConfig, port: a.port, serviceOutput: path.join(a.roots.data, "log", "service-output.log"),
       },
       vault: run.vault,
       build: run.build,
@@ -156,63 +202,100 @@ export async function hold(file: string, chosen: Limits) {
       channel: run.channel,
       contender: {
         cwd: a.roots.project,
+        // Use exactly this environment for a contender (clear the child's, then copy this map); never merge a home layout.
         env,
         unset: ["OPENCODE_TEST_HOME", "OPENCODE_CONFIG_DIR"],
         // The enrolled start itself (the process that exits 75), as CP-115's managed starts run it.
         serve: [run.bun, "--cwd", cli, "--no-env-file", "--no-install", "--define", `OPENCODE_CHANNEL:${JSON.stringify(run.channel)}`,
           index, "serve", "--service"],
         // The daily launcher's `Invoke-OcV2Cli service start` form (no channel define: a source build's channel is local).
+        // Its client spawns the service detached and hidden, and exits nonzero carrying the service's tagged line.
         serviceStart: [run.bun, "--cwd", cli, "--no-env-file", "--no-install", index, "service", "start"],
         serviceStop: [run.bun, "--cwd", cli, "--no-env-file", "--no-install", index, "service", "stop"],
-        expect: { exit: 75, line: "INTERLINK_ENROLLED_START_BUSY:" },
+        expect: {
+          serve: { exit: 75, line: busy, lines: 1 },
+          serviceStart: { exit: "nonzero", line: busy, alsoIn: "home.serviceOutput" },
+        },
       },
-      release: { file: path.join(root, signals.release), by: releaseBy },
+      release: { file: path.join(root, signals.release), by: heldAt + chosen.holdSeconds * 1000 },
       released: path.join(root, signals.released),
-      done: path.join(root, signals.done),
+      done: {
+        file: path.join(root, signals.done),
+        write: { kind: doneKind, run: run.run, fixtureRun: run.id, joined: true, detachedStopped: true },
+        when: "after joining every process started for A and proving its detached starts stopped; else write nothing",
+      },
       result: path.join(root, signals.result),
     })
     console.log(JSON.stringify({ event: "lease-held", file: path.join(root, signals.held) }))
-    const asked = await awaitSignal(root, signals.release, releaseBy, () => interrupted)
+    const asked = await awaitSignal(root, signals.release, releaseDeadline, () => interrupted)
     steps.release = { reason: asked, at: Date.now() }
-    // The release: the held start is killed at its cut (H-LEASE-HANG's retry release); its lease is then free, though
+    // The release: the held start is killed at its cut (H-LEASE-HANG's retry release); its lease is then free of it, though
     // the lease diagnostic still names it (the lock, not the record, decides).
     const killed = await carrier.crash(cut)
     held = undefined
     if (await entry(a.registration)) throw new Error("The killed holder left a registration")
     const releasedAt = Date.now()
-    const doneBy = releasedAt + chosen.teardownSeconds * 1000
     await signal(root, signals.released, {
-      format: 1, kind: "cp115-lease-released", run: run.run, at: releasedAt, reason: asked,
+      format: 2, kind: "cp115-lease-released", run: run.run, at: releasedAt, reason: asked,
       killed: { pid: killed.child.process.pid, exit: killed.exit, signal: killed.signal },
-      done: { file: path.join(root, signals.done), by: doneBy },
+      done: { file: path.join(root, signals.done), by: releasedAt + chosen.teardownSeconds * 1000 },
     })
     console.log(JSON.stringify({ event: "lease-released", reason: asked }))
-    steps.done = { reason: await awaitSignal(root, signals.done, doneBy, () => interrupted), at: Date.now() }
-    // The caller's own starts of A must have stopped: give a stopping one a moment to remove its registration.
-    const quietBy = Date.now() + 30_000
-    while ((await entry(a.registration)) && Date.now() < quietBy) await Bun.sleep(200)
+    if (interrupted) acknowledged = { ok: false, reason: "interrupted before the caller's acknowledgement" }
+    else {
+      const waited = await awaitSignal(root, signals.done, performance.now() + chosen.teardownSeconds * 1000, () => interrupted)
+      steps.done = { reason: waited, at: Date.now() }
+      acknowledged = waited === "signal" ? await acknowledgement(path.join(root, signals.done), run.run, run.id)
+        : { ok: false, reason: waited === "timeout" ? "no acknowledgement before the teardown timeout" : "interrupted before the caller's acknowledgement" }
+    }
+    steps.acknowledgement = acknowledged
+    if (!acknowledged.ok) kept.push(acknowledged.reason)
+    else {
+      // Acknowledged: give a stopping start of the caller's a moment to remove its registration and free the port, then
+      // read A's lease by an owned probe (a retry still before its bind holds it).
+      const quiet = performance.now() + 30_000
+      while (((await entry(a.registration)) || !(await portFree(a.port))) && performance.now() < quiet) await Bun.sleep(200)
+      const registered = Boolean(await entry(a.registration))
+      const free = await portFree(a.port)
+      steps.quiet = { registered, portFree: free, at: Date.now() }
+      if (registered) kept.push("A still has a registration")
+      else if (!free) kept.push("A's port is still in use")
+      else {
+        const probe = await probeLease(homes, a, a, false)
+        steps.leaseProbe = probe
+        if (probe.result !== "free") kept.push("A's lease is still held")
+      }
+    }
   } catch (error) {
     failure = error instanceof Error ? (error.stack ?? error.message) : String(error)
+    kept.push("the run failed")
   } finally {
+    // This program's own held start, whatever happened: killed at its cut and joined.
     if (held) await held.carrier.crash(held.cut).catch(() => undefined)
     process.off("SIGINT", interrupt)
     process.off("SIGTERM", interrupt)
   }
   const unresolved = await homes.close().catch((error: Error) => [{ pid: 0, reason: error.message }])
-  const stopped = home !== undefined && !(await entry(home.registration)) && (await portFree(home.port))
+  if (unresolved.length) kept.push("teardown left something unresolved")
   let vault: Release
-  if (unresolved.length || (home !== undefined && !stopped))
-    vault = { outcome: "kept", reason: "A is not proved stopped or teardown left something unresolved; the vault is kept for the owner's decision",
-      problems: [], planned: [], removed: [] }
-  else if (!(await entry(run.vault)))
+  if (!(await entry(run.vault)) && vaultIdentity === undefined)
     vault = { outcome: "kept", reason: "no vault was made", problems: [], planned: [], removed: [] }
+  else if (kept.length || vaultIdentity === undefined)
+    vault = { outcome: "kept", reason: `kept for the owner's decision: ${(kept.length ? kept : ["the vault's identity was not recorded"]).join("; ")}`,
+      problems: [], planned: [], removed: [] }
   else {
     try {
       const plan = await planAccountVaultRelease(run.vaultParent, run.vault)
-      if (!plan.problems.length)
-        await writeNew(path.join(run.results, "vault-release-intent.json"), { at: Date.now(), parent: run.vaultParent, vault: run.vault,
-          planned: plan.planned.map((item) => path.relative(plan.parent, item.path)) })
-      vault = await applyAccountVaultRelease(plan)
+      const top = plan.planned.at(-1)
+      const same = top !== undefined && top.path === run.vault && top.directory && top.dev === vaultIdentity.dev && top.ino === vaultIdentity.ino
+      if (!plan.problems.length && !same)
+        vault = { outcome: "kept", reason: "the vault is not the folder made at enrollment", problems: [], planned: [], removed: [] }
+      else {
+        if (!plan.problems.length)
+          await writeNew(path.join(run.results, "vault-release-intent.json"), { at: Date.now(), parent: run.vaultParent, vault: run.vault,
+            planned: plan.planned.map((item) => path.relative(plan.parent, item.path)) })
+        vault = await applyAccountVaultRelease(plan)
+      }
     } catch (error) {
       vault = { outcome: "kept", reason: "error before any effect", problems: [], planned: [], removed: [],
         error: error instanceof Error ? error.message : String(error) }
@@ -220,7 +303,7 @@ export async function hold(file: string, chosen: Limits) {
   }
   await writeNew(path.join(run.results, "vault-release.json"), { at: Date.now(), parent: run.vaultParent, vault: run.vault, ...vault })
   const outcome = {
-    format: 1, kind: "cp115-lease-holder-result", run: run.run, at: Date.now(), steps,
+    format: 2, kind: "cp115-lease-holder-result", run: run.run, fixtureRun: run.id, at: Date.now(), steps,
     failure: failure ?? null, unresolved, vault: { outcome: vault.outcome, ...(vault.outcome === "removed" ? {} : { reason: vault.reason ?? null }) },
   }
   await signal(root, signals.result, outcome).catch(() => writeNew(path.join(run.results, signals.result), outcome))

@@ -82,6 +82,8 @@ export async function readBirth(pid: number, systemRoot?: string): Promise<Birth
     [exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
     {
       env: { SystemRoot: systemRoot, WINDIR: systemRoot, PATH: path.join(systemRoot, "System32") },
+      // The witness is a console program: hidden, so it never opens a window of its own whatever the caller's console.
+      windowsHide: true,
       stdout: "pipe",
       stderr: "ignore",
       timeout: 10_000,
@@ -152,6 +154,7 @@ export async function crashIncarnation(original: Birth, entries: readonly string
     [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
     {
       env: { SystemRoot: systemRoot, WINDIR: systemRoot, PATH: path.join(systemRoot, "System32") },
+      windowsHide: true,
       stdout: "ignore",
       stderr: "ignore",
       timeout: 10_000,

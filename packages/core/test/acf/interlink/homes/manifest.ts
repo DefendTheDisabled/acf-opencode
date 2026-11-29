@@ -290,6 +290,10 @@ export async function accountFixtureVault(
     return result.type
   }
   if (!(await plain(acf))) throw new Error("The account's ACF folder does not exist")
+  // The existing base's whole chain, before anything is created beneath it: no link on any component, stored spelling.
+  const base = await canonical(acf, "folder")
+  if (path.dirname(base) !== path.dirname(acf) || !sameStoredName(path.basename(base), accountFixtureNames[0]))
+    throw new Error("The account's ACF folder resolves elsewhere")
   const created: string[] = []
   for (const folder of [interlink, fixtures]) {
     if (await plain(folder)) continue

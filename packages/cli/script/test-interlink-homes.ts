@@ -14,6 +14,7 @@ if (import.meta.main) {
     const controller = path.resolve(import.meta.dir, "../../core/test/acf/interlink/homes/cases.ts")
     const runtime = Bun.spawn([process.execPath, "--no-env-file", "--no-install", controller, ...args], {
       cwd: import.meta.dir,
+      windowsHide: true,
       stdin: "ignore",
       stdout: "inherit",
       stderr: "inherit",
