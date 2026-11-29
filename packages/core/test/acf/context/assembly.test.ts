@@ -142,7 +142,7 @@ it.effect("one Location registry joins actual plugin activation, load enrollment
     expect((yield* f.plugins.list())[0]?.state.status).toBe("active")
     const domain = domains[0]!
     const owners = yield* ContextOwners.Service
-    expect(domain.api).toEqual({ major: 1, features: [] })
+    expect(domain.api).toEqual({ major: 1, features: ["cache-anchor"] })
     const hooks = yield* ContextHooks.Service
     expect(owners.owned("icm", "icm")).toBe(true)
     const first = yield* f.load()
@@ -254,7 +254,7 @@ it.effect("the Promise adapter exposes the same complete assembled domain and en
     yield* f.plugins.activate([{ id: plugin.id, revision: "1", effect: plugin.effect }])
     expect((yield* f.load()).presentation).toBeDefined()
     const domain = domains[0]!
-    expect(domain.api).toEqual({ major: 1, features: [] })
+    expect(domain.api).toEqual({ major: 1, features: ["cache-anchor"] })
     expect((yield* Effect.promise(() => domain.view(f.session.id, { presented: false }))).owner).toBe("icm")
     expect(
       (yield* Effect.promise(() => domain.bodies(f.session.id, undefined, { presented: false }))).length,
