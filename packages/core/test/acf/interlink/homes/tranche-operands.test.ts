@@ -3,7 +3,7 @@ import path from "node:path"
 import { firstTaskPrompt } from "../../../../../cli/script/interlink-homes-first-prompt"
 import { COPY_CLOSED, plans, type Plan, type Step } from "../peer/h/plans"
 import { failureFact, foundSession, initialCases, initialSuite, listenerLossSide, nFixtureOperand, outcomeItem, plannedCrash, receiverCrashCut,
-  copyCase, downgradeFamily, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, slice8Case, slice8Steps, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, validateSlice8, wakeBoot,
+  copyCase, downgradeFamily, h2cProblems, namesBoot, preKPermit, resolvePlanArgs, selectedPlan, selectedSide, slice8Case, slice8Steps, steppedExchange, stoppedReservation, validateCheck1, validateCheck2, validateCopy, validateDowngrade, validateH2c, validateSlice8, wakeBoot,
   registryBusyRefusal, registryBusyText, settleWithin, stepBudget, unprovedBoot, windowPlan } from "./tranche-operands"
 
 /** A cloned K plan with one step changed: a confusable near miss, never an edit to K's plans. */
@@ -39,25 +39,83 @@ test("timing and fence validators accept K's plans and refuse near misses", () =
     steps.splice(at(steps, (step) => step.step === "release") + 1, 0, count!)
   }))).toThrow()
   expect(() => validateCheck2({ ...plans["K-H-CHECK-2"], setup: { ...plans["K-H-CHECK-2"].setup, b: { state: "enrolled-stopped" } } })).toThrow()
-  // H2c's held clocks outside the guard, or the free boot's stage bound changed.
-  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
-    const [release] = steps.splice(at(steps, (step) => step.step === "store-release"), 1)
-    steps.splice(at(steps, (step) => step.step === "clock" && step.as === "held.end"), 0, release!)
-  }))).toThrow()
-  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
-    const index = at(steps, (step) => step.step === "start" && step.as === "free")
-    steps[index] = { ...steps[index], boot: { settings: { bootStageMs: 2_000 } } } as Step
-  }))).toThrow()
-  // H2c's end clock moved before the held phase's final settle, or the free message moved outside its clocks: the
-  // milestones alone are unchanged, the exchange projection is not.
-  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
-    const [end] = steps.splice(at(steps, (step) => step.step === "clock" && step.as === "held.end"), 1)
-    steps.splice(at(steps, (step) => step.step === "store-release") - 1, 0, end!)
-  }))).toThrow("inside the held clocks")
-  expect(() => validateH2c(changed("K-FI-H2c", (steps) => {
-    const [message] = steps.splice(at(steps, (step) => step.step === "call" && step.as === "free.message"), 1)
-    steps.splice(at(steps, (step) => step.step === "clock" && step.as === "free.start"), 0, message!)
-  }))).toThrow("inside the free clocks")
+})
+
+test("K-FI-H2c's added row: the wired plan passes; each confusable near miss fails on its own named check", () => {
+  expect(h2cProblems(plans["K-FI-H2c"])).toEqual([])
+  expect(selectedPlan("h-h2c").case).toBe("K-FI-H2c")
+  // Each near miss keeps every step kind and count; only where one step sits, or one operand, changes.
+  const move = (steps: Step[], from: (step: Step) => boolean, before: (step: Step) => boolean, after = 0) => {
+    const [moved] = steps.splice(at(steps, from), 1)
+    steps.splice(at(steps, before) + after, 0, moved!)
+  }
+  const clock = (as: string) => (step: Step) => step.step === "clock" && step.as === as
+  const hold = (step: Step) => step.step === "store-hold"
+  const release = (step: Step) => step.step === "store-release"
+  const cases: [string, Plan][] = [
+    // The guard taken before A's claim was reached (the window would open before the refused attempt exists).
+    ["held: the guard taken once, after A's first claim was reached", changed("K-FI-H2c", (steps) => {
+      move(steps, hold, (step) => step.step === "prompt" && step.text === "Fixture begin H2c held")
+    })],
+    // The guard released before the window's rest, or only after the later message is sent again.
+    ["held: the guard released once, after the window's rest", changed("K-FI-H2c", (steps) => {
+      move(steps, release, (step) => step.step === "elapse")
+    })],
+    ["held: the guard released once, after the window's rest", changed("K-FI-H2c", (steps) => {
+      move(steps, release, (step) => step.step === "call" && step.as === "held.late.again", 1)
+    })],
+    // The free phase given the held phase's guard and rest.
+    ["free: no guard and no rest", changed("K-FI-H2c", (steps) => {
+      move(steps, hold, clock("free.window"))
+      move(steps, release, (step) => step.step === "call" && step.as === "free.late", 1)
+    })],
+    // A phase's clocks out of order: the window clock taken before the claim was reached.
+    ["free: A's first claim armed after begin", changed("K-FI-H2c", (steps) => {
+      move(steps, clock("free.window"), (step) => step.step === "reached")
+    })],
+    ["held: its clocks begin, window, start, end and done", changed("K-FI-H2c", (steps) => {
+      move(steps, clock("held.done"), clock("held.end"))
+    })],
+    // The later message sent inside the exchange's clocks.
+    ["held: the later message sent after the exchange", changed("K-FI-H2c", (steps) => {
+      move(steps, (step) => step.step === "call" && step.as === "held.late", clock("held.end"))
+    })],
+    // B's native message moved outside its exchange clocks.
+    ["free: B's task, message and their settles inside its exchange clocks", changed("K-FI-H2c", (steps) => {
+      move(steps, (step) => step.step === "call" && step.as === "free.message", clock("free.start"))
+    })],
+    // Two sessions created in the other order: every named check holds; only the projected sequence differs.
+    ["the step sequence this adapter was wired to", changed("K-FI-H2c", (steps) => {
+      move(steps, (step) => step.step === "session" && step.as === "a.free.d", (step) => step.step === "session" && step.as === "a.free.c")
+    })],
+    // The later note's text changed (invisible to the projection), or the window's rest shortened (visible to it).
+    ["every behaviour-bearing operand as wired", changed("K-FI-H2c", (steps) => {
+      const index = at(steps, (step) => step.step === "call" && step.as === "free.late")
+      const call = steps[index] as Extract<Step, { step: "call" }>
+      steps[index] = { ...call, args: { ...call.args, prompt: "Fixture H2c free late notes" } }
+    })],
+    ["the step sequence this adapter was wired to", changed("K-FI-H2c", (steps) => {
+      const index = at(steps, (step) => step.step === "elapse")
+      steps[index] = { ...steps[index], ms: 500 } as Step
+    })],
+    ["both homes linked from setup", { ...plans["K-FI-H2c"], setup: { ...plans["K-FI-H2c"].setup, b: { state: "enrolled-stopped" } } }],
+  ]
+  for (const [named, plan] of cases) {
+    const problems = h2cProblems(plan)
+    expect(problems.some((problem) => problem.startsWith(named))).toBe(true)
+    expect(() => validateH2c(plan)).toThrow(named)
+  }
+  // Only the operand change is invisible to the projection: its sequence is unchanged, its digest is not.
+  const operand = cases.find(([named]) => named.startsWith("every behaviour-bearing"))![1]
+  expect(h2cProblems(operand)).toEqual(["every behaviour-bearing operand as wired (digest)"])
+})
+
+test("no plan names a boot: the timed-boot instrument was withdrawn with H2c's held boot", () => {
+  for (const plan of Object.values(plans)) expect(namesBoot(plan)).toBe(false)
+  expect(namesBoot(changed("K-H-CHECK-1", (steps) => {
+    const index = at(steps, (step) => step.step === "start")
+    steps[index] = { ...steps[index], as: "free" } as Step
+  }))).toBe(true)
 })
 
 test("check 1's N fixture is routed by `of` alone", () => {

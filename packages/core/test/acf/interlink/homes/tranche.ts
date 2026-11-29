@@ -5,7 +5,7 @@ import { s74PromptDelay, type FirstTaskPromptEvent } from "../../../../../cli/sc
 import { InterlinkNetworkText } from "../../../../src/acf/interlink/network/text"
 import { InterlinkText } from "../../../../src/acf/interlink/text"
 import { offline, type KRows, type NativeInput } from "../peer/h/read"
-import { COPY_CLOSED, H2C_STAGE_MS, H2D_CLOCK_STEP_TOLERANCE_MS, plans, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
+import { COPY_CLOSED, H2D_CLOCK_STEP_TOLERANCE_MS, plans, type Boot, type Cut, type Plan, type Step } from "../peer/h/plans"
 import { calibrateIdentity, fileIdentity, type Identity, sameFile } from "./collector-corpus"
 import { seeds } from "../peer/h/seeds"
 import { downgradeAllowed, links, meets, verdicts, type Observation } from "../peer/h/verdicts"
@@ -317,11 +317,8 @@ export class TrancheDriver {
     // A new boot supersedes any earlier downgrade reading and stop on this home.
     this.#peersReadings.delete(side)
     this.#stopPaths.delete(side)
-    // H2c alone names its boots: `<as>.ready.ms` and `<as>.lag.ms`, by the same instrument on both boots.
-    const timed = as !== undefined
-    requireFact(!timed || (this.caseID === h2cCase && side === "b" && (as === "free" || as === "held") &&
-      boot?.settings?.bootStageMs === H2C_STAGE_MS && !boot.cuts?.length && !Object.hasOwn(this.facts, `${as}.ready.ms`) &&
-      (as === "held") === this.#guards.has("guard")), "Only H2c's two commissioned B boots are timed")
+    // The timed-boot instrument (`<as>.ready.ms`, `<as>.lag.ms`) was withdrawn with H2c's held boot (K's `3476394fc7`).
+    requireFact(as === undefined, "No commissioned boot is named")
     const database = this.#crashDatabase.get(side)
     if (database !== undefined) requireFact(await this.homes.offlineDatabase(this.home(side)) === database,
       "The restart must keep the exact stopped fixture database")
@@ -341,12 +338,11 @@ export class TrancheDriver {
       listenerFault: listenerLossSide(this.caseID) === side &&
         (this.caseID !== "K-FI-NH11 (h)" || cuts.some((rule) => rule.cut === "k.open.before-cut" && rule.action === "hold"))
         ? true : undefined,
-      lagWindow: timed ? true : undefined,
     })
     // CHECK-2 holds N's home lease, which precedes the service: launch only, and prove ready after the plan's release.
     const leaseHeld = cuts.some((rule) => rule.cut === "n.lease.acquired")
     requireFact(!leaseHeld || (this.caseID === check2Case && side === "a" && cuts.length === 1 && cuts[0]!.action === "hold" &&
-      cuts[0]!.fire === "once" && !timed), "Only CHECK-2's A boot holds N's home lease")
+      cuts[0]!.fire === "once"), "Only CHECK-2's A boot holds N's home lease")
     if (leaseHeld) {
       const child = await this.homes.launch(this.home(side), carrier)
       await carrier.cut("n.lease.acquired", 0, "hold")
@@ -372,15 +368,6 @@ export class TrancheDriver {
     // `homes.start` returns at the authenticated `/api/info` check of the exact created child (`home.ts` start).
     const ready = fixtureClock()
     if (early) this.#expiryBoots.push({ side, launched, early, ready, late: await carrier.clockBeacon(), ends })
-    if (timed) {
-      const window = await carrier.lagWindow()
-      this.facts[`${as}.ready.ms`] = ready.mono - launched.mono
-      this.facts[`${as}.lag.ms`] = window.maxGapMs
-      await writeNew(path.join(this.homes.run.privateDir, `boot-${as}.json`), {
-        scope: "Controller launch-to-authenticated-ready and the child's own lag window; same instrument on both H2c boots",
-        launched, ready, readyMs: ready.mono - launched.mono, window, birth: child.birth,
-      })
-    }
     if (fixtureAncestry)
       requireFact(carrier.events.some((event) => event.type === "fixture-ancestry"), "Missing fixture ancestry receipt")
     const enrolled = side !== "copy" || this.#copy?.enrolled !== undefined
@@ -390,7 +377,7 @@ export class TrancheDriver {
       // The clock beacon is the fence: the child answers it on the same stream after every cut it had already sent.
       const fence = await carrier.clockBeacon()
       const unproved = unprovedBoot(carrier.events.slice(0, fence.cursor))
-      await writeNew(path.join(this.homes.run.privateDir, `boot-guard-held-${as ?? side}-${this.#guardBoots++}.json`), {
+      await writeNew(path.join(this.homes.run.privateDir, `boot-guard-held-${side}-${this.#guardBoots++}.json`), {
         scope: "An enrolled boot started under the run's held registry guard, read from its carrier stream up to a clock-beacon fence",
         checks: unproved.checks, problems: unproved.problems, fence, birth: child.birth,
       })

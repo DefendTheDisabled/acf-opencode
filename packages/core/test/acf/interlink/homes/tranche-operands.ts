@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto"
 import { initialCases, type InitialSuite } from "../../../../../cli/script/interlink-homes-suites"
 import { s74PromptDelay } from "../../../../../cli/script/interlink-homes-first-prompt"
-import { H2C_STAGE_MS, H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Arg, type Args, type Cut, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
+import { H2D_CHECK_MS, H2D_FINAL_SCAN_MARGIN_MS, plans, type Arg, type Args, type Cut, type Home as PlannedHome, type Plan, type Step } from "../peer/h/plans"
 import type { Observation } from "../peer/h/verdicts"
 import type { Side } from "./model"
 
@@ -221,23 +221,6 @@ export function steppedExchange(facts: Readonly<Record<string, unknown>>, tolera
 
 const linkedPair = (plan: Plan) => plan.setup.a?.state === "linked" && plan.setup.b?.state === "linked"
 
-/** H2c: B stopped, its free boot and exchange, stopped; the guard held across the held boot and exchange; then read. */
-export function validateH2c(plan: Plan) {
-  const boots = plan.steps.flatMap((step) => step.step === "start" ? [step] : [])
-  if (!linkedPair(plan) || boots.length !== 2 || boots.some((boot, index) => boot.home !== "b" || boot.as !== ["free", "held"][index] ||
-      boot.boot?.settings?.bootStageMs !== H2C_STAGE_MS || Object.keys(boot.boot).length !== 1 ||
-      Object.keys(boot.boot.settings).length !== 1) ||
-      milestones(plan) !== "stop:b,start:b:free,clock:free.start,clock:free.end,stop:b,store-hold:guard,start:b:held," +
-        "clock:held.start,clock:held.end,store-release:guard,stop:b,read:b:b")
-    throw new Error("Expected H2c's two timed B boots, the guard across the held one, and four ordered exchange clocks")
-  // Each scored duration covers the whole exchange: the task, both settles, the message and its settle, all inside
-  // that phase's own pair of clocks, with nothing else between them.
-  for (const phase of ["free", "held"] as const)
-    if (h2cExchange(plan, phase) !== `call:b:b.${phase}.x:interlink:task:${phase}.task,settle:b:b.${phase}.y,settle:b:b.${phase}.x,` +
-        `call:b:b.${phase}.x:interlink:message:${phase}.message,settle:b:b.${phase}.y`)
-      throw new Error(`Expected H2c's ${phase} task, message and their settles inside the ${phase} clocks`)
-}
-
 /** Every step strictly between a phase's start and end clocks, projected with its home, session, tool, kind and alias. */
 export function h2cExchange(plan: Plan, phase: "free" | "held") {
   const start = plan.steps.findIndex((step) => step.step === "clock" && step.as === `${phase}.start`)
@@ -303,6 +286,8 @@ export function downgradeSteps(plan: Plan) {
         return `call:${step.home}:${step.session}:${step.tool}:${what}:${step.as}`
       }
       case "until": return `until:${step.home}:${step.session}:${step.as ?? ""}:${JSON.stringify(step.args)}:${JSON.stringify(step.until)}`
+      // H2c's guard window.
+      case "store-hold": case "store-release": return `${step.step}:${step.as}`
       // The copy plans' own steps.
       case "clock": return `clock:${step.as}`
       case "copy": return `copy:${step.from}:${step.to}`
@@ -615,6 +600,97 @@ export function validateSlice8(plan: Plan) {
     throw new Error(`K's slice-8 plan ${plan.case} differs from the step sequence this adapter was wired to`)
 }
 
+/**
+ * K-FI-H2c's bounded added row (CP-ocp-113 §15.1), one phase as this adapter was wired to it at K's `3476394fc7`
+ * (`peer/h/plans.ts` `peerSide`): A's peer task to B's `h`, held at its first claim's commit; in the held phase the
+ * guard taken there and released after the later message's refusal and the window's rest; B's native exchange inside
+ * its own clocks; the task's record; links on before and after.
+ */
+const h2cPhaseSteps = (phase: "free" | "held") => {
+  const held = phase === "held"
+  return [
+    `session:a:a.${phase}.c`, `session:a:a.${phase}.d`, `session:b:b.${phase}.h`,
+    `reply:b:Fixture H2c ${phase} peer task:tool:${phase}.peer.return`, `reply:a:Fixture H2c ${phase} peer back:text`,
+    `reply:b:Fixture H2c ${phase} late note:text`,
+    own("a", `a.${phase}.c`, `${phase}.a.linked`, "on"), own("b", `b.${phase}.h`, `${phase}.b.linked`, "on"),
+    `clock:${phase}.begin`, "arm:a:k.claim.after-commit/hold/once",
+    `reply:a:Fixture begin H2c ${phase}:tool:${phase}.peer`, `prompt:a:a.${phase}.c:Fixture begin H2c ${phase}`,
+    "reached:a:k.claim.after-commit", ...(held ? ["store-hold:guard"] : []), `clock:${phase}.window`,
+    "release:a:k.claim.after-commit",
+    `session:b:b.${phase}.x`, `session:b:b.${phase}.y`, `reply:b:Fixture H2c ${phase} task:tool:${phase}.return`,
+    `reply:b:Fixture H2c ${phase} back:text`, `reply:b:Fixture H2c ${phase} note:text`,
+    `clock:${phase}.start`, `call:b:b.${phase}.x:interlink:task:${phase}.task`, `settle:b:b.${phase}.y`,
+    `settle:b:b.${phase}.x`, `call:b:b.${phase}.x:interlink:message:${phase}.message`, `settle:b:b.${phase}.y`,
+    `clock:${phase}.end`, `call:a:a.${phase}.d:interlink:message:${phase}.late`,
+    ...(held ? ["elapse:1500", "store-release:guard", "call:a:a.held.d:interlink:message:held.late.again"] : []),
+    taskUntil("a", `a.${phase}.c`, `${phase}.peer`, '{"task":"returned"}'), `settle:b:b.${phase}.h`, `settle:a:a.${phase}.c`,
+    own("a", `a.${phase}.c`, `${phase}.a.after`, "on"), own("b", `b.${phase}.h`, `${phase}.b.after`, "on"),
+    `clock:${phase}.done`,
+  ]
+}
+const h2cSteps = [...h2cPhaseSteps("free"), ...h2cPhaseSteps("held"), "stop:a", "read:a:a", "stop:b", "read:b:b"]
+/** K-FI-H2c's behaviour digest (`downgradeBehaviour`) at K's `3476394fc7`; `820584d6a4` changed only its verdict. */
+const h2cDigest = "1aac564e17af9e88a3e47e2ce63620c3d1c4971c081af0a4ba319cb3c21d3223"
+
+/**
+ * K-FI-H2c's plan, refused unless it is the shape this adapter was wired to. The named checks state what the driver
+ * relies on; the projected sequence and the behaviour digest then refuse any other change (a changed plan is refused,
+ * not adapted). Empty is the wired plan.
+ */
+export function h2cProblems(plan: Plan) {
+  const steps = downgradeSteps(plan)
+  const at = (step: string) => steps.indexOf(step)
+  const once = (step: string) => steps.filter((value) => value === step).length === 1
+  const problems: string[] = []
+  if (!linkedPair(plan)) problems.push("both homes linked from setup")
+  const phases = { free: { begin: -1, done: -1 }, held: { begin: -1, done: -1 } }
+  for (const phase of ["free", "held"] as const) {
+    const clocks = ["begin", "window", "start", "end", "done"].map((name) => `clock:${phase}.${name}`)
+    const marks = clocks.map(at)
+    if (!clocks.every(once) || marks.some((mark, index) => index > 0 && mark <= marks[index - 1]!))
+      problems.push(`${phase}: its clocks begin, window, start, end and done, once each and in that order`)
+    const [begin, window, start, end, done] = marks as [number, number, number, number, number]
+    phases[phase] = { begin, done }
+    const inPhase = (step: string) => steps.flatMap((value, index) => value === step && index > begin && index < done ? [index] : [])
+    const [arm] = inPhase("arm:a:k.claim.after-commit/hold/once")
+    const [prompt] = inPhase(`prompt:a:a.${phase}.c:Fixture begin H2c ${phase}`)
+    const [reached] = inPhase("reached:a:k.claim.after-commit")
+    const [release] = inPhase("release:a:k.claim.after-commit")
+    if (arm === undefined || prompt === undefined || reached === undefined || release === undefined ||
+        !(begin < arm && arm < prompt && prompt < reached && reached < window && window < release && release < start))
+      problems.push(`${phase}: A's first claim armed after begin, its task prompted, the claim reached before the window clock and released before the exchange`)
+    const [late] = inPhase(`call:a:a.${phase}.d:interlink:message:${phase}.late`)
+    const [record] = inPhase(taskUntil("a", `a.${phase}.c`, `${phase}.peer`, '{"task":"returned"}'))
+    if (late === undefined || record === undefined || !(end < late && late < record))
+      problems.push(`${phase}: the later message sent after the exchange and before the task's record`)
+    if (h2cExchange(plan, phase) !== `call:b:b.${phase}.x:interlink:task:${phase}.task,settle:b:b.${phase}.y,settle:b:b.${phase}.x,` +
+        `call:b:b.${phase}.x:interlink:message:${phase}.message,settle:b:b.${phase}.y`)
+      problems.push(`${phase}: B's task, message and their settles inside its exchange clocks`)
+  }
+  const holds = steps.flatMap((step, index) => step === "store-hold:guard" ? [index] : [])
+  const releases = steps.flatMap((step, index) => step === "store-release:guard" ? [index] : [])
+  const free = phases.free
+  if (steps.some((step, index) => index > free.begin && index < free.done &&
+      (step.startsWith("store-hold:") || step.startsWith("store-release:") || step.startsWith("elapse:"))))
+    problems.push("free: no guard and no rest")
+  const held = phases.held
+  const reached = steps.findIndex((step, index) => index > held.begin && step === "reached:a:k.claim.after-commit")
+  if (holds.length !== 1 || !(reached >= 0 && reached < holds[0]! && holds[0]! < at("clock:held.window")))
+    problems.push("held: the guard taken once, after A's first claim was reached and before the window clock")
+  const rest = steps.findIndex((step, index) => index > at("call:a:a.held.d:interlink:message:held.late") && step === "elapse:1500")
+  const again = at("call:a:a.held.d:interlink:message:held.late.again")
+  if (releases.length !== 1 || !(rest >= 0 && rest < releases[0]! && releases[0]! < again && again < held.done))
+    problems.push("held: the guard released once, after the window's rest and before the later message is sent again")
+  if (steps.join("\n") !== h2cSteps.join("\n")) problems.push("the step sequence this adapter was wired to")
+  if (downgradeBehaviour(plan) !== h2cDigest) problems.push("every behaviour-bearing operand as wired (digest)")
+  return problems
+}
+
+export function validateH2c(plan: Plan) {
+  const problems = h2cProblems(plan)
+  if (problems.length) throw new Error(`K-FI-H2c differs from the plan this adapter was wired to: ${problems.join("; ")}`)
+}
+
 /** K's check-1 fixture step names its stopped home by `of`, never `home`; only A's later profile end is commissioned. */
 export function nFixtureOperand(step: Step) {
   if (step.step !== "n-fixture" || "home" in step || step.of !== "a" || step.name !== "later-profile-end")
@@ -664,7 +740,7 @@ export function registryBusyRefusal(result: { readonly code: number; readonly st
 }
 
 /**
- * An enrolled boot started while the run holds the vault's registry guard (K-H-CHECK-1's control, H2c's held boot), read
+ * An enrolled boot started while the run holds the vault's registry guard (K-H-CHECK-1's control), read
  * from its carrier's cut stream up to a fence. At 9c6a47fff8 (CP-ocp-114 N1) the start checks its binding before its
  * lease under the guard (`network/store.ts:1003-1015`): each try cuts `binding-check` and, busy, returns before
  * `binding-checked`. After the 2 s setup wait the binding is unproved, so the start takes its free lease only to fence,
@@ -684,6 +760,14 @@ export function unprovedBoot(events: readonly Record<string, unknown>[]) {
     ...(checks && probe < 0 ? ["no lock was taken after the last binding check (the lease fence)"] : []),
   ]
   return { checks, problems }
+}
+
+/**
+ * A plan that names a boot (`start`'s `as`): the timed-boot instrument it selected (the boot's ready time and the
+ * child's lag window) was withdrawn with H2c's held boot at K's `3476394fc7`, so no plan may ask for it.
+ */
+export function namesBoot(plan: Plan) {
+  return plan.steps.some((step) => step.step === "start" && step.as !== undefined)
 }
 
 /** Refuse an extended plan before allocating homes rather than partially acting on a later tranche. */
@@ -731,10 +815,11 @@ export function selectedPlan(suite: InitialSuite): Plan {
   if (suite === "h-h2d-held" || waiting === "restored") allowed.add("conflict")
   if (suite === "h-end-restart-grace") for (const step of ["clock", "elapse"] as const) allowed.add(step)
   if (suite === "h-h2c") {
-    for (const step of ["clock", "store-hold", "store-release"] as const) allowed.add(step)
+    // The exact wired sequence (validateH2c) decides every operand; this only admits the step kinds.
+    for (const step of ["clock", "store-hold", "store-release", "arm", "prompt", "elapse"] as const) allowed.add(step)
     validateH2c(plan)
-  } else if (plan.steps.some((step) => step.step === "start" && step.as !== undefined))
-    throw new Error("Only H2c names a timed boot")
+  }
+  if (namesBoot(plan)) throw new Error("No commissioned plan names a boot")
   if (isCheck1(plan.case)) {
     allowed.add("n-fixture")
     const control = suite === "h-check-1-control"
@@ -781,7 +866,7 @@ export function selectedPlan(suite: InitialSuite): Plan {
     if ((step.step === "store-hold" || step.step === "store-release") && step.as !== "guard")
       throw new Error("No commissioned guard with that name")
     if (step.step === "arm" && !slice8) {
-      const claim = suite === "h-passive" && step.home === "a" && step.cut.cut === "k.claim.after-commit"
+      const claim = (suite === "h-passive" || suite === "h-h2c") && step.home === "a" && step.cut.cut === "k.claim.after-commit"
       const decision = loss === "b" && step.home === "b" && step.cut.cut === "k.decision.before-gate"
       const reserved = crash && step.home === crash.home && step.cut.cut === crash.cut &&
         step.cut.action === (crash.cut === "k.tx.before-commit" && arms === 0 ? "hold" : "kill")
