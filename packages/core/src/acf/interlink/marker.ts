@@ -28,8 +28,9 @@ const clock = (at: number) => {
 
 /**
  * The label for an input's origin (2.1's table), or none. The terminal's input names the user, plus the command that
- * admitted it; a script's names the sender it claims, quoted, since nothing verifies it; any other program's is
- * unidentified. Interlink's own inputs carry their own first line, and system input carries none.
+ * admitted it; OpenCode's command line is named as the route, with no sender, plus the command; a script's names the
+ * sender it claims, quoted, since nothing verifies it; any other program's is unidentified. Interlink's own inputs
+ * carry their own first line, and system input carries none.
  */
 export function label(origin: AcfOrigin.Info, name: string): string | undefined {
   const time = clock(origin.at)
@@ -42,6 +43,11 @@ export function label(origin: AcfOrigin.Info, name: string): string | undefined 
     return claimed === ""
       ? `[Interlink message via script, sender not given · ${time}]`
       : `[Interlink message via script, claimed sender ${JSON.stringify(claimed)} · ${time}]`
+  }
+  // ACF: a person or a script may run OpenCode's command line, so the route is named and the sender is not.
+  if (origin.kind === "unknown" && origin.channel === AcfOrigin.channels.command) {
+    const via = origin.via === undefined ? "" : words(origin.via)
+    return `[From OpenCode's command line, sender not identified · ${time}${via === "" ? "" : ` · /${via}`}]`
   }
   if (origin.kind === "unknown" && origin.channel === AcfOrigin.channels.api)
     return `[From an unidentified local program · ${time}]`

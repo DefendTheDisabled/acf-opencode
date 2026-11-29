@@ -140,6 +140,29 @@ describe("small rules", () => {
     expect(() => internal.parseArgs(["ref", "other"], spec)).toThrow("usage")
     expect(() => internal.parseArgs(["ref", "--note"], spec)).toThrow("needs a value")
   })
+  test("cmdRefusal names the characters at fault and the way round them", () => {
+    const os = require("node:os") as typeof import("node:os")
+    const amp = internal.cmdRefusal("the home folder", "C:\\R&D\\acf", "Choose another.", true)
+    expect(amp).toContain('contains "&"')
+    expect(amp).toContain("Choose another.")
+    expect(internal.cmdRefusal("the home folder", "C:\\caf\u00e9 50%\\acf", "x", true)).toContain('contains "%", "\u00e9"')
+    // Inside the profile folder only the part below it counts for letters; cmd's own characters count anywhere.
+    expect(internal.cmdRefusal("the home folder", path.join(os.homedir(), "caf\u00e9"), "x", true)).toContain('contains "\u00e9"')
+    // Each caller's rule: the home's rejects cmd's own characters in the profile folder too; Bun's path's does not.
+    if (!WIN) return
+    const saved = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME }
+    const profile = path.join(path.parse(process.cwd()).root, "R&D user")
+    process.env.USERPROFILE = profile
+    process.env.HOME = profile
+    try {
+      const file = path.join(profile, "caf\u00e9", "bun")
+      expect(internal.cmdRefusal("Bun's path", file, "x", false)).toContain('contains "\u00e9":')
+      expect(internal.cmdRefusal("the home folder", file, "x", true)).toContain('contains "&", "\u00e9":')
+    } finally {
+      for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : (process.env[key] = value)
+    }
+  })
+
   test("cmdPath: plain paths pass, the profile prefix becomes %USERPROFILE%, characters cmd would change refuse", () => {
     const os = require("node:os") as typeof import("node:os")
     expect(internal.cmdPath("C:\\tools\\bun.exe")).toBe("C:\\tools\\bun.exe")
@@ -148,6 +171,11 @@ describe("small rules", () => {
     expect(internal.cmdPath("C:\\a&b")).toBeUndefined()
     expect(internal.cmdPath("C:\\café")).toBeUndefined()
     expect(internal.cmdPath(path.join(os.homedir(), "café"))).toBeUndefined()
+  })
+
+  test("the home path refusal names a private folder, not a drive root, as the way round", () => {
+    expect(internal.HOME_PATH_REMEDY).toContain("only your account can read and change")
+    expect(internal.HOME_PATH_REMEDY).not.toMatch(/for example [A-Z]:\\/)
   })
 })
 
@@ -193,6 +221,58 @@ describe("command output", () => {
     expect(result.err).toBe("Error: the service did not start")
     const frames = 'console.error("    at ensure (service.ts:49:30)"); process.exit(1)'
     expect((await internal.command([process.execPath, "-e", frames], { PATH: process.env.PATH ?? "" }, 20_000)).err).toBe("at ensure (service.ts:49:30)")
+  })
+})
+
+describe("the command OpenCode reads from acf's arguments", () => {
+  test("the first positional argument, after options and the values of OpenCode's root options that take one", () => {
+    const cases: [string[], string | undefined][] = [
+      [["upgrade"], "upgrade"],
+      [["update", "1.2.3"], "update"],
+      [["--print-logs", "--continue", "upgrade"], "upgrade"],
+      [["--server", "http://127.0.0.1:1", "upgrade"], "upgrade"],
+      [["--server=http://127.0.0.1:1", "update"], "update"],
+      [["--session", "ses_x", "upgrade"], "upgrade"],
+      [["-s", "ses_x", "update"], "update"],
+      [["-cs", "ses_x", "upgrade"], "upgrade"],
+      [["-s=ses_x", "upgrade"], "upgrade"],
+      [["--log-level", "debug", "upgrade"], "upgrade"],
+      [["--prompt", "upgrade"], undefined],
+      [["--prompt", "upgrade", "models"], "models"],
+      [["--", "upgrade"], undefined],
+      [["-", "upgrade"], "-"],
+      [["-3", "upgrade"], "-3"],
+      [["models"], "models"],
+      [[], undefined],
+    ]
+    for (const [args, named] of cases) expect(internal.openCodeCommand(args), args.join(" ")).toBe(named)
+  })
+
+  // The list in the launcher is OpenCode's: if an upstream merge gives the root command another option that takes a
+  // value, an `acf --that-option <value> upgrade` would otherwise get past the refusal.
+  test("the root options that take a value are the ones OpenCode's command definitions give the root command", () => {
+    const source = fs.readFileSync(path.join(import.meta.dir, "..", "..", "..", "packages", "cli", "src", "commands", "commands.ts"), "utf8")
+    const start = source.indexOf("const Root = Spec.make(")
+    const root = source.slice(start, source.indexOf("commands: [", start))
+    expect(start, "commands.ts defines Root").toBeGreaterThan(-1)
+    const long: string[] = []
+    const short: string[] = []
+    // Every flag that is not Boolean takes a value. The global settings are declared before Root, which uses them.
+    // `Flag` must stand alone: GlobalFlag.Setting("print-logs") names a setting, not the flag's type.
+    for (const text of [source.slice(0, start), root]) {
+      let valued = false
+      for (const match of text.matchAll(/(?<!\w)Flag\.withAlias\("(\w)"\)|(?<!\w)Flag\.([A-Z]\w*)\("([\w-]+)"/g)) {
+        if (match[1] !== undefined) {
+          if (valued) short.push(match[1])
+          continue
+        }
+        valued = match[2] !== "Boolean"
+        if (valued) long.push(match[3])
+      }
+    }
+    const builtIn = ["log-level", "completions"]
+    expect([...new Set(long)].sort()).toEqual(internal.VALUED_LONG.filter((name) => !builtIn.includes(name)).sort())
+    expect([...new Set(short)].sort()).toEqual([...internal.VALUED_SHORT].sort())
   })
 })
 

@@ -123,32 +123,63 @@ describe("interlink_per_turn", () => {
 describe("InterlinkConfig.read (per Location, per key)", () => {
   const doc = (interlink: unknown) => new Document({ type: "document", info: new Info({ interlink } as never) })
   test("off unless a document sets enabled: true; a later document's key wins, other keys are kept", () => {
-    expect(InterlinkConfig.read([])).toEqual({ on: false, marker: false })
-    expect(InterlinkConfig.read([doc({ pair_limit: 3 })])).toEqual({ on: false, pairLimit: 3, marker: false })
+    expect(InterlinkConfig.read([])).toEqual({ on: false, marker: false, userTasks: false })
+    expect(InterlinkConfig.read([doc({ pair_limit: 3 })])).toEqual({
+      on: false,
+      pairLimit: 3,
+      marker: false,
+      userTasks: false,
+    })
     // The home's document turns it on; a project's later document overrides only what it sets.
     expect(InterlinkConfig.read([doc({ enabled: true, per_turn: 9 }), doc({ pair_limit: 4 })])).toEqual({
       on: true,
       perTurn: 9,
       pairLimit: 4,
       marker: true,
+      userTasks: false,
     })
     expect(InterlinkConfig.read([doc({ enabled: true }), doc({ enabled: false })])).toEqual({
       on: false,
       marker: false,
+      userTasks: false,
     })
     // CP-ocp-104 2.2: the marker is its own key, layered the same way; on its own it turns nothing on (m-16).
-    expect(InterlinkConfig.read([doc({ marker: true })])).toEqual({ on: false, marker: true })
+    expect(InterlinkConfig.read([doc({ marker: true })])).toEqual({ on: false, marker: true, userTasks: false })
     expect(InterlinkConfig.read([doc({ enabled: true, marker: true }), doc({ marker: false })])).toEqual({
       on: true,
       marker: false,
+      userTasks: false,
     })
   })
 
   // ACF: CP-ocp-117. An unset marker follows `enabled`: on wherever Interlink is on; an explicit false turns it off.
   test("an unset marker follows enabled", () => {
-    expect(InterlinkConfig.read([doc({ enabled: true })])).toEqual({ on: true, marker: true })
-    expect(InterlinkConfig.read([doc({ enabled: true, marker: false })])).toEqual({ on: true, marker: false })
-    expect(InterlinkConfig.read([doc({ marker: false }), doc({ enabled: true })])).toEqual({ on: true, marker: false })
-    expect(InterlinkConfig.read([doc({ enabled: false })])).toEqual({ on: false, marker: false })
+    expect(InterlinkConfig.read([doc({ enabled: true })])).toEqual({ on: true, marker: true, userTasks: false })
+    expect(InterlinkConfig.read([doc({ enabled: true, marker: false })])).toEqual({
+      on: true,
+      marker: false,
+      userTasks: false,
+    })
+    expect(InterlinkConfig.read([doc({ marker: false }), doc({ enabled: true })])).toEqual({
+      on: true,
+      marker: false,
+      userTasks: false,
+    })
+    expect(InterlinkConfig.read([doc({ enabled: false })])).toEqual({ on: false, marker: false, userTasks: false })
+  })
+  // CP-ocp-121 C26: User Tasks, off unless set, and on only where Interlink is on; layered per key.
+  test("user_tasks is off unless set, follows layering, and needs Interlink on", () => {
+    expect(InterlinkConfig.read([doc({ enabled: true, user_tasks: true })]).userTasks).toBe(true)
+    expect(InterlinkConfig.read([doc({ user_tasks: true })]).userTasks).toBe(false)
+    expect(InterlinkConfig.read([doc({ enabled: true, user_tasks: true }), doc({ enabled: false })]).userTasks).toBe(
+      false,
+    )
+    expect(InterlinkConfig.read([doc({ enabled: true, user_tasks: true }), doc({ pair_limit: 4 })]).userTasks).toBe(
+      true,
+    )
+    expect(InterlinkConfig.read([doc({ enabled: true, user_tasks: true }), doc({ user_tasks: false })]).userTasks).toBe(
+      false,
+    )
+    expect(InterlinkConfig.read([doc({ user_tasks: true }), doc({ enabled: true })]).userTasks).toBe(true)
   })
 })

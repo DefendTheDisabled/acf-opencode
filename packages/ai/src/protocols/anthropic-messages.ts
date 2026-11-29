@@ -33,9 +33,10 @@ import * as Cache from "./utils/cache.js"
 import { claudeVersion, supportsThinkingBlockBinding, THINKING_BINDING_BETA } from "./utils/claude-model.js"
 import { Lifecycle } from "./utils/lifecycle.js"
 import { ToolStream } from "./utils/tool-stream.js"
+import { DEFAULT_BASE_URL, emits } from "./anthropic-marker.js"
 
 const ADAPTER = "anthropic-messages"
-export const DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
+export { DEFAULT_BASE_URL, emits } from "./anthropic-marker.js"
 export const PATH = "/messages"
 export const DEFAULT_MAX_TOKENS = 32_000
 const MIN_THINKING_BUDGET = 1_024
@@ -948,11 +949,11 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
       const content: AnthropicUserBlock[] = []
       for (const part of message.content) {
         if (part.type === "text") {
-          if (part.text.trim().length === 0) continue
+          if (!emits(part, message.role)) continue
           content.push({ type: "text", text: part.text, cache_control: cacheControl(breakpoints, part.cache) })
           continue
         }
-        if (part.type === "media") {
+        if (part.type === "media" && emits(part, message.role)) {
           content.push(yield* lowerMedia(part, request, breakpoints))
           continue
         }
@@ -972,7 +973,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
           continue
         }
         if (part.type === "text") {
-          if (part.text.trim().length === 0) continue
+          if (!emits(part, message.role)) continue
           content.push({ type: "text", text: part.text, cache_control: cacheControl(breakpoints, part.cache) })
           continue
         }
@@ -1014,7 +1015,7 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
 
     const content: AnthropicToolResultBlock[] = []
     for (const part of message.content) {
-      if (!ProviderShared.supportsContent(part, ["tool-result"]))
+      if (!emits(part, "tool"))
         return yield* ProviderShared.unsupportedContent("Anthropic Messages", "tool", ["tool-result"])
       content.push({
         type: "tool_result",
@@ -1090,7 +1091,7 @@ const fromRequest = Effect.fn("AnthropicMessages.fromRequest")(function* (reques
   const tools = flattened.tools.length === 0 ? undefined : flattened.tools.map((tool) => lowerTool(breakpoints, tool))
   // Anthropic rejects tool_choice when tools are absent; "none" is only meaningful with tools present.
   const toolChoice = tools === undefined || !request.toolChoice ? undefined : yield* lowerToolChoice(request.toolChoice)
-  const systemParts = request.system.filter((part) => part.text.length > 0)
+  const systemParts = request.system.filter((part) => emits(part, "system-prompt"))
   const system =
     systemParts.length === 0
       ? undefined

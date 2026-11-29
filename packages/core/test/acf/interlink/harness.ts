@@ -50,6 +50,8 @@ export const execution = {
   wakes: [] as string[],
   interrupts: [] as { readonly sessionID: string; readonly resume: boolean }[],
   hold: undefined as Deferred.Deferred<void> | undefined,
+  /** ACF CP-ocp-122: sessions whose interrupt reports that it stopped a run; any other interrupt stopped nothing. */
+  accepts: new Set<string>(),
 }
 
 const executionNode = makeGlobalNode({
@@ -70,7 +72,7 @@ const executionNode = makeGlobalNode({
         Effect.gen(function* () {
           execution.interrupts.push({ sessionID, resume: options?.resume === true })
           if (execution.hold !== undefined) yield* Deferred.await(execution.hold)
-          return false
+          return execution.accepts.has(sessionID)
         }),
       awaitIdle: () => Effect.void,
     }),
@@ -123,6 +125,16 @@ export const disabled = testEffect(AppNodeBuilder.build(nodes, replacements({}))
 /** An enabled graph with other limits, for the §2.13 and §2.14 tests. */
 export const withSettings = (settings: Partial<AcfInterlink.Settings>) =>
   testEffect(AppNodeBuilder.build(nodes, replacements({ enabled: true, ...settings })))
+
+/**
+ * The enabled graph over a database file instead of memory (CP-ocp-121 test 1): providing it twice over one file is a
+ * restart, a rebuilt service over the same rows.
+ */
+export const graphAt = (file: string, settings: Partial<AcfInterlink.Settings> = {}) =>
+  AppNodeBuilder.build(nodes, [
+    ...replacements({ enabled: true, ...settings }),
+    Database.node.replace(Database.configured({ path: file })),
+  ])
 
 /** Rows the native session list returned to its callers, by call: the native row budget, not only what is shown. */
 export const listed: { readonly input: SessionStore.ListInput | undefined; readonly rows: number }[] = []

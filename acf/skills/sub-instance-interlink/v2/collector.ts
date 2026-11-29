@@ -141,6 +141,14 @@ function nativeInputs(rows: readonly Message[], root: number, sessionID: string)
     if (own && row.type === "assistant") for (const part of row.content) {
       if (part.type !== "tool" || part.name !== "interlink") continue
       const receipt = record(part.state.metadata), call = record(part.state.input)
+      // CP-ocp-121 C8a: a completed User Task receipt (send or close) describes only a private row, not a peer launch.
+      // Raw input.user is not evidence: the peer-only schema can drop it before dispatch while history retains it.
+      const userTask = record(receipt?.user_task)
+      if (part.state.status === "completed" && taskID(userTask?.id) &&
+        (userTask?.action === "sent" || userTask?.action === "closed") && receipt?.kind === undefined &&
+        receipt?.id === undefined && receipt?.recipient === undefined && receipt?.acf_interlink === undefined) continue
+      // A completed cancel receipt proves no launch, even if the stored input also says kind: "task".
+      if (part.state.status === "completed" && receipt?.kind === "cancel") continue
       if (part.state.status === "completed" && receipt?.kind === "task" && taskID(receipt.id)) launched.add(receipt.id)
       else if (call === undefined || call.kind === "task" || receipt?.kind === "task") uncertainLaunch = true
       if (part.state.status === "completed" && receipt?.kind === "message" && taskID(receipt.id)) sentMessages.add(receipt.id)

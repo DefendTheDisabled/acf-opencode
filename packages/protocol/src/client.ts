@@ -70,7 +70,15 @@ export const groupNames = {
 } as const
 
 // Legacy aliases preserve previously shipped paths. Interlink's reads are new, so they never had a stable path to keep.
-const unshipped = new Set(["interlink.view", "interlink.contacts"])
+const unshipped = new Set([
+  "interlink.view",
+  "interlink.contacts",
+  // ACF CP-ocp-121: the User Task list and follow are new as well.
+  "interlink.userTasks",
+  "interlink.userTaskFollow",
+  // ACF CP-ocp-122: the session-only interrupt is new too.
+  "session.interruptOwn",
+])
 export const clientAlias = (alias: { readonly from: ReadonlyArray<string> }) => !unshipped.has(alias.from.join("."))
 
 // Experimental routes carry no compatibility promise, so the generated clients nest them under

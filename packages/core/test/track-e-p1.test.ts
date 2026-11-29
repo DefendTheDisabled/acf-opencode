@@ -1,5 +1,5 @@
 // Track E, P1 (U-12): per-answer delivery when two prompts reach one busy child. Investigation only; see track-e-harness.ts.
-// Author: Assistant-Sonnet 2026-10-22T11:30-05:00. The assertions pin the OBSERVED behaviour at 27ab27c4c3 (all three
+// Author: Assistant-Sonnet 2026-10-22T11:30-05:00. The assertions pin the OBSERVED behaviour at f471ab6826 (all three
 // source-reading predictions were confirmed); a later failure means the behaviour changed, not that a probe is wrong.
 //
 // The parent R launches child C with `background: true` through the real `subagent` tool, then steers C with a second

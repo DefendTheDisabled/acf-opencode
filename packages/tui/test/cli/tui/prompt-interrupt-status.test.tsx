@@ -52,3 +52,30 @@ test("an unbound interrupt names no key (ACF CP-ocp-070)", async () => {
     app.renderer.destroy()
   }
 })
+
+// ACF CP-ocp-122: while subagents run under the idle session, the hint names them, in the same present form.
+test.each([
+  [false, "ctrl+x k interrupt subagents"],
+  [true, "esc again to interrupt subagents"],
+] as const)("the interrupt status names subagents (armed %p)", async (armed, expected) => {
+  const text = RGBA.fromHex("#ffffff")
+  const app = await testRender(
+    () => (
+      <PromptInterruptStatus
+        armed={armed}
+        subagents
+        shortcut={armed ? "esc" : "ctrl+x k"}
+        text={text}
+        subdued={text}
+        warning={text}
+      />
+    ),
+    { width: 40, height: 1 },
+  )
+  try {
+    await app.renderOnce()
+    expect(app.captureCharFrame().trim()).toBe(expected)
+  } finally {
+    app.renderer.destroy()
+  }
+})

@@ -2,7 +2,7 @@
 // No listener/OpenCode service/model/watch is launched: HTTP is an injected fetch function.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises"
+import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import { join, resolve } from "node:path"
 import { type Bag, type Fetcher, type Inbox, type Message, type Session, type Tool, type Transport,
@@ -164,6 +164,135 @@ describe("native Interlink input boundaries", () => {
       expect(result.state).toBe("terminal-merged")
       expect(result.assistant).toBeUndefined()
     }
+  })
+  describe("CP-121 User Task receipts", () => {
+    const earlierID = "msg_earlier_peer_task", userTaskID = "msg_user_review"
+    const earlier = () => assistant("msg_earlier_peer_call", { stamp: 30, completed: 60, finish: "tool-calls",
+      content: [nativeTask(earlierID, { stamp: 40 })] })
+    const peerReturn = () => nativeInput("msg_earlier_peer_return", "return", { task: earlierID, stamp: 260 })
+    const userTaskPart = (action: "sent" | "closed"): Tool => ({
+      type: "tool", id: "call_user_task", name: "interlink", executed: false, time: { created: 130, completed: 140 },
+      state: { status: "completed", input: action === "sent" ? { kind: "task", user: true, prompt: "Review this" } : { cancel: userTaskID },
+        content: [{ type: "text", text: "User Task receipt" }], metadata: { title: "User Task", user_task: { id: userTaskID, action } } },
+    })
+    const withEarlierReturn = (part: Tool) => [earlier(), user(), launched(part), peerReturn(), other(), idle()]
+    test("completed send does not make a prior-turn peer return UNKNOWN", () => {
+      const result = scenario(withEarlierReturn(userTaskPart("sent")), facts(), true)
+      expect(result.state).toBe("terminal-merged")
+      expect(result.proof?.absorbedBy).toBe(peerReturn().id)
+      expect(result.assistant).toBeUndefined()
+    })
+    test("completed cancel closes only the User Task; an own peer launch still has its tie", () => {
+      const close = assistant("msg_user_task_closed", { stamp: 165, completed: 190, finish: "tool-calls", content: [userTaskPart("closed")] })
+      const returned = peerReturn()
+      const result = scenario([user(), launched(nativeTask(earlierID)), close, returned, other(), idle()])
+      expect(result.state).toBe("terminal")
+      expect(result.assistant?.id).toBe("msg_foreign_reply")
+      expect(result.proof?.messageIDs).toContain(returned.id)
+    })
+    test("an errored User Task-shaped refusal cannot exclude a peer launch from raw input", () => {
+      const part = nativeTask("msg_refused_task", { error: true })
+      // The User Tasks schema refuses this target field; the peer-only schema drops user and accepts the same target.
+      part.state.input = { kind: "task", user: true, sessionID: "ses_peer1", prompt: "Review this" }
+      const result = scenario(withEarlierReturn(part), facts(), true)
+      expect(result.state).toBe("unknown")
+      expect(result.proof).toBeUndefined()
+      expect(result.diagnostic).toContain("own native launch has no usable recorded task ID")
+    })
+    test("a replay of the stored sent receipt produces the same foreign boundary", async () => {
+      const rows = withEarlierReturn(userTaskPart("sent"))
+      const { memory, information, result } = await published(rows)
+      expect(result.proof?.absorbedBy).toBe(peerReturn().id)
+      // byCall returns the same receipt for the same assistant tool part, not a second message with the same ID.
+      memory.state.rows = structuredClone(rows)
+      const snap = await readSnapshot(memory.transport, ROOT, "msg_U1")
+      expect(collectInterval(snap, information)).toEqual(result)
+      expect(await refreshProof(memory.transport, snap, information, result.proof!)).toBe(true)
+    })
+    test("missing or malformed User Task metadata cannot clear an uncertain launch", () => {
+      for (const metadata of [{ title: "User Task" }, { user_task: { action: "sent" } },
+        { user_task: { id: userTaskID, action: "unexpected" } },
+        { user_task: { id: userTaskID, action: "sent" }, recipient: "ses_peer1" }]) {
+        const part = userTaskPart("sent")
+        part.state.metadata = metadata
+        const result = scenario(withEarlierReturn(part), facts(), true)
+        expect(result.state).toBe("unknown")
+        expect(result.proof).toBeUndefined()
+      }
+    })
+    test("a native task receipt keeps its tie despite raw user intent or contradictory metadata", () => {
+      const native = nativeTask(earlierID, { metadata: { user_task: { id: userTaskID, action: "sent" } } })
+      native.state.input = { ...record(native.state.input), user: true }
+      const result = scenario([user(), launched(native), peerReturn(), other(), idle()])
+      expect(result.state).toBe("terminal")
+      expect(result.assistant?.id).toBe("msg_foreign_reply")
+      expect(result.proof?.absorbedBy).toBeUndefined()
+    })
+  })
+  describe("CP-121 peer cancel receipts", () => {
+    const earlierID = "msg_earlier_peer_task", cancelledID = "msg_other_peer_task"
+    const earlier = assistant("msg_earlier_peer_calls", { stamp: 30, completed: 60, finish: "tool-calls",
+      content: [nativeTask(earlierID, { stamp: 40 }), nativeTask(cancelledID, { stamp: 45 })] })
+    const returned = nativeInput("msg_earlier_peer_return", "return", { task: earlierID, stamp: 260 })
+    const cancel = (extraKind = false) => {
+      const part = nativeTask(cancelledID, { kind: "cancel", task: cancelledID })
+      part.state.input = { cancel: cancelledID, ...(extraKind ? { kind: "task" } : {}) }
+      return part
+    }
+    const withoutID = () => {
+      const part = nativeTask(earlierID)
+      delete part.state.metadata?.id
+      return part
+    }
+    const withEarlierReturn = (part: Tool) => scenario([earlier, user(), launched(part), returned, other(), idle()], facts(), true)
+    test("a completed peer cancel with a raw task kind leaves an unrelated return foreign", () => {
+      const result = withEarlierReturn(cancel(true))
+      expect(result.state).toBe("terminal-merged")
+      expect(result.proof?.absorbedBy).toBe(returned.id)
+      expect(result.assistant).toBeUndefined()
+    })
+    test("plain completed peer cancel still leaves the return foreign", () => {
+      const result = withEarlierReturn(cancel())
+      expect(result.state).toBe("terminal-merged")
+      expect(result.proof?.absorbedBy).toBe(returned.id)
+    })
+    test("an errored cancel with raw task kind stays uncertain even with cancel metadata", () => {
+      const completed = cancel(true)
+      for (const metadata of [{}, completed.state.metadata]) {
+        // A failed tool part may also store metadata; only completion establishes the receipt.
+        const errored = nativeTask(cancelledID, { kind: "cancel", task: cancelledID, error: true, metadata })
+        errored.state.input = completed.state.input
+        const result = withEarlierReturn(errored)
+        expect(result.state).toBe("unknown")
+        expect(result.proof).toBeUndefined()
+        expect(result.diagnostic).toContain("own native launch has no usable recorded task ID")
+      }
+    })
+    test("a raw cancel without a stored cancel receipt does not clear uncertainty", () => {
+      const part = cancel(true)
+      part.state.metadata = { title: "Interlink cancel" }
+      const result = withEarlierReturn(part)
+      expect(result.state).toBe("unknown")
+      expect(result.proof).toBeUndefined()
+    })
+    test("a real peer launch still needs its receipt ID to prove a continuation", () => {
+      const follow = (part: Tool) => scenario([user(), launched(part), returned, other(), idle()], facts(), true)
+      const own = follow(nativeTask(earlierID))
+      expect(own.state).toBe("terminal")
+      expect(own.proof?.messageIDs).toContain(returned.id)
+      expect(own.proof?.absorbedBy).toBeUndefined()
+      const uncertain = follow(withoutID())
+      expect(uncertain.state).toBe("unknown")
+      expect(uncertain.proof).toBeUndefined()
+    })
+    test("a completed cancel neither hides a sibling call nor clears its uncertainty", () => {
+      for (const content of [[cancel(true), withoutID()], [withoutID(), cancel(true)]]) {
+        const mixed = assistant("msg_mixed_cancel_launch", { finish: "tool-calls", content })
+        const result = scenario([user(), mixed, returned, other(), idle()], facts(), true)
+        expect(result.state).toBe("unknown")
+        expect(result.proof).toBeUndefined()
+      }
+    })
   })
   test("only launches in U's still-unabsorbed interval establish a tie", () => {
     const later = nativeInput("msg_absorber_task_return", "return", { task: "msg_native_owned_task" })
@@ -1740,13 +1869,13 @@ describe("C1 managed external HTTP and generation isolation; zero server lifecyc
       expect(fixture.calls).toHaveLength(setup)
     } finally { Target.connect = connect }
   })
-  linuxTest("Linux managed watch paths refuse before HTTP or ledger effects rather than silently changing modality", async () => {
+  linuxTest("explicit Linux managed watch paths refuse before HTTP or ledger effects", async () => {
     const fixture = await serviceFixture("linux-watch-refusal")
     const before = fixture.calls.length
     const handles = ["--service-file", fixture.file, "--instance", fixture.target.address.instanceId,
       "--generation", fixture.target.address.generation, "--directory", PROJECT]
     const bytes = await readFile(join(homeDirectory(fixture.folder), "servers.json"), "utf8")
-    for (const args of [["task", ...handles, "--session", ROOT, "fixture"], ["watch", ...handles, "--session", ROOT],
+    for (const args of [["task", ...handles, "--session", ROOT, "--watch", "fixture"], ["watch", ...handles, "--session", ROOT],
       ["focus", ...handles, "--session", ROOT], ["repair-dependency", "--ledger", join(homeDirectory(fixture.folder), "servers.json"), "--dependency", "dep_fixture"]])
       await expect(main(args)).rejects.toThrow("Windows")
     expect(fixture.calls).toHaveLength(before)
@@ -1787,7 +1916,7 @@ describe("C1 managed external HTTP and generation isolation; zero server lifecyc
     const effects: WatchEffects = { probes: fixture.probes, death: async () => "unknown", build: async () => build, terminal: () => "fixture-wt.exe",
       launch: () => fixtureLaunch(scope.scratch), policy: async () => {},
       open: async () => { order.push(`open-before-prompts:${prompts()}`); return 0 }, spawn: () => { throw new Error("no runner in this fixture") },
-      sleep: async (ms) => { clock.now += ms }, now: () => clock.now, fetcher: fixture.fetcher }
+      sleep: async () => { clock.now += 120_000 }, now: () => clock.now, fetcher: fixture.fetcher }
     const connect = Target.connect
     Target.connect = async () => fixture.target
     const printed: string[] = []
@@ -1799,7 +1928,7 @@ describe("C1 managed external HTTP and generation isolation; zero server lifecyc
       const result = JSON.parse(printed[0]!)
       expect(order).toEqual(["open-before-prompts:0"])
       expect(prompts()).toBe(1)
-      expect(result.watch.unavailable).toContain("watch not acknowledged")
+      expect(result.watch.unavailable).toContain("Viewer acknowledgment not observed")
       expect(result.watch.receipt.dependencyState).toBe("lifecycle-ambiguous") // A viewer mark, not a work record.
       expect(result).toMatchObject({ admission: "accepted", delivery: "queue", generation: fixture.target.address.generation })
       expect(existsSync(fixture.ledger)).toBe(false)
@@ -1814,7 +1943,7 @@ describe("C1 managed external HTTP and generation isolation; zero server lifecyc
       const clock = { now: 1_800_000_000_000 } // The acknowledgement wait ends on this clock.
       const effects: WatchEffects = { probes: fixture.probes, death: async () => "unknown", terminal: () => "fixture-wt.exe", open: async () => 0,
         build: async () => fixtureBuild(), launch: () => fixtureLaunch(scope.scratch), policy: async () => {},
-        spawn: () => { throw new Error("no runner in this fixture") }, sleep: async (ms) => { clock.now += ms }, now: () => clock.now, fetcher: fixture.fetcher }
+        spawn: () => { throw new Error("no runner in this fixture") }, sleep: async () => { clock.now += 120_000 }, now: () => clock.now, fetcher: fixture.fetcher }
       if (failAt === "sample") fixture.state.activeFailures = 1 // Nothing is posted.
       if (failAt === "prompt") fixture.state.beforePrompt = async () => { await retiring(fixture) } // Lands; admission unknown.
       const connect = Target.connect
@@ -2000,13 +2129,27 @@ describe("state/identity carry and wait cost boundaries", () => {
   })
   test("a foreign control marker is not adopted or rewritten", async () => {
     const folder = join(scope.root, `foreign-control-${randomUUID()}`)
-    await mkdir(folder, { recursive: true })
+    await mkdir(folder, { mode: 0o700 })
+    if (process.platform === "linux") await chmod(folder, 0o700) // Exercise marker refusal, not the earlier mode check.
     const marker = join(folder, "test-root-owner.json"), bytes = JSON.stringify({ owner: "foreign", purpose: "not-public-control" })
     await writeFile(marker, bytes)
     const previous = process.env[STATE_ROOT_ENV]
     process.env[STATE_ROOT_ENV] = folder
     try {
       await expect(ensureStateRoot()).rejects.toThrow("marker")
+      expect(await readFile(marker, "utf8")).toBe(bytes)
+    } finally { previous === undefined ? delete process.env[STATE_ROOT_ENV] : process.env[STATE_ROOT_ENV] = previous }
+  })
+  linuxTest("a foreign control folder at 0755 refuses on mode before reading its marker", async () => {
+    const folder = join(scope.root, `wide-control-${randomUUID()}`)
+    await mkdir(folder, { mode: 0o755 })
+    await chmod(folder, 0o755)
+    const marker = join(folder, "test-root-owner.json"), bytes = JSON.stringify({ owner: "foreign", purpose: "not-public-control" })
+    await writeFile(marker, bytes)
+    const previous = process.env[STATE_ROOT_ENV]
+    process.env[STATE_ROOT_ENV] = folder
+    try {
+      await expect(ensureStateRoot()).rejects.toThrow("scratch root must be mode 0700: your own directory, closed to group and others")
       expect(await readFile(marker, "utf8")).toBe(bytes)
     } finally { previous === undefined ? delete process.env[STATE_ROOT_ENV] : process.env[STATE_ROOT_ENV] = previous }
   })

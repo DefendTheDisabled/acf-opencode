@@ -69,6 +69,7 @@ import { readFileSync, realpathSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { TestClock } from "effect/testing"
+import { InterlinkUserTasks } from "@opencode/core/acf/interlink/user-tasks/user-tasks"
 import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
@@ -287,7 +288,12 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     // CP-ocp-103: the plugin registers only when the service is enabled; its hook never reads the service (CP-ocp-111's
     // subagent check reads the session through the host, counted in `gets`).
     // ACF: CP-ocp-113 (C-1): a never-joined home, whose tools keep today's schemas.
-    Layer.mock(AcfInterlink.Service, { enabled: true, settings: AcfInterlink.defaults, remoteSchema: false }),
+    Layer.mock(AcfInterlink.Service, {
+      enabled: true,
+      settings: AcfInterlink.defaults,
+      remoteSchema: false,
+      userTasks: InterlinkUserTasks.disabled,
+    }),
     Layer.mock(SubagentJob.Service, {
       zero: (id) =>
         Effect.sync(() => {

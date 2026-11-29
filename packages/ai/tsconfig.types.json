@@ -8,10 +8,12 @@
   "include": [
     "example/**/*.ts",
     "test/**/*.types.ts",
+    "test/cache-anchor.test.ts",
     "test/loop.test.ts",
     "test/promise.test.ts",
     "test/testing.test.ts",
     "test/testing-media.test.ts",
+    "test/provider/cache-anchor-excluded.test.ts",
     "test/provider/checkpoint.test.ts"
   ]
 }

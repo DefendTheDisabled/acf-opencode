@@ -1,0 +1,32 @@
+name: Proposal
+description: A change you would like, before any code. A paragraph each is enough; we answer with a decision, and ask for a design write-up if one is needed.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A feature that would help OpenCode generally and doesn't depend on ACF's changes belongs upstream. Fixes to code ACF has not changed, and changes to what is sent to model providers, start here however small ([CONTRIBUTING](https://github.com/DefendTheDisabled/acf-opencode/blob/acf-main-v2/.github/CONTRIBUTING.md), "Issue first, here"). Open the pull request once this issue carries `wanted`, or `design agreed` where we ask for a design.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and evidence
+      description: What does not work or cannot be done today, who runs into it, and what shows it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: direction
+    attributes:
+      label: Direction
+      description: The change you propose, in a paragraph, and why it belongs in the fork rather than upstream.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reach
+    attributes:
+      label: Reach
+      description: |
+        What you know of how far it reaches: which design-first areas it touches (CONTRIBUTING), whether it changes upstream OpenCode's behaviour or a default, and the interfaces, data or text models read that it affects. "Unknown" is a fine answer; judging reach is our job.
+    validations:
+      required: true

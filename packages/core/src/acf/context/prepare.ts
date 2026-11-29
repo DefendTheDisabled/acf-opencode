@@ -13,6 +13,7 @@ import { LocationServiceMap } from "../../location-service-map.js"
 import { SessionStore } from "../../session/store.js"
 import { CacheHold } from "../cache-hold/service.js"
 import { CacheHoldInvalidation } from "../cache-hold/invalidation.js"
+import { resolveCacheAnchor, type CacheAnchorKey } from "./cache-anchor.js"
 import { ContextCommit } from "./commit.js"
 import { ContextFigure } from "./figure.js"
 import { ContextFloor } from "./floor.js"
@@ -39,6 +40,7 @@ export interface Attempt {
 export interface Observation {
   readonly request?: LLMRequest
   readonly rerender?: FloorOutcome
+  readonly cacheAnchor?: CacheAnchorKey
 }
 export interface Interface {
   readonly before: (input: Facts) => Effect.Effect<Reading | undefined>
@@ -129,6 +131,7 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
             sources,
           }),
         )
+        if (Option.isSome(projected) && projected.value.overTrigger === false) owners.reset(facts.sessionID, "floor")
         const f = Option.isSome(projected) ? projected.value.figure : 0
         // A figure that is not finite and positive is no figure (0, unknown); the gauge then shows upstream's.
         const figure = Number.isFinite(f) && f > 0 ? f : 0
@@ -169,6 +172,9 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
               )
             : undefined
         if (floor && floor.accepted !== "none") return { rerender: floor }
+        const cacheAnchor = Option.isSome(projected)
+          ? resolveCacheAnchor(projected.value.cacheAnchor, request.messages, sources)
+          : undefined
         const current = request.generation
         const separate = Option.isSome(projected) && projected.value.outputBudget === "separate"
         // A later fix of ignored agent.request.body must bind caps via model.limit.output or a wire override,
@@ -214,7 +220,7 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
             limit: facts.capacity.input,
             status: owners.status(state),
           })
-        return { request: fitted }
+        return cacheAnchor ? { request: fitted, cacheAnchor } : { request: fitted }
       }),
   })
 })

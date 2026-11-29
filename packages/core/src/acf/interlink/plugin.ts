@@ -7,6 +7,7 @@ import { Cause, Effect, Schema, Scope, Stream } from "effect"
 import path from "path"
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
+import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
 import { Config } from "../../config.js"
@@ -31,6 +32,7 @@ import { InterlinkReads } from "./reads.js"
 import { AcfInterlink } from "./service.js"
 import { InterlinkStatus } from "./status.js"
 import { InterlinkText } from "./text.js"
+import { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
 
 // CP-ocp-103 §2.1–§2.2: Interlink's Location hooks. When the service is disabled (any entrypoint but the managed
 // venue) this plugin registers nothing at all. In the managed venue its tools and permission defaults exist exactly
@@ -55,6 +57,24 @@ export const Input = Schema.Struct({
 })
 export type Input = typeof Input.Type
 
+/**
+ * CP-ocp-121 C5 (14.3): `Input` where this Location's `interlink.user_tasks` is on, with `user` added last and
+ * every other field's text unchanged; everywhere else `Input` is registered unchanged (C26).
+ */
+export const UserInput = Schema.Struct({
+  ...Input.fields,
+  user: Schema.optionalKey(Schema.Boolean).annotate({ description: InterlinkText.field.user }),
+})
+export type UserInput = typeof UserInput.Type
+
+/** CP-ocp-121: the reserved resource a User Task is authorized over; agent resources encode `@` as `%40`. */
+const USER = "@user"
+/**
+ * CP-ocp-121 C6 step 5.2 (§14.3): the fields that address or shape a session send, which a User Task refuses.
+ * `description` is its subject, so it is not among them.
+ */
+const sessionOnly = ["sessionID", "target_project", "agent", "model_profile", "model", "task", "delivery"] as const
+
 export const StatusInput = Schema.Struct({
   mode: Schema.optionalKey(Schema.Literals(["session", "active", "task", "report"])).annotate({
     description: InterlinkText.status.field.mode,
@@ -77,6 +97,15 @@ export const RemoteInput = Schema.Struct({
   service: Schema.optionalKey(Schema.String).annotate({ description: InterlinkText.field.service }),
 })
 export type RemoteInput = typeof RemoteInput.Type
+/**
+ * ACF: CP-ocp-113 with CP-ocp-121: where the enrolment fact is present and `interlink.user_tasks` is on, both added
+ * fields, `user` last as C5 places it; each switch alone keeps its own object above.
+ */
+export const RemoteUserInput = Schema.Struct({
+  ...RemoteInput.fields,
+  user: UserInput.fields.user,
+})
+export type RemoteUserInput = typeof RemoteUserInput.Type
 export const RemoteStatusInput = Schema.Struct({
   ...StatusInput.fields,
   mode: Schema.optionalKey(Schema.Literals(["session", "active", "task", "report", "peers"])).annotate({
@@ -137,19 +166,30 @@ export const Plugin = {
           { action: InterlinkText.parentAction, resource: "*", effect: "allow" },
         ])
         .pipe(Scope.provide(scope))
-    const state = { on: false, registration: undefined as Effect.Success<ReturnType<typeof defaults>> | undefined }
+    const state = {
+      on: false,
+      // CP-ocp-121 C26: `interlink.user_tasks`, followed through the same reloads as the switch above.
+      userTasks: false,
+      registration: undefined as Effect.Success<ReturnType<typeof defaults>> | undefined,
+    }
     const follow = Effect.gen(function* () {
-      const on = InterlinkConfig.read(yield* config.entries()).on
-      if (on === state.on) return
-      state.on = on
-      if (on) state.registration = yield* defaults()
-      const off = on ? undefined : state.registration
-      if (off !== undefined) state.registration = undefined
-      if (off !== undefined) yield* off.dispose
+      const local = InterlinkConfig.read(yield* config.entries())
+      if (local.on === state.on && local.userTasks === state.userTasks) return
+      state.userTasks = local.userTasks
+      if (local.on !== state.on) {
+        const on = local.on
+        state.on = on
+        if (on) state.registration = yield* defaults()
+        const off = on ? undefined : state.registration
+        if (off !== undefined) state.registration = undefined
+        if (off !== undefined) yield* off.dispose
+      }
       yield* ctx.tool.reload()
     })
     const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, follow)
-    state.on = InterlinkConfig.read(loaded.entries).on
+    const first = InterlinkConfig.read(loaded.entries)
+    state.on = first.on
+    state.userTasks = first.userTasks
     if (state.on) state.registration = yield* defaults()
 
     /**
@@ -163,6 +203,26 @@ export const Plugin = {
         if (origin === undefined) return
         const entries = yield* config.entries()
         const local = InterlinkConfig.read(entries)
+        // CP-ocp-121 C10: a terminal message prepared while the user follows one of this session's User Tasks is bound
+        // to that task here, once, by the stored notice the agent sees before it; the subscriber closes exactly the
+        // task named in its key. Ahead of the marker's return, so the binding does not depend on the marker.
+        if (
+          local.userTasks &&
+          origin.kind === "user" &&
+          origin.channel === AcfOrigin.channels.tui &&
+          service.userTasks.ready()
+        ) {
+          const bound = yield* service.userTasks.bound(event.sessionID)
+          if (bound !== undefined)
+            event.notices.push({
+              text: InterlinkText.notice.userTask(bound.id, bound.subject),
+              stored_notice: {
+                producer: InterlinkMarker.PRODUCER,
+                key: InterlinkUserTasks.key(event.messageID, bound.id),
+                kind: "event",
+              },
+            })
+        }
         if (!local.on || !local.marker) return
         const text = InterlinkMarker.label(origin, InterlinkMarker.userName(Config.latest(entries, "username")))
         if (text === undefined) return
@@ -243,13 +303,30 @@ export const Plugin = {
       if (!read.on) return yield* fail(InterlinkText.refusal.off(recipientID))
       if (kind === "task" && !reachable) return yield* fail(InterlinkText.refusal.noReturnTool(recipientID))
       const profile = read.identity.profile
-      if (profile.state === "unknown")
-        return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, profile.reason))
+      // P-2: an unknown profile fails closed, except a selected model none of the agent's listed profiles names, which
+      // is named by its model ID (`InterlinkIdentity.contact`).
+      const model = InterlinkIdentity.unlistedModel(read.identity)
+      if (profile.state === "unknown" && model === undefined)
+        return yield* fail(
+          InterlinkText.refusal.profileUnknown(recipientID, profile.reason, read.identity.selectedModel?.id),
+        )
       // The agent the recipient runs as: P-2 resolves an unset stored agent to its project's default (`Agent.select`).
       const agentID = read.identity.agentID ?? recipient.agent
       if (agentID === undefined) return yield* fail(InterlinkText.refusal.noDefaultAgent(recipientID))
-      const resources = InterlinkIdentity.resources(agentID, profile)
-      return { recipient, identity: read.identity, resources }
+      const resources = InterlinkIdentity.contact(agentID, read.identity)
+      // Not reached after the check above; kept so a send never asserts an empty set.
+      if (resources === undefined) return yield* fail(InterlinkText.refusal.profileUnknown(recipientID, "unlisted"))
+      // What a plain denial of the whole contact may name (`authorize`): the model, with the two resources whose rules
+      // decide whether the model is what was refused.
+      const cause =
+        model === undefined
+          ? undefined
+          : {
+              model,
+              bare: InterlinkIdentity.resource(agentID),
+              qualifier: InterlinkIdentity.modelResource(agentID, model),
+            }
+      return { recipient, identity: read.identity, resources, cause }
     })
 
     /**
@@ -282,7 +359,32 @@ export const Plugin = {
       context: Tool.Context,
       checked: Effect.Success<ReturnType<typeof target>>,
       kind: "task" | "message",
-    ) => authorizeOver(context, checked.resources, { kind, target: InterlinkIdentity.label(checked.identity) })
+    ) =>
+      authorizeOver(context, checked.resources, { kind, target: InterlinkIdentity.label(checked.identity) }).pipe(
+        // The native denial of the whole contact (the host's `Tool.Error` carries its `Permission.BlockedError`, whose
+        // message is what the session error shows). A policy's own reason is kept as it is. A plain one names the
+        // model only when the denial's own rule snapshot shows the model-ID qualifier denied and the bare agent not:
+        // a pure read of the rules it was decided on, never a further check. It stays the same typed denial.
+        Effect.catchTag("Tool.Error", (error) => {
+          const cause = checked.cause
+          if (
+            cause === undefined ||
+            !(error.error instanceof Permission.BlockedError) ||
+            error.error.reason !== undefined ||
+            Permission.evaluate(error.error.permission, cause.qualifier, error.error.rules).effect !== "deny" ||
+            Permission.evaluate(error.error.permission, cause.bare, error.error.rules).effect === "deny"
+          )
+            return Effect.fail(error)
+          const reason = InterlinkText.refusal.modelDenied(checked.recipient.id, cause.model.id)
+          const denied = new Permission.BlockedError({
+            rules: error.error.rules,
+            permission: error.error.permission,
+            resources: error.error.resources,
+            reason,
+          })
+          return Effect.fail(new ToolSchema.Error({ message: reason, error: denied }))
+        }),
+      )
 
     /**
      * §2.13 the pair-limit reset ask: native Allow once or Reject, with no `save`. Its default is ask; a configured
@@ -362,11 +464,18 @@ export const Plugin = {
       const reachable = yield* service.reachable(current).pipe(Effect.catchTag("AcfInterlink.Refused", refused))
       yield* afterAsk({ reachable, holder: current.id, label: current.id }, kind)
       const resources =
-        again.identity.profile.state === "unknown" || again.identity.agentID === undefined
+        again.identity.agentID === undefined
           ? undefined
-          : InterlinkIdentity.resources(again.identity.agentID, again.identity.profile)
+          : InterlinkIdentity.contact(again.identity.agentID, again.identity)
       if (resources === undefined || resources.join("\n") !== checked.resources.join("\n"))
-        return yield* fail(InterlinkText.refusal.changed)
+        return yield* fail(
+          // A target named by its model ID, before or after the ask: its agent, model or profile membership may be
+          // what changed.
+          InterlinkIdentity.unlistedModel(checked.identity) !== undefined ||
+            InterlinkIdentity.unlistedModel(again.identity) !== undefined
+            ? InterlinkText.refusal.contactChanged
+            : InterlinkText.refusal.changed,
+        )
       return again.identity
     })
 
@@ -575,6 +684,51 @@ export const Plugin = {
       })
     })
 
+    /**
+     * CP-ocp-121 C8a: a User Task's result. No `kind`, `recipient` or `acf_interlink`, so B5's sent-row branch and its
+     * view refresh hint (`util/interlink-sent.ts`, `client/src/solid/interlink.ts`) do not take it for a session send.
+     */
+    const userResult = (id: string, action: "sent" | "closed", text: string) => ({
+      output: text,
+      content: text,
+      metadata: { title: "User Task", user_task: { id, action } },
+    })
+
+    /**
+     * CP-ocp-121 C6 step 5: a task to the user. It needs the field rules, the sender's switch, the `interlink` permission
+     * over `@user` (native semantics: an allow passes, a configured ask asks, a deny refuses without asking) and the
+     * shared per-turn cap. No pair limit and no reset ask: a User Task has no reply loop.
+     */
+    const sendUserTask = Effect.fnUntraced(function* (
+      input: RemoteUserInput,
+      context: Tool.Context,
+      caller: SessionSchema.Info,
+      sender: AcfInterlink.SenderRef,
+    ) {
+      if (input.kind !== "task") return yield* fail(InterlinkText.refusal.userKind)
+      // ACF: CP-ocp-113: `service` addresses a session on another service, so a User Task refuses it like the rest.
+      const fields = [...sessionOnly, "service" as const].filter((field) => input[field] !== undefined)
+      if (fields.length > 0) return yield* fail(InterlinkText.refusal.userFields(fields))
+      // `prompt` is the explanation the user opens the task to read; a title in `description` cannot stand in for it,
+      // so a prompt of only whitespace is refused like an empty one, whatever `description` says.
+      if (input.prompt === undefined || input.prompt.trim().length === 0)
+        return yield* fail(InterlinkText.refusal.prompt)
+      yield* senderOn(caller)
+      if (!(yield* contactable(context, [USER]))) return yield* fail(InterlinkText.refusal.userDenied)
+      yield* authorizeOver(context, [USER], { kind: "task", target: "the user" })
+      const perTurn = (yield* limitsOf(context)).perTurn ?? service.settings.perTurn
+      const sent = yield* service.userTasks.send({
+        ref: sender,
+        identity: sender.identity,
+        // §14.3: a long subject is cut, not refused; a refusal costs a retry, and the retry becomes the pointer.
+        subject: AcfUserTasks.subject(input),
+        perTurn,
+      })
+      if (sent.type === "per-turn") return yield* fail(InterlinkText.refusal.perTurn(sent.limit))
+      if (sent.type === "gone") return yield* fail(InterlinkText.refusal.userGone)
+      return userResult(sent.id, "sent", InterlinkText.receipt.userTask(sent.id))
+    })
+
     /** §2.4: a task that starts a new top-level session. The sender check (§2.3 step 1.1) has already run. */
     const startSession = Effect.fnUntraced(function* (
       input: Input & { target_project: string; prompt: string },
@@ -720,7 +874,7 @@ export const Plugin = {
       return yield* accepted(receipt, context.sessionID, `${read.agent.id} (new session ${receipt.recipient})`)
     })
 
-    const execute = Effect.fnUntraced(function* (given: RemoteInput, context: Tool.Context) {
+    const execute = Effect.fnUntraced(function* (given: RemoteUserInput, context: Tool.Context) {
       let input = given
       const ref = { sessionID: context.sessionID, messageID: context.messageID, callID: context.id }
       // L-076: a re-executed tool call finds the row its first execution wrote, and finishes that admission.
@@ -732,6 +886,11 @@ export const Plugin = {
       // ACF: CP-ocp-113 (L-076): the outbox item this call's first execution wrote; nothing is written or sent again.
       const remoteEarlier = yield* service.remoteByCall(ref)
       if (remoteEarlier !== undefined) return remoteResult(remoteEarlier, context.sessionID)
+      // CP-ocp-121 C6 step 1: a re-executed User Task call returns its first receipt, before the cap is checked.
+      if (input.user === true) {
+        const prior = yield* service.userTasks.byCall(ref)
+        if (prior !== undefined) return userResult(prior.id, "sent", InterlinkText.receipt.userTask(prior.id))
+      }
       const caller = yield* service.session(context.sessionID)
       if (caller === undefined) return yield* fail(InterlinkText.refusal.unknown(context.sessionID))
       // §2.9: a mechanism rule, checked before any permission evaluation, whatever the rules say.
@@ -750,10 +909,27 @@ export const Plugin = {
       }
 
       if (input.cancel !== undefined) {
-        const extra = (["kind", "sessionID", "task", "delivery", "description", ...creation] as const).filter(
+        // A cancel that also names a session, a task, a delivery or a new session's fields could be read as a send
+        // as well, so it is refused, naming those fields. description, kind and user change nothing a cancel does,
+        // and models add them unprompted: they are ignored.
+        const ambiguous = (["sessionID", "task", "delivery", ...creation] as const).filter(
           (field) => input[field] !== undefined,
         )
-        if (extra.length > 0) return yield* fail(InterlinkText.refusal.cancelAlone)
+        if (ambiguous.length > 0) return yield* fail(InterlinkText.refusal.cancelAlone(ambiguous))
+        // CP-ocp-121 C6 step 4: a User Task of this session's is closed here; any other ID goes on to the peer cancel.
+        const own = yield* service.userTasks.get(input.cancel)
+        if (own !== undefined) {
+          if (own.row.sender_session !== context.sessionID)
+            return yield* fail(InterlinkText.refusal.notCaller(input.cancel))
+          const closed = yield* service.userTasks.close(own.row.id, context.sessionID)
+          return userResult(
+            own.row.id,
+            "closed",
+            closed.type === "closed"
+              ? InterlinkText.receipt.userClosed(own.row.id)
+              : InterlinkText.receipt.alreadyClosed(own.row.id, closed.state),
+          )
+        }
         // ACF: CP-ocp-113 (K 3.6 at A): a cancel of this session's own outbox task, whatever its switch says.
         const remoteCancel = yield* service
           .remoteCancel(context.sessionID, input.cancel as AcfInterlink.ID, input.prompt)
@@ -781,6 +957,9 @@ export const Plugin = {
           receipt,
         })
       }
+
+      // CP-ocp-121 C6 step 5: a User Task returns here, before the session send's defaults and gates.
+      if (input.user === true) return yield* sendUserTask(input, context, caller, sender)
 
       const kind = input.kind ?? "message"
       if (input.prompt === undefined || input.prompt.length === 0) return yield* fail(InterlinkText.refusal.prompt)
@@ -1093,16 +1272,17 @@ export const Plugin = {
     const status = Effect.fnUntraced(function* (input: RemoteStatusInput, context: Tool.Context) {
       const caller: InterlinkStatus.Caller = {
         sessionID: context.sessionID,
-        // The bare agent for a cold target; the full set, `#alias` included, once its profile is read (§2.7, A1-01).
-        // A session whose agent is not known is not visible: there is nothing to judge it on.
-        visible: (agent, profile) =>
+        // The bare agent for a cold target; once its profile is read, the set a send would assert, `#alias` or
+        // `#<model ID>` included (§2.7, A1-01). A session whose agent is not known is not visible: there is nothing to
+        // judge it on.
+        visible: (agent, identity) =>
           agent === undefined
             ? Effect.succeed(false)
             : contactable(
                 context,
-                profile === undefined
-                  ? [InterlinkIdentity.resource(agent)]
-                  : InterlinkIdentity.resources(agent, profile),
+                (identity === undefined ? undefined : InterlinkIdentity.contact(agent, identity)) ?? [
+                  InterlinkIdentity.resource(agent),
+                ],
               ),
       }
       const done = (text: string) => ({ output: text, content: text, metadata: { title: "session_status" } })
@@ -1164,15 +1344,27 @@ export const Plugin = {
 
     yield* ctx.tool.transform((editor) => {
       if (!state.on) return
-      editor.add({
-        name: InterlinkText.name,
-        options: { permission: InterlinkText.action, codemode: false },
-        // ACF: CP-ocp-113 (C-1): the remote fields and paragraph for the whole boot where the enrolment fact is present.
-        description: service.remoteSchema ? InterlinkText.withCatalog([], true) : InterlinkText.description,
-        input: service.remoteSchema ? RemoteInput : Input,
-        output: Schema.String,
-        execute: (input: RemoteInput, context: Tool.Context) => execute(input, context),
-      })
+      // ACF: CP-ocp-113 (C-1): the remote fields and paragraph for the whole boot where the enrolment fact is present.
+      const description = service.remoteSchema ? InterlinkText.withCatalog([], true) : InterlinkText.description
+      // CP-ocp-121 C26: `UserInput` only where User Tasks are on; elsewhere the definition is today's, byte for byte.
+      if (state.userTasks)
+        editor.add({
+          name: InterlinkText.name,
+          options: { permission: InterlinkText.action, codemode: false },
+          description,
+          input: service.remoteSchema ? RemoteUserInput : UserInput,
+          output: Schema.String,
+          execute: (input: RemoteUserInput, context: Tool.Context) => execute(input, context),
+        })
+      else
+        editor.add({
+          name: InterlinkText.name,
+          options: { permission: InterlinkText.action, codemode: false },
+          description,
+          input: service.remoteSchema ? RemoteInput : Input,
+          output: Schema.String,
+          execute: (input: RemoteInput, context: Tool.Context) => execute(input, context),
+        })
       editor.add({
         name: InterlinkText.statusName,
         options: { permission: InterlinkText.action, codemode: false },

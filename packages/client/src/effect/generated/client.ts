@@ -111,6 +111,8 @@ import type {
   ExperimentalSessionInstructionsEntryRemoveOutput,
   ExperimentalSessionLogInput,
   ExperimentalSessionLogOutput,
+  ExperimentalSessionInterruptOwnInput,
+  ExperimentalSessionInterruptOwnOutput,
   MessageListInput,
   MessageListOutput,
   ModelListInput,
@@ -187,6 +189,9 @@ import type {
   ExperimentalInterlinkViewOutput,
   ExperimentalInterlinkContactsInput,
   ExperimentalInterlinkContactsOutput,
+  ExperimentalInterlinkUserTasksOutput,
+  ExperimentalInterlinkUserTaskFollowInput,
+  ExperimentalInterlinkUserTaskFollowOutput,
   FormListInput,
   FormListOutput,
   PermissionRequestListInput,
@@ -906,6 +911,15 @@ const EndpointExperimentalSessionLog = (raw: RawClient["server.session"]) => (in
     ),
   )
 
+const EndpointExperimentalSessionInterruptOwn =
+  (raw: RawClient["server.session"]) => (input: ExperimentalSessionInterruptOwnInput) =>
+    preserveEffect<ExperimentalSessionInterruptOwnOutput>()(
+      raw["session.interruptOwn"]({
+        params: { sessionID: input["sessionID"] },
+        query: { resume: input["resume"] },
+      }).pipe(Effect.mapError(mapClientError)),
+    )
+
 const adaptGroupExperimentalSession = (raw: RawClient["server.session"]) => ({
   stats: EndpointExperimentalSessionStats(raw),
   import: EndpointExperimentalSessionImport(raw),
@@ -921,6 +935,7 @@ const adaptGroupExperimentalSession = (raw: RawClient["server.session"]) => ({
     },
   },
   log: EndpointExperimentalSessionLog(raw),
+  interruptOwn: EndpointExperimentalSessionInterruptOwn(raw),
 })
 
 const EndpointMessageList = (raw: RawClient["server.message"]) => (input: MessageListInput) =>
@@ -1312,9 +1327,22 @@ const EndpointExperimentalInterlinkContacts =
       raw["interlink.contacts"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError)),
     )
 
+const EndpointExperimentalInterlinkUserTasks = (raw: RawClient["server.interlink"]) => () =>
+  preserveEffect<ExperimentalInterlinkUserTasksOutput>()(
+    raw["interlink.userTasks"]({}).pipe(Effect.mapError(mapClientError)),
+  )
+
+const EndpointExperimentalInterlinkUserTaskFollow =
+  (raw: RawClient["server.interlink"]) => (input: ExperimentalInterlinkUserTaskFollowInput) =>
+    preserveEffect<ExperimentalInterlinkUserTaskFollowOutput>()(
+      raw["interlink.userTaskFollow"]({ params: { id: input["id"] } }).pipe(Effect.mapError(mapClientError)),
+    )
+
 const adaptGroupExperimentalInterlink = (raw: RawClient["server.interlink"]) => ({
   view: EndpointExperimentalInterlinkView(raw),
   contacts: EndpointExperimentalInterlinkContacts(raw),
+  userTasks: EndpointExperimentalInterlinkUserTasks(raw),
+  userTaskFollow: EndpointExperimentalInterlinkUserTaskFollow(raw),
 })
 
 const EndpointFormList = (raw: RawClient["server.form"]) => (input?: FormListInput) =>

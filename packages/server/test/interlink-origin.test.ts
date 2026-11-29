@@ -19,7 +19,11 @@ const managed = { onListen: () => Effect.succeed(Effect.void) }
 type Client = (headers?: Record<string, string>) => ReturnType<typeof OpenCode.make>
 
 /** Starts the server for the body, managed or standalone; the body makes clients that send the headers it names. */
-const serve = <A>(root: string, mode: "managed" | "standalone", body: (client: Client) => Promise<A>) =>
+const serve = <A>(
+  root: string,
+  mode: "managed" | "standalone",
+  body: (client: Client, baseUrl: string) => Promise<A>,
+) =>
   Effect.gen(function* () {
     const scope = yield* Scope.make()
     const server = yield* ServerProcess.start<never, never>(
@@ -35,9 +39,10 @@ const serve = <A>(root: string, mode: "managed" | "standalone", body: (client: C
       },
       mode === "managed" ? managed : undefined,
     ).pipe(Scope.provide(scope))
+    const baseUrl = HttpServer.formatAddress(server.address)
     const client: Client = (extra = {}) =>
       OpenCode.make({
-        baseUrl: HttpServer.formatAddress(server.address),
+        baseUrl,
         fetch: Object.assign(
           (input: string | URL | Request, init?: RequestInit) => {
             const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
@@ -48,7 +53,7 @@ const serve = <A>(root: string, mode: "managed" | "standalone", body: (client: C
           { preconnect: fetch.preconnect },
         ),
       })
-    return yield* Effect.promise(() => body(client)).pipe(Effect.ensuring(Scope.close(scope, Exit.void)))
+    return yield* Effect.promise(() => body(client, baseUrl)).pipe(Effect.ensuring(Scope.close(scope, Exit.void)))
   })
 
 type Stored = { session: string; text: string; metadata?: Record<string, unknown> }
@@ -118,6 +123,9 @@ it.live("managed, Interlink on in the session's own Location: the server records
       await prompt({ "x-acf-client": "tui" }, "typed in the terminal")
       await prompt({}, "from a program")
       await prompt({ "x-acf-client": "something-else" }, "from an unknown client")
+      // ACF: OpenCode's command line (`opencode run`, a start-up message) and an older Mini's unknown name.
+      await prompt({ "x-acf-client": "command-line" }, "from the command line")
+      await prompt({ "x-acf-client": "mini-old" }, "from an older mini")
       await prompt(
         { "x-acf-client": "interlink-cli", "x-acf-from": encodeURIComponent("partner-opus@opencode-pr:ses_é") },
         "script with a claim",
@@ -151,8 +159,14 @@ it.live("managed, Interlink on in the session's own Location: the server records
     expect(at(tui)).toEqual({ kind: "user", channel: "tui" })
     expect(tui.metadata?.model).toEqual(kept.model)
     expect((tui.metadata?.acf as Record<string, unknown>).other).toBe("kept")
+    // The terminal's own route, which Mini's typed input also sends, is exactly these keys: the maintainers' desk
+    // accepts a user row's go only from this shape.
+    expect(Object.keys(originOf(tui)!).sort()).toEqual(["at", "channel", "kind"])
     expect(at(find(root, "from a program"))).toEqual({ kind: "unknown", channel: "api" })
     expect(at(find(root, "from an unknown client"))).toEqual({ kind: "unknown", channel: "api" })
+    // The client's own `user` origin is replaced on these too.
+    expect(at(find(root, "from the command line"))).toEqual({ kind: "unknown", channel: "command-line" })
+    expect(at(find(root, "from an older mini"))).toEqual({ kind: "unknown", channel: "api" })
     expect(at(find(root, "script with a claim"))).toEqual({
       kind: "agent",
       channel: "interlink-cli",
@@ -252,9 +266,12 @@ it.live("a command's invocation carries its origin with the command named, throu
     yield* serve(root, "managed", async (client) => {
       const session = await client().session.create({ location: { directory: path.join(root, "project") } })
       const tui = client({ "x-acf-client": "tui" })
+      // ACF CP-ocp-104 2.1: a start-up command the terminal or Mini sends by itself names OpenCode's command line.
+      const line = client({ "x-acf-client": "command-line" })
       for (const api of ["effect", "promise"]) {
         await tui.session.command({ sessionID: session.id, name: `${api}-forward`, text: "from the terminal" })
         await client().session.command({ sessionID: session.id, name: `${api}-forward`, text: "from a program" })
+        await line.session.command({ sessionID: session.id, name: `${api}-forward`, text: "from the command line" })
         await tui.session.command({ sessionID: session.id, name: `${api}-drop`, text: "from the terminal" })
       }
     })
@@ -269,9 +286,41 @@ it.live("a command's invocation carries its origin with the command named, throu
         channel: "api",
         via: `${api}-forward`,
       })
+      const commandLine = originOf(find(root, `${api} forwarded from the command line`))
+      expect(commandLine).toMatchObject({ kind: "unknown", channel: "command-line", via: `${api}-forward` })
+      expect(Object.keys(commandLine ?? {}).sort()).toEqual(["at", "channel", "kind", "via"])
       // A plugin command that does not forward it admits with no origin: plugin input is never stamped (§2.1).
       expect(find(root, `${api} dropped from the terminal`).metadata).toBeUndefined()
     }
+  }),
+)
+
+it.live("CP124 an HTTP stored-notice write cannot claim the local plugin's writer identity", () =>
+  Effect.gen(function* () {
+    const root = (yield* tmpdirScoped("oc-notice-http-")).path
+    const plugin = path.join(import.meta.dir, "fixture", "origin-plugins", "promise")
+    yield* setup(root, { project: { plugins: [plugin] } })
+    yield* serve(root, "standalone", async (client, baseUrl) => {
+      const api = client()
+      const session = await api.session.create({ location: { directory: path.join(root, "project") } })
+      const source = process.platform === "win32" ? plugin.toLowerCase() : plugin
+      const response = await fetch(`${baseUrl}/api/session/${session.id}/synthetic`, {
+        method: "POST",
+        headers: { authorization: `Basic ${btoa("opencode:secret")}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          text: "HTTP notice stays waiting",
+          metadata: { stored_notice: { producer: "origin-promise", key: "from-http", kind: "event" } },
+          writer: { pluginID: "origin-promise", source },
+        }),
+      })
+      expect(response.status).toBe(200)
+      const result = (await response.json()) as { data: { id: string } }
+      expect(result.data.id).toMatch(/^msg_/)
+      await api.session.command({ sessionID: session.id, name: "promise-withdraw-notice", text: result.data.id })
+    })
+    expect(find(root, "HTTP notice stays waiting").metadata?.stored_notice).toMatchObject({ key: "from-http" })
+    expect(find(root, "plugin withdrawal: ").text).toBe("plugin withdrawal: not-owner; own: withdrawn")
+    expect(stored(root).some((row) => row.text === "local plugin owns this notice")).toBe(false)
   }),
 )
 
@@ -304,6 +353,13 @@ it.live("managed, Interlink and its marker on: labels by route; the user name fo
       await send({ "x-acf-client": "interlink-cli" }, "script, no claim")
       await send({ "x-acf-client": "tui" }, "typed where the marker is off", quiet.id)
       await tui.session.command({ sessionID: session.id, name: "effect-forward", text: "via a command" })
+      // ACF CP-ocp-104 2.1: what OpenCode's command line sends by itself, as a prompt and as a command.
+      await send({ "x-acf-client": "command-line" }, "a start-up message")
+      await client({ "x-acf-client": "command-line" }).session.command({
+        sessionID: session.id,
+        name: "effect-forward",
+        text: "a start-up command",
+      })
       // The partial PATCH: an empty one writes nothing; a blank name is refused; a name is written.
       const configured = client({ "x-opencode-directory": encodeURIComponent(project) })
       await configured.experimental.config.update({})
@@ -336,6 +392,14 @@ it.live("managed, Interlink and its marker on: labels by route; the user name fo
     ])
     expect(labels(find(root, "script, no claim"))).toEqual([
       expect.stringMatching(new RegExp(`^\\[Interlink message via script, sender not given · ${at}\\]$`)),
+    ])
+    expect(labels(find(root, "a start-up message"))).toEqual([
+      expect.stringMatching(new RegExp(`^\\[From OpenCode's command line, sender not identified · ${at}\\]$`)),
+    ])
+    expect(labels(find(root, "effect forwarded a start-up command"))).toEqual([
+      expect.stringMatching(
+        new RegExp(`^\\[From OpenCode's command line, sender not identified · ${at} · /effect-forward\\]$`),
+      ),
     ])
     expect(labels(find(root, "typed where the marker is off"))).toEqual([])
     expect(labels(find(root, "effect forwarded via a command"))).toEqual([

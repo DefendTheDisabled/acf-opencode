@@ -12,6 +12,11 @@ import crypto from "node:crypto"
 import { spawn } from "node:child_process"
 import { Database } from "bun:sqlite"
 
+declare global {
+  /** Set by a fixture build's forwarded --preload, so a record shows whether it ran. */
+  var acfFixturePreload: boolean | undefined
+}
+
 const start = process.cwd()
 const entry = path.resolve(process.argv[1])
 const root = path.resolve(path.dirname(entry), "..", "..", "..")
@@ -34,7 +39,7 @@ const record = (kind: string, extra: Record<string, unknown> = {}) => {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => /^(XDG_|OPENCODE|HOME$|USERPROFILE$|APPDATA$|LOCALAPPDATA$|TEMP$|TMP$|TMPDIR$|HUSKY$|ACF_|ICM_|GIT_|HTTPS?_PROXY$|ALL_PROXY$|NO_PROXY$)/i.test(key)),
   )
-  const preloaded = Reflect.get(globalThis, "acfFixturePreload") === true
+  const preloaded = globalThis.acfFixturePreload === true
   fs.writeFileSync(file, JSON.stringify({ name, kind, pid: process.pid, argv: process.argv, execArgv: process.execArgv, cwd: process.cwd(), preloaded, env, names: Object.keys(process.env), ...extra }))
 }
 const xdg = (variable: string, fallback: string[]) => path.join(process.env[variable] ?? path.join(os.homedir(), ...fallback), "opencode")
@@ -213,6 +218,11 @@ async function main() {
         console.error(error.message)
         process.exit(1)
       }
+    }
+    // stop: "refuse" stands for OpenCode's stop when it cannot confirm the listening process (Linux without lsof).
+    if (args[1] === "stop" && control().stop === "refuse") {
+      console.error("fixture: could not confirm which process listens on the service's port; the service was not stopped")
+      process.exit(1)
     }
     if (args[1] === "stop") return stop().then(() => process.exit(0))
     // As OpenCode's settings commands do for a port or password: stop whatever is registered, without identifying it.

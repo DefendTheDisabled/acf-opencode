@@ -1,2 +1,8 @@
 // ACF (CP-ocp-118): marks that a forwarded --preload ran.
-Reflect.set(globalThis, "acfSelfCommandPreload", true)
+declare global {
+  var acfSelfCommandPreload: boolean | undefined
+}
+
+globalThis.acfSelfCommandPreload = true
+
+export {}

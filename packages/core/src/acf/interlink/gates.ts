@@ -30,18 +30,29 @@ export const make = (base: InterlinkBase.Part, readPart: InterlinkReads.Part) =>
      * messages that were not refused) whose issuing assistant row comes after that marker, by transcript position.
      * Before the table exists nothing was ever sent, so only the marker is read.
      */
-    const turnOf = (sender: SessionID) => {
+    const turnOf = (sender: SessionID, options?: { readonly userTable?: boolean }) => {
       const idle = db
         .select({ seq: sql<number>`max(${SessionMessageTable.seq})` })
         .from(SessionMessageTable)
         .where(and(eq(SessionMessageTable.session_id, sender), eq(SessionMessageTable.type, "idle")))
-      if (!state.ready)
+      // CP-ocp-121 C7: User Tasks share the cap, counted after the same marker. A User Task send passes `userTable`
+      // from inside its own transaction, which has just created the table, so it counts whatever the flag says.
+      const counting = options?.userTable === true || state.userReady
+      const users = counting
+        ? sql`(SELECT count(*) FROM _acf_user_task ut JOIN session_message um ON um.id = ut.sender_message AND um.session_id = ut.sender_session WHERE ut.sender_session = ${sender} AND um.seq > coalesce((${idle}), -1))`
+        : sql`0`
+      if (!state.ready && !counting)
         return idle.get().pipe(
           Effect.orDie,
           Effect.map((result) => ({ idle: result?.seq ?? null, count: 0 })),
         )
+      if (!state.ready)
+        return db.all<{ idle: number | null; count: number }>(sql`SELECT (${idle}) AS idle, ${users} AS count`).pipe(
+          Effect.orDie,
+          Effect.map((rows) => ({ idle: rows[0]?.idle ?? null, count: rows[0]?.count ?? 0 })),
+        )
       return db
-        .select({ idle: sql<number | null>`(${idle})`, count: sql<number>`count(*)` })
+        .select({ idle: sql<number | null>`(${idle})`, count: sql<number>`count(*) + ${users}` })
         .from(Table)
         .innerJoin(
           SessionMessageTable,

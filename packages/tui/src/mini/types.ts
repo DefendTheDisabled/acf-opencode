@@ -25,6 +25,7 @@ import type { Config } from "../config"
 import type { Todo } from "../util/todo"
 import type { CliRenderer } from "@opentui/core"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
+import type { AcfOrigin } from "@opencode/schema/acf-origin"
 import type { ProfileAgent, ProfileModel } from "@opencode/client/profile-selection"
 
 export type RunFilePart = {
@@ -90,6 +91,11 @@ export type RunPrompt = {
     arguments: string
     source?: string
   }
+  /**
+   * ACF CP-ocp-104 2.1: set on the start-up message (`opencode mini <text>` or piped input), which no one typed into
+   * the composer: its request names OpenCode's command line instead of the terminal.
+   */
+  origin?: typeof AcfOrigin.channels.command
 }
 
 export type FooterQueuedPrompt = {
@@ -325,6 +331,11 @@ export type FooterSubagentTab = {
   description: string
   status: "running" | "completed" | "cancelled" | "error"
   background?: boolean
+  /**
+   * ACF: CP-ocp-122. The parent's latest call on this subagent: `waited` while the call runs (it ends with the parent's
+   * interrupt), `outlasting` once it returned while the subagent ran on. Unset without such a call.
+   */
+  call?: "waited" | "outlasting"
   title?: string
 }
 

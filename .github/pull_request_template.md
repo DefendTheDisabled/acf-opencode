@@ -1,36 +1,53 @@
-### Issue for this PR
+<!--
+Headings are the elements of ACF's contribution policy (section 5) plus this fork's own. Fill in those that apply,
+and delete the rest. Lead with the bottom line.
+Rules: .github/CONTRIBUTING.md and the policy it links.
+-->
 
-Closes #
+### What and why
 
-### Type of change
+Issue: #
 
-- [ ] Bug fix
-- [ ] New feature
-- [ ] Refactor / code improvement
-- [ ] Documentation
+### Changes
 
-### What does this PR do?
+### Verification
 
-Please provide a description of the issue, the changes you made to fix it, and why they work. It is expected that you understand why your changes work and if you do not understand why at least say as much so a maintainer knows how much to value the PR.
+<!--
+OS and version, Bun version. For each package: the command, and pass / fail / skip.
+Name every failing test and whether the README's "Platform status" lists it.
+Windows and Linux for changes to paths, shells, file locking, links or processes; say if you could run only one.
+Anything you couldn't run.
+-->
 
-**If you paste a large clearly AI generated description here your PR may be IGNORED or CLOSED!**
+### The fix's test
 
-### How did you verify your code works?
+<!-- Bug fixes: how you saw the new test fail without the fix. -->
 
-### Visual
+### What must still hold
 
-_Optional, for user-facing changes: a small looping animated SVG (240×72) of the change, shown in the desktop app's "What's new in beta". Replace the block below or delete this section._
+<!--
+The behaviour your change could affect, each with its check, or "unknown".
+Upstream OpenCode's behaviour: unchanged, or changed with its switch and default, the test showing it is unchanged
+with the switch off, and its row in ACF-CHANGES.md.
+-->
 
-```svg
-```
+### Cost when nothing fails
 
-### Screenshots / recordings
+<!-- For code that runs in every session, request or turn: tokens, latency, memory. -->
 
-_If this is a UI change, please include a screenshot or recording._
+### Screen captures
 
-### Checklist
+<!-- Terminal UI changes: before and after. -->
 
-- [ ] I have tested my changes locally
-- [ ] I have not included unrelated changes in this PR
+### Provenance
 
-_If you do not follow this template your PR will be automatically rejected._
+<!-- Third-party material, with source, revision and licence; or "no known third-party material" after checking. -->
+
+### How it was made
+
+<!-- What agents did, with the model family or ID where known; any review and what it changed; or "by hand". -->
+
+### Confirmation
+
+- [ ] I have the right to contribute this under the MIT licence, and I stand behind it, including any part an agent
+      wrote.

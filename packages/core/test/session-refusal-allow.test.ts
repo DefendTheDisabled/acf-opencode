@@ -1,5 +1,5 @@
 // CP-ocp-075 T-3: retain the ede71 ACF-tail golden AND compare native-common bytes captured at pure 9bbb.
-// Old ACF capture mode requires ALL product files restored to ede71dcb74, not a native baseline or alias.
+// Old ACF capture mode requires ALL product files restored to c851dd742d, not a native baseline or alias.
 // Native expected bytes are captured externally; this candidate never emits its native golden.
 // Executable closures are not serialized; all LLMRequest.input data and complete lowered bodies are compared.
 import { expect } from "bun:test"
@@ -30,7 +30,7 @@ import { DateTime, Effect, Schema } from "effect"
 import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
 
-const BASE = "ede71dcb74"
+const BASE = "c851dd742d"
 const NATIVE = "9bbb8ce18c80f099e0e448775f59d965ead40a21"
 const capture = process.env.CP075_ALLOW_CAPTURE
 const emitting = capture !== undefined

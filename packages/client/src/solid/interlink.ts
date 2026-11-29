@@ -1,6 +1,30 @@
 import type { OpenCodeEvent } from "../promise/index.js"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 
+/**
+ * CP-ocp-121 C16: whether an event should refresh the User Task list. A change to a User Task, a reconnect, and any
+ * archive or unarchive always do: an unarchived session may hold tasks the list does not. A rename, move, delete or
+ * committed undo does for a session the list holds, and for any session while the list's contents are not yet known
+ * or its read is in flight, since that read may have captured a task the event has just removed.
+ */
+export function userTaskRefresh(event: OpenCodeEvent, listed: (sessionID: string) => boolean, unsettled: boolean) {
+  if (
+    event.type === "interlink.user_tasks.changed" ||
+    event.type === "server.connected" ||
+    event.type === "session.archived" ||
+    event.type === "session.unarchived"
+  )
+    return true
+  if (
+    event.type === "session.renamed" ||
+    event.type === "session.moved" ||
+    event.type === "session.deleted" ||
+    event.type === "session.revert.committed"
+  )
+    return unsettled || listed(event.data.sessionID)
+  return false
+}
+
 /** Existing committed events only. Tool receipts are independent of the optional loaded transcript projection. */
 export function interlinkSessions(event: OpenCodeEvent): readonly string[] {
   if (event.type === "session.tool.success") {

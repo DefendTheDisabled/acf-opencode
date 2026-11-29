@@ -53,6 +53,7 @@ import {
   saveDraft,
   takeDraft,
 } from "./draft-stash"
+import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Skill } from "@opencode/schema/skill"
 import { computePromptTraits } from "../../prompt/traits"
 import { expandPastedTextPlaceholders, expandTrackedPastedText } from "../../prompt/part"
@@ -62,7 +63,7 @@ import { type AutocompleteOption, type AutocompleteRef, Autocomplete } from "./a
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
-import { needsInterruptConfirmation } from "../../util/session-interrupt"
+import { interruptStep, needsInterruptConfirmation } from "../../util/session-interrupt"
 import { createColors, createFrames } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
 import { DialogIntegration } from "../dialog-integration"
@@ -109,6 +110,13 @@ export type PromptProps = {
   }
 }
 
+/**
+ * ACF CP-ocp-104 2.1: the route of text the composer sends without anyone pressing Enter on it: OpenCode's command line
+ * for the `--prompt` start-up message and its resends, or an unidentified program's for any other resend. Only a composer
+ * submission names the terminal.
+ */
+export type PromptOrigin = typeof AcfOrigin.channels.command | typeof AcfOrigin.channels.api
+
 export type PromptRef = {
   focused: boolean
   current: PromptInfo
@@ -118,7 +126,11 @@ export type PromptRef = {
   reset(): void
   blur(): void
   focus(): void
-  submit(): void
+  /**
+   * Submit the composer's text. ACF CP-ocp-104 2.1: `origin` names the route of text sent without anyone pressing
+   * Enter on it (PromptOrigin); without one, the text keeps the terminal's route.
+   */
+  submit(origin?: PromptOrigin): void
 }
 
 const DRAFT_RETENTION_MIN_CHARS = 20
@@ -131,6 +143,8 @@ function randomIndex(count: number) {
 
 export function PromptInterruptStatus(props: {
   armed: boolean
+  /** ACF CP-ocp-122: the next press stops the subagents still running under an idle session. */
+  subagents?: boolean
   /** ACF CP-ocp-070: session.interrupt's configured key, "" when it has none; upstream's text named Esc whatever it was. */
   shortcut?: string
   animations?: boolean
@@ -165,6 +179,7 @@ export function PromptInterruptStatus(props: {
       {props.shortcut === "" ? "" : `${props.shortcut ?? "esc"} `}
       <span style={{ fg: props.armed ? armedColor() : props.subdued }}>
         {props.armed ? "again to interrupt" : "interrupt"}
+        {props.subagents ? " subagents" : ""}
       </span>
     </text>
   )
@@ -236,6 +251,8 @@ export function Prompt(props: PromptProps) {
   const dialog = useDialog()
   const toast = useToast()
   const status = createMemo(() => data.session.status(props.sessionID ?? ""))
+  // ACF CP-ocp-122: what the interrupt key does next; the hint and the request follow it.
+  const step = createMemo(() => (props.sessionID ? interruptStep(data.session, props.sessionID) : "branch"))
   const history = usePromptHistory()
   const stash = usePromptStash()
   const keymap = Keymap.use()
@@ -534,7 +551,7 @@ export function Prompt(props: PromptProps) {
         run: () => openImagePreview(0),
       },
       {
-        title: "Interrupt session",
+        title: step() === "subagents" ? "Interrupt subagents" : "Interrupt session",
         name: "session.interrupt",
         category: "Session",
         palette: undefined,
@@ -565,12 +582,16 @@ export function Prompt(props: PromptProps) {
 
           if (store.interrupt >= 2) {
             // A stop that fails, a branch stop included, is shown rather than left looking successful (CP-ocp-066).
-            void client.api.session
-              .interrupt({
-                sessionID: props.sessionID,
-                resume: true,
-              })
-              .catch((error) => toast.show({ title: "Stop failed", message: errorMessage(error), variant: "error" }))
+            // ACF CP-ocp-122: while subagents that would outlast it run under the busy session, the session alone.
+            // Read now, not from the memo: whether a transcript is current is not tracked reactively.
+            const input = { sessionID: props.sessionID, resume: true }
+            void (
+              interruptStep(data.session, props.sessionID) === "session"
+                ? client.api.experimental.session.interruptOwn(input)
+                : client.api.session.interrupt(input)
+            ).catch((error) =>
+              toast.show({ title: "Interrupt failed", message: errorMessage(error), variant: "error" }),
+            )
             setStore("interrupt", 0)
           }
           dialog.clear()
@@ -745,8 +766,8 @@ export function Prompt(props: PromptProps) {
     reset() {
       resetComposer()
     },
-    submit() {
-      void submit()
+    submit(origin) {
+      void submit("steer", origin)
     },
   }
 
@@ -1206,7 +1227,7 @@ export function Prompt(props: PromptProps) {
   })
 
   let submitting = false
-  async function submit(delivery: SessionInbox.Delivery = "steer") {
+  async function submit(delivery: SessionInbox.Delivery = "steer", origin?: PromptOrigin) {
     if (disabled()) return false
     // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
     // input's native onSubmit racing another dispatch). Without this guard,
@@ -1217,13 +1238,15 @@ export function Prompt(props: PromptProps) {
     if (submitting) return false
     submitting = true
     try {
-      return await submitInner(delivery)
+      return await submitInner(delivery, origin)
     } finally {
       submitting = false
     }
   }
 
-  async function submitInner(delivery: SessionInbox.Delivery) {
+  async function submitInner(delivery: SessionInbox.Delivery, origin?: PromptOrigin) {
+    // ACF CP-ocp-104 2.1: a start-up message's request names its route instead of the client's terminal route.
+    const headers = origin === undefined ? undefined : { [AcfOrigin.headers.client]: origin }
     // IME: double-defer may fire before onContentChange flushes the last
     // composed character (e.g. Korean hangul) to the store, so read
     // plainText directly and sync before any downstream reads.
@@ -1442,15 +1465,18 @@ export function Prompt(props: PromptProps) {
         // Commands inherit the composer selection; command-specific overrides
         // remain server-owned and run after this preparation.
         await commitSelection()
-        return client.api.session.command({
-          sessionID: target,
-          name: slashHead.name,
-          text: slashHead.arguments,
-          files: promptFilesForServer(entry.files, terminalEnvironment.localServer === true),
-          agents: entry.agents,
-          skills: entry.skills?.length ? entry.skills : undefined,
-          delivery,
-        })
+        return client.api.session.command(
+          {
+            sessionID: target,
+            name: slashHead.name,
+            text: slashHead.arguments,
+            files: promptFilesForServer(entry.files, terminalEnvironment.localServer === true),
+            agents: entry.agents,
+            skills: entry.skills?.length ? entry.skills : undefined,
+            delivery,
+          },
+          headers === undefined ? undefined : { headers },
+        )
       }
       void (newSession ? newSession.gate.then(send) : send()).catch((error) =>
         newSession ? newSession.recover(error) : fail("Failed to run command", error),
@@ -1503,6 +1529,7 @@ export function Prompt(props: PromptProps) {
           agents: entry.agents,
           skills: entry.skills?.length ? entry.skills : undefined,
           delivery,
+          headers,
           gate: newSession?.gate,
           // Commit the captured selection after earlier admissions, including
           // compaction setup. Cached state may still precede their SSE echoes;
@@ -2082,15 +2109,17 @@ export function Prompt(props: PromptProps) {
                 }}
               >
                 <Switch>
-                  <Match when={status() === "running"}>
+                  {/* ACF CP-ocp-122: the hint stays while subagents run under the idle session, without the spinner. */}
+                  <Match when={status() === "running" || step() === "subagents"}>
                     <box flexDirection="row" gap={1} flexGrow={1} justifyContent="flex-start">
-                      <box marginLeft={1}>
+                      <box marginLeft={1} visible={status() === "running"}>
                         <Show when={config.animations ?? true} fallback={<text fg={theme.text.muted}>[⋯]</text>}>
                           <spinner color={spinnerDef().color} frames={spinnerDef().frames} interval={40} />
                         </Show>
                       </box>
                       <PromptInterruptStatus
                         armed={store.interrupt > 0}
+                        subagents={step() === "subagents"}
                         // "esc", as upstream wrote it and the mini footer shows Esc.
                         shortcut={
                           store.interrupt > 0 || shortcuts.get("session.interrupt") === "escape"

@@ -79,6 +79,7 @@ test("exposes every standard HTTP API group", () => {
     "wait",
     "instructions",
     "log",
+    "interruptOwn",
   ])
   expect(Object.keys(client.experimental.voice)).toEqual(["models", "session"])
   expect(Object.keys(client.experimental.usage)).toEqual(["limits", "subscription"])

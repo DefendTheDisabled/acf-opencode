@@ -8,11 +8,15 @@ export class Service extends Context.Service<
     readonly urls: () => ReadonlyArray<string>
     readonly app: NonNullable<ServerOptions["app"]>
     readonly paths: { readonly tmp: string }
+    /** ACF: CP-int-015. The service's own folders, reported under server info's `experimental`. */
+    readonly folders: Folders
   }
 >()("@opencode/server/ServerInfo") {}
 
-export function layer(urls: () => ReadonlyArray<string>, tmp: string, app: ServerOptions["app"] = {}) {
-  return Layer.succeed(Service, Service.of({ urls, app, paths: { tmp } }))
+export type Folders = { readonly config: string; readonly state: string; readonly configDirs: ReadonlyArray<string> }
+
+export function layer(urls: () => ReadonlyArray<string>, tmp: string, app: ServerOptions["app"], folders: Folders) {
+  return Layer.succeed(Service, Service.of({ urls, app: app ?? {}, paths: { tmp }, folders }))
 }
 
 export function connectionURLs(value: string, requestedHostname?: string) {

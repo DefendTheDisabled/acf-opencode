@@ -10,6 +10,7 @@ import {
 } from "@opencode/protocol/client"
 import { Agent } from "@opencode/schema/agent"
 import { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
+import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { Artifact } from "@opencode/schema/artifact"
 import { Command } from "@opencode/schema/command"
 import { Config } from "@opencode/schema/config"
@@ -62,6 +63,7 @@ const promiseContract = contract(promiseOmitEndpoints)
 const effectContract = contract(effectOmitEndpoints)
 const effectTypeReferences = [
   ...namespaceTypes("AcfInterlinkView", "@opencode/schema/acf-interlink-view", AcfInterlinkView),
+  ...namespaceTypes("AcfUserTasks", "@opencode/schema/acf-user-tasks", AcfUserTasks),
   ...namespaceTypes("Agent", "@opencode/schema/agent", Agent),
   ...namespaceTypes("Artifact", "@opencode/schema/artifact", Artifact),
   ...namespaceTypes("Command", "@opencode/schema/command", Command),

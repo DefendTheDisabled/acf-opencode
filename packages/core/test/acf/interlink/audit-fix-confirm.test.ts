@@ -3,7 +3,7 @@
 // Deliberate changes: F1's reset case keeps its seed message, sent while both switches were on, so after the fix its
 // recipient holds only the seed; F5 asserts that the recovery fiber keeps native recovery's own exit (v0.10.16), where
 // the audit recorded the exit v0.10.15 consumed; the diagnostic logs removed.
-// Independent user0659 probes at 293549a729. Real config/permission/bus/plugin/tool paths; only execution is the
+// Independent user0659 probes at ff17ee28b7. Real config/permission/bus/plugin/tool paths; only execution is the
 // existing harness fake. No provider, application entrypoint, production state or product test export.
 import { beforeEach, expect, test } from "bun:test"
 import path from "node:path"
@@ -324,7 +324,7 @@ const compile = (text: string) => {
   return new Bun.Transpiler({ loader: "ts" }).transformSync(`const ${declarations[0].getText(parsed)};`)
 }
 // The baseline is a commit in ACF's history. A shallow clone or a source archive lacks it, and the F5 tests skip.
-const baseline = "3bb6975e0a"
+const baseline = "621054a489"
 const present = Bun.spawnSync(["git", "cat-file", "-e", `${baseline}^{commit}`], { cwd: process.cwd() }).exitCode === 0
 const before = present
   ? Bun.spawnSync(["git", "show", `${baseline}:packages/server/src/process.ts`], { cwd: process.cwd() })

@@ -137,6 +137,8 @@ export function fork(state: Snapshot, parentID: Session.ID, input: ForkInput) {
       .filter(credited)
       .map((entry) => ({ ...entry, assistantMessageID: remap(entry.assistantMessageID) })),
   }
+  // The fork copies stored rows, not waiting input, writer records or a staged undo.
+  delete snapshot.noticeInbox
   const event: Extract<LifecycleEvent, { type: "fork" }> = {
     type: "fork",
     sessionID: input.sessionID,

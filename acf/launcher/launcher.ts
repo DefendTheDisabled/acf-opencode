@@ -215,7 +215,7 @@ function writeJson(file: string, value: unknown, mode?: number) {
 
 function loadState(L: Layout): State {
   const state = readJson<State>(L.stateFile)
-  if (state === undefined) return refuse(`${L.home} is not a launcher home; run acf-update install`)
+  if (state === undefined) return refuse(`${L.home} is not a launcher home; from your clone, run:${installAgain(L)}`)
   if (state.schema !== SCHEMA) refuse(`${L.stateFile} has schema ${state.schema}; this launcher reads ${SCHEMA}`)
   return state
 }
@@ -483,6 +483,16 @@ function bindingCheck(L: Layout, input: { settingsMayBeAbsent?: boolean; dbMayBe
 }
 
 // What stopping the service needs: the home and its state folder are real folders, so the registration read is this home's.
+// The launcher identifies, probes and stops only a service that listens on this computer (`loopback` below). A saved
+// listening address of another kind would let a switch start a service it then cannot identify or stop, so a switch or
+// install refuses it before anything stops. `acf` itself does not: OpenCode's own commands still manage such a service.
+function loopbackSettingCheck(L: Layout) {
+  const host = readJson<{ hostname?: unknown }>(L.settings)?.hostname
+  if (host === undefined) return
+  if (typeof host === "string" && ["127.0.0.1", "localhost", "::1", "[::1]"].includes(host.trim().toLowerCase())) return
+  refuse(`the service settings ${L.settings} set hostname ${JSON.stringify(host)}; the launcher starts, stops and checks only a service that listens on this computer (127.0.0.1, localhost or ::1). With ACF stopped, remove "hostname" from that file to use the launcher, or keep it and manage that service with OpenCode's own service commands (acf service ...). Nothing was changed.`)
+}
+
 function stateBinding(L: Layout) {
   for (const dir of [L.home, L.state]) {
     let real: string
@@ -522,6 +532,17 @@ function bunVersion(bin: string) {
   return bunVersions.get(bin)
 }
 
+// The Bun that may run a build: the range OpenCode's own build and release scripts accept (packages/script/src/index.ts),
+// `^<declared>`, the declared version or a later one of the same major version. A later one runs a build tested on the
+// declared one, with a note. An earlier Bun may lack what the build uses, and another major version may change what it
+// relies on; the build's own scripts refuse both, and so does the launcher. Nothing in a switch needs the exact version:
+// a build that cannot run on the Bun it gets fails prepare's test start, or its start in a switch, which falls back.
+const bunFits = (declared: string, runs: string | undefined) => runs !== undefined && Bun.semver.satisfies(runs, `^${declared}`)
+function bunNeeds(declared: string) {
+  const [major, minor] = declared.split(".")
+  return `Bun ${declared} or a later ${major === "0" ? `${major}.${minor}` : major}.x`
+}
+
 // Every check a launcher-started boot needs, as one guard: the slot, the Bun version, the bindings and the database plan
 // (the migrations in `allow` were consented to). It returns the build's migration set to expect, or why it cannot boot.
 // startService runs it immediately before the spawn.
@@ -532,7 +553,7 @@ function bootGuard(L: Layout, state: State, build: Build | undefined, allow?: st
       const set = slotCheck(L, build, true)
       // The Bun that will run the build is the configured one, not necessarily the one running this launcher.
       const runs = bunVersion(loadConfig(L).bun)
-      if (build.bun && build.bun !== runs) return `${describe(build)} declares Bun ${build.bun}; the launcher's Bun is ${runs ?? "unreadable"}`
+      if (build.bun && !bunFits(build.bun, runs)) return `${describe(build)} needs ${bunNeeds(build.bun)}; the launcher's Bun is ${runs ?? "unreadable"}`
       bindingCheck(L, { dbMayBeAbsent: state.fresh_db })
       const outcome = plan(L, state, set)
       if (outcome.kind === "boot") return set
@@ -901,10 +922,10 @@ function userContent(): { doc: Record<string, unknown>; text: string } | undefin
   })()
   const skills = value && typeof value === "object" ? (value as Record<string, unknown>).skills : undefined
   if (!value || typeof value !== "object" || Array.isArray(value) || (skills !== undefined && !(Array.isArray(skills) && skills.every((item) => typeof item === "string"))))
-    refuse(`OPENCODE_CONFIG_CONTENT in your environment is not a JSON object the launcher can add its skills entry to; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
+    refuse(`OPENCODE_CONFIG_CONTENT in your environment is not a JSON object whose skills, if any, is a list of strings: the launcher passes OpenCode the build's bundled skills by adding them to that document, and it can do that only to such an object. Move these settings into opencode.jsonc in the configuration folder that acf-update status prints, and unset the variable`)
   const doc = value as Record<string, unknown>
   if (opener.test(text) || opener.test(JSON.stringify(doc)))
-    refuse(`OPENCODE_CONFIG_CONTENT in your environment uses OpenCode's {env:...} or {file:...} references, which the launcher cannot carry through the document it rewrites; unset it, or move its settings into opencode.jsonc in the configuration folder that acf-update status prints`)
+    refuse(`OPENCODE_CONFIG_CONTENT in your environment uses OpenCode's {env:...} or {file:...} references: the launcher adds the build's bundled skills by rewriting that document, and OpenCode resolves those references in the text as you wrote it, so a rewrite could change what they resolve to. Keep only plain settings in the variable. Settings that need references can go in opencode.jsonc in the configuration folder that acf-update status prints, where OpenCode resolves them as written; there a {file:...} path is read from that file's folder, and project configuration loads after it and can override it`)
   return { doc, text }
 }
 
@@ -1147,6 +1168,23 @@ function pairNote(a: Build | undefined, b: Build | undefined) {
   say("Note: not a release pair: config compatibility is yours to check.")
 }
 
+// `install` runs only from the clone: the launcher copy in the home refuses it, and it needs the release. The command to
+// run there, on a line of its own, with the home when it is not the default one. Each value is quoted literally for the
+// shell named: on Linux in single quotes; on Windows in double quotes, which Command Prompt and PowerShell both read
+// literally, unless a value holds $, `, % or ", and then in PowerShell's single quotes, labelled. Without a known
+// release, `<release>` is a placeholder to replace, and the text says so.
+function installAgain(L: Layout, ref?: string) {
+  const home = same(L.home, path.join(os.homedir(), "acf-oc-home")) ? undefined : L.home
+  const values = [ref, home].filter((value): value is string => value !== undefined)
+  // A value starting with @ or - would be read by PowerShell as splatting or a parameter name: it is quoted too.
+  const plain = (value: string) => /^[\w./\\]/.test(value) && (WIN ? /^[\w./:\\@+-]+$/ : /^[\w./:@+-]+$/).test(value)
+  const powershell = WIN && values.some((value) => /[$`%"]/.test(value))
+  const arg = (value: string) => (plain(value) ? value : !WIN ? shellQuote(value) : powershell ? `'${value.replace(/'/g, "''")}'` : `"${value}"`)
+  // Only a missing release is the placeholder; a release named like it is quoted like any other value.
+  const command = `bun --no-env-file --no-install acf/launcher/launcher.ts install ${ref === undefined ? "<release>" : arg(ref)}${home === undefined ? "" : ` --home ${arg(home)}`}`
+  return `${powershell ? "\n  (in PowerShell)" : ""}\n  ${command}${ref === undefined ? "\n  (replace <release> with the release to install)" : ""}`
+}
+
 function migrationLine(state: State, build: Build) {
   const record = [...state.migrated].reverse().find((item) => item.from === build.commit)
   if (!record) return undefined
@@ -1163,9 +1201,12 @@ async function switchTo(L: Layout, cfg: Config, state: State, verb: "apply" | "r
   const set = slotCheck(L, target, true)
   // The Bun that will run OpenCode's stop and start is the configured one, not necessarily the one running this command.
   const runs = bunVersion(cfg.bun)
-  if (target.bun && target.bun !== runs)
-    refuse(`${describe(target)} declares Bun ${target.bun}; the launcher's Bun (${cfg.bun}) is ${runs ?? "unreadable"}. Install Bun ${target.bun} and run acf-update install again from the clone; nothing was changed.`)
+  if (target.bun && !bunFits(target.bun, runs))
+    refuse(`${describe(target)} needs ${bunNeeds(target.bun)}; the launcher's Bun (${cfg.bun}) is ${runs ?? "unreadable"}. Nothing was changed. Install such a Bun, then run install again with it, from your clone:${installAgain(L, state.current?.ref ?? target.ref)}`)
+  // prepare printed this note for the build an install starts.
+  if (verb !== "install" && target.bun && runs !== target.bun) say(`Note: ${describe(target)} declares Bun ${target.bun}; the launcher runs Bun ${runs}.`)
   bindingCheck(L, { dbMayBeAbsent: state.fresh_db, settingsMayBeAbsent: false })
+  loopbackSettingCheck(L)
   if (verb !== "install") pairNote(state.current, target)
   // Step 3: the database plan, before anything waits or stops.
   const outcome = plan(L, state, set)
@@ -1349,13 +1390,15 @@ async function failed(
   const pending = state.pending!
   say(`The new build did not start: ${reason}`)
   noteDb(L, state)
-  const hold = (message: string) => {
+  // The reason is recorded for status, which prints it on a line of its own; a command to run is printed after it,
+  // not stored in it.
+  const hold = (message: string, then = "") => {
     pending.phase = "stopped-held"
     pending.reason = message
     delete pending.fallback
     saveState(L, state)
     unlock(admission)
-    return refuse(message, 3)
+    return refuse(message + then, 3)
   }
   if (spawned) {
     try {
@@ -1365,7 +1408,7 @@ async function failed(
       throw error
     }
   }
-  if (!pending.from) return hold(`ACF is stopped; install did not complete (${reason}). Run acf-update install again once the cause is fixed.`)
+  if (!pending.from) return hold(`ACF is stopped; install did not complete (${reason}).`, ` Once the cause is fixed, run install again from your clone:${installAgain(L, pending.to.ref)}`)
   const guard = bootGuard(L, state, pending.from)
   const check = guard()
   if (typeof check === "string") {
@@ -1421,7 +1464,8 @@ async function failed(
 // The next apply or acf-rollback after an interrupted switch.
 async function recover(L: Layout, cfg: Config, state: State, verb: "apply" | "rollback", options: Options): Promise<number> {
   const pending = state.pending!
-  if (pending.operation === "install") refuse("a first install was interrupted; run acf-update install again")
+  if (pending.operation === "install")
+    refuse(`a first install of ${describe(pending.to)} was interrupted; to resume it, run install again from your clone:${installAgain(L, pending.to.ref)}`)
   const admission = await lock(L, "admission", "Waiting for an ACF window that is opening...")
   const hold = (message: string) => {
     pending.phase = "stopped-held"
@@ -1574,7 +1618,19 @@ function requireHome() {
 }
 
 function platformCheck() {
-  if (process.platform === "darwin") refuse("macOS is not supported yet")
+  // The launcher identifies the service it stops from each process's command line, read on Windows from CIM and on Linux
+  // from /proc; it has no such reader for macOS, so a switch there could not tell this home's service from another.
+  if (process.platform === "darwin")
+    refuse("macOS is not supported: the launcher identifies the service it stops by process discovery. It implements Windows and Linux process discovery and was tested on Windows 10 and Ubuntu 24.04 under WSL 2. It does not implement macOS process discovery.")
+}
+
+// OpenCode's own `service stop`, which every switch, test start and acf-update stop runs, signals the service only once
+// the system shows that process listening on the service's port; on Linux it asks lsof, and without lsof it refuses to
+// stop. Checked before anything is written or started, so no command starts a service it then cannot stop.
+function listenerToolCheck() {
+  if (WIN) return
+  if (!Bun.which("lsof", { PATH: baseEnv.PATH ?? "" }))
+    refuse("lsof was not found on PATH. On Linux, OpenCode's service stop needs lsof to confirm which process listens on the service's port, and refuses to stop the service without it, so the launcher could start a service it then cannot stop. Install lsof (for example: sudo apt install lsof), then run this again. Nothing was changed.")
 }
 
 function resolveRef(clone: string, ref: string) {
@@ -1590,7 +1646,7 @@ function resolveRef(clone: string, ref: string) {
   return { commit: out.text, tag: isTag ? ref : undefined, base }
 }
 
-function declaredBun(clone: string, commit: string, bin: string) {
+function declaredBun(clone: string, commit: string, bin: string, remedy: string) {
   const out = git(["show", `${commit}:package.json`], clone)
   const declared = (() => {
     try {
@@ -1599,19 +1655,51 @@ function declaredBun(clone: string, commit: string, bin: string) {
       return undefined
     }
   })()
-  if (!declared) return refuse(`cannot find the Bun version ${commit.slice(0, 10)} declares (packageManager in package.json)`)
+  if (!declared) return refuse(`cannot find the Bun version ${commit.slice(0, 10)} declares (packageManager in package.json), so the Bun it needs cannot be checked`)
   // The Bun that installs and runs the build is the configured one.
   const runs = bunVersion(bin)
-  if (declared !== runs) refuse(`${commit.slice(0, 10)} declares Bun ${declared}; the launcher's Bun (${bin}) is ${runs ?? "unreadable"}. Install Bun ${declared} and run acf-update install again from the clone.`)
+  if (!bunFits(declared, runs)) refuse(`${commit.slice(0, 10)} needs ${bunNeeds(declared)}; the launcher's Bun (${bin}) is ${runs ?? "unreadable"}. Nothing was changed. ${remedy}`)
   return declared
 }
 
+// Measured in the launcher's qualification (CP-ocp-118 13), in GB of 1024^3 bytes as the note prints them: a new slot
+// took about 2.5 on Windows, where Bun copies its packages, and about 0.2 on Linux, where Bun links them from its package
+// cache; that cache, which the first install fills, took about 2.3 on Windows and 2.5 on Linux.
+const SLOT_GB = { win32: 2.5, linux: 0.2 }
+const CACHE_GB = { win32: 2.3, linux: 2.5 }
+
 function freeSpace(dir: string) {
+  // Tests stand in a free-space figure.
+  const injected = baseEnv.ACF_LAUNCHER_TEST_HOOKS ? path.join(baseEnv.ACF_LAUNCHER_TEST_HOOKS, "free-bytes") : undefined
+  if (injected && fs.existsSync(injected)) return Number(fs.readFileSync(injected, "utf8"))
   try {
     const stat = (fs as any).statfsSync(dir)
     return Number(stat.bavail) * Number(stat.bsize)
   } catch {
     return undefined
+  }
+}
+
+// A slot is the launcher's when this home recorded it and it is the worktree of the clone that Git made there: its .git
+// file names a folder in the clone's worktrees folder, and that folder's gitdir file names this slot's .git back. Git
+// keeps that pair for each worktree it makes. A checkout put in the slot's place later, or a worktree of the same clone
+// that the user made (no record in this home), fails one side. The slot's path has no link on it.
+function ownSlot(L: Layout, clone: string, slot: Slot, state: State | undefined) {
+  if (state?.slots[slot] === undefined) return false
+  const dir = slotDir(L, slot)
+  const file = path.join(dir, ".git")
+  try {
+    if (!same(fs.realpathSync.native(dir), dir) || !fs.lstatSync(file).isFile()) return false
+    const admin = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(file, "utf8"))?.[1]
+    const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], clone)
+    if (!admin || common.code !== 0) return false
+    const folder = fs.realpathSync.native(path.resolve(dir, admin))
+    if (!same(path.dirname(folder), path.join(fs.realpathSync.native(common.text.trim()), "worktrees"))) return false
+    // Each link is relative to the folder of the file that holds it when Git writes relative links.
+    const back = fs.readFileSync(path.join(folder, "gitdir"), "utf8").trim()
+    return same(path.resolve(folder, back), file)
+  } catch {
+    return false
   }
 }
 
@@ -1624,14 +1712,31 @@ async function prepareSlot(L: Layout, cfg: Config, state: State, ref: string, sl
   if (users.length) refuse(`slot ${slot} is in use (${users.map((proc) => summary(L, proc)).join("; ")}); close it and run again`)
   if (unknown.length && fs.existsSync(dir)) refuse(`Bun processes ${unknown.join(", ")} could not be read; the launcher cannot tell whether they use slot ${slot}`)
   const exists = fs.existsSync(path.join(dir, ".git"))
+  if (exists && !ownSlot(L, cfg.clone, slot, state))
+    refuse(`${dir} is not a slot this launcher made: this home has no record of it, or the clone (${cfg.clone}) has no worktree registered there. It may be a checkout of yours, which prepare would change; move it out of the home, then run again.`)
   if (exists) {
     const status = git(["status", "--porcelain", "--untracked-files=no"], dir)
     if (status.code !== 0) refuse(`slot ${slot} is not a usable worktree (${status.err}); run git -C "${cfg.clone}" worktree repair, or remove ${dir}`)
     if (status.text) refuse(`slot ${slot} has changes to tracked files; nothing was changed:\n${status.text}`)
   } else if (fs.existsSync(dir) && fs.readdirSync(dir).length) refuse(`${dir} exists but is not a worktree; remove it and run again`)
   const room = freeSpace(L.home)
-  if (room !== undefined && room < 3 * 1024 ** 3) refuse(`about 3 GB of free disk is needed for a build; ${(room / 1024 ** 3).toFixed(1)} GB is free`)
-  const bun = declaredBun(cfg.clone, resolved.commit, cfg.bun)
+  // Low disk is not refused: a prepare into a slot that already holds packages needs far less, and bun install failing
+  // for lack of space leaves the slot incomplete, which prepare reports and a later prepare repairs. The note gives the
+  // sizes measured in the launcher's qualification (CP-ocp-118 13).
+  const typical = WIN ? SLOT_GB.win32 : SLOT_GB.linux
+  const cache = WIN ? CACHE_GB.win32 : CACHE_GB.linux
+  if (room !== undefined && room < (typical + cache) * 1024 ** 3)
+    say(`Note: ${(room / 1024 ** 3).toFixed(1)} GB is free. In the launcher's qualification a new slot took about ${typical} GB on ${WIN ? "Windows" : "Linux"}, and Bun's package cache, which the first install fills, about ${cache} GB: about ${(typical + cache).toFixed(1)} GB in all when that cache does not yet hold the packages and is on this disk. If the disk fills, bun install fails and slot ${slot} stays incomplete.`)
+  const held = state.pending && state.pending.operation !== "install"
+  const bun = declaredBun(
+    cfg.clone,
+    resolved.commit,
+    cfg.bun,
+    held
+      ? `While an update is held, install cannot change the launcher's Bun: replace the Bun at ${cfg.bun} with such a Bun, or prepare a build whose declared Bun the launcher's Bun satisfies.`
+      : `Install such a Bun, then run install again with it, from your clone:${installAgain(L, state.current?.ref ?? ref)}`,
+  )
+  if (bunVersion(cfg.bun) !== bun) say(`Note: ${ref} declares Bun ${bun}; the launcher runs Bun ${bunVersion(cfg.bun)}.`)
   const migrations = commitMigrations(cfg.clone, resolved.commit)
   // The plan reads the database only through checked folders.
   bindingCheck(L, { dbMayBeAbsent: state.fresh_db, settingsMayBeAbsent: options.install })
@@ -1780,13 +1885,17 @@ async function smoke(L: Layout, cfg: Config, slot: Slot, migrations: MigrationSe
   }
   // OpenCode's own stop, only for the identified test service and only while its registration is unchanged; then
   // nothing of the slot, and nothing unreadable, may remain.
+  // What OpenCode's stop said when it failed, for the report if the test service then outlives it.
+  let stopSaid: string | undefined
   if (owned) {
     let now: string | undefined
     try {
       now = fs.readFileSync(registration, "utf8")
     } catch {}
-    if (now === regText) await run(["service", "stop"], timing.stop)
-    else problem ??= "the test registration changed before it could be stopped"
+    if (now === regText) {
+      const stopped = await run(["service", "stop"], timing.stop)
+      if (stopped.code !== 0) stopSaid = stopped.err || `exit code ${stopped.code}`
+    } else problem ??= "the test registration changed before it could be stopped"
   }
   const until = Date.now() + timing.exit
   for (;;) {
@@ -1794,7 +1903,7 @@ async function smoke(L: Layout, cfg: Config, slot: Slot, migrations: MigrationSe
     const left = listing.procs.filter((proc) => role(L, proc)?.slot === slot || uses(L, proc, dir))
     if (left.length === 0 && listing.unknown.length === 0 && !(reg && alive(reg.pid))) break
     if (Date.now() > until) {
-      problem ??= `test processes did not exit (${left.map((proc) => summary(L, proc)).join("; ") || (listing.unknown.length ? `unreadable Bun processes ${listing.unknown.join(", ")}` : `process ${reg?.pid}`)})`
+      problem ??= `test processes did not exit (${left.map((proc) => summary(L, proc)).join("; ") || (listing.unknown.length ? `unreadable Bun processes ${listing.unknown.join(", ")}` : `process ${reg?.pid}`)})${stopSaid ? `; OpenCode's service stop failed: ${stopSaid}` : ""}`
       break
     }
     await sleep(timing.poll)
@@ -1847,6 +1956,18 @@ function cmdPath(file: string) {
   return inside(file, profile) ? `%USERPROFILE%${rest}` : rest
 }
 
+// Why a path cannot go into a .cmd file, for refusals: the characters the caller's rule rejects, and the way round them.
+// Both rules take only printable ASCII, without % ^ & ! and ", beyond the user's profile folder, which is written as
+// %USERPROFILE%; the home's rule (`anywhere`) also rejects those five inside the profile folder. Deferred past acf.1:
+// a wrapper that keeps paths out of batch source (CP-ocp-118 §13).
+function cmdRefusal(what: string, file: string, remedy: string, anywhere: boolean) {
+  const profile = os.homedir()
+  const rest = inside(file, profile) ? file.slice(profile.length) : file
+  const special = /[%"^&!]/
+  const bad = [...new Set([...(anywhere ? file : rest)].filter((ch) => special.test(ch)).concat([...rest].filter((ch) => /[^\x20-\x7e]/.test(ch))))]
+  return `${what} ${file} contains ${bad.map((ch) => `"${ch}"`).join(", ")}: the launcher's .cmd files run through cmd, which reads % ^ & ! and " itself and reads other characters in the console's code page, so they could not reach that path. ${remedy}`
+}
+
 function writeAtomic(file: string, text: string, mode?: number) {
   const temp = `${file}.${process.pid}.tmp`
   fs.writeFileSync(temp, text, mode === undefined ? undefined : { mode })
@@ -1858,8 +1979,8 @@ function writeWrappers(L: Layout, bun: string) {
   const entry = path.join(L.launcher, "launcher.ts")
   if (WIN) {
     const [b, launcher, script] = [cmdPath(bun), cmdPath(L.launcher), cmdPath(entry)]
-    if (!b) refuse(`Bun's path ${bun} has characters a .cmd file cannot carry; install Bun in a folder with plain letters and run install again`)
-    if (!launcher || !script) refuse(`the home folder ${L.home} has characters a .cmd file cannot carry; choose another with --home`)
+    if (!b) refuse(cmdRefusal("Bun's path", bun, BUN_PATH_REMEDY, false))
+    if (!launcher || !script) refuse(cmdRefusal("the home folder", L.home, HOME_PATH_REMEDY, true))
     const head = `@echo off\r\nsetlocal DisableDelayedExpansion\r\n`
     const call = (verb: string) => `"${b}" --cwd "${launcher}" --no-env-file --no-install "${script}" ${verb}`
     writeAtomic(path.join(L.home, "acf.cmd"), `${head}set "ACF_CALLER_CWD=%CD%"\r\n${call("run")} %*\r\nexit /b %ERRORLEVEL%\r\n`)
@@ -1891,33 +2012,73 @@ async function freePort(start: number) {
 }
 
 const INSTALL_USAGE = "usage: launcher.ts install <release> [--home <folder>] [--fresh] [--yes]"
+// The home holds the database with saved sign-ins and the service's password, and the code ACF runs: a new folder at a
+// drive root inherits access for every account on the computer, so the remedy names a private folder, not a root.
+const HOME_PATH_REMEDY =
+  'Choose a home folder whose path uses printable ASCII characters other than % ^ & ! and ", with --home. Choose one only your account can read and change: the home holds your sign-ins, and other accounts on this computer can read and change a new folder at a drive root such as C:\\ (docs/acf/launcher.md, "Installing", shows how to make a folder private).'
+const BUN_PATH_REMEDY = 'Install Bun in a folder whose path, beyond your profile folder, uses printable ASCII characters other than % ^ & ! and ", and run install with that Bun.'
+// Why a launcher command that switches builds refuses in a shell inside OpenCode (CP-ocp-118 §13 defers narrowing it).
+const SHELL_INSTALL =
+  "run install in a terminal of your own, not in a shell inside OpenCode: OpenCode ends a shell command that is cancelled or runs past its time-out (agents' shell commands have one), and that would interrupt the install part-way. Refreshing the launcher files of a home that has a build current starts nothing and runs there."
 
 async function install(args: string[]) {
-  if (inShell()) refuse("run acf-update install in a terminal of your own, not in a shell inside OpenCode")
   const parsed = parseArgs(args, { flags: ["--fresh", "--yes"], values: ["--home"], positional: 1, usage: INSTALL_USAGE })
+  listenerToolCheck()
   userContent()
   const ref = parsed.positional[0]
   const fresh = parsed.flags.has("--fresh")
   const yes = parsed.flags.has("--yes")
-  const source = import.meta.path
+  // Real paths throughout: a clone or home reached through a link or junction is the folder it leads to, and the
+  // launcher records and checks that folder, so a link changed later cannot point the home at other data. A path that
+  // cannot be resolved refuses before anything is written.
+  const real = (file: string) => {
+    try {
+      return fs.realpathSync.native(file)
+    } catch (error) {
+      return refuse(`cannot find the real folder of ${file} (${error instanceof Error ? error.message : String(error)}); nothing was changed`)
+    }
+  }
+  const source = real(import.meta.path)
+  // The copy in a launcher home has the home's launcher.json beside it; only a clone's own copy installs.
+  const fromClone = "run install from your clone of acf-opencode: bun --no-env-file --no-install acf/launcher/launcher.ts install <release>"
+  if (fs.existsSync(path.join(path.dirname(source), "launcher.json"))) refuse(fromClone)
   const clone = path.resolve(path.dirname(source), "..", "..")
   const top = git(["rev-parse", "--show-toplevel"], clone)
-  if (top.code !== 0 || !same(path.resolve(top.text), clone))
-    refuse(`run install from your clone of acf-opencode: bun --no-env-file --no-install acf/launcher/launcher.ts install <release>`)
-  const home = path.resolve(parsed.values["--home"] ?? path.join(os.homedir(), "acf-oc-home"))
-  if (WIN && /[%"^&!]/.test(home)) refuse(`the home folder ${home} contains a character cmd treats specially (% " ^ & !); choose another with --home`)
-  if (WIN && !cmdPath(home)) refuse(`the home folder ${home} has characters a .cmd file cannot carry; choose another with --home`)
-  if (WIN && !cmdPath(process.execPath)) refuse(`Bun's path ${process.execPath} has characters a .cmd file cannot carry; install Bun in a folder with plain letters`)
-  if (inside(home, clone) || same(home, clone)) refuse("the launcher home cannot be inside the clone")
-  homeReferences(home)
-  fs.mkdirSync(home, { recursive: true })
+  if (top.code !== 0 || !same(real(path.resolve(top.text)), clone)) refuse(fromClone)
+  const insideClone = (home: string) => {
+    if (inside(home, clone) || same(home, clone)) refuse("the launcher home cannot be inside the clone: its slots are worktrees of the clone, and its data would sit in the clone's working tree, where Git commands such as git clean can delete it")
+  }
+  const requested = path.resolve(parsed.values["--home"] ?? path.join(os.homedir(), "acf-oc-home"))
+  if (fs.existsSync(requested) && !fs.statSync(requested).isDirectory()) refuse(`${requested} exists and is not a folder; give --home a folder, new or existing`)
+  // The folder the home will be, found before anything is created: the nearest existing folder's real path, then the rest.
+  const target = (() => {
+    const rest: string[] = []
+    let dir = requested
+    while (!fs.existsSync(dir) && path.dirname(dir) !== dir) {
+      rest.unshift(path.basename(dir))
+      dir = path.dirname(dir)
+    }
+    return path.join(real(dir), ...rest)
+  })()
+  // A link to the home inside the clone is refused too: Git for Windows can follow a junction when it cleans.
+  insideClone(requested)
+  insideClone(target)
+  if (WIN && (/[%"^&!]/.test(target) || !cmdPath(target))) refuse(cmdRefusal("the home folder", target, HOME_PATH_REMEDY, true))
+  homeReferences(target)
+  if (WIN && !cmdPath(process.execPath)) refuse(cmdRefusal("Bun's path", process.execPath, BUN_PATH_REMEDY, false))
+  // From a shell inside OpenCode only the refresh of a home with a build current runs: it starts and stops nothing.
+  const refreshOnly = (state?: State) => !!state?.current && !state.pending
+  if (inShell() && !refreshOnly(readJson<State>(layout(target).stateFile))) refuse(SHELL_INSTALL)
+  fs.mkdirSync(requested, { recursive: true })
+  const home = real(requested)
+  if (!same(home, target)) refuse(`${requested} now leads to ${home}, not ${target}; nothing was installed. Run install again.`)
+  if (!same(home, requested)) say(`${requested} leads to ${home}; the launcher uses ${home} as the home.`)
   const L = layout(home)
-  const real = fs.realpathSync.native(home)
-  if (!same(real, home)) refuse(`${home} is reached through a link or junction (${real}); choose a real folder with --home`)
   const change = (await lock(L, "change")) ?? refuse("another launcher command is running in this home; try again when it ends")
   const admission = await lock(L, "admission", "Waiting for an ACF window that is opening...")
   let state = readJson<State>(L.stateFile)
   if (state && state.schema !== SCHEMA) refuse(`${L.stateFile} has schema ${state.schema}; this launcher reads ${SCHEMA}`)
+  if (inShell() && !refreshOnly(state)) refuse(SHELL_INSTALL)
   // A newer clone with a build current replaces only the launcher files and wrappers, and records the Bun it runs on.
   if (state?.current && !state.pending) {
     const cfg = loadConfig(L)
@@ -1929,13 +2090,18 @@ async function install(args: string[]) {
     writeAtomic(path.join(L.launcher, "launcher.ts"), fs.readFileSync(source, "utf8"))
     writeWrappers(L, cfg.bun)
     say(`A build is current (${describe(state.current)}); updated the launcher files and wrappers only.`)
-    if (state.current.bun && state.current.bun !== Bun.version)
-      say(`Note: ${describe(state.current)} declares Bun ${state.current.bun}; switches refuse until the launcher runs on that version.`)
+    if (state.current.bun && !bunFits(state.current.bun, Bun.version))
+      say(`Note: ${describe(state.current)} needs ${bunNeeds(state.current.bun)}, and the launcher now runs on Bun ${Bun.version}: acf refuses to start it until the launcher runs on such a Bun. Install one and run install again with it, or prepare and apply a build whose declared Bun this one satisfies.`)
     say("To change builds: acf-update prepare <release>, then acf-update apply.")
     unlock(admission)
     unlock(change)
     return 0
   }
+  // An unfinished first install continues only from the clone it began from: its slot is a worktree of that clone, and
+  // launcher.json would otherwise be rewritten before the slot is checked.
+  const recorded = state && !state.current ? readJson<Config>(L.configFile)?.clone : undefined
+  if (recorded !== undefined && !same(recorded, clone))
+    refuse(`this home's install was started from the clone ${recorded}; nothing was changed. Run install again from that clone:${installAgain(L, state?.pending?.to.ref ?? ref)}`)
   // An interrupted first install is handled before anything else, and only for the release it was installing.
   let resumed: Build | undefined
   let resuming = false
@@ -1954,6 +2120,9 @@ async function install(args: string[]) {
     if (found.kind === "held") refuse(`held: ${found.reason}`, 3)
     if (found.kind === "ok") {
       if (found.slot !== to.slot) refuse(`held: a service of slot ${found.slot} is running, which this install did not start; stop it through the route that started it (acf-update stop does not stop it), then run install again`, 3)
+      // Its slot must still be the worktree this install made before the launcher commits it or runs its stop command.
+      if (!ownSlot(L, cfg.clone, to.slot, state))
+        refuse(`held: slot ${to.slot} is not the worktree this install made, and a service runs from it (process ${found.reg.pid}); the launcher did not stop it or make this build current. End that process, move the folder out of the home, then run install again.`, 3)
       // A ready service of the build being installed is kept only if every check of a boot holds for it now.
       if (found.state === "ready" && (await settle(L, found)).ok && readyCheck(L, state, to, found) === undefined) {
         commit(L, state, to)
@@ -1974,7 +2143,7 @@ async function install(args: string[]) {
     say("Resuming the interrupted install.")
     // The record stays until this attempt's own switch replaces it or commits, so a refusal below leaves the same
     // command able to resume again.
-    if (state.slots[to.slot] === "ready" && slotHead(slotDir(L, to.slot)) === to.commit) resumed = to
+    if (state.slots[to.slot] === "ready" && slotHead(slotDir(L, to.slot)) === to.commit && ownSlot(L, cfg.clone, to.slot, state)) resumed = to
   }
   // The home's folders must be real, and nothing of this home may be running.
   bindingCheck(L, { settingsMayBeAbsent: true, dbMayBeAbsent: true, foldersMayBeAbsent: true })
@@ -1992,11 +2161,29 @@ async function install(args: string[]) {
   const defaultDb = path.join(os.homedir(), ".local", "share", "opencode", "opencode-local.db")
   if (!hasDb && !fresh && !state && fs.existsSync(defaultDb))
     refuse(`ACF data was found in OpenCode's default folders (${defaultDb}). The launcher does not use or move it. Run install again with --fresh to start a separate home at ${home}.`)
+  // A home the first-run guide set up without its OPENCODE_DB line keeps its database where OpenCode puts one by default,
+  // under the home's data folder. Adopting it would start ACF on a new, empty acf.db and leave that data unseen.
+  const guideDb = path.join(L.data, "opencode", "opencode-local.db")
+  if (!hasDb && !fresh && !state && present(guideDb))
+    refuse(`${guideDb} holds an OpenCode database, and ${L.db}, the one the launcher uses, does not exist: installing now would start ACF on a new, empty database and leave that data unseen. Nothing was written. With nothing of this home running, copy that file to ${L.db}, and its -wal and -shm files, if they are there, to acf.db-wal and acf.db-shm beside it (under their old names, changes a -wal file holds would be missed), then run install again, keeping the originals until ACF shows your sessions; or run install with --home for the home you meant, or with --fresh to start this home on a new database and leave that file where it is.`)
+  // Install's own slot, before anything is written: a folder of the user's there is never used or replaced.
+  const slotA = slotDir(L, "a")
+  // A .git entry is no proof that a folder is the launcher's: an independent checkout of the fork has one, and install
+  // would check it out and install packages in it. A first install takes only an absent or empty, real folder; a slot
+  // this home recorded is taken again only if the clone has a worktree registered at exactly that folder.
+  const slotStat = fs.lstatSync(slotA, { throwIfNoEntry: false })
+  const slotFree = !slotStat || (slotStat.isDirectory() && !slotStat.isSymbolicLink() && fs.readdirSync(slotA).length === 0)
+  if (!resumed && !slotFree && !ownSlot(L, clone, "a", state))
+    refuse(`${slotA} is in the way: it exists and is not a slot this launcher made, which install would create there. Nothing was written. Move it out of the home, then run install again.`)
+  // The port, before anything is written, so a home with no free port is left as it was; likewise the listening address.
+  loopbackSettingCheck(L)
+  const settings = readJson<Record<string, unknown>>(L.settings) ?? {}
+  const port = settings.port === undefined ? await freePort(28911) : undefined
   // The release must open the existing database before anything is written.
   const draft: State = state ?? { schema: SCHEMA, fresh_db: !hasDb, migrated: [], slots: {} }
   if (!resumed) {
     const resolved = resolveRef(clone, ref)
-    declaredBun(clone, resolved.commit, process.execPath)
+    declaredBun(clone, resolved.commit, process.execPath, `Install such a Bun, then run install again with it, from your clone:${installAgain(L, ref)}`)
     const outcome = plan(L, draft, commitMigrations(clone, resolved.commit))
     if (outcome.kind === "refuse") refuse(`${outcome.reason}; install the build that matches the database, then use acf-update`)
     if (outcome.kind === "migrates") refuse(`${ref} would migrate the existing database (${outcome.ids.join(", ")}); install the build that matches it, then use acf-update`)
@@ -2009,8 +2196,7 @@ async function install(args: string[]) {
   if (!fs.existsSync(path.join(L.launcher, "bunfig.toml"))) fs.writeFileSync(path.join(L.launcher, "bunfig.toml"), "")
   writeWrappers(L, cfg.bun)
   writeJson(L.marker, { tool: "acf-launcher", home, clone, written: new Date().toISOString() })
-  const settings = readJson<Record<string, unknown>>(L.settings) ?? {}
-  if (settings.port === undefined) writeJson(L.settings, { ...settings, port: await freePort(28911) }, 0o600)
+  if (port !== undefined) writeJson(L.settings, { ...settings, port }, 0o600)
   state = draft
   saveState(L, state)
   unlock(admission)
@@ -2025,12 +2211,12 @@ function finishInstall(L: Layout, admission: net.Server | undefined, change: net
   unlock(admission)
   unlock(change)
   say("")
-  say(`Add ${L.home} to your PATH, then run acf, acf-update and acf-rollback from any terminal. For example:`)
-  say(
-    WIN
-      ? `  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + '${L.home.replace(/'/g, "''")}', 'User')`
-      : `  add this line to ~/.profile:  export PATH=${shellQuote(L.home)}:"$PATH"`,
-  )
+  // A persistent PATH change reaches new terminals only, so the line for this terminal comes first.
+  const quoted = WIN ? `'${L.home.replace(/'/g, "''")}'` : shellQuote(L.home)
+  say(`Add ${L.home} to your PATH, then run acf, acf-update and acf-rollback from any terminal. In this terminal, now:`)
+  say(WIN ? `  $env:Path += ';' + ${quoted}` : `  export PATH=${quoted}:"$PATH"`)
+  say(WIN ? "For new terminals as well (open a new terminal afterwards):" : "For new terminals as well, add that line to ~/.profile (it takes effect at your next login).")
+  if (WIN) say(`  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + ${quoted}, 'User')`)
   say("If your shell profile defines an acf function from the first-run guide, remove it.")
   consoleLines(L, cfg)
   return 0
@@ -2041,12 +2227,13 @@ const PREPARE_USAGE = "usage: acf-update prepare <release, branch or commit> [--
 async function prepare(args: string[]) {
   platformCheck()
   const parsed = parseArgs(args, { flags: ["--yes"], values: ["--note"], positional: 1, usage: PREPARE_USAGE })
+  listenerToolCheck()
   const L = requireHome()
   homeReferences(L.home)
   const change = (await lock(L, "change")) ?? refuse("another launcher command is running in this home; try again when it ends")
   const cfg = loadConfig(L)
   const state = loadState(L)
-  if (!state.current) refuse("no build is current; run acf-update install")
+  if (!state.current) refuse(`no build is current; from your clone, run:${installAgain(L, state.pending?.to.ref)}`)
   let slot: Slot = state.current.slot === "a" ? "b" : "a"
   const held = state.pending
   if (held) {
@@ -2070,7 +2257,22 @@ async function prepare(args: string[]) {
   const migrates = prepared.outcome.kind === "migrates"
   if (migrates)
     say(`Note: this build migrates your database (${(prepared.outcome as { ids: string[] }).ids.join(", ")}); acf-update apply --migrate is needed, and afterwards acf-rollback cannot return to ${describe(state.current)}.`)
-  else say(held ? "Database: this build opens it as it is." : "Database: this build opens it as it is; it can switch both ways.")
+  else {
+    // Both ways only when the current build opens the database as it is too, which it need not after a copy made
+    // before a migration is put back: it would migrate the copy again, and acf-rollback refuses that.
+    // acf-rollback also goes by the launcher's record of a migration made from the current build.
+    const back = held ? undefined : plan(L, state, state.current.migrations)
+    const recorded = held ? undefined : migrationLine(state, state.current)
+    say(
+      !back
+        ? "Database: this build opens it as it is."
+        : back.kind !== "boot"
+          ? `Database: this build opens it as it is; ${describe(state.current)} does not (${back.kind === "migrates" ? `it would migrate it: ${back.ids.join(", ")}` : back.reason}), so once you apply, acf-rollback cannot return to it.`
+          : recorded
+            ? `Database: this build opens it as it is. Once you apply, acf-rollback will not return to ${describe(state.current)}: the launcher recorded a migration made from it, and goes by that record.`
+            : "Database: this build opens it as it is; it can switch both ways.",
+    )
+  }
   for (const id of changedMigrations(state.current.migrations, prepared.build.migrations))
     say(`Warning: this release changed migration ${id} after it shipped; databases that ran the earlier version keep it.`)
   pairNote(state.current, prepared.build)
@@ -2080,7 +2282,8 @@ async function prepare(args: string[]) {
 
 async function switchCommand(verb: "apply" | "rollback", args: string[]) {
   platformCheck()
-  if (inShell()) refuse(`run ${verb === "apply" ? "acf-update apply" : "acf-rollback"} in a terminal of your own, not in a shell inside OpenCode`)
+  if (inShell())
+    refuse(`run ${verb === "apply" ? "acf-update apply" : "acf-rollback"} in a terminal of your own, not in a shell inside OpenCode: OpenCode ends a shell command that is cancelled or runs past its time-out (agents' shell commands have one), which would interrupt the switch part-way, and when the shell belongs to this home's service, stopping that service ends it mid-switch`)
   if (verb === "rollback" && args.includes("--migrate")) refuse("acf-rollback does not accept --migrate")
   userContent()
   const parsed = parseArgs(
@@ -2090,6 +2293,7 @@ async function switchCommand(verb: "apply" | "rollback", args: string[]) {
       : { flags: ["--yes"], positional: 0, usage: "usage: acf-rollback [--yes]" },
   )
   const options = { yes: parsed.flags.has("--yes"), migrate: parsed.flags.has("--migrate") }
+  listenerToolCheck()
   const L = requireHome()
   homeReferences(L.home)
   const change = (await lock(L, "change")) ?? refuse("another launcher command is running in this home; try again when it ends")
@@ -2110,6 +2314,7 @@ async function switchCommand(verb: "apply" | "rollback", args: string[]) {
 // stop ACF then, and waits while a switch runs.
 async function stopCommand(args: string[]) {
   parseArgs(args, { positional: 0, usage: "usage: acf-update stop" })
+  listenerToolCheck()
   const L = requireHome()
   const admission = await lock(L, "admission", "ACF is switching builds; acf-update stop runs when it is done (Ctrl+C to leave).")
   try {
@@ -2148,7 +2353,13 @@ async function stopCommand(args: string[]) {
     }
     const known = [state.current?.slot, state.pending?.to.slot].filter(Boolean)
     if (!known.includes(found.slot)) refuse(`not stopped: the running service is slot ${found.slot}'s, which is not this home's current build`)
-    await stopService(L, cfg, found)
+    try {
+      await stopService(L, cfg, found)
+    } catch (error) {
+      if (error instanceof Stop && error.code === 3) throw error
+      // The configured Bun may not start at all (moved or removed): then no stop was issued.
+      refuse(`not confirmed: the launcher could not issue or confirm the stop: ${error instanceof Error ? error.message : String(error)}`, 3)
+    }
     say("ACF's service is stopped.")
     const open = await others().catch((err) => {
       say(`Could not check for windows or commands that could start it again: ${err instanceof Error ? err.message : String(err)}`)
@@ -2161,12 +2372,39 @@ async function stopCommand(args: string[]) {
   }
 }
 
+// OpenCode's root options that take a value in the next argument, which is then not a command: Root's string flags and
+// the Server global flag in packages/cli/src/commands/commands.ts, and effect/cli's built-in --log-level and
+// --completions. A --name=value or -s=value form carries its value inline.
+const VALUED_LONG = ["server", "session", "prompt", "log-level", "completions"]
+const VALUED_SHORT = ["s"]
+
+// The command OpenCode's parser (effect/cli) selects: the first positional argument before any "--" (what follows "--"
+// is never a command), skipping options and the values of the options above. A lone "-" and a negative number are
+// positional, and in a cluster such as -cs only the last letter can take the next argument.
+function openCodeCommand(args: string[]) {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]
+    if (arg === "--") return undefined
+    if (arg === "-" || !arg.startsWith("-") || /^-(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(arg)) return arg
+    if (arg.includes("=")) continue
+    const valued = arg.startsWith("--") ? VALUED_LONG.includes(arg.slice(2)) : VALUED_SHORT.includes(arg.slice(-1))
+    if (valued) index++
+  }
+  return undefined
+}
+
 // `acf`: OpenCode's own commands on the current build, unchanged. They include OpenCode's service commands (`acf service
 // stop`, `restart`, `set`, ...), which act on this home's registered service through OpenCode's own checks, as they
 // would without the launcher; the launcher's identification is for its own stops. A window waits at the door while a
 // switch runs, and nothing runs while a switch is interrupted.
 async function run(args: string[]) {
   platformCheck()
+  // OpenCode's upgrade command, also named update, can install or update upstream OpenCode (with --method it does not
+  // need to detect an install): a build run from a clone has no install of its own for it to update, and ACF's
+  // compiled-build refusal does not cover source runs. New ACF builds come through acf-update.
+  const named = openCodeCommand(args)
+  if (named === "upgrade" || named === "update")
+    refuse(`acf ${named} is OpenCode's own upgrade command: it can install or update a separate copy of upstream OpenCode, but it does not update ACF. ACF's updater is acf-update, with a hyphen: fetch the release into your clone, then run acf-update prepare <release> and acf-update apply (docs/acf/launcher.md). Nothing was changed.`)
   const L = requireHome()
   homeReferences(L.home)
   userContent()
@@ -2177,7 +2415,7 @@ async function run(args: string[]) {
   // The checks before OpenCode runs the current build.
   const checkCurrent = () => {
     if (state.pending) refuse("an update was interrupted; run acf-update status (acf-update stop stops ACF meanwhile)")
-    if (!state.current) refuse("not installed; run acf-update install")
+    if (!state.current) refuse(`not installed; from your clone, run:${installAgain(L)}`)
     const set = slotCheck(L, state.current, false)
     bindingCheck(L, { dbMayBeAbsent: state.fresh_db })
     const outcome = plan(L, state, set)
@@ -2186,19 +2424,21 @@ async function run(args: string[]) {
     return state.current
   }
   const current = checkCurrent()
+  // The Bun range holds for every start of a build, this one included: an earlier Bun may lack what the build uses, and
+  // another major version may change what it relies on.
   const runs = bunVersion(cfg.bun)
-  if (current.bun && current.bun !== runs) say(`Note: ${describe(current)} declares Bun ${current.bun}; the launcher's Bun is ${runs ?? "unreadable"}.`)
+  if (current.bun && !bunFits(current.bun, runs))
+    refuse(`${describe(current)} needs ${bunNeeds(current.bun)}; the launcher's Bun (${cfg.bun}) is ${runs ?? "unreadable"}. Install such a Bun, then run install again with it, from your clone:${installAgain(L, current.ref)}`)
   if (state.next) say(`An update is prepared: ${state.next.note ?? describe(state.next)}. Run acf-update apply when your work allows.`)
+  // One working folder, the caller's: the wrappers name it; the Bun-direct form the ISC console uses names none and runs
+  // in the user's folder (the console gives an absolute folder). OpenCode's arguments pass unchanged: OpenCode reads a
+  // folder argument from this folder and changes to it before it starts any service.
   const caller = baseEnv.ACF_CALLER_CWD ?? os.homedir()
-  const passed = args.length === 0 ? [caller] : args[0] === "." ? [caller, ...args.slice(1)] : args
-  const session = passed.indexOf("--session")
-  if (session === 1 && !passed[0].startsWith("-")) {
-    if (!path.isAbsolute(passed[0]) || !fs.existsSync(passed[0]) || !fs.statSync(passed[0]).isDirectory()) refuse(`${passed[0]} is not an existing full folder path`)
-  }
+  if (!fs.statSync(caller, { throwIfNoEntry: false })?.isDirectory()) refuse(`the folder acf was started from, ${caller}, is not an existing folder; start acf from one`)
   await hook("run-spawning")
   const child = Bun.spawn({
-    cmd: cliCommand(L, cfg.bun, current.slot, passed),
-    cwd: fs.existsSync(caller) ? caller : os.homedir(),
+    cmd: cliCommand(L, cfg.bun, current.slot, args),
+    cwd: caller,
     env: layoutEnv(L, current.slot),
     stdin: "inherit",
     stdout: "inherit",
@@ -2255,10 +2495,11 @@ async function status() {
   }
   if (state.pending) {
     const p = state.pending
-    say(`An interrupted ${p.verb} was recorded (phase ${p.phase}${p.reason ? `: ${p.reason}` : ""}).`)
+    say(`An interrupted ${p.verb} was recorded (phase ${p.phase}).`)
+    if (p.reason) say(`  Why: ${p.reason}`)
     say(
       p.operation === "install"
-        ? "  acf-update install again resumes it."
+        ? `  To resume it, run install again from your clone:${installAgain(L, p.to.ref)}`
         : `  acf-update ${p.verb} again recovers it: it stops only what it identifies and starts nothing unless the database check passes.${p.verb === "apply" && p.phase === "stopped-held" && bootable(L, state, state.current) !== undefined ? ` To fix forward, acf-update prepare <ref> puts a corrected build in slot ${p.to.slot} first.` : ""}`,
     )
   }
@@ -2328,4 +2569,4 @@ if (import.meta.main) {
   )
 }
 
-export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, command, Stop, homeReferences }
+export const internal = { splitWindows, parseMigrations, plan, readLedger, layout, role, uses, alive, parseArgs, cmdPath, cmdRefusal, command, Stop, homeReferences, installAgain, ownSlot, HOME_PATH_REMEDY, openCodeCommand, VALUED_LONG, VALUED_SHORT }

@@ -204,7 +204,7 @@ it.live(
   60_000,
 )
 
-// The schemas as published at 0341cdbe99, copied verbatim, driven through the same HttpApiClient the generated
+// The schemas as published at 687bb9d3ed, copied verbatim, driven through the same HttpApiClient the generated
 // client wraps: a client built before this change decodes the new frame and the new info, ignoring the new keys.
 const Before = {
   ServerInfo: Schema.Struct({
@@ -238,7 +238,7 @@ const BeforeApi = HttpApi.make("before")
   )
 
 it.live(
-  "a client built with the 0341cdbe99 schemas still decodes the new server.connected frame and server info",
+  "a client built with the 687bb9d3ed schemas still decodes the new server.connected frame and server info",
   () =>
     Effect.gen(function* () {
       const { base } = yield* boot

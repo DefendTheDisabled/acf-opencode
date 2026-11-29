@@ -1,5 +1,7 @@
 import { NodeFileSystem } from "@effect/platform-node"
 import { expect, test } from "bun:test"
+import { mkdir } from "node:fs/promises"
+import { join } from "node:path"
 import { Effect } from "effect"
 import { Service } from "../src/effect/service"
 import { stop } from "../src/promise/service"
@@ -143,11 +145,18 @@ for (const client of clients) {
     const service = fixture.spawn("ready")
     await fixture.waitForFile()
     const registration = await Bun.file(fixture.registration).text()
-    // Without PATH the lookup tool (netstat or lsof) cannot be found, as on a system that lacks it.
+    // With PATH naming only an empty folder the lookup tool (netstat or lsof) cannot be found, as on a system that
+    // lacks it. An empty PATH would not do: on Linux, Bun then searches a default path and finds lsof.
+    const empty = join(fixture.directory, "no-tools")
+    await mkdir(empty)
     const path = process.env["PATH"]
-    process.env["PATH"] = ""
-    const error = await client.stop({ file: fixture.registration }).catch((error: unknown) => error)
-    process.env["PATH"] = path
+    process.env["PATH"] = empty
+    const error = await client
+      .stop({ file: fixture.registration })
+      .catch((error: unknown) => error)
+      .finally(() => {
+        process.env["PATH"] = path
+      })
 
     expect(error).toBeInstanceOf(Error)
     if (!(error instanceof Error)) throw error

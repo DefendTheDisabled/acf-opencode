@@ -1,3 +1,5 @@
+> **acf-opencode:** to report a security problem in this fork, follow [.github/SECURITY.md](.github/SECURITY.md). The policy below is upstream OpenCode's and covers upstream's code.
+
 # Security
 
 ## IMPORTANT

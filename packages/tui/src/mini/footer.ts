@@ -34,6 +34,7 @@ import { RUN_SUBAGENT_PANEL_ROWS, footerPanelLayout } from "./footer.command"
 import { SUBAGENT_INSPECTOR_ROWS } from "./footer.subagent"
 import { TEXTAREA_MIN_ROWS, footerPromptLayout } from "./footer.prompt"
 import { RunFooterView } from "./footer.view"
+import { miniInterruptStep, type MiniInterruptStep } from "./interrupt"
 import { monoSnapshot } from "./mono"
 import { RunScrollbackStream } from "./scrollback.surface"
 import { resolveRunTheme, type RunTheme } from "./theme"
@@ -102,7 +103,8 @@ type RunFooterOptions = {
   onModelSelect?: (model: NonNullable<RunInput["model"]>) => CycleResult | void | Promise<CycleResult | void>
   onVariantSelect?: (variant: string | undefined) => CycleResult | void | Promise<CycleResult | void>
   selectionProblem?: () => string | undefined
-  onInterrupt?: () => void
+  /** ACF CP-ocp-122: `step` says whether the press interrupts the session alone or stops its branch. */
+  onInterrupt?: (step: MiniInterruptStep) => void
   onBackground?: () => void
   onQueuedPromptAction?: (action: QueuedPromptAction, inboxID: string) => Promise<void>
   onEditorOpen: (input: { value: string }) => Promise<string | undefined>
@@ -214,6 +216,8 @@ export class RunFooter implements FooterApi {
   private promptRoute: FooterPromptRoute = { type: "composer" }
   private subagentMenuRows = SUBAGENT_ROWS
   private interruptTimeout: NodeJS.Timeout | undefined
+  // ACF CP-ocp-122: what the armed press would do; a confirming press does only that.
+  private armedStep: MiniInterruptStep | undefined
   private exitTimeout: NodeJS.Timeout | undefined
   private noticeTimeout: NodeJS.Timeout | undefined
   private turnAgent: string | undefined
@@ -545,6 +549,14 @@ export class RunFooter implements FooterApi {
       }
 
       this.setSubagent(next.state)
+      // ACF CP-ocp-122: an armed press whose action the subagents' change altered (or ended) is disarmed.
+      if (
+        this.state().interrupt > 0 &&
+        miniInterruptStep(this.state().phase === "running", this.subagent().tabs) !== this.armedStep
+      ) {
+        this.clearInterruptTimer()
+        this.patch({ interrupt: 0 })
+      }
       this.applyHeight()
       return
     }
@@ -575,7 +587,9 @@ export class RunFooter implements FooterApi {
         typeof next.exit === "number" && Number.isFinite(next.exit) ? Math.max(0, Math.floor(next.exit)) : prev.exit,
     }
 
-    if (state.phase === "idle") {
+    // ACF CP-ocp-122: an idle session with subagents still running under it can be armed too, so the count resets when
+    // the phase changes, not on every idle patch.
+    if (state.phase !== prev.phase) {
       state.interrupt = 0
     }
 
@@ -987,7 +1001,8 @@ export class RunFooter implements FooterApi {
     this.clearInterruptTimer()
     this.interruptTimeout = setTimeout(() => {
       this.interruptTimeout = undefined
-      if (this.isGone || this.state().phase !== "running") {
+      // ACF CP-ocp-122: also while idle, where the press arms the stop of the subagents still running.
+      if (this.isGone) {
         return
       }
 
@@ -1020,14 +1035,20 @@ export class RunFooter implements FooterApi {
   // second press within 5 seconds fires onInterrupt. The timer resets the
   // counter if the user doesn't follow through.
   private handleInterrupt = (): boolean => {
-    if (this.isClosed || this.state().phase !== "running") {
+    // ACF CP-ocp-122: what the press does follows the session and its subagent tabs; an idle session with subagents
+    // still running under it takes the key too, to stop them.
+    const step = miniInterruptStep(this.state().phase === "running", this.subagent().tabs)
+    if (this.isClosed || (this.state().phase !== "running" && step !== "subagents")) {
       return false
     }
 
+    // ACF CP-ocp-122: the step changes only with the phase, which resets the arm, or with the subagents, whose update
+    // disarms a press whose action it altered; so a confirming press does what the armed one would have.
     const next = this.state().interrupt + 1
     this.patch({ interrupt: next })
 
     if (next < 2) {
+      this.armedStep = step
       this.armInterruptTimer()
       return true
     }
@@ -1035,7 +1056,7 @@ export class RunFooter implements FooterApi {
     this.clearInterruptTimer()
     this.patch({ interrupt: 0 })
     this.setNotice("interrupting")
-    this.options.onInterrupt?.()
+    this.options.onInterrupt?.(step)
     return true
   }
 

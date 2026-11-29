@@ -658,6 +658,15 @@ export function fromPromise(plugin: Plugin) {
                     ),
                   )
               : undefined,
+            withdrawNotice: host.session.withdrawNotice
+              ? (input) =>
+                  run(
+                    Schema.decodeUnknownEffect(SessionInput.WithdrawNotice)(input).pipe(
+                      Effect.flatMap(host.session.withdrawNotice!),
+                      Effect.flatMap(Schema.encodeEffect(SessionInput.WithdrawNoticeResult)),
+                    ),
+                  )
+              : undefined,
             invalidateCachePrefix: host.session.invalidateCachePrefix
               ? (input) =>
                   run(

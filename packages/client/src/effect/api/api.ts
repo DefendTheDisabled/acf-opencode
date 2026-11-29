@@ -33,6 +33,7 @@ import type { Mcp } from "@opencode/schema/mcp"
 import type { PtyTicket } from "@opencode/schema/pty-ticket"
 import type { Credential } from "@opencode/schema/credential"
 import type { AcfInterlinkView } from "@opencode/schema/acf-interlink-view"
+import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import type { PermissionSaved } from "@opencode/schema/permission-saved"
 import type { FileSystem } from "@opencode/schema/filesystem"
 import type { Command } from "@opencode/schema/command"
@@ -55,7 +56,13 @@ export type ServerInfoOutput = {
   readonly paths: { readonly tmp: string }
   readonly capabilities?: { readonly persistentPty?: boolean | undefined } | undefined
   readonly experimental?:
-    | { readonly eventStreamClients?: number | undefined; readonly eventStreamIDs?: ReadonlyArray<string> | undefined }
+    | {
+        readonly eventStreamClients?: number | undefined
+        readonly eventStreamIDs?: ReadonlyArray<string> | undefined
+        readonly paths?:
+          | { readonly config: string; readonly state: string; readonly configDirs: ReadonlyArray<string> }
+          | undefined
+      }
     | undefined
 }
 export type ServerInfoOperation<E = never> = () => Effect.Effect<ServerInfoOutput, E>
@@ -1823,6 +1830,15 @@ export type ExperimentalSessionLogOperation<E = never> = (
   input: ExperimentalSessionLogInput,
 ) => Stream.Stream<ExperimentalSessionLogOutput, E>
 
+export type ExperimentalSessionInterruptOwnInput = {
+  readonly sessionID: Session.ID
+  readonly resume?: boolean | undefined
+}
+export type ExperimentalSessionInterruptOwnOutput = { readonly interrupted: boolean }
+export type ExperimentalSessionInterruptOwnOperation<E = never> = (
+  input: ExperimentalSessionInterruptOwnInput,
+) => Effect.Effect<ExperimentalSessionInterruptOwnOutput, E>
+
 export interface ExperimentalSessionApi<E = never> {
   readonly stats: ExperimentalSessionStatsOperation<E>
   readonly import: ExperimentalSessionImportOperation<E>
@@ -1838,6 +1854,7 @@ export interface ExperimentalSessionApi<E = never> {
     }
   }
   readonly log: ExperimentalSessionLogOperation<E>
+  readonly interruptOwn: ExperimentalSessionInterruptOwnOperation<E>
 }
 
 export type MessageListInput = {
@@ -2311,9 +2328,23 @@ export type ExperimentalInterlinkContactsOperation<E = never> = (
   input: ExperimentalInterlinkContactsInput,
 ) => Effect.Effect<ExperimentalInterlinkContactsOutput, E>
 
+export type ExperimentalInterlinkUserTasksOutput = AcfUserTasks.List
+export type ExperimentalInterlinkUserTasksOperation<E = never> = () => Effect.Effect<
+  ExperimentalInterlinkUserTasksOutput,
+  E
+>
+
+export type ExperimentalInterlinkUserTaskFollowInput = { readonly id: SessionMessage.ID }
+export type ExperimentalInterlinkUserTaskFollowOutput = AcfUserTasks.Follow
+export type ExperimentalInterlinkUserTaskFollowOperation<E = never> = (
+  input: ExperimentalInterlinkUserTaskFollowInput,
+) => Effect.Effect<ExperimentalInterlinkUserTaskFollowOutput, E>
+
 export interface ExperimentalInterlinkApi<E = never> {
   readonly view: ExperimentalInterlinkViewOperation<E>
   readonly contacts: ExperimentalInterlinkContactsOperation<E>
+  readonly userTasks: ExperimentalInterlinkUserTasksOperation<E>
+  readonly userTaskFollow: ExperimentalInterlinkUserTaskFollowOperation<E>
 }
 
 export type FormListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
@@ -2576,6 +2607,7 @@ export type EventSubscribeInput = {
         | "session.revert.cleared"
         | "session.revert.committed"
         | "context.figure"
+        | "interlink.user_tasks.changed"
         | "filesystem.changed"
         | "reference.updated"
         | "permission.asked"

@@ -155,7 +155,12 @@ export interface Data {
 
 export type Route =
   | { readonly type: "home" }
-  | { readonly type: "session"; readonly sessionID: string }
+  | {
+      readonly type: "session"
+      readonly sessionID: string
+      /** ACF CP-ocp-121: a message to scroll to once the session is open. Navigating records no User Task follow. */
+      readonly messageID?: string
+    }
   | {
       readonly type: "plugin"
       readonly id: string

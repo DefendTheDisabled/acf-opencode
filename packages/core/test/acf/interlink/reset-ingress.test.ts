@@ -131,4 +131,41 @@ describe("which input resets the exchange count (CP-104 2.1, R-03)", () => {
       }),
     ),
   )
+
+  // ACF: OpenCode's command line names its route, not a person, so its input does not stand for the user's.
+  limited.live("OpenCode's command line never resets; a terminal prompt in a pair like it does", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const where = yield* location(dir, commands)
+        const sessions = yield* Session.Service
+        const commandLine = (via?: string): AcfOrigin.Info => ({
+          kind: "unknown",
+          channel: AcfOrigin.channels.command,
+          at: Date.now(),
+          ...(via === undefined ? {} : { via }),
+        })
+        const a = yield* party(where, "principal")
+        const b = yield* party(where, "principal")
+        yield* fill(a, b)
+        yield* sessions.prompt({
+          sessionID: b.session.id,
+          text: "from the command line",
+          metadata: stamped(commandLine()),
+          resume: false,
+        })
+        yield* sessions.command({
+          sessionID: b.session.id,
+          command: "greet",
+          text: "from the command line",
+          origin: commandLine("greet"),
+        })
+        yield* expectReset(a, b, false)
+        const c = yield* party(where, "principal")
+        const d = yield* party(where, "principal")
+        yield* fill(c, d)
+        yield* sessions.prompt({ sessionID: d.session.id, text: "typed", metadata: stamped(tui()), resume: false })
+        yield* expectReset(c, d, true)
+      }),
+    ),
+  )
 })

@@ -6,8 +6,8 @@
  * upstream change below. The same holds with an unrelated plugin that failed, is still pending, or was dropped by the
  * config scan.
  *
- * `no-owner-compaction.golden.json` holds what the pre-Part-2 build (123998375034ba8928beb949c6f590627cc27776)
- * produced for each scenario below, with that change applied. The file as first added (be96b97bd3) used only APIs
+ * `no-owner-compaction.golden.json` holds what the pre-Part-2 build (4aebc2f739a7dfadacd7243778ebb47e0e1b31bf)
+ * produced for each scenario below, with that change applied. The file as first added (0fd6958791) used only APIs
  * that build already has, so it ran unchanged there and on the Part 2 candidate, and each build was held to the same
  * bytes.
  *
@@ -22,7 +22,7 @@
  * plugins' system-prompt text and move if that text is edited on purpose.
  *
  * Regenerating the golden is for the pre-change build only, with the port below applied to it: replace the file with
- * `{}`, run be96b97bd3's version of this file there (later additions, such as Q-AT's in 5495dbe4a0, may not run on
+ * `{}`, run 0fd6958791's version of this file there (later additions, such as Q-AT's in f80f7511b6, may not run on
  * that build), and copy the block printed between `NO-OWNER GOLDEN BEGIN` and `NO-OWNER GOLDEN END`.
  *
  * The one upstream change: with the port of upstream de291ab7b1 (#64544), the five OpenAI Responses requests

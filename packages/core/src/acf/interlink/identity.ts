@@ -2,6 +2,7 @@ export * as InterlinkIdentity from "./identity.js"
 
 import type { AcfAgentIdentity } from "@opencode/schema/acf-agent-identity"
 import { Agent } from "@opencode/schema/agent"
+import type { Model } from "@opencode/schema/model"
 import type { Session } from "@opencode/schema/session"
 import { ProfileIdentity } from "../profiles/identity.js"
 
@@ -22,11 +23,44 @@ export const label = (identity: AcfAgentIdentity.Info) =>
 /** CP-102 contract §6: the bare agent resource. */
 export const resource = (agentID: string) => ProfileIdentity.resource(Agent.ID.make(agentID))
 
-/** The `interlink` resources for contacting a session: the bare agent always, `<agent>#<alias>` when known. */
-export const resources = (agentID: string, profile: AcfAgentIdentity.Profile) =>
+/**
+ * The `interlink` resources for contacting a session: the bare agent always, `<agent>#<alias>` when its profile is
+ * known, and `<agent>#<model ID>` (`modelResource`) for a selected model none of its listed profiles names.
+ */
+export const resources = (agentID: string, profile: AcfAgentIdentity.Profile, model?: Model.Ref) =>
   profile.state === "known"
     ? [resource(agentID), ProfileIdentity.resource(Agent.ID.make(agentID), profile.alias)]
-    : [resource(agentID)]
+    : model !== undefined && unlisted(profile)
+      ? [resource(agentID), modelResource(agentID, model)]
+      : [resource(agentID)]
+
+/**
+ * CP-ocp-103 P-2, re-judged once CP-ocp-102 gave Principals profiles: a model the user selected that none of the
+ * agent's listed profiles names (`unlisted`) is named by its model ID, as a listed profile is named by its alias, so
+ * the agent's `#` rules apply to it rather than refusing every contact. The ID alone, with neither provider nor effort,
+ * as the compact label `agent:model` shows it. Accepted residual: an unlisted model whose ID equals one of the agent's
+ * listed aliases shares that alias's resource. A model that two listed profiles name (`ambiguous`) is not named this
+ * way: either alias's rule may still apply to it, and a model-ID resource would drop it, so it stays closed.
+ */
+export const modelResource = (agentID: string, model: Model.Ref) =>
+  ProfileIdentity.resource(Agent.ID.make(agentID), model.id)
+
+const unlisted = (profile: AcfAgentIdentity.Profile) => profile.state === "unknown" && profile.reason === "unlisted"
+
+/** The selected model a contact names by its ID: one none of its agent's listed profiles names. */
+export const unlistedModel = (identity: Pick<AcfAgentIdentity.Info, "profile" | "selectedModel">) =>
+  unlisted(identity.profile) ? identity.selectedModel : undefined
+
+/**
+ * The resources a contact with this identity asserts, or undefined when its profile cannot be judged and contact
+ * fails closed: a catalog or selection not yet known, a model two profiles name, or an unlisted model that is itself
+ * unknown. A send, its recheck after an ask, and `session_status` all judge by this.
+ */
+export const contact = (agentID: string, identity: Pick<AcfAgentIdentity.Info, "profile" | "selectedModel">) => {
+  const model = unlistedModel(identity)
+  if (identity.profile.state === "unknown" && model === undefined) return undefined
+  return resources(agentID, identity.profile, model)
+}
 
 /** Persisted facts only, for a session the library could not read (deleted meanwhile, or its agent is gone). */
 export const stored = (session: Session.Info): AcfAgentIdentity.Info => ({

@@ -19,6 +19,7 @@ import { fakeAdapter } from "./fake-adapter.js"
 import { scripted } from "./fake-owner.js"
 import { window as native } from "./population.js"
 import { materialize, marking } from "./handover.js"
+import { runNoticeContracts } from "./notice-fixtures.js"
 import { decodeRow, equal, facts, fixtureRows, match, runContracts, SESSION, template, tokens } from "./suite.js"
 
 const id = (value: string) => value as SessionMessage.ID
@@ -478,7 +479,7 @@ export async function runControls() {
     match(error, expected, name)
   }
   const identity = createFake(rows, { sessionID: SESSION })
-  equal(identity.domain.api, { major: 1, features: [] }, "runtime major and baseline features")
+  equal(identity.domain.api, { major: 1, features: ["cache-anchor"] }, "runtime major and advertised features")
   await refuse(
     () => identity.domain.register({ ...owner.registration, owner: "other" }),
     { _tag: "ContextOwnerMismatch", caller: "icm", owner: "other" },
@@ -1136,6 +1137,176 @@ export async function runControls() {
     passed.push("Q-AX separate output budget passes through project and JSON; the absent-field answer is unchanged")
   }
   {
+    const stored = { role: "user" as const, content: [{ type: "text" as const, text: "stored source" }] }
+    const carrier = { role: "user" as const, content: [{ type: "text" as const, text: "carrier source" }] }
+    const sources: ProjectInput["sources"] = new Map([
+      [stored, { row: id("msg_user") }],
+      [carrier, { row: "ctx_cache_anchor" }],
+    ])
+    const sent = { ...project, request: { ...request, messages: [stored, carrier] }, sources }
+    const first: promise.Projection = {
+      figure: 120,
+      overTrigger: false,
+      cacheAnchor: { row: sources.get(stored)!.row },
+    }
+    const second: promise.Projection = {
+      figure: 80,
+      overTrigger: false,
+      cacheAnchor: { row: sources.get(carrier)!.row },
+    }
+    const plain: promise.Projection = { figure: 60, overTrigger: false }
+    const prepares = (input: ProjectInput, revision = input.revision) => ({
+      sessionID: input.sessionID,
+      assistantMessageID: input.assistantMessageID,
+      attempt: input.attempt,
+      revision,
+      request: input.request,
+      boundary: "local" as const,
+    })
+
+    const attached = createFake(rows, { sessionID: SESSION })
+    const owner = scripted({ project: [{ kind: "return", value: first }] })
+    await attached.domain.register(owner.registration)
+    await attached.drive.enroll(facts())
+    equal(promise.CONTEXT_API_FEATURES === shared.CONTEXT_API_FEATURES, true, "CP-126 same SDK feature list object")
+    equal(attached.domain.api, { major: 1, features: ["cache-anchor"] }, "CP-126 host advertises the optional feature")
+    const snapshot = attached.drive.snapshot()
+    equal(await attached.drive.project(sent), first, "CP-126 project returns the owner's answer")
+    equal(attached.drive.snapshot(), snapshot, "CP-126 an answer is not durable")
+    const observed = await attached.drive.prepared(prepares(sent))
+    equal(observed?.cacheAnchor, first.cacheAnchor, "CP-126 prepared attempt carries cacheAnchor")
+    equal(observed?.projection === first, true, "CP-126 prepared attempt records the exact governing answer")
+    const callback = owner.calls.find((entry) => entry.hook === "prepared")?.input as PreparedInput
+    equal(callback?.request === sent.request, true, "CP-126 prepared hook sees only the original request")
+    for (const key of ["cacheAnchor", "projection"]) {
+      equal(Object.hasOwn(callback, key), false, `CP-126 fake-only ${key} is not a prepared hook field`)
+      equal(Object.hasOwn(callback.request, key), false, `CP-126 fake-only ${key} is not a request field`)
+    }
+    const duplicate = await attached.drive.prepared(prepares(sent))
+    equal(Object.hasOwn(duplicate!, "projection"), false, "CP-126 a prepared call consumes its observation")
+    passed.push("CP-126 feature advertisement and attempt-local cacheAnchor carry, private to the fake's readback")
+
+    const over: promise.Projection = { ...first, overTrigger: true }
+    const floor = await fakeAdapter({
+      project: [
+        { kind: "return", value: over },
+        { kind: "return", value: second },
+      ],
+    }).create(rows, true)
+    await floor.drive.preRender(facts())
+    const base = floor.drive.snapshot().revision
+    equal(await floor.drive.project({ ...sent, revision: base }), over, "CP-126 first floor render proposes one anchor")
+    const omitted = rows.find((row) => row.message.id === "msg_text")!.seq
+    floor.scriptFloor({
+      commit: { base, records: [{ id: "floor-anchor", kind: "omit", intervals: [{ lo: omitted, hi: omitted }] }] },
+    })
+    const tail = rows.findLast((row) => row.message.type !== "assistant" || row.message.time.completed !== undefined)!
+    const accepted = await floor.drive.floor({
+      mode: "prepare",
+      sessionID: SESSION,
+      revision: base,
+      tailSeq: tail.seq,
+      projected: over.figure,
+    })
+    equal(accepted.floor.accepted, "commit", "CP-126 an accepted floor batch triggers the re-render fixture")
+    // Like the runner, discard the first render; prepare only the re-render at the same attempt identity.
+    await floor.drive.preRender(facts())
+    const rendered = {
+      ...sent,
+      revision: floor.drive.snapshot().revision,
+      request: { ...sent.request, messages: [carrier] },
+      sources: new Map([[carrier, { row: "ctx_cache_anchor" as const }]]),
+    }
+    equal(await floor.drive.project(rendered), second, "CP-126 re-render completes with a different answer")
+    const final = await floor.drive.prepared(prepares(rendered))
+    equal(final?.projection === second, true, "CP-126 floor re-render records the second project answer, not the first")
+    equal(final?.cacheAnchor, second.cacheAnchor, "CP-126 floor re-render carries only its governing anchor")
+    equal(final?.floor?.accepted, "commit", "CP-126 the prepared attempt saw the accepted floor")
+    equal(floor.invalidations(), 1, "CP-126 only the fake's record-changing floor commit invalidates")
+    passed.push("CP-126 two renders with one accepted floor: the second project answer governs the prepared attempt")
+
+    const accumulating = await fakeAdapter({
+      project: [
+        ...[first, second, plain, first, first].map((value) => ({ kind: "return" as const, value })),
+        { kind: "throw" },
+      ],
+    }).create(rows, true)
+    for (const [index, answer] of [first, second, plain].entries()) {
+      const retry = { ...sent, attempt: index + 1 }
+      await accumulating.drive.project(retry)
+      const record = await accumulating.drive.prepared(prepares(retry))
+      equal(record?.projection === answer, true, `CP-126 successive attempt ${retry.attempt} records its own answer`)
+      equal(
+        record?.cacheAnchor,
+        answer.cacheAnchor,
+        `CP-126 successive attempt ${retry.attempt} uses its own anchor only`,
+      )
+      equal(
+        Object.hasOwn(record!, "cacheAnchor"),
+        answer !== plain,
+        `CP-126 successive attempt ${retry.attempt} anchor key`,
+      )
+    }
+    const waiting = { ...sent, attempt: 4 }
+    equal(await accumulating.drive.project(waiting), first, "CP-126 abandoned render had a real answer")
+    const unrelated = await accumulating.drive.prepared(prepares({ ...waiting, attempt: 5 }))
+    equal(Object.hasOwn(unrelated!, "projection"), false, "CP-126 cannot bind an answer to a different attempt")
+    equal(await accumulating.drive.project(waiting), first, "CP-126 first render again had an answer")
+    equal(
+      await accumulating.drive.project(waiting),
+      undefined,
+      "CP-126 current render provides no answer after a throw",
+    )
+    const unanswered = await accumulating.drive.prepared(prepares(waiting))
+    equal(Object.hasOwn(unanswered!, "projection"), false, "CP-126 no-answer render cannot carry its predecessor")
+    equal(Object.hasOwn(unanswered!, "cacheAnchor"), false, "CP-126 no-answer render has no anchor key")
+    passed.push("CP-126 successive attempts: different anchors, then none; wrong-attempt and no-answer controls")
+
+    const older = fakeAdapter({ cacheAnchor: false, project: [{ kind: "return", value: plain }] })
+    const old = await older.create(rows, true).catch((error: unknown) => {
+      if (error && typeof error === "object" && "_tag" in error && error._tag === "ContextApiIncompatible")
+        return undefined
+      throw error
+    })
+    equal(old !== undefined, true, "CP-126 older host accepts an owner that does not require the feature")
+    equal(old!.domain.api, { major: 1, features: [] }, "CP-126 older host really lacks the feature")
+    equal(
+      old!.drive.status(),
+      { enrolled: true, owner: "icm", mode: "managed", status: "active" },
+      "CP-126 owner works on the older host",
+    )
+    await old!.drive.project(sent)
+    const unmarked = await old!.drive.prepared(prepares(sent))
+    equal(unmarked?.projection, plain, "CP-126 ordinary answer still governs on the older host")
+    equal(Object.hasOwn(unmarked!, "cacheAnchor"), false, "CP-126 an ordinary answer stays unmarked on the older host")
+    equal(
+      await old!.drive.configure({ requires: ["cache-anchor"] }).then(
+        () => undefined,
+        (error: unknown) => error,
+      ),
+      { _tag: "ContextApiIncompatible", core: 1, plugin: 1, missing: ["cache-anchor"] },
+      "CP-126 a feature explicitly required by mistake is missing on the older host",
+    )
+    passed.push("CP-126 older host omits the optional feature and still admits a working owner with no requires")
+
+    const malformed = [null, false, "msg_user", [], {}, { row: 42 }, { row: "msg_unknown" }]
+    const raw = await fakeAdapter({
+      project: malformed.map((cacheAnchor) => ({
+        kind: "return",
+        value: { ...plain, cacheAnchor } as unknown as promise.Projection,
+      })),
+    }).create(rows, true)
+    for (const [index, shape] of malformed.entries()) {
+      const attempt = { ...sent, attempt: index + 1 }
+      const answer = await raw.drive.project(attempt)
+      const record = await raw.drive.prepared(prepares(attempt))
+      equal(Object.hasOwn(record!, "cacheAnchor"), true, `CP-126 raw anchor ${index} remains present`)
+      equal(record?.cacheAnchor === shape, true, `CP-126 raw anchor ${index} passes through without native validation`)
+      equal(record?.projection === answer, true, `CP-126 raw answer ${index} still governs the attempt`)
+    }
+    passed.push("CP-126 malformed and unresolved anchor values are carried unchanged for native validation")
+  }
+  {
     equal(shared.HOOK_BUDGETS.prepared, 25, "the real prepared wait budget is 25 ms")
     const observation = createFake(rows, { sessionID: SESSION })
     const owner = scripted({
@@ -1290,6 +1461,8 @@ export async function runControls() {
       readonly owner: Parameters<typeof scripted>[0]
       readonly steps: readonly (readonly [keyof promise.OwnerHooks | "owns", "active" | "failing"])[]
       readonly reconcile?: true
+      readonly floorCalls?: number
+      readonly projection?: promise.Projection
     }[] = [
       {
         name: "Q-AW single project timeout stays active",
@@ -1340,14 +1513,22 @@ export async function runControls() {
         ],
       },
       {
-        name: "Q-AW persistent floor throws survive project successes",
-        owner: { floor: [{ kind: "throw" }, { kind: "throw" }] },
+        name: "C2 a floor timeout between throws neither counts nor clears a failure",
+        owner: {
+          floor: [{ kind: "throw" }, { kind: "timeout" }, { kind: "throw" }],
+          project: [
+            { kind: "return", value: { figure: 1, overTrigger: true } },
+            { kind: "return", value: { figure: 1, overTrigger: true } },
+          ],
+        },
         steps: [
           ["floor", "active"],
           ["project", "active"],
+          ["floor", "active"],
           ["floor", "failing"],
           ["project", "failing"],
         ],
+        floorCalls: 3,
       },
       {
         name: "Q-AW preRender throw then preRender success never shows failing",
@@ -1380,6 +1561,112 @@ export async function runControls() {
         ],
         reconcile: true,
       },
+      {
+        name: "F1 under-trigger project resets a standing floor count without invoking floor",
+        owner: {
+          floor: [{ kind: "throw" }, { kind: "throw" }],
+          project: [{ kind: "return", value: { figure: 1, overTrigger: false } }],
+        },
+        steps: [
+          ["floor", "active"],
+          ["floor", "failing"],
+          ["project", "active"],
+        ],
+        floorCalls: 2,
+      },
+      {
+        name: "F1 over-trigger project preserves two consecutive floor throws",
+        owner: {
+          floor: [{ kind: "throw" }, { kind: "throw" }],
+          project: [
+            { kind: "return", value: { figure: 1, overTrigger: true } },
+            { kind: "return", value: { figure: 1, overTrigger: true } },
+          ],
+        },
+        steps: [
+          ["floor", "active"],
+          ["project", "active"],
+          ["floor", "failing"],
+          ["project", "failing"],
+        ],
+        floorCalls: 2,
+      },
+      {
+        name: "F1 one floor throw per over-trigger stretch never stands failed",
+        owner: { floor: [{ kind: "throw" }, { kind: "throw" }, { kind: "throw" }] },
+        steps: [
+          ["floor", "active"],
+          ["project", "active"],
+          ["floor", "active"],
+          ["project", "active"],
+          ["floor", "active"],
+        ],
+        floorCalls: 3,
+      },
+      ...(["throw", "timeout"] as const).map((kind) => ({
+        name: `F1 project ${kind} gives no answer and cannot reset floor`,
+        owner: {
+          floor: [{ kind: "throw" as const }, { kind: "throw" as const }],
+          project: [{ kind }, { kind: "return" as const, value: { figure: 1, overTrigger: true } }],
+        },
+        steps: [
+          ["floor", "active"],
+          ["floor", "failing"],
+          ["project", "failing"],
+          ["project", "failing"],
+        ] as const,
+        floorCalls: 2,
+      })),
+      {
+        name: "F1 over-trigger answer without another floor call leaves the floor count",
+        owner: {
+          floor: [{ kind: "throw" }, { kind: "throw" }],
+          project: [{ kind: "return", value: { figure: 1, overTrigger: true } }],
+        },
+        // The result condition used by a floor-disabled re-render; the fake has no render-loop/enable flag.
+        // Native Core must additionally test the actual re-render with floor disabled.
+        steps: [
+          ["floor", "active"],
+          ["floor", "failing"],
+          ["project", "failing"],
+        ],
+        floorCalls: 2,
+      },
+      {
+        name: "F1 under-trigger clears floor alone while lifecycle stays failed",
+        owner: {
+          lifecycle: [{ kind: "throw" }, { kind: "throw" }, { kind: "return", value: undefined }],
+          floor: [{ kind: "throw" }, { kind: "throw" }],
+        },
+        steps: [
+          ["lifecycle", "active"],
+          ["lifecycle", "failing"],
+          ["floor", "failing"],
+          ["floor", "failing"],
+          ["project", "failing"],
+          ["lifecycle", "active"],
+        ],
+        floorCalls: 2,
+      },
+      ...(["preRender", "prepared"] as const).map((hook) => ({
+        name: `F1 under-trigger project preserves ${hook}'s standing throws until its own success`,
+        owner: {
+          [hook]: [
+            { kind: "throw" as const },
+            { kind: "throw" as const },
+            { kind: "return" as const, value: undefined },
+          ],
+          project: [{ kind: "return" as const, value: { figure: 1, overTrigger: false } }],
+        },
+        steps: [
+          [hook, "active"],
+          [hook, "failing"],
+          ["project", "failing"],
+          [hook, "active"],
+        ] as const,
+        floorCalls: 0,
+        projection: { figure: 1, overTrigger: false },
+      })),
     ]
     for (const fixture of cases) {
       const host = createFake(rows, { sessionID: SESSION, budgets: { project: 2, floor: 2, lifecycle: 2 } })
@@ -1395,7 +1682,9 @@ export async function runControls() {
       await host.drive.enroll(facts())
       const before = await host.domain.view(SESSION, { presented: false, bodies: true })
       for (const [hook, status] of fixture.steps) {
-        await invoke(host, hook)
+        const answer = await invoke(host, hook)
+        if (hook === "project" && fixture.projection)
+          equal(answer, fixture.projection, `${fixture.name}: explicit under-trigger answer`)
         equal(host.drive.status().status, status, `${fixture.name}: ${hook}`)
         equal(host.drive.status().mode, "managed", `${fixture.name}: failure never hands over`)
       }
@@ -1406,6 +1695,12 @@ export async function runControls() {
             .map((entry) => (entry.input as promise.LifecycleEvent).type),
           ["import", "import", "reconcile", "import"],
           "the recovery really used a reconcile delivery",
+        )
+      if (fixture.floorCalls !== undefined)
+        equal(
+          owner.calls.filter((entry) => entry.hook === "floor").length,
+          fixture.floorCalls,
+          `${fixture.name}: no invented floor success`,
         )
       equal(
         observed.owns,
@@ -2597,6 +2892,50 @@ export async function runControls() {
       "known decoded notes cannot enter an otherwise correct provided goal projection",
     )
     passed.push("Q-AT pure handover materialization excludes receipts while raw lifecycle storage retains them")
+  }
+  passed.push(...(await runNoticeContracts(fakeAdapter())))
+  {
+    const selected = {
+      seq: 1,
+      message: decodeRow({ id: "msg_cp124_time", type: "user", text: "input", time: { created: 10000 } }),
+    }
+    const host = createFake([selected], { sessionID: SESSION })
+    const receipt = await host.asPlugin().synthetic({
+      sessionID: SESSION,
+      text: "notice",
+      metadata: { stored_notice: { producer: "fixture", key: "time", kind: "event" } },
+    })
+    equal(receipt.time.created > 10000, true, "CP124 admission follows the fixture's existing tail time, not its seq")
+    host.drive.deliverStepBoundary()
+    const stored = host.drive.snapshot().rows.at(-1)!
+    equal(stored.message.id, receipt.id, "CP124 timestamp sample was delivered")
+    equal(
+      Schema.encodeSync(MessageSchema.Info)(stored.message).time.created > receipt.time.created,
+      true,
+      "CP124 delivery uses a later encoded time without changing the caller's receipt",
+    )
+    passed.push("CP124 fake time follows scaled fixture rows and admission")
+  }
+  {
+    const host = createFake(rows, { sessionID: SESSION })
+    const written = await host.asPlugin({ pluginID: "fixture", source: "fixture-install" }).synthetic({
+      sessionID: SESSION,
+      text: "parent only",
+      metadata: { stored_notice: { producer: "fixture", key: "fork", kind: "event" } },
+    })
+    host.drive.stageRevert(rows.at(-1)!.seq)
+    const child = host.drive.fork({
+      sessionID: "ses_notice_fork" as typeof SESSION,
+      eventID: "evt_notice_fork",
+      through: rows.at(-1)!.seq,
+    })
+    equal(child.snapshot.noticeInbox, undefined, "CP124 fork copies no inbox, writer or staged undo")
+    equal(
+      host.drive.pendingSynthetics().map((item) => item.id),
+      [written.id],
+      "CP124 fork preserves its parent's waiting receipt",
+    )
+    passed.push("CP124 fork excludes waiting synthetics and writer state")
   }
   return passed
 }

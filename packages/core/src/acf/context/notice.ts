@@ -22,6 +22,7 @@ export const store = Effect.fn("ContextNotice.store")(function* (
   if (!sessionID || owners.mode(state, sessionID) === "native") return { status: "skipped" } as const
   const owner = state?.owner ?? owners.current()?.input.owner
   const status = owners.status(state, sessionID)
+  if (status === "active") owners.clearNotice(sessionID)
   if (!owner || status === "active" || (!state?.owner && status !== "failing")) return { status: "skipped" } as const
   const live = state?.owner
     ? yield* db
@@ -40,6 +41,7 @@ export const store = Effect.fn("ContextNotice.store")(function* (
       : status === "incompatible"
         ? `${owner} context data or API incompatible`
         : `${owner} hook failed or timed out`)
+  const mark = owners.noticeMark(sessionID, { status, reason, mark: state?.revision ?? 0 })
   const effect = state?.owner
     ? "Earlier management stays in force; no new decisions or overflow protection."
     : "The owner has not enrolled this session; native compaction remains disabled."
@@ -49,7 +51,7 @@ export const store = Effect.fn("ContextNotice.store")(function* (
     sessionID,
     {
       producer: "acf.context",
-      key: `${state?.enrolledSeq ?? "pending"}:${status}:${state?.revision ?? 0}:${reason}`,
+      key: `${state?.enrolledSeq ?? "pending"}:${status}:${mark}:${reason}`,
       kind: "context",
     },
     state?.owner && status === "failing"

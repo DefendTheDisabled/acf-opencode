@@ -8,7 +8,7 @@ import fs from "node:fs"
 import path from "node:path"
 import os from "node:os"
 
-type Mutant = { id: string; test: string; find: string; replace: string; posix?: boolean }
+type Mutant = { id: string; test: string; find: string; replace: string; posix?: boolean; windows?: boolean }
 
 const mutants: Mutant[] = [
   { id: "M01 fallback start without the boot guard", test: "T-MIG-2", find: "  const guard = bootGuard(L, state, pending.from)\n", replace: "  const guard = () => slotMigrations(L, pending.from!.slot) as MigrationSet | string\n" },
@@ -48,7 +48,7 @@ const mutants: Mutant[] = [
   { id: "M36 cleanup stops whatever service of the slot is registered", test: "T-READY-5", find: "    if (!sameService(now.reg, owner.reg))\n", replace: "    if (false)\n" },
   { id: "M37 a first start's database is recorded only at commit", test: "T-INSTALL-7", find: "    noteDb(L, state)\n    await hook(\"switch-ready\")", replace: "    await hook(\"switch-ready\")" },
   { id: "M38 an unreadable process does not hold a switch", test: "T-UNKNOWN-1", find: "      if (listing.unknown.length) abandon(", replace: "      if (false) abandon(" },
-  { id: "M39 the switch checks the launcher's own Bun, not the configured one", test: "T-BUN-1", posix: true, find: "  const runs = bunVersion(cfg.bun)\n  if (target.bun && target.bun !== runs)", replace: "  const runs = Bun.version\n  if (target.bun && target.bun !== runs)" },
+  { id: "M39 the switch checks the launcher's own Bun, not the configured one", test: "T-BUN-1", posix: true, find: "  const runs = bunVersion(cfg.bun)\n  if (target.bun && !bunFits(target.bun, runs))", replace: "  const runs = Bun.version\n  if (target.bun && !bunFits(target.bun, runs))" },
   { id: "M40 the test start owns a service that does not name its process", test: "T-SMOKE-3", find: "    owned = answer !== undefined && answer.pid === reg.pid && [200, 500, 503].includes(answer.status)", replace: "    owned = answer !== undefined && [200, 500, 503].includes(answer.status)" },
   { id: "M41 fallback recovery adopts a service other than the one it started", test: "T-FALLBACK-3", find: "(!pending.owner || sameService(found.reg, pending.owner))", replace: "true" },
   { id: "M42 a dispatched first install creates its database again without --fresh", test: "T-INSTALL-8", find: "      if (dispatched && !fresh)\n", replace: "      if (false)\n" },
@@ -65,11 +65,57 @@ const mutants: Mutant[] = [
   { id: "M52 the test start's stop gets the skills document", test: "T-REG-7", find: "  const start = await command(startCommand, { ...env, ...skillsEnv(L, slot, false) }, timing.smoke, project)\n", replace: "  Object.assign(env, skillsEnv(L, slot, false))\n  const start = await command(startCommand, env, timing.smoke, project)\n" },
   { id: "M53 with nothing to add, the user's document is rewritten", test: "T-REG-10", find: "  if (!bundled) return base ? { OPENCODE_CONFIG_CONTENT: base.text } : {}", replace: "  if (!bundled) return base ? { OPENCODE_CONFIG_CONTENT: JSON.stringify(base.doc) } : {}" },
   { id: "M54 a home path OpenCode would read as a reference is accepted", test: "T-REG-11", posix: true, find: "  if (opener.test(home))", replace: "  if (false)" },
-  { id: "M56 acf runs from packages/cli again", test: "T-CWD-1", find: "    cmd: cliCommand(L, cfg.bun, current.slot, passed),", replace: "    cmd: opencode(L, cfg.bun, current.slot, passed)," },
+  { id: "M61 status gives the old resume hint for an interrupted install", test: "T-INSTALL-4", find: "        ? `  To resume it, run install again from your clone:${installAgain(L, p.to.ref)}`", replace: "        ? \"  acf-update install again resumes it.\"" },
+  { id: "M62 apply's refusal after an interrupted install names no command", test: "T-INSTALL-4", find: "to resume it, run install again from your clone:${installAgain(L, pending.to.ref)}`)", replace: "run acf-update install again`)" },
+  { id: "M63 the resume command leaves out the home", test: "T-INSTALL-4", find: "  const home = same(L.home, path.join(os.homedir(), \"acf-oc-home\")) ? undefined : L.home", replace: "  const home = undefined as string | undefined" },
+  { id: "M64 a Bun mismatch gives the old install hint", test: "T-BUN-1", posix: true, find: "Nothing was changed. Install such a Bun, then run install again with it, from your clone:${installAgain(L, state.current?.ref ?? target.ref)}`)", replace: "Install such a Bun and run acf-update install again from the clone; nothing was changed.`)" },
+  { id: "M69 a home reached through a link is refused again", test: "T-INSTALL-11", find: "  if (!same(home, requested)) say(`${requested} leads to ${home}; the launcher uses ${home} as the home.`)", replace: "  if (!same(home, requested)) refuse(`${requested} is reached through a link or junction (${home}); choose a real folder with --home`)" },
+  { id: "M70 install switches builds inside an OpenCode shell", test: "T-INSTALL-12", find: "  const refreshOnly = (state?: State) => !!state?.current && !state.pending", replace: "  const refreshOnly = (state?: State) => true" },
+  { id: "M71 a home inside the clone is allowed", test: "T-INSTALL-12", find: "    if (inside(home, clone) || same(home, clone)) refuse(", replace: "    if (false) refuse(" },
+  { id: "M72 a vanished caller folder is replaced by another", test: "T-RUN-1/2", find: "  if (!fs.statSync(caller, { throwIfNoEntry: false })?.isDirectory()) refuse(", replace: "  if (false) refuse(" },
+  { id: "M67 an exact Bun version is required again", test: "T-BUN-2", find: "runs !== undefined && Bun.semver.satisfies(runs, `^${declared}`)", replace: "runs === declared" },
+  { id: "M68 any Bun is accepted", test: "T-BUN-2", find: "runs !== undefined && Bun.semver.satisfies(runs, `^${declared}`)", replace: "true" },
+  { id: "M78 a folder of the user's where slot a goes is found only after the launcher's files are written", test: "T-INSTALL-13", find: "  if (!resumed && !slotFree && !ownSlot(L, clone, \"a\", state))\n    refuse(", replace: "  if (false)\n    refuse(" },
+  { id: "M79 a home whose database is under data/opencode is installed on a new, empty one", test: "T-INSTALL-14", find: "  if (!hasDb && !fresh && !state && present(guideDb))\n    refuse(", replace: "  if (false)\n    refuse(" },
+  { id: "M73 acf starts a build on a Bun outside its range", test: "T-BUN-1", posix: true, find: "  if (current.bun && !bunFits(current.bun, runs))\n    refuse(", replace: "  if (false)\n    refuse(" },
+  { id: "M74 little free disk refuses prepare again", test: "T-DISK-1", find: "  if (room !== undefined && room < (typical + cache) * 1024 ** 3)\n    say(", replace: "  if (room !== undefined && room < (typical + cache) * 1024 ** 3)\n    refuse(" },
+  { id: "M75 the launcher home's own copy may run install", test: "T-INSTALL-4", find: "  if (fs.existsSync(path.join(path.dirname(source), \"launcher.json\"))) refuse(fromClone)\n", replace: "" },
+  { id: "M76 a launcher-files refresh is refused in an OpenCode shell", test: "T-INSTALL-12", find: "  const refreshOnly = (state?: State) => !!state?.current && !state.pending", replace: "  const refreshOnly = (state?: State) => false" },
+  { id: "M77 apply and rollback run inside an OpenCode shell", test: "T-SHELL-1", find: "  if (inShell())\n    refuse(`run ${verb", replace: "  if (false)\n    refuse(`run ${verb" },
+  { id: "M65 acf-rollback goes by the database, not the recorded migration", test: "T-MIG-4", find: "    const line = migrationLine(state, target!)\n    if (line) refuse(line)", replace: "    const line = undefined\n    if (line) refuse(line)" },
+  { id: "M66 prepare does not read the database first", test: "T-MIG-4", find: '  } else if (outcome.kind === "refuse") refuse(`${outcome.reason}; nothing was changed`)', replace: "  }" },
+  { id: "M56 acf runs from packages/cli again", test: "T-CWD-1", find: "    cmd: cliCommand(L, cfg.bun, current.slot, args),", replace: "    cmd: opencode(L, cfg.bun, current.slot, args)," },
   { id: "M57 the CLI's preloads are not named", test: "T-CWD-2", find: "  const preloads = cliPreloads(L, slot).flatMap((file) => [\"--preload\", file])", replace: "  const preloads = (cliPreloads(L, slot), [] as string[])" },
   { id: "M58 bunfig is not pinned", test: "T-CWD-1", find: "  return [bun, `--config=${path.join(L.launcher, \"bunfig.toml\")}`, ...preloads, ", replace: "  return [bun, ...preloads, " },
   { id: "M59 other packages/cli bunfig settings are not checked", test: "T-CWD-3", find: "  if (other.length)\n    refuse(", replace: "  if (false)\n    refuse(" },
-  { id: "M60 the test folder is made before the build is checked", test: "T-CWD-3", find: "  const startCommand = cliCommand(L, cfg.bun, slot, [\"service\", \"start\"])\n  fs.mkdirSync(L.tmp, { recursive: true })\n", replace: "  fs.mkdirSync(L.tmp, { recursive: true })\n  fs.mkdtempSync(path.join(L.tmp, \"smoke-\"))\n  const startCommand = cliCommand(L, cfg.bun, slot, [\"service\", \"start\"])\n" },]
+  { id: "M60 the test folder is made before the build is checked", test: "T-CWD-3", find: "  const startCommand = cliCommand(L, cfg.bun, slot, [\"service\", \"start\"])\n  fs.mkdirSync(L.tmp, { recursive: true })\n", replace: "  fs.mkdirSync(L.tmp, { recursive: true })\n  fs.mkdtempSync(path.join(L.tmp, \"smoke-\"))\n  const startCommand = cliCommand(L, cfg.bun, slot, [\"service\", \"start\"])\n" },
+  { id: "M80 install takes a folder with a .git entry as its slot", test: "T-INSTALL-13", find: "  const slotFree = !slotStat || (slotStat.isDirectory() && !slotStat.isSymbolicLink() && fs.readdirSync(slotA).length === 0)", replace: "  const slotFree = !slotStat || (slotStat.isDirectory() && (fs.existsSync(path.join(slotA, \".git\")) || fs.readdirSync(slotA).length === 0))" },
+  { id: "M81 prepare takes a checkout that is not a slot of this home", test: "T-INSTALL-13", find: "  if (exists && !ownSlot(L, cfg.clone, slot, state))\n    refuse(", replace: "  if (false)\n    refuse(" },
+  { id: "M82 prepare says both ways when the current build would migrate the database", test: "T-MIG-4", find: "        : back.kind !== \"boot\"\n", replace: "        : false\n" },
+  { id: "M83 a ref starting with @ is printed bare", test: "T-HINT-1", windows: true, find: "/^[\\w./\\\\]/.test(value) && ", replace: "" },
+  { id: "M84 status glues the reason to its phase", test: "T-HINT-2", find: "    say(`An interrupted ${p.verb} was recorded (phase ${p.phase}).`)\n    if (p.reason) say(`  Why: ${p.reason}`)", replace: "    say(`An interrupted ${p.verb} was recorded (phase ${p.phase}${p.reason ? `: ${p.reason}` : \"\"}).`)" },
+  { id: "M85 the command is stored in the reason", test: "T-HINT-2", find: "install did not complete (${reason}).`, ` Once", replace: "install did not complete (${reason}).` + ` Once" },
+  { id: "M86 ownSlot ignores the home's record of the slot", test: "T-INSTALL-13", find: "  if (state?.slots[slot] === undefined) return false\n", replace: "" },
+  { id: "M87 prepare ignores the recorded migration", test: "T-MIG-4", find: "          : recorded\n", replace: "          : false\n" },
+  { id: "M88 the disk note comes only below the slot's own size", test: "T-DISK-1", find: "  if (room !== undefined && room < (typical + cache) * 1024 ** 3)\n    say(", replace: "  if (room !== undefined && room < typical * 1024 ** 3)\n    say(" },
+  { id: "M89 a release named <release> is printed as the placeholder", test: "T-HINT-1", find: "${ref === undefined ? \"<release>\" : arg(ref)}", replace: "${ref === undefined || ref === \"<release>\" ? \"<release>\" : arg(ref)}" },
+  { id: "M90 an interrupted install continues from another clone", test: "T-INSTALL-4", find: "  if (recorded !== undefined && !same(recorded, clone))\n    refuse(", replace: "  if (false)\n    refuse(" },
+  { id: "M91 ownSlot does not check the worktree record names the slot back", test: "T-INSTALL-13", find: "    return same(path.resolve(folder, back), file)\n", replace: "    return true\n" },
+  { id: "M92 the worktree record's link is read from the slot, not its own folder", test: "T-SLOT-2", find: "    return same(path.resolve(folder, back), file)\n", replace: "    return same(path.resolve(path.dirname(file), back), file)\n" },
+  { id: "M93 a ready resume commits a slot that is not the worktree the install made", test: "T-INSTALL-4", find: "      if (!ownSlot(L, cfg.clone, to.slot, state))\n        refuse(`held: slot", replace: "      if (false)\n        refuse(`held: slot" },
+  { id: "M94 the clone check sends an interrupted switch to install", test: "T-INSTALL-4", find: "  const recorded = state && !state.current ? readJson<Config>(L.configFile)?.clone : undefined\n", replace: "  const recorded = state ? readJson<Config>(L.configFile)?.clone : undefined\n" },
+  { id: "M95 install skips the Linux lsof check", test: "T-LSOF-1", posix: true, find: "usage: INSTALL_USAGE })\n  listenerToolCheck()\n", replace: "usage: INSTALL_USAGE })\n" },
+  { id: "M96 a missing lsof is not noticed", test: "T-LSOF-1", posix: true, find: "  if (!Bun.which(\"lsof\", { PATH: baseEnv.PATH ?? \"\" }))\n", replace: "  if (false)\n" },
+  { id: "M97 a switch accepts a saved hostname off this computer", test: "T-HOST-1", find: "  loopbackSettingCheck(L)\n  if (verb !== \"install\") pairNote", replace: "  if (verb !== \"install\") pairNote" },
+  { id: "M98 install checks the saved hostname only after writing", test: "T-HOST-1", find: "  loopbackSettingCheck(L)\n  const settings = readJson", replace: "  const settings = readJson" },
+  { id: "M99 acf upgrade reaches OpenCode's stock updater", test: "T-UPGRADE-1", find: "  if (named === \"upgrade\" || named === \"update\")\n", replace: "  if (false)\n" },
+  { id: "M102 acf update, the upgrade command's other name, reaches OpenCode's stock updater", test: "T-UPGRADE-1", find: "named === \"upgrade\" || named === \"update\"", replace: "named === \"upgrade\"" },
+  { id: "M103 an option's value is read as the command", test: "T-UPGRADE-1", find: "    if (valued) index++\n", replace: "    if (false) index++\n" },
+  { id: "M104 the first argument not starting with a dash is the command, whatever option it belongs to", test: "T-UPGRADE-1", find: "  const named = openCodeCommand(args)\n", replace: "  const named = args.find((arg) => !arg.startsWith(\"-\"))\n" },
+  { id: "M105 the short -s option's value is read as the command", test: "T-UPGRADE-1", find: "const VALUED_SHORT = [\"s\"]", replace: "const VALUED_SHORT: string[] = []" },
+  { id: "M100 a failed test stop's own message is dropped", test: "T-SMOKE-STOP-1", find: "if (stopped.code !== 0) stopSaid =", replace: "if (false) stopSaid =" },
+  { id: "M101 the PATH advice gives only the line for new terminals", test: "T-HOST-1", find: "In this terminal, now:", replace: "For example:" },
+]
 
 const dirOf = path.resolve(import.meta.dir, "..")
 const source = path.resolve(dirOf, "launcher.ts")
@@ -93,6 +139,10 @@ let survived = 0
 for (const mutant of mutants.filter((item) => !only || item.id.startsWith(only))) {
   if (mutant.posix && process.platform === "win32") {
     console.log(`${mutant.id}: not run on Windows (its test runs on Linux)`)
+    continue
+  }
+  if (mutant.windows && process.platform !== "win32") {
+    console.log(`${mutant.id}: not run on Linux (its case is Windows-only)`)
     continue
   }
   const count = text.split(mutant.find).length - 1

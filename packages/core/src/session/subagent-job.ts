@@ -98,6 +98,11 @@ export interface Interface {
   readonly recoverCommand: (background: Job.Background, notice: CommandNotice) => Effect.Effect<void>
   /** A stop request (server Stop endpoint): interrupt natively and stop the live branch. */
   readonly stop: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
+  /**
+   * CP-ocp-122: interrupts only the session's own execution, natively. The subagents under it keep running and their
+   * results are delivered and wake it as usual. A later `stop` closes the branch.
+   */
+  readonly interrupt: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
   /** Whether the session's status line reports no attached async subagents left (CP-ocp-066 C-1). */
   readonly zero: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
   /** The failure report of a recorded run that will not be resumed (C-5; restart exhaustion). */
@@ -1091,6 +1096,26 @@ const make = (options?: Options) =>
       )
     })
 
+    // ACF: CP-ocp-122. The plain interrupt CP-ocp-117 Update 1 removed from `stop`, as a request of its own: no stop
+    // intent, no branch walk and no summary, so a subagent's result still reaches and wakes the session. `resume` is
+    // upstream's: any pending steering input resumes it, a subagent result already queued included (the maintainer's
+    // choice: leaving the subagents running accepts their results). Interlink's closure of the session's own work is
+    // read before the interrupt and forked after it (CP-ocp-103 2.8 item 4, as the plain path ran it), so the route
+    // waits on neither. It runs only when the interrupt stopped a run: a request that interrupted nothing (an idle or
+    // already-settling session) leaves the session's open Interlink tasks and their callers as they were.
+    const interrupt: Interface["interrupt"] = Effect.fn("SubagentJob.interrupt")(function* (sessionID, input) {
+      if (extension === undefined) return yield* execution.interrupt(sessionID, input)
+      const capture = yield* isolated("capture", sessionID, extension.captureStop(sessionID))
+      const interrupted = yield* execution.interrupt(sessionID, input)
+      if (interrupted && capture !== undefined)
+        yield* fork(
+          isolated("closure", sessionID, capture.commit).pipe(
+            Effect.flatMap((notify) => (notify === undefined ? Effect.void : isolated("notices", sessionID, notify))),
+          ),
+        )
+      return interrupted
+    })
+
     // A recovered run that will not resume is reported as failed through the same selection as any failed run:
     // owed answers in full and in order, already-sent early answers left out, undelivered headers (slice-3 audit M3).
     const exhausted: Interface["exhausted"] = Effect.fn("SubagentJob.exhausted")(function* (recovery, cause) {
@@ -1126,6 +1151,7 @@ const make = (options?: Options) =>
       command,
       recoverCommand,
       stop,
+      interrupt,
       zero,
       exhausted,
       extend: (next) =>

@@ -151,6 +151,7 @@ describe("script Git child environment", () => {
     ).toEqual([])
   })
 
+  // It parses every Git-mentioning source file in packages/: about 1.3 s with a warm file cache, over 5 s cold.
   test("package operational Git launch sites use constructed environments", async () => {
     const root = path.resolve(import.meta.dir, "../../..")
     const files = (await git`git ls-files -z --cached --others --exclude-standard -- packages`.cwd(root).text())
@@ -168,7 +169,7 @@ describe("script Git child environment", () => {
       offenders.push(...unsafe(source, file).map((line) => `${file}:${line}`))
     }
     expect(offenders).toEqual([])
-  })
+  }, 30_000)
 })
 
 // Bounded to literal Git tags/Bun/Node launches and the resolved Core executable.
