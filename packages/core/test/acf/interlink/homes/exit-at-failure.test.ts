@@ -71,6 +71,37 @@ describe("classifyBirthRead", () => {
     })
   })
 
+  test("the order is the reaction's, not the settlement's: a code set synchronously after settling counts, one microtask later does not", async () => {
+    for (const read of ["absent", "error"] as const) {
+      const settle = (resolve: (b: undefined) => void, reject: (e: Error) => void) =>
+        read === "absent" ? resolve(undefined) : reject(new Error("probe failed"))
+      // Valid but different: the read settles, then the code is recorded in the same synchronous run, before the
+      // reaction job runs. The reaction samples it, so the child qualifies with the read named.
+      {
+        const state = { code: null as number | null }
+        let resolve!: (b: undefined) => void
+        let reject!: (e: Error) => void
+        const settled = classifyBirthRead(new Promise<undefined>((res, rej) => ((resolve = res), (reject = rej))), handle(state))
+        settle(resolve, reject)
+        state.code = 4
+        expect((await settled).exitAtFailure).toEqual({ read, order: "terminal-at-birth-result", code: 4, signal: null })
+      }
+      // Invalid: the read settles, and the code is recorded one microtask later, queued after the reaction job. The
+      // reaction has already sampled a live handle, so nothing qualifies, though the code is set before the await returns.
+      {
+        const state = { code: null as number | null }
+        let resolve!: (b: undefined) => void
+        let reject!: (e: Error) => void
+        const settled = classifyBirthRead(new Promise<undefined>((res, rej) => ((resolve = res), (reject = rej))), handle(state))
+        settle(resolve, reject)
+        queueMicrotask(() => (state.code = 4))
+        const result = await settled
+        expect(state.code).toBe(4)
+        expect(result.exitAtFailure).toBeUndefined()
+      }
+    }
+  })
+
   test("a terminal status recorded between the read settling and its reaction is the reaction's sample", async () => {
     // The reaction samples whatever the handle holds when it runs; a status set before it runs is observed then.
     const state = { code: null as number | null }
