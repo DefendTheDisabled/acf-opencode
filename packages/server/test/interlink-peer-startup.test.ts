@@ -4,7 +4,10 @@ import * as fs from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
+import { registrationLiveness } from "@opencode/client/service-liveness"
 import { InterlinkPeerStartup as startup } from "../src/interlink-peer-startup"
+
+const windows = process.platform === "win32"
 
 type Fixture = Awaited<ReturnType<typeof make>>
 
@@ -81,9 +84,147 @@ check(
     const failure = await api.sut.recover("disable-startup", f.target, true).catch((error: Error) => error.message)
     expect(failure).toContain(f.target.registrations[0])
     expect(failure).not.toContain(fixtureSecret)
+    // This module never opens the registration; Core's reader does, and returns only its judgment of the PID.
     expect(api.opens).not.toContain(registration)
     expect(await f.quarantine()).toEqual([])
     expect(await fs.readFile(f.lookup, "utf8")).toBe(f.reference())
+  },
+)
+
+check(
+  "N-T-STARTUP-RECOVERY: a crashed service's registrations pass only when every one found records a gone process",
+  async (f) => {
+    await f.write()
+    const original = f.reference()
+    const file = (name: string) => path.join(f.target.state, name)
+    const local = file("service-local.json")
+    const ended = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore", windowsHide: true })
+    await ended.exited
+    const recorded = (pid: number, extra = "") => JSON.stringify({ url: "http://127.0.0.1:1", pid }) + extra
+    const refused = async (name: string) => {
+      await expect(startup.recover("disable-startup", f.target, true)).rejects.toThrow(
+        `The target's service registration ${JSON.stringify(file(name))} is present, and the process it records is not proved gone`,
+      )
+      expect([await f.quarantine(), await fs.readFile(f.lookup, "utf8")]).toEqual([[], original])
+    }
+    // The fixture reads as Core reads it: a gone process is "dead".
+    await fs.writeFile(local, recorded(ended.pid))
+    expect(await registrationLiveness(local)).toBe("dead")
+    // Invalid: the recorded process is alive.
+    await fs.writeFile(local, recorded(process.pid))
+    await refused("service-local.json")
+    // Invalid, and not the same: present, but not a registration Core can judge as gone. Each file form names the
+    // gone process; the folder has no content, and the last case names a process that is not queried.
+    const unjudged: [string, () => Promise<void>][] = [
+      ["a folder", () => fs.mkdir(local)],
+      ["over 64 KiB", () => fs.writeFile(local, recorded(ended.pid, " ".repeat(64 * 1024)))],
+      ["not a registration's shape", () => fs.writeFile(local, JSON.stringify({ pid: ended.pid }))],
+      ["a byte-order mark", () => fs.writeFile(local, "\uFEFF" + recorded(ended.pid))],
+      // A system process this account may not query (Windows System, Linux init), or one running as this account.
+      ["a process not queried", () => fs.writeFile(local, recorded(windows ? 4 : 1))],
+    ]
+    if (!windows)
+      unjudged.push([
+        "a link to a registration",
+        async () => {
+          await fs.writeFile(path.join(f.root, "Fixture-registration.json"), recorded(ended.pid))
+          await fs.symlink(path.join(f.root, "Fixture-registration.json"), local)
+        },
+      ])
+    for (const [label, put] of unjudged) {
+      await fs.rm(local, { recursive: true, force: true })
+      await put()
+      expect([label, await registrationLiveness(local)]).toEqual([label, "unknown"])
+      await refused("service-local.json")
+    }
+    // Invalid: one live among the dead, found under another channel's name.
+    await fs.rm(local, { recursive: true, force: true })
+    await fs.writeFile(local, recorded(ended.pid))
+    await fs.writeFile(file("service.json"), recorded(ended.pid))
+    await fs.writeFile(file("service-other.json"), recorded(process.pid))
+    await refused("service-other.json")
+    // Valid but different: every registration found records a gone process. Disable, then enable, proceed, and the
+    // registrations are left as they were for the next native start.
+    await fs.rm(file("service-other.json"))
+    expect([await registrationLiveness(local), await registrationLiveness(file("service.json"))]).toEqual([
+      "dead",
+      "dead",
+    ])
+    const marker = (await startup.recover("disable-startup", f.target, true))!
+    expect(marker.kind).toBe("disabled-startup")
+    expect(await startup.recover("enable-startup", f.target, true)).toMatchObject({ type: "enabled" })
+    expect(await fs.readFile(f.lookup, "utf8")).toBe(original)
+    expect([await fs.readFile(local, "utf8"), await fs.readFile(file("service.json"), "utf8")]).toEqual([
+      recorded(ended.pid),
+      recorded(ended.pid),
+    ])
+  },
+)
+
+check(
+  "N-T-STARTUP-RECOVERY: a gone-process verdict holds only for the registration still at its path; an unobservable path is not absence",
+  async (f) => {
+    const local = path.join(f.target.state, "service-local.json")
+    const ended = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore", windowsHide: true })
+    await ended.exited
+    const recorded = (pid: number) => JSON.stringify({ url: "http://127.0.0.1:1", pid })
+    const api = await instrument(f.root)
+    const guard = () => api.sut.requireNoRegistration(f.target.state, f.target.registrations)
+    // Valid: the crashed service's registration, unchanged through the check, passes.
+    await fs.writeFile(local, recorded(ended.pid))
+    expect(await registrationLiveness(local)).toBe("dead")
+    await guard()
+    // Invalid: after the verdict on the judged file, another registration is published at the path by rename, as a
+    // service publishes its own. Each replacement also records a process: one live, one gone as well. Either way the
+    // verdict was about the file it displaced, so the check refuses.
+    for (const replacement of [process.pid, ended.pid]) {
+      await fs.writeFile(local, recorded(ended.pid))
+      let seen = 0
+      api.cuts.beforeLstat = async (target: string) => {
+        if (target !== local || ++seen !== 2) return
+        const staged = path.join(f.root, "Fixture-replacement.json")
+        await fs.writeFile(staged, recorded(replacement))
+        await fs.rename(staged, local)
+      }
+      await expect(guard()).rejects.toThrow(
+        `The target's service registration ${JSON.stringify(local)} is present, and the process it records is not proved gone`,
+      )
+      expect(seen).toBe(2) // The replacement was made after the verdict, before the second look.
+    }
+    // Invalid, and not the same: after the verdict the judged file is gone, or the path can no longer be observed.
+    // Neither is "present", and each says what was seen, with its code.
+    for (const [then, said] of [
+      [
+        "removed",
+        "changed while it was judged: the registration judged was gone afterwards, so the gone-process verdict cannot be matched to the file at that path",
+      ],
+      [
+        "denied",
+        "could not be observed again after it was judged (EACCES), so the gone-process verdict cannot be matched to the file at that path",
+      ],
+    ] as const) {
+      await fs.writeFile(local, recorded(ended.pid))
+      let seen = 0
+      api.cuts.beforeLstat = async (target: string) => {
+        if (target !== local || ++seen !== 2) return
+        if (then === "removed") await fs.rm(local)
+        else throw Object.assign(new Error("Fixture"), { code: "EACCES" })
+      }
+      await expect(guard()).rejects.toThrow(`The target's service registration path ${JSON.stringify(local)} ${said}`)
+      expect(seen).toBe(2)
+    }
+    api.cuts.beforeLstat = undefined
+    // Invalid, and not the same: the path itself cannot be observed. Neither absence nor a gone process is established.
+    api.cuts.beforeLstat = (target: string) => {
+      if (target === local) throw Object.assign(new Error("Fixture"), { code: "EACCES" })
+    }
+    await expect(guard()).rejects.toThrow(
+      `The target's service registration path ${JSON.stringify(local)} could not be observed (EACCES), so neither its absence nor a gone process could be established`,
+    )
+    // Valid but different: the path is observed missing. That is absence.
+    api.cuts.beforeLstat = undefined
+    await fs.rm(local)
+    await guard()
   },
 )
 
@@ -265,7 +406,15 @@ async function instrument(root: string) {
   const source = await fs.readFile(new URL("../src/interlink-peer-startup.ts", import.meta.url), "utf8")
   const script = path.join(root, "interlink-peer-startup.ts")
   const fsFile = path.join(root, "fixture-fs.ts")
-  await fs.writeFile(script, source.replace('from "node:fs/promises"', 'from "./fixture-fs.ts"'))
+  // The copy sits outside the workspace, so Core's registration reader is named by its own file. That reader keeps
+  // the real file system: the cuts below see only this module's own opens.
+  const liveness = import.meta.resolve("@opencode/client/service-liveness")
+  await fs.writeFile(
+    script,
+    source
+      .replace('from "node:fs/promises"', 'from "./fixture-fs.ts"')
+      .replace('from "@opencode/client/service-liveness"', `from ${JSON.stringify(liveness)}`),
+  )
   await fs.writeFile(
     fsFile,
     `
@@ -275,12 +424,16 @@ async function instrument(root: string) {
     export async function open(...args) { opens.push(args[0]); await cuts.open?.(...args); return fs.open(...args) }
     export async function rename(...args) { await cuts.beforeRename?.(...args); await fs.rename(...args); await cuts.afterRename?.(...args) }
     export async function link(...args) { await cuts.beforeLink?.(...args); return fs.link(...args) }
+    export async function lstat(...args) { await cuts.beforeLstat?.(...args); return fs.lstat(...args) }
   `,
   )
   const controls = (await import(pathToFileURL(fsFile).href)) as {
     readonly opens: string[]
     readonly cuts: Partial<
-      Record<"open" | "beforeRename" | "afterRename" | "beforeLink", (from: string, to: string) => void | Promise<void>>
+      Record<
+        "open" | "beforeRename" | "afterRename" | "beforeLink" | "beforeLstat",
+        (from: string, to: string) => void | Promise<void>
+      >
     >
   }
   const sut = (await import(pathToFileURL(script).href)) as typeof startup

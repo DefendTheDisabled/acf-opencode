@@ -1,6 +1,7 @@
 // ACF: CP-ocp-114. Read or recover public startup metadata without loading the peer runtime.
 export * as InterlinkPeerStartup from "./interlink-peer-startup"
 
+import { registrationLiveness } from "@opencode/client/service-liveness"
 import type { Reference } from "@opencode/core/acf/interlink/network/store"
 import { createHash, randomUUID } from "node:crypto"
 import { constants } from "node:fs"
@@ -91,9 +92,6 @@ async function exists(file: string) {
   }
 }
 
-// Replace with Core's pure reader once it lands. Until then a present registration is never proved dead.
-const registrationLiveness: (file: string) => Promise<"dead" | "unknown"> = async () => "unknown"
-
 async function readBytes(file: string): Promise<Buffer | null> {
   // Do not follow a supplied symlink, open a special file, or read an unbounded public record.
   // Only the opened descriptor supplies bytes. A concurrent capture can leave ENOENT between lstat and open.
@@ -183,10 +181,28 @@ export async function observe(
   }
 }
 
-// All names are direct children of the exact canonical state root. Registration content is never opened. Every
-// channel's registration found there counts, not only the named channel's, so a wrong channel operand cannot hide a
-// live service of the home's actual channel.
-export async function requireNoRegistration(state: string, names: RecoveryTarget["registrations"], recovery = false) {
+// A registration path's identity as lstat sees it, without opening it. A rename over it (as a service publishes its
+// registration) or a rewrite in place changes it.
+async function observed(file: string) {
+  try {
+    const seen = await lstat(file, { bigint: true })
+    const key = [seen.dev, seen.ino, seen.size, seen.mtimeNs, seen.ctimeNs, seen.birthtimeNs].join(":")
+    return { type: "present", key } as const
+  } catch (error) {
+    if (code(error) === "ENOENT") return { type: "absent" } as const
+    return { type: "unobserved", code: code(error) ?? "error" } as const
+  }
+}
+
+// All names are direct children of the exact canonical state root. Every channel's registration found there counts,
+// not only the named channel's, so a wrong channel operand cannot hide a live service of the home's actual channel.
+// A present one passes only when Core's reader proves the process it records is gone, as a crashed service leaves it.
+// This module never opens registration content; the reader does, and returns nothing from it but that answer. That
+// answer is about the file the reader read, so the same file must still be at the path when it returns: a service
+// that published its own registration there meanwhile may have displaced, and outlived, the one judged. "dead" says
+// only that the recorded process is gone, not that no other service is running or starting: the escape's stopped-home
+// attestation, and the helper's home lease and rechecks, cover that.
+export async function requireNoRegistration(state: string, names: RecoveryTarget["registrations"]) {
   const registration = /^service(?:-[A-Za-z0-9._-]+)?\.json$/
   if (!names.length || names.some((name) => !registration.test(name)))
     throw new Error("Cannot establish the target channel's registration paths")
@@ -197,10 +213,29 @@ export async function requireNoRegistration(state: string, names: RecoveryTarget
   const listed = new RegExp(registration.source, process.platform === "win32" ? "i" : "")
   for (const name of new Set([...names, ...found.filter((entry) => listed.test(entry))])) {
     const file = path.join(state, name)
-    const present = await exists(file).catch(() => true)
-    if (present && (!recovery || (await registrationLiveness(file).catch(() => "unknown")) !== "dead"))
+    const before = await observed(file)
+    if (before.type === "absent") continue
+    const unobserved = (observation: string, consequence: string) =>
+      new OperatorError(
+        `The target's service registration path ${JSON.stringify(file)} ${observation}, so ${consequence} and this home is not proved stopped. Check that path and its service by hand, then retry; this helper stops nothing and removes no registration.`,
+      )
+    if (before.type === "unobserved")
+      throw unobserved(
+        `could not be observed (${before.code})`,
+        "neither its absence nor a gone process could be established",
+      )
+    // The reader never rejects: anything it cannot judge is "unknown", which refuses.
+    const dead = (await registrationLiveness(file)) === "dead"
+    const after = dead ? await observed(file) : undefined
+    // Judged gone, then no longer there or no longer observable: the verdict cannot be matched to the file at the path.
+    const unmatched = "the gone-process verdict cannot be matched to the file at that path"
+    if (after?.type === "absent")
+      throw unobserved("changed while it was judged: the registration judged was gone afterwards", unmatched)
+    if (after?.type === "unobserved")
+      throw unobserved(`could not be observed again after it was judged (${after.code})`, unmatched)
+    if (!dead || after?.type !== "present" || after.key !== before.key)
       throw new OperatorError(
-        `The target's service registration ${JSON.stringify(file)} is present or unreadable. Use its existing lifecycle procedure; this helper stops nothing and cannot clear a stale registration.`,
+        `The target's service registration ${JSON.stringify(file)} is present, and the process it records is not proved gone, so this home is not proved stopped. If its service is running, stop it through its own lifecycle procedure, then retry; this helper stops nothing and removes no registration. A registration it cannot judge (not a regular file, unreadable, not in a registration's shape, naming a process this account may not query, or replaced while it was judged) refuses the same way: check that file and its service by hand.`,
       )
   }
 }
@@ -331,7 +366,7 @@ export async function recover(
   const home = await realpath(target.home)
   const state = await realpath(target.state)
   if (!beneath(home, state)) throw new OperatorError("The state folder does not belong to the commissioned home")
-  await requireNoRegistration(state, target.registrations, true)
+  await requireNoRegistration(state, target.registrations)
 
   const lookup = path.join(state, lookupName)
   // The recorded vault by its real path now, as the helper and the start compare it: a case-only rename of a parent
@@ -363,7 +398,7 @@ export async function recover(
     throw new OperatorError("No matching disabled marker or enrollment reference for this action")
   }
 
-  await requireNoRegistration(state, target.registrations, true)
+  await requireNoRegistration(state, target.registrations)
   const { quarantine, basename } = await capture(lookup, state)
 
   let marker: Marker | undefined

@@ -33,6 +33,7 @@ import {
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { peerStore, realOpen } from "./fixture/interlink-peer-store"
+import { registrationLiveness } from "@opencode/client/service-liveness"
 import { InterlinkNetworkBootstrap as Bootstrap } from "@opencode/core/acf/interlink/network/bootstrap"
 import { InterlinkNetworkText as text } from "@opencode/core/acf/interlink/network/text"
 import type { Reference } from "@opencode/core/acf/interlink/network/store"
@@ -472,11 +473,50 @@ check(
     peerStore.cut = undefined
     const id = /The fresh grant (grt_\S+) in vault/.exec(stopped)?.[1] ?? "missing"
     expect(stopped).toBe(
-      `The target's service registration ${JSON.stringify(registration)} is present or unreadable. Use its existing lifecycle procedure; this helper stops nothing and cannot clear a stale registration. The fresh grant ${id} in vault ${JSON.stringify(await realpath(b.vault))} was never referenced; retire it with retire --grant ${id} naming that vault.`,
+      `The target's service registration ${JSON.stringify(registration)} is present, and the process it records is not proved gone, so this home is not proved stopped. If its service is running, stop it through its own lifecycle procedure, then retry; this helper stops nothing and removes no registration. A registration it cannot judge (not a regular file, unreadable, not in a registration's shape, naming a process this account may not query, or replaced while it was judged) refuses the same way: check that file and its service by hand. The fresh grant ${id} in vault ${JSON.stringify(await realpath(b.vault))} was never referenced; retire it with retire --grant ${id} naming that vault.`,
     )
     expect(await exists(b.lookup)).toBe(false)
     await rm(registration)
     expect(await run("inspect", b)).toMatchObject({ unreferenced: { type: "unreferenced", homeGrantID: id } })
+  },
+)
+
+check(
+  "N-T-HELPER: a crashed service's registration, whose recorded process is gone, leaves the home stopped; a live one among them refuses",
+  async (root) => {
+    const a = await home(root, "Fixture-A")
+    const named = path.join(a.state, "service-local.json")
+    const another = path.join(a.state, "service.json")
+    const ended = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore", windowsHide: true })
+    await ended.exited
+    const recorded = (pid: number) => JSON.stringify({ url: "http://127.0.0.1:1", pid })
+    const notProved = (file: string) =>
+      `The target's service registration ${JSON.stringify(file)} is present, and the process it records is not proved gone`
+    // Invalid: the recorded process is alive. Nothing is made.
+    await writeFile(named, recorded(process.pid))
+    expect(await refusal(run("enroll", a))).toStartWith(notProved(named))
+    expect([await exists(a.lookup), await exists(a.vault)]).toEqual([false, false])
+    // Valid but different: the service crashed and left its registration, as did another channel's. Enroll, renew and
+    // retire proceed (repair-permissions runs the same check), and both registrations are left as they were.
+    await writeFile(named, recorded(ended.pid))
+    await writeFile(another, recorded(ended.pid))
+    expect([await registrationLiveness(named), await registrationLiveness(another)]).toEqual(["dead", "dead"])
+    const { reference } = (await run("enroll", a)) as { reference: Reference }
+    expect(await run("renew", a)).toMatchObject({ type: "renewed" })
+    // Invalid: one live registration among the dead refuses, the other channel's included; nothing changes.
+    await writeFile(another, recorded(process.pid))
+    const lookup = await readFile(a.lookup)
+    expect(await refusal(run("renew", a))).toStartWith(notProved(another))
+    expect(await refusal(run("retire", a, reference.homeGrantID))).toStartWith(notProved(another))
+    expect((await readFile(a.lookup)).equals(lookup)).toBe(true)
+    // Dead again: retirement proceeds.
+    await writeFile(another, recorded(ended.pid))
+    expect(await registrationLiveness(another)).toBe("dead")
+    expect(await run("retire", a, reference.homeGrantID)).toMatchObject({ type: "retired" })
+    expect([await readFile(named, "utf8"), await readFile(another, "utf8")]).toEqual([
+      recorded(ended.pid),
+      recorded(ended.pid),
+    ])
   },
 )
 

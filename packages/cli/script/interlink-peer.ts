@@ -33,6 +33,9 @@ const help = `interlink-peer <${actions.join(" | ")}>
   retire: --grant <original home-grant ID>; the config folder and database need not exist
   disable-startup / enable-startup: ${operands(escapeFlags)} --confirm-stopped
     Confirms the exact home is stopped and no restart is in progress. The helper stops nobody.
+A registration left by a crashed service passes only when the process it records is gone. Run the helper on the
+machine whose service wrote it: a process ID written on another host, VM or container, or a Windows home reached from
+WSL through /mnt/c, can read as gone while that service still runs.
 Use resolved OpenCode data/state/config folders, including opencode, and the actual database path.`
 
 class InputError extends Error {}

@@ -46,6 +46,16 @@ describe("public import boundaries", () => {
 
     // The MCP entrypoint is dependency-free: only the generated entry and mcp.ts itself.
     expect(mcp.all.filter((file) => !file.endsWith("index.ts"))).toEqual([resolve(directory, "src/mcp.ts")])
+
+    // ACF: a stopped-home recovery helper loads the registration liveness reader without the service runtime, a
+    // database or FFI, so the entry is the module alone and its only imports are the file system's.
+    const liveness = await bundleInputs("@opencode/client/service-liveness", "bun")
+
+    expect(liveness.all.filter((file) => file !== liveness.entrypoint)).toEqual([
+      resolve(directory, "src/service-liveness.ts"),
+    ])
+    // The bundler reports Node built-ins without their `node:` prefix.
+    expect(liveness.external).toEqual(["fs", "fs/promises"])
   })
 })
 
@@ -88,7 +98,15 @@ async function bundleInputs(specifier: string, target: "browser" | "bun") {
         .forEach((input) => visit(resolve(directory, input.path)))
     }
     visit(entrypoint)
-    return { all: Array.from(inputs.keys()), eager: Array.from(eager) }
+    const external = Array.from(inputs.values()).flatMap((input) =>
+      input.imports.filter((item) => item.external).map((item) => item.path),
+    )
+    return {
+      all: Array.from(inputs.keys()),
+      eager: Array.from(eager),
+      entrypoint,
+      external: Array.from(new Set(external)).sort(),
+    }
   } finally {
     await rm(temporary, { recursive: true, force: true })
   }

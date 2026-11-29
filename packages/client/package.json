@@ -20,6 +20,7 @@
     "./promise": "./src/promise/index.ts",
     "./promise/api": "./src/promise/api.ts",
     "./service": "./src/promise/service.ts",
+    "./service-liveness": "./src/service-liveness.ts",
     "./solid": "./src/solid/index.ts",
     "./snapshot-notices": "./src/snapshot-notices.ts",
     "./message-order": "./src/message-order.ts",

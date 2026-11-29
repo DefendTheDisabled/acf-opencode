@@ -17,6 +17,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 // The helper's own test wrapper of its store (the labelled Windows walk stub); the CLI imports no Core module itself.
 import { peerStore } from "../../server/test/fixture/interlink-peer-store"
+import { registrationLiveness } from "@opencode/client/service-liveness"
 
 const windows = process.platform === "win32"
 const { run } = await import("../script/interlink-peer")
@@ -285,10 +286,20 @@ check(
     )
     const registration = path.join(f.state, "service-local.json")
     await writeFile(registration, "{}")
-    await expect(run(escape("disable-startup"))).rejects.toThrow("is present or unreadable")
-    await rm(registration)
+    await expect(run(escape("disable-startup"))).rejects.toThrow(
+      `${JSON.stringify(registration)} is present, and the process it records is not proved gone`,
+    )
+    // Refused, and not the same: a registration whose recorded process is alive.
+    await writeFile(registration, JSON.stringify({ url: "http://127.0.0.1:1", pid: process.pid }))
+    await expect(run(escape("disable-startup"))).rejects.toThrow("is not proved gone")
     await unchanged(original)
-    // Valid: disable, then enable, with nothing else resolvable.
+    // Valid: a crashed service's registration, whose recorded process is gone, stays where it is; with nothing else
+    // resolvable, disable, then enable.
+    const ended = Bun.spawn([process.execPath, "--version"], { stdout: "ignore", stderr: "ignore", windowsHide: true })
+    await ended.exited
+    const crashed = JSON.stringify({ url: "http://127.0.0.1:1", pid: ended.pid })
+    await writeFile(registration, crashed)
+    expect(await registrationLiveness(registration)).toBe("dead")
     expect(await run(escape("disable-startup"))).toMatchObject({
       format: 1,
       kind: "disabled-startup",
@@ -300,6 +311,8 @@ check(
     await unchanged(marker)
     expect(await run(escape("enable-startup"))).toMatchObject({ type: "enabled" })
     await unchanged(original)
+    expect(await readFile(registration, "utf8")).toBe(crashed)
+    await rm(registration)
   },
 )
 
