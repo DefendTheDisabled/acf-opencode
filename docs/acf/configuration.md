@@ -26,7 +26,7 @@ skip the outside-folder (`external_directory`) ask, so that agents can read prog
 each time; that is ACF's choice. An explicit `external_directory` Deny for a path there still refuses, as does a
 plugin's permission hook that denies, and each tool's own permission (`read`, `grep`, `glob`) still applies. Whether a
 path is under the temporary folder goes by its real path, on every system: a link there (on Windows, also a junction)
-that leads elsewhere is checked as the outside path it leads to.
+that leads out of it loses the exemption, and the usual rules then match the requested path, not the destination.
 
 ## Skills bundled with the fork
 

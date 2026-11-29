@@ -10,55 +10,97 @@ srcset="https://opencode.ai/brand/badges/opencode-built-with-a-dark-20.svg"> <im
 src="https://opencode.ai/brand/badges/opencode-built-with-a-light-20.svg" height="20"> </picture> </a>
 
 The Agentic Collaboration Framework for OpenCode (ACF-OC, repository `acf-opencode`) is a fork of OpenCode v2. The
-Agentic Collaboration Framework (ACF) runs teams of AI agents on long-horizon, multi-step work. A lead agent plans the
-work and delegates parts of it to subagents that research, review and build, often several at once and several levels
-deep. A lead agent can be a primary agent or a subagent with broad Task permission, that is, permission to start a wide
-range of subagents of its own (in OpenCode v2, the `subagent` permission). The lead agents of different top-level
-sessions (sessions that are not subagents), in one project or several, also hand each other work, and the work can go
-on for hours, often with a limited need for user oversight.
+Agentic Collaboration Framework (ACF) runs teams of AI agents on long-horizon, multi-step work. acf-opencode is the
+platform ACF runs on.
 
-ACF's other parts live in their own repositories: its agent roles, protocols and skills in the ACF hub, and each of its
-plugins in a repository of its own (see _Part of ACF_). acf-opencode is the version of OpenCode that ACF's plugins
-require. However, acf-opencode also runs without them, and its innovations and fixes are meant to be merged into upstream
-OpenCode or patched into a user's own build.
+In ACF you work with one primary agent, the _Principal_. It is not an orchestrator that hands off tasks; it is a
+principal in the sense that there is a principal investigator in a research project. The Principal can delegate
+substantive work to a subagent called _Partner_, and the Principal and Partner can both delegate to _Associates_ and
+_Assistants_. The Principal determines what level of orchestration complexity to engage in, how much of its work to
+offload, and whether to collaborate with Principals from its own project or other projects.
 
-Delegation-heavy work focused on agentic collaboration exposed limits in OpenCode. Three stood out in OpenCode v2.2.5.
-First, a subagent's final A2A return (the agent-to-agent return of its final answer to its parent) failed to deliver if
-the subagent had ended its turn while work it had started in the background, such as an asynchronous subagent (one left
-running while its caller keeps working), was still running. The parent received the message that ended that turn as
-the subagent's answer; when the background work finished, the subagent was woken and wrote its final answer, which never
-reached the parent. Upstream fixed this in v2.3.0 with a different design (see _Async subagent protocol_). Second, a
-tool permission request that nobody answered kept the agent that made it, and every agent waiting on that agent's
-result, waiting until the user answered it. Third, OpenCode retries an agent's model request automatically when it fails
-with a retryable error, such as a rate limit, a provider server error or a dropped connection; when the provider gave no
-wait time, those retries, ten at most, were scheduled to wait about 84 seconds in all. A sustained provider outage could
-use them up and end the turn, even when nobody was watching and a lead agent was waiting on that turn's result.
+This README describes the fork's changes in terms of _lead agents_ rather than ACF's roles, because the fork does not
+require those roles. A lead agent plans the work and delegates parts of it to subagents that research, review and
+build, often several at once and several levels deep. A lead agent can be a primary agent or a subagent with broad Task
+permission, that is, permission to start a wide range of subagents of its own (in OpenCode v2, the `subagent`
+permission); in ACF, the Principal is a lead agent. The work can go on for hours, often with a limited need for user
+oversight.
 
-Two capabilities were missing from OpenCode itself. One was a way for lead agents in different top-level sessions to
-give each other work inside OpenCode, and to assign the user a task asynchronously: OpenCode's own question tool holds
-the agent until the user responds, while a User Task lets the agent keep working (see _Interlink_, which includes User
-Tasks). The other was support for context management: letting the agent decide what stays in the context its model sees,
-instead of leaving automatic compaction to summarize the conversation for it. ACF's context-management plugin, ICM
-(Intelligent Context Management), first ran on OpenCode v1, where it applied the agent's decisions by rewriting each
-request's messages in a plugin hook, work that grew with the length of the conversation. On OpenCode v2 that approach
-was even less efficient, and it ran into problems that came from OpenCode having no place to keep ICM's decisions. ICM
-had to repeat OpenCode's conversion of the stored conversation into a request on every model call; OpenCode's `/compact`
-command could put back into the model's view what ICM had removed from it; and undo, forking a session or a restart
-could lose ICM's decisions. So rather than work around OpenCode again, we, ACF's developers, gave OpenCode full support
-for context management: an API through which OpenCode keeps a context-management plugin's decisions with the session and
-applies them itself whenever it loads the session's history for a model request. With that support, a context-management
-plugin such as ICM can keep what the work needs better than automatic compaction can, because the agent that will
-continue the work, rather than a separate summarizer, chooses what its context keeps. [Context-management
-API](#context-management-api) explains what the API does, the case for that approach and what it costs.
+Agents communicate in three ways:
+
+- **Parent and subagent.** As in upstream OpenCode, a parent starts a subagent with the subagent tool, and the two
+  exchange A2A (agent-to-agent) messages; the subagent's final answer to its parent is its _A2A return_.
+- **Between sessions.** Primary agents in different sessions give each other tasks and messages with the Interlink
+  tool, part of this fork. Interlink stamps every message with its sender and time; agents reach each other's sessions
+  by ID, and a primary agent can reach the user with a User Task, which lets OpenCode move from parent→child messaging
+  to messaging between many callers (see _Interlink_).
+- **Within a job.** Primary agents and subagents can coordinate on specific jobs in ISC (InterSession Coordination)
+  channels, from a separate, optional ACF plugin. Think of it like Slack, but local, integrated into OpenCode, and
+  scoped to specific jobs that agents create, manage and close.
+
+Two optional ACF plugins carry understanding within and across sessions. ICM (Intelligent Context Management) lets
+agents curate their own context in place of OpenCode's built-in compaction, through the context-management API this
+fork adds. SAMS (Stateful Agentic Modeling System) holds each project's state, the model of the project that agents
+build and revise, for the projects you set up to use it.
+
+ACF's other parts live in their own repositories: its agent roles, protocols and skills in the [ACF
+hub](https://github.com/DefendTheDisabled/agentic-collaboration-framework), and each of its plugins in a repository of
+its own (see _Part of ACF_). acf-opencode is the version of OpenCode that ACF's plugins require. However, acf-opencode
+also runs without them, and its innovations and fixes are meant to be merged into upstream OpenCode or patched into a
+user's own build.
+
+You run acf-opencode from a clone of this repository. The recommended first run uses its update and rollback launcher,
+which gives it folders, a database and a service port of its own, apart from any other OpenCode installation (see
+_First run: keep it separate_). To try the fork, start at [Requirements](#requirements); to set up ACF itself, with its
+roles, protocols and plugins, start at the ACF hub.
+
+## Why the fork changes OpenCode
+
+Delegation-heavy work focused on agentic collaboration exposed limits in OpenCode. Three stood out in OpenCode v2.2.5:
+
+1. **A subagent's final answer could be lost.** A subagent's final A2A return to its parent failed to deliver if the
+   subagent had ended its turn while work it had started in the background, such as an asynchronous subagent (one left
+   running while its caller keeps working), was still running. The parent received the message that ended that turn as
+   the subagent's answer. When the background work finished, the subagent was woken and wrote its final answer, which
+   never reached the parent. Upstream fixed this in v2.3.0 with a different design (see _Async subagent protocol_).
+2. **An unanswered permission request held up the work.** A tool permission request that nobody answered kept the
+   agent that made it, and every agent waiting on that agent's result, waiting until the user answered it.
+3. **A sustained outage could use up the retries.** OpenCode retries an agent's model request automatically when it
+   fails with a retryable error, such as a rate limit, a provider server error or a dropped connection. When the
+   provider gave no wait time, those retries, ten at most, were scheduled to wait about 84 seconds in all. A sustained
+   provider outage could use them up and end the turn, even when nobody was watching and a lead agent was waiting on
+   that turn's result.
+
+Two capabilities were missing from OpenCode itself.
+
+The first was a way for lead agents in different top-level sessions to give each other work inside OpenCode, and to
+assign the user a task asynchronously: OpenCode's own question tool holds the agent until the user responds, while a
+User Task lets the agent keep working (see _Interlink_, which includes User Tasks).
+
+The second was support for context management: letting the agent decide what stays in the context its model sees,
+instead of leaving automatic compaction to summarize the conversation for it. ICM first ran on OpenCode v1, where it
+applied the agent's decisions by rewriting each request's messages in a plugin hook, work that grew with the length of
+the conversation. On OpenCode v2 that approach was even less efficient, and it ran into problems that came from
+OpenCode having no place to keep ICM's decisions. ICM had to repeat OpenCode's conversion of the stored conversation
+into a request on every model call; OpenCode's `/compact` command could put back into the model's view what ICM had
+removed from it; and undo, forking a session or a restart could lose ICM's decisions.
+
+So rather than work around OpenCode again, we, ACF's developers, gave OpenCode full support for context management: an
+API through which OpenCode keeps a context-management plugin's decisions with the session and applies them itself
+whenever it loads the session's history for a model request. With that support, a context-management plugin such as
+ICM can keep what the work needs better than automatic compaction can, because the agent that will continue the work,
+rather than a separate summarizer, chooses what its context keeps. [Context-management API](#context-management-api)
+explains what the API does, the case for that approach and what it costs.
 
 In changing OpenCode we followed three rules. Where we found a defect that was harming our work, we fixed it. Where a
-new feature was warranted, we built it. Where efficiency could be improved, we iterated to realize the gains. Many
-changes stay off until a setting turns them on, and ACF's [configuration template](acf/config/opencode.example.jsonc)
-turns several of them on; others do nothing until a plugin uses them. Work a plugin can do stays in the plugin, and a
-change to OpenCode itself has to be worth carrying through every merge of a new upstream release into the fork. Many of
-these changes began as patches that ACF's agents used daily on OpenCode 1.x. [ACF-CHANGES.md](ACF-CHANGES.md) describes
-the main changes, their defaults and how they differ from upstream. To try the fork, start at
-[Requirements](#requirements).
+new feature was warranted, we built it. Where efficiency could be improved, we iterated to realize the gains.
+
+Many changes stay off until a setting turns them on, and ACF's [configuration
+template](acf/config/opencode.example.jsonc) turns several of them on; others do nothing until a plugin uses them. Work
+a plugin can do stays in the plugin, and a change to OpenCode itself has to be worth carrying through every merge of a
+new upstream release into the fork. Many of these changes began as patches that ACF's agents used daily on
+OpenCode 1.x. [ACF-CHANGES.md](ACF-CHANGES.md) describes the main changes, their defaults and how they differ from
+upstream.
 
 ## What ACF adds
 
@@ -79,7 +121,7 @@ Each feature has one of five statuses:
 | --- | --- | --- |
 | [Async subagent protocol](#async-subagent-protocol) | When a subagent ends its turn while its background subagents still owe it results, its task stays open for its final answer | On by default (no switch) |
 | [Model profiles](#model-profiles) | When an agent delegates a task, it can pick which of the target agent's models does it | On in ACF's configuration |
-| [Interlink](#interlink) | Lead agents in different sessions on one OpenCode service give each other tasks and get the answers back | On in ACF's configuration |
+| [Interlink](#interlink) | Primary agents in different sessions on one OpenCode service send each other tasks and messages, and get the tasks' answers back | On in ACF's configuration |
 | [Sessions window](#sessions-window) | See a session's tree of subagents, and which sessions are waiting for you | On by default |
 | [Permission request timeouts](#permission-request-timeouts) | A permission request nobody answers expires, so unattended work doesn't stop until you return | On in ACF's configuration |
 | [Persistent retries](#persistent-retries) | Longer retry waits give a provider outage more time to clear before an agent's turn ends | On by default |
@@ -132,14 +174,23 @@ _On in ACF's configuration (`interlink.enabled`)._ ACF runs lead agents in sever
 different projects. Stock OpenCode's delegation reaches only a session's own subagents; Interlink lets those lead agents
 give each other work directly. An agent sends another session a task or a message with one tool call and keeps working.
 A task's answer comes back to the sender as a tracked reply, and OpenCode keeps the list of tasks still owed up to date
-through Stop, undo and restarts. Interlink must be on in both sessions' projects, and both sessions must run on the same
-OpenCode background service, the one process that holds your sessions and that your windows connect to; `interlink`
-permission rules decide which agents may reach which. Limits on how much two agents can send each other stop an exchange
-from running unchecked. When Interlink and its origin labels are on for a session, OpenCode labels the prompts it admits
-over HTTP by their route, so agents can tell your messages apart from each other's: the message box of the full TUI or
-`opencode mini`, OpenCode's command line (`opencode run` or automatically sent start-up text, sender not identified), an
-Interlink script, or an unidentified program. A label does not verify the sender; `interlink.marker: false` turns these
-labels off.
+through Stop, undo and restarts.
+
+Interlink stamps every message with its sender and time: each task, message or reply one agent sends another arrives
+with a first line that names the sending agent, its model, its project and its session, and gives the local date and
+time. Each session has an address, which agents see in that form and reach by its session ID. The user has one too:
+with User Tasks on, an agent can send the user a task (below), and `interlink` permission rules call the user `@user`.
+This lets OpenCode move from parent→child messaging to messaging between many callers: several sessions can give one
+session tasks, and each task's answer goes back to the session that sent it.
+
+To send another session a new task or message, Interlink must be on in both sessions' projects, and both sessions must
+run on the same OpenCode background service, the one process that holds your sessions and that your windows connect to;
+`interlink` permission rules decide which agents may reach which. Limits on how much two agents can send each other stop
+an exchange from running unchecked. When Interlink and its origin labels are on for a session, OpenCode labels the
+prompts it admits over HTTP by their route, so agents can tell your messages apart from each other's: the message box of
+the full TUI or `opencode mini`, OpenCode's command line (`opencode run` or automatically sent start-up text, sender not
+identified), an Interlink script, or an unidentified program. A label does not verify the sender;
+`interlink.marker: false` turns these labels off.
 
 ![Interlink messages in the full TUI, collapsed and expanded](docs/images/interlink-message-collapsed-expanded.png)
 
@@ -385,18 +436,18 @@ hub](https://github.com/DefendTheDisabled/agentic-collaboration-framework); its 
 exists](https://github.com/DefendTheDisabled/agentic-collaboration-framework#why-acf-exists) sets out the larger
 premise. ACF's plugins have their own repositories:
 
-- ICM, Intelligent Context Management, with which the agent doing the work decides what stays in its context; in the
-  sessions it manages it replaces OpenCode's automatic compaction (see _Context-management API_):
-  <https://github.com/DefendTheDisabled/intelligent-context-management>
-- SAMS, Stateful Agentic Modeling System, ACF's state system, which keeps a project's understanding across sessions; it
-  is off until you name the project folders it covers:
-  <https://github.com/DefendTheDisabled/stateful-agentic-modeling-system>
-- ISC, InterSession Coordination, which gives cooperating sessions on one machine a shared plan, an append-only message
-  log and a queue for work that needs to reserve machine time. Installing ISC also installs its coordination console,
-  which shows ISC's jobs and the service's open sessions inside the TUI, on Windows and Linux ([the
-  console](docs/acf/configuration.md#the-isc-coordination-console)). ISC's README covers its setup and how to leave the
-  console out:
-  <https://github.com/DefendTheDisabled/intersession-coordination>
+- ICM, Intelligent Context Management, which lets agents curate their own context: the agent doing the work decides
+  what stays in its context, and in the sessions ICM manages it replaces OpenCode's automatic compaction (see
+  _Context-management API_): <https://github.com/DefendTheDisabled/intelligent-context-management>
+- SAMS, Stateful Agentic Modeling System, ACF's state system: it holds each project's state, the model of the project
+  that agents build and revise across sessions. It is off until you name the project folders it covers, and works in
+  the projects you then set up to use it: <https://github.com/DefendTheDisabled/stateful-agentic-modeling-system>
+- ISC, InterSession Coordination, job-scoped coordination channels for sessions on one machine. In each job, which
+  agents create, manage and close, the sessions share a plan and an append-only message log. A separate machine queue,
+  shared by every session using the same ISC folder, lets work that needs to reserve machine time take turns. Installing
+  ISC also installs its coordination console, which shows ISC's jobs and the service's open sessions inside the TUI, on
+  Windows and Linux ([the console](docs/acf/configuration.md#the-isc-coordination-console)). ISC's README covers its
+  setup and how to leave the console out: <https://github.com/DefendTheDisabled/intersession-coordination>
 
 ISC and Interlink do different jobs. The Interlink tool, part of this fork, sends messages or tasks to another top-level
 session on the same OpenCode service and tracks task returns. ISC gives the sessions in a job (a group of sessions
