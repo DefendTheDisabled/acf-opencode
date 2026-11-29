@@ -903,7 +903,12 @@ routes.live(
       // A: each phase's task and later message, and the return it took from B. The held task's first attempt was
       // claimed before the window and refused before any byte; its retry came at its step, after the release.
       const atA = (
-        held: { readonly attempts?: number; readonly decidedAt?: number; readonly messages?: number } = {},
+        held: {
+          readonly attempts?: number
+          readonly decidedAt?: number
+          readonly claimedAt?: number
+          readonly messages?: number
+        } = {},
       ) =>
         Effect.gen(function* () {
           yield* reset(made)
@@ -926,7 +931,7 @@ routes.live(
             local_session: caller,
             attempts: held.attempts ?? 2,
             first_sent_at: NOW + 10_040,
-            last_attempt_at: decidedAt - 50,
+            last_attempt_at: held.claimedAt ?? decidedAt - 50,
             decided_at: decidedAt,
             time_created: NOW + 10_020,
           })
@@ -1029,7 +1034,12 @@ routes.live(
         withStatus(run, { "held.b.after": words.links({ type: "links-off", since: NOW, cause: "fixture" }) }),
         "held: B's links still on",
       )
-      // The deferral: delivered only on the retry, after the release, within one retry step.
+      // The deferral: delivered at the first retry due after the release (due at the window's clock plus one retry
+      // step, NOW + 20,100 here), within that due time plus 1.5 s.
+      const due = at["held.window"] + peerDefaults.retrySteps[0]!
+      expect(passed.checks.join("\n")).toContain(
+        "delivered at the first retry due after the release, 50 ms after its due time",
+      )
       expectFail(
         "K-FI-H2c",
         withRows(run, { a: yield* atA({ attempts: 1 }) }),
@@ -1040,10 +1050,25 @@ routes.live(
         withRows(run, { a: yield* atA({ decidedAt: NOW + 12_000 }) }),
         "held: B received the task, and A recorded its acceptance, only after the release",
       )
+      // Late against its due time, though within one retry step of the release: the bound is the due time's, not the
+      // release's, so a longer hold cannot widen it.
+      expect(due + 1_900 <= at["guard.released.at"] + peerDefaults.retrySteps[0]! + 1_500).toBe(true)
       expectFail(
         "K-FI-H2c",
-        withRows(run, { a: yield* atA({ decidedAt: NOW + 13_500 + peerDefaults.retrySteps[0]! + 2_000 }) }),
-        "within one retry step",
+        withRows(run, { a: yield* atA({ decidedAt: due + 1_900 }) }),
+        "held: delivered at the first retry due after the release",
+      )
+      // Claimed before its due time: an early wake, not the retry the refusal scheduled.
+      expectFail(
+        "K-FI-H2c",
+        withRows(run, { a: yield* atA({ claimedAt: NOW + 15_000, decidedAt: NOW + 15_050 }) }),
+        "held: the retry claimed at or after its due time",
+      )
+      // The hold outlasted the first retry's due time, so that retry met the held guard too.
+      expectFail(
+        "K-FI-H2c",
+        withFacts(run, { "guard.released.at": due + 100 }),
+        "held: the guard released before the first retry was due",
       )
       // Exactly once at B.
       expectFail("K-FI-H2c", withRows(run, { b: yield* atB({ twice: true }) }), "held: B took A's task once")
