@@ -13,13 +13,14 @@
 // (`owner.json`) for the calling session (`OPENCODE_SESSION_ID`) and `--project`. An existing `--parent` must already be
 // marked for exactly that session and project, with purpose "CP-115 two-homes harness" and credentials true; another
 // owner's parent is refused, not borrowed. The excluded folders are each `--exclude` (name every home that must stay
-// untouched: at least the daily home and any standing test home) plus the caller's own OpenCode home as its environment
-// names it. `--port` is A's service port; the next two ports complete the run's three. The run root is `<parent>\<run>`;
+// untouched: the daily home and the standing test home, each an existing folder; one `--exclude` is not proof both were
+// named, which is the driver's duty) plus the caller's own OpenCode home as its environment names it, each compared as
+// spelled and as it physically resolves. `--port` is A's service port; the next two ports complete the run's three. The run root is `<parent>\<run>`;
 // its signal files are described in `lease-holder.ts`. A driver waits for `lease-held.json` or the process's exit,
 // whichever is first, and treats an exit without it as a failed setup (its `result.json`, if any, says why).
 import { createHash } from "node:crypto"
 import { constants } from "node:fs"
-import { copyFile, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises"
+import { copyFile, lstat, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 
 export const defaultProductPin = "e33b0d97a91e0ef1f7b3fb0220749e9d9c15db78"
@@ -107,6 +108,27 @@ export function excludedFolders(env: Readonly<Record<string, string | undefined>
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT"
 const info = (item: string) => lstat(item).catch((error) => (missing(error) ? undefined : Promise.reject(error)))
 
+/** Each named `--exclude` must be an existing folder (possibly reached through a junction), so its physical path is known. */
+export async function existingFolders(folders: readonly string[]) {
+  for (const folder of folders) {
+    const found = await stat(folder).catch((error) => (missing(error) ? undefined : Promise.reject(error)))
+    if (!found?.isDirectory()) throw new Error(`--exclude must name an existing folder: ${folder}`)
+  }
+}
+
+/**
+ * Each folder as spelled and, where it exists, as it physically resolves: a home named through a junction or another
+ * spelling is protected at the folder it is. A folder that does not exist keeps its spelling only.
+ */
+export async function physicalFolders(folders: readonly string[]) {
+  const out = new Set<string>()
+  for (const folder of folders) {
+    out.add(win.normalize(folder))
+    if (await info(folder)) out.add(win.normalize(await realpath(folder)))
+  }
+  return [...out]
+}
+
 export type ParentCheck = {
   readonly parent: string
   readonly exists: boolean
@@ -131,8 +153,10 @@ export async function checkParent(input: {
   const parent = qualified(input.parent, "--parent")
   if (!input.session || !/^ses_[A-Za-z0-9]+$/.test(input.session)) throw new Error("The calling session (OPENCODE_SESSION_ID) is required")
   const owner = { session: input.session, project: input.project }
-  if (input.excluded.some((root) => overlap(parent, root))) throw new Error("--parent overlaps an excluded folder")
-  if (input.apartFrom.some((other) => overlap(parent, other))) throw new Error("--parent overlaps the build or a runtime")
+  // Compared physically: the parent's chain is proved link-free below, and each excluded folder and runtime is taken
+  // both as spelled and as it resolves.
+  if ((await physicalFolders(input.excluded)).some((root) => overlap(parent, root))) throw new Error("--parent overlaps an excluded folder")
+  if ((await physicalFolders(input.apartFrom)).some((other) => overlap(parent, other))) throw new Error("--parent overlaps the build or a runtime")
   const root = win.parse(parent).root
   let here = root
   let deepest = root
@@ -205,6 +229,7 @@ async function main(args: readonly string[]) {
     throw new Error(`The build's product source is not ${options.productPin}`)
   const local = process.env.LOCALAPPDATA
   if (!local || !win.isAbsolute(local) || !/\\AppData\\Local$/i.test(local)) throw new Error("LOCALAPPDATA is not an account's AppData\\Local")
+  await existingFolders(options.exclude)
   const excluded = excludedFolders(process.env, options.exclude)
   const checked = await checkParent({ parent: options.parent, run: options.run, session: process.env.OPENCODE_SESSION_ID,
     project: options.project, excluded, apartFrom: [build, path.dirname(process.execPath), path.dirname(gitPath)] })
