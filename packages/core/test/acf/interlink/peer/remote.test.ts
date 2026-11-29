@@ -13,6 +13,7 @@ import { Database } from "@opencode/core/database/database"
 import { InterlinkPeerGuard } from "@opencode/core/acf/interlink/peer/guard"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { allow, call, configuration, enabled, location, party, text, withDir } from "../harness"
+import { rows } from "../user-tasks-harness"
 import { partial, valid, validityDouble } from "./harness"
 import { A, B, CONTEXT, HOST, fact } from "./receive.fixtures"
 import {
@@ -394,6 +395,33 @@ home(routed.network).live(
         )
         expect(cited).toContain("leave out `service`")
         expect(yield* outbox).toHaveLength(1)
+      }),
+    ),
+)
+
+// CP-ocp-113 with CP-ocp-121 (the acf.1 merge): where the enrolment fact is present and User Tasks are on, the tool
+// declares both added fields, so repair keeps each. A User Task goes to the user, so `service` is refused with the
+// other session fields; the same User Task without it is sent, and neither writes to K's outbox.
+const both = doubles({ "workstation:daily": [A] })
+home(both.network).live(
+  "K-T-USERREMOTE: with the fact present and User Tasks on the tool takes both fields; a User Task refuses `service`, and the same one without it is sent",
+  () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        expect(yield* linkedUp).toBe("linked")
+        const where = yield* location(dir, { ...configuration, interlink: { enabled: true, user_tasks: true } })
+        const a = yield* party(where, "principal")
+        expect(yield* inputOf(a)).toBe(AcfInterlinkPlugin.RemoteUserInput)
+        const task = { kind: "task", user: true, prompt: "decide the name", description: "the name" }
+        const refused = text(yield* call(a, "interlink", { ...task, service: A }))
+        expect(refused).toBe(InterlinkText.refusal.userFields(["service"]))
+        expect(yield* rows()).toHaveLength(0)
+        const sent = text(yield* call(a, "interlink", task))
+        const listed = yield* rows()
+        expect(listed).toHaveLength(1)
+        expect(sent).toBe(InterlinkText.receipt.userTask(listed[0]!.id))
+        expect(yield* outbox).toHaveLength(0)
+        expect(both.log.delivered).toHaveLength(0)
       }),
     ),
 )

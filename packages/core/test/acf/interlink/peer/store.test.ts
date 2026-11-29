@@ -218,14 +218,23 @@ routes.live(
           if (code.startsWith("*") || code.startsWith("//") || !/\bvalidity\(/.test(code)) return
           const previous = lines[index - 1]?.trim() ?? ""
           const before = lines[index - 2]?.trim() ?? ""
+          // An agent's own call reads through `peerTxPatient` (slice 8), which is `peerTx` on every try, checked below.
           const ok =
             code.startsWith("validity(") &&
-            ((previous === "atomically," && before.endsWith("peerTx(")) ||
+            ((previous === "atomically," && (before.endsWith("peerTx(") || before.endsWith("peerTxPatient("))) ||
               (path === "acf/interlink/peer/worker.ts" && previous.endsWith("Effect.acquireUseRelease(")))
           if (!ok) reads.push(`${path}:${index + 1}: ${code}`)
         })
       }
       expect(reads).toEqual([])
+      // `peerTxPatient` reads N only through `peerTx`, once per try, and waits between tries with nothing held.
+      const scopeFile = readFileSync(join(src, "acf/interlink/peer/scope.ts"), "utf8")
+      const patient = scopeFile.slice(
+        scopeFile.indexOf("export const peerTxPatient"),
+        scopeFile.indexOf("// ---- The admission guard"),
+      )
+      expect(patient.match(/peerTx\(atomically, validity, body, peer\)/g)?.length).toBe(2)
+      expect(patient.match(/\bvalidity\(/g)).toBeNull()
     }),
 )
 
