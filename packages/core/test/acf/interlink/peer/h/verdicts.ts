@@ -1310,8 +1310,10 @@ const peerSide = (judge: Judge, phase: "free" | "held") => {
  * guard held, B's native exchange (task, return, message) has the same outcome as with it free, within the free one's
  * time. The added row: the guard taken only after both homes read links on, held for a bounded window. A peer task
  * whose first attempt N refused before any byte (its pre-send sample busy) stays owed, and after the release is
- * delivered and returned exactly once, within one retry step. A new send inside the window is refused, nothing
- * written, and goes once when sent again after it. The free phase is the control.
+ * delivered and returned exactly once, at the first retry due after the release, within its due time plus 1.5 s. A
+ * new send inside the window is refused, nothing written, and goes once when sent again after it. The free phase is
+ * the control. The live row covers the retry path; the claim-time reread's backoff has focused coverage only
+ * (K-T-RETRYWAKE's three consecutive busy claims, retried at 1, 2 and 5 s).
  */
 export const h2c = verdict("K-FI-H2c", (judge) => {
   const [fs, fe, hs, he] = ["free.start", "free.end", "held.start", "held.end"].map((name) => Number(judge.fact(name)))
@@ -1348,22 +1350,38 @@ export const h2c = verdict("K-FI-H2c", (judge) => {
     ),
     "no other K receipt or outbox row in either exchange",
   )
-  // The deferral: the first attempt inside the window, the acceptance only after the release, within one retry step.
+  // The deferral (the co-owner's form, 2026-11-29): delivered at the first retry attempt due after the release, within
+  // that attempt's due time plus the slack, so the bound does not depend on how long the hold lasts. The due time is
+  // the refused attempt's observation plus `retrySteps[0]` (`dispatch.ts` `nextAt`). That observation's time is not
+  // kept, but it follows the window's clock (the cut is released after it), so `window + step` is the due time's
+  // floor: the retry cannot be claimed before it, and delivery by it plus the slack is the stricter reading.
   const task = heldSide.task
   const step = peerDefaults.retrySteps[0]!
+  const due = window + step
   judge.that(
-    task.first_sent_at !== null && task.first_sent_at <= window && task.decided_at !== null,
+    task.first_sent_at !== null &&
+      task.first_sent_at <= window &&
+      task.decided_at !== null &&
+      task.last_attempt_at !== null,
     "held: the task's first attempt claimed before its release into the window",
+  )
+  judge.that(
+    releasedAt < due,
+    `held: the guard released before the first retry was due (${due - releasedAt} ms before), so that retry is attempt 2`,
   )
   const received = judge.receipt(atB, task.id)!.time_created
   judge.that(
     task.decided_at! >= releasedAt && received >= releasedAt - RETRY_SLACK_MS,
     "held: B received the task, and A recorded its acceptance, only after the release",
   )
+  judge.that(
+    task.last_attempt_at! >= due,
+    `held: the retry claimed at or after its due time (${task.last_attempt_at! - due} ms after)`,
+  )
   const delay = task.decided_at! - releasedAt
   judge.that(
-    delay <= step + RETRY_SLACK_MS,
-    `held: accepted ${delay} ms after the release, within one retry step (${step} ms, +${RETRY_SLACK_MS} ms); picked up on attempt ${task.attempts}, claimed ${(task.last_attempt_at ?? 0) - window} ms after the attempt N refused`,
+    task.decided_at! <= due + RETRY_SLACK_MS,
+    `held: delivered at the first retry due after the release, ${task.decided_at! - due} ms after its due time (within +${RETRY_SLACK_MS} ms); accepted ${delay} ms after the release, on attempt ${task.attempts}`,
   )
   judge.that(
     judge.status("held.late").includes(STORE_BUSY) && heldSide.message.time_created >= releasedAt,
