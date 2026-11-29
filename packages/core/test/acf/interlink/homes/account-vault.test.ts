@@ -17,9 +17,9 @@ async function scratch() {
 }
 
 /** `<base>\ACF\<middle>\vault-fixtures\<run>` in N's layout, plus an outside folder for link targets. */
-async function tree(base: string, middle = "interlink") {
+async function tree(base: string, middle = "interlink", name = run) {
   const acf = path.join(base, "ACF"), interlink = path.join(acf, middle), parent = path.join(interlink, "vault-fixtures")
-  const vault = path.join(parent, run), outside = path.join(base, "outside")
+  const vault = path.join(parent, name), outside = path.join(base, "outside")
   await mkdir(path.join(vault, "keys"), { recursive: true })
   await mkdir(path.join(vault, "leases"))
   await mkdir(outside)
@@ -123,6 +123,22 @@ describe("account-folder vault release", () => {
       const t = await tree(s.base)
       const other = path.join(t.parent, "cp115-win-h-smoke-01")
       expect(await releaseAccountVault(t.parent, other)).toMatchObject({ outcome: "kept", problems: ["not this run's vault name"] })
+    }
+  })
+
+  test("the L-75 lease holder's vault name releases; a confusable spelling of it does not", async () => {
+    {
+      await using s = await scratch()
+      const t = await tree(s.base, "interlink", "cp115-lease-holder-l75-01")
+      const release = await releaseAccountVault(t.parent, t.vault)
+      expect(release).toMatchObject({ outcome: "removed", problems: [], fixturesLeft: 0 })
+      expect(release.planned.at(-1)).toBe("cp115-lease-holder-l75-01")
+    }
+    for (const name of ["cp115-lease-holder-", "cp115-lease-holder-L75", "cp115-lease-holder-a_b", "cp115-lease-holderx-a"]) {
+      await using s = await scratch()
+      const t = await tree(s.base, "interlink", name)
+      expect(await releaseAccountVault(t.parent, t.vault)).toMatchObject({ outcome: "kept", problems: ["not this run's vault name"] })
+      expect(await files(t.vault)).toBe(9)
     }
   })
 

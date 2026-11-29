@@ -51,7 +51,8 @@ export async function planAccountVaultRelease(parent: string, vault: string): Pr
       return done()
     }
   }
-  if (path.dirname(vault) !== parent || !/^cp115-win-smoke-ordinary-[0-9]{2}$/.test(path.basename(vault))) {
+  // The ordinary custody smoke's runs, and the L-75 lease holder's (`lease-holder.ts` `holderRun`).
+  if (path.dirname(vault) !== parent || !/^cp115-(?:win-smoke-ordinary-[0-9]{2}|lease-holder-[a-z0-9-]{1,40})$/.test(path.basename(vault))) {
     problems.push("not this run's vault name")
     return done()
   }

@@ -864,6 +864,8 @@ export class Homes {
         const child = Bun.spawn(argv, {
           env,
           cwd: home.roots.project,
+          // No window of its own, whatever console this controller has (a hidden or detached caller included).
+          windowsHide: true,
           stdin: "ignore",
           stdout: stdout.fd,
           stderr: stderr.fd,

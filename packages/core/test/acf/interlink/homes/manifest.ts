@@ -397,6 +397,7 @@ export async function fingerprint(
   const git = (...args: string[]) => {
     const result = Bun.spawnSync([run.git, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...args], {
       cwd: run.build,
+      windowsHide: true,
       env: {
         ...systemEnv(run),
         HOME: run.root,
