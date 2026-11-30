@@ -193,11 +193,16 @@ export class AIError extends Schema.TaggedError<AIError>()("AI.Error", {
   /**
    * The provider's `x-should-retry` answer for a failed response. A successful response's header was sent before the
    * failure happened, such as a connection dropped while the body streams, so it says nothing about it.
+   *
+   * ACF: one exception. A `false` on a successful response still stops a resend when the failure is an error reported
+   * inside that response rather than a dropped connection. A plugin that hands back a response whose stream carries
+   * a refusal marks it this way so the refusal is not sent again.
    */
   get retryHint(): boolean | undefined {
     const http = this.reason.http
-    if (http === undefined || http.status < 400) return undefined
+    if (http === undefined) return undefined
     const header = http.headers["x-should-retry"]
+    if (http.status < 400) return header === "false" && this.reason._tag !== "Transport" ? false : undefined
     if (header === "true") return true
     if (header === "false") return false
     return undefined

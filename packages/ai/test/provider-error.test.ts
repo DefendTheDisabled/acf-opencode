@@ -823,6 +823,20 @@ describe("AIError getters", () => {
     expect(failure(200, "false").isRetryable).toBe(true)
   })
 
+  test("ACF: a false retryHint still stops an error reported inside a successful response", () => {
+    const inStream = (hint: string) =>
+      new AIError({
+        reason: new RateLimitError({
+          message: "Rate limit reached",
+          http: new HttpContext({ url: "https://api.test/v1", status: 200, headers: { "x-should-retry": hint } }),
+        }),
+      })
+
+    expect([inStream("false").retryHint, inStream("true").retryHint]).toEqual([false, undefined])
+    expect([inStream("false").isRetryable, inStream("true").isRetryable]).toEqual([false, true])
+    expect(isRetryable(inStream("false"))).toBe(false)
+  })
+
   test("retryAfterMs", () => {
     expect([rateLimit.retryAfterMs, invalidRequest.retryAfterMs, transport.retryAfterMs]).toEqual([
       2000,

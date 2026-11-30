@@ -447,4 +447,17 @@ describe("toSessionError", () => {
       ),
     ).toBeTrue()
   })
+
+  test("ACF: doesn't resend a rate limit reported inside a successful response that said not to retry", () => {
+    expect(
+      SessionRunnerRetry.isRetryable(
+        llm(
+          new RateLimitError({
+            message: "Rate limit reached",
+            http: new HttpContext({ url: "https://example.com", status: 200, headers: { "x-should-retry": "false" } }),
+          }),
+        ),
+      ),
+    ).toBeFalse()
+  })
 })
