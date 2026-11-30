@@ -6,7 +6,9 @@ import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Model } from "@opencode/schema/model"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Session } from "@opencode/schema/session"
+import { FSUtil } from "@opencode/util/fs-util"
 import { Effect, Schema } from "effect"
+import path from "path"
 import { FileAccess } from "../../file-access.js"
 import { Git } from "../../git.js"
 import { Permission } from "../../permission.js"
@@ -96,6 +98,70 @@ export const Plugin = {
   effect: Effect.fn("OpenCodeTools.Plugin")(function* (ctx: Context) {
     const access = yield* FileAccess.Service
     const permission = yield* Permission.Service
+    // ACF: session_move decides on real folders, with links (on Windows, also junctions) resolved.
+    const fs = yield* FSUtil.Service
+    const git = yield* Git.Service
+    // Windows keeps the spelling it was given when the real path differs only in case, as FSUtil.resolve does.
+    const real = (value: string) =>
+      fs
+        .realPath(value)
+        .pipe(
+          Effect.map((found) =>
+            AbsolutePath.make(
+              process.platform === "win32" && found.toLowerCase() === value.toLowerCase() ? value : found,
+            ),
+          ),
+        )
+    const known = (value: string) => real(value).pipe(Effect.orElseSucceed(() => undefined))
+    const same = (left: string, right: string) => path.relative(left, right) === ""
+    // A missing destination, or one whose real folder can't be found, is refused before any approval or move.
+    const destination = Effect.fnUntraced(function* (requested: AbsolutePath) {
+      const info = yield* fs.stat(requested).pipe(Effect.orElseSucceed(() => undefined))
+      if (info?.type !== "Directory") return yield* Effect.fail(new Error(`${requested} is not an existing directory`))
+      const directory = yield* real(requested)
+      // The move trims what it is given, so a real folder whose path begins or ends with whitespace would be moved to a
+      // different path from the one decided. Such names are rare, so they are refused.
+      if (directory.trim() !== directory)
+        return yield* Effect.fail(
+          new Error(`${JSON.stringify(directory)} begins or ends with whitespace, so a session cannot be moved there`),
+        )
+      return directory
+    })
+    // Inside the session's folder or its project's checkout, both by their real folders: a session opened through a
+    // link moves within its project without an ask. A project at a filesystem root (the global project) counts no
+    // further, as in FileAccess.
+    const inside = Effect.fnUntraced(function* (directory: AbsolutePath) {
+      const project = path.resolve(ctx.location.project.directory)
+      const roots = [ctx.location.directory, ...(project === path.parse(project).root ? [] : [project])]
+      for (const root of roots) {
+        const resolved = yield* known(root)
+        if (resolved && FSUtil.contains(resolved, directory)) return true
+      }
+      return false
+    })
+    // A stored worktree row is not proof of membership: clones that share a remote share a project ID, a row can
+    // outlive its checkout, and a checkout's own Git files can name any common directory. A row exempts a destination
+    // inside it only while both sides agree now: this project's repository lists the row's folder among its worktrees
+    // (git worktree list, run in the project's checkout and read exactly), and that folder is the top of a checkout
+    // whose common directory is the repository's. Anything missing or uncertain, and other worktree strategies, get the
+    // ordinary ask. Rows are stored as real paths, so a destination inside none of them costs no Git process.
+    const checkout = Effect.fnUntraced(function* (directory: AbsolutePath) {
+      const rows = yield* ctx.worktree.list({ projectID: ctx.location.project.id }).pipe(Effect.orElseSucceed(() => []))
+      if (!rows.some((row) => FSUtil.contains(row.directory, directory))) return false
+      const own = yield* git.repo.discover(ctx.location.project.directory)
+      const common = own ? yield* known(own.commonDirectory) : undefined
+      if (!own || !common) return false
+      const listed = yield* git.worktree.list(own, { exact: true }).pipe(Effect.orElseSucceed(() => []))
+      for (const entry of listed) {
+        const top = yield* known(entry.directory)
+        if (!top || !FSUtil.contains(top, directory) || !rows.some((row) => same(row.directory, top))) continue
+        const repository = yield* git.repo.discover(top)
+        const local = repository ? yield* known(repository.worktree) : undefined
+        const shared = repository ? yield* known(repository.commonDirectory) : undefined
+        if (local && shared && same(local, top) && same(shared, common)) return true
+      }
+      return false
+    })
     const hook = (event: SessionHooks["context"]) =>
       Effect.sync(() => {
         event.system.push(
@@ -144,14 +210,36 @@ export const Plugin = {
           execute: (input, context) =>
             Effect.gen(function* () {
               const sessionID = input.sessionID ?? context.sessionID
+              const session = yield* ctx.session.get({ sessionID })
+              const requested = AbsolutePath.make(
+                FileAccess.resolvePath(session.location.directory, input.directory.trim()),
+              )
+              // ACF: the decision and the move both use the real folder the path reaches, so a link in the project
+              // that leads out of it asks for that folder, and the move is given that folder.
+              const directory = yield* destination(requested)
+              // The destination becomes the session's internal directory, so leaving the project
+              // needs the same approval as reaching outside it. The project's own worktrees don't.
+              const target = yield* access.resolve({ path: directory, kind: "directory" })
+              // ACF: upstream-early #62204. Unlike upstream, the ask is for writing: everything under the
+              // destination counts as inside the project afterwards, so the shared OS temp root's read exemption
+              // must not apply to it.
+              if (target.externalDirectory && !(yield* inside(directory)) && !(yield* checkout(directory)))
+                yield* access.authorizeExternal([target], context, undefined, { intent: "write" })
+              // ACF: the path is resolved again just before the move and must still reach the folder decided on, so a
+              // change while the ask was open refuses the move. A link swapped in after this re-check, before the move
+              // takes effect, is a remaining gap.
+              if ((yield* destination(requested)) !== directory)
+                return yield* Effect.fail(
+                  new Error(`${requested} no longer leads to ${directory}, so the session was not moved`),
+                )
               yield* ctx.session.move({
                 sessionID,
-                directory: input.directory,
+                directory,
                 delivery: "steer",
               })
               return {
-                output: { sessionID, directory: input.directory },
-                content: `Moved session ${sessionID} to ${input.directory}.`,
+                output: { sessionID, directory },
+                content: `Moved session ${sessionID} to ${directory}.`,
               }
             }).pipe(
               Effect.mapError(

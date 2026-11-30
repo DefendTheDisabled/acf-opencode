@@ -160,7 +160,14 @@ export interface Interface {
       directory: AbsolutePath
       force: boolean
     }) => Effect.Effect<void, WorktreeError>
-    readonly list: (repository: Repository) => Effect.Effect<readonly Worktree[], WorktreeError>
+    /**
+     * ACF: with exact, only Git's NUL-separated listing (Git 2.36 or later) is read, and an older Git fails the call
+     * instead of falling back to the newline listing, which cannot represent every path.
+     */
+    readonly list: (
+      repository: Repository,
+      options?: { readonly exact?: boolean },
+    ) => Effect.Effect<readonly Worktree[], WorktreeError>
   }
   readonly index: {
     /** Refresh only the requested project-relative scope, preserving all other entries. */
@@ -1597,7 +1604,7 @@ const layer = Layer.effect(
             (cause) => new WorktreeError({ operation, directory: worktreeDirectory, message: cause.message, cause }),
           ),
         )
-      if (result.exitCode === 0) return result.stdout.toString("utf8")
+      if (result.exitCode === 0) return result.stdout
       const message = result.stderr.toString("utf8").trim() || result.stdout.toString("utf8").trim() || "Git failed"
       return yield* new WorktreeError({
         operation,
@@ -1641,17 +1648,37 @@ const layer = Layer.effect(
       )
     })
 
-    const worktreeList = Effect.fn("Git.worktree.list")(function* (repository: Repository) {
-      return (yield* worktreeRun("list", repository, ["worktree", "list", "--porcelain"]))
-        .split("\n")
-        .filter((line) => line.startsWith("worktree "))
-        .map(
-          (line, index) =>
-            new Worktree({
-              directory: AbsolutePath.make(resolvePath(repository.worktree, line.slice("worktree ".length).trim())),
-              kind: index === 0 ? "main" : "linked",
-            }),
-        )
+    const worktreeList = Effect.fn("Git.worktree.list")(function* (
+      repository: Repository,
+      options?: { readonly exact?: boolean },
+    ) {
+      // ACF: -z, so each path is read exactly as Git registered it (see worktreeEntries). Git before 2.36 has no -z:
+      // other callers then get the newline listing as before, and an exact listing fails.
+      const listed = worktreeRun("list", repository, ["worktree", "list", "--porcelain", "-z"]).pipe(
+        Effect.map((output) => worktreeEntries(output, repository.worktree)),
+      )
+      if (options?.exact) return yield* listed
+      return yield* listed.pipe(
+        Effect.catch(() =>
+          worktreeRun("list", repository, ["worktree", "list", "--porcelain"]).pipe(
+            Effect.map((output) =>
+              output
+                .toString("utf8")
+                .split("\n")
+                .filter((line) => line.startsWith("worktree "))
+                .map(
+                  (line, index) =>
+                    new Worktree({
+                      directory: AbsolutePath.make(
+                        resolvePath(repository.worktree, line.slice("worktree ".length).trim()),
+                      ),
+                      kind: index === 0 ? "main" : "linked",
+                    }),
+                ),
+            ),
+          ),
+        ),
+      )
     })
 
     return Service.of({
@@ -1866,4 +1893,32 @@ function resolvePath(cwd: string, value: string) {
   const normalized = FSUtil.windowsPath(trimmed)
   if (path.isAbsolute(normalized)) return path.normalize(normalized)
   return path.resolve(cwd, normalized)
+}
+
+/** ACF: resolvePath for a value that ends where Git's NUL did: no whitespace or line ending is removed. */
+function exactPath(cwd: string, value: string) {
+  const normalized = FSUtil.windowsPath(value)
+  if (path.isAbsolute(normalized)) return path.normalize(normalized)
+  return path.resolve(cwd, normalized)
+}
+
+/**
+ * ACF: the entries of `git worktree list --porcelain -z`. Every field ends in NUL, so each path is taken exactly as
+ * Git wrote it, whitespace included, and a newline inside a field (a path, a lock reason) starts no entry. The first
+ * entry is the main worktree. An entry whose path is empty or not valid UTF-8 cannot be represented exactly and is
+ * left out, so nothing can rely on it.
+ */
+export function worktreeEntries(output: Uint8Array, cwd: string) {
+  return Buffer.from(output)
+    .toString("latin1")
+    .split("\0")
+    .filter((field) => field.startsWith("worktree "))
+    .flatMap((field, index) => {
+      const bytes = Buffer.from(field.slice("worktree ".length), "latin1")
+      const value = bytes.toString("utf8")
+      if (!value || !Buffer.from(value, "utf8").equals(bytes)) return []
+      return [
+        new Worktree({ directory: AbsolutePath.make(exactPath(cwd, value)), kind: index === 0 ? "main" : "linked" }),
+      ]
+    })
 }

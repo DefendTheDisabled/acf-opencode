@@ -2,6 +2,7 @@ import { expect } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
 import { Database } from "@opencode/core/database/database"
+import { Git } from "@opencode/core/git"
 import { Location } from "@opencode/core/location"
 import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
@@ -14,9 +15,14 @@ import { Tool } from "@opencode/core/tool"
 import { OpenCodeTools } from "@opencode/core/tool/plugin/opencode"
 import { WorktreeTable } from "@opencode/core/worktree/sql"
 import { WorktreeStrategies } from "@opencode/core/worktree/strategies"
+import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionMove } from "@opencode/core/session/move"
 import { Model } from "@opencode/schema/model"
-import { Effect } from "effect"
-import { initRepo } from "./fixture/git"
+import { FSUtil } from "@opencode/util/fs-util"
+import { Global } from "@opencode/util/global"
+import { Effect, Layer } from "effect"
+import { tempGlobalLayer } from "./fixture/global"
+import { git, initRepo } from "./fixture/git"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
@@ -259,5 +265,357 @@ worktreeIt.live("creates, lists, and removes worktrees for the plugin's project"
       { action: "edit", resources: [resource], save: ["*"], sessionID: session.id },
     ])
     expect((yield* run("worktree_list", {})).worktrees).not.toContainEqual({ directory, strategy: "git" })
+  }),
+)
+
+// ACF: upstream's #62204 (session_move asks external_directory before leaving the project) came without a test. The
+// destination becomes the session's directory, so everything under it counts as inside the project afterwards.
+const moveCalls: Array<Parameters<SessionMove.Interface["move"]>[0]> = []
+const moveApprovals = { assertions: [] as Permission.AssertInput[], reject: false }
+const recordedApprovals = permissionLayer({
+  assert: (input) =>
+    Effect.sync(() => moveApprovals.assertions.push(input)).pipe(
+      Effect.andThen(
+        moveApprovals.reject && input.action === "external_directory"
+          ? Effect.fail(new Permission.CorrectedError({ feedback: "Stay in the project" }))
+          : Effect.void,
+      ),
+    ),
+})
+const moveIt = testEffect(
+  makePluginTestLayer(recordedApprovals, [
+    Global.node.replace(tempGlobalLayer),
+    SessionMove.node.replace(
+      Layer.succeed(SessionMove.Service, { move: (input) => Effect.sync(() => void moveCalls.push(input)) }),
+    ),
+  ]),
+)
+// The real move service, so a refusal is seen to leave nothing queued and the session where it was.
+const realMoveIt = testEffect(makePluginTestLayer(recordedApprovals, [Global.node.replace(tempGlobalLayer)]))
+// Real paths a test chooses for given directories, each answer taken in turn: folder names Windows cannot hold, and a
+// folder that changes while an ask is open.
+const realPaths = new Map<string, string[]>()
+const chosenRealPaths = FSUtil.node.mapLayer((layer) =>
+  Layer.effect(
+    FSUtil.Service,
+    Effect.gen(function* () {
+      const filesystem = yield* FSUtil.Service
+      return FSUtil.Service.of({
+        ...filesystem,
+        realPath: (target) => {
+          const next = realPaths.get(target)?.shift()
+          return next === undefined ? filesystem.realPath(target) : Effect.succeed(next)
+        },
+      })
+    }),
+  ).pipe(Layer.provide(layer)),
+)
+const chosenMoveIt = testEffect(
+  makePluginTestLayer(recordedApprovals, [
+    Global.node.replace(tempGlobalLayer),
+    FSUtil.node.replace(chosenRealPaths),
+    SessionMove.node.replace(
+      Layer.succeed(SessionMove.Service, { move: (input) => Effect.sync(() => void moveCalls.push(input)) }),
+    ),
+  ]),
+)
+
+// A directory link: on Windows a junction, which needs no special rights.
+const link = (target: string, at: string) =>
+  Effect.promise(() => fs.symlink(target, at, process.platform === "win32" ? "junction" : "dir"))
+const remote = "https://example.test/acme/app.git"
+
+const prepareMove = Effect.gen(function* () {
+  moveCalls.length = 0
+  moveApprovals.assertions.length = 0
+  moveApprovals.reject = false
+  const plugins = yield* Plugin.Service
+  const sessions = yield* Session.Service
+  const location = yield* Location.Service
+  const database = yield* Database.Service
+  const global = yield* Global.Service
+  const parent = yield* tmpdirScoped()
+  const outside = yield* tmpdirScoped()
+  const worktree = path.join(parent.path, "linked")
+  const clone = path.join(parent.path, "clone")
+  const stale = path.join(parent.path, "stale")
+  const forged = path.join(parent.path, "forged")
+  const forgedAdmin = path.join(parent.path, "forged-admin")
+  realPaths.clear()
+  yield* Effect.promise(async () => {
+    await initRepo(location.directory)
+    await git(location.directory, "remote", "add", "origin", remote)
+    await fs.mkdir(path.join(location.directory, "packages", "app"), { recursive: true })
+    // A linked worktree of the project's repository, outside the project.
+    await git(location.directory, "worktree", "add", "--detach", worktree)
+    await fs.mkdir(path.join(worktree, "feature"))
+    // An independent clone with the same remote: the same project ID, but another repository.
+    await fs.mkdir(clone)
+    await initRepo(clone)
+    await git(clone, "remote", "add", "origin", remote)
+    // A row that outlived its checkout: the folder is there, the repository is not.
+    await fs.mkdir(stale)
+    // A checkout whose own Git files name the project's common directory, with its administrative folder outside it,
+    // so the project's repository does not list it as a worktree.
+    await fs.mkdir(forged)
+    await fs.mkdir(forgedAdmin)
+    await fs.copyFile(
+      path.join(location.directory, ".git", "worktrees", "linked", "HEAD"),
+      path.join(forgedAdmin, "HEAD"),
+    )
+    await fs.writeFile(path.join(forgedAdmin, "commondir"), path.join(location.directory, ".git") + "\n")
+    await fs.writeFile(path.join(forgedAdmin, "gitdir"), path.join(forged, ".git") + "\n")
+    await fs.writeFile(path.join(forged, ".git"), `gitdir: ${forgedAdmin}\n`)
+  })
+  yield* database.db
+    .insert(ProjectTable)
+    .values({ id: location.project.id, worktree: location.directory, sandboxes: [], time_created: 1, time_updated: 1 })
+    .onConflictDoUpdate({ target: ProjectTable.id, set: { worktree: location.directory } })
+    .run()
+    .pipe(Effect.orDie)
+  yield* database.db
+    .insert(WorktreeTable)
+    .values(
+      [location.directory, worktree, clone, stale, forged].map((directory) => ({
+        project_id: location.project.id,
+        directory: AbsolutePath.make(directory),
+      })),
+    )
+    .onConflictDoNothing()
+    .run()
+    .pipe(Effect.orDie)
+  yield* OpenCodeTools.Plugin.effect(yield* PluginHost.make(plugins))
+  const session = yield* sessions.create({ location: Location.Ref.make({ directory: location.directory }) })
+  const registry = yield* Tool.Service
+  const move = (directory: string) =>
+    executeTool(registry, {
+      sessionID: session.id,
+      ...toolIdentity,
+      call: {
+        type: "tool-call",
+        id: `call-${directory}`,
+        name: "execute",
+        input: { code: `return await tools.opencode.session_move(${JSON.stringify({ directory })})` },
+      },
+    })
+  const asked = () => moveApprovals.assertions.filter((item) => item.action === "external_directory")
+  return {
+    location,
+    global,
+    database,
+    sessions,
+    session,
+    worktree,
+    clone,
+    stale,
+    forged,
+    outside: outside.path,
+    move,
+    asked,
+  }
+})
+const slash = (value: string) => value.replaceAll("\\", "/")
+
+moveIt.live("session_move does not ask when the destination is inside the project or a linked worktree of it", () =>
+  Effect.gen(function* () {
+    const t = yield* prepareMove
+    const destinations = [
+      path.join(t.location.directory, "packages", "app"),
+      t.worktree,
+      path.join(t.worktree, "feature"),
+    ].map((directory) => AbsolutePath.make(directory))
+    for (const directory of destinations) yield* t.move(directory)
+
+    expect(t.asked()).toEqual([])
+    expect(moveCalls.map((call) => call.directory)).toEqual(destinations)
+  }),
+)
+
+// ACF: a stored row proves no membership. A clone with the same remote shares the project ID, and a row can outlive its
+// checkout; both are moves out of the project.
+moveIt.live("session_move asks for a worktree row that is not now a checkout of the project's repository", () =>
+  Effect.gen(function* () {
+    const t = yield* prepareMove
+    yield* t.move(t.clone)
+    yield* t.move(t.stale)
+
+    expect(t.asked()).toMatchObject([
+      { action: "external_directory", resources: [`${slash(t.clone)}/*`] },
+      { action: "external_directory", resources: [`${slash(t.stale)}/*`] },
+    ])
+    expect(moveCalls.map((call) => call.directory)).toEqual([t.clone, t.stale].map((item) => AbsolutePath.make(item)))
+  }),
+)
+
+// ACF: the repository's worktree list is read exactly, so a linked worktree whose name begins with a space or ends with
+// a no-break space (both legal on Windows) is the worktree Git registered, and moves into it do not ask. A path that
+// itself ends in whitespace is refused before any ask (below), so the second move goes into a folder inside it.
+moveIt.live("session_move does not ask for a linked worktree whose name begins or ends with whitespace", () =>
+  Effect.gen(function* () {
+    const t = yield* prepareMove
+    const spaced = path.join(t.outside, " wt")
+    const nbsp = path.join(t.outside, "wt\u00A0")
+    yield* Effect.promise(async () => {
+      for (const worktree of [spaced, nbsp]) {
+        await git(t.location.directory, "worktree", "add", "--detach", worktree)
+        await fs.mkdir(path.join(worktree, "feature"))
+      }
+    })
+    yield* t.database.db
+      .insert(WorktreeTable)
+      .values(
+        [spaced, nbsp].map((directory) => ({
+          project_id: t.location.project.id,
+          directory: AbsolutePath.make(directory),
+        })),
+      )
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+    const destinations = [spaced, path.join(nbsp, "feature")].map((directory) => AbsolutePath.make(directory))
+    for (const directory of destinations) yield* t.move(directory)
+
+    expect(t.asked()).toEqual([])
+    expect(moveCalls.map((call) => call.directory)).toEqual(destinations)
+  }),
+)
+
+// ACF: nor are a checkout's own Git files: the project's repository must list the folder as one of its worktrees.
+moveIt.live("session_move asks for a checkout that names the project's repository without being its worktree", () =>
+  Effect.gen(function* () {
+    const t = yield* prepareMove
+    // Discovery in the forged checkout reports the project's common directory, as in a genuine worktree.
+    const found = yield* (yield* Git.Service).repo.discover(AbsolutePath.make(t.forged))
+    expect(found && path.relative(found.commonDirectory, path.join(t.location.directory, ".git"))).toBe("")
+    expect(found && path.relative(found.worktree, t.forged)).toBe("")
+    yield* t.move(t.forged)
+
+    expect(t.asked()).toMatchObject([{ action: "external_directory", resources: [`${slash(t.forged)}/*`] }])
+    expect(moveCalls.map((call) => call.directory)).toEqual([AbsolutePath.make(t.forged)])
+  }),
+)
+
+// ACF: the move trims what it is given, so a real folder whose path ends in whitespace (possible on POSIX, so a chosen
+// real path stands in for it here) is refused rather than moved somewhere else.
+chosenMoveIt.live("session_move refuses a real folder whose path ends in whitespace, before any ask", () =>
+  Effect.gen(function* () {
+    const t = yield* prepareMove
+    const spaced = path.join(t.outside, "spaced")
+    yield* Effect.promise(() => fs.mkdir(spaced))
+    realPaths.set(spaced, [`${spaced} `])
+
+    expect(yield* t.move(spaced)).toMatchObject({
+      content: [{ type: "text", text: expect.stringContaining("begins or ends with whitespace") }],
+      metadata: { error: true },
+    })
+    expect(t.asked()).toEqual([])
+    expect(moveCalls).toEqual([])
+  }),
+)
+
+// ACF: the path is resolved again after the ask; if it now reaches another folder, nothing moves.
+chosenMoveIt.live("session_move refuses when the destination changes while the ask is open", () =>
+  Effect.gen(function* () {
+    const t = yield* prepareMove
+    const moving = path.join(t.outside, "moving")
+    const first = path.join(t.outside, "first")
+    const second = path.join(t.outside, "second")
+    yield* Effect.promise(async () => {
+      for (const directory of [moving, first, second]) await fs.mkdir(directory)
+    })
+    realPaths.set(moving, [first, second])
+
+    expect(yield* t.move(moving)).toMatchObject({
+      content: [{ type: "text", text: expect.stringContaining("no longer leads to") }],
+      metadata: { error: true },
+    })
+    expect(t.asked()).toMatchObject([{ action: "external_directory", resources: [`${slash(first)}/*`] }])
+    expect(moveCalls).toEqual([])
+  }),
+)
+
+moveIt.live("session_move asks external_directory before leaving the project, resolving the destination first", () =>
+  Effect.gen(function* () {
+    const t = yield* prepareMove
+    // A relative destination resolves from the session's directory, and the move gets the absolute result.
+    yield* t.move(path.relative(t.location.directory, t.outside))
+
+    expect(t.asked()).toMatchObject([
+      { action: "external_directory", resources: [`${slash(t.outside)}/*`], sessionID: t.session.id },
+    ])
+    expect(moveCalls).toMatchObject([{ sessionID: t.session.id, directory: t.outside, delivery: "steer" }])
+  }),
+)
+
+// ACF: the decision goes by the folder a path reaches, and the move goes to that same folder.
+moveIt.live("session_move decides on the folder a link reaches and moves the session there", () =>
+  Effect.gen(function* () {
+    const t = yield* prepareMove
+    const app = path.join(t.location.directory, "packages", "app")
+    yield* link(app, path.join(t.location.directory, "alias"))
+    yield* link(t.outside, path.join(t.location.directory, "escape"))
+
+    // A link that stays in the project needs no ask.
+    yield* t.move("alias")
+    expect(t.asked()).toEqual([])
+    // A link inside the project that leads out of it asks for the folder it reaches.
+    yield* t.move("escape")
+    expect(t.asked()).toMatchObject([{ action: "external_directory", resources: [`${slash(t.outside)}/*`] }])
+    expect(moveCalls.map((call) => call.directory)).toEqual([app, t.outside].map((item) => AbsolutePath.make(item)))
+  }),
+)
+
+moveIt.live("session_move refuses a destination that does not exist, before any ask", () =>
+  Effect.gen(function* () {
+    const t = yield* prepareMove
+
+    expect(yield* t.move(path.join(t.outside, "missing"))).toMatchObject({
+      content: [{ type: "text", text: expect.stringContaining("is not an existing directory") }],
+      metadata: { error: true },
+    })
+    expect(t.asked()).toEqual([])
+    expect(moveCalls).toEqual([])
+  }),
+)
+
+realMoveIt.live("session_move stays put when the external_directory ask is rejected", () =>
+  Effect.gen(function* () {
+    const t = yield* prepareMove
+    yield* link(t.outside, path.join(t.location.directory, "escape"))
+    moveApprovals.reject = true
+
+    for (const directory of [t.outside, "escape"])
+      expect(yield* t.move(directory)).toMatchObject({
+        content: [{ type: "text", text: "Stay in the project" }],
+        metadata: { error: true },
+      })
+    expect(t.asked()).toMatchObject([
+      { action: "external_directory", resources: [`${slash(t.outside)}/*`] },
+      { action: "external_directory", resources: [`${slash(t.outside)}/*`] },
+    ])
+    // Nothing was queued, and the session is where it was.
+    expect(yield* SessionInbox.moveIDs(t.database.db, t.session.id)).toEqual([])
+    expect((yield* t.sessions.get(t.session.id)).location.directory).toBe(t.location.directory)
+  }),
+)
+
+// ACF: the shared OS temp root is read-exempt, but a session moved there would write there without any further ask.
+moveIt.live("session_move treats the shared OS temp root as a write destination", () =>
+  Effect.gen(function* () {
+    const t = yield* prepareMove
+    const destination = path.join(t.global.systemTmp!, "other-app")
+    yield* Effect.promise(() => fs.mkdir(destination, { recursive: true }))
+
+    expect(yield* t.move(destination)).toMatchObject({
+      content: [{ type: "text", text: expect.stringContaining("Refusing to write inside the shared OS temp root") }],
+      metadata: { error: true },
+    })
+    expect(t.asked()).toEqual([])
+    expect(moveCalls).toEqual([])
+
+    // The identical request repeated follows the configured rules, as it does for edit.
+    yield* t.move(destination)
+    expect(t.asked()).toMatchObject([{ action: "external_directory", resources: [`${slash(destination)}/*`] }])
+    expect(moveCalls).toMatchObject([{ directory: destination }])
   }),
 )

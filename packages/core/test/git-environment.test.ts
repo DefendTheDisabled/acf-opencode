@@ -100,7 +100,8 @@ describe("Git child constructors", () => {
       expect(observed.map((command) => (ChildProcess.isStandardCommand(command) ? command.args : []))).toEqual([
         ["--git-dir", repository.gitDirectory, "--work-tree", worktree, "write-tree"],
         ["--git-dir", repository.gitDirectory, "--work-tree", worktree, "check-ignore", "--no-index", "--stdin", "-z"],
-        ["worktree", "list", "--porcelain"],
+        // ACF: the worktree list is read NUL-separated (Git.worktreeEntries).
+        ["worktree", "list", "--porcelain", "-z"],
         ["remote", "get-url", "origin"],
       ])
     }),
