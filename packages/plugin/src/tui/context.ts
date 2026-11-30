@@ -22,6 +22,7 @@ import type {
   SessionInboxInfo,
   ShellInfo,
   SkillInfo,
+  UsageLimitsInfo,
   VcsInfo,
 } from "@opencode/client"
 import type { ResolvedTheme } from "@opencode/theme/tui"
@@ -155,6 +156,14 @@ export interface Data {
     readonly provider: LocationCollection<ProviderInfo>
     readonly reference: LocationCollection<ReferenceInfo>
     readonly skill: LocationCollection<SkillInfo>
+    // ACF: the runtime Data object already carries this (client solid/data.ts); upstream's type omitted it.
+    /** Experimental: may change or be removed without a deprecated alias. */
+    readonly usage: {
+      /** OpenCode Console limits: undefined until loaded, null when the location isn't signed in to Console. */
+      limits(location?: LocationRef): UsageLimitsInfo | null | undefined
+      sync(location?: LocationRef): Promise<void>
+      invalidate(location?: LocationRef): void
+    }
   }
 }
 
