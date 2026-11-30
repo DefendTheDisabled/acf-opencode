@@ -82,7 +82,7 @@ serviceTest(
         "serve",
         "--service",
       ],
-      { env: home.env, stdout: "ignore", stderr: "ignore" },
+      { env: home.env, stdout: "ignore", stderr: "ignore", windowsHide: true },
     )
     const before = await settled(home, "2.0.0-old")
 
@@ -105,7 +105,7 @@ serviceTest(
     await using home = await serviceHome()
     const old = Bun.spawn(
       [process.execPath, "--no-env-file", "--no-install", home.oldEntry, home.registration, String(home.port)],
-      { env: home.env, stdout: "ignore", stderr: "inherit" },
+      { env: home.env, stdout: "ignore", stderr: "inherit", windowsHide: true },
     )
     await until(() => snapshot(home).then((state) => state.info))
 
@@ -169,6 +169,7 @@ serviceTest(
     // recruits at once, so a bounded window of samples catches it; the command is still waiting at the end.
     const start = Bun.spawn([process.execPath, "--no-env-file", "--no-install", home.entry, "service", "start"], {
       env: home.env,
+      windowsHide: true,
       stdout: "ignore",
       stderr: "ignore",
     })
@@ -238,6 +239,7 @@ serviceTest(
     await fs.writeFile(foreign, "for await (const _ of Bun.stdin.stream()) {}\n")
     const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", foreign, "serve", "--service"], {
       env: home.env,
+      windowsHide: true,
       stdin: "pipe",
       stdout: "ignore",
       stderr: "ignore",
@@ -282,6 +284,7 @@ serviceTest(
 
       const control = Bun.spawn([process.execPath, "--no-env-file", "--no-install", home.entry, "fixture-sentinel"], {
         env: { ...home.env, [fixtureSentinel]: fixtureValue },
+        windowsHide: true,
         stdout: "ignore",
         stderr: "inherit",
       })
@@ -367,6 +370,7 @@ async function serviceHome(options: { readonly failBoot?: boolean } = {}) {
 async function cli(home: Home, ...args: string[]) {
   const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", home.entry, ...args], {
     env: home.env,
+    windowsHide: true,
     stdout: "pipe",
     stderr: "pipe",
   })
