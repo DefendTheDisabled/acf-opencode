@@ -31,6 +31,7 @@ import { FileAccess } from "@opencode/core/file-access"
 import { FileMutation } from "@opencode/core/file-mutation"
 import { Form } from "@opencode/core/form"
 import { Formatter } from "@opencode/core/formatter"
+import { Git } from "@opencode/core/git"
 import { Job } from "@opencode/core/job"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
@@ -173,6 +174,8 @@ const it = testEffect(
     Layer.mock(Form.Service, {}),
     Layer.mock(Formatter.Service, {}),
     Layer.mock(FSUtil.Service, { ...FileSystem.makeNoop({}), globMatch: () => unexpected() }),
+    // ACF: OpenCodeTools acquires Git for session_move; constructing it runs nothing.
+    LayerNode.compile(Git.node),
     Layer.mock(Job.Service, { version: () => 0, liveVersion: () => 0, liveNow: () => [] }),
     permissionLayer(),
     Layer.mock(Session.Service, {

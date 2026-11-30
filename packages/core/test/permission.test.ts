@@ -97,6 +97,60 @@ function waitForRequest(input: Partial<Permission.AssertInput> = {}) {
   })
 }
 
+test("Permission.site saves a web URL's site as written, and only the URL itself when its site isn't plain", () => {
+  expect(Permission.site("https://opencode.ai/docs/x?y#z")).toEqual(["https://opencode.ai", "https://opencode.ai/*"])
+  expect(Permission.site("HTTPS://OpenCode.ai:8443")).toEqual([
+    "HTTPS://OpenCode.ai:8443",
+    "HTTPS://OpenCode.ai:8443/*",
+  ])
+  // URL parsers end the site at a backslash, so this goes to evil.com.
+  expect(Permission.site("https://evil.com\\@opencode.ai/x")).toEqual(["https://evil.com", "https://evil.com/*"])
+  for (const url of ["https://opencode.ai@evil.com/x", "https://opencode.ai\t.evil.com/", "ftp://opencode.ai/x"])
+    expect(Permission.site(url)).toEqual([url])
+  for (const url of ["https://*/x", "https://*.com/x", "https://opencode.ai@evil.com/x?y"])
+    expect(Permission.site(url)).toEqual([])
+  // ACF: neither site pattern would match a site followed directly by a query, and no pattern can name it alone.
+  for (const url of ["https://opencode.ai?x=1", "https://opencode.ai:8443?x"]) expect(Permission.site(url)).toEqual([])
+  expect(Permission.site("https://opencode.ai#top")).toEqual(["https://opencode.ai#top"])
+})
+
+// ACF: "Allow always" must allow the request that earned it again, and nothing on another site.
+test("Permission.site patterns allow the URL they were saved for, and no other site", () => {
+  const allowed = (save: readonly string[], url: string) =>
+    Permission.evaluate(
+      "webfetch",
+      url,
+      save.map((resource) => ({ action: "webfetch", resource, effect: "allow" as const })),
+    ).effect === "allow"
+  const urls = [
+    "https://opencode.ai",
+    "https://opencode.ai/",
+    "https://opencode.ai/docs/x?y=1&z",
+    "HTTPS://OpenCode.ai:8443",
+    "https://opencode.ai\\docs",
+    "https://evil.com\\@opencode.ai/x",
+    "https://opencode.ai@evil.com/x",
+    "https://opencode.ai#top",
+    "ftp://opencode.ai/x",
+  ]
+  for (const url of urls) {
+    const save = Permission.site(url)
+    expect(save.length).toBeGreaterThan(0)
+    expect(allowed(save, url)).toBe(true)
+  }
+
+  const save = Permission.site("https://opencode.ai/docs")
+  for (const url of [
+    "https://opencode.ai.evil.com/",
+    "https://opencode.aiz/",
+    "https://opencode.ai:8443/",
+    "http://opencode.ai/",
+    "https://opencode.ai@evil.com/",
+    "https://evil.com/?https://opencode.ai/",
+  ])
+    expect(allowed(save, url)).toBe(false)
+})
+
 describe("Permission", () => {
   // FileAccess's system-temp read check relies on this: only an explicit Deny refuses, an Ask does not unless
   // Unattended turns it into one, and another action's rules (grep's pattern rules) do not apply.

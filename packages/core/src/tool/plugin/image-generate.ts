@@ -303,7 +303,7 @@ export const Plugin = {
                       permission.assert({
                         action: "webfetch",
                         resources: [url],
-                        save: ["*"],
+                        save: Permission.site(url),
                         metadata: { url },
                         sessionID: context.sessionID,
                         agent: context.agent,

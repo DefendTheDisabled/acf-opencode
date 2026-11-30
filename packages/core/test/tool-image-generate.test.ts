@@ -478,6 +478,8 @@ describe("experimental_image_generate", () => {
         ["experimental_image_generate", ["test/painter"]],
         ["webfetch", ["https://example.invalid/cat.png"]],
       ])
+      // ACF: upstream's #66000 also moved this ask from every URL to the URL's site; its tests leave that unchecked.
+      expect(fixture.assertions[1]?.save).toEqual(["https://example.invalid", "https://example.invalid/*"])
       expect(fixture.requests).toEqual([])
     }),
   )

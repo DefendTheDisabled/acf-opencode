@@ -24,12 +24,23 @@ export function decodeBytes(content: Uint8Array) {
   return split(decode(content))
 }
 
+// ACF: only the leading BOMs change, byte for byte, so the rest of a file that is not valid UTF-8 (a formatter's output,
+// say) is written back as it was instead of with U+FFFD in place of its other bytes.
 export function syncBytes(content: Uint8Array, bom: boolean) {
   const decoded = decode(content)
   const current = split(decoded)
-  const canonical = bom ? value + current.text : current.text
-  return { text: current.text, bytes: decoded === canonical ? undefined : new TextEncoder().encode(canonical) }
+  // Each leading U+FEFF decodes from the three bytes EF BB BF; invalid bytes decode to U+FFFD instead.
+  const start = (decoded.length - current.text.length) * 3
+  const prefix = bom ? encoded : new Uint8Array()
+  if (start === prefix.length) return { text: current.text, bytes: undefined }
+  const body = content.subarray(start)
+  const bytes = new Uint8Array(prefix.length + body.length)
+  bytes.set(prefix)
+  bytes.set(body, prefix.length)
+  return { text: current.text, bytes }
 }
+
+const encoded = new Uint8Array([0xef, 0xbb, 0xbf])
 
 export const readFile = Effect.fn("Bom.readFile")(function* (fs: FSUtil.Interface, filepath: string) {
   return decodeBytes(yield* fs.readFile(filepath))
