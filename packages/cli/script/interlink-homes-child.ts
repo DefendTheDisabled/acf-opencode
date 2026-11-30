@@ -294,7 +294,20 @@ export async function driveFixtureChild() {
 
   if (plan.slowPromptMs !== undefined && path.basename(home) !== "FixtureA")
     throw new Error("S74 delay is limited to the commissioned FixtureA child")
-  const cuts = fixtureCuts(plan.cuts ?? [], (event) => process.send?.(event))
+  // C20(c)'s boot publication heartbeat: created only for a boot that asks for it, every other boot's path unchanged.
+  const beat = plan.heartbeat === undefined ? undefined : await (async () => {
+    const control = plan.heartbeat?.control
+    const { heartbeatControls, serviceHeartbeat } = await import("./interlink-homes-heartbeat")
+    if (typeof plan.heartbeat !== "object" || plan.heartbeat === null || (control !== undefined && !heartbeatControls.includes(control)))
+      throw new Error("Invalid fixture heartbeat plan")
+    return serviceHeartbeat(control, (report) => process.send?.(report))
+  })()
+  const cuts = fixtureCuts(plan.cuts ?? [], beat
+    ? (event) => {
+      beat.cut(event)
+      process.send?.(event)
+    }
+    : (event) => process.send?.(event))
   const { arm, cut, observe, resume } = cuts
   const listener = plan.listenerFault === true ? listenerLoss((event) => process.send?.(event)) : undefined
   let lastArm = 0
@@ -346,7 +359,9 @@ export async function driveFixtureChild() {
               plan.listenerOff === true ? Effect.fail(new Error("Fixture listener off comparison")) : Effect.void,
             ),
           ),
-        beforePublish: () => cut("n.address.before-publish"),
+        beforePublish: beat && plan.heartbeat?.control !== undefined
+          ? () => cut("n.address.before-publish").pipe(Effect.andThen(Effect.sync(() => beat.control())))
+          : () => cut("n.address.before-publish"),
         afterOpen: (server) => {
           let sequence: number | undefined
           try {

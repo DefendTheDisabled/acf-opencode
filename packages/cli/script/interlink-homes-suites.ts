@@ -66,10 +66,10 @@ export type NSuite = (typeof nSuites)[number]
 export const isNSuite = (input: string): input is NSuite => (nSuites as readonly string[]).includes(input)
 /**
  * CP-ocp-114 §14.21 H-NO-TEST-HOME, on real homes started in the ACF launcher's environment shape: the functional rows
- * (active, copies, renamed folders), the registry-guard-busy rows, and C20's pre-lease timing alone (run under an
- * exclusive timing claim). Standalone suites.
+ * (active, copies, renamed folders), the registry-guard-busy rows, C20's pre-lease timing alone and C20(c)'s boot
+ * publication heartbeat alone (each of the last two under an exclusive timing claim). Standalone suites.
  */
-export const nthSuites = ["h-no-test-home", "h-no-test-home-busy", "h-no-test-home-timing"] as const
+export const nthSuites = ["h-no-test-home", "h-no-test-home-busy", "h-no-test-home-timing", "h-no-test-home-heartbeat"] as const
 export type NthSuite = (typeof nthSuites)[number]
 export const isNthSuite = (input: string): input is NthSuite => (nthSuites as readonly string[]).includes(input)
 /** Every suite whose run allocates the copy home's own port: K's copy plans and H-NO-TEST-HOME's beside copy. */

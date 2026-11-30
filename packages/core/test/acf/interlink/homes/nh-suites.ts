@@ -5,20 +5,22 @@
 // stored files, exit codes and stderr). Pure operands are in `nh-operands.ts`.
 import { readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
+import { HEARTBEAT, type HeartbeatControl } from "../../../../../cli/script/interlink-homes-heartbeat"
 import type { NthSuite } from "../../../../../cli/script/interlink-homes-suites"
 import { requireFact } from "./assert"
 import type { Attempt, Pass } from "./cases"
 import { controlled, enrolledReference, holdLease, holdRegistryStopped, liveIncarnation, probeLease } from "./control"
-import { type Home, type Homes, type Owned } from "./home"
+import { type Home, type Homes, type Owned, until } from "./home"
 import { canonical, entry, profileFolder, writeNew } from "./manifest"
 import type { scriptedModel, Side } from "./model"
 import { bindingCause, copyBesideCause } from "./n-operands"
 import { heldLockReading, leaseRecords, ownLinks, requireUnchanged, thenCleanup, vaultFiles } from "./n-suites"
 import {
   activeProblems, beforeBindingProblems, bindingRefusedProblems, bootTrace, busyFreeLockProblems, busyHeldProblems, busyWait, C20,
-  C20_RECORD, c20Record, c20RecordProblems, controlCaught, type Cut, environmentProblems, fencedCuts, HELPER_KIND_HOLDER, helperExitProblems, LEASE_WINDOW_MS,
-  leaseLockProblems, neverPresent, nthRows, REAL_HELPER_LANE, REGISTRATION_WATCH, storeBusyCause, TIMING_STARTS, type TimingSample,
-  type TimingStart, timingSample,
+  C20_RECORD, c20Record, c20RecordProblems, controlCaught, type Cut, environmentProblems, fencedCuts, HEARTBEAT_ORDER, HEARTBEAT_RECORD,
+  heartbeatReading, heartbeatRecord, heartbeatRecordProblems, type HeartbeatRole, type HeartbeatStart, type heartbeatVerdict,
+  HELPER_KIND_HOLDER, helperExitProblems, LEASE_WINDOW_MS, leaseLockProblems, neverPresent, nthRows, PUBLICATION, REAL_HELPER_LANE,
+  REGISTRATION_WATCH, storeBusyCause, TIMING_STARTS, type TimingSample, type TimingStart, timingSample,
 } from "./nh-operands"
 import { watchPresence } from "./presence"
 import { CaseInconclusive, digest } from "./report"
@@ -48,8 +50,8 @@ const problemsFact = (problems: readonly string[], what: string) => requireFact(
  * to a clock beacon taken just after ready, so every cut it emitted by then is read; also the child's report of the
  * environment native sees.
  */
-async function shapedStart(homes: Homes, home: Home) {
-  const carrier = controlled(homes, { type: "boot", fixtureAncestry: windows }, { shape: "launcher" })
+async function shapedStart(homes: Homes, home: Home, heartbeat?: { readonly control?: HeartbeatControl }) {
+  const carrier = controlled(homes, { type: "boot", fixtureAncestry: windows, ...(heartbeat ? { heartbeat } : {}) }, { shape: "launcher" })
   const from = performance.now()
   const child = await homes.start(home, carrier)
   const readyMs = performance.now() - from
@@ -441,6 +443,89 @@ async function noTestHomeTiming(kit: NthKit) {
   })
 }
 
+/**
+ * One heartbeat start, recorded as it goes: a launcher-shaped active start with the service-loop heartbeat (and, for
+ * the two controls, the control's block at the window's start); once its links line reads on, its heartbeat report and
+ * its whole cut stream to a fresh clock beacon, read against each other. Completed only once stopped gracefully.
+ */
+async function heartbeatStart(kit: NthKit, a: Home, starts: HeartbeatStart[], role: HeartbeatRole) {
+  const entry: HeartbeatStart = { start: starts.length + 1, role, completed: false }
+  starts.push(entry)
+  try {
+    const started = await shapedStart(kit.homes, a, role === "measured" ? {} : { control: role })
+    Object.assign(entry, { pid: started.child.process.pid, birth: started.child.birth ?? null, readyMs: started.readyMs })
+    await thenCleanup(() => stopped(kit.homes, started.child), async () => {
+      problemsFact(activeProblems(started.trace, process.platform), "The start was not an active, leased start")
+      const own = await ownLinks(a, "a", kit.model, `FixtureNTHBeat${entry.start}`)
+      requireFact(own.links.type === "on", `The active start's links line read ${JSON.stringify(own.links)}, not on`)
+      const report = await until(async () => started.carrier.events.find((event) => event.type === "heartbeat"), 15_000,
+        "the service heartbeat's report")
+      const fence = await started.carrier.clockBeacon()
+      const cuts = fencedCuts(started.carrier.events, fence)
+      requireFact(cuts, "The start's cut stream through its publication is incomplete or out of order")
+      const { problems, reading } = heartbeatReading(report, cuts!, role)
+      Object.assign(entry, { cuts, heartbeat: report, ...(reading ? { reading } : {}), problems })
+    })
+    entry.completed = true
+  } catch (error) {
+    entry.failure = error instanceof Error ? error.message : String(error)
+    throw error
+  }
+}
+
+/**
+ * C20(c)'s boot publication alone, under an exclusive timing claim: enrolled A started launcher-shaped as the no-op
+ * control, six measured starts and the known-delay control (`HEARTBEAT_ORDER`), each active, linked and stopped
+ * between. The private record `HEARTBEAT_RECORD` keeps every attempted start's raw heartbeat report and fenced stream,
+ * their reading and the verdict; a record failing `heartbeatRecordProblems` is kept beside it, refused. On a pass its
+ * SHA-256 is the row's `recordSha256` fact.
+ */
+async function noTestHomeHeartbeat(kit: NthKit) {
+  const { homes, attempt } = kit
+  const { a } = await provision(kit, false)
+  await enrolled(kit, a)
+  const starts: HeartbeatStart[] = []
+  const file = path.join(homes.run.privateDir, `${HEARTBEAT_RECORD}.json`)
+  await attempt(rows.heartbeat, async () => {
+    let failure: string | undefined
+    let judged: ReturnType<typeof heartbeatRecord> | undefined
+    let malformed: string[] = []
+    try {
+      for (const role of HEARTBEAT_ORDER) await heartbeatStart(kit, a, starts, role)
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+      throw error
+    } finally {
+      judged = heartbeatRecord(starts, failure)
+      const content = {
+        suite: "h-no-test-home-heartbeat", row: rows.heartbeat.id, run: homes.run.id,
+        bound: PUBLICATION, instrument: HEARTBEAT, order: HEARTBEAT_ORDER,
+        clock: "heartbeat: process.hrtime.bigint, integer microseconds after its origin; cuts: the same clock, integer milliseconds",
+        planned: HEARTBEAT_ORDER.length, ...judged, starts,
+      }
+      malformed = heartbeatRecordProblems(content, failure)
+      const written = malformed.length
+        ? record(homes, `${HEARTBEAT_RECORD}-refused`, { ...content, refused: malformed })
+        : record(homes, HEARTBEAT_RECORD, content)
+      await (failure === undefined && !malformed.length ? written : written.catch(() => undefined))
+    }
+    if (malformed.length)
+      throw new CaseInconclusive(`C20(c): the heartbeat record is malformed and was not written as ${HEARTBEAT_RECORD}.json: ${malformed.join("; ")}`)
+    const recordSha256 = digest(await readFile(file))
+    const verdict = judged!.verdict
+    if (verdict.result === "inconclusive") throw new CaseInconclusive(`C20(c): ${verdict.reason} (record ${HEARTBEAT_RECORD}.json sha256 ${recordSha256})`)
+    requireFact(verdict.result === "passed", `C20(c): ${verdict.reason} (record ${HEARTBEAT_RECORD}.json sha256 ${recordSha256})`)
+    const passed = verdict as ReturnType<typeof heartbeatVerdict>
+    return proved(undefined, `C20(c) boot publication on ${passed.samples} measured starts: ${passed.reason}${passed.note ? `; ${passed.note}` : ""}`,
+      "Each start's heartbeat covers its publication window from before it opens to after it closes; the no-op control's " +
+        "own turn is the baseline and the known delay reads about its block. The private record keeps every raw report and stream",
+      { samples: passed.samples, gapMaxMs: passed.gapMaxMs ?? -1,
+        noOpMs: passed.controls.find((control) => control.role === "no-op")?.gapMs ?? 0,
+        knownDelayMs: passed.controls.find((control) => control.role === "known-delay")?.gapMs ?? -1,
+        attempted: judged!.attempted, completed: judged!.completed, record: `${HEARTBEAT_RECORD}.json`, recordSha256 })
+  })
+}
+
 async function noTestHomeBusy(kit: NthKit) {
   const { homes, attempt } = kit
   const { a, b } = await provision(kit, true)
@@ -587,5 +672,7 @@ export async function nthRun(suite: NthSuite, kit: NthKit) {
       return noTestHomeBusy(kit)
     case "h-no-test-home-timing":
       return noTestHomeTiming(kit)
+    case "h-no-test-home-heartbeat":
+      return noTestHomeHeartbeat(kit)
   }
 }

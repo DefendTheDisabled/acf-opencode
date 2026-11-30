@@ -30,11 +30,14 @@ test("the H-NO-TEST-HOME suites: standalone, wrapper-named, not N's, distinct ro
     }
   }
   expect(copyPortSuites.includes("h-no-test-home")).toBe(true)
-  expect(copyPortSuites.includes("h-no-test-home-busy") || copyPortSuites.includes("h-no-test-home-timing")).toBe(false)
+  expect(copyPortSuites.includes("h-no-test-home-busy") || copyPortSuites.includes("h-no-test-home-timing") ||
+    copyPortSuites.includes("h-no-test-home-heartbeat")).toBe(false)
   expect(isNthSuite("h-lease-hang")).toBe(false)
-  // C20's verdict is the timing suite's alone; the functional suite records its samples without one.
+  // C20's verdicts are the two timed suites' alone (pre-lease span; boot publication heartbeat); the functional suite
+  // records its samples without one.
   const timing = (suite: (typeof nthSuites)[number]) => nthSchedule(suite, windows).filter((row) => row.id.includes("C20"))
   expect(timing("h-no-test-home-timing").length).toBe(1)
+  expect(timing("h-no-test-home-heartbeat").map((row) => row.id)).toEqual(["H-NO-TEST-HOME boot publication heartbeat (C20(c))"])
   expect(timing("h-no-test-home").length + timing("h-no-test-home-busy").length).toBe(0)
   expect(TIMING_STARTS).toBeGreaterThan(C20.minSamples)
   // The ordinary CLI active row is Linux's alone.

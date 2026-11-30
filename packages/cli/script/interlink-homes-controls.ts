@@ -3,6 +3,7 @@ import type { InterlinkTestComposition } from "@opencode/server/interlink-test"
 import { Effect } from "effect"
 import type { Http2SecureServer, ServerHttp2Session } from "node:http2"
 import type { AddressPlan } from "../../server/test/fixture/interlink-homes-address"
+import type { HeartbeatControl } from "./interlink-homes-heartbeat"
 import type { ProfileEndPlan } from "../../server/test/fixture/interlink-homes-profile-end"
 
 export type CutInstruction = {
@@ -40,6 +41,12 @@ type Boot = {
    * exit code so far and how many cuts it emitted) and wait, bounded, for the controller's acknowledgement.
    */
   readonly returnFence?: true
+  /**
+   * C20(c)'s boot publication (CP-ocp-114 §14.13): run the service-loop heartbeat from the lease through K's state
+   * publication and send its report once (`interlink-homes-heartbeat.ts`); `control`, one of its two controls at the
+   * window's start.
+   */
+  readonly heartbeat?: { readonly control?: HeartbeatControl }
 }
 /** `target`: N's H-HELPER-TARGET, a sibling fixture home of the same marked run whose operands the helper names. */
 type Helper = { readonly type: "helper"; readonly args: string[]; readonly fixtureAncestry: boolean; readonly target?: string }
