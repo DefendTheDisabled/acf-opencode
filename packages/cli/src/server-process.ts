@@ -19,6 +19,8 @@ import { ServiceRegistration } from "./services/service-registration"
 import { RemoteTunnel } from "./services/remote-tunnel"
 import { WebUi } from "./services/web-ui"
 import { databasePath } from "./database-path"
+import type { InterlinkPeer } from "@opencode/server/interlink-peer"
+import type { InterlinkTestComposition } from "@opencode/server/interlink-test"
 
 export type Mode = "default" | "service" | "stdio"
 
@@ -30,8 +32,9 @@ export type Options = {
 }
 
 // The process effect lives until server shutdown; tracing it would parent every request to one process-lifetime trace.
-export const run = Effect.fnUntraced(function* (options: Options) {
-  return yield* processEffect(options).pipe(
+// ACF: CP-ocp-114 2.9. `test` is a programmatic test composition's carrier only; the command line passes none.
+export const run = Effect.fnUntraced(function* (options: Options, test?: InterlinkTestComposition) {
+  return yield* processEffect(options, test).pipe(
     Effect.provide(
       LayerNode.compile(LayerNode.group([Global.node, AppProcess.node]), {
         replacements: [
@@ -45,7 +48,7 @@ export const run = Effect.fnUntraced(function* (options: Options) {
   )
 })
 
-const processEffect = Effect.fnUntraced(function* (options: Options) {
+const processEffect = Effect.fnUntraced(function* (options: Options, test?: InterlinkTestComposition) {
   const inherited = process.env.OPENCODE_PTY_HANDOFF
   delete process.env.OPENCODE_PTY_HANDOFF
   const handoff =
@@ -83,10 +86,15 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
       if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
       // Desktop can launch the service directly without injecting its saved environment.
       Object.assign(process.env, ServiceConfig.processEnv(config.env))
+      // ACF: CP-ocp-114 2.2 step 2. The one database path, after the saved environment.
+      const database = databasePath(global.data)
       // Keep a package-manager or curl install replaceable while the service runs; Desktop updates its own copy.
       if (options.mode === "service" && process.platform === "win32" && RetainedImage.installed(global.home))
         yield* RetainedImage.retain(global.cache, "service")
       const { start } = yield* Effect.promise(() => import("@opencode/server/process"))
+      // ACF: CP-ocp-114 2.2a. A start's one contender window, from its first lease or bind contention, never reset.
+      let contended: number | undefined
+      const window = () => (contended ??= performance.now() + 15_000)
       const environmentPassword = yield* Env.password
       // Keep the lease credential out of the environment inherited by tools.
       if (options.mode === "stdio") {
@@ -103,6 +111,25 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
       const instanceID = randomUUID()
       const transform = yield* WebUi.handler()
       const remote = { urls: [] as ReadonlyArray<string> }
+      // ACF: CP-ocp-114 2.2 steps 3-4, immediately before `start`. Only a managed service visits N, only for a
+      // reference does N's runtime load, and the lease it takes is released after every later cleanup.
+      const peer =
+        findIncumbent === undefined
+          ? undefined
+          : yield* enrolledStart(global, {
+              database,
+              incumbent: findIncumbent.pipe(Effect.map((found) => found !== undefined)),
+              window,
+              controls: test?.network,
+            })
+      if (peer?.type === "incumbent") return
+      if (peer?.type === "busy") {
+        process.stderr.write(`${peer.message}\n`)
+        process.exitCode = 75
+        return
+      }
+      // An ordinary startup failure, not exit 75: the lease was not verified held at the deadline.
+      if (peer?.type === "unverified") return yield* Effect.fail(new Error(peer.message))
       const launch = start(
         {
           app: {
@@ -117,7 +144,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
           pty: { handoff },
           simulation: truthy(process.env.OPENCODE_SIMULATE),
           database: {
-            path: databasePath(global.data),
+            path: database,
           },
           models: {
             url: process.env.OPENCODE_MODELS_URL,
@@ -171,6 +198,8 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
                     shutdown,
                   })
                 }),
+              ...(peer?.peer === undefined ? {} : { peer: peer.peer }),
+              ...(test === undefined ? {} : { test }),
             },
         transform,
         () => remote.urls,
@@ -179,12 +208,12 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
         Effect.catch((error) => {
           if (findIncumbent === undefined || !addressInUse(error)) return Effect.fail(error)
           return Effect.gen(function* () {
-            const deadline = Date.now() + 15_000
-            while (Date.now() < deadline) {
-              const found = yield* findIncumbent.pipe(Effect.timeoutOption(deadline - Date.now()))
+            const deadline = window()
+            while (performance.now() < deadline) {
+              const found = yield* findIncumbent.pipe(Effect.timeoutOption(deadline - performance.now()))
               if (Option.isSome(found) && found.value !== undefined) return
               yield* Effect.sleep("100 millis")
-              if (Date.now() >= deadline) break
+              if (performance.now() >= deadline) break
               // Failed binds close their scope; a successful bind may take longer than this window to boot.
               const server = yield* launch.pipe(Effect.catchIf(addressInUse, () => Effect.void))
               if (server !== undefined) return server
@@ -230,6 +259,27 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
           ? waitForStdinClose()
           : Effect.never
     }).pipe(Effect.annotateLogs({ role: "server" })),
+  )
+})
+
+/**
+ * ACF: CP-ocp-114 2.2 step 3. The pure startup entry reads the public metadata first: an ordinary absent home passes
+ * no handle, a valid marker its absent fact, unreadable metadata unavailable. Only a reference loads N's runtime.
+ */
+const enrolledStart = Effect.fnUntraced(function* <R>(global: Global.Interface, options: InterlinkPeer.Options<R>) {
+  const [{ InterlinkPeerStartup: startup }, { InterlinkPeerHandle: handle }] = yield* Effect.promise(() =>
+    Promise.all([import("@opencode/server/interlink-peer-startup"), import("@opencode/server/interlink-peer-handle")]),
+  )
+  // N's home is its record's own, found through the actual state folder; Global.home (which only some launchers set
+  // through OPENCODE_TEST_HOME) is left to every non-peer use as it was.
+  const observed = yield* Effect.promise(() => startup.observe({ state: global.state, channel: OPENCODE_CHANNEL }))
+  if (observed.type !== "reference") return { type: "fixed" as const, peer: handle.fromObservation(observed) }
+  const runtime = yield* Effect.tryPromise(() => import("@opencode/server/interlink-peer")).pipe(Effect.option)
+  if (Option.isNone(runtime)) return { type: "fixed" as const, peer: handle.unavailable("runtime") }
+  return yield* runtime.value.InterlinkPeer.enrolled(
+    observed.reference,
+    { data: global.data, state: global.state },
+    options,
   )
 })
 

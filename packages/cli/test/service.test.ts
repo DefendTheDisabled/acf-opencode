@@ -15,7 +15,8 @@ import { AppProcess } from "@opencode/util/process"
 import { PortOwner } from "../src/services/port-owner"
 import { ServiceConfig } from "../src/services/service-config"
 import { ServiceRegistration } from "../src/services/service-registration"
-import { isolatedEnv, transpilerCache } from "./fixture/environment"
+import { isolatedEnv, managedFixtureEnv, transpilerCache } from "./fixture/environment"
+import { namesEntry, readBirth, sameBirth } from "./fixture/owned-process"
 import { tmpdir } from "./fixture/tmpdir"
 import { testEffect } from "../../core/test/lib/effect"
 
@@ -423,15 +424,35 @@ test("clean managed service shutdown removes its registration", async () => {
 }, 30_000)
 
 test("concurrent service processes elect one server", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-election-"))
-  const env = serviceEnv(root)
-  const command = [process.execPath, path.join(import.meta.dir, "../src/index.ts"), "serve", "--service"]
+  // ACF: CP-ocp-115. Unchanged plain election shape on Windows and Linux; all roots/children remain private.
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-election-")))
+  const configRoot = path.join(root, "config", "opencode")
+  const env = managedFixtureEnv(root, configRoot)
+  const script = path.join(import.meta.dir, "../src/index.ts")
+  const command = [process.execPath, "--no-env-file", "--no-install", script, "serve", "--service"]
   const registration = path.join(root, "state", "opencode", "service-local.json")
-  const port = await availablePort()
+  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() })
+  const port = probe.port!
+  await probe.stop(true)
   const config = path.join(root, "config", "opencode", "service-local.json")
   await fs.mkdir(path.join(root, "config", "opencode"), { recursive: true })
-  await fs.writeFile(config, JSON.stringify({ port }))
+  await fs.mkdir(env.TEMP)
+  await fs.writeFile(config, JSON.stringify({ hostname: "127.0.0.1", port }))
   const processes = Array.from({ length: 10 }, () => Bun.spawn(command, { env, stderr: "pipe", stdout: "pipe" }))
+  const witness = (child: Bun.Subprocess) =>
+    readBirth(child.pid, env.SystemRoot).then((birth) =>
+      birth?.parent === process.pid && namesEntry(birth, script) ? birth : undefined,
+    )
+  const births = processes.map(witness)
+  const cleanup = async (child: Bun.Subprocess, created: (typeof births)[number]) => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const original = await created
+      if (!original || !sameBirth(original, await readBirth(child.pid, env.SystemRoot)))
+        throw new Error("Fixture child birth not established; retained without signalling")
+      child.kill("SIGTERM")
+    }
+    await child.exited
+  }
 
   try {
     const info = await waitForInfo(registration)
@@ -452,6 +473,8 @@ test("concurrent service processes elect one server", async () => {
       errors.filter(Boolean).join("\n"),
     ).toEqual(losers.map(() => 0))
     expect(winner?.exitCode).toBe(null)
+    expect(await births[processes.indexOf(winner!)]).toBeDefined()
+    expect(info.url).toBe(`http://127.0.0.1:${port}`)
     expect(new URL(info.url).port).toBe(String(port))
     expect((await Bun.file(config).json()).password).toBe(info.password)
     expect(await Bun.file(registration + ".lock").exists()).toBe(false)
@@ -465,10 +488,11 @@ test("concurrent service processes elect one server", async () => {
       hostname: os.hostname(),
       urls: [info.url],
       // The server reports the canonical tmp directory; Windows os.tmpdir() can be an 8.3 short name.
-      paths: { tmp: await fs.realpath(path.join(os.tmpdir(), "opencode")) },
+      paths: { tmp: await fs.realpath(path.join(env.TEMP, "opencode")) },
       capabilities: { persistentPty: true },
     })
     const contender = Bun.spawn(command, { env, stderr: "pipe", stdout: "ignore" })
+    const lateBirth = witness(contender)
     try {
       const contenderExited = await Promise.race([
         contender.exited.then(() => true),
@@ -478,16 +502,14 @@ test("concurrent service processes elect one server", async () => {
       expect(contender.exitCode).toBe(0)
       expect((await waitForInfo(registration)).id).toBe(info.id)
     } finally {
-      contender.kill("SIGTERM")
-      await contender.exited
+      await cleanup(contender, lateBirth)
     }
     await Effect.runPromise(Service.stop({ file: registration }).pipe(Effect.provide(NodeFileSystem.layer)))
     await winner?.exited
     expect(await Bun.file(registration).exists()).toBe(false)
   } finally {
-    processes.forEach((process) => process.kill("SIGTERM"))
-    await Promise.all(processes.map((process) => process.exited))
-    await fs.rm(root, { recursive: true, force: true })
+    await Promise.all(processes.map((child, index) => cleanup(child, births[index])))
+    if (process.env.OPENCODE_CP115_RETAIN !== "1") await fs.rm(root, { recursive: true, force: true })
   }
 }, 120_000)
 

@@ -56,7 +56,8 @@ export function interlinkSessions(event: OpenCodeEvent): readonly string[] {
     const item = event.data.item
     if (item.type !== "user" && item.type !== "synthetic") return []
     const origin = AcfOrigin.read(item.payload.metadata)
-    if (origin?.channel !== AcfOrigin.channels.interlink) return []
+    // ACF: CP-ocp-113 (CP 2.16): a peer input also changes the holder's open work; its origin is decoded, not trusted.
+    if (origin?.channel !== AcfOrigin.channels.interlink && origin?.channel !== AcfOrigin.channels.peer) return []
     return [event.data.sessionID]
   }
   if (

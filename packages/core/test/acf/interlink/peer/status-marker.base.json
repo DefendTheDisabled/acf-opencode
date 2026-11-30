@@ -1,0 +1,17 @@
+{
+  "base": "ff6239a246",
+  "platform": "win32",
+  "neverCreated": {
+    "own": "Open tasks you hold: none\nOpen tasks you sent: none\nRunning subagent work: none\nRecently finished: none",
+    "peers": ["Cross-service records here: none."]
+  },
+  "footprint": {
+    "own": "Open tasks you hold: none\nOpen tasks you sent: none\nLinks to other services: off since <since>: this service holds cross-service records but has no current enrolment.\nRunning subagent work: none\nRecently finished: none",
+    "peers": [
+      "Links to other services: off since <since>: this service holds cross-service records but has no current enrolment.",
+      "Items to other services not yet final: 0",
+      "Open relationships: 0 tasks sent and accepted there, 0 held here",
+      "Decisions pending here: 0 · peer inputs waiting: 0 · reports owed: 0 · peer inputs still holding a replay copy: 0"
+    ]
+  }
+}

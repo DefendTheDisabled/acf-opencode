@@ -30,6 +30,8 @@ export const channels = {
   // a terminal's or Mini's start-up message from its argument or piped input. A person or a script may have sent it.
   command: "command-line",
   api: "api",
+  /** ACF: CP-ocp-113 (K 6.1): an item from a session on another service, with `attested` and never `sender`. */
+  peer: "interlink-peer",
   plugin: (id: string) => `plugin:${id}`,
 } as const
 
@@ -56,6 +58,38 @@ export const Relation = Schema.Struct({
 }).annotate({ identifier: "AcfOrigin.Relation" })
 export interface Relation extends Schema.Schema.Type<typeof Relation> {}
 
+const AttestedModel = Schema.Struct({
+  providerID: Schema.String,
+  modelID: Schema.String,
+  variant: Schema.String.pipe(optional),
+})
+
+/**
+ * ACF: CP-ocp-113 (K 6.1). A remote sender as the receiving service recorded it on the `interlink-peer` channel:
+ * `service`, `host` and `context` from the authenticated connection, the session and its identity as the sending
+ * service reported them, and `label` written once at admission from the receiver's verified view. It proves which
+ * home sent the item, not which agent authored it; readers show it "as reported by", never as a navigable sender.
+ */
+export const Attested = Schema.Struct({
+  service: Schema.String,
+  host: Schema.String,
+  context: Schema.String,
+  sessionID: Schema.String,
+  label: Schema.String,
+  identity: Schema.Struct({
+    projectID: Schema.String,
+    projectLabel: Schema.String.pipe(optional),
+    agentID: Schema.String.pipe(optional),
+    profileAlias: Schema.String.pipe(optional),
+    selectedModel: AttestedModel.pipe(optional),
+    servedModel: AttestedModel.pipe(optional),
+    scope: Schema.Literals(["authorship", "selection"]),
+  }),
+  /** The sending service's time of sending, as it reported it. */
+  sentAt: Schema.String,
+}).annotate({ identifier: "AcfOrigin.Attested" })
+export interface Attested extends Schema.Schema.Type<typeof Attested> {}
+
 /** The longest cooperative sender claim kept on the `interlink-cli` channel. */
 export const CLAIM_LIMIT = 256
 
@@ -74,6 +108,8 @@ export const Info = Schema.Struct({
   sender: Sender.pipe(optional),
   /** A cooperative sender claim, shown as claimed; never parsed into `sender`, never navigable. */
   claimedSender: Schema.String.check(Schema.isMaxLength(CLAIM_LIMIT)).pipe(optional),
+  /** ACF: CP-ocp-113. A remote sender's account, on the `interlink-peer` channel only; never with `sender`. */
+  attested: Attested.pipe(optional),
   /** Admission time, epoch milliseconds. */
   at: Schema.Finite,
   relation: Relation.pipe(optional),

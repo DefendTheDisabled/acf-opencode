@@ -28,7 +28,7 @@ import { Keymap } from "../../context/keymap"
 import { useSessionTerminals } from "../../context/session-terminals"
 import { useInterlinkView } from "../../context/interlink"
 import { useInterlinkContacts } from "../../context/interlink-contacts"
-import { interlinkPartners, openTaskLine } from "../../util/interlink-view"
+import { interlinkPartners, openTaskLine, peerTaskLine } from "../../util/interlink-view"
 import { projectName } from "../../util/project"
 import { sessionPath } from "./header"
 import {
@@ -875,14 +875,26 @@ export function DialogSessionTree(
       title: (id) => data.session.get(id)?.title ?? contacts.header(id)?.title,
       width,
     })
+    // ACF: CP-ocp-113 (CP 2.16): tasks sent to other services, by service; shown, never linked or counted here.
+    const sent = peerTaskLine(
+      interlink(),
+      Math.max(0, Math.min(dialogWidth("xlarge"), dimensions().width - 2) - DIALOG_LIST_INSET * 2 - 3),
+    )
     const tabs = <WindowViews views={views()} current={shown()} onSelect={setView} width={width} />
-    if (!line || shown() !== "sessions") return tabs
+    if ((!line && !sent) || shown() !== "sessions") return tabs
     return (
       <box>
         {tabs}
-        <text fg={theme.text.muted} wrapMode="none" truncate>
-          {line}
-        </text>
+        <Show when={line}>
+          <text fg={theme.text.muted} wrapMode="none" truncate>
+            {line}
+          </text>
+        </Show>
+        <Show when={sent}>
+          <text fg={theme.text.muted} wrapMode="none" truncate>
+            {sent}
+          </text>
+        </Show>
       </box>
     )
   }

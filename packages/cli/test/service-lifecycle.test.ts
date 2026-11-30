@@ -6,7 +6,16 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { OPENCODE_VERSION } from "../src/version"
-import { isolatedEnv } from "./fixture/environment"
+import { managedFixtureEnv } from "./fixture/environment"
+// ACF: CP-ocp-115. Enable the identical native lane on Windows without a process-name census or PID-only signals.
+import {
+  type Birth,
+  crashIncarnation,
+  namesEntry,
+  readBirth,
+  sameBirth,
+  sameIncarnation,
+} from "./fixture/owned-process"
 
 // Real `serve --service` processes driven by the real CLI commands and client. Only behavior that
 // needs real processes lives here; the client's lifecycle decisions are covered by fixture tests in
@@ -14,7 +23,8 @@ import { isolatedEnv } from "./fixture/environment"
 // the configured port, which a stop removes without leftovers.
 
 const entry = path.join(import.meta.dir, "../src/index.ts")
-// ACF: upstream skips these on Windows, where `pgrep` does not exist; `processes()` lists the servers there too.
+const fixtureSentinel = "OPENCODE_CP115_ENV_SENTINEL"
+const fixtureValue = "FixtureAmbientValue"
 const serviceTest = test
 
 serviceTest(
@@ -51,7 +61,7 @@ serviceTest(
 
     const after = await steady(home)
     expect(after.pid).not.toBe(before.pid)
-    await exited(before.pid)
+    await exited(home, before.pid)
     await stopped(home)
   },
   120_000,
@@ -62,8 +72,17 @@ serviceTest(
   async () => {
     await using home = await serviceHome()
     const old = Bun.spawn(
-      [process.execPath, "--define", 'OPENCODE_VERSION:"2.0.0-old"', home.entry, "serve", "--service"],
-      { env: home.env, stdout: "ignore", stderr: "ignore" },
+      [
+        process.execPath,
+        "--no-env-file",
+        "--no-install",
+        "--define",
+        'OPENCODE_VERSION:"2.0.0-old"',
+        home.entry,
+        "serve",
+        "--service",
+      ],
+      { env: home.env, stdout: "ignore", stderr: "ignore", windowsHide: true },
     )
     const before = await settled(home, "2.0.0-old")
 
@@ -84,14 +103,9 @@ serviceTest(
   "an old-protocol server survives version-agnostic clients and yields to a required version",
   async () => {
     await using home = await serviceHome()
-    await using old = Bun.spawn(
-      [
-        process.execPath,
-        path.join(import.meta.dir, "fixture/old-protocol-service.ts"),
-        home.registration,
-        String(home.port),
-      ],
-      { stdout: "ignore", stderr: "inherit" },
+    const old = Bun.spawn(
+      [process.execPath, "--no-env-file", "--no-install", home.oldEntry, home.registration, String(home.port)],
+      { env: home.env, stdout: "ignore", stderr: "inherit", windowsHide: true },
     )
     await until(() => snapshot(home).then((state) => state.info))
 
@@ -147,20 +161,26 @@ serviceTest(
 
     // The original server rereads its registration every 5 s and shuts down at the first read that fails.
     await fs.writeFile(home.registration, "{")
-    await exited(original.pid, 30_000)
+    await exited(home, original.pid, 30_000)
     expect(await servers(home)).toEqual([])
     expect(await fs.readFile(home.registration, "utf8")).toBe("{")
 
     // A start waits for the registration to become readable instead of starting a competitor. Upstream's client
     // recruits at once, so a bounded window of samples catches it; the command is still waiting at the end.
-    await using start = Bun.spawn([process.execPath, home.entry, "service", "start"], {
+    const start = Bun.spawn([process.execPath, "--no-env-file", "--no-install", home.entry, "service", "start"], {
       env: home.env,
+      windowsHide: true,
       stdout: "ignore",
       stderr: "ignore",
     })
+    // ACF: CP-ocp-115. Bind the waiting CLI to its creation and its durable fixture witness before stopping it.
+    const birth = await readBirth(start.pid, home.env.SystemRoot)
+    if (!birth || birth.parent !== process.pid || !namesEntry(birth, home.entry))
+      throw new Error("Waiting CLI creation witness unavailable")
+    await until(async () => (await witnesses(home)).find(({ record, server }) => !server && sameBirth(birth, record)))
     expect(await sampled(home, 8_000)).toEqual([])
     expect({ exitCode: start.exitCode, signalCode: start.signalCode }).toEqual({ exitCode: null, signalCode: null })
-    start.kill("SIGKILL")
+    if (!(await force(home, birth, "waiting-start"))) throw new Error("Exact waiting CLI could not be stopped")
     await start.exited
     expect(await fs.readFile(home.registration, "utf8")).toBe("{")
 
@@ -182,8 +202,8 @@ serviceTest(
 
     // Control: a readable registration whose server crashed gets exactly one replacement.
     const left = await fs.readFile(home.registration, "utf8")
-    process.kill(recovered.pid, "SIGKILL")
-    await exited(recovered.pid)
+    if (!(await crash(home, recovered.pid))) throw new Error("Exact recovered server could not be crashed")
+    await exited(home, recovered.pid)
     expect(await fs.readFile(home.registration, "utf8")).toBe(left)
     await cli(home, "service", "start")
     const replacement = await steady(home)
@@ -209,49 +229,151 @@ serviceTest(
   120_000,
 )
 
+// ACF: CP-ocp-115. A basename/port is not stop authority, even when it looks like this fixture's entry.
+serviceTest(
+  "a matching foreign process is neither counted nor signalled by the fixture",
+  async () => {
+    await using home = await serviceHome()
+    const foreign = path.join(home.root, "Foreign", path.basename(home.entry))
+    await fs.mkdir(path.dirname(foreign))
+    await fs.writeFile(foreign, "for await (const _ of Bun.stdin.stream()) {}\n")
+    const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", foreign, "serve", "--service"], {
+      env: home.env,
+      windowsHide: true,
+      stdin: "pipe",
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    try {
+      const witness = await until(() => readBirth(child.pid, home.env.SystemRoot))
+      expect(namesEntry(witness, foreign)).toBe(true)
+      expect(namesEntry(witness, home.entry)).toBe(false)
+      await ensure(home)
+      await settled(home)
+      expect(await servers(home)).not.toContain(child.pid)
+      expect(await crash(home, child.pid)).toBe(false)
+      await stopped(home)
+      expect(sameIncarnation(witness, await readBirth(child.pid, home.env.SystemRoot))).toBe(true)
+    } finally {
+      child.stdin.end()
+      expect(await child.exited).toBe(0)
+    }
+  },
+  120_000,
+)
+
+// ACF: CP-ocp-115. The witness also needs a confusable positive, not just an absent field.
+serviceTest(
+  "the real ensure client cannot merge ambient runner variables into its contender",
+  async () => {
+    await using home = await serviceHome()
+    const saved = process.env[fixtureSentinel]
+    process.env[fixtureSentinel] = fixtureValue
+    try {
+      expect(process.env[fixtureSentinel]).toBe(fixtureValue)
+      await ensure(home)
+      const registered = await settled(home)
+      const actual = (await processes(home)).find((item) => item.record.pid === registered.pid)
+      const [client, ...extraClients] = (await witnesses(home)).filter(
+        (item) => item.record.parent === process.pid && !item.server,
+      )
+      expect(extraClients).toHaveLength(0)
+      expect(client?.sentinel).toBe(false)
+      expect(actual?.record.parent).toBe(client?.record.pid)
+      expect(actual?.sentinel).toBe(false)
+
+      const control = Bun.spawn([process.execPath, "--no-env-file", "--no-install", home.entry, "fixture-sentinel"], {
+        env: { ...home.env, [fixtureSentinel]: fixtureValue },
+        windowsHide: true,
+        stdout: "ignore",
+        stderr: "inherit",
+      })
+      expect(await control.exited).toBe(0)
+      expect((await witnesses(home)).find((item) => item.record.pid === control.pid)?.sentinel).toBe(true)
+      await stopped(home)
+    } finally {
+      if (saved === undefined) delete process.env[fixtureSentinel]
+      else process.env[fixtureSentinel] = saved
+    }
+  },
+  120_000,
+)
+
 type Home = Awaited<ReturnType<typeof serviceHome>>
 type Snapshot = Awaited<ReturnType<typeof snapshot>>
+type Witness = { record: Birth; server: boolean; sentinel: boolean }
 
 async function serviceHome(options: { readonly failBoot?: boolean } = {}) {
   // Bun resolves symlinks in the entry path, so process command lines carry the real directory.
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "opencode-service-lifecycle-")))
   const port = await availablePort()
+  const witnesses = path.join(root, "witnesses")
   await fs.mkdir(path.join(root, "config"), { recursive: true })
-  await fs.writeFile(path.join(root, "config", "service-local.json"), JSON.stringify({ port }))
+  await fs.mkdir(path.join(root, "tmp"))
+  await fs.mkdir(witnesses)
+  await fs.writeFile(path.join(root, "config", "service-local.json"), JSON.stringify({ hostname: "127.0.0.1", port }))
   // A directory where the database file belongs makes boot fail after the server registers.
   if (options.failBoot) await fs.mkdir(path.join(root, "database"))
-  // Servers spawned through this home's entry carry its path, so `servers()` sees only this home.
+  // Native `selfCommand()` respawns this unique fixture entry. Only its own successful birth observation nominates a PID.
+  const support = path.join(import.meta.dir, "fixture/owned-process.ts")
+  const client = path.join(import.meta.dir, "fixture/managed-ensure.ts")
   const homeEntry = path.join(root, "opencode.ts")
-  await fs.writeFile(homeEntry, `import ${JSON.stringify(entry)}\n`)
-  // ACF: an explicit config file named by the runner's environment (OPENCODE_CONFIG; set in ACF's agent shells) or a
-  // project config above the working folder would reach these servers; empty values keep both out, also where a
-  // spawner merges the runner's environment underneath (client service-contender).
-  const overrides = {
-    OPENCODE_CONFIG: "",
-    OPENCODE_DISABLE_PROJECT_CONFIG: "true",
-    ...(options.failBoot ? { OPENCODE_DB: path.join(root, "database") } : {}),
-  }
+  const oldEntry = path.join(root, "old-opencode.ts")
+  const boot = (script: string, old: boolean) => `
+    import { readBirth } from ${JSON.stringify(support)}
+    import { rename, writeFile } from "node:fs/promises"
+    import path from "node:path"
+    const record = await readBirth(process.pid, process.env.SystemRoot)
+    if (!record) throw new Error("Fixture child birth unavailable")
+    const server = ${old} || (process.argv.includes("serve") && process.argv.includes("--service"))
+    const name = path.join(${JSON.stringify(witnesses)}, process.pid + "-" + record.born)
+    const sentinel = process.env[${JSON.stringify(fixtureSentinel)}] === ${JSON.stringify(fixtureValue)}
+    await writeFile(name + ".pending", JSON.stringify({ record, server, sentinel }), { flag: "wx", mode: 0o600 })
+    await rename(name + ".pending", name + ".json")
+    const action = process.argv[2]
+    if (!${old} && action === "fixture-ensure") {
+      const { managedEnsure } = await import(${JSON.stringify(client)})
+      await managedEnsure(import.meta.path, process.argv[3])
+    } else if (${old} || action !== "fixture-sentinel") await import(${JSON.stringify(script)})
+  `
+  await fs.writeFile(homeEntry, boot(entry, false))
+  await fs.writeFile(oldEntry, boot(path.join(import.meta.dir, "fixture/old-protocol-service.ts"), true))
+  const env = managedFixtureEnv(
+    root,
+    path.join(root, "config"),
+    options.failBoot ? path.join(root, "database") : undefined,
+  )
   const home = {
     root,
     port,
     entry: homeEntry,
+    oldEntry,
+    witnesses,
     registration: path.join(root, "state", "opencode", "service-local.json"),
-    env: Object.fromEntries(
-      Object.entries(isolatedEnv(root, overrides)).filter((entry): entry is [string, string] => entry[1] !== undefined),
-    ),
+    env,
     async [Symbol.asyncDispose]() {
       // Only a failed case leaves processes behind: servers, or CLI commands that could still spawn one.
-      const pids = await processes(homeEntry)
-      pids.forEach((pid) => signal(pid, "SIGKILL"))
-      await Promise.all(pids.map((pid) => exited(pid).catch(() => undefined)))
-      await fs.rm(root, { recursive: true, force: true })
+      // Make the service's own shutdown path run first. Refuse to touch an unproved current registration.
+      const state = await snapshot(home)
+      if (state.info && state.servers.includes(state.info.pid)) await fs.unlink(home.registration)
+      await until(async () => ((await processes(home)).length === 0 ? true : undefined), 6_000).catch(() => undefined)
+      for (const { record } of await processes(home)) {
+        if (!(await force(home, record, "cleanup"))) throw new Error("Fixture process exit not established")
+        await exited(home, record.pid)
+      }
+      if (process.env.OPENCODE_CP115_RETAIN !== "1") await fs.rm(root, { recursive: true, force: true })
     },
   }
   return home
 }
 
 async function cli(home: Home, ...args: string[]) {
-  const child = Bun.spawn([process.execPath, home.entry, ...args], { env: home.env, stdout: "pipe", stderr: "pipe" })
+  const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", home.entry, ...args], {
+    env: home.env,
+    windowsHide: true,
+    stdout: "pipe",
+    stderr: "pipe",
+  })
   const [code, stdout, stderr] = await Promise.all([
     child.exited,
     new Response(child.stdout).text(),
@@ -262,14 +384,7 @@ async function cli(home: Home, ...args: string[]) {
 }
 
 function ensure(home: Home, version?: string) {
-  return Effect.runPromise(
-    Service.ensure({
-      file: home.registration,
-      version,
-      command: [process.execPath, home.entry, "serve", "--service"],
-      env: home.env,
-    }).pipe(Effect.provide(NodeFileSystem.layer)),
-  )
+  return cli(home, "fixture-ensure", ...(version === undefined ? [] : [version]))
 }
 
 /** One live server, registered and ready with the expected version on the configured port. */
@@ -324,6 +439,9 @@ async function until<A>(read: () => Promise<A | undefined>, timeout = 30_000) {
 
 /** Stopping leaves no server, no state files, and nothing accepting connections on the port. */
 async function stopped(home: Home) {
+  const current = await snapshot(home)
+  if (!current.info || !current.servers.includes(current.info.pid))
+    throw new Error("Registration does not name a fixture witness")
   await Effect.runPromise(Service.stop({ file: home.registration }).pipe(Effect.provide(NodeFileSystem.layer)))
   // Allow the OS a moment to reap exited processes; `stop` itself waits for the owner to exit.
   await until(async () => ((await servers(home)).length === 0 ? true : undefined), 2_000).catch(() => undefined)
@@ -336,14 +454,17 @@ async function stopped(home: Home) {
     (response) => `listening (${response.status})`,
     (error: { readonly code?: string }) => error.code,
   )
-  expect(["ConnectionRefused", "ECONNREFUSED"]).toContain(String(outcome))
+  if (outcome === undefined) throw new Error("Loopback stop probe supplied no error code")
+  expect(["ConnectionRefused", "ECONNREFUSED"]).toContain(outcome)
 }
 
 async function snapshot(home: Home) {
-  const info = await Bun.file(home.registration)
+  const candidates = await servers(home)
+  const record = await Bun.file(home.registration)
     .json()
     .then(Schema.decodeUnknownPromise(Service.Info))
     .catch(() => undefined)
+  const info = record?.url === `http://127.0.0.1:${home.port}` && candidates.includes(record.pid) ? record : undefined
   const answer =
     info === undefined
       ? undefined
@@ -360,12 +481,12 @@ async function snapshot(home: Home) {
           // Starting, stopping, and failed servers also report their PID, with a non-200 status.
           .then((response) => (response.ok ? (response.json() as Promise<{ readonly pid?: number }>) : undefined))
           .catch(() => undefined)
-  return { info, answer, servers: await servers(home) }
+  return { info, answer, servers: candidates }
 }
 
 /** Every live `serve --service` process started through this home's entry. */
-function servers(home: Home) {
-  return processes(home.entry, " serve --service")
+async function servers(home: Home) {
+  return (await processes(home)).filter((item) => item.server).map((item) => item.record.pid)
 }
 
 /**
@@ -382,52 +503,51 @@ async function sampled(home: Home, window: number) {
   return []
 }
 
-/** Live processes whose command line has this entry followed by `rest`; a failed listing throws instead of finding none. */
-async function processes(entry: string, rest = "") {
-  // ACF: Windows has no pgrep; there command lines come from CIM, matched as text, with the entry quoted or not (a
-  // path with spaces is quoted).
-  if (process.platform === "win32") {
-    const result = await Bun.$`powershell.exe -NoProfile -NonInteractive -Command ${windowsListing}`
-      .env({ ...process.env, LIFECYCLE_PLAIN: entry + rest, LIFECYCLE_QUOTED: `"${entry}"${rest}` })
-      .nothrow()
-      .quiet()
-    if (result.exitCode !== 0) throw new Error(`Listing processes failed: ${result.stderr.toString().trim()}`)
-    return pids(result.stdout.toString())
-  }
-  // pgrep -f takes an extended regular expression; it exits 1 when nothing matches and above 1 on an error.
-  const result = await Bun.$`pgrep -f ${(entry + rest).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`.nothrow().quiet()
-  if (result.exitCode > 1) throw new Error(`pgrep failed: ${result.stderr.toString().trim()}`)
-  return pids(result.stdout.toString())
+async function witnesses(home: Home) {
+  const names = (await fs.readdir(home.witnesses)).filter((name) => !/^\d+-\d+\.pending$/.test(name))
+  return Promise.all(
+    names.map(async (name) => {
+      const match = /^(\d+)-(\d+)\.json$/.exec(name)
+      if (!match) throw new Error("Unrecognized fixture witness")
+      const item = JSON.parse(await fs.readFile(path.join(home.witnesses, name), "utf8")) as Witness
+      if (
+        item.record.pid !== Number(match[1]) ||
+        item.record.born !== match[2] ||
+        ![home.entry, home.oldEntry].some((entry) => namesEntry(item.record, entry))
+      )
+        throw new Error("Fixture witness does not name a created entry")
+      return item
+    }),
+  )
 }
 
-const windowsListing =
-  "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and (" +
-  "$_.CommandLine.IndexOf($env:LIFECYCLE_PLAIN, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or " +
-  "$_.CommandLine.IndexOf($env:LIFECYCLE_QUOTED, [StringComparison]::OrdinalIgnoreCase) -ge 0) } | " +
-  "ForEach-Object { $_.ProcessId }"
-
-function pids(output: string) {
-  return output
-    .split(/\r?\n/)
-    .map(Number)
-    .filter((pid) => Number.isInteger(pid) && pid > 0)
+/** Read only this home's launcher-written birth records; a failed listing/check throws, never masquerades as empty. */
+async function processes(home: Home) {
+  const live = await Promise.all(
+    (await witnesses(home)).map(async (item) =>
+      sameIncarnation(item.record, await readBirth(item.record.pid, home.env.SystemRoot)) ? item : undefined,
+    ),
+  )
+  return live.filter((item) => item !== undefined)
 }
 
-async function exited(pid: number, timeout = 10_000) {
-  const deadline = Date.now() + timeout
-  while (signal(pid, 0)) {
-    if (Date.now() >= deadline) throw new Error(`Process ${pid} did not exit`)
-    await Bun.sleep(25)
-  }
+async function exited(home: Home, pid: number, timeout = 10_000) {
+  await until(async () => ((await processes(home)).some((item) => item.record.pid === pid) ? undefined : true), timeout)
 }
 
-function signal(pid: number, value: NodeJS.Signals | 0) {
-  try {
-    process.kill(pid, value)
-    return true
-  } catch {
-    return false
-  }
+async function force(home: Home, record: Birth, reason: "waiting-start" | "readable-crash" | "cleanup") {
+  const sent = await crashIncarnation(record, [home.entry, home.oldEntry], home.env.SystemRoot)
+  if (sent && process.env.OPENCODE_CP115_RETAIN === "1")
+    await fs.appendFile(
+      path.join(home.root, "forced.jsonl"),
+      `${JSON.stringify({ reason, pid: record.pid, born: record.born })}\n`,
+    )
+  return sent
+}
+
+async function crash(home: Home, pid: number) {
+  const child = (await processes(home)).find((item) => item.server && item.record.pid === pid)
+  return child ? force(home, child.record, "readable-crash") : false
 }
 
 async function availablePort() {

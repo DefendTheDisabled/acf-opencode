@@ -8,9 +8,23 @@ import { SessionMessage } from "../../session/message.js"
 import { SessionSchema } from "../../session/schema.js"
 import { InterlinkSql } from "./tables.js"
 import { InterlinkText } from "./text.js"
-import { Table, Refused, OPEN, type ID, type SessionID, type Row, type Interface, type Notified } from "./contract.js"
+import {
+  Table,
+  Refused,
+  OPEN,
+  type ID,
+  type SessionID,
+  type Row,
+  type Interface,
+  type Notified,
+  type Receipt,
+} from "./contract.js"
 import type { InterlinkBase } from "./base.js"
 import type { InterlinkRows } from "./rows.js"
+import type { ContextID } from "./network/contract.js"
+import { InterlinkPeerInputs } from "./peer/inputs.js"
+import { InterlinkPeerOutbox } from "./peer/outbox.js"
+import { InterlinkPeerScope } from "./peer/scope.js"
 
 // Sending and closing: tasks and messages, returns, cancels (and finishing an unfinished one), and a new
 // session's first task. One of the AcfInterlink service's parts (CP-ocp-103); service.ts composes them.
@@ -44,6 +58,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     const notice = rowPart.notice
     const tellOnce = rowPart.tellOnce
     const admitAll = rowPart.admitAll
+    // ACF: CP-ocp-113 (slice 3): the outbox's first part, at B.
+    const outbox = yield* InterlinkPeerOutbox.make(base, rowPart)
     const deliver: Interface["deliver"] = Effect.fn("AcfInterlink.deliver")(function* (input) {
       yield* ensure
       const delivery = input.delivery ?? (input.kind === "task" ? "queue" : "steer")
@@ -117,6 +133,36 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       and(eq(Table.state, "closed"), eq(Table.reason, "no return tool")),
     )
 
+    /**
+     * ACF: CP-ocp-113 (K 3.5). The holder's return on a peer task: K's one transaction (`recordSettlement`) closes the task
+     * by native `closable` and writes the outbound `return`; `undefined` when the task was not closable, as `answer`
+     * reports it, so the tool's conversion path runs; a refusal names why nothing was written.
+     */
+    const answerRemote = Effect.fnUntraced(function* (input: Parameters<Interface["answer"]>[0]) {
+      const result = yield* outbox.recordSettlement(
+        input.task,
+        {
+          kind: "return",
+          prompt: input.prompt,
+          call: { message: input.sender.messageID, call: input.sender.callID },
+        },
+        closable,
+      )
+      if (result.type === "not-closable") return undefined
+      if (result.type === "refused")
+        return yield* new Refused({ message: InterlinkText.refusal.remoteReturn(input.task, result.why) })
+      const current = (yield* outbox.peerRow(input.task))!
+      return {
+        id: result.id,
+        kind: result.type === "existing" ? (result.kind as Receipt["kind"]) : "return",
+        recipient: (current.peer_session ?? "") as SessionID,
+        task: input.task,
+        closed: result.type !== "existing" || result.kind === "return",
+        state: "pending",
+        repeated: result.type === "existing",
+      } satisfies Receipt
+    })
+
     const answer: Interface["answer"] = Effect.fn("AcfInterlink.answer")(function* (input) {
       yield* ensure
       const task = yield* row(input.task)
@@ -124,6 +170,14 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         return yield* new Refused({ message: InterlinkText.refusal.unknownTask(input.task) })
       if (task.recipient_session !== input.sender.sessionID)
         return yield* new Refused({ message: InterlinkText.refusal.notHolder(input.task) })
+      // ACF: CP-ocp-113 (K 3.5): a peer task's return goes to its caller's service; the caller check below is local.
+      // Below `stored` K reads none of its tables: refused with K's state, never the native path (the C1 amendment).
+      if (InterlinkPeerScope.peerInput(task)) {
+        const unready = InterlinkPeerScope.unready(base.peer)
+        if (unready !== undefined)
+          return yield* new Refused({ message: InterlinkText.refusal.peerUnready(input.task, unready) })
+        return yield* answerRemote(input)
+      }
       const caller = task.sender_session
       if (caller === null || (yield* store.get(caller)) === undefined)
         return yield* new Refused({ message: InterlinkText.refusal.callerDeleted(input.task) })
@@ -184,15 +238,40 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     })
 
     /**
+     * ACF: CP-ocp-113 (C23, K 2.8.5): the one shared marker predicate chooses the read. A peer row's input counts only
+     * as its own (`ownInput`), and a conflicting or missing one reads as absent; a native row reads bare presence.
+     * Called inside the recipient's gate its caller holds; takes none.
+     */
+    const ownOrAbsent = (recipient: SessionID, current: Row) =>
+      InterlinkPeerInputs.ownInput(
+        base.db,
+        base.inbox,
+        presence,
+        recipient,
+        current,
+        InterlinkPeerInputs.expectOf(current),
+      )
+    const inputOf = (recipient: SessionID, current: Row) =>
+      InterlinkPeerScope.peerInput(current)
+        ? ownOrAbsent(recipient, current).pipe(
+            Effect.map((own) => (own.type === "own" ? own.found : ({ type: "absent" } as const))),
+          )
+        : presence(recipient, current.id)
+
+    /**
      * Finishes a cancel's owed recipient side (§2.4a) from native presence, in the recipient's gate: an input still
      * waiting is withdrawn natively, one gone is withdrawn here, and one the recipient read (native promotion may have
      * read it at any point after the close) is told, with the text the close recorded. The discharge shares the
      * transaction of what it decides, so a failure leaves the fact for the next finisher. Never called for a first task
      * still under preparation: only that task's own first-task step may read its input's absence as final.
+     *
+     * ACF: CP-ocp-113 (C23, K 2.8.5). For a peer row, the input under its ID counts only with the row's own origin
+     * (`ownInput`): a replacement or conflicting input is never cancelled, settled or told about; the row is withdrawn
+     * and discharged as for absence. Native rows read bare presence, as before.
      */
     const finishCancel = Effect.fnUntraced(function* (recipient: SessionID, current: Row) {
       const text = current.owed?.type === "cancel" ? current.owed.text : InterlinkText.notice.cancelled(current.id)
-      const found = yield* presence(recipient, current.id)
+      const found = yield* inputOf(recipient, current)
       if (found.type === "transcript")
         return yield* atomically(
           Effect.gen(function* () {
@@ -242,8 +321,16 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
             return { type: "noop", ...(decided === undefined ? {} : { decided }) } satisfies Withdrawal
           }
           if (current.admitted === "pending") {
-            const found = yield* presence(recipient, task)
-            if (found.type !== "absent") yield* settle(task, found)
+            // ACF: CP-ocp-113 (C23, K 2.8.5): a peer row settles only from its own input; a conflicting one makes the
+            // row undeliverable, untouched itself, and this cancel then finds the task already closed.
+            if (InterlinkPeerScope.peerInput(current)) {
+              const own = yield* ownOrAbsent(recipient, current)
+              if (own.type === "own") yield* settle(task, own.found)
+              if (own.type === "conflict") yield* undeliverable(task, "conflicting input")
+            } else {
+              const found = yield* presence(recipient, task)
+              if (found.type !== "absent") yield* settle(task, found)
+            }
           }
           // Stable for this section: native admission and promotion both take this gate.
           const fresh = (yield* row(task))!
@@ -311,18 +398,44 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
         return yield* new Refused({ message: InterlinkText.refusal.unknownTask(input.task) })
       if (task.sender_session !== input.sender.sessionID)
         return yield* new Refused({ message: InterlinkText.refusal.notCaller(input.task) })
-      const decided = yield* Effect.uninterruptible(
-        withdrawIn(input.task, {}, InterlinkText.notice.cancelled(input.task, input.reason)),
+      const decided = yield* cancelEntry(
+        input.task,
+        {},
+        InterlinkText.notice.cancelled(input.task, input.reason),
+        false,
       )
+      const after = yield* receipt(yield* row(input.task), false)
+      return { ...after, kind: "cancel", task: input.task, closed: decided.type === "closed" }
+    })
+
+    /**
+     * ACF: CP-ocp-113 (C6, K 3.6 step 3). The shared cancel entry: `cancel`'s body, factored with its party check left
+     * to each caller (a caller's own cancel, a caller's deletion, a peer's cancel, the end's sweep). `peer` is the
+     * caller's reading of the shared marker predicate on the row it checked.
+     */
+    const cancelEntry = Effect.fnUntraced(function* (
+      task: ID,
+      close: { readonly reason?: string },
+      notify: string,
+      peer: boolean,
+    ) {
+      const decided = yield* Effect.uninterruptible(withdrawIn(task, close, notify))
       yield* admitAll([decided.decided])
       // An owed first task with no first-task step running here (one failed, say) is finished now, outside the gate,
       // by that step; one still running finishes it itself, so the cancel never waits on its preparation.
-      if (decided.first && !finishing.has(input.task)) {
-        const current = yield* row(input.task)
+      if (finishing.has(task)) return decided
+      if (decided.first) {
+        const current = yield* row(task)
         if (current !== undefined) yield* finishFirst(current)
+        return decided
       }
-      const after = yield* receipt(yield* row(input.task), false)
-      return { ...after, kind: "cancel", task: input.task, closed: decided.type === "closed" }
+      // ACF: CP-ocp-113 (C16 condition 3): for a peer row, from the row's facts after the close. A first winning cancel
+      // of a preparing row returns plain `closed` (`withdrawIn`'s preparing branch), so `decided.first` misses it.
+      if (peer) {
+        const current = yield* row(task)
+        if (current !== undefined && first(current) && current.admitted === "pending") yield* finishFirst(current)
+      }
+      return decided
     })
     /**
      * §2.4 step 5.4: the first task's settlement from native presence, under the Stop ordering lock and in the new
@@ -342,10 +455,18 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
               return { row: yield* row(id), ...(told === undefined ? {} : { notify: told.id }) }
             }
             if (current.admitted !== "pending") return { row: current }
-            const found = yield* presence(sessionID, id)
+            // ACF: CP-ocp-113 (C23, K 2.8.5): a peer start's first input counts only as its own; a conflicting one is
+            // never settled or woken for: open, the row is undeliverable; closed, withdrawn, as for absence.
+            const own = InterlinkPeerScope.peerInput(current) ? yield* ownOrAbsent(sessionID, current) : undefined
+            const found =
+              own === undefined
+                ? yield* presence(sessionID, id)
+                : own.type === "own"
+                  ? own.found
+                  : ({ type: "absent" } as const)
             if (current.state === OPEN) {
               if (found.type === "absent") {
-                yield* undeliverable(id, "the first prompt failed")
+                yield* undeliverable(id, own?.type === "conflict" ? "conflicting input" : "the first prompt failed")
                 return { row: yield* row(id) }
               }
               yield* settle(id, found)
@@ -372,15 +493,84 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       )
 
     /**
+     * ACF: CP-ocp-113 (C16, K 2.4a): the finisher guard, for a peer row's first task. It forbids a fresh preparation
+     * of an open row, and nothing else. A closed row's pending input settles natively in every scope state. An ended
+     * or older-lifetime open row is closed first (`withdrawIn` with K's relationship-end reason, its decided notice
+     * admitted with `collect`), then finished natively from the re-read row, which creates and prompts nothing. An
+     * open row prepares only after one short authorization transaction under N's validated snapshot finds the scope
+     * `valid` in the row's own lifetime, with its stored pair; otherwise (below `classified`, no `active` fact, `held`,
+     * busy, or no N read) it stays `pending` for the re-trigger. It holds no gate or lock across the preparation, and
+     * never calls `finishFirst`: it runs inside that task's single flight.
+     */
+    const finisherGuard = Effect.fnUntraced(function* (current: Row, collect?: Set<SessionID>) {
+      type Verdict = { readonly go: Row; readonly stay?: undefined } | { readonly go?: undefined; readonly stay: Row }
+      if (current.state !== OPEN) return { go: current } satisfies Verdict as Verdict
+      const peer = base.peer
+      if (!InterlinkPeerScope.classified(peer.readiness) || peer.fact.type !== "active")
+        return { stay: current } satisfies Verdict as Verdict
+      const own = yield* InterlinkPeerInputs.peerOf(db, current.id)
+      const service = own?.peer_service ?? null
+      const context = own?.peer_context ?? null
+      const epoch = own?.peer_epoch ?? null
+      if (service === null || context === null || epoch === null) return { stay: current } satisfies Verdict as Verdict
+      const scope = yield* InterlinkPeerScope.scopeOf(db, service, context)
+      if (scope === undefined) return { stay: current } satisfies Verdict as Verdict
+      if (scope.state === "ended" || epoch < scope.epoch) {
+        const decided = yield* Effect.uninterruptible(
+          withdrawIn(
+            current.id,
+            { reason: InterlinkPeerScope.RELATIONSHIP_ENDED },
+            InterlinkText.notice.relationshipEnded(current.id),
+          ),
+        )
+        yield* admitAll([decided.decided], collect)
+        const after = yield* row(current.id)
+        return (after === undefined ? { stay: current } : { go: after }) satisfies Verdict as Verdict
+      }
+      const key = InterlinkPeerScope.scopeKey(service, context)
+      const validity = peer.validity
+      if (scope.state !== "valid" || validity === undefined) return { stay: current } satisfies Verdict as Verdict
+      const authorized = yield* InterlinkPeerScope.peerTx(
+        atomically,
+        validity(service, context as ContextID),
+        (snapshot) =>
+          InterlinkPeerScope.scopeOf(db, service, context).pipe(
+            Effect.map(
+              (fence) =>
+                fence !== undefined &&
+                fence.state === "valid" &&
+                fence.epoch === epoch &&
+                snapshot.value.type === "valid" &&
+                snapshot.value.admission === fence.admission &&
+                snapshot.value.ownAdmission === fence.own_admission,
+            ),
+          ),
+        peer,
+      )
+      if (authorized === true) {
+        yield* InterlinkPeerScope.sampled(peer, key, epoch)
+        return { go: current } satisfies Verdict as Verdict
+      }
+      // Busy, held, ended or a changed pair: the reread applies it through the fence, and the re-trigger re-drives.
+      peer.samples.delete(key)
+      yield* InterlinkPeerScope.reread(peer, key)
+      return { stay: current } satisfies Verdict as Verdict
+    })
+
+    /**
      * §2.4 steps 4-5 from the row's own retained facts, idempotently: the session under its pre-allocated ID unless it
      * exists, the first prompt (first admission wins by ID, so a repeat finds the first), then the settlement in the
      * new session's gate. Used by a first execution, by a re-executed call and at boot. A session that was created and
      * has since been deleted is never recreated.
      */
     const finishOnce = Effect.fnUntraced(function* (id: ID, collect?: Set<SessionID>, started?: Set<SessionID>) {
-      const current = yield* row(id)
+      const read = yield* row(id)
       // Only a pending first input needs finishing; anything else was already settled or refused.
-      if (current === undefined || current.admitted !== "pending") return current
+      if (read === undefined || read.admitted !== "pending") return read
+      // ACF: CP-ocp-113 (C16, K 2.4a): a peer row passes the finisher guard first; native rows are unchanged.
+      const guarded = InterlinkPeerScope.peerInput(read) ? yield* finisherGuard(read, collect) : { go: read }
+      if (guarded.go === undefined) return guarded.stay
+      const current = guarded.go
       const sessionID = current.recipient_session
       const create = current.payload?.create
       const exists = (yield* store.get(sessionID)) !== undefined
@@ -549,6 +739,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       unfinishedCancel,
       withdrawIn,
       cancel,
+      cancelEntry,
       settleFirst,
       finishOnce,
       finishing,
@@ -556,6 +747,7 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
       start,
       first,
       resume,
+      outbox,
     }
   })
 

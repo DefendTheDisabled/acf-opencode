@@ -1,7 +1,8 @@
 # Interlink in detail
 
 The README's [Interlink](../../README.md#interlink) section says what Interlink does and why ACF needs it, and covers
-Interlink networking. This page describes how Interlink and User Tasks work.
+Interlink networking. This page describes how Interlink and User Tasks work, and how to link two homes on one computer
+([Between homes on one computer](#between-homes-on-one-computer)).
 [ACF-CHANGES.md](../../ACF-CHANGES.md#multi-agent-work) lists its settings and defaults.
 
 Interlink is on in ACF's configuration template and off by default (`interlink.enabled`). In OpenCode v2, a managed
@@ -187,3 +188,173 @@ default 50). It answers `{ status: "page", entries, cursor?, through?, more, spe
 cursor that does not decode or whose boundary no longer matches, meaning read the first page again; or
 `{ status: "disabled" }` while the service's Interlink is off. It activates no project, and `spent` counts the read's
 work against its limits.
+
+## Between homes on one computer
+
+_Interlink networking, phase 1a: off until a home is enrolled._ A home is a set of configuration, data and state folders
+with its own background service and database, such as the [launcher](launcher.md)'s home. Once two homes on the same
+computer are enrolled, under the same user account, an agent in one can task and message sessions in the other with the
+same Interlink calls it uses on its own service. The homes' services connect over loopback with mutual TLS, so the
+connection does not leave the computer. The sending service saves each item and retries it until the other service
+decides it; the receiving service checks which home connected and applies the checks it applies to a local task.
+Returns and replies come back the same way. The link proves which home connected, not which session a caller named.
+It gives the other home no shell, file or configuration access of its own; delivered work can use the receiving agent's
+permitted tools, as local Interlink work can. Homes on other computers, invites and team networks are later phases.
+
+### What a home needs
+
+- **An isolated home.** Its configuration, data and state folders must be inside one home folder: the launcher's home,
+  or OpenCode's XDG folders set inside one folder. A home whose folder is your user profile cannot be enrolled, because
+  the vault (below) lives in your profile.
+- **Its own service port.** The launcher's `install` saves a free port in the home's
+  `config/opencode/service-local.json`. Install the second home while the first one runs, or give the second a different
+  `port` there while it is stopped.
+- **The same Bun and ACF build the home runs**, for the helper below.
+
+### Enrolling two homes
+
+Enrollment is done by a helper, `packages/cli/script/interlink-peer.ts`, on a **stopped** home. It refuses while the
+home's service is registered and its process is alive; it stops nothing itself.
+
+1. Stop the home: `acf-update stop` in a launcher home.
+2. From the `packages/cli` folder of the build the home runs (in a launcher home, the current slot, `slots/a` or
+   `slots/b`, which `acf-update status` names), run `enroll`. In PowerShell on Windows:
+
+   ```powershell
+   cd $HOME\acf-oc-home\slots\a\packages\cli
+   bun --no-env-file --no-install script/interlink-peer.ts enroll `
+     --home-root $HOME\acf-oc-home `
+     --data-root $HOME\acf-oc-home\data\opencode `
+     --state-root $HOME\acf-oc-home\state\opencode `
+     --config-root $HOME\acf-oc-home\config\opencode `
+     --database $HOME\acf-oc-home\data\acf.db `
+     --vault $env:LOCALAPPDATA\ACF\interlink\vault `
+     --channel local
+   ```
+
+   On Linux the vault is `~/.local/share/acf/interlink/vault`, and the other paths follow the same pattern. Every path
+   must be absolute. `--data-root` and `--state-root` are the `opencode` folders inside the home's data and state
+   folders, as OpenCode resolves them; the data, state and configuration folders and the database must all be inside
+   the home. `--database` is the file the home uses (`data/acf.db` in a launcher home). `--channel` is the build's
+   channel: `local` for a home the launcher runs, whose settings and registration files are named `service-local.json`.
+3. It prints one line of JSON: `"type":"enrolled"`, a `reference` with the home's `serviceID` and `homeGrantID`,
+   `accountIdentity` (`created` for the first home enrolled into a vault, `reused` after), `bound` (the data and state
+   folders the enrollment binds) and `lookup` (the enrollment file it wrote, `interlink-peer.json` in the state folder).
+   Keep the `homeGrantID`: retiring the home needs it, and `inspect` shows it again. A refusal prints one line on
+   standard error and exits with code 1; follow what it says, and run `inspect` before retrying when it says so.
+4. Enroll the second home the same way, naming the **same** `--vault`, then start both homes. Their services find each
+   other through the vault.
+
+**The vault** is a private folder that holds the account's identity keys and the shared record of enrolled homes. It
+must be outside every home, so a home copied or restored elsewhere does not carry the keys: a copy starts with its links
+off instead of acting as the original. If its parent is missing, `enroll` creates only the `ACF\interlink` folders
+(Linux `acf/interlink`) above it, and refuses anything else, naming the folder. The vault and every folder above it must
+be changeable only by your account and the system's own accounts; otherwise `enroll` refuses, for example:
+
+> The vault's folder chain is not safe at "…": other accounts can write to the ancestor. Move the vault beneath folders
+> no other account can change, or have that folder's owner restrict it, then retry.
+
+The default places, under your profile, normally meet this. `inspect` reports the same check without changing anything.
+
+### Before a cross-home task is accepted
+
+Each side applies the rules it applies to a local task:
+
+- **On the sending home**, Interlink is on for the sender's project, the sender's agent has an `interlink` rule that
+  allows the target session's agent, and the per-turn and per-pair limits apply.
+- **On the receiving home**, Interlink is on for the target's project; the target is a contactable top-level session
+  with the agent the item names; and that agent can use the `interlink` tool, so it can return the task. A request that
+  needs a project loaded there waits up to 4 seconds and is then retried; at most 2 such loads run at once, and 8
+  distinct projects an hour.
+
+In 1a every enrolled home on the account can reach the others' contactable sessions: there is no list of allowed homes.
+ACF's configuration template already has the rules for its Principal; in each home's `config/opencode/opencode.jsonc`
+the parts that matter are:
+
+```jsonc
+{
+  "interlink": { "enabled": true },
+  "agents": {
+    "principal": {
+      "permissions": [
+        { "action": "interlink", "resource": "principal", "effect": "allow" },
+        { "action": "interlink", "resource": "principal#*", "effect": "allow" },
+      ],
+    },
+  },
+}
+```
+
+### What agents see
+
+On a home that is not enrolled, the tools offer no fields for other homes, and a call that names another service or
+an `interlink://` reference is refused, with a note on how to reach a session on the agent's own service:
+
+> This service is not joined to other services, so `service` and `interlink://` references cannot be used here.
+> Nothing was sent.
+
+Earlier builds dropped those fields and ran the call on the agent's own service.
+
+On an enrolled home with Interlink on:
+
+- `interlink` has a `service` field: the other home's label (by default, its home folder's name) or ID. A session there
+  can also be named by the reference its delivered items show, `interlink://srv_…/session/ses_…?local=host_…`, given as
+  `sessionID`. With `target_project` and `agent`, an agent can start a new session there.
+- An item to another home is kept and retried until that home decides it or its time runs out: 1 hour, or 24 hours for
+  a return. The call's result says whether it was accepted, is still waiting, or may have arrived, and the agent is
+  told the outcome later. A remote task is answered with a `return` citing it, as a local one is. A cancel withdraws a
+  task its session has not read; one already read is closed there and its session is told, but a turn already running
+  is not interrupted.
+- `session_status` has a `service` field (mode `"active"` with `service` lists the other home's contactable sessions)
+  and a mode `"peers"`: items to and from other homes that are not final, open relationships, whether this home's links
+  are on, and whether a retirement has finished here.
+
+### The helper's other actions
+
+Each takes the same operands as `enroll` unless noted; all but `inspect` need the home stopped. `--help` lists them.
+
+- `inspect`: read-only. Reports the folders, the enrollment file, the vault's custody and whether the enrollment
+  matches its grant. Use it before enrolling, and whenever something looks wrong.
+- `renew`: reissues the home's certificate under the same grant, keeping its keys and IDs. Nothing renews
+  automatically; a home's certificate is valid until the account's enrollment certificate expires, ten years after the
+  first enrollment into the vault.
+- `repair-permissions`: restores the vault's own permissions after they were changed. It refuses a file owned by
+  another account, which the vault's owner must correct by hand.
+- `retire --grant <homeGrantID>`: ends the home's membership. Its next start with a current build closes its
+  cross-home work; start it once and check that `session_status` mode `"peers"` shows the retirement finished before
+  running an older build there. Other homes notice at their next check, normally within about a minute.
+- `disable-startup` and `enable-startup`, with only `--home-root`, `--state-root`, `--vault`, `--channel` and
+  `--confirm-stopped`: for a crash in native code that stops an enrolled home on every start. `disable-startup` sets the
+  enrollment file aside, so the home starts without links and says who disabled them and when; `enable-startup` puts it
+  back once the cause is fixed. Neither retires the home or deletes anything. If a crashed service left its registration
+  file behind, both work once the process it records is gone; run them on the computer whose service wrote it.
+
+### When something fails
+
+- **A fault OpenCode can catch** still lets the home start, with its links to other homes off. `session_status` mode
+  `"peers"` says so with the cause: `Links to other services: off since <time>: <cause>.`, or `did not start:
+  <cause>. Restarting this service tries again.` While links are off no new cross-home request is accepted; work already
+  accepted continues, and its replies wait to be sent.
+- **The shared record of homes busy at start-up**: the start waits up to two seconds; if it stays busy, links stay off
+  until the next restart.
+- **Another start or the helper holding the home**: the start waits up to 15 seconds, then stops without starting
+  OpenCode, with a line beginning `INTERLINK_ENROLLED_START_BUSY: another start or an Interlink enrollment helper was
+  last observed holding this home's identity`. The service itself exits with code 75; `service start` reports the same
+  line and exits with code 1. Let the holder finish, then start again.
+- **The home's identity lock cannot be read at all**: the start fails as an ordinary error when its 15 seconds end,
+  saying what it saw and how to start without links meanwhile (`disable-startup`, with the home stopped).
+
+### Limits in phase 1a
+
+- One computer and one user account. It does not protect against programs running under your own account, which can
+  read the keys, or against an administrator.
+- In tests, a Windows home reached a home in WSL, but the reverse direction timed out; the cause is unknown.
+- A copied or moved home starts with its links off and its inherited cross-home work waiting. Enrolling it again, while
+  stopped, gives it a new identity; its next start ends the old work without sending it. A move cannot keep that work.
+- Restoring an older database under the same identity needs no new enrollment, but lost acceptance records can let an
+  unanswered request run twice when it is retried.
+- There is no way to leave the network while running: retirement is done on a stopped home.
+- If a home and its records disappear for good, a task it accepted can stay open at its sender.
+
+Its design and tests are CP-ocp-113, CP-ocp-114 and CP-ocp-115; [ACF-CHANGES](../../ACF-CHANGES.md#multi-agent-work)
+lists it as *Interlink between homes on one computer*.

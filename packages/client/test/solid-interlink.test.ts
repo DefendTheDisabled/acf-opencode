@@ -286,3 +286,17 @@ test("B5 extracts only existing Interlink receipt/admission signals and the nati
   expect(interlinkSessions(admitted("tui", "user"))).toEqual([])
   expect(interlinkSessions(admitted("interlink-cli", "unknown"))).toEqual([])
 })
+
+// ACF: CP-ocp-113 (CP 2.16): a peer input also refreshes its holder's open work; only a decoded peer origin does.
+test("CP-ocp-113 pair: a validated interlink-peer enqueue refreshes the holder; a look-alike channel does not", () => {
+  const admitted = (channel: string) =>
+    ({
+      type: "session.inbox.enqueued",
+      data: {
+        sessionID: root,
+        item: { type: "synthetic", payload: { metadata: { acf: { origin: { kind: "agent", channel, at: 1 } } } } },
+      },
+    }) as OpenCodeEvent
+  expect(interlinkSessions(admitted("interlink-peer"))).toEqual([root])
+  expect(interlinkSessions(admitted("interlink-peers"))).toEqual([])
+})

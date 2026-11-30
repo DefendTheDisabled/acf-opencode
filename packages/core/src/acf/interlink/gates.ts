@@ -5,6 +5,8 @@ import { Cause, Effect, Exit } from "effect"
 import { Permission } from "../../permission.js"
 import { SessionMessageTable } from "../../session/sql.js"
 import { InterlinkLimits } from "./limits.js"
+import { InterlinkPeerScope } from "./peer/scope.js"
+import { InterlinkPeerTables } from "./peer/tables.js"
 import { InterlinkText } from "./text.js"
 import { Table, Refused, type SessionID, type Interface } from "./contract.js"
 import type { InterlinkBase } from "./base.js"
@@ -67,7 +69,41 @@ export const make = (base: InterlinkBase.Part, readPart: InterlinkReads.Part) =>
         .get()
         .pipe(
           Effect.orDie,
-          Effect.map((result) => ({ idle: result?.idle ?? null, count: result?.count ?? 0 })),
+          Effect.flatMap((result) =>
+            outboxOf(sender, result?.idle ?? null).pipe(
+              Effect.map((sent) => ({ idle: result?.idle ?? null, count: (result?.count ?? 0) + sent })),
+            ),
+          ),
+        )
+    }
+
+    /**
+     * ACF: CP-ocp-113 (K 7.1): the sender's outbox rows of kinds task, start and message after the same idle marker,
+     * matched on `local_message`; a row counts unless it ended `refused`, so one still undecided counts. Read only
+     * once K's tables exist.
+     */
+    const outboxOf = (sender: SessionID, idle: number | null) => {
+      if (!InterlinkPeerScope.stored(base.peer.readiness)) return Effect.succeed(0)
+      const Out = InterlinkPeerTables.OutboxTable
+      return db
+        .select({ count: sql<number>`count(*)` })
+        .from(Out)
+        .innerJoin(
+          SessionMessageTable,
+          and(eq(SessionMessageTable.id, Out.local_message), eq(SessionMessageTable.session_id, sender)),
+        )
+        .where(
+          and(
+            eq(Out.local_session, sender),
+            inArray(Out.kind, ["task", "start", "message"]),
+            sql`${Out.delivery} != 'refused'`,
+            sql`${SessionMessageTable.seq} > coalesce(${idle}, -1)`,
+          ),
+        )
+        .get()
+        .pipe(
+          Effect.orDie,
+          Effect.map((result) => result?.count ?? 0),
         )
     }
 

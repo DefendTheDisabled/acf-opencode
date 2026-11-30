@@ -20001,6 +20001,12 @@
             "items": {
               "$ref": "#/components/schemas/AcfInterlinkView.Task"
             }
+          },
+          "peerTasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AcfInterlinkView.PeerTask"
+            }
           }
         },
         "required": ["root", "counts", "tasks"],
@@ -20052,6 +20058,65 @@
           }
         },
         "required": ["sessionID"],
+        "additionalProperties": false
+      },
+      "AcfInterlinkView.PeerTask": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/Session.Message.ID"
+          },
+          "direction": {
+            "type": "string",
+            "enum": ["held", "sent"]
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["task", "start"]
+          },
+          "sessionID": {
+            "$ref": "#/components/schemas/Session.ID"
+          },
+          "service": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "holder": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "delivery": {
+            "type": "string",
+            "enum": ["owed", "uncertain", "accepted", "refused", "expired", "withdrawn", "ended"]
+          },
+          "admission": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "accepted",
+              "refused",
+              "tombstoned",
+              "reserved",
+              "closed-before-input",
+              "closed-input-unconfirmed"
+            ]
+          },
+          "created": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "age": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": ["id", "direction", "kind", "sessionID", "service", "label", "created", "age"],
         "additionalProperties": false
       },
       "AcfInterlinkView.Task": {

@@ -16,6 +16,32 @@ import { Tool } from "../../tool.js"
 import { ProfileIdentity } from "../profiles/identity.js"
 import { InterlinkLimits } from "./limits.js"
 import { InterlinkSql } from "./tables.js"
+import type {
+  Attempt,
+  AuthenticatedMember,
+  Binding,
+  Busy,
+  ContextID,
+  DispatchOpenResult,
+  DispatchState,
+  EnrollmentFact,
+  FrozenItem,
+  HostID,
+  LocalPeerEvent,
+  PeerSetupFailure,
+  PositiveDecimal,
+  QueryObservation,
+  QueryPeerObservation,
+  QueryRequest,
+  ReceiverObservation,
+  ServiceID,
+  ServiceMatches,
+  SessionDescriptor,
+  TransportObservation,
+  ValidatedSnapshot,
+} from "./network/contract.js"
+import type { LabelSnapshot } from "./network/format.js"
+import type { LinkState, Readiness } from "./peer/scope.js"
 import type { InterlinkUserActivity } from "./user-activity.js"
 import type { InterlinkUserTasks } from "./user-tasks/user-tasks.js"
 
@@ -31,6 +57,8 @@ export interface Settings {
   readonly pairLimit: number
   readonly perTurn: number
   readonly bootStageMs: number
+  /** ACF: CP-ocp-113 (2.13). The kernel's constants; not user-settable in phase 1, fields so tests can shorten them. */
+  readonly peer: PeerSettings
   /**
    * Seams for CP-ocp-121's witnessed schedules (tests 3, 8, 12, 16 and 18); production never sets them. `counted` runs
    * after a User Task send's per-turn count and before its insert, inside its transaction; `committed` runs after that
@@ -48,7 +76,207 @@ export interface Settings {
   readonly userActivityHooks?: InterlinkUserActivity.Hooks
 }
 
-export const defaults: Settings = { enabled: false, pairLimit: 100, perTurn: 64, bootStageMs: 2_000 }
+/** ACF: CP-ocp-113 (2.13). Every duration is in milliseconds. */
+export interface PeerSettings {
+  /** A task, start, plain message or cancel is attempted for this long (D7). */
+  readonly ordinaryPeriodMs: number
+  /** A return or notice is attempted for this long (D7). */
+  readonly settlementPeriodMs: number
+  /** One attempt after a restart, for an item whose period ended while the service was not running (K 2.6). */
+  readonly restartGraceMs: number
+  /** Contact after this much silence marks a reconcile round due (L17). */
+  readonly reconcileGapMs: number
+  /** How long a receive waits for a cold Location before it defers (L15). */
+  readonly coldLoadWaitMs: number
+  /** Remote cold loads at once, and distinct projects per hour, per context (N 16.5). */
+  readonly coldLoadsAtOnce: number
+  readonly coldLoadsPerHour: number
+  /** The open-relationship validity check (ISC 1270). */
+  readonly openCheckMs: number
+  /** The delivery retry steps, then every `retryEveryMs`. */
+  readonly retrySteps: readonly number[]
+  readonly retryEveryMs: number
+  /** The bounded reread of an unverified scope, then every `rereadEveryMs`. */
+  readonly rereadSteps: readonly number[]
+  readonly rereadEveryMs: number
+  /** IDs per reconcile page, and its hourly retry once a round has gone unanswered this long. */
+  readonly reconcilePage: number
+  readonly reconcileHourlyAfterMs: number
+  /** Retries of a K-written notice's admission, then every `noticeRetryEveryMs`. */
+  readonly noticeRetrySteps: readonly number[]
+  readonly noticeRetryEveryMs: number
+  /** The input guard's untaken call records: at most this many, each dropped after `guardRecordMs` (2.15). */
+  readonly guardRecords: number
+  readonly guardRecordMs: number
+  /** A validity sample is fresh enough to admit at the cut for this long (V5-M2, V6-M1). */
+  readonly sampleAgeMs: number
+}
+
+const second = 1_000
+const minute = 60 * second
+const hour = 60 * minute
+
+export const peerDefaults: PeerSettings = {
+  ordinaryPeriodMs: hour,
+  settlementPeriodMs: 24 * hour,
+  restartGraceMs: 15 * minute,
+  reconcileGapMs: 10 * minute,
+  coldLoadWaitMs: 4 * second,
+  coldLoadsAtOnce: 2,
+  coldLoadsPerHour: 8,
+  openCheckMs: minute,
+  retrySteps: [10 * second, 30 * second, minute, 2 * minute, 5 * minute],
+  retryEveryMs: 5 * minute,
+  rereadSteps: [second, 2 * second, 5 * second],
+  rereadEveryMs: 10 * second,
+  reconcilePage: 100,
+  reconcileHourlyAfterMs: 24 * hour,
+  noticeRetrySteps: [second, 5 * second, 30 * second],
+  noticeRetryEveryMs: 5 * minute,
+  guardRecords: 1_000,
+  guardRecordMs: minute,
+  sampleAgeMs: minute,
+}
+
+export const defaults: Settings = {
+  enabled: false,
+  pairLimit: 100,
+  perTurn: 64,
+  bootStageMs: 2_000,
+  peer: peerDefaults,
+}
+
+/**
+ * ACF: CP-ocp-113 (2.21). The named cuts a test can hold, fail or interrupt K at. Each is a barrier in K's code, and
+ * absent in production: no configuration key, environment variable, HTTP route or tool field reaches it.
+ */
+export type KCut =
+  | "k.branch.after-storage"
+  | "k.branch.after-prepass"
+  | "k.branch.after-owner-repair"
+  | "k.tx.before-commit"
+  /** Slice 6 (C20): between N's take and the release's registration; only an interruption can land there. */
+  | "k.tx.after-take"
+  | "k.tx.after-snapshot"
+  | "k.claim.after-commit"
+  | "k.end.after-fence"
+  | "k.report.before-write"
+  | "k.resume.before-gate"
+  | "k.publish.after-state"
+  | "k.open.before-cut"
+  | "k.decision.before-gate"
+  /** Slice 5: between the worker's scan and its waiter's registration (K-FI-NH8 (s), (s2)). */
+  | "k.worker.after-scan"
+  | "il.admit.after-enqueue"
+
+/**
+ * ACF: CP-ocp-113 (2.21). The `kernel` part of CP-ocp-114's `Lifecycle.test` carrier, passed only through
+ * `configured`'s `test` argument. D tests replace Effect's `Clock`; an instrumented server takes shortened constants.
+ */
+export interface KTestControls {
+  /** Called at each named cut, when present. */
+  readonly cut?: (name: KCut) => Effect.Effect<void>
+  /**
+   * Slice 8: overrides of K's constants (2.13) and native's `bootStageMs` (K-FI-S74), for an instrumented server, whose
+   * only K input is this carrier part. `configured`'s own settings come first; these replace them field by field.
+   */
+  readonly settings?: { readonly bootStageMs?: number; readonly peer?: Partial<PeerSettings> }
+}
+
+/**
+ * ACF: CP-ocp-113 (2.8; CP-ocp-114 2.2 step 7; E2 S3). N's whole local surface, every member required: N hands it to
+ * K whole with a proved `active` fact. With any other fact it hands none of it, except the marker's `dispatchState`.
+ */
+export interface NetworkSurface {
+  /**
+   * N's `validity(service, context)` (N 16.2): a validated snapshot held until K's transaction exits, or `busy`. Only
+   * `peerTx` calls it (K 2.8.7).
+   */
+  readonly validity: (service: ServiceID, context: ContextID) => Effect.Effect<ValidatedSnapshot | Busy>
+  /**
+   * N's `labelSnapshot(hostID, serviceID, contextID)` (N 16.2 revision 8.2, local, never on the wire): the device and
+   * server labels of N's verified view, read with no async wait. B writes the attested label once, at admission, and
+   * never repaints it (K 6.2).
+   */
+  readonly labels: (hostID: HostID, serviceID: ServiceID, contextID: ContextID) => LabelSnapshot
+  /**
+   * N's `Provider.resolve(label, context?)` (N 16.2 revision 8.5, local, never on the wire; the lead's decision): the
+   * services N's verified label view knows by that label, canonical and sorted, with no async wait and no guard.
+   * The label's normalization is N's alone; K passes the label as written. K never guesses among several, and never
+   * resolves a label any other way.
+   */
+  readonly resolve: (label: string, context?: ContextID) => ServiceMatches
+  /**
+   * N's `deliver(context, target, frozen, binding, claim)` (N 16.2.2): one attempt of one claimed item, answered by its
+   * per-item observation. A claim with no observation by `attemptDeadline` plus K's margin resolves `unknown` (K 2.5).
+   */
+  readonly deliver: (
+    context: ContextID,
+    target: ServiceID,
+    frozen: FrozenItem,
+    binding: Binding,
+    claim: PositiveDecimal,
+  ) => Effect.Effect<TransportObservation>
+  /** N's `query(context, target, request)` (N 16.2.2): non-durable, never queued; reconciliation's probe (slice 5). */
+  readonly query: (context: ContextID, target: ServiceID, request: QueryRequest) => Effect.Effect<QueryObservation>
+  /** N's `attemptDeadline` (N 16.2.2): 10,000 ms total. */
+  readonly attemptDeadline: number
+  /**
+   * Slice 6 (N 16.2 local table): N's `ownServiceID()`, null when N cannot say (null never triggers the copy rule);
+   * `registerHandlers`, once, before opening; `openDispatch(publish)`, after K is `classified`, calling K's `publish`
+   * once inside its opening; `dispatchState()`, read at K's completion cut; `subscribe`, N's local events, delivered
+   * after its guard is released to a handler that must not throw.
+   */
+  readonly ownServiceID: () => ServiceID | null
+  readonly registerHandlers: (handlers: PeerHandlers) => () => void
+  readonly openDispatch: (publish: () => Effect.Effect<void>) => Effect.Effect<DispatchOpenResult>
+  readonly dispatchState: () => DispatchState
+  readonly subscribe: (handler: (event: LocalPeerEvent) => void) => () => void
+}
+
+/** No member of N's surface named `K`: each is declared, so `keyof NetworkInput` still names every member. */
+type Without<K extends keyof NetworkSurface> = { readonly [M in K]?: never }
+
+/**
+ * ACF: CP-ocp-113 (2.8; CP-ocp-114 2.2 step 7, 2.9; E2 S3). What N hands K at construction: this boot's fixed
+ * enrolment fact, read from memory, in one of three forms. A home that never enrolled passes no input at all.
+ */
+export type NetworkInput =
+  /** A proved active grant: N's whole surface. */
+  | ({ readonly fact: Extract<EnrollmentFact, { type: "active" }> } & NetworkSurface)
+  /** A fault before proof, or a proved end: the fact alone, with no surface (K's links stay off this boot). */
+  | ({ readonly fact: Extract<EnrollmentFact, { type: "unavailable" | "retired" }> } & Without<keyof NetworkSurface>)
+  /** The disable-startup marker's `absent` fact: N's memory-only `dispatchState` alone, for K's views (K 2.8.2a). */
+  | ({
+      readonly fact: Extract<EnrollmentFact, { type: "absent" }>
+      readonly dispatchState?: () => DispatchState
+    } & Without<Exclude<keyof NetworkSurface, "dispatchState">>)
+
+/** The active form: the one that carries N's surface. */
+export type ActiveNetwork = Extract<NetworkInput, { readonly fact: { readonly type: "active" } }>
+
+/** What K gives N to call (N 16.2.2): B's `receive` and `query`. */
+export interface PeerHandlers {
+  readonly receive: (
+    member: AuthenticatedMember,
+    attempt: Attempt,
+    frozen: FrozenItem,
+  ) => Effect.Effect<ReceiverObservation>
+  readonly query: (
+    member: AuthenticatedMember,
+    context: ContextID,
+    request: QueryRequest,
+  ) => Effect.Effect<QueryPeerObservation>
+}
+
+/** ACF: CP-ocp-113 (2.8.0, 2.11). K's state in memory, for the own view and `peers`; nothing about it is stored. */
+export interface PeerState {
+  readonly readiness: Readiness
+  /** N's cause when its fact is `unavailable`: kept for the own view, never acted on. */
+  readonly unavailable?: PeerSetupFailure
+  /** A branch step that failed: K stays at the state it reached (K 2.8.0). */
+  readonly failed?: { readonly step: string; readonly cause: string; readonly since: number }
+}
 
 /**
  * The Stop boundary (§2.1 ordering point 1): SubagentJob's delivery lock and its `stopped` predicate. Slice A4
@@ -72,6 +300,68 @@ export interface SenderRef {
   readonly messageID: ID
   readonly callID: string
   readonly identity: AcfAgentIdentity.Info
+}
+
+/** ACF: CP-ocp-113 (K 3.3, 7.2): the remote party of a task the tool cites: its own outbox task, or a peer task held. */
+export interface RemoteParty {
+  readonly side: "caller" | "holder"
+  readonly task: ID
+  /** The pair key, `<service>/<session>`; none for a start whose session the other service has not named yet. */
+  readonly recipient?: SessionID
+  /** What the pair's reset ask names: the task's authorized resources at A, the other service's label at B. */
+  readonly resources: readonly string[]
+  readonly label: string
+}
+
+/**
+ * ACF: CP-ocp-113 (K 3.1 step 2; the lead's decision on revision 8.5): another service a call addresses, by the
+ * ServiceID it resolved to; from here on the ServiceID is its identity, whatever its label later becomes.
+ */
+export interface RemoteTarget {
+  readonly service: ServiceID
+  readonly host: HostID
+  readonly context: ContextID
+  /** The session there; a start names none. */
+  readonly session?: SessionID
+  /** The canonical reference of what was resolved (N's `formatReference`). */
+  readonly reference: string
+  /** The label the call named, when it named one. */
+  readonly label?: string
+}
+
+/** Where a call carrying `service` or a peer reference leads: this service (with the bare session, if any), or a peer. */
+export type RemoteAddress =
+  | { readonly type: "local"; readonly sessionID?: SessionID }
+  | ({ readonly type: "remote" } & RemoteTarget)
+
+/** ACF: CP-ocp-113 (K 3.1): one new reach to another service, after the sender's rule and counts passed. */
+export interface RemoteReach {
+  readonly kind: "task" | "message" | "start"
+  readonly target: RemoteTarget
+  readonly prompt: string
+  readonly delivery?: "queue" | "steer"
+  /** A start's project, agent and selection, as the caller named them. */
+  readonly start?: {
+    readonly project: string
+    readonly agent: string
+    readonly profile?: string
+    readonly model?: string
+  }
+  /** What the sender's `interlink` rule authorized. */
+  readonly resources: readonly string[]
+}
+
+/** ACF: CP-ocp-113 (K 4.2 item 1): an outbox item's tool result. */
+export interface RemoteSent {
+  readonly id: ID
+  readonly kind: string
+  readonly text: string
+  /** The call found the row an earlier execution wrote (L-076). */
+  readonly repeated: boolean
+  /** CP 2.20: the recipient's ServiceID, the task a message cites or a return closes, and the row's delivery state. */
+  readonly service: ServiceID
+  readonly task?: ID
+  readonly delivery: string
 }
 
 export interface DeliverInput {
@@ -148,6 +438,9 @@ export interface View {
   readonly held: Counted
   readonly sent: Counted
 }
+
+/** ACF: CP-ocp-113 (CP 2.16): an open task with another service, beside `TaskView`; the window adds its age. */
+export type PeerTaskView = Omit<AcfInterlinkView.PeerTask, "age">
 
 /** A target's identity read in its own loaded Location, after its plugins have activated (§2.3 send step 1.3–1.4). */
 export interface Identified {
@@ -399,6 +692,85 @@ export interface Interface {
   readonly boot: Effect.Effect<Boot>
   /** §2.14 boot step 3, after native recovery: finish what the stage did not reach, then wake re-admitted inputs. */
   readonly afterRecovery: (boot: Boot) => Effect.Effect<void>
+  /** ACF: CP-ocp-113 (2.8.0). K's readiness and its in-memory diagnostics; reads no table. */
+  readonly peerState: Effect.Effect<PeerState>
+  /**
+   * ACF: CP-ocp-113 (K 3.2; N 16.2 `K.receive`). One peer item from an authenticated member, decided once and answered
+   * from its receipt ever after; retryable `deferred`, with nothing written, unless K is `linked`.
+   */
+  readonly receive: (
+    member: AuthenticatedMember,
+    attempt: Attempt,
+    frozen: FrozenItem,
+  ) => Effect.Effect<ReceiverObservation>
+  /** ACF: CP-ocp-113 (K 8.2; N 16.2 `K.query`). A non-durable read for a peer; the seal is its only write. */
+  readonly query: (
+    member: AuthenticatedMember,
+    context: ContextID,
+    request: QueryRequest,
+  ) => Effect.Effect<QueryPeerObservation>
+  // ACF: CP-ocp-113 (K 3.1, 3.3, 3.5, 3.6; slice 5): the `interlink` tool's remote paths (`peer/tool.ts`); a disabled
+  // service has none.
+  /** L-076: the outbox item a call's first execution wrote, with its current state. */
+  readonly remoteByCall: (ref: {
+    readonly sessionID: SessionID
+    readonly messageID: ID
+    readonly callID: string
+  }) => Effect.Effect<RemoteSent | undefined>
+  /** The remote party of a task the session cites: its own outbox task, or a peer task it holds. */
+  readonly remoteParty: (sessionID: SessionID, task: ID) => Effect.Effect<RemoteParty | undefined, Refused>
+  /** A counted message citing a task across services, its first attempt inline. */
+  readonly remoteCite: (
+    sender: SenderRef,
+    party: RemoteParty,
+    input: { readonly prompt: string; readonly delivery?: "queue" | "steer" },
+  ) => Effect.Effect<RemoteSent, Refused>
+  /** The inline first attempt of an item just written (a peer task's return). */
+  readonly remoteAttempt: (id: ID) => Effect.Effect<RemoteSent | undefined>
+  /** A cancel of the session's own outbox task; undefined for a task not in the outbox. */
+  readonly remoteCancel: (
+    sessionID: SessionID,
+    task: ID,
+    reason: string | undefined,
+  ) => Effect.Effect<string | undefined, Refused>
+  // ACF: CP-ocp-113 (CP 2.15 and 8.10, C-1; K 3.1; slice 7): new reach, and the remote schema.
+  /**
+   * C-1: the tools declare their remote fields for the whole boot when this boot's enrolment fact is present
+   * (`active`, `retired` or `unavailable`), never on `active` alone and never on K's tables; `absent` keeps today's.
+   */
+  readonly remoteSchema: boolean
+  /** Why a call carrying remote intent cannot go now; undefined only while K is `linked`. Reads memory only. */
+  readonly remoteState: Effect.Effect<LinkState | undefined>
+  /** Where a call's `service` and peer reference lead: a label through N's `resolve`, a `srv_` ID or a reference. */
+  readonly remoteAddress: (input: {
+    readonly service?: string
+    readonly sessionID?: string
+  }) => Effect.Effect<RemoteAddress, Refused>
+  /** The target session's descriptor, for the sender's rule: the peer-session cache, else `query lookup`. */
+  readonly remoteLookup: (target: RemoteTarget) => Effect.Effect<SessionDescriptor, Refused>
+  /** One new reach written to the outbox, its first attempt inline. */
+  readonly remoteReach: (sender: SenderRef, request: RemoteReach) => Effect.Effect<RemoteSent, Refused>
+  // ACF: CP-ocp-113 (CP 2.11, 2.16; K 8.1; slice 7 (b)): `session_status`'s remote lines (`peer/status.ts`).
+  /** A held peer task's other party, shown and never linked; undefined for a native task. */
+  readonly remoteHeldFrom: (id: ID) => Effect.Effect<string | undefined>
+  /** The own view's remote part: tasks sent to other services, the links line, revision 8.4's summary. */
+  readonly remoteOwn: (sessionID: SessionID) => Effect.Effect<readonly string[]>
+  /** `mode: "session"` for a session on another service, through `query`; never loads a project there. */
+  readonly remoteSession: (target: RemoteTarget) => Effect.Effect<readonly string[]>
+  /** `mode: "active"` with another service, through `query list`. */
+  readonly remoteActive: (target: RemoteTarget) => Effect.Effect<readonly string[]>
+  /** `mode: "task"` on an outbox task (C15), before native's fallback; undefined for any other ID. */
+  readonly remoteTask: (
+    sessionID: SessionID,
+    id: string,
+    withReturn: boolean,
+  ) => Effect.Effect<{ readonly lines: readonly string[]; readonly returnID?: ID } | undefined>
+  /** `report`'s remote part, counted apart from local tasks. */
+  readonly remoteReport: Effect.Effect<readonly string[]>
+  /** `peers`: the home's inventory and, after a retirement, the one rollback-completion predicate. */
+  readonly remotePeers: Effect.Effect<readonly string[]>
+  /** ACF: CP-ocp-113 (CP 2.16): a session's open tasks with other services, for the window's `peerTasks`. */
+  readonly remoteView: (sessionID: SessionID) => Effect.Effect<readonly PeerTaskView[]>
   /** CP-ocp-121: User Tasks, tasks whose recipient is the user. */
   readonly userTasks: InterlinkUserTasks.Interface
   /** CP-ocp-125: User Activity, the user's messages and form answers across the service, newest first. */

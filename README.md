@@ -219,10 +219,13 @@ would. The agent that assigned a task can also cancel it. The list ends with *Co
 Tasks, and the Sessions window's *User Activity* view lists what you typed, and your answers on User Task forms, across
 all sessions, newest first. [User Tasks in detail](docs/acf/interlink.md#user-tasks) covers the rest.
 
-_In development: Interlink networking._ Its design is approved, and its first phase is being built: it will link
-separate OpenCode homes on one computer, over loopback with mutual TLS. A home is a set of configuration, data and state
-folders with its own service and database. Networking is not part of this release. Later phases, linking a user's homes
-on their other machines and then team networks, are direction only.
+_Interlink networking, phase 1a: off until a home is enrolled._ Interlink can link separate OpenCode homes on one
+computer, over loopback with mutual TLS. A home is a set of configuration, data and state folders with its own service
+and database. A home takes part only after it is enrolled, with the home stopped; until then it starts as before.
+[Between homes on one computer](docs/acf/interlink.md#between-homes-on-one-computer) shows how to enroll two homes and
+what agents then see; [ACF-CHANGES](ACF-CHANGES.md#multi-agent-work) lists it (*Interlink between homes on one
+computer*), and its design and tests are CP-ocp-113, CP-ocp-114 and CP-ocp-115. Later phases, linking a user's homes on their other machines and then
+team networks, are direction only.
 
 #### Sessions window
 

@@ -189,10 +189,10 @@ import { containsAnchor, createTimelineAnchors, groupID } from "./anchors"
 import { rowsAfter, rowsBefore, rowWeight } from "./mount-budget"
 import { isCarriedCopy, isSentPrompt } from "../../acf/handover"
 import { HandoverCarried } from "../../acf/handover-view"
-import { interlinkInput, interlinkOn } from "../../util/interlink"
+import { interlinkInput, interlinkOn, peerInput } from "../../util/interlink"
 import { openTaskLine } from "../../util/interlink-view"
 import { useInterlinkAsks } from "../../context/interlink"
-import { INTERLINK_ICON, InterlinkRow, InterlinkSessionLink } from "./interlink-row"
+import { INTERLINK_ICON, InterlinkRow, InterlinkSessionLink, PeerInterlinkRow } from "./interlink-row"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { interlinkPeerLabel, interlinkSent, userTaskCall } from "../../util/interlink-sent"
@@ -2716,10 +2716,17 @@ function SessionMessageView(props: { message: SessionMessageInfo }) {
   // ACF CP-ocp-104 §2.3: another session's Interlink task, return or message, including the first task of a session
   // Interlink created (a user-type input), renders from its stored origin; harness notices keep the notice row.
   const interlink = createMemo(() => interlinkInput(props.message))
+  // ACF: CP-ocp-113 (CP 2.16): a peer input, tried after native's; shown as its service reported it, never linked.
+  const peer = createMemo(() => (interlink() === undefined ? peerInput(props.message) : undefined))
   return (
     <Switch>
       <Match when={interlink()}>
         {(input) => <InterlinkRow input={input()} text={"text" in props.message ? String(props.message.text) : ""} />}
+      </Match>
+      <Match when={peer()}>
+        {(input) => (
+          <PeerInterlinkRow input={input()} text={"text" in props.message ? String(props.message.text) : ""} />
+        )}
       </Match>
       <Match when={props.message.type === "user"}>
         <UserMessage message={props.message as SessionMessageUser} />

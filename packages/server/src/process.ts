@@ -30,12 +30,18 @@ import { createRoutes } from "./routes"
 import { ServerInfo } from "./server-info"
 import { Status } from "./service-status"
 import type { ServerOptions } from "./options"
+import type { InterlinkNetworkBootstrap } from "@opencode/core/acf/interlink/network/bootstrap"
+import type { InterlinkTestComposition } from "./interlink-test"
 
 export interface Lifecycle<E = never, R = never> {
   readonly onListen: (
     address: NetAddress.SocketAddress,
     shutdown: Effect.Effect<void>,
   ) => Effect.Effect<Effect.Effect<void>, E, R>
+  /** ACF: CP-ocp-114 2.2 step 5. An enrolled start's N handle, programmatic only: its half of boot. */
+  readonly peer?: InterlinkNetworkBootstrap.NetworkBootstrap
+  /** ACF: CP-ocp-114 2.9. A programmatic test composition's carrier; production passes none. */
+  readonly test?: InterlinkTestComposition
 }
 
 type App = Effect.Effect<
@@ -119,6 +125,9 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   // Built without the startup span: route handlers and background fibers capture this context, and would
   // otherwise nest every request and session turn for the life of the process under one trace.
   const boot = Effect.gen(function* () {
+    // ACF: CP-ocp-114 2.2 steps 6-7 (C-1). N's fixed fact, after registration and before any construction, which
+    // then reads it from memory. The handle turns every catchable N fault into that fact; it never fails boot.
+    const network = lifecycle?.peer ? yield* lifecycle.peer.bootstrap(applicationScope) : undefined
     const context = yield* Layer.buildWithScope(
       createRoutes(
         {
@@ -128,7 +137,13 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
         urls,
         // ACF (CP-ocp-103 2.1): native Interlink runs only on the managed path, where each Location's own
         // `interlink.enabled` then turns it on for its sessions. Everywhere else it is the disabled node.
-        lifecycle ? [AcfInterlink.node.replace(AcfInterlink.configured({ enabled: true }))] : [],
+        lifecycle
+          ? [
+              AcfInterlink.node.replace(
+                AcfInterlink.configured({ enabled: true, network, test: lifecycle.test?.kernel }),
+              ),
+            ]
+          : [],
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )

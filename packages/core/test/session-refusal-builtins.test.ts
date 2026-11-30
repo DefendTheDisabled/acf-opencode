@@ -79,6 +79,9 @@ import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
 import { WebSearchTool } from "@opencode/core/tool/plugin/websearch"
 import { WebSearch } from "@opencode/core/websearch"
 import { DateTime, Duration, Effect, FileSystem, Layer, Schema, Stream, Types } from "effect"
+import { readFileSync, realpathSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { TestClock } from "effect/testing"
 import { InterlinkUserActivity } from "@opencode/core/acf/interlink/user-activity"
 import { InterlinkUserTasks } from "@opencode/core/acf/interlink/user-tasks/user-tasks"
@@ -324,9 +327,11 @@ const fixture = Effect.fnUntraced(function* (gate: Gate = "open", external = fal
     Layer.mock(Provider.Service, { get: () => Effect.undefined }),
     // CP-ocp-103: the plugin registers only when the service is enabled; its hook never reads the service (CP-ocp-111's
     // subagent check reads the session through the host, counted in `gets`).
+    // ACF: CP-ocp-113 (C-1): a never-joined home, whose tools keep today's schemas.
     Layer.mock(AcfInterlink.Service, {
       enabled: true,
       settings: AcfInterlink.defaults,
+      remoteSchema: false,
       userTasks: InterlinkUserTasks.disabled,
       userActivity: InterlinkUserActivity.disabled,
     }),
@@ -1193,3 +1198,66 @@ describe("CP-ocp-103 T-17: a Location with Interlink off sends the request a bui
     }),
   )
 })
+
+// ACF: CP-ocp-113 K-T-T17 (a), (b): a never-joined Location (Interlink on, no enrolment fact) and an off one send the
+// request bytes this file captured at the base, acf-main-v2 without K (first 7881876820; re-captured at 498f09363a,
+// whose CP-ocp-123 changed the interlink tool's description), committed beside it as
+// `session-refusal-builtins.t17-base.json`. The capture ran this file there with only this block selected
+// (`-t "K-T-T17"`) and ACF_CAPTURE_T17_REQUESTS=<absolute file>. The machine's temporary root is masked (it names
+// the user's folder and differs between machines); the bytes are the capturing platform's (a tool's description
+// names the platform, and the plan folder's separators are its own), so each platform compares with its own base:
+// Windows' file above, and Linux's `session-refusal-builtins.t17-base.linux.json`, captured the same way on Linux.
+// A platform with no base skips. The assembled stage still re-checks it on the real composition (CP-ocp-113 15.1).
+const t17Capture = process.env.ACF_CAPTURE_T17_REQUESTS
+const t17Files: Record<string, string> = {
+  win32: "session-refusal-builtins.t17-base.json",
+  linux: "session-refusal-builtins.t17-base.linux.json",
+}
+const t17File: string | undefined = t17Files[process.platform]
+const t17Root = realpathSync(os.tmpdir())
+const t17Mask = (bytes: string) =>
+  [JSON.stringify(t17Root).slice(1, -1), t17Root, t17Root.replaceAll("\\", "/")].reduce(
+    (text, root) => text.split(root).join("<tmp>"),
+    bytes,
+  )
+const decodeT17 = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      base: Schema.String,
+      platform: Schema.String,
+      on: Schema.Array(Schema.String),
+      off: Schema.Array(Schema.String),
+    }),
+  ),
+)
+const t17Base =
+  t17Capture === undefined && t17File !== undefined
+    ? decodeT17(readFileSync(path.join(import.meta.dir, t17File), "utf8"))
+    : undefined
+describe.skipIf(t17Capture === undefined && t17Base === undefined)(
+  "CP-ocp-113 K-T-T17: a never-joined and an off Location send the base's request bytes",
+  () => {
+    it.effect("K-T-T17 (a), (b): byte-equal to the base's; the linked paragraph in one request is a difference", () =>
+      Effect.gen(function* () {
+        const on = (yield* recordRequests("on")).map(t17Mask)
+        const off = (yield* recordRequests("off")).map(t17Mask)
+        if (t17Capture !== undefined) {
+          const captured = { base: "498f09363a", platform: process.platform, on, off }
+          writeFileSync(t17Capture, JSON.stringify(captured, null, 2) + "\n", "utf8")
+          return
+        }
+        const base = t17Base!
+        expect(base.platform).toBe(process.platform)
+        expect(on).toEqual([...base.on])
+        expect(off).toEqual([...base.off])
+        // The comparison covers the interlink tool's own description, and sees the linked paragraph added to it.
+        const plain = JSON.stringify(InterlinkText.description).slice(1, -1)
+        const at = on.findIndex((bytes) => bytes.includes(plain))
+        expect(at).toBeGreaterThanOrEqual(0)
+        const joined = JSON.stringify([InterlinkText.description, "", InterlinkText.remoteParagraph].join("\n"))
+        const changed = on.map((bytes, index) => (index === at ? bytes.replace(plain, joined.slice(1, -1)) : bytes))
+        expect(changed).not.toEqual([...base.on])
+      }),
+    )
+  },
+)

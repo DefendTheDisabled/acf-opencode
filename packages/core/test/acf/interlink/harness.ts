@@ -97,8 +97,22 @@ const nodes = LayerNode.group([
   SubagentJob.node,
   AcfInterlink.node,
 ])
+/** The same graph's nodes, for a test that adds services to it (CP-ocp-113's peer tests). */
+export const nodeList = [
+  Database.node,
+  Bus.node,
+  Job.node,
+  KV.node,
+  Session.node,
+  SessionExecution.node,
+  LocationServiceMap.node,
+  SdkPlugins.node,
+  Project.node,
+  SubagentJob.node,
+  AcfInterlink.node,
+] as const
 
-const replacements = (settings: Partial<AcfInterlink.Settings>) =>
+export const replacements = (settings: NonNullable<Parameters<typeof AcfInterlink.configured>[0]>) =>
   [
     SessionExecution.node.replace(executionNode),
     Global.node.replace(tempGlobalLayer),

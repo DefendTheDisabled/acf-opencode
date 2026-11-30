@@ -44,4 +44,18 @@ describe("ACF private tables stay outside drizzle-kit's schema", () => {
     expect(await privateTables(path.join(fixtures, "comment.ts"))).toEqual([])
     expect(await privateTables(path.join(core, "src/session/sql.ts"))).toEqual([])
   })
+
+  // ACF: CP-ocp-113 (K-T-PRIVATE). K's declarations live in il/peer/tables.ts: the check sees all four, and only the
+  // file name keeps them out of drizzle-kit's schema.
+  test("K's peer tables are found, and a schema-named file holding them would be reported", async () => {
+    const peer = ["_acf_interlink", "_acf_interlink_in", "_acf_interlink_out", "_acf_interlink_scope"]
+    expect((await privateTables(path.join(core, "src/acf/interlink/peer/tables.ts"))).toSorted()).toEqual(peer)
+    const globs = [config.schema].flat().filter((glob): glob is string => typeof glob === "string")
+    const read = (file: string) => globs.some((glob) => new Bun.Glob(glob.replace(/^\.\//, "")).match(file))
+    // Confusable negatives: the same directory under the names drizzle-kit reads.
+    expect(read("src/acf/interlink/peer/sql.ts")).toBe(true)
+    expect(read("src/acf/interlink/peer/tables.sql.ts")).toBe(true)
+    expect(read("src/acf/interlink/peer/tables.ts")).toBe(false)
+    expect((await privateTables(path.join(fixtures, "peer-reexport.ts"))).toSorted()).toEqual(peer)
+  })
 })
