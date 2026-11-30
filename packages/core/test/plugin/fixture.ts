@@ -17,6 +17,7 @@ import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { Form } from "@opencode/core/form"
 import { Generate } from "@opencode/core/generate"
+import { Git } from "@opencode/core/git"
 import { Integration } from "@opencode/core/integration"
 import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
@@ -118,6 +119,8 @@ const nodes = [
   Environment.node,
   FileAccess.node,
   Global.node,
+  // ACF: internal plugins can use Git (session_move's worktree check).
+  Git.node,
   Bus.node,
   Form.node,
   Generate.node,

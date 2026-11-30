@@ -56,6 +56,7 @@ import { FileSystem } from "../filesystem.js"
 import { LocationWatcherPolicy } from "../filesystem/location-watcher-policy.js"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
+import { Git } from "../git.js"
 import { Image } from "../image.js"
 import { InstructionDiscovery } from "../instruction-discovery.js"
 import { Integration } from "../integration.js"
@@ -145,6 +146,8 @@ const services = [
   FileSystem.Service,
   FSUtil.Service,
   Global.Service,
+  // ACF: session_move checks that a worktree destination is a checkout of the project's own repository.
+  Git.Service,
   HttpClient.HttpClient,
   Image.Service,
   InstructionDiscovery.Service,
@@ -207,6 +210,7 @@ export const requirements = LayerNode.group([
   FileSystem.node,
   FSUtil.node,
   Global.node,
+  Git.node,
   httpClient,
   Image.node,
   InstructionDiscovery.node,
