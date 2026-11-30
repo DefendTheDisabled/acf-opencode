@@ -360,7 +360,7 @@ export async function driveFixtureChild() {
             ),
           ),
         beforePublish: beat && plan.heartbeat?.control !== undefined
-          ? () => cut("n.address.before-publish").pipe(Effect.andThen(Effect.sync(() => beat.control())))
+          ? () => cut("n.address.before-publish").pipe(Effect.andThen(Effect.promise(() => beat.control())))
           : () => cut("n.address.before-publish"),
         afterOpen: (server) => {
           let sequence: number | undefined

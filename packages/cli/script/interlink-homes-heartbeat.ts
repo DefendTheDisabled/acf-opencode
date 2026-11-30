@@ -130,21 +130,27 @@ export function serviceHeartbeat(control: HeartbeatControl | undefined, send: (r
       cuts.push({ sequence: event.sequence, name: event.name, us })
       if (event.name === HEARTBEAT.windowEnd && stopAt === undefined) stopAt = us + HEARTBEAT.tailUs
     },
-    /** The controls' one callback, scheduled once at the window's start: a turn of its own, empty or a synchronous block. */
-    control() {
-      if (!block || origin === undefined || done || block.scheduledUs !== null) return
+    /**
+     * The controls' one callback, scheduled once at the window's start: a turn of its own, empty or a synchronous block.
+     * The carrier's publication hook awaits it, so the block lies inside the window whatever the Worker's timing.
+     */
+    control(): Promise<void> {
+      if (!block || origin === undefined || done || block.scheduledUs !== null) return Promise.resolve()
       const from = origin
       block.scheduledUs = now(from)
-      setImmediate(() => {
-        block.beginUs = now(from)
-        if (block.requestedMs > 0) {
-          const end = process.hrtime.bigint() + BigInt(block.requestedMs) * 1_000_000n
-          while (process.hrtime.bigint() < end) {
-            /* the known delay: a synchronous block on this thread */
+      return new Promise<void>((resolve) =>
+        setImmediate(() => {
+          block.beginUs = now(from)
+          if (block.requestedMs > 0) {
+            const end = process.hrtime.bigint() + BigInt(block.requestedMs) * 1_000_000n
+            while (process.hrtime.bigint() < end) {
+              /* the known delay: a synchronous block on this thread */
+            }
           }
-        }
-        block.endUs = now(from)
-      })
+          block.endUs = now(from)
+          resolve()
+        }),
+      )
     },
   }
 }

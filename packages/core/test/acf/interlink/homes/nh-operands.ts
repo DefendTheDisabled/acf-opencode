@@ -1,7 +1,7 @@
 // CP-ocp-115 §9.1: CP-ocp-114 §14.21's H-NO-TEST-HOME rows as pure operands: the schedules, what each start's cut
 // stream must show, C20's timing binder and verdict, and the guard-busy exit. No process effects; the drivers are in
 // `nh-suites.ts`.
-import { HEARTBEAT, heartbeatControls, type HeartbeatControl, type HeartbeatCut } from "../../../../../cli/script/interlink-homes-heartbeat"
+import { HEARTBEAT, heartbeatControls, type HeartbeatControl } from "../../../../../cli/script/interlink-homes-heartbeat"
 import type { NthSuite } from "../../../../../cli/script/interlink-homes-suites"
 import { InterlinkNetworkText as text } from "../../../../src/acf/interlink/network/text"
 import { holderMismatches, parseBusy } from "./n-operands"
@@ -348,155 +348,179 @@ export function c20RecordProblems(record: { readonly attempted: number; readonly
 
 /**
  * C20(c)'s boot publication bound, stated by the co-owner before the data (CP-ocp-114 §14.13; its 2026-11-30 03:44
- * disposition): per enrolled boot, the service thread's longest loop turn touching N's publication window
- * (`n.address.before-publish` to `k.publish.after-state`) is at most 250 ms and none reaches 1 s; 100-250 ms passes with
- * the note that the off-thread tail is owed for republish (CP-ocp-114's 1b-own list). The heartbeat's controls must
- * behave: the no-op control's own turn is the baseline (at most `toleranceMs`), and the known-delay control's ~300 ms
- * synchronous block reads as about 300 ms (its turn at least the block and at most `toleranceMs` beyond it).
+ * disposition): per enrolled boot, the largest heartbeat gap inside N's publication window (`n.address.before-publish`
+ * to `k.publish.after-state`) is at most 250 ms and none reaches 1 s; 100-250 ms passes with the note that the
+ * off-thread tail is owed for republish (CP-ocp-114's 1b-own list). The heartbeat's controls must behave: the no-op's
+ * own turn is the baseline (at most `toleranceMs`) and its window is as clean as a passing start's; the known delay's
+ * block (300 to `delayBlockMaxMs`) reads about 300 ms (its turn at least the block and at most `delayReadMaxMs`), is
+ * its window's longest turn, and would fail the bound.
+ *
+ * Recorded times are floored microseconds, so a recorded interval of d µs lasted more than d-1 and less than d+1 µs.
+ * A pass needs every turn touching the window, taken whole, under 250 ms (at most 249,999 µs recorded): a conservative
+ * upper bound. A fail needs the part of one turn inside the window over 250 ms (at least 250,002 µs recorded). A long
+ * turn that crosses the window's edge without its inside part proving an overrun decides nothing.
  */
-export const PUBLICATION = { gapMaxMs: 250, gapNoneMs: 1_000, noteFromMs: 100, measuredStarts: 6, delayMs: HEARTBEAT.delayMs, toleranceMs: 50 } as const
+export const PUBLICATION = { gapMaxMs: 250, gapNoneMs: 1_000, noteFromMs: 100, measuredStarts: 6, delayMs: HEARTBEAT.delayMs,
+  delayBlockMaxMs: 310, delayReadMaxMs: 350, toleranceMs: 50 } as const
+/** The largest recorded whole turn that proves a pass, and the smallest recorded inside part that proves a fail. */
+export const PASS_MAX_US = PUBLICATION.gapMaxMs * 1_000 - 1
+export const FAIL_MIN_US = PUBLICATION.gapMaxMs * 1_000 + 2
+const NONE_MIN_US = PUBLICATION.gapNoneMs * 1_000 + 2
 /** The heartbeat suite's private record (`<privateDir>/nth-publication-heartbeat.json`). */
 export const HEARTBEAT_RECORD = "nth-publication-heartbeat"
 export type HeartbeatRole = "measured" | HeartbeatControl
 /** The no-op control first, the six measured starts, the known-delay control last: controls bracket the measurement. */
 export const HEARTBEAT_ORDER: readonly HeartbeatRole[] = ["no-op", ...Array<HeartbeatRole>(PUBLICATION.measuredStarts).fill("measured"), "known-delay"]
 
-/** One start's heartbeat, read against its own fenced cut stream: the window, its coverage and longest turn, the control's block. */
+/**
+ * One start's heartbeat, read against its own fenced cut stream: the window, its coverage, the longest turn touching it
+ * (whole, the pass bound) and the longest part of a turn inside it (the fail bound), the control's block. Integers only:
+ * microseconds on the heartbeat's clock, except `windowMonoMs` on the cut stream's integer milliseconds.
+ */
 export type HeartbeatReading = {
   readonly windowStartUs: number
   readonly windowEndUs: number
-  /** The window on the heartbeat's microsecond clock, and on the cut stream's integer milliseconds. */
-  readonly windowMs: number
+  readonly windowUs: number
   readonly windowMonoMs: number
   readonly covered: boolean
   readonly coverage: { readonly firstTickBeforeWindow: boolean; readonly lastTickAfterWindow: boolean }
-  /** The longest kept turn overlapping the window (a whole turn, so conservative at the window's edges). */
-  readonly maxGapMs: number
-  readonly maxGap: { readonly startUs: number; readonly endUs: number; readonly offsetMs: number; readonly cuts: readonly string[] } | null
-  /** No kept turn overlaps the window: every turn in it was shorter than the kept threshold. */
-  readonly belowKeep: boolean
+  /** The longest kept turn touching the window, whole; null when every turn in it was below the kept threshold. */
+  readonly wholeMaxUs: number | null
+  /** The longest part of a kept turn inside the window; null as above. */
+  readonly insideMaxUs: number | null
+  readonly longest: { readonly startUs: number; readonly endUs: number; readonly cuts: readonly string[] } | null
   readonly turnsInWindow: number
-  /** The heartbeat's own interval: the mean of its unkept gaps, and their largest. Resolution: 1 µs. */
-  readonly intervalUs: number | null
-  readonly smallMaxUs: number
+  readonly small: { readonly count: number; readonly sumUs: number; readonly maxUs: number }
   readonly ticks: number
   readonly block: {
     readonly kind: HeartbeatControl
     readonly requestedMs: number
-    readonly blockMs: number
-    /** The kept turn holding the whole block; null when none was kept (the block's turn shorter than the threshold). */
-    readonly gapMs: number | null
+    readonly beginUs: number
+    readonly endUs: number
+    readonly blockUs: number
+    /** The kept turn holding the whole block; null when none was kept (that turn shorter than the threshold). */
+    readonly gapUs: number | null
     readonly inWindow: boolean
   } | null
 }
 
 const integer = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value)
-const ms3 = (us: number) => Math.round(us) / 1000
+const record_ = (value: unknown) => (value && typeof value === "object" && !Array.isArray(value) ? value as Readonly<Record<string, unknown>> : undefined)
+/** Display milliseconds from recorded microseconds. */
+export const heartbeatMs = (us: number) => us / 1000
 
 /**
- * The heartbeat's report, validated and read against the start's fenced stream. Every check is on the report's own
- * arithmetic (gaps ordered and kept above the threshold, small gaps below it, the gaps' sum the ticks' span) and its
- * binding to the stream: its cuts are the stream's from the start cut on, consecutive, with the same names, and each
- * reading lies on the same hrtime clock as that cut's millisecond `mono` (no earlier, at most 2 ms later).
+ * The heartbeat's report, validated and read against the start's fenced stream. Its own arithmetic: kept gaps ordered,
+ * non-overlapping, at least the threshold and inside the ticks; small gaps below it with count, sum and largest
+ * consistent, and enough of them to fill every stretch between kept gaps; kept plus small the ticks' span; ticks one
+ * more than gaps; stopped by its tail, after the window's end plus the tail. Its binding: its cuts are the stream's from
+ * the one start cut on, consecutive, same names, each reading on the same hrtime clock as that cut's `mono` (no earlier,
+ * at most 2 ms later). Exactly one window, in the stream and the heartbeat. A malformed report is refused, never read.
  */
 export function heartbeatReading(input: unknown, stream: readonly Cut[], role: HeartbeatRole): { problems: string[]; reading?: HeartbeatReading } {
   const problems: string[] = []
-  if (!input || typeof input !== "object" || Array.isArray(input)) return { problems: ["no heartbeat report"] }
-  const report = input as Readonly<Record<string, unknown>>
+  const report = record_(input)
+  if (!report) return { problems: ["no heartbeat report"] }
   for (const [key, expected] of [["type", "heartbeat"], ["stopped", "tail"], ["startAt", HEARTBEAT.startAt], ["windowStart", HEARTBEAT.windowStart],
     ["windowEnd", HEARTBEAT.windowEnd], ["keepUs", HEARTBEAT.keepUs], ["tailUs", HEARTBEAT.tailUs], ["capUs", HEARTBEAT.capUs]] as const)
     if (report[key] !== expected) problems.push(`${key} ${JSON.stringify(report[key])}, not ${JSON.stringify(expected)}`)
-  const { originNs, ticks, firstUs, lastUs, sumGapUs, gaps, small, cuts, control } = report
+  const { originNs, ticks, firstUs, lastUs, sumGapUs, gaps, cuts, control } = report
+  const small = record_(report.small)
   if (typeof originNs !== "string" || !/^[0-9]+$/.test(originNs)) problems.push("originNs is not a decimal integer")
   if (!integer(ticks) || ticks < 2) problems.push(`ticks ${JSON.stringify(ticks)}: fewer than two`)
   if (!integer(firstUs) || !integer(lastUs) || firstUs < 0 || lastUs < firstUs) problems.push("first and last ticks are not ordered integers")
   if (!integer(sumGapUs)) problems.push("sumGapUs is not an integer")
-  const kept: (readonly [number, number])[] = []
-  if (!Array.isArray(gaps)) problems.push("gaps is not a list")
-  else for (const [index, gap] of gaps.entries()) {
-    if (!Array.isArray(gap) || gap.length !== 2 || !integer(gap[0]) || !integer(gap[1])) { problems.push(`gap ${index + 1} is not two integers`); continue }
-    const [start, end] = gap as [number, number]
-    if (end - start < HEARTBEAT.keepUs) problems.push(`gap ${index + 1} is below the kept threshold`)
-    if (kept.length && start < kept.at(-1)![1]) problems.push(`gap ${index + 1} begins before the previous one ends`)
-    if (integer(firstUs) && integer(lastUs) && (start < firstUs || end > lastUs)) problems.push(`gap ${index + 1} lies outside the ticks`)
-    kept.push([start, end])
-  }
-  const smallRecord = small && typeof small === "object" && !Array.isArray(small) ? small as Readonly<Record<string, unknown>> : undefined
-  const smallCount = smallRecord?.count, smallSum = smallRecord?.sumUs, smallMax = smallRecord?.maxUs
-  if (!integer(smallCount) || !integer(smallSum) || !integer(smallMax) || smallCount < 0 || smallSum < 0 || smallMax < 0 ||
-      smallMax >= HEARTBEAT.keepUs || (smallCount === 0 && (smallSum !== 0 || smallMax !== 0)))
+  if (!small || Object.keys(small).length !== 3 || !integer(small.count) || !integer(small.sumUs) || !integer(small.maxUs) ||
+      small.count < 0 || small.sumUs < 0 || small.maxUs < 0 || small.maxUs >= HEARTBEAT.keepUs)
     problems.push("small gaps are not non-negative integers below the kept threshold")
+  if (!Array.isArray(gaps) || gaps.some((gap) => !Array.isArray(gap) || gap.length !== 2 || !integer(gap[0]) || !integer(gap[1])))
+    problems.push("gaps are not pairs of integers")
+  if (!Array.isArray(cuts) || !cuts.length || cuts.some((cut) => {
+    const item = record_(cut)
+    return !item || Object.keys(item).length !== 3 || !integer(item.sequence) || typeof item.name !== "string" || !integer(item.us) || item.us < 0
+  })) problems.push("the recorded cuts are missing or malformed")
   if (problems.length) return { problems }
-  const span = (lastUs as number) - (firstUs as number)
+  const [first, last, count, sumUs, maxUs] = [firstUs as number, lastUs as number, small!.count as number, small!.sumUs as number, small!.maxUs as number]
+  const kept = (gaps as [number, number][]).map(([start, end]) => [start, end] as const)
+  for (const [index, [start, end]] of kept.entries()) {
+    if (end - start < HEARTBEAT.keepUs) problems.push(`gap ${index + 1} is below the kept threshold`)
+    if (start < first || end > last) problems.push(`gap ${index + 1} lies outside the ticks`)
+    if (index && start < kept[index - 1]![1]) problems.push(`gap ${index + 1} begins before the previous one ends`)
+  }
+  if (count === 0 ? sumUs !== 0 || maxUs !== 0 : maxUs > sumUs || sumUs > count * maxUs)
+    problems.push(`small gaps: ${count} with sum ${sumUs} µs and largest ${maxUs} µs are impossible together`)
+  const span = last - first
   const keptSum = kept.reduce((sum, [start, end]) => sum + end - start, 0)
-  if (sumGapUs !== span || keptSum + (smallSum as number) !== span) problems.push(`gaps sum ${keptSum} + ${smallSum} µs, recorded ${sumGapUs}, ticks span ${span}`)
-  if ((ticks as number) - 1 !== kept.length + (smallCount as number)) problems.push(`${ticks} ticks, but ${kept.length} kept and ${smallCount} small gaps`)
-
-  // The cuts: the stream's, from its one start cut on, consecutive, same names, on the same clock.
+  if (sumGapUs !== span || keptSum + sumUs !== span) problems.push(`gaps sum ${keptSum} + ${sumUs} µs, recorded ${sumGapUs}, ticks span ${span}`)
+  if ((ticks as number) - 1 !== kept.length + count) problems.push(`${ticks} ticks, but ${kept.length} kept and ${count} small gaps`)
+  if (!problems.length) {
+    // Every stretch between kept turns is filled by small gaps, each at most the largest: enough of them must exist.
+    const edges = [first, ...kept.flat(), last]
+    let needed = 0
+    for (let index = 0; index + 1 < edges.length; index += 2) {
+      const free = edges[index + 1]! - edges[index]!
+      if (free > 0) needed += maxUs > 0 ? Math.ceil(free / maxUs) : Number.POSITIVE_INFINITY
+    }
+    if (needed > count) problems.push(`the stretches between kept turns need at least ${needed} small gaps; ${count} recorded`)
+  }
   const origin = BigInt(originNs as string)
-  const seen: HeartbeatCut[] = []
-  if (!Array.isArray(cuts) || !cuts.length) problems.push("no cuts were recorded")
-  else for (const [index, cut] of cuts.entries()) {
-    const item = cut && typeof cut === "object" && !Array.isArray(cut) ? cut as Readonly<Record<string, unknown>> : {}
-    if (!integer(item.sequence) || typeof item.name !== "string" || !integer(item.us) || item.us < 0) { problems.push(`cut ${index + 1} is malformed`); continue }
-    const at = { sequence: item.sequence, name: item.name, us: item.us }
-    const previous = seen.at(-1)
+  const seen = (cuts as Record<string, unknown>[]).map((cut) => ({ sequence: cut.sequence as number, name: cut.name as string, us: cut.us as number }))
+  for (const [index, at] of seen.entries()) {
+    const previous = seen[index - 1]
     if (previous && (at.sequence !== previous.sequence + 1 || at.us < previous.us)) problems.push(`cut ${index + 1} does not follow the previous one`)
     const own = stream[at.sequence - 1]
-    if (!own || own.sequence !== at.sequence || own.name !== at.name) problems.push(`cut ${index + 1} (${at.sequence} ${at.name}) is not the stream's`)
-    else {
-      const low = (origin + BigInt(at.us) * 1000n) / 1_000_000n
-      const high = (origin + BigInt(at.us) * 1000n + 999n) / 1_000_000n
-      if (BigInt(own.mono) > high || low - BigInt(own.mono) > 2n) problems.push(`cut ${at.sequence}'s reading is not on its mono ${own.mono}`)
-    }
-    seen.push(at)
+    if (!own || own.sequence !== at.sequence || own.name !== at.name) { problems.push(`cut ${index + 1} (${at.sequence} ${at.name}) is not the stream's`); continue }
+    const low = (origin + BigInt(at.us) * 1000n) / 1_000_000n
+    const high = (origin + BigInt(at.us) * 1000n + 999n) / 1_000_000n
+    if (BigInt(own.mono) > high || low - BigInt(own.mono) > 2n) problems.push(`cut ${at.sequence}'s reading is not on its mono ${own.mono}`)
   }
   const named = (name: string) => stream.filter((cut) => cut.name === name)
-  if (named(HEARTBEAT.startAt).length !== 1 || seen[0]?.name !== HEARTBEAT.startAt) problems.push("the heartbeat did not start at the stream's one start cut")
+  if (named(HEARTBEAT.startAt).length !== 1 || seen[0]!.name !== HEARTBEAT.startAt) problems.push("the heartbeat did not start at the stream's one start cut")
   const opens = seen.filter((cut) => cut.name === HEARTBEAT.windowStart)
   const closes = seen.filter((cut) => cut.name === HEARTBEAT.windowEnd)
-  if (opens.length !== 1 || closes.length !== 1 || named(HEARTBEAT.windowStart).length !== 1 || named(HEARTBEAT.windowEnd).length !== 1)
-    problems.push(`${opens.length} window starts and ${closes.length} ends seen; the window needs exactly one of each in the stream and the heartbeat`)
-  else if (closes[0]!.sequence < opens[0]!.sequence) problems.push("the window ends before it starts")
+  if (opens.length !== 1 || closes.length !== 1 || named(HEARTBEAT.windowStart).length !== 1 || named(HEARTBEAT.windowEnd).length !== 1 ||
+      closes[0]!.sequence < opens[0]!.sequence) {
+    problems.push(`${opens.length} window starts and ${closes.length} ends seen; the window needs exactly one of each, in order, in the stream and the heartbeat`)
+    return { problems }
+  }
+  const [open, close] = [opens[0]!.us, closes[0]!.us]
+  if (last < close + HEARTBEAT.tailUs) problems.push("the last tick does not reach the window's end plus the tail")
 
-  // The control's block: present exactly for the controls, its own kind and size, inside the window.
+  // The control's block: present exactly for the controls, its own kind and size.
   let block: HeartbeatReading["block"] = null
-  const expectedKind = role === "measured" ? undefined : role
-  if (expectedKind === undefined) { if (control !== null) problems.push("a measured start carries a control") }
+  if (role === "measured") { if (control !== null) problems.push("a measured start carries a control") }
   else {
-    const item = control && typeof control === "object" && !Array.isArray(control) ? control as Readonly<Record<string, unknown>> : undefined
-    const requested = expectedKind === "known-delay" ? HEARTBEAT.delayMs : 0
-    if (!item || item.kind !== expectedKind || item.requestedMs !== requested || !integer(item.scheduledUs) || !integer(item.beginUs) ||
-        !integer(item.endUs) || item.beginUs < item.scheduledUs || item.endUs < item.beginUs)
-      problems.push(`the ${expectedKind} control's block is missing or malformed`)
-    else if (opens.length === 1 && closes.length === 1) {
-      const [open, close] = [opens[0]!.us, closes[0]!.us]
+    const item = record_(control)
+    const requested = role === "known-delay" ? HEARTBEAT.delayMs : 0
+    if (!item || Object.keys(item).length !== 5 || item.kind !== role || item.requestedMs !== requested || !integer(item.scheduledUs) ||
+        !integer(item.beginUs) || !integer(item.endUs) || item.beginUs < item.scheduledUs || item.endUs < item.beginUs)
+      problems.push(`the ${role} control's block is missing or malformed`)
+    else {
       const holding = kept.filter(([start, end]) => start <= (item.beginUs as number) && end >= (item.endUs as number))
       block = {
-        kind: expectedKind, requestedMs: requested, blockMs: ms3((item.endUs as number) - (item.beginUs as number)),
-        gapMs: holding.length === 1 ? ms3(holding[0]![1] - holding[0]![0]) : null,
+        kind: role, requestedMs: requested, beginUs: item.beginUs as number, endUs: item.endUs as number,
+        blockUs: (item.endUs as number) - (item.beginUs as number),
+        gapUs: holding.length === 1 ? holding[0]![1] - holding[0]![0] : null,
         inWindow: (item.scheduledUs as number) >= open && (item.endUs as number) <= close,
       }
     }
   }
   if (problems.length) return { problems }
 
-  const [open, close] = [opens[0]!, closes[0]!]
-  const overlapping = kept.filter(([start, end]) => start < close.us && end > open.us)
-  const longest = overlapping.reduce<(readonly [number, number]) | undefined>((max, gap) => (!max || gap[1] - gap[0] > max[1] - max[0] ? gap : max), undefined)
-  const coverage = { firstTickBeforeWindow: (firstUs as number) < open.us, lastTickAfterWindow: (lastUs as number) > close.us }
+  const touching = kept.filter(([start, end]) => start < close && end > open)
+  const inside = (gap: readonly [number, number]) => Math.min(gap[1], close) - Math.max(gap[0], open)
+  const longest = touching.reduce<(readonly [number, number]) | undefined>((max, gap) => (!max || gap[1] - gap[0] > max[1] - max[0] ? gap : max), undefined)
+  const coverage = { firstTickBeforeWindow: first < open, lastTickAfterWindow: last > close }
   return {
     problems,
     reading: {
-      windowStartUs: open.us, windowEndUs: close.us, windowMs: ms3(close.us - open.us),
-      windowMonoMs: stream[close.sequence - 1]!.mono - stream[open.sequence - 1]!.mono,
+      windowStartUs: open, windowEndUs: close, windowUs: close - open,
+      windowMonoMs: stream[closes[0]!.sequence - 1]!.mono - stream[opens[0]!.sequence - 1]!.mono,
       covered: coverage.firstTickBeforeWindow && coverage.lastTickAfterWindow, coverage,
-      maxGapMs: longest ? ms3(longest[1] - longest[0]) : ms3(HEARTBEAT.keepUs),
-      maxGap: longest ? { startUs: longest[0], endUs: longest[1], offsetMs: ms3(longest[0] - open.us),
-        cuts: seen.filter((cut) => cut.us >= longest[0] && cut.us <= longest[1]).map((cut) => cut.name) } : null,
-      belowKeep: !longest, turnsInWindow: overlapping.length,
-      intervalUs: (smallCount as number) > 0 ? Math.round(((smallSum as number) / (smallCount as number)) * 1000) / 1000 : null,
-      smallMaxUs: smallMax as number, ticks: ticks as number, block,
+      wholeMaxUs: longest ? longest[1] - longest[0] : null,
+      insideMaxUs: touching.length ? Math.max(...touching.map(inside)) : null,
+      longest: longest ? { startUs: longest[0], endUs: longest[1], cuts: seen.filter((cut) => cut.us >= longest[0] && cut.us <= longest[1]).map((cut) => cut.name) } : null,
+      turnsInWindow: touching.length, small: { count, sumUs, maxUs }, ticks: ticks as number, block,
     },
   }
 }
@@ -508,8 +532,12 @@ export type HeartbeatStart = {
   completed: boolean
   pid?: number
   birth?: unknown
+  /** From the owned launch: the report's arrival, then authenticated readiness (both controller milliseconds). */
+  reportMs?: number
   readyMs?: number
   cuts?: readonly Cut[]
+  /** The clock beacon that closed `cuts`: every cut emitted by then is in them. */
+  fence?: { readonly cursor: number; readonly cutSequence: number; readonly at: number; readonly mono: number }
   heartbeat?: unknown
   reading?: HeartbeatReading
   problems?: readonly string[]
@@ -523,45 +551,56 @@ export function controlProblem(role: HeartbeatControl, reading: HeartbeatReading
   const block = reading.block
   if (!block || block.kind !== role || !block.inWindow) return `the ${role} control's block is not inside its window`
   if (role === "no-op") {
-    const baseline = block.gapMs ?? 0
-    return baseline <= PUBLICATION.toleranceMs ? undefined : `the no-op control's own turn read ${baseline} ms, above ${PUBLICATION.toleranceMs} ms`
+    if ((block.gapUs ?? 0) > PUBLICATION.toleranceMs * 1000) return `the no-op control's own turn read ${heartbeatMs(block.gapUs!)} ms, above ${PUBLICATION.toleranceMs} ms`
+    if ((reading.wholeMaxUs ?? 0) > PASS_MAX_US) return `the no-op control's window holds a ${heartbeatMs(reading.wholeMaxUs!)} ms turn, not a passing start's`
+    return undefined
   }
-  if (block.blockMs < PUBLICATION.delayMs || block.blockMs > PUBLICATION.delayMs + PUBLICATION.toleranceMs)
-    return `the known delay blocked ${block.blockMs} ms, not ${PUBLICATION.delayMs} ms`
-  if (block.gapMs === null || block.gapMs < block.blockMs || block.gapMs - block.blockMs > PUBLICATION.toleranceMs)
-    return `the known delay of ${block.blockMs} ms read ${block.gapMs} ms, not about ${PUBLICATION.delayMs} ms`
-  if (reading.maxGapMs !== block.gapMs) return `the known delay's turn (${block.gapMs} ms) is not the window's longest (${reading.maxGapMs} ms)`
+  if (block.blockUs < PUBLICATION.delayMs * 1000 || block.blockUs > PUBLICATION.delayBlockMaxMs * 1000)
+    return `the known delay blocked ${heartbeatMs(block.blockUs)} ms, not ${PUBLICATION.delayMs}-${PUBLICATION.delayBlockMaxMs} ms`
+  if (block.gapUs === null || block.gapUs < block.blockUs || block.gapUs > PUBLICATION.delayReadMaxMs * 1000)
+    return `the known delay of ${heartbeatMs(block.blockUs)} ms read ${block.gapUs === null ? "no kept turn" : `${heartbeatMs(block.gapUs)} ms`}, not about ${PUBLICATION.delayMs} ms`
+  if (reading.wholeMaxUs !== block.gapUs) return `the known delay's turn (${heartbeatMs(block.gapUs)} ms) is not the window's longest (${heartbeatMs(reading.wholeMaxUs ?? 0)} ms)`
+  if ((reading.insideMaxUs ?? 0) < FAIL_MIN_US) return `the known delay's turn inside the window (${heartbeatMs(reading.insideMaxUs ?? 0)} ms) would not fail the bound`
   return undefined
 }
 
 /**
- * The heartbeat verdict, from completed starts: a covered measured start whose longest turn exceeds 250 ms (or reaches
- * 1 s) fails whatever else holds, since a heartbeat gap is never longer than the turn the thread really ran. Otherwise
- * it passes only with all six measured starts read and covered and both controls behaving; anything less is inconclusive.
+ * The heartbeat verdict, from completed starts. FAIL: a covered measured start whose turn's part inside the window
+ * proves an overrun, whatever else holds (a heartbeat gap is never longer than the thread really ran). PASS: all six
+ * measured starts read and covered, every turn touching each window under 250 ms taken whole, and both controls
+ * behaving. Anything else, including a long turn crossing a window's edge that proves nothing, is INCONCLUSIVE.
  */
 export function heartbeatVerdict(starts: readonly HeartbeatStart[]) {
   const measured = starts.filter((start) => start.role === "measured" && start.completed)
-  const read = measured.flatMap((start) => (start.reading?.covered ? [{ start: start.start, gap: start.reading.maxGapMs }] : []))
-  const gapMaxMs = read.length ? Math.max(...read.map((item) => item.gap)) : undefined
-  const hard = read.filter((item) => item.gap >= PUBLICATION.gapNoneMs)
-  const over = read.filter((item) => item.gap > PUBLICATION.gapMaxMs)
+  const read = measured.flatMap((start) => (start.reading?.covered
+    ? [{ start: start.start, whole: start.reading.wholeMaxUs ?? 0, inside: start.reading.insideMaxUs ?? 0 }] : []))
+  const wholeMaxUs = read.length ? Math.max(...read.map((item) => item.whole)) : undefined
+  const overrun = read.filter((item) => item.inside >= FAIL_MIN_US)
+  const crossing = read.filter((item) => item.whole > PASS_MAX_US && item.inside < FAIL_MIN_US)
   const controls = heartbeatControls.map((role) => {
     const start = starts.find((item) => item.role === role && item.completed)
-    return { role, problem: controlProblem(role, start?.reading), gapMs: start?.reading?.block?.gapMs ?? null, blockMs: start?.reading?.block?.blockMs ?? null }
+    const reading = start?.reading
+    return { role, problem: controlProblem(role, reading) ?? null, blockUs: reading?.block?.blockUs ?? null, gapUs: reading?.block?.gapUs ?? null,
+      wholeMaxUs: reading?.wholeMaxUs ?? null }
   })
   const misbehaving = controls.flatMap((control) => (control.problem ? [control.problem] : []))
-  const verdict = hard.length
-    ? { result: "failed" as const, reason: `start ${hard[0]!.start}'s longest turn in the window reached ${PUBLICATION.gapNoneMs} ms (${hard[0]!.gap} ms)` }
-    : over.length
-      ? { result: "failed" as const, reason: `start ${over[0]!.start}'s longest turn in the window, ${over[0]!.gap} ms, exceeds ${PUBLICATION.gapMaxMs} ms` }
-      : read.length !== PUBLICATION.measuredStarts || measured.length !== PUBLICATION.measuredStarts
-        ? { result: "inconclusive" as const, reason: `${read.length} of ${PUBLICATION.measuredStarts} measured starts read with a covered window` }
+  const verdict = overrun.length
+    ? { result: "failed" as const, reason: `start ${overrun[0]!.start}'s turn lasted ${heartbeatMs(overrun[0]!.inside)} ms inside the window, over ` +
+        `${PUBLICATION.gapMaxMs} ms${overrun[0]!.inside >= NONE_MIN_US ? ` and past ${PUBLICATION.gapNoneMs} ms` : ""}` }
+    : read.length !== PUBLICATION.measuredStarts || measured.length !== PUBLICATION.measuredStarts
+      ? { result: "inconclusive" as const, reason: `${read.length} of ${PUBLICATION.measuredStarts} measured starts read with a covered window` }
+      : crossing.length
+        ? { result: "inconclusive" as const, reason: `start ${crossing[0]!.start}'s longest touching turn, ${heartbeatMs(crossing[0]!.whole)} ms whole, ` +
+            `is not under ${PUBLICATION.gapMaxMs} ms, but the longest part of any turn inside its window (${heartbeatMs(crossing[0]!.inside)} ms) ` +
+            "proves no overrun" }
         : misbehaving.length
           ? { result: "inconclusive" as const, reason: misbehaving.join("; ") }
-          : { result: "passed" as const, reason: `longest turn ${gapMaxMs} ms within ${PUBLICATION.gapMaxMs} ms on all ${read.length} starts; none reached ${PUBLICATION.gapNoneMs} ms; both controls behaved` }
-  const note = verdict.result === "passed" && gapMaxMs! >= PUBLICATION.noteFromMs
+          : { result: "passed" as const, reason: `every turn touching the window under ${PUBLICATION.gapMaxMs} ms on all ${read.length} starts ` +
+              `(longest ${heartbeatMs(wholeMaxUs!)} ms whole); none reached ${PUBLICATION.gapNoneMs} ms; both controls behaved` }
+  const note = verdict.result === "passed" && wholeMaxUs! >= PUBLICATION.noteFromMs * 1000
     ? "a turn of 100-250 ms: the off-thread tail is owed for republish (CP-ocp-114's 1b-own list)" : undefined
-  return { ...verdict, ...(note ? { note } : {}), samples: read.length, gapMaxMs, controls }
+  return { ...verdict, ...(note ? { note } : {}), samples: read.length, gapMaxMs: wholeMaxUs === undefined ? null : heartbeatMs(wholeMaxUs),
+    wholeMaxUs: wholeMaxUs ?? null, insideMaxUs: read.length ? Math.max(...read.map((item) => item.inside)) : null, controls }
 }
 
 /** The record's counts and verdict; a schedule that did not complete is failed, as C20's is. */
@@ -579,9 +618,9 @@ export function heartbeatRecord(starts: readonly HeartbeatStart[], failure: stri
 
 /**
  * The heartbeat record's own validity, checked before it is written: ordinals 1, 2, ... in the planned roles' order;
- * Boolean completion; each kept stream contiguous from sequence 1 with ticks that never go back; each reading recomputes
- * exactly from that start's own report and stream; a completed start has its PID, stream, report and reading; the counts
- * match; no incarnation repeats; and the verdict recomputes from the starts.
+ * Boolean completion; each kept stream contiguous from sequence 1 with ticks that never go back, closed by its fence;
+ * each reading recomputes exactly from that start's own report and stream; a completed start has its PID, fence, stream,
+ * report and reading; the counts match; no incarnation repeats; and the verdict recomputes from the starts.
  */
 export function heartbeatRecordProblems(record: {
   readonly attempted: number; readonly completed: number; readonly starts: readonly HeartbeatStart[]
@@ -597,6 +636,8 @@ export function heartbeatRecordProblems(record: {
     const broken = start.cuts?.findIndex((cut, at, all) => cut.sequence !== at + 1 || !Number.isSafeInteger(cut.mono) ||
       (at > 0 && cut.mono < all[at - 1]!.mono))
     if (broken !== undefined && broken >= 0) problems.push(`${label}: its cuts break at position ${broken + 1} (sequence or tick)`)
+    if (start.cuts && start.fence && (start.fence.cutSequence !== start.cuts.length || start.fence.mono < (start.cuts.at(-1)?.mono ?? 0)))
+      problems.push(`${label}: its fence does not close its cuts`)
     if (start.cuts && start.heartbeat !== undefined) {
       const again = heartbeatReading(start.heartbeat, start.cuts, start.role)
       if (JSON.stringify(again.reading) !== JSON.stringify(start.reading) || JSON.stringify(again.problems) !== JSON.stringify(start.problems ?? []))
@@ -604,7 +645,7 @@ export function heartbeatRecordProblems(record: {
     }
     if (start.completed === true) {
       if (!Number.isInteger(start.pid) || start.pid! <= 0) problems.push(`${label}: completed without a PID`)
-      if (!start.cuts || start.heartbeat === undefined) problems.push(`${label}: completed without its stream and report`)
+      if (!start.cuts || !start.fence || start.heartbeat === undefined) problems.push(`${label}: completed without its fence, stream and report`)
       if (start.birth !== undefined && start.birth !== null) {
         const key = JSON.stringify([start.pid, start.birth])
         const earlier = seen.get(key)

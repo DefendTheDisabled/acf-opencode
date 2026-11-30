@@ -5,7 +5,7 @@
 // stored files, exit codes and stderr). Pure operands are in `nh-operands.ts`.
 import { readFile, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { HEARTBEAT, type HeartbeatControl } from "../../../../../cli/script/interlink-homes-heartbeat"
+import { HEARTBEAT } from "../../../../../cli/script/interlink-homes-heartbeat"
 import type { NthSuite } from "../../../../../cli/script/interlink-homes-suites"
 import { requireFact } from "./assert"
 import type { Attempt, Pass } from "./cases"
@@ -50,8 +50,8 @@ const problemsFact = (problems: readonly string[], what: string) => requireFact(
  * to a clock beacon taken just after ready, so every cut it emitted by then is read; also the child's report of the
  * environment native sees.
  */
-async function shapedStart(homes: Homes, home: Home, heartbeat?: { readonly control?: HeartbeatControl }) {
-  const carrier = controlled(homes, { type: "boot", fixtureAncestry: windows, ...(heartbeat ? { heartbeat } : {}) }, { shape: "launcher" })
+async function shapedStart(homes: Homes, home: Home) {
+  const carrier = controlled(homes, { type: "boot", fixtureAncestry: windows }, { shape: "launcher" })
   const from = performance.now()
   const child = await homes.start(home, carrier)
   const readyMs = performance.now() - from
@@ -443,28 +443,47 @@ async function noTestHomeTiming(kit: NthKit) {
   })
 }
 
+/** From owned launch to the heartbeat's report: normal setup to the lease, plus the heartbeat's own cap and a margin. */
+const HEARTBEAT_REPORT_WAIT_MS = 45_000 + HEARTBEAT.capUs / 1000 + 15_000
+
 /**
- * One heartbeat start, recorded as it goes: a launcher-shaped active start with the service-loop heartbeat (and, for
- * the two controls, the control's block at the window's start); once its links line reads on, its heartbeat report and
- * its whole cut stream to a fresh clock beacon, read against each other. Completed only once stopped gracefully.
+ * One heartbeat start, recorded as it goes: a launcher-shaped launch with the service-loop heartbeat (and, for the two
+ * controls, the control's block awaited at the window's start). Nothing from the controller reaches the child until its
+ * heartbeat has reported: no readiness request, clock beacon or status read can fall in the measured window. Only then
+ * is the same exact child proved ready, its whole cut stream read to a fresh clock beacon (the launcher environment and
+ * an active, leased start shown), its links line read on, and its report read against that stream. Completed only once
+ * stopped gracefully.
  */
 async function heartbeatStart(kit: NthKit, a: Home, starts: HeartbeatStart[], role: HeartbeatRole) {
+  const { homes } = kit
   const entry: HeartbeatStart = { start: starts.length + 1, role, completed: false }
   starts.push(entry)
   try {
-    const started = await shapedStart(kit.homes, a, role === "measured" ? {} : { control: role })
-    Object.assign(entry, { pid: started.child.process.pid, birth: started.child.birth ?? null, readyMs: started.readyMs })
-    await thenCleanup(() => stopped(kit.homes, started.child), async () => {
-      problemsFact(activeProblems(started.trace, process.platform), "The start was not an active, leased start")
+    const carrier = controlled(homes, { type: "boot", fixtureAncestry: windows, heartbeat: role === "measured" ? {} : { control: role } },
+      { shape: "launcher" })
+    const from = performance.now()
+    const child = await homes.launch(a, carrier)
+    Object.assign(entry, { pid: child.process.pid, birth: child.birth ?? null })
+    await thenCleanup(() => stopped(homes, child), async () => {
+      const report = await until(async () => {
+        if (child.process.exitCode !== null || child.process.signalCode !== null) throw new Error("The heartbeat start exited before its report")
+        return carrier.events.find((event) => event.type === "heartbeat")
+      }, HEARTBEAT_REPORT_WAIT_MS, "the service heartbeat's report")
+      entry.reportMs = Math.round(performance.now() - from)
+      await homes.ready(a, child)
+      entry.readyMs = Math.round(performance.now() - from)
+      requireFact(!windows || carrier.events.some((event) => event.type === "fixture-ancestry"),
+        "The Windows start did not acknowledge the fixture-ancestry wrapper")
+      const fence = await carrier.clockBeacon()
+      const cuts = fencedCuts(carrier.events, fence)
+      requireFact(cuts, "The start's cut stream through its publication is incomplete or out of order")
+      problemsFact(environmentProblems(carrier.events, profileFolder(homes.run)), "The child did not see the launcher's environment")
+      const { problems, reading } = heartbeatReading(report, cuts!, role)
+      Object.assign(entry, { cuts, fence: { cursor: fence.cursor, cutSequence: fence.cutSequence, at: fence.at, mono: fence.mono },
+        heartbeat: report, ...(reading ? { reading } : {}), problems })
+      problemsFact(activeProblems(bootTrace(cuts!), process.platform), "The start was not an active, leased start")
       const own = await ownLinks(a, "a", kit.model, `FixtureNTHBeat${entry.start}`)
       requireFact(own.links.type === "on", `The active start's links line read ${JSON.stringify(own.links)}, not on`)
-      const report = await until(async () => started.carrier.events.find((event) => event.type === "heartbeat"), 15_000,
-        "the service heartbeat's report")
-      const fence = await started.carrier.clockBeacon()
-      const cuts = fencedCuts(started.carrier.events, fence)
-      requireFact(cuts, "The start's cut stream through its publication is incomplete or out of order")
-      const { problems, reading } = heartbeatReading(report, cuts!, role)
-      Object.assign(entry, { cuts, heartbeat: report, ...(reading ? { reading } : {}), problems })
     })
     entry.completed = true
   } catch (error) {
@@ -517,11 +536,12 @@ async function noTestHomeHeartbeat(kit: NthKit) {
     requireFact(verdict.result === "passed", `C20(c): ${verdict.reason} (record ${HEARTBEAT_RECORD}.json sha256 ${recordSha256})`)
     const passed = verdict as ReturnType<typeof heartbeatVerdict>
     return proved(undefined, `C20(c) boot publication on ${passed.samples} measured starts: ${passed.reason}${passed.note ? `; ${passed.note}` : ""}`,
-      "Each start's heartbeat covers its publication window from before it opens to after it closes; the no-op control's " +
-        "own turn is the baseline and the known delay reads about its block. The private record keeps every raw report and stream",
-      { samples: passed.samples, gapMaxMs: passed.gapMaxMs ?? -1,
-        noOpMs: passed.controls.find((control) => control.role === "no-op")?.gapMs ?? 0,
-        knownDelayMs: passed.controls.find((control) => control.role === "known-delay")?.gapMs ?? -1,
+      "Each start's heartbeat covers its publication window from before it opens to after it closes, and nothing from the " +
+        "controller reached the child before its report; the no-op control's own turn is the baseline and the known delay " +
+        "reads about its block. The private record keeps every raw report, fence and stream",
+      { samples: passed.samples, gapMaxMs: passed.gapMaxMs ?? -1, wholeMaxUs: passed.wholeMaxUs ?? -1, insideMaxUs: passed.insideMaxUs ?? -1,
+        noOpTurnUs: passed.controls.find((control) => control.role === "no-op")?.gapUs ?? -1,
+        knownDelayTurnUs: passed.controls.find((control) => control.role === "known-delay")?.gapUs ?? -1,
         attempted: judged!.attempted, completed: judged!.completed, record: `${HEARTBEAT_RECORD}.json`, recordSha256 })
   })
 }
