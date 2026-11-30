@@ -316,7 +316,7 @@ test("verdict: a long turn straddling a window's edge decides nothing; its insid
   const starts = run([20_000, 30_000, 40_000, 50_000, 60_000, 70_000])
   starts[3] = startOf(3, "measured", crossing)
   expect(heartbeatVerdict(starts).result).toBe("inconclusive")
-  expect(heartbeatVerdict(starts).reason).toContain("proves no overrun")
+  expect(heartbeatVerdict(starts).reason).toContain("does not prove an overrun")
 })
 
 test("verdict: inconclusive without six covered measured starts or with a control misbehaving", () => {
@@ -340,6 +340,22 @@ test("verdict: inconclusive without six covered measured starts or with a contro
   const afterClose = synthetic({ gaps: [[11_900, 314_100]], windowEndUs: 200_000, lastUs: 320_000,
     block: { kind: "known-delay", requestedMs: 300, scheduledUs: 10_050, beginUs: 12_000, endUs: 312_100 } })
   expect(controlProblem("known-delay", heartbeatReading(afterClose.report, afterClose.stream, "known-delay").reading)).toContain("not inside its window")
+  // A no-op whose floored time ties the endpoint two kept turns share: either could have held it, so the longer bounds
+  // it. Two 60 ms turns refuse it; two short turns, or no kept turn able to hold it, leave a clean baseline.
+  const tie = (gaps: (readonly [number, number])[], at: number) => {
+    const shape = synthetic({ gaps, windowEndUs: 140_000, block: { kind: "no-op", requestedMs: 0, scheduledUs: 10_050, beginUs: at, endUs: at } })
+    return heartbeatReading(shape.report, shape.stream, "no-op").reading!
+  }
+  const longTie = tie([[10_000 + 100, 70_000], [70_000, 130_000]], 70_000)
+  expect(longTie.block!.gapUs).toBe(60_000)
+  expect(controlProblem("no-op", longTie)).toContain("above 50 ms")
+  expect(controlProblem("no-op", tie([[10_000 + 100, 70_000], [70_000, 130_000]], 70_001))).toContain("above 50 ms")
+  const shortTie = tie([[10_100, 10_400], [10_400, 10_800]], 10_400)
+  expect(shortTie.block!.gapUs).toBe(400)
+  expect(controlProblem("no-op", shortTie)).toBeUndefined()
+  const unkept = tie([[10_100, 10_400], [10_500, 10_800]], 10_450)
+  expect(unkept.block!.gapUs).toBeNull()
+  expect(controlProblem("no-op", unkept)).toBeUndefined()
   // The known delay's turn not the window's longest.
   const longer = synthetic({ gaps: [[11_900, 314_100], [320_000, 640_000]], windowEndUs: 700_000,
     block: { kind: "known-delay", requestedMs: 300, scheduledUs: 10_050, beginUs: 12_000, endUs: 312_100 } })

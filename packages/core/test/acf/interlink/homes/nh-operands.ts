@@ -398,7 +398,10 @@ export type HeartbeatReading = {
     readonly beginUs: number
     readonly endUs: number
     readonly blockUs: number
-    /** The kept turn holding the whole block; null when none was kept (that turn shorter than the threshold). */
+    /**
+     * The longest kept turn that could hold the whole block: a conservative bound, since a floored endpoint shared by two
+     * turns makes both candidates. Null only when no kept turn could hold it (its turn below the kept threshold).
+     */
     readonly gapUs: number | null
     readonly inWindow: boolean
   } | null
@@ -500,7 +503,7 @@ export function heartbeatReading(input: unknown, stream: readonly Cut[], role: H
       block = {
         kind: role, requestedMs: requested, beginUs: item.beginUs as number, endUs: item.endUs as number,
         blockUs: (item.endUs as number) - (item.beginUs as number),
-        gapUs: holding.length === 1 ? holding[0]![1] - holding[0]![0] : null,
+        gapUs: holding.length ? Math.max(...holding.map(([start, end]) => end - start)) : null,
         inWindow: (item.scheduledUs as number) >= open && (item.endUs as number) <= close,
       }
     }
@@ -591,8 +594,8 @@ export function heartbeatVerdict(starts: readonly HeartbeatStart[]) {
       ? { result: "inconclusive" as const, reason: `${read.length} of ${PUBLICATION.measuredStarts} measured starts read with a covered window` }
       : crossing.length
         ? { result: "inconclusive" as const, reason: `start ${crossing[0]!.start}'s longest touching turn, ${heartbeatMs(crossing[0]!.whole)} ms whole, ` +
-            `is not under ${PUBLICATION.gapMaxMs} ms, but the longest part of any turn inside its window (${heartbeatMs(crossing[0]!.inside)} ms) ` +
-            "proves no overrun" }
+            `is not shown under ${PUBLICATION.gapMaxMs} ms, and the longest part of any turn inside its window (${heartbeatMs(crossing[0]!.inside)} ms) ` +
+            "does not prove an overrun at recorded precision" }
         : misbehaving.length
           ? { result: "inconclusive" as const, reason: misbehaving.join("; ") }
           : { result: "passed" as const, reason: `every turn touching the window under ${PUBLICATION.gapMaxMs} ms on all ${read.length} starts ` +
